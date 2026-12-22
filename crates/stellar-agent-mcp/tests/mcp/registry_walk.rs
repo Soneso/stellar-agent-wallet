@@ -1702,7 +1702,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
     assert_calls_in_order(
         "x402_create_payment.rs",
         include_str!("../../src/tools/x402_create_payment.rs"),
-        "async fn mainnet_x402_payment(",
+        "async fn protected_x402_payment<",
         &[
             "mainnet_authority(",
             "audit_readiness(",
@@ -1726,7 +1726,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
         (
             "x402_create_payment.rs",
             include_str!("../../src/tools/x402_create_payment.rs"),
-            "async fn mainnet_x402_payment(",
+            "async fn protected_x402_payment<",
         ),
         (
             "x402_authenticated_payment.rs",

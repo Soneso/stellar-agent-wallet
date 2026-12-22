@@ -721,8 +721,8 @@ testnet a live consumed approval, an approval held by a submission receipt,
 or a protected consumption marker uses `policy.approval_consumed`.
 The protected time floor refuses a restored payload whose expiry has lapsed with `policy.approval_required`.
 It also refuses an approval that was never spent when its expiry lies at or below the floor, for example after the clock moves back. Profiles that share an attestation key share the floor.
-Testnet x402, SEP-43 sign-only and rule approvals consult the spent record's markers.
-Testnet x402 and SEP-43 sign-only approvals check a nonce's own marker after proof-field decoding and the receipt check, before the pending file is read.
+Standard testnet x402, SEP-43 sign-only and rule approvals consult the spent record's markers.
+Standard testnet x402 and SEP-43 sign-only approvals check a nonce's own marker after proof-field decoding and the receipt check, before the pending file is read.
 A direct rule commit checks its marker after the policy gate and before it opens the pending file. It decodes the proof fields after the payload checks and has no receipt check.
 It reads the attestation key after these checks, with both snapshot locks released.
 Toolset invoke checks the rule approval's protected nonce marker before opening pending. For direct rule commits, x402 and SEP-43 sign-only approvals, payload expiry, including the protected floor, precedes rejection when no matching marker exists.
@@ -1008,7 +1008,7 @@ How a `RequireApproval` verdict is satisfied depends on the tool shape:
   `baseline_read` deadline, signer failure, or RPC failure) leaves the approval
   spent. Restoring the pending store or moving the clock back does
   not re-arm it. The protected set holds 16 records per attestation-key
-  coordinate, shared with testnet x402 and SEP-43 sign-only; each new rule
+  coordinate, shared with standard testnet x402 and SEP-43 sign-only; each new rule
   approval uses two records. A nonce marker keeps the consumed
   refusal available after payload collection until the marker expires and is
   pruned. A matching protected nonce marker returns `policy.approval_consumed`
@@ -1384,7 +1384,7 @@ operation; see [receipt clear](cli-reference/stellar-ops.md#stellar-agent-tx-rec
 
 Every success result of a call that names an id carries it in
 `data.business_id`. On mainnet these are each preparation, commit and payment.
-On another chain a supplied id is validated and echoed, and no record exists.
+On standard testnet a supplied id is validated and echoed, and no record exists.
 Without an id the result is unchanged.
 
 ### Trustline
@@ -1725,38 +1725,43 @@ that `stellar_sep24_interactive_url` consumes; it has no standalone tool. See
 
 ### x402
 
+Behind the write latch, only `stellar_x402_create_payment` uses the retained mainnet payment flow on protected testnet in either build. `stellar_x402_authenticated_payment` still selects its flow by chain.
+On mainnet, reuse the same `business_id` to resume a pending payment or retrieve its recorded outcome.
+
+These approval steps apply to mainnet and standard testnet.
 Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.
-On testnet, a clock reading before approval creation refuses the approval without consuming it.
+On standard testnet, a clock reading before approval creation refuses the approval without consuming it.
 
 When the policy requires approval, the tool queues the payment and returns
 `data.approval` with the approval nonce. Nothing is signed.
 The owner approves with `stellar-agent approve`. The repeated call with
 `approval_nonce` and `approval_attestation` pays.
-Queueing reads no key and runs no SEP-10 exchange.
+Queueing reads no signing seed and runs no SEP-10 exchange.
 
 The approval binds the network, asset, payer, payee including its mux id, and amount.
 The authenticated tool also binds the home domain.
-A call with changed terms or an expired approval answers `policy.approval_required`
-and signs nothing. Final verification follows attestation and payer-key reads,
+On mainnet, a call that reuses a retained business id for a different payment intent answers `operation.business_id_conflict`.
+On mainnet, reusing a completed payment's id and intent returns the recorded outcome before proof verification.
+A proof that fails verification because its terms changed or it expired answers `policy.approval_required` and signs nothing. Final verification follows attestation and payer-key reads,
 immediately before the signing primitive, with no intervening I/O or await.
 
 An approval releases at most one signed authorization.
 A failed or interrupted call can spend it without returning a payment payload.
-On testnet a protected spent marker answers `policy.approval_consumed`, including after payload collection or restoration.
+On standard testnet a protected spent marker answers `policy.approval_consumed`, including after payload collection or restoration.
 Expired markers can be pruned; the protected time floor refuses a restored expired payload with `policy.approval_required`.
-On mainnet a repeated proof of a completed payment answers `policy.approval_required`; only a submission receipt or a proof of another operation answers `policy.approval_consumed`.
+On mainnet, a submission receipt or a proof belonging to another operation can return `policy.approval_consumed`.
 The authorization expires within 60 ledgers of the paying call's simulation ledger.
 The protocol estimates five seconds per ledger.
 
 On mainnet, Allow without approval arguments pays in one call under policy authority.
 A supplied proof must verify, even under Allow.
-On testnet, Allow pays without owner approval and ignores supplied approval arguments for valid terms.
+On standard testnet, Allow pays without owner approval and ignores supplied approval arguments for valid terms.
 Owner approval is required only when the policy requires it.
 
-Before testnet dispatch, a complete approval pair answers `policy.approval_required` for invalid network,
+Before standard testnet dispatch, a complete approval pair answers `policy.approval_required` for invalid network,
 asset, amount, or payee terms, including a W payee on an unsupported protocol.
 A later protocol refusal keeps `x402.muxed_contract_protocol_unsupported`.
-On testnet, without approval arguments, an address mismatch under RequireApproval
+On standard testnet, without approval arguments, an address mismatch under RequireApproval
 answers `policy.approval_required_unsupported`. Nothing is queued or signed.
 On mainnet, an address mismatch refuses with `x402.invalid_payment_required`
 before the policy decision.
@@ -1768,15 +1773,15 @@ The store, audit log, and RPC share no atomic transaction.
 A spent approval does not prove the RPC receives a signature.
 The counterparty can stop honoring requirements while the owner waits.
 Account-identity criteria lack account-view inputs and fail closed.
-On mainnet, `minimum_reserve` and `balance_floor` read the enrolled payer; off mainnet `minimum_reserve` fails closed and a matched `balance_floor` refuses with `account.unread`.
+Both mainnet payment tools read the enrolled payer for `minimum_reserve` and `balance_floor`. On standard testnet `minimum_reserve` fails closed and a matched `balance_floor` refuses with `account.unread`.
 The SEP-43 auth-entry and message tools, SEP-53 signing, and the DeFi tools refuse an approval requirement with `policy.approval_required_unsupported`.
 
 
 | Tool | Purpose | Gating |
 | --- | --- | --- |
-| `stellar_x402_create_payment` | Construct and sign an x402 v2 Exact Stellar `PAYMENT-SIGNATURE` from a `PaymentRequirements` object; obtain the cross-check witness before signing; return the payment signature, its fields, and `cross_check`. The wallet does not submit. On an admitted mainnet server, an Allow rule releases the authorized payment payload in one call. Under RequireApproval, call 1 returns approval instructions, and call 2 verifies approval and releases the payload. | Signs the payment authorization entry; does not submit. |
+| `stellar_x402_create_payment` | Construct and sign an x402 v2 Exact Stellar `PAYMENT-SIGNATURE` from a `PaymentRequirements` object; obtain the cross-check witness before signing; return the payment signature, its fields, and `cross_check`. The wallet does not submit. On an admitted mainnet server, Allow without proof pays in one call after the wallet records release. Under RequireApproval, call 1 returns approval instructions, and call 2 verifies approval and releases the payload. | Signs the payment authorization entry; does not submit. |
 | `stellar_x402_parse_receipt` | Decode an x402 v2 `PAYMENT-RESPONSE` into a structured settlement receipt. Text fields are escaped and cut at 200 characters. | Read-only; no keyring, no network. No `chain_id`. |
-| `stellar_x402_authenticated_payment` | Verify primary endpoint identity, payee protocol, and shared operational readiness before running the SEP-10 identity gate against a `home_domain` (stellar.toml, SSRF bind, ephemeral challenge/response, JWT), then construct the `PAYMENT-SIGNATURE` with the cross-check witness and bounded signed re-simulation. Any readiness or identity failure aborts before payment admission or signing. On an admitted mainnet server, an Allow rule releases the authorized payment payload in one call. Under RequireApproval, call 1 returns approval instructions, and call 2 verifies approval, checks readiness, runs SEP-10, and releases the payload. | Signs the payment authorization entry; does not submit. |
+| `stellar_x402_authenticated_payment` | Verify primary endpoint identity, payee protocol, and shared operational readiness before running the SEP-10 identity gate against a `home_domain` (stellar.toml, SSRF bind, ephemeral challenge/response, JWT), then construct the `PAYMENT-SIGNATURE` with the cross-check witness and bounded signed re-simulation. An initial readiness or identity failure stops payment before signing. On an admitted mainnet server, Allow without proof pays in one call after the wallet records release. Under RequireApproval, call 1 returns approval instructions, and call 2 verifies approval, checks readiness, runs SEP-10, and releases the payload. | Signs the payment authorization entry; does not submit. |
 
 The `chain_id` argument of both payment tools takes the wallet's spelling,
 `stellar:testnet` or `stellar:mainnet`. The x402 requirement `network` spells
@@ -1785,25 +1790,25 @@ mainnet `stellar:pubnet`; that spelling is not a valid `chain_id`.
 Both payment tools take `business_id` as described under
 [Business ids](#business-ids).
 
-Both payment tools run in this order:
+A mainnet profile refuses with `network.mainnet_write_forbidden` unless the
+server admits mainnet writes. See [Mainnet x402 calls](#mainnet-x402-calls)
+for the order on an admitted server.
 
-1. The remaining steps describe a testnet profile. A mainnet profile refuses
-   with `network.mainnet_write_forbidden` unless the server admits mainnet
-   writes. An admitted server pays in one call under Allow and runs the two calls
-   described below under RequireApproval.
-2. The `payment_required` input is decoded and validated in full. An invalid
+Both tools follow these steps on standard testnet.
+
+1. The `payment_required` input is decoded and validated in full. An invalid
    field answers its own `x402.*` code, such as `x402.invalid_recipient_address`
    or `x402.invalid_payment_required` for a `maxTimeoutSeconds` of zero. This
    step consumes no spending window. For a W payee, the tool then builds the
    primary RPC client and starts the early 30-second readiness deadline. It
    checks endpoint identity (`getNetwork`) and protocol 30 or later before
-   step 3.
-3. The dispatch gate checks `chain_id` and the policy. A `chain_id` mismatch
+   step 2.
+2. The dispatch gate checks `chain_id` and the policy. A `chain_id` mismatch
    is a JSON-RPC invalid-params error, which invalid requirements never reach.
    Audit pre-flight runs, then the cross-check rule prepares the oracle client
    (from `oracle_provider_url`, without a request) when a witness is required,
    and the signer is loaded.
-4. One primary RPC client is built lazily from the profile's `rpc_url` (with
+3. One primary RPC client is built lazily from the profile's `rpc_url` (with
    the primary credential the profile names) and reused across the entire
    payment. Under the early 30-second readiness deadline, started at the first
    primary request (never `submit_timeout_seconds` or `maxTimeoutSeconds`), the
@@ -1815,11 +1820,11 @@ Both payment tools run in this order:
    clock). For `stellar_x402_authenticated_payment`, the SEP-10 gate runs next.
    A W protocol refusal before SEP-10, an unready primary, an initial primary
    identity refusal, or failed SEP-10 consumes no spending window.
-5. The payment is admitted against the spending window
+4. The payment is admitted against the spending window
    (`record_x402_authorization`). A failure after admission retains the admitted
    spend, including any later post-admission primary identity, readiness,
    witness, simulation, deadline, or margin refusal.
-6. The payment is built on that same primary client. Preparation work
+5. The payment is built on that same primary client. Preparation work
    (identity recheck, shared operational readiness, unsigned simulation,
    cross-check witness, later shared operational readiness replacing the legacy
    standalone health check, and pre-mint headroom/send-by check) shares one
@@ -1832,7 +1837,7 @@ Both payment tools run in this order:
    and its ledger must trail the primary's by at most two and lie before the
    signature expiration (height agreement, not primary wall-clock freshness).
    Only then does the payer sign.
-7. After signing, signed re-simulation (the first transmission of signed bytes)
+6. After signing, signed re-simulation (the first transmission of signed bytes)
    is bounded by the earlier of `signed_phase_start + submit_timeout_seconds`
    (default 60 seconds) and the fixed observation-time `send_by_ms`. Release
    checks only the wall clock against `send_by_ms` and runs no ledger read after
@@ -1849,21 +1854,21 @@ answers `simulation.divergence`, `network.witness_unavailable`,
 (`auth.keyring_*`). Both tools refuse before the payer signs and without an
 x402 row. The authenticated tool exempts those typed identity, readiness,
 deadline, margin, clock, witness, protocol, policy, and audit refusals and
-answers every other build failure with `x402.payment_build_failed`. Because
-initial primary identity, payee-protocol, readiness, and SEP-10 checks precede
-window admission on every network, failures there consume no window budget;
-failures after admission (including a later post-admission identity or readiness
-refusal) retain the admitted spend.
+answers every other build failure with `x402.payment_build_failed`.
+
+On standard testnet, initial endpoint and readiness failures precede window admission. Later failures keep the admitted spend.
+On mainnet, intent minting reserves capacity and intent consumption records the debit.
+Only the authenticated tool runs SEP-10.
 
 Results include `cross_check`, and the `x402_payment_authorized` row carries a
 passed witness when the payment required one. The row also records
 `signature_expiration_ledger`, the last ledger at which the signed
 authorization is valid. Below the asset's threshold, the result reports
-`not_required`. On protected profiles the oracle still bounds the ledger of such a
+`not_required`. On mainnet the oracle still bounds the ledger of such a
 payment: it answers `getNetwork` and `getLatestLedger`, and its ledger must
 trail the primary's simulation by at most two ledgers and lie before the
 expiration ledger, or the payment refuses with `simulation.divergence`. A
-protected profile without `oracle_provider_url` refuses every bound x402 payment with
+mainnet profile without `oracle_provider_url` refuses every bound x402 payment with
 `network.witness_unavailable` before the payer signs. On standard testnet, a payment
 below the threshold sends no oracle request, with or without an oracle, and a
 payment at or above the threshold without an oracle reports `skipped`.
@@ -1887,10 +1892,16 @@ the requirements and the payer are known, so a retained payment answers with
 its stored state. The signing call commits the attempt as `sending` after the intent
 mint and before the signature. The exposure commits after the intent
 consumption and before the signed re-simulation, the first request that
-carries the signed entries. A returned payload ends the attempt as
-`payload_released`. A failure before the exposure ends it as `not_sent` with
-the failure's code. A failure after it, or a withheld payload, ends it as
-`sent_outcome_unknown`.
+carries the signed entries.
+
+On the signing call, a failed exposure write leaves the signed request in the wallet.
+The wallet tries to record `not_sent` and reports `response_processing` in the withheld row.
+After exposure a failure normally leaves `sent_outcome_unknown`.
+The wallet must confirm `payload_released` before returning a signature.
+If that write fails, the wallet withholds the signature, reports `release_record` and keeps the debit, spent authorization and any used approval.
+The record reads `sent_outcome_unknown` if the fallback write succeeds, `payload_released` if the release committed despite the error, or `sending` if neither write committed.
+Once both endpoints report a ledger past the signature expiration ledger, recovery can move an exposed `sending` record through `sent_outcome_unknown` to `expired` in one commit.
+
 `approval_nonce` is optional in the schema. Omit it with `approval_attestation`
 for the queueing call. Under RequireApproval, supply both for call 2, which
 requires the CLI-issued attestation alongside its approval nonce. Supplying
@@ -1934,8 +1945,9 @@ request, and performs no signing. For W payees, it checks W eligibility with
 `expires_at_unix_ms`, `reason`, `endpoint_host`, `signer`, `summary`, and
 `instructions`. `summary` contains `payTo`, `amount`, and `asset`.
 
-Approve x402 payments through `stellar-agent approve --id <nonce> --profile <name>`
-in the local browser or signed-origin HTTPS listener on mainnet, or in a terminal on testnet.
+Run `stellar-agent approve --id <nonce> --profile <name>` to approve the payment.
+On mainnet, confirm in the local browser or at the signed-origin HTTPS listener.
+Standard testnet also supports terminal approval.
 The mainnet local inbox also supports this approval kind when no signed origin is configured.
 For an x402 payment, `stellar-agent approve` shows the payee, amount, and asset,
 and a `Home domain:` line that reads `none` for the plain tool.
@@ -1973,7 +1985,7 @@ both approval arguments:
    budget (independent of `submit_timeout_seconds`), the library verifies
    mainnet endpoint identity, runs shared operational readiness, unsigned
    simulation, the oracle height/witness check, later shared operational
-   readiness, and a pre-mint `getLatestLedger` headroom check. Protected/mainnet
+   readiness, and a pre-mint `getLatestLedger` headroom check. Mainnet
    payments require at least 6 ledgers of headroom, counted from the highest
    of that read, both readiness ledgers, and the unsigned simulation's ledger (5
    ledgers refuses with `Margin` -> `network.mainnet_authorization_refused`; 6
@@ -2005,7 +2017,7 @@ both approval arguments:
     field before child consumption (cleaning up the unconsumed child on expiry
     while retaining exposed obligations) and again at final handoff after child
     and pending-approval consumption (retaining consumed records on expiry).
-14. The payload is released.
+14. Record `payload_released` before handing out the payload. A failed write returns its error code and the ledger warning without a payment signature.
 
 The signing call verifies any approval and checks primary endpoint readiness
 before the SEP-10 identity exchange. The authenticated tool completes SEP-10

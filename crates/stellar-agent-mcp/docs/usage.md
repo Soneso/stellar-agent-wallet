@@ -85,9 +85,9 @@ action reads, as does commit before consuming its nonce.
 In builds without `mainnet-write`, the four classic prepares, their commits, and
 both x402 payment tools refuse a mainnet profile at entry with
 `network.mainnet_write_forbidden`, before endpoint requests, key access, or
-state writes. Protected testnet writes remain latched with
-`profile.protected_writes_unavailable`.
-On standard testnet and in builds with `mainnet-write`, each classic prepare,
+state writes. Protected testnet writes currently refuse with `profile.protected_writes_unavailable`.
+Behind the write latch, only `stellar_x402_create_payment` uses the retained mainnet payment flow on protected testnet in either build. `stellar_x402_authenticated_payment` still selects its flow by chain.
+On standard testnet and on mainnet with `mainnet-write`, each classic prepare,
 each classic commit (both supplied-envelope and canonical routes), and both x402
 payment tools run the shared operational readiness check (healthy status and
 latest ledger closed within 60 seconds of the host clock) before operating reads,
@@ -582,7 +582,9 @@ On a mainnet profile no second endpoint confirms a refusal at the send, so the c
 
 No recovery path sends a transaction again.
 
-`submission.record_unavailable` is different: the wallet could not write the record, so nothing was sent. The condition is local: an unwritable receipt store, an unreadable spending-window file, an audit log that cannot be appended, or a pending audit row the audit log's tip anchor does not cover, whose message carries `audit.tip_anchor_unavailable`. The submission is safe to retry once it is fixed.
+For transaction submissions, `submission.record_unavailable` means the wallet could not write the pre-send record. The wallet did not submit the transaction. Fix the local problem before retrying. The receipt store may be unwritable, the spending-window file unreadable, or the audit log unable to accept a new row. If the tip anchor does not cover the pending audit row, the message includes `audit.tip_anchor_unavailable`.
+
+For `stellar_x402_create_payment` and `stellar_x402_authenticated_payment`, the same code with `payment withheld while recording release` means the signed re-simulation already reached the RPC. The wallet could not confirm release and returned no payment signature. Check settlement before paying again. A new `business_id` can pay twice while the authorization remains valid through the ledger named in the error.
 
 Every submitting tool reports these codes, `stellar_dex_trade`, the two vault tools and `stellar_sep43_sign_and_submit_transaction` included. The SEP-43 tool keeps its own `status: "pending"` response shape for a timeout and records the submission the same way, so `stellar_transaction_status` reconciles it too.
 

@@ -328,7 +328,6 @@ impl WalletServer {
     /// Reuses or opens the durable approval for an x402 operation.
     /// `subject` comes from the request, including its protocol and home domain;
     /// the operation's intent digest cannot reconstruct it.
-    #[cfg(feature = "mainnet-write")]
     pub(super) fn x402_pending_approval<W: InboxWrite<Error = WalletError>>(
         &self,
         handle: Option<&OperationHandle>,
@@ -911,7 +910,7 @@ impl WalletServer {
     ///
     /// The check runs only for a call on the profile's own chain, so a call
     /// naming another chain keeps the gate's chain refusal. A protected call
-    /// requires an id; every other chain validates a supplied one.
+    /// requires an id. A standard call validates a supplied one.
     ///
     /// # Errors
     ///
@@ -927,26 +926,6 @@ impl WalletServer {
         }
         operation_entry::entry_business_id(self.security_profile(), raw)
             .map_err(|error| refusal(&error))
-    }
-
-    /// The business id a value tool echoes off mainnet, validated as
-    /// [`Self::entry_business_id`] validates it. A mainnet call gives `None`
-    /// here: its record lookup checks the id, after every refusal a call
-    /// without one gives.
-    ///
-    /// # Errors
-    ///
-    /// `validation.business_id_invalid` for a malformed id off mainnet, as a
-    /// tool result.
-    pub(super) fn echoed_business_id(
-        &self,
-        chain_id: &str,
-        raw: Option<&str>,
-    ) -> Result<Option<BusinessId>, CallToolResult> {
-        if self.context.chain_id.is_mainnet() {
-            return Ok(None);
-        }
-        self.entry_business_id(chain_id, raw)
     }
 
     /// Runs `step` with an operation recorder over the server's window and
@@ -1458,8 +1437,8 @@ impl WalletServer {
     }
 
     /// Opens the x402 record of a payment under its business id, with the
-    /// intent digest the x402 crate computes; `None` off mainnet, where no
-    /// record exists.
+    /// intent digest the x402 crate computes. Both protected callers have
+    /// already checked the chain.
     ///
     /// # Errors
     ///
@@ -1467,20 +1446,15 @@ impl WalletServer {
     /// refusal, the replay of a retained operation, or
     /// `operation.business_id_conflict` for an id bound to another intent.
     /// It is also `operation.capacity` or a refusal of the store.
-    #[cfg(feature = "mainnet-write")]
     pub(super) fn x402_entry(
         &self,
-        chain_id: &str,
         raw: Option<&str>,
         tool: OperationTool,
         kind: OperationKind,
         intent_digest: [u8; 32],
         intent: stellar_agent_network::policy_state::X402Intent,
-    ) -> Result<Option<OperationHandle>, CallToolResult> {
-        let business_id = self.entry_business_id(chain_id, raw)?;
-        let Some(id) = business_id.filter(|_| self.context.chain_id.is_mainnet()) else {
-            return Ok(None);
-        };
+    ) -> Result<OperationHandle, CallToolResult> {
+        let id = BusinessId::parse(raw.unwrap_or_default()).map_err(|error| refusal(&error))?;
         let request = stellar_agent_network::policy_state::OpenRequest {
             business_id: Some(id),
             tool,
@@ -1500,7 +1474,7 @@ impl WalletServer {
         })?;
         use stellar_agent_network::policy_state::OpenOutcome;
         match outcome {
-            OpenOutcome::New(handle) | OpenOutcome::Resumable(handle) => Ok(Some(handle)),
+            OpenOutcome::New(handle) | OpenOutcome::Resumable(handle) => Ok(handle),
             OpenOutcome::Replay(view) => Err(replay_result(&view)),
             OpenOutcome::Conflict => Err(refusal(&operation_entry::operation_refusal(
                 stellar_agent_network::policy_state::WindowStoreError::BusinessIdConflict,
@@ -1513,19 +1487,17 @@ impl WalletServer {
 ///
 /// The attempt is committed as `Sending` after the mint and before the
 /// signature, and its exposure after the intent consumption and before the
-/// signed re-simulation. A returned payload ends it as `PayloadReleased`; a
-/// failure ends it as `SentOutcomeUnknown` after the exposure and as
-/// `NotSent` before it.
-#[cfg(feature = "mainnet-write")]
+/// signed re-simulation. Release requires a confirmed `PayloadReleased` write.
+/// On failure the wallet tries to record `SentOutcomeUnknown` after exposure
+/// and `NotSent` before it.
 pub(super) struct X402Steps<'s> {
     server: &'s WalletServer,
-    handle: Option<OperationHandle>,
+    handle: OperationHandle,
     attempt: std::sync::Mutex<Option<stellar_agent_network::OperationAttempt>>,
     exposed: std::sync::atomic::AtomicBool,
     refusal: std::sync::Mutex<Option<WalletError>>,
 }
 
-#[cfg(feature = "mainnet-write")]
 impl std::fmt::Debug for X402Steps<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("X402Steps")
@@ -1534,11 +1506,9 @@ impl std::fmt::Debug for X402Steps<'_> {
     }
 }
 
-#[cfg(feature = "mainnet-write")]
 impl<'s> X402Steps<'s> {
-    /// The steps of a payment under `handle`; without a record every step
-    /// does nothing.
-    pub(super) fn new(server: &'s WalletServer, handle: Option<OperationHandle>) -> Self {
+    /// The steps of a payment under `handle`.
+    pub(super) fn new(server: &'s WalletServer, handle: OperationHandle) -> Self {
         Self {
             server,
             handle,
@@ -1549,8 +1519,8 @@ impl<'s> X402Steps<'s> {
     }
 
     /// The link the intent authorization's mint carries.
-    pub(super) fn link(&self) -> Option<stellar_agent_network::policy_state::OperationLink> {
-        self.handle.as_ref().map(operation_entry::next_attempt_link)
+    pub(super) fn link(&self) -> stellar_agent_network::policy_state::OperationLink {
+        operation_entry::next_attempt_link(&self.handle)
     }
 
     fn attempt(&self) -> Option<stellar_agent_network::OperationAttempt> {
@@ -1579,9 +1549,7 @@ impl<'s> X402Steps<'s> {
     ) -> Result<Option<stellar_agent_network::OperationAttempt>, stellar_agent_x402::X402Error>
     {
         use stellar_agent_network::policy_state::{AttemptAuthorization, AttemptRequest};
-        let Some(handle) = &self.handle else {
-            return Ok(None);
-        };
+        let handle = &self.handle;
         let started = self
             .server
             .operation_step(|recorder| {
@@ -1641,27 +1609,37 @@ impl<'s> X402Steps<'s> {
     }
 
     /// The refusal a step kept, as the call's result.
-    pub(super) fn refusal_result(&self) -> Option<CallToolResult> {
-        self.refusal
+    pub(super) fn refusal_result(&self, ledger: Option<u32>) -> Option<CallToolResult> {
+        use super::common::{envelope_error_result, redacted_wallet_error_envelope};
+        let error = self
+            .refusal
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .map(|error| refusal(&error))
+            .take()?;
+        let mut envelope = redacted_wallet_error_envelope(&error);
+        if let Some(detail) = &mut envelope.error {
+            detail
+                .message
+                .push_str(&super::x402_create_payment::transmitted_authorization(
+                    ledger,
+                ));
+        }
+        Some(envelope_error_result(&envelope))
     }
 
-    /// Ends the attempt as `PayloadReleased` once the payload is returned.
-    pub(super) fn released(&self) {
+    /// Ends the attempt as `PayloadReleased` before returning the payload.
+    pub(super) fn released(&self) -> Result<(), WalletError> {
         self.end(
             stellar_agent_network::policy_state::OperationState::PayloadReleased,
             None,
-        );
+        )
     }
 
     /// Ends the attempt as `SentOutcomeUnknown` when the built payload is
     /// withheld: a built payload follows the committed exposure, and the
     /// signed entries already reached the endpoint in the re-simulation.
     pub(super) fn withheld(&self) {
-        self.end(
+        let _ = self.end(
             stellar_agent_network::policy_state::OperationState::SentOutcomeUnknown,
             None,
         );
@@ -1673,16 +1651,20 @@ impl<'s> X402Steps<'s> {
     pub(super) fn failed(&self, code: &str) {
         use stellar_agent_network::policy_state::OperationState;
         if self.exposed.load(std::sync::atomic::Ordering::SeqCst) {
-            self.end(OperationState::SentOutcomeUnknown, None);
+            let _ = self.end(OperationState::SentOutcomeUnknown, None);
         } else {
-            self.end(OperationState::NotSent, Some(code));
+            let _ = self.end(OperationState::NotSent, Some(code));
         }
     }
 
-    fn end(&self, to: stellar_agent_network::policy_state::OperationState, code: Option<&str>) {
+    fn end(
+        &self,
+        to: stellar_agent_network::policy_state::OperationState,
+        code: Option<&str>,
+    ) -> Result<(), WalletError> {
         use stellar_agent_network::policy_state::{OperationResult, TransitionEvidence};
         let Some(attempt) = self.attempt() else {
-            return;
+            return Ok(());
         };
         let evidence = TransitionEvidence {
             result: code.map(|code| OperationResult {
@@ -1692,24 +1674,25 @@ impl<'s> X402Steps<'s> {
             send_never_started: code.is_some(),
             ..TransitionEvidence::default()
         };
-        let ended = self.server.operation_step(|recorder| {
-            recorder
-                .transition(
-                    attempt.operation_id,
-                    Some(attempt.attempt_index),
-                    to,
-                    &evidence,
-                )
-                .map_err(operation_entry::operation_refusal)
-        });
-        if let Err(error) = ended {
-            tracing::warn!(
-                state = to.wire_name(),
-                code = error.code(),
-                "operation record: the x402 attempt's end was not recorded; it stays sending \
-                 until recovery reads it"
-            );
-        }
+        self.server
+            .operation_step(|recorder| {
+                recorder
+                    .transition(
+                        attempt.operation_id,
+                        Some(attempt.attempt_index),
+                        to,
+                        &evidence,
+                    )
+                    .map_err(operation_entry::operation_refusal)
+            })
+            .map(|_| ())
+            .inspect_err(|error| {
+                tracing::warn!(
+                    state = to.wire_name(),
+                    code = error.code(),
+                    "operation record: the x402 attempt's end could not be confirmed"
+                );
+            })
     }
 }
 
@@ -2097,19 +2080,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(path).unwrap(), "invalid inbox");
     }
 
-    fn retained_winner_adapter(kind: ApprovedKind, competing: bool) {
-        retained_winner_adapter_with::<StorageX402>(kind, competing);
-    }
-
-    trait X402Adapter {
-        fn run(
-            server: &WalletServer,
-            handle: &OperationHandle,
-            subject: [u8; 32],
-            staged: impl InboxWrite<Error = WalletError>,
-        ) -> Result<PendingApproval, WalletError>;
-    }
-
     #[derive(Debug)]
     enum AdapterError {
         Classic(crate::tools::common::ToolError),
@@ -2140,50 +2110,8 @@ mod tests {
         }
     }
 
-    struct StorageX402;
-    impl X402Adapter for StorageX402 {
-        fn run(
-            server: &WalletServer,
-            handle: &OperationHandle,
-            subject: [u8; 32],
-            staged: impl InboxWrite<Error = WalletError>,
-        ) -> Result<PendingApproval, WalletError> {
-            // Exercise the storage path in both builds.
-            let now = stellar_agent_network::clock::now_ms().unwrap();
-            server
-                .start_approval(
-                    Some(handle),
-                    ApprovedKind::X402Payment,
-                    Some(subject),
-                    PolicyDecision::RequireApproval,
-                    Unlinked::Replace,
-                    now,
-                    |inbox, handle| {
-                        server
-                            .linked_winner(
-                                inbox,
-                                handle,
-                                ApprovedKind::X402Payment,
-                                Some(subject),
-                                None,
-                                now,
-                            )
-                            .and_then(|entry| entry.map_err(|error| record_error(&error)))
-                            .map(Ok)
-                    },
-                    staged,
-                )
-                .map_err(|error| match error {
-                    ProducerError::Inbox(error) | ProducerError::Candidate(error) => {
-                        record_error(&error)
-                    }
-                    ProducerError::Durable(error) => error,
-                })?
-        }
-    }
-
     #[allow(clippy::panic, reason = "test assertions")]
-    fn retained_winner_adapter_with<A: X402Adapter>(kind: ApprovedKind, competing: bool) {
+    fn retained_winner_adapter(kind: ApprovedKind, competing: bool) {
         use stellar_agent_core::approval::{
             AttestationBinding, mainnet_consent_subject, mainnet_fixtures::MainnetConsentFixture,
         };
@@ -2334,18 +2262,19 @@ mod tests {
                     Ok::<_, ApprovalError>(value)
                 };
                 if kind == ApprovedKind::X402Payment {
-                    A::run(
-                        &server,
-                        &handle,
-                        subject,
-                        Staged {
-                            build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
-                                Ok(build())
+                    server
+                        .x402_pending_approval(
+                            Some(&handle),
+                            subject,
+                            PolicyDecision::RequireApproval,
+                            |_| Staged {
+                                build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
+                                    Ok(build())
+                                },
+                                insert: |value| insert(value).map_err(|e| record_error(&e)),
                             },
-                            insert: |value| insert(value).map_err(|e| record_error(&e)),
-                        },
-                    )
-                    .map_err(AdapterError::Wallet)
+                        )
+                        .map_err(AdapterError::Wallet)
                 } else if kind == ApprovedKind::Payment {
                     let result = server.payment_pending_approval(
                         Some(&handle),
@@ -2545,6 +2474,7 @@ mod tests {
     #[serial_test::serial]
     fn competing_winner_validates_before_return() {
         retained_winner_adapter(ApprovedKind::Payment, true);
+        retained_winner_adapter(ApprovedKind::X402Payment, true);
     }
 
     #[cfg(feature = "mainnet-write")]
@@ -3267,7 +3197,6 @@ mod tests {
                 .unwrap();
             let handle = server
                 .x402_entry(
-                    "stellar:mainnet",
                     Some("exact-x402-subject"),
                     if authenticated {
                         OperationTool::X402AuthenticatedPayment
@@ -3288,7 +3217,6 @@ mod tests {
                         amount: requirements.amount,
                     },
                 )
-                .unwrap()
                 .unwrap();
             let domain = authenticated.then(|| "merchant.example".to_owned());
             let make = |domain| {

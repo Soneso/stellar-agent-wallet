@@ -449,7 +449,7 @@ integer within the `u32` range. A call is denied with
 `policy.deny.rate_limit_exceeded` when the window already holds `max_calls`
 counted calls.
 A submission counts when the wallet reserves it immediately before the send.
-A testnet x402 or MPP payment counts when the wallet records its authorization,
+A standard testnet x402 or MPP payment counts when the wallet records its authorization,
 before it signs. A mainnet x402 intent reserves headroom when it is minted and
 records the debit when it is consumed.
 The policy gate only reads the count, so simulations and read-only calls do not
@@ -458,8 +458,8 @@ A call refused before its submission is reserved or its authorization is
 recorded does not count either.
 A recorded x402 or MPP authorization stays counted when a later step fails,
 such as signing or delivering the credential.
-For testnet x402 that includes a refused endpoint identity check. On mainnet
-the endpoint identity check runs before the intent is minted.
+On standard testnet, a later endpoint identity refusal keeps the admitted spend.
+Both mainnet x402 tools check endpoint identity before minting the intent.
 A sent submission keeps counting after an endpoint report alone, including a failure on chain or a refusal at the send.
 Windowed value caps, unlisted budgets, and call limits account for submissions as follows:
 

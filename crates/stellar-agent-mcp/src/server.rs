@@ -1882,7 +1882,7 @@ impl WriteContext {
     }
 }
 
-/// Concrete execution still takes the mainnet specialization.
+/// Admission evidence tied to the selected write context.
 pub(crate) struct MainnetWriteGuard<'a, T = stellar_agent_network::MainnetWriteContext> {
     pub(crate) context: &'a T,
     profile: &'a Profile,
@@ -1981,6 +1981,7 @@ impl WalletServer {
         self.settlement_allowed()
     }
 
+    #[cfg(test)]
     pub(crate) fn mainnet_write_admission(
         &self,
         surface: stellar_agent_network::mainnet::MainnetConsumer,
@@ -3500,7 +3501,9 @@ pub(crate) mod tests {
                 count_rpc.then(|| stellar_agent_test_support::ConnectionCounter::start().unwrap());
             let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
-            let account = stellar_strkey::ed25519::PublicKey([21; 32]).to_string();
+            let signer = SigningKey::from_bytes(&[21; 32]);
+            let public = signer.verifying_key().to_bytes();
+            let account = stellar_strkey::ed25519::PublicKey(public).to_string();
             let mut profile = if mainnet {
                 Profile::builder_mainnet_named(
                     "operator",
@@ -3564,7 +3567,7 @@ pub(crate) mod tests {
             );
             let record =
                 stellar_agent_core::profile::signer_identity::SignerIdentityRecord::signed_for_test(
-                    [21; 32], "operator", &profile, &key,
+                    public, "operator", &profile, &key,
                 );
             if identity_written {
                 keyring_core::Entry::new(&identity.service, &identity.account)
@@ -3589,6 +3592,26 @@ pub(crate) mod tests {
                 body = document.to_string();
             }
             body.push_str(&format!("\n[[rules]]\nmatch = {{ chain = \"{chain}\", tool = \"stellar_sep43_get_network\" }}\ncriteria = []\ndecision = \"allow\"\n"));
+            let rpc = if !mainnet && enabled && identity_written && !count_rpc {
+                let rule = body
+                    .split_once("[[rules]]")
+                    .unwrap()
+                    .1
+                    .split_once("decision =")
+                    .unwrap()
+                    .0
+                    .replace("stellar_pay", "stellar_x402_create_payment")
+                    .replace(
+                        "criteria = [",
+                        r#"criteria = [
+    { kind = "minimum_reserve", margin_stroops = 1 },
+    { kind = "approval_above", asset = "native", max_stroops = "10" },"#,
+                    );
+                body.push_str(&format!("\n[[rules]]{rule}decision = \"allow\"\n"));
+                Some(wiremock::MockServer::start().await)
+            } else {
+                None
+            };
             let install = |body: &str| {
                 let signature = stellar_agent_core::policy::v1::signature::sign(
                     &stellar_agent_core::policy::v1::signature::digest(
@@ -3619,8 +3642,11 @@ pub(crate) mod tests {
                     .set_password("installation-nonce")
                     .unwrap();
             }
-            let server = if let Some(counter) = &counter {
-                let endpoint = counter.https_uri();
+            let endpoint = counter
+                .as_ref()
+                .map(|counter| counter.https_uri())
+                .or_else(|| rpc.as_ref().map(wiremock::MockServer::uri));
+            let server = if let Some(endpoint) = endpoint {
                 WalletServer::new_with_selection_and_routes_for_test(
                     profile.clone(),
                     ProfileNameSource::Flag,
@@ -3724,7 +3750,10 @@ pub(crate) mod tests {
                 for (tool, args) in startup_write_cases(chain) {
                     if matches!(
                         tool,
-                        "stellar_pay" | "stellar_pay_commit" | "stellar_toolset_invoke"
+                        "stellar_pay"
+                            | "stellar_pay_commit"
+                            | "stellar_toolset_invoke"
+                            | "stellar_x402_create_payment"
                     ) {
                         let refusal = call_direct(&server, tool, args).await;
                         assert_eq!(
@@ -3738,6 +3767,157 @@ pub(crate) mod tests {
                     .unwrap()
                     .set_password("installation-nonce")
                     .unwrap();
+                if let Some(rpc) = &rpc {
+                    use crate::tools::x402_create_payment::approval_tests::{mount_rpc, value};
+                    let simulations = mount_rpc(rpc, &account).await;
+                    let coord = &profile.mcp_signer_default;
+                    keyring_core::Entry::new(&coord.service, &coord.account)
+                        .unwrap()
+                        .set_password(
+                            &stellar_strkey::ed25519::PrivateKey(signer.to_bytes())
+                                .as_unredacted()
+                                .to_string(),
+                        )
+                        .unwrap();
+                    for key in [
+                        &profile.policy_window_state_key_id,
+                        &profile.audit_log_hash_chain_key_id,
+                        &profile.attestation_key_id,
+                    ] {
+                        stellar_agent_network::keyring::rotate_keyring_secret_32(
+                            &key.service,
+                            &key.account,
+                        )
+                        .unwrap();
+                    }
+                    let (tool, mut args) = startup_write_cases(chain)
+                        .into_iter()
+                        .find(|(name, _)| *name == "stellar_x402_create_payment")
+                        .unwrap();
+                    let mut terms: Value =
+                        serde_json::from_str(args["payment_required"].as_str().unwrap()).unwrap();
+                    terms["amount"] = "10".into();
+                    terms["asset"] = stellar_agent_core::asset_id::CanonicalAsset::Native
+                        .sac_contract_id(&profile.network_passphrase)
+                        .unwrap()
+                        .into();
+                    terms["payTo"] =
+                        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".into();
+                    args["payment_required"] = terms.to_string().into();
+                    for missing in [true, false] {
+                        let mut invalid = server.clone();
+                        let reason = if missing {
+                            invalid.write_context = None;
+                            "protected writes require the enabled profile context"
+                        } else {
+                            invalid.context.chain_id =
+                                stellar_agent_core::profile::caip2::Caip2::Mainnet;
+                            "protected writes require matching policy and profile"
+                        };
+                        let refusal = value(&call_direct(&invalid, tool, args.clone()).await);
+                        assert_eq!(refusal["error"]["code"], "network.mainnet_write_forbidden");
+                        assert_eq!(
+                            refusal["error"]["message"],
+                            format!("network.mainnet_write_forbidden: {reason}")
+                        );
+                    }
+                    assert!(rpc.received_requests().await.unwrap().is_empty());
+                    let mut incomplete = args.clone();
+                    incomplete["business_id"] = Value::Null;
+                    let missing = value(&call_direct(&server, tool, incomplete).await);
+                    assert_eq!(missing["error"]["code"], "validation.business_id_required");
+                    let paid = value(&call_direct(&server, tool, args.clone()).await);
+                    assert!(paid["data"]["paymentSignature"].is_string(), "{paid}");
+                    let replay = value(&call_direct(&server, tool, args.clone()).await);
+                    assert_eq!(
+                        replay["data"]["operation"]["state"], "payload_released",
+                        "{replay}"
+                    );
+                    assert!(replay["data"].get("paymentSignature").is_none());
+                    let authorized = || {
+                        use stellar_agent_core::audit_log::{
+                            EventKind, test_helpers::verified_audit_entries_from_path,
+                        };
+                        verified_audit_entries_from_path(&profile.audit_log_path)
+                            .iter()
+                            .filter(|row| {
+                                matches!(
+                                    row.event_kind,
+                                    EventKind::X402PaymentAuthorized {
+                                        policy_sequence: Some(7),
+                                        ..
+                                    }
+                                )
+                            })
+                            .count()
+                    };
+                    assert_eq!(authorized(), 1);
+                    terms["amount"] = "11".into();
+                    args["payment_required"] = terms.to_string().into();
+                    let conflict = value(&call_direct(&server, tool, args.clone()).await);
+                    assert_eq!(conflict["error"]["code"], "operation.business_id_conflict");
+                    use crate::tools::x402_create_payment::approval_tests::{
+                        RECORD_FAILURES, check_record_fault,
+                    };
+                    use stellar_agent_network::policy_state::{ApprovalState, ApprovalStatus};
+                    for (n, fault) in std::iter::once(None)
+                        .chain(RECORD_FAILURES.map(Some))
+                        .enumerate()
+                    {
+                        let id = format!("approved-payment-{n}");
+                        let mut args = args.clone();
+                        args["business_id"] = id.clone().into();
+                        terms["amount"] = (11 + n).to_string().into();
+                        args["payment_required"] = terms.to_string().into();
+                        let pending = value(&call_direct(&server, tool, args.clone()).await);
+                        let nonce = pending["data"]["approval"]["approval_nonce"].as_str();
+                        assert!(nonce.is_some(), "{pending}");
+                        let nonce = nonce.unwrap();
+                        if fault.is_none() {
+                            let retry = value(&call_direct(&server, tool, args.clone()).await);
+                            assert_eq!(
+                                retry["data"]["approval"]["approval_nonce"], nonce,
+                                "{retry}"
+                            );
+                            assert_eq!(simulations.load(std::sync::atomic::Ordering::SeqCst), 2);
+                        }
+                        let entry = stellar_agent_core::approval::PendingApprovalStore::open(
+                            server.resolve_approval_dir().unwrap().join("operator.toml"),
+                        )
+                        .unwrap()
+                        .get(nonce)
+                        .unwrap()
+                        .clone();
+                        args["approval_nonce"] = nonce.into();
+                        args["approval_attestation"] = crate::tools::common::tests::attest_with(
+                            &server, &entry, "operator", chain, true,
+                        )
+                        .into();
+                        let payment =
+                            async { value(&call_direct(&server, tool, args.clone()).await) };
+                        if let Some(expected) = fault {
+                            check_record_fault(&server, &id, expected, payment).await;
+                        } else {
+                            let paid = payment.await;
+                            assert!(paid["data"]["paymentSignature"].is_string(), "{paid}");
+                            let replay = value(&call_direct(&server, tool, args).await);
+                            assert_eq!(
+                                replay["data"]["operation"]["state"], "payload_released",
+                                "{replay}"
+                            );
+                        }
+                        assert_eq!(authorized(), n + 2);
+                        assert_eq!(
+                            ApprovalStatus::new(&server.window_store, server.security_profile())
+                                .find_by_nonce(nonce)
+                                .unwrap()
+                                .unwrap()
+                                .record
+                                .state,
+                            ApprovalState::Consumed
+                        );
+                    }
+                }
                 let mut overlay = profile.clone();
                 overlay.secondary_rpc_url = Some("https://override.example.invalid".into());
                 assert!(

@@ -27,11 +27,11 @@ use stellar_agent_test_support::signed_envelope::{
     MAINNET_PASSPHRASE, envelope_hash, transaction_hash_hex,
 };
 
-use super::common::tests::fresh_business_id;
 use super::common::tests::mainnet::{
     ClassicRun, Fixture, Tool, X402Run, authorizations, fixture_entries, ledger, mount_rpc,
     observe, put, stored_approval, wire, x402_args,
 };
+use super::common::tests::{fresh_business_id, window_state};
 use super::x402_authenticated_mainnet_tests::{HOME, Run as AuthenticatedRun, signings};
 
 /// The operation records of the fixture's window file.
@@ -810,12 +810,6 @@ async fn begin_attempt_commits_sending_before_the_signature() {
     }
 }
 
-/// The window state at `path`, as the fixture's store wrote it.
-fn window_state(path: &std::path::Path) -> Option<Value> {
-    let bytes = std::fs::read(path).ok()?;
-    Some(serde_json::from_slice(&bytes[32..]).unwrap())
-}
-
 /// The first attempt of the record under `business_id` in `state`, and
 /// the authorization that attempt links, when both exist.
 fn attempt_and_intent(state: &Value, business_id: &str) -> Option<(Value, Value)> {
@@ -992,6 +986,28 @@ async fn x402_exposure_commits_after_consumption_before_signed_simulation() {
 #[serial_test::serial(keyring)]
 #[serial_test::serial]
 async fn x402_payload_and_error_outcomes() {
+    use super::x402_create_payment::approval_tests::{RECORD_FAILURES, check_record_fault};
+    for expected in RECORD_FAILURES {
+        let id = fresh_business_id();
+        let (run, approval) = x402_run_under(&id).await;
+        check_record_fault(
+            &run.f.server,
+            &id,
+            expected,
+            x402_pay_under(&run, &approval, &id),
+        )
+        .await;
+        if expected == stellar_agent_network::policy_state::OperationState::NotSent {
+            assert!(record(&run.f, &id)["attempts"][0].get("exposure").is_none());
+            assert!(run.control.state_at_signed_simulation().is_empty());
+        }
+        drop(run);
+        let run = AuthenticatedRun::new().await;
+        let approval = run.prepare().await;
+        let args = run.args(HOME, Some((&approval.0, &approval.1)));
+        let id = args.business_id.clone().unwrap();
+        check_record_fault(&run.f.server, &id, expected, run.call(args)).await;
+    }
     let id = fresh_business_id();
     let (run, approval) = x402_run_under(&id).await;
     let paid = x402_pay_under(&run, &approval, &id).await;

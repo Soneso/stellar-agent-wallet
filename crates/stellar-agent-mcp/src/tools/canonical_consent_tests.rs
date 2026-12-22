@@ -701,39 +701,6 @@ fn authenticated_x402_uses_captured_insertion_time() {
     }
 }
 
-struct PublicX402;
-impl X402Adapter for PublicX402 {
-    fn run(
-        server: &WalletServer,
-        handle: &OperationHandle,
-        subject: [u8; 32],
-        staged: impl InboxWrite<Error = WalletError>,
-    ) -> Result<PendingApproval, WalletError> {
-        server.x402_pending_approval(
-            Some(handle),
-            subject,
-            PolicyDecision::RequireApproval,
-            |_now| staged,
-        )
-    }
-}
-
-#[test]
-#[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
-#[serial_test::serial]
-fn public_x402_adapter_validates_fresh_and_existing() {
-    retained_winner_adapter_with::<PublicX402>(ApprovedKind::X402Payment, false);
-}
-
-#[test]
-#[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
-#[serial_test::serial]
-fn public_x402_adapter_validates_competing_winner() {
-    retained_winner_adapter_with::<PublicX402>(ApprovedKind::X402Payment, true);
-}
-
 #[test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial]

@@ -3266,7 +3266,8 @@ pub(crate) mod tests {
                 );
             }
 
-            let x402 = x402_exposed(&mut rig.fx, 2, OperationState::SentOutcomeUnknown);
+            let x402 = x402_exposed(&mut rig.fx, 2, OperationState::Sending);
+            let next = x402_exposed(&mut rig.fx, 5, OperationState::SentOutcomeUnknown);
             let timed = terminal_classic(&mut rig.fx, 3, CLOSE);
             let before = rig.window_bytes();
             let (pass, edges) = dispatch_on(&rig, &idle).await;
@@ -3282,7 +3283,7 @@ pub(crate) mod tests {
             assert_eq!(rig.window_bytes(), before, "a candidate is no proof");
             assert_eq!(
                 owed(&rig),
-                sorted(vec![untimed.id(), x402.id(), timed.id()])
+                sorted(vec![untimed.id(), x402.id(), next.id(), timed.id()])
             );
 
             unknown_due(&mut rig.fx, 4);
@@ -3293,7 +3294,14 @@ pub(crate) mod tests {
                 assert_eq!(count(server, "getHealth").await, 1);
                 assert_eq!(count(server, "getTransaction").await, 1);
             }
-            assert_eq!(edges, vec![(x402.id(), OperationState::Expired)]);
+            assert_eq!(
+                edges,
+                vec![
+                    (x402.id(), OperationState::SentOutcomeUnknown),
+                    (x402.id(), OperationState::Expired),
+                    (next.id(), OperationState::Expired)
+                ]
+            );
             assert_eq!(owed(&rig), vec![untimed.id()]);
         }
 

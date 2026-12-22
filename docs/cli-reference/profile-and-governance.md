@@ -1565,7 +1565,7 @@ Other codes include `approval.writer_locked`, `approval.store_open_failed`, `app
 `approval.origin_signed_remote`: The owner-signed policy serves protected consent at its approval origin; approve there.
 `approval.gc_failed` reports a collection failure from `approve gc`.
 `approval.operator_credential_revoked` reports a remote approval whose operator credential is missing from the profile's `allowed_credentials` list or from the operator-credential store; `approval.remote_authorization_unavailable` reports that the profile's remote-approval authorization or the operator-credential store could not be read, or that the profile does not enable remote approval for that chain.
-`approval.spent_record_unavailable`: The protected spent record is shared by rule approvals, testnet x402, and SEP-43 sign-only. Its cap is 16 markers. An x402 or SEP-43 spend needs one free marker and a rule approval needs two. An unreadable, unwritable or malformed record, or one without those free markers, refuses before releasing a signature or installing a rule. A matching protected nonce marker reports `policy.approval_consumed` on both rule-commit routes and toolset invoke, even while another commit holds the spent-record or pending-store lock. Without that evidence, an unavailable lock reports `approval.spent_record_unavailable`.
+`approval.spent_record_unavailable`: The protected spent record is shared by rule approvals, standard testnet x402, and SEP-43 sign-only. Its cap is 16 markers. An x402 or SEP-43 spend needs one free marker and a rule approval needs two. An unreadable, unwritable or malformed record, or one without those free markers, refuses before releasing a signature or installing a rule. A matching protected nonce marker reports `policy.approval_consumed` on both rule-commit routes and toolset invoke, even while another commit holds the spent-record or pending-store lock. Without that evidence, an unavailable lock reports `approval.spent_record_unavailable`.
 `approval.entry_inconsistent` reports a legacy payment, claim, or trustline request whose stored digest is not the digest of its stored envelope, or whose envelope does not decode; a rule proposal whose stored digest is not the digest of what it shows; and an MPP charge request whose shown terms do not match what it would authorize.
 Authentication, validation, and audit failures on approval paths carry their own codes.
 A nonce the store does not hold gets a different answer on each path:
@@ -1777,8 +1777,8 @@ JSON uses `summary.kind: "trustline"` with the full holder and issuer.
 Its `limit_stroops` is a decimal string, or `null` for unlimited.
 
 For a consumed x402 approval, the tombstone's `tx_hash` holds the payment digest.
-It is not a chain transaction hash. Mainnet hashes the final envelope's base64 text.
-Testnet hashes the signed authorization entries' XDR vector. JSON reports it redacted in `summary.tx_hash_redacted`.
+It is not a chain transaction hash. Mainnet payments hash the final envelope's base64 text.
+Standard testnet hashes the signed authorization entries' XDR vector. JSON reports it redacted in `summary.tx_hash_redacted`.
 Its table row reads
 `spent (X402Payment), payment digest <redacted digest>, outcome <outcome>`.
 
@@ -2331,18 +2331,19 @@ Key rotation backs this loop. After `rotate-attestation-key`, attestations minte
 
 ## x402 owner approval
 
+These approval steps apply to mainnet and standard testnet.
 Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.
-On testnet, a clock reading before approval creation refuses the approval without consuming it.
+On standard testnet, a clock reading before approval creation refuses the approval without consuming it.
 
 When the policy requires approval, the x402 tools queue the payment and return
 `data.approval`. The owner approves with `stellar-agent approve`.
 Repeat with `approval_nonce` and `approval_attestation` to pay once.
-On mainnet each x402 payment call also needs `business_id`.
-Queueing signs nothing, reads no key, and runs no SEP-10.
+Each mainnet x402 payment call also needs `business_id`.
+Queueing signs nothing, reads no signing seed, and runs no SEP-10.
 On mainnet, Allow without proof pays in one call; a supplied proof must verify.
 
 The CLI labels spent x402 approvals with `payment digest`.
 On mainnet, this hashes the final envelope's base64 text.
-On testnet, this hashes the XDR vector of signed authorization entries.
-Testnet spends approval inside the transmit gate before its authorized audit row and signed RPC request.
-Mainnet retains consumption in authorization state after releasing the consent payload.
+On standard testnet, this hashes the XDR vector of signed authorization entries.
+Standard testnet spends approval inside the transmit gate before its authorized audit row and signed RPC request.
+Mainnet payments retain consumption in authorization state after releasing the consent payload.

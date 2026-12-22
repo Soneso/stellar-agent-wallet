@@ -1085,11 +1085,11 @@ change = "operation-state notifications on MCP"
 
 [[delivery]]
 key = "x402-testnet-no-payer-view"
-change = "on testnet and in a build without mainnet writes, the x402 tools pass no account view, so a minimum_reserve rule refuses with policy.engine_required before sizing; on mainnet the payer read sizes the call, and the claim's mainnet-write scope names its tests"
+change = "stellar_x402_create_payment on standard testnet and stellar_x402_authenticated_payment off mainnet pass no account view, so a minimum_reserve rule refuses with policy.engine_required before sizing; on mainnet the payer read sizes the call, and the claim's mainnet-write scope names its tests"
 
 [[delivery]]
 key = "testnet-floor-no-account-view"
-change = "classic paths read observed source accounts in both builds, but these cells still require executed surface evidence for all accounting inputs across restart; durable no-ID exposure remains an integration obligation. x402 off mainnet and supplied-envelope SEP-43 lack observed floor inputs and refuse account.unread under a matched strict floor. Mainnet accounting-input evidence remains scoped to its named tests"
+change = "classic paths read observed source accounts in both builds, but these cells still require executed surface evidence for all accounting inputs across restart; durable no-ID exposure remains an integration obligation. stellar_x402_create_payment on standard testnet, stellar_x402_authenticated_payment off mainnet and supplied-envelope SEP-43 lack observed floor inputs and refuse account.unread under a matched strict floor. Mainnet accounting-input evidence remains scoped to its named tests"
 
 [[delivery]]
 key = "cli-trustline-mainnet-reserve"
@@ -1537,7 +1537,8 @@ tests = [
 
 # Cells: sizing.accounting_inputs. Classic paths read observed source accounts
 # in both builds. Complete surface/restart evidence and durable no-ID exposure
-# remain integration obligations. x402 off mainnet lacks observed floor inputs.
+# remain integration obligations. stellar_x402_create_payment on standard testnet and
+# stellar_x402_authenticated_payment off mainnet lack observed floor inputs.
 # Partial ref, feature-off, which the checker does
 # not resolve: stellar-agent-cli test:cli
 # proof_row_claims::every_row_sizes_its_second_call_from_persisted_accounting

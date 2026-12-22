@@ -804,11 +804,12 @@ pending row refuses with `network.mainnet_authorization_refused`, and the
 closing row carries that code.
 A resend that the reservation's duplicate check refuses after its row leaves
 that row open for the original submission's settlement. Nothing is sent.
-On testnet, an x402 refusal keeps the admitted spend. On mainnet, an anchor
+On standard testnet, an x402 refusal keeps the admitted spend. For mainnet x402 payments, an anchor
 refusal follows the signature and precedes intent consumption, so the claimed
 intent keeps its capacity reserved until consumption records the debit or expiry converts the claim to spend.
 Window charges then age out; total-budget debits remain charged. A refusal after the authorized row also records
 `x402_authorization_withheld` with stage `anchor_unavailable`.
+Protected testnet writes currently refuse with `profile.protected_writes_unavailable`.
 MPP's charge row keeps its existing flow.
 
 **Recovery.** Restore keyring access and retry. A live writer retries the

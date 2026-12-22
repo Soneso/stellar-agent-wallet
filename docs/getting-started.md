@@ -1020,11 +1020,11 @@ tool.
 3. Signed locally, no signed material sent.
    - Authorization: the signer and the signature check.
    - Submission (CLI, classic MCP): the shared checks before the send: authorization, envelope shape, endpoint identity recheck, signature network binding, transaction hash, pre-send record, consumption proof.
-   - x402: the entry signature, the post-sign `getLatestLedger` headroom check, the audit row, and the intent consumption before the re-simulation.
+   - x402: the entry signature, the post-sign `getLatestLedger` headroom check, the audit row, intent consumption, and the exposure write before signed re-simulation.
    - Codes: `network.mainnet_authorization_refused`, `network.endpoint_not_ready` (x402 post-sign headroom read), `wallet.clock_error`, keyring and signer codes, `audit.*`, `protocol.xdr_codec_failed`, endpoint and protocol codes, `submission.record_unavailable`, `submission.tx_already_submitted`, `policy.deny.*`, `x402.transaction_build_failed`, `x402.payment_build_failed` (authenticated).
 4. Signed material sent.
    - Submission (CLI, classic MCP): the send and the confirmation; reconcile an unknown outcome.
-   - x402: the signed re-simulation sends the signed authorization to the configured RPC. After it, the re-simulation answer checks, the release authorization, the payload encoding, the release consumption, and the pending-approval consumption withhold the payload.
+   - x402: the signed re-simulation sends the signed authorization to the configured RPC. The wallet checks the answer, obtains the release authorization and encodes the payload. It checks the wall-clock `send_by_ms` bound before consuming the release authorization and again after consuming any pending approval. It reads no ledger after exposure. The release write must succeed before the caller receives the payload.
    - Codes: `submission.*`, `x402.rpc_simulate_failed`, `x402.transaction_build_failed`, `x402.unexpected_auth_entries`, `x402.payment_build_failed` (authenticated), encoding codes, approval-store codes, `network.mainnet_authorization_refused` (payload withheld).
 
 In builds without `mainnet-write`, the four classic MCP preparations, their
@@ -1043,7 +1043,8 @@ exposure).
 A code can appear in more than one state. For the plain x402 tool, the message
 prefix names the stage: `payment withheld before signed transmission`,
 `at intent transmit gate`, `after intent authorization`, `at payload encoding`,
-`at payload release`, or `at terminal approval`. A withheld payment payload
+`at payload release`, `at terminal approval`, or `while recording release`.
+A withheld payment payload
 does not mean the configured RPC saw no signed authorization. For authenticated
 x402, a refusal after the identity exchange does not mean the web-auth server
 saw nothing: the wallet can already have submitted the signed SEP-10 challenge.
