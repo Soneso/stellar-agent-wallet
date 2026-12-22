@@ -35,6 +35,7 @@ landed = [
   "generic-authorization-representation",
   "hex-parsing-shared",
   "integrity-notices-reset",
+  "intent-status-read-adapters",
   "key-scope-signer-binding",
   "keyring-payload-signing",
   "local-consent-admission",
@@ -49,6 +50,7 @@ landed = [
   "process-hardening-shared",
   "protection-provisioning-ceremonies",
   "protection-requirements",
+  "receipt-status-projection",
   "recorder-execution-binding",
   "recovery-settlement-core",
   "refusal-classification-core",
@@ -947,7 +949,7 @@ reason = "Surface parsing, policy, audit and store adapters retain explicit oper
 
 [[donor]]
 key = "rule-reads"
-summary = "Rule list and get on both surfaces."
+summary = "CLI rule list and MCP rule list and get."
 owner = "rule-read-source"
 deletes = "intent-status-read-adapters"
 kind = "remove"
@@ -959,7 +961,7 @@ retain = ["fn run", "fn stellar_rules_list", "fn stellar_rules_get"]
 delegates_to = "resolve_rule_read_source"
 sequences = [["INTEROP_DEPLOYER_G"]]
 absent = ["INTEROP_DEPLOYER_G"]
-reason = "Shared source admission removes both surface defaults and local source selection. CLI existence and MCP enriched-detail projections remain. intent-status-read-adapters retains build_context_rule_manager, build_signers_manager, profile_audit_writer, context_rule_manager_config, signers_manager_config, the remaining handler orchestration, and CLI inline configuration for later conversion."
+reason = "The CLI lists with its scan bound and read-only audit writer. MCP list and get also need a signers manager for ledger and policy reads. Both use the shared source check."
 
 [[donor]]
 key = "approval-status"
@@ -972,8 +974,8 @@ symbols = ["inspect", "stellar_approval_status"]
 scope = ["crates/stellar-agent-cli/src/commands/approve/status.rs", "crates/stellar-agent-mcp/src/tools/approval_status.rs"]
 retain = ["fn inspect", "fn stellar_approval_status"]
 delegates_to = "ApprovalStatusSnapshot"
-absent = ["let store = PersistedWindowStore::for_profile(name)", "super::approval_store_dir()?.join", "let now = match self.clock.now_unix_ms()", "let dir = self.resolve_approval_dir()"]
-reason = "Both adapters delegate to ApprovalStatusSnapshot. The operator exemption and MCP read policy remain distinct. Clock, snapshot acquisition and inbox-path orchestration wait for intent-status-read-adapters; bounded absence checks activate only at deletion."
+absent = ["super :: approval_store_dir ( ) ? . join"]
+reason = "The CLI opens the profile store and uses approval_store_path. MCP dispatches against the same snapshot at its injected clock instant before resolving the inbox. Both inspect without consuming."
 
 [[donor]]
 key = "signed-intent-listing"
@@ -984,23 +986,23 @@ kind = "retain"
 spans = ["crates/stellar-agent-network/src/policy_state/store.rs:2315-2372", "crates/stellar-agent-cli/src/commands/smart_account/list_intents.rs:1-77", "crates/stellar-agent-mcp/src/tools/signed_intents.rs:1-63"]
 symbols = ["signed_intents"]
 scope = ["crates/stellar-agent-network/src/policy_state/store.rs", "crates/stellar-agent-cli/src/commands/smart_account/list_intents.rs", "crates/stellar-agent-mcp/src/tools/signed_intents.rs"]
-retain = ["fn read_intents", "fn stellar_signed_intents_list"]
+retain = ["fn list", "fn stellar_signed_intents_list"]
 delegates_to = "signed_intents"
-reason = "The existing store owner signed_intents and its transport adapters."
+reason = "The CLI initializes its keyring and MCP gates its server store. Both use the same verified listing."
 
 [[donor]]
 key = "transaction-status-receipts"
-summary = "Transaction status and receipts on both surfaces."
+summary = "Transaction status with embedded receipt on both surfaces."
 owner = "status-receipt-selection"
 deletes = "intent-status-read-adapters"
 kind = "remove"
 spans = ["crates/stellar-agent-cli/src/commands/tx/status.rs:1-528", "crates/stellar-agent-mcp/src/tools/transaction_status.rs:1-424"]
 symbols = []
 scope = ["crates/stellar-agent-cli/src/commands/tx/status.rs", "crates/stellar-agent-mcp/src/tools/transaction_status.rs"]
-absent = ["testnet_business_view"]
+absent = ["testnet_business_view", "fn status_request", "status : projected . status"]
 retain = ["fn run", "fn stellar_transaction_status"]
 delegates_to = "select_status"
-reason = "The operator clear remains distinct. The receipt and status projection bodies, status_data, record_view, status_view, receipt_view and selected_view, stay for D01 receipt-status-projection and D47c intent-status-read-adapters."
+reason = "Both select before readiness and serialize ReceiptStatusProjection. CLI flattens destinations and MCP restores nulls. Operator clear changes state and has no MCP counterpart."
 
 [[donor]]
 key = "toolset-plumbing"

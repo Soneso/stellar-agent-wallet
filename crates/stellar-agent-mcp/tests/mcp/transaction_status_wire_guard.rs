@@ -7,7 +7,7 @@
 )]
 use serde_json::{Value, json};
 use stellar_agent_core::policy::v1::criteria::state_store::{StateKey, WindowEntry, WindowLimit};
-use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
+use stellar_agent_core::profile::receipt::{PaymentDestinations, ReceiptStatus, ReceiptStore};
 use stellar_agent_mcp::server::{StellarTransactionStatusArgs, WalletServer};
 use stellar_agent_network::policy_state::{PersistedWindowStore, SubmissionHold};
 use wiremock::matchers::{body_partial_json, method};
@@ -110,7 +110,23 @@ async fn check(case: Case) {
     let max_time = if case == Case::Released { 1 } else { 0 };
     let receipts = ReceiptStore::open(&name).unwrap();
     if matches!(case, Case::Settled | Case::Released) {
-        seed_receipt(&name, 7, max_time);
+        if case == Case::Settled {
+            let destination = stellar_agent_x402::constants::USDC_TESTNET_SAC.to_owned();
+            receipts
+                .try_begin_to(
+                    ENVELOPE_HASH,
+                    TX_HASH,
+                    SOURCE,
+                    7,
+                    max_time,
+                    1000,
+                    &PaymentDestinations::Single(destination),
+                )
+                .unwrap();
+            receipts.mark_submitted(ENVELOPE_HASH).unwrap();
+        } else {
+            seed_receipt(&name, 7, max_time);
+        }
         receipts
             .finalize(
                 ENVELOPE_HASH,

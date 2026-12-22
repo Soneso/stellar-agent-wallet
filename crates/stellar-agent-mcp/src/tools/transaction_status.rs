@@ -74,9 +74,7 @@ use serde_json::json;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::profile::receipt::SubmissionReceipt;
 use stellar_agent_mcp_macros::mcp_tool_router;
-use stellar_agent_network::policy_state::{
-    OperationProjection, PersistedWindowStore, StatusSelectors,
-};
+use stellar_agent_network::policy_state::{OperationProjection, StatusSelectors};
 use stellar_agent_network::submission_flow::{self, StatusFailure, StatusRequest, is_tx_hash};
 
 use crate::server::WalletServer;
@@ -240,35 +238,21 @@ impl WalletServer {
                 self.audit_binding,
             )
         };
+        let oracle = settle.then(|| self.settlement_oracle()).flatten();
+        let request = StatusRequest {
+            profile: &self.profile,
+            profile_name: &profile_name,
+            tx_hash,
+            window,
+            client: &client,
+            oracle: oracle.as_ref(),
+            retry_recovery: args.retry_recovery,
+        };
+        let approval_dir = || self.resolve_approval_dir();
         let looked_up = if settle {
-            let oracle = self.settlement_oracle();
-            let request = status_request(
-                &args,
-                tx_hash,
-                &self.profile,
-                &profile_name,
-                window,
-                &client,
-                oracle.as_ref(),
-            );
-            submission_flow::transaction_status(request, || self.resolve_approval_dir(), writer)
-                .await
+            submission_flow::transaction_status(request, approval_dir, writer).await
         } else {
-            let request = status_request(
-                &args,
-                tx_hash,
-                &self.profile,
-                &profile_name,
-                window,
-                &client,
-                None,
-            );
-            submission_flow::transaction_status_unsettled(
-                request,
-                || self.resolve_approval_dir(),
-                writer,
-            )
-            .await
+            submission_flow::transaction_status_unsettled(request, approval_dir, writer).await
         };
         let outcome = match looked_up {
             Ok(outcome) => outcome,
@@ -317,26 +301,6 @@ fn selected_view(
     view
 }
 
-fn status_request<'a>(
-    args: &'a StellarTransactionStatusArgs,
-    tx_hash: &'a str,
-    profile: &'a stellar_agent_core::profile::schema::Profile,
-    profile_name: &'a str,
-    window: &'a PersistedWindowStore,
-    client: &'a stellar_agent_network::StellarRpcClient,
-    oracle: Option<&'a stellar_agent_network::StellarRpcClient>,
-) -> StatusRequest<'a> {
-    StatusRequest {
-        profile,
-        profile_name,
-        tx_hash,
-        window,
-        client,
-        oracle,
-        retry_recovery: args.retry_recovery,
-    }
-}
-
 /// The success payload; `recovery` appears only with managed results or a refusal.
 fn status_view(tx_hash: &str, outcome: &submission_flow::StatusOutcome) -> serde_json::Value {
     let mut view = json!({
@@ -381,19 +345,18 @@ impl WalletServer {
 fn receipt_view(receipt: &SubmissionReceipt, reservation_open: bool) -> serde_json::Value {
     let projected =
         submission_flow::ReceiptStatusProjection::from_receipt(receipt, reservation_open);
-    json!({
-        "settlement_evidence": projected.settlement_evidence,
-        "settlement_decision_id": projected.settlement_decision_id,
-        "reservation_open": projected.reservation_open,
-        "envelope_hash": projected.envelope_hash,
-        "status": projected.status,
-        "failure_code": projected.failure_code,
-        "release_code": projected.release_code,
-        "ledger": projected.ledger,
-        "source_redacted": projected.source_redacted,
-        "sequence": projected.sequence,
-        "submitted": projected.submitted,
-    })
+    let mut record = json!(projected);
+    for key in [
+        "failure_code",
+        "ledger",
+        "release_code",
+        "settlement_decision_id",
+    ] {
+        if record.get(key).is_none() {
+            record[key] = serde_json::Value::Null;
+        }
+    }
+    record
 }
 
 fn status_error_result(error: StatusFailure) -> CallToolResult {
@@ -485,25 +448,11 @@ mod tests {
         }
     }
 
-    /// The argument defaults to false, rejects other types and reaches the
-    /// library request; the payload is the shared recovery projection.
+    /// Checks argument types, defaults and the shared recovery projection.
     #[test]
-    #[serial_test::serial]
     fn status_recovery_result_and_retry_argument() {
-        use stellar_agent_network::policy_state::{
-            PersistedWindowStore, RecoveryRefusal, RecoveryReport,
-        };
-        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().expect("sandbox");
-        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        use stellar_agent_network::policy_state::{RecoveryRefusal, RecoveryReport};
         let parse = |value| serde_json::from_value::<Args>(value);
-        let profile = stellar_agent_core::profile::schema::Profile::builder_testnet(
-            "svc", "acct", "n-svc", "n-acct",
-        )
-        .with_noop_engine()
-        .build();
-        let window = PersistedWindowStore::for_profile("status-argument");
-        let client =
-            stellar_agent_network::StellarRpcClient::new("http://127.0.0.1:1").expect("client");
         for (value, expected) in [
             (
                 json!({"chain_id": "stellar:mainnet", "tx_hash": HASH}),
@@ -520,8 +469,6 @@ mod tests {
         ] {
             let args = parse(value).expect("arguments");
             assert_eq!(args.retry_recovery, expected);
-            let request = super::status_request(&args, HASH, &profile, "p", &window, &client, None);
-            assert_eq!(request.retry_recovery, expected);
         }
         for wrong in [json!("true"), json!(1), json!(null)] {
             assert!(

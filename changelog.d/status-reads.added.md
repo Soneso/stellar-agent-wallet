@@ -1,0 +1,1 @@
+- `stellar_agent_network::submission_flow::ReceiptStatusProjection` implements `serde::Serialize` and omits absent optional fields.

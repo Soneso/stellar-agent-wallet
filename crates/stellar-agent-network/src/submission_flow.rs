@@ -1381,16 +1381,18 @@ impl StatusFailure {
 /// Common derived fields of a [`SubmissionReceipt`] projected for `tx status`
 /// and `stellar_transaction_status`.
 ///
-/// Callers apply their own serialization wrappers and destination handling.
-#[derive(Debug, Clone)]
+/// Serialization omits absent fields. Callers supply any destination fields.
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct ReceiptStatusProjection {
     /// The envelope hash the record is stored under.
     pub envelope_hash: String,
     /// The receipt's settled status label.
     pub status: &'static str,
     /// Stable wire code for a failed submission.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_code: Option<String>,
     /// The ledger the transaction confirmed in.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ledger: Option<u32>,
     /// The source account, redacted first-5-last-5.
     pub source_redacted: String,
@@ -1401,10 +1403,12 @@ pub struct ReceiptStatusProjection {
     /// Whether a spending-window reservation is still open for it.
     pub reservation_open: bool,
     /// A display observation or accounting disposition code.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub release_code: Option<&'static str>,
     /// Always `"unavailable"`: no receipt field authenticates a settlement.
     pub settlement_evidence: &'static str,
     /// The authenticated accounting decision identifier a projection recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub settlement_decision_id: Option<String>,
 }
 
