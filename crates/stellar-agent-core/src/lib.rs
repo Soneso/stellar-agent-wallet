@@ -120,10 +120,10 @@ pub mod rpc_budget;
 
 /// Policy engine trait, no-op implementation, and typed decision surface.
 ///
-/// The [`policy::PolicyEngine`] trait is the binding mechanism for the mainnet
-/// MCP write-tools gate.  The [`policy::NoopPolicyEngine`] concrete
-/// implementation returns `Err(PolicyError::NotImplemented)` for every
-/// destructive tool on mainnet profiles.  The full engine is
+/// The [`policy::PolicyEngine`] trait is the binding mechanism for the MCP
+/// write-tools gate.  The [`policy::NoopPolicyEngine`] concrete
+/// implementation refuses every destructive tool on a protected profile with
+/// `policy.engine_required`.  The full engine is
 /// [`policy::v1::PolicyEngineV1`]; the call site at `tools/call` dispatch is
 /// unchanged between both implementations.
 ///

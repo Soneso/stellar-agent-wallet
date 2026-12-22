@@ -56,7 +56,7 @@ use zeroize::Zeroizing;
 use super::pool_err_to_wallet_err;
 use crate::commands::submission_record::{SubmitRecord, build_recorder};
 use crate::common::network::{check_endpoint_identity, mainnet_write_refusal};
-use crate::common::profile_access::load_profile_reconciled;
+use crate::common::profile_access::{ensure_cli_write_admitted, load_profile_reconciled};
 use crate::common::{render::render_json, resolve_profile_name};
 
 /// Default deadline for the endpoint check and for confirming the creation
@@ -387,7 +387,7 @@ where
     let profile = load_profile_reconciled(&resolved).map_err(|error| error.to_wallet_error())?;
     // Halt check: ahead of the fresh and the resume branch, the keyring store,
     // the seed, the signer and any RPC request.
-    stellar_agent_core::profile::halt::ensure_not_halted(&resolved.name)?;
+    ensure_cli_write_admitted(&profile, &resolved.name)?;
     let context = NetworkContext::from_profile(&profile);
     // Structural mainnet refusal: ahead of the pending-initialization branch,
     // the keyring store, the seed, the signer, and any RPC request, on both the

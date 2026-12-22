@@ -174,7 +174,7 @@ use crate::common::business_entry::{
     mainnet_business_id, print_replay,
 };
 use crate::common::mainnet_write::{
-    MainnetWriteRequest, authorize_and_submit, mainnet_context, mainnet_profiles_dir,
+    MainnetWriteRequest, authorize_and_submit, checked_context, mainnet_profiles_dir,
     mainnet_write_build_refusal, require_v1_engine,
 };
 use crate::common::network::{
@@ -523,13 +523,9 @@ where
     InitKeyring: Fn() -> Result<(), WalletError>,
 {
     let full_mode = !args.build_only && args.sign_only.is_none() && args.submit_only.is_none();
-    if let Some(e) = mainnet_mode_refusal(profile.chain_id, full_mode).or_else(|| {
-        profile
-            .chain_id
-            .is_mainnet()
-            .then(mainnet_write_build_refusal)
-            .flatten()
-    }) {
+    if let Some(e) = mainnet_mode_refusal(profile.chain_id, full_mode)
+        .or_else(|| mainnet_write_build_refusal(profile.chain_id))
+    {
         print_error(&Envelope::<()>::err(&e), args.output);
         return 1;
     }
@@ -2394,7 +2390,8 @@ where
         Ok(signer) => signer,
         Err(e) => return fail(&Envelope::<()>::err(&e)),
     };
-    let context = match mainnet_context(
+    let context = match checked_context(
+        NetworkContext::mainnet_write,
         profile,
         resolved,
         MainnetEndpointFlags {
@@ -3357,13 +3354,9 @@ pub(crate) mod tests {
         args.business_id = Some("bounds-pay".into());
         let _routes = crate::common::mainnet_write::set_test_routes(&[("rpc.example", &rpc.uri())]);
         crate::common::render::take_rendered_for_test();
+        let build_profile = bounds::build_profile(profile.clone(), Some(DEST_G));
         let signer_before = crate::common::signer_ceremony::signer_resolutions_on_this_thread();
-        let code = run_with_dependencies(
-            &args,
-            |_| Ok(profile.clone()),
-            || panic!("unsigned preparation must not initialize a signer"),
-        )
-        .await;
+        let code = run_with_dependencies(&args, |_| Ok(build_profile.clone()), || Ok(())).await;
         let rendered = crate::test_rpc::last_rendered();
         assert_eq!(code, 0, "{rendered}");
         bounds::bounds(

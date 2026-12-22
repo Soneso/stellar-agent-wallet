@@ -148,8 +148,8 @@ use crate::common::business_entry::{
     mainnet_business_id, write_replay,
 };
 use crate::common::mainnet_write::{
-    MainnetWriteRequest, authorize_and_submit, mainnet_context, mainnet_profiles_dir,
-    require_v1_engine,
+    MainnetWriteRequest, authorize_and_submit, checked_context, mainnet_profiles_dir,
+    mainnet_write_build_refusal, require_v1_engine,
 };
 use crate::common::network::{check_endpoint_identity, check_endpoint_ready, submit_timeout};
 use crate::common::profile_access::{
@@ -300,9 +300,7 @@ where
         }
     };
 
-    if profile.chain_id.is_mainnet()
-        && let Some(e) = crate::common::mainnet_write::mainnet_write_build_refusal()
-    {
+    if let Some(e) = mainnet_write_build_refusal(profile.chain_id) {
         return write_envelope(out, &Envelope::<()>::err(&e), 1);
     }
     if let Err(e) =
@@ -1347,7 +1345,12 @@ async fn run_mainnet_pipeline<InitKeyring>(
 where
     InitKeyring: Fn() -> Result<(), WalletError>,
 {
-    let context = match mainnet_context(profile, resolved, MainnetEndpointFlags::default()) {
+    let context = match checked_context(
+        NetworkContext::mainnet_write,
+        profile,
+        resolved,
+        MainnetEndpointFlags::default(),
+    ) {
         Ok(context) => context,
         Err(e) => return write_envelope(out, &Envelope::<()>::err(&e), 1),
     };

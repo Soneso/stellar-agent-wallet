@@ -265,9 +265,9 @@ A signer can run before verification rejects its signature.
 
 | Profile | Noop policy decision |
 |---|---|
-| Testnet | Allow. |
-| Mainnet non-destructive tool | Allow. |
-| Mainnet destructive action | Refuse with `policy.engine_required`. |
+| Standard testnet | Allow. |
+| Protected profile (mainnet or protected testnet), non-destructive tool | Allow. |
+| Protected profile, destructive tool | Refuse with `policy.engine_required`. |
 
 Smart-account multicall independently requires V1 even on testnet.
 Mainnet and protected testnet selection require an explicit profile. Mainnet writes require a dedicated

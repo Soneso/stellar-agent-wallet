@@ -1,0 +1,2 @@
+- The Noop policy engine refuses destructive tools under every protected profile. On testnet it allowed them. The refusal also reaches `claim --build-only` and the read actions of `stellar_toolset_invoke`.
+- `pool init`, the four `smart-account deploy-*` commands, `smart-account migrate-verifier`, `accounts deploy-c`, and `mpp charge authorize` also check the protections of the loaded profile. They checked only the stored profile.

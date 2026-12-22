@@ -27,8 +27,8 @@
 //!   the signing actions (sign-payment, sign-rule-create) route to the signing
 //!   commit tools only behind a first-invoke grant. Payment consent follows
 //!   the composed policies; rule creation requires per-action approval.
-//! - `stellar_toolset_invoke` is annotated destructive, so on mainnet the
-//!   default policy engine refuses it.
+//! - `stellar_toolset_invoke` is annotated destructive, so on a protected
+//!   profile the no-op policy engine refuses it.
 //! - A toolset narrows what this dispatcher routes. It does not restrict the
 //!   native tools the same server registers, the `toolset` argument is chosen
 //!   by the caller, and no session is bound to a toolset; the operator policy
@@ -327,7 +327,7 @@ impl WalletServer {
     /// - `network.mainnet_write_forbidden`: mainnet payment setup is incomplete,
     ///   or a mainnet action has no admitted route. Rule creation stays excluded.
     /// - `policy.engine_required` and the other dispatch-gate refusals: a non-signing
-    ///   action on a mainnet profile, refused by the dispatcher's policy gate.
+    ///   action on a protected profile, refused by the dispatcher's policy gate.
     /// - `toolset.pin_unverifiable`: the install record does not verify under
     ///   the installation's pin key, or no pin key exists.
     /// - `toolset.not_installed`: toolset is not installed.

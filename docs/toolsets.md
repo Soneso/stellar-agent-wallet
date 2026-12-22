@@ -492,7 +492,8 @@ installation. The lookup takes the first stored grant that verifies, not the
 previous grant's identity, so a replacement grant is selected instead.
 The requirements narrow which checked grant a payment may use; they
 enable no write. On a protected testnet profile, `stellar_toolset_invoke`
-refuses every write action with `profile.protected_writes_unavailable`.
+refuses every write action with `profile.protected_writes_unavailable`. A read
+action needs the `v1` engine there: `noop` refuses it with `policy.engine_required`.
 
 A `stellar_pay_commit` action of `stellar_toolset_invoke` runs the recheck
 before it uses the nonce and holds the grant lease through submission. The

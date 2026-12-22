@@ -967,7 +967,7 @@ async fn cli_policy_refusals_render_once_at_the_boundary() {
         pay_policy_args, trustline_policy_args,
     };
     use crate::common::mainnet_confirm::{CliAuthorityRefusal, render_authority_refusal};
-    use crate::common::mainnet_write::{mainnet_context, mainnet_profiles_dir};
+    use crate::common::mainnet_write::{checked_context, mainnet_profiles_dir};
     use crate::common::mainnet_write_fixture::{NEW_ACCOUNT, TRUSTLINE_ASSET};
     use stellar_agent_core::mainnet::decision::MainnetRefusal;
     use stellar_agent_core::policy::ToolValueKind;
@@ -1008,7 +1008,8 @@ async fn cli_policy_refusals_render_once_at_the_boundary() {
                 ])
                 .build()
                 .await;
-            let context = mainnet_context(
+            let context = checked_context(
+                stellar_agent_network::NetworkContext::mainnet_write,
                 &fixture.profile(),
                 &resolve_profile_name(Some(name)),
                 Default::default(),

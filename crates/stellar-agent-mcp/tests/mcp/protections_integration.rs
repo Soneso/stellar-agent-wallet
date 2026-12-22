@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use rmcp::ServiceExt as _;
 use serde_json::{Value, json};
 use serial_test::serial;
-use stellar_agent_core::policy::ToolValueKind;
 use stellar_agent_core::policy::v1::PolicyStateStore;
+use stellar_agent_core::policy::{NoopPolicyEngine, PolicyEngine, ToolValueKind};
 use stellar_agent_core::profile::halt::{self, HaltMarker};
 use stellar_agent_core::profile::loader;
 use stellar_agent_core::profile::protections::{
@@ -438,7 +438,7 @@ impl Fixture {
         self.server_with(MockPolicyEngine::deny_no_matching_rule())
     }
 
-    fn server_with(&self, engine: MockPolicyEngine) -> WalletServer {
+    fn server_with(&self, engine: impl PolicyEngine + 'static) -> WalletServer {
         let mut server = WalletServer::new(self.profile.clone()).unwrap();
         assert_eq!(server.profile_name_for_approval(), PROFILE);
         server.set_policy_engine_for_test(Arc::new(engine));
@@ -553,6 +553,24 @@ async fn read_only_tools_answer_on_a_protected_testnet_profile() {
         envelope_code(&response).as_deref(),
         Some(PROTECTED_WRITES_UNAVAILABLE_CODE),
         "a read-only toolset action is not latched: {response}"
+    );
+
+    // The dispatcher is destructive, so the Noop engine refuses the same action.
+    let mut noop = Client::connect(fixture.server_with(NoopPolicyEngine)).await;
+    let response = noop
+        .call(
+            "stellar_toolset_invoke",
+            json!({ "toolset": "absent-toolset", "action": "stellar_balances", "args": {} }),
+        )
+        .await;
+    assert_eq!(
+        envelope_code(&response).as_deref(),
+        Some("policy.engine_required"),
+        "{response}"
+    );
+    assert!(
+        response.to_string().contains("on a protected profile"),
+        "{response}"
     );
 
     let response = client

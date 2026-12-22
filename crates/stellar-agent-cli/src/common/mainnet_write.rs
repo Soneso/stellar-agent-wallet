@@ -36,6 +36,7 @@ use stellar_agent_core::error::{
 };
 use stellar_agent_core::mainnet::oracle::require_mainnet_oracle;
 use stellar_agent_core::profile::Profile;
+use stellar_agent_core::profile::caip2::Caip2;
 use stellar_agent_core::profile::name::ResolvedProfileName;
 use stellar_agent_network::cross_check::CrossCheckWitness;
 use stellar_agent_network::cross_check::{ClassicInputs, CrossCheckOutcome};
@@ -58,7 +59,7 @@ use stellar_agent_network::submission_flow::{
 };
 use stellar_agent_network::submit::SubmissionResult;
 use stellar_agent_network::{
-    MainnetEndpointFlags, MainnetWriteContext, NetworkContext, StellarRpcClient,
+    CheckedChain, CheckedWriteContext, MainnetEndpointFlags, MainnetWriteContext, StellarRpcClient,
 };
 
 use crate::commands::approve::approval_store_dir;
@@ -70,6 +71,7 @@ use crate::commands::value_audit::drain_consent_rows_before_signing;
 use crate::common::mainnet_confirm::{
     ClassicCliConsumer, MainnetWriteSummary, cli_mainnet_authority, render_authority_refusal,
 };
+use crate::common::network::mainnet_write_refusal;
 use crate::common::signer_ceremony::{MainnetSignerChoice, mainnet_signer};
 
 /// The message of `network.mainnet_authorization_refused` when the signature
@@ -128,63 +130,58 @@ pub(crate) fn mainnet_profiles_dir() -> Result<PathBuf, WalletError> {
     })
 }
 
-/// The structural refusal of a build without mainnet writes.
+/// The structural refusal of `chain` in a build without mainnet writes.
 ///
 /// A verb checks it before the signer choice, so such a build reports one
 /// code, `network.mainnet_write_forbidden`, for every mainnet run whatever
-/// signer flags it carries. A build with mainnet writes returns `None`.
-#[cfg(not(feature = "mainnet-write"))]
-pub(crate) fn mainnet_write_build_refusal() -> Option<WalletError> {
-    Some(WalletError::Network(
-        stellar_agent_core::error::NetworkError::MainnetWriteForbidden,
-    ))
+/// signer flags it carries. Testnet passes in both builds.
+pub(crate) fn mainnet_write_build_refusal(chain: Caip2) -> Option<WalletError> {
+    mainnet_write_refusal(chain).filter(|_| !stellar_agent_core::build_info::MAINNET_WRITE)
 }
 
-/// The structural refusal of a build without mainnet writes.
-///
-/// A verb checks it before the signer choice, so such a build reports one
-/// code, `network.mainnet_write_forbidden`, for every mainnet run whatever
-/// signer flags it carries. A build with mainnet writes returns `None`.
-#[cfg(feature = "mainnet-write")]
-pub(crate) fn mainnet_write_build_refusal() -> Option<WalletError> {
-    None
-}
+/// The constructor of a chain's checked context.
+type SelectContext<C> = fn(
+    &Profile,
+    &ResolvedProfileName,
+    &Path,
+    MainnetEndpointFlags,
+) -> Result<CheckedWriteContext<C>, WalletError>;
 
-/// Builds the mainnet write context of the explicitly selected stored
-/// profile.
+/// Builds the write context of the explicitly selected stored profile with
+/// `select`, the constructor of its chain: `NetworkContext::mainnet_write` or
+/// `NetworkContext::testnet_write`.
 ///
 /// `profile` is the merged profile the verb loaded. The context holds the
 /// stored profile, read without overlays, and every later step takes its
-/// profile from the context. Every mainnet verb builds its context here
+/// profile from the context. Every protected verb builds its context here
 /// first, so a stored profile without a usable oracle refuses before any
 /// endpoint read, keyring read, or signature.
 ///
 /// # Errors
 ///
-/// `network.mainnet_write_forbidden` in a build without mainnet writes and
-/// for every refused selection, the loader's code when the stored profile
-/// cannot be read, and `profile.mainnet_oracle_required` when the stored
-/// profile names no usable oracle.
-pub(crate) fn mainnet_context(
+/// The refusals of `select`, and `profile.mainnet_oracle_required` when the
+/// stored profile names no usable oracle.
+pub(crate) fn checked_context<C: CheckedChain>(
+    select: SelectContext<C>,
     profile: &Profile,
     resolved: &ResolvedProfileName,
     flags: MainnetEndpointFlags,
-) -> Result<MainnetWriteContext, WalletError> {
+) -> Result<CheckedWriteContext<C>, WalletError> {
     let profiles_dir = mainnet_profiles_dir()?;
-    let context = NetworkContext::mainnet_write(profile, resolved, &profiles_dir, flags)?;
+    let context = select(profile, resolved, &profiles_dir, flags)?;
     require_mainnet_oracle(context.profile())?;
     Ok(apply_test_routes(context))
 }
 
-/// Refuses an engine other than V1 on mainnet: only the V1 engine yields
-/// the verified policy and the enablement the authorization binds.
+/// Refuses an engine other than V1 on a protected profile: only the V1 engine
+/// yields the verified policy and the enablement the authorization binds.
 ///
 /// # Errors
 ///
 /// `network.mainnet_write_forbidden` naming the profile's engine kind.
-pub(crate) fn require_v1_engine(
+pub(crate) fn require_v1_engine<C: CheckedChain>(
     verb: &str,
-    context: &MainnetWriteContext,
+    context: &CheckedWriteContext<C>,
 ) -> Result<(), Envelope<()>> {
     let kind = &context.profile().policy.engine;
     if matches!(
@@ -771,7 +768,7 @@ fn emit_observation_guidance(tx_hash: &str) {
 /// Returns `context` with the test route map of this thread, when a test set
 /// one; production keeps every client on the profile's endpoints.
 #[cfg(not(test))]
-fn apply_test_routes(context: MainnetWriteContext) -> MainnetWriteContext {
+fn apply_test_routes<C: CheckedChain>(context: CheckedWriteContext<C>) -> CheckedWriteContext<C> {
     context
 }
 
@@ -958,7 +955,7 @@ pub(crate) fn submission_kinds_on_this_thread() -> Vec<stellar_agent_network::Su
 /// Returns `context` with the test route map of this thread, when a test set
 /// one.
 #[cfg(test)]
-fn apply_test_routes(context: MainnetWriteContext) -> MainnetWriteContext {
+fn apply_test_routes<C: CheckedChain>(context: CheckedWriteContext<C>) -> CheckedWriteContext<C> {
     match TEST_ROUTES.with(|routes| routes.borrow().clone()) {
         Some(routes) => {
             let routes: Vec<(&str, &str)> = routes
@@ -1003,6 +1000,7 @@ mod tests {
     use super::*;
     use stellar_agent_core::error::{AuthError, NetworkError, SubmissionError};
     use stellar_agent_core::policy::DenyReason;
+    use stellar_agent_network::NetworkContext;
     use stellar_agent_network::mainnet::MainnetPrecondition;
     use stellar_agent_test_support::WarningCapture;
 
@@ -1020,7 +1018,8 @@ mod tests {
         use stellar_xdr::*;
         for (name, approval) in [("summary-policy", false), ("summary-approval", true)] {
             let fixture = Spec::new(name).build().await;
-            let context = mainnet_context(
+            let context = checked_context(
+                NetworkContext::mainnet_write,
                 &fixture.profile(),
                 &ResolvedProfileName::from_flag(name),
                 MainnetEndpointFlags::default(),
@@ -1150,7 +1149,8 @@ mod tests {
         let name = "oracle-moved";
         let fixture = Spec::new(name).build().await;
         let profiles = mainnet_profiles_dir().unwrap();
-        let signed = mainnet_context(
+        let signed = checked_context(
+            NetworkContext::mainnet_write,
             &fixture.profile(),
             &ResolvedProfileName::from_flag(name),
             MainnetEndpointFlags::default(),
@@ -1174,7 +1174,8 @@ mod tests {
                 true,
             ));
         stellar_agent_core::profile::loader::save_to_dir(name, &moved, &profiles).unwrap();
-        let context = mainnet_context(
+        let context = checked_context(
+            NetworkContext::mainnet_write,
             &moved,
             &ResolvedProfileName::from_flag(name),
             MainnetEndpointFlags::default(),
@@ -1417,6 +1418,13 @@ mod tests {
         assert_eq!(code, "network.mainnet_write_forbidden");
     }
 
+    /// Parses one verb's arguments on their own.
+    #[derive(clap::Parser)]
+    struct Wrap<A: clap::Args> {
+        #[command(flatten)]
+        args: A,
+    }
+
     #[derive(Clone, Copy, Debug)]
     enum PublicVerb {
         Pay,
@@ -1448,11 +1456,6 @@ mod tests {
         use clap::Parser as _;
         match verb {
             PublicVerb::Pay => {
-                #[derive(clap::Parser)]
-                struct Wrap {
-                    #[command(flatten)]
-                    args: crate::commands::pay::PayArgs,
-                }
                 let mut argv = vec![
                     "pay".to_owned(),
                     "--profile".to_owned(),
@@ -1478,11 +1481,6 @@ mod tests {
                 (code, crate::test_rpc::last_rendered())
             }
             PublicVerb::Claim => {
-                #[derive(clap::Parser)]
-                struct Wrap {
-                    #[command(flatten)]
-                    args: crate::commands::claim::ClaimArgs,
-                }
                 let mut argv = vec![
                     "claim".to_owned(),
                     "--profile".to_owned(),
@@ -1515,11 +1513,6 @@ mod tests {
                 crate::commands::trustline::tests::run_capturing(&args).await
             }
             PublicVerb::CreateAccount => {
-                #[derive(clap::Parser)]
-                struct Wrap {
-                    #[command(flatten)]
-                    args: crate::commands::accounts::create::CreateArgs,
-                }
                 let mut argv = vec![
                     "create".to_owned(),
                     "--profile".to_owned(),
@@ -1606,7 +1599,7 @@ mod tests {
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn feature_off_mainnet_readiness_deadline_refusal_matrix() {
-        if mainnet_write_build_refusal().is_none() {
+        if stellar_agent_core::build_info::MAINNET_WRITE {
             return;
         }
         use stellar_agent_core::profile::loader;
@@ -1675,7 +1668,7 @@ mod tests {
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn feature_off_mainnet_receipt_safety_refusal_matrix() {
-        if mainnet_write_build_refusal().is_none() {
+        if stellar_agent_core::build_info::MAINNET_WRITE {
             return;
         }
         use stellar_agent_core::profile::{loader, receipt::ReceiptStore};
@@ -1739,6 +1732,68 @@ mod tests {
         assert!(ReceiptStore::open(name).unwrap().all().unwrap().is_empty());
     }
 
+    /// The admission a protected testnet write takes once its verb leaves the
+    /// latch: each missing part refuses, and none falls back.
+    fn protected_testnet_admission_behind_the_latch() {
+        use crate::commands::policy_engine::{
+            load_mainnet_policy_engine, reload_mainnet_policy_engine,
+        };
+        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::profile::name::ProfileNameSource;
+        const CODE: &str = "policy.engine_unavailable";
+        let mut fixture = MainnetConsentFixture::on_chain("cli-checked", Caip2::Testnet);
+        let selected = ResolvedProfileName::from_flag(fixture.name());
+        let profiles = mainnet_profiles_dir().unwrap();
+        let admit = |profile: &Profile| {
+            stellar_agent_core::profile::loader::save_to_dir(&selected.name, profile, &profiles)
+                .unwrap();
+            checked_context(
+                NetworkContext::testnet_write,
+                profile,
+                &selected,
+                MainnetEndpointFlags::default(),
+            )
+        };
+        let refusal = |envelope: Envelope<()>| envelope.error.unwrap().code;
+
+        let mut changed = fixture.profile().clone();
+        changed.oracle_provider_url = None;
+        changed.providers.as_mut().unwrap().oracle = None;
+        assert_eq!(
+            admit(&changed).unwrap_err().code(),
+            "profile.mainnet_oracle_required"
+        );
+        let mut changed = fixture.profile().clone();
+        changed.policy.engine = stellar_agent_core::profile::schema::PolicyEngineKind::Noop;
+        assert_eq!(
+            refusal(require_v1_engine("pay", &admit(&changed).unwrap()).unwrap_err()),
+            "network.mainnet_write_forbidden"
+        );
+
+        let context = admit(fixture.profile()).unwrap();
+        require_v1_engine("pay", &context).unwrap();
+        let load = |source| load_mainnet_policy_engine("pay", CODE, &context, source, &profiles);
+        assert_eq!(
+            refusal(load(ProfileNameSource::Env).err().unwrap()),
+            "profile.mainnet_enablement_invalid"
+        );
+        let enabled = load(ProfileNameSource::Flag).unwrap();
+        assert_eq!(
+            enabled.verified.checked_requirements(),
+            Some(context.profile().protection_requirements())
+        );
+        let enabled = reload_mainnet_policy_engine("pay", CODE, &context, enabled).unwrap();
+        fixture.sign_policy(&[&stellar_agent_test_support::webauthn::fixture_authenticator()]);
+        assert_eq!(
+            refusal(
+                reload_mainnet_policy_engine("pay", CODE, &context, enabled)
+                    .err()
+                    .unwrap()
+            ),
+            "network.mainnet_write_forbidden"
+        );
+    }
+
     /// Rule 6/8 CLI matrix (both builds): all four CLI value verbs refuse a
     /// `ProtectionSetting::MainnetEquivalent` testnet profile with
     /// `profile.protected_writes_unavailable` before any RPC, signing, or state effect.
@@ -1746,14 +1801,18 @@ mod tests {
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn protected_testnet_public_write_latch_matrix() {
+        use clap::Parser as _;
         use stellar_agent_core::profile::{ProtectionSetting, loader};
+        protected_testnet_admission_behind_the_latch();
         let _home = crate::test_rpc::zero_config();
         let signer = crate::test_rpc::EnvSigner::new([0x41; 32], "CLI_PROT_LATCH_SIGNER");
         let dest = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x42; 32]);
         let issuer = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x43; 32]);
-        let balance_id = "cd".repeat(32);
-
-        let rpc = crate::test_rpc::ClassicRpc::testnet(&[&signer.g, &dest, &issuer]);
+        let balance_bytes = [0xcd; 32];
+        let balance_id = hex::encode(balance_bytes);
+        let (cb_key, cb_entry) = claimable_balance_entry(&signer.g, balance_bytes);
+        let rpc = crate::test_rpc::ClassicRpc::testnet(&[&signer.g, &dest, &issuer])
+            .with_entry(cb_key, cb_entry);
         let server = rpc.serve().await;
         let _routes = set_test_routes(&[("protected.example.invalid", &server.uri())]);
         let name = "cli-prot-testnet-latch";
@@ -1798,6 +1857,64 @@ mod tests {
             crate::test_rpc::methods(&server).await.is_empty(),
             "protected-testnet latch must send zero RPC requests"
         );
+        assert_eq!(
+            crate::common::signer_ceremony::signer_resolutions_on_this_thread(),
+            before_signers
+        );
+        assert!(!profile.audit_log_path.exists());
+
+        // Build-only skips the latch; its Noop engine still refuses.
+        let common = [
+            "--profile",
+            name,
+            "--source",
+            &signer.g,
+            "--build-only",
+            "--business-id",
+            "latch-build-only",
+            "--output",
+            "json",
+        ];
+        let pay = Wrap::parse_from(["pay"].into_iter().chain(common).chain([
+            dest.as_str(),
+            "1 XLM",
+            "native",
+        ]));
+        let claim = Wrap::parse_from(
+            ["claim"]
+                .into_iter()
+                .chain(common)
+                .chain([balance_id.as_str()]),
+        );
+        let code = crate::commands::pay::run(&pay.args).await;
+        let paid = (code, crate::test_rpc::last_rendered());
+        let pay_methods = crate::test_rpc::methods(&server).await;
+        let claimed = crate::commands::claim::tests::run_capturing(&claim.args).await;
+        let claim_methods = crate::test_rpc::methods(&server)
+            .await
+            .split_off(pay_methods.len());
+        for (verb, (code, envelope), methods) in [
+            ("pay", paid, pay_methods),
+            ("claim", claimed, claim_methods),
+        ] {
+            assert_eq!(code, 1, "{verb}: {envelope}");
+            assert_eq!(
+                envelope["error"]["code"], "policy.engine_required",
+                "{verb}: {envelope}"
+            );
+            assert!(
+                envelope["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("destructive tools on a protected profile"),
+                "{verb}: {envelope}"
+            );
+            assert!(
+                methods.iter().any(|m| m == "getLedgerEntries")
+                    && !methods.iter().any(|m| m == "sendTransaction"),
+                "{verb}: {methods:?}"
+            );
+        }
         assert_eq!(
             crate::common::signer_ceremony::signer_resolutions_on_this_thread(),
             before_signers

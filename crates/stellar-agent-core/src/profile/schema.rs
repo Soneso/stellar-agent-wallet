@@ -454,7 +454,8 @@ pub(super) const WALLET_SERVICE_NAMESPACE: &str = "stellar-agent-";
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum PolicyEngineKind {
-    /// No-op policy engine: refuses all mainnet destructive operations.
+    /// No-op policy engine: refuses destructive operations on every protected
+    /// profile.
     ///
     /// Assigned explicitly by `migrate_v1_to_v2` so that profiles migrated
     /// from schema v1 retain the mainnet gate until the operator opts in to V1
@@ -3306,8 +3307,8 @@ impl ProfileBuilder {
     ///   before any profile file has been created.
     ///
     /// Calling this method opts the profile out of `PolicyEngineV1` rule
-    /// evaluation.  `NoopPolicyEngine` enforces only the mainnet refusal
-    /// contract (refuses destructive operations on mainnet); it does NOT
+    /// evaluation.  `NoopPolicyEngine` enforces only one refusal (destructive
+    /// operations on a protected profile); it does NOT
     /// evaluate per-tx caps, per-period caps, counterparty allowlists,
     /// oracle staleness, or owner-signature validation.  Use this method only
     /// when the `Noop` contract is sufficient for the deployment: see

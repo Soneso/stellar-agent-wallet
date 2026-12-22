@@ -69,7 +69,7 @@ use crate::common::network::{
     EndpointFlags, EndpointUrlFlag, TargetNetwork, network_context_for_command,
 };
 use crate::common::profile_access::{
-    injected_profile_load, load_profile_or_synthesize_testnet_with,
+    ensure_cli_write_admitted, injected_profile_load, load_profile_or_synthesize_testnet_with,
 };
 use crate::common::render::{print_error, render_json};
 use crate::common::signer_ceremony::{record_mlock_degradation, resolve_deployer_keypair};
@@ -303,7 +303,7 @@ where
         }
     };
     // Halt check: before the keyring, the deployer key and any RPC request.
-    if let Err(e) = stellar_agent_core::profile::halt::ensure_not_halted(&resolved.name) {
+    if let Err(e) = ensure_cli_write_admitted(&profile, &resolved.name) {
         print_error(&Envelope::<()>::err(&e), args.output);
         return 1;
     }
@@ -1325,6 +1325,19 @@ mod tests {
             assert_eq!(calls.get(), 1, "the command loads its profile exactly once");
             assert_eq!(code, 0);
         }
+
+        // A protected profile whose file is gone keeps its latch.
+        let profile = Profile::builder_testnet_named("latched", "s", "a", "n", "a")
+            .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+            .build();
+        let (args, _seed) = deploy_args(Some("latched".to_owned()), true);
+        crate::common::render::take_rendered_for_test();
+        let code = run_with_dependencies(&args, |_| Ok(profile.clone()), || Ok(())).await;
+        assert_eq!(code, 1);
+        assert_eq!(
+            crate::common::render::take_rendered_for_test()[0]["error"]["code"],
+            "profile.protected_writes_unavailable"
+        );
     }
 
     #[test]

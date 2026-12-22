@@ -1191,7 +1191,11 @@ marker or the new one.
 - **CLI.** The four classic writes check structural/build refusals, then endpoint
   flags, then disk halt and the loaded latch after reconciliation. The checks
   precede the keyring, policy engine, signer, and first request.
-  Other writes retain their existing halt checks. The check is not inside signer constructors:
+  Contract account deployment, smart-account deployment, the submission of a
+  verifier migration, pool initialization, and MPP authorization check halt and
+  protection on disk, then the latch of the loaded profile. A migration dry run
+  skips this admission. Every other CLI write that checks the halt marker runs
+  the same admission. The check is not inside signer constructors:
   they are shared with the MCP server, which would then read the marker twice
   per call, and several verbs make RPC requests before they build a signer.
   `crates/stellar-agent-cli/tests/cli/profile_halt.rs` runs one invocation per check site on a halted
@@ -1225,7 +1229,7 @@ permission and a dangling symlink included. In `stellar-agent-mcp`,
 `halt_refusal_for_tool` also runs `runtime_write_latch` against the profile the
 server's security checks read, so a protected testnet profile keeps refusing
 even if the file changes on disk. CLI `ensure_cli_write_admitted` checks disk
-halt first and then the loaded protections for pay, claim, creation, and trustline.
+halt first and then the loaded protections, for every CLI verb that signs or submits.
 Missing or downgraded files therefore cannot weaken either loaded snapshot.
 
 ### Audit rows
@@ -2274,7 +2278,7 @@ Every signature must pass, and each signature set must have at least one. Hash-x
 
 ## Policy V1 evaluator
 
-`PolicyEngineV1` (`crates/stellar-agent-core/src/policy/v1/mod.rs`) is the signature-verified typed-criteria engine, active when the profile's `[policy]` table sets `engine = "v1"` (the default for a new profile). The alternative, `NoopPolicyEngine` (`policy/mod.rs`), is selected by `engine = "noop"`. It supplies one policy boundary alongside entry, signing, and submit checks. Testnet allows all tools. Mainnet tools with `destructive_hint = false` are allowed. Mainnet destructive returns `Err(PolicyError::NotImplemented)`, surfaced as `policy.engine_required`.
+`PolicyEngineV1` (`crates/stellar-agent-core/src/policy/v1/mod.rs`) is the signature-verified typed-criteria engine, active when the profile's `[policy]` table sets `engine = "v1"` (the default for a new profile). The alternative, `NoopPolicyEngine` (`policy/mod.rs`), is selected by `engine = "noop"`. It supplies one policy boundary alongside entry, signing, and submit checks. A standard testnet profile allows all tools. A protected profile allows tools with `destructive_hint = false`. A destructive tool on a protected profile returns `Err(PolicyError::NotImplemented)`, surfaced as `policy.engine_required`.
 
 An enrolled owner authorizes the engine selection through the signed V2
 policy's optional top-level `engine`. It accepts `v1` or `noop`; omission means

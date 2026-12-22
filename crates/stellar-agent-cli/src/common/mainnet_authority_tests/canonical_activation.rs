@@ -259,7 +259,8 @@ fn stored_intent_operations(
     let policy = crate::commands::policy_engine::load_mainnet_policy_engine(
         "pay",
         "policy.engine_unavailable",
-        &crate::common::mainnet_write::mainnet_context(
+        &crate::common::mainnet_write::checked_context(
+            stellar_agent_network::NetworkContext::mainnet_write,
             &profile,
             &stellar_agent_core::profile::name::resolve_profile_name(Some(fixture.name)),
             stellar_agent_network::MainnetEndpointFlags::default(),
@@ -792,7 +793,8 @@ fn open_envelope_record(fixture: &MainnetFixture, id: &str, max_time_s: u64) -> 
     let policy = crate::commands::policy_engine::load_mainnet_policy_engine(
         "pay",
         "policy.engine_unavailable",
-        &crate::common::mainnet_write::mainnet_context(
+        &crate::common::mainnet_write::checked_context(
+            stellar_agent_network::NetworkContext::mainnet_write,
             &profile,
             &stellar_agent_core::profile::name::resolve_profile_name(Some(fixture.name)),
             stellar_agent_network::MainnetEndpointFlags::default(),

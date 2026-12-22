@@ -9,12 +9,12 @@
 //! [`crate::policy::NoopPolicyEngine`] is the concrete implementation used when no full policy
 //! engine is configured:
 //!
-//! - **Testnet profiles**: `evaluate()` returns `Ok(Decision::Allow)` for all
-//!   tools.
-//! - **Mainnet profiles + destructive tools**: `evaluate()` returns
+//! - **Standard testnet profiles**: `evaluate()` returns `Ok(Decision::Allow)`
+//!   for all tools.
+//! - **Protected profiles + destructive tools**: `evaluate()` returns
 //!   `Err(PolicyError::NotImplemented)`, which the MCP dispatch site propagates
 //!   as `policy.engine_required`.
-//! - **Mainnet profiles + non-destructive tools**: `evaluate()` returns
+//! - **Protected profiles + non-destructive tools**: `evaluate()` returns
 //!   `Ok(Decision::Allow)`.
 //!
 //! The `tools/call` dispatch site calls the registered [`PolicyEngine`]
@@ -477,7 +477,8 @@ impl ToolDescriptor {
 /// The policy engine's allow / deny / require-approval decision.
 ///
 /// [`NoopPolicyEngine`] uses only [`Decision::Allow`] for permitted calls and
-/// returns `Err(PolicyError::NotImplemented)` for mainnet destructive tools.
+/// returns `Err(PolicyError::NotImplemented)` for a destructive tool on a
+/// protected profile.
 /// [`crate::policy::v1::PolicyEngineV1`] produces all three variants.
 /// The `dispatch_gate` maps the typed deny to the MCP wire error envelope using
 /// [`DenyReason::code`].
@@ -1362,18 +1363,24 @@ pub enum PolicyError {
     #[error("policy.engine_unavailable: test_owner_key")]
     TestOwnerKeyRefused,
     /// No full policy engine is configured for a destructive tool on a
-    /// mainnet profile.
+    /// protected profile.
     ///
     /// Returned when [`NoopPolicyEngine`] handles a destructive tool on a
-    /// mainnet profile. Configure [`crate::policy::v1::PolicyEngineV1`] to
-    /// evaluate mainnet writes; dispatch maps this variant to
+    /// protected profile. Configure [`crate::policy::v1::PolicyEngineV1`] to
+    /// evaluate such tools; dispatch maps this variant to
     /// `policy.engine_required`.
     #[error(
-        "policy engine not implemented for mainnet destructive tools; \
-         configure a full policy engine to enable mainnet writes \
-         (policy.engine_required)"
+        "policy engine not implemented for {} (policy.engine_required)",
+        if chain.is_mainnet() {
+            "mainnet destructive tools; configure a full policy engine to enable mainnet writes"
+        } else {
+            "destructive tools on a protected profile; configure a full policy engine"
+        }
     )]
-    NotImplemented,
+    NotImplemented {
+        /// The chain of the profile, which selects the wording.
+        chain: crate::profile::caip2::Caip2,
+    },
 
     /// The policy file could not be read from disk.
     ///
@@ -1540,8 +1547,8 @@ impl PolicyError {
     /// use stellar_agent_core::policy::PolicyError;
     ///
     /// assert_eq!(
-    ///     PolicyError::NotImplemented.wire_code(),
-    ///     "policy.engine_required"
+    ///     PolicyError::AccountingOverflow.wire_code(),
+    ///     "policy.accounting_overflow"
     /// );
     /// assert_eq!(
     ///     PolicyError::MissingOwnerKey {
@@ -1568,7 +1575,7 @@ impl PolicyError {
             Self::MainnetMinimumUnmet { .. } => "policy.mainnet_minimum_unmet",
             Self::PinUnusable { .. } => "policy.pin_unusable",
             Self::TestOwnerKeyRefused => "policy.engine_unavailable",
-            Self::NotImplemented => "policy.engine_required",
+            Self::NotImplemented { .. } => "policy.engine_required",
             Self::PolicyFileLoadFailed { .. } => "policy.policy_file_load_failed",
             Self::PolicyFileParseFailed { .. } => "policy.policy_file_parse_failed",
             Self::OwnerSignatureInvalid { .. } => "policy.owner_signature_invalid",
@@ -2049,13 +2056,13 @@ pub struct Evaluation {
 ///
 /// | Profile | Tool | Result |
 /// |---------|------|--------|
-/// | testnet | any  | `Ok(Decision::Allow)` |
-/// | mainnet | non-destructive (`destructive_hint = false`) | `Ok(Decision::Allow)` |
-/// | mainnet | destructive (`destructive_hint = true`) | `Err(PolicyError::NotImplemented)` |
+/// | standard testnet | any  | `Ok(Decision::Allow)` |
+/// | protected | non-destructive (`destructive_hint = false`) | `Ok(Decision::Allow)` |
+/// | protected | destructive (`destructive_hint = true`) | `Err(PolicyError::NotImplemented)` |
 ///
-/// This acts as the binding gate that prevents mainnet writes when no real
+/// This acts as the binding gate that prevents protected writes when no real
 /// `PolicyEngine` is configured.  Substitute [`crate::policy::v1::PolicyEngineV1`]
-/// to enable typed-criteria evaluation on mainnet.
+/// to enable typed-criteria evaluation on a protected profile.
 ///
 /// # Examples
 ///
@@ -2072,7 +2079,7 @@ pub struct Evaluation {
 /// let engine = NoopPolicyEngine;
 /// let args = serde_json::Value::Null;
 ///
-/// // Testnet: destructive tool is allowed.
+/// // Standard testnet: destructive tool is allowed.
 /// let profile = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
 ///     .with_noop_engine()
 ///     .build();
@@ -2165,18 +2172,12 @@ impl PolicyEngine for NoopPolicyEngine {
         _sep45_sessions: Option<&dyn crate::policy::v1::Sep45SessionView>,
         _now_ms: u64,
     ) -> Result<Decision, PolicyError> {
-        // Testnet: all tools allowed.
-        if !profile.chain_id.is_mainnet() {
+        if !(tool.destructive_hint && profile.protection_requirements().is_protected()) {
             return Ok(Decision::Allow);
         }
-
-        // Mainnet + non-destructive: allowed.
-        if !tool.destructive_hint {
-            return Ok(Decision::Allow);
-        }
-
-        // Mainnet + destructive: no engine configured.
-        Err(PolicyError::NotImplemented)
+        Err(PolicyError::NotImplemented {
+            chain: profile.chain_id,
+        })
     }
 }
 
@@ -2200,6 +2201,13 @@ mod tests {
         Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
             .with_noop_engine()
             .build()
+    }
+
+    fn protected_testnet_profile() -> Profile {
+        let mut profile = testnet_profile();
+        profile.protections =
+            Some(crate::profile::protections::ProtectionSetting::MainnetEquivalent);
+        profile
     }
 
     fn mainnet_profile() -> Profile {
@@ -2278,63 +2286,67 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn mainnet_read_tool_allowed() {
+    fn protected_read_tool_allowed() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let engine = NoopPolicyEngine;
-        let result = engine.evaluate(
-            &read_tool(),
-            &serde_json::Value::Null,
-            &mainnet_profile(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            1_700_000_000_000,
-        );
-        assert_eq!(result.unwrap(), Decision::Allow);
+        for profile in [mainnet_profile(), protected_testnet_profile()] {
+            let result = engine.evaluate(
+                &read_tool(),
+                &serde_json::Value::Null,
+                &profile,
+                None,
+                None,
+                None,
+                None,
+                None,
+                1_700_000_000_000,
+            );
+            assert_eq!(result.unwrap(), Decision::Allow, "{}", profile.chain_id);
+        }
     }
 
     #[test]
     #[serial_test::serial]
-    fn mainnet_destructive_tool_not_implemented() {
+    fn protected_destructive_tool_not_implemented() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let engine = NoopPolicyEngine;
-        let result = engine.evaluate(
-            &destructive_tool(),
-            &serde_json::Value::Null,
-            &mainnet_profile(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            1_700_000_000_000,
-        );
-        assert!(
-            matches!(result, Err(PolicyError::NotImplemented)),
-            "expected NotImplemented, got {result:?}"
-        );
+        for (profile, expected) in [
+            (
+                mainnet_profile(),
+                "policy engine not implemented for mainnet destructive tools; configure a full \
+                 policy engine to enable mainnet writes (policy.engine_required)",
+            ),
+            (
+                protected_testnet_profile(),
+                "policy engine not implemented for destructive tools on a protected profile; \
+                 configure a full policy engine (policy.engine_required)",
+            ),
+        ] {
+            let result = engine.evaluate(
+                &destructive_tool(),
+                &serde_json::Value::Null,
+                &profile,
+                None,
+                None,
+                None,
+                None,
+                None,
+                1_700_000_000_000,
+            );
+            let error = result.unwrap_err();
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(error.wire_code(), "policy.engine_required");
+        }
     }
 
     #[test]
     fn noop_engine_is_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<NoopPolicyEngine>();
-    }
-
-    #[test]
-    fn policy_error_not_implemented_message_contains_engine_required() {
-        let err = PolicyError::NotImplemented;
-        let msg = err.to_string();
-        assert!(
-            msg.contains("policy.engine_required"),
-            "error message must reference the wire-format code: {msg}"
-        );
     }
 
     /// The remedy names one rule in the singular, two with "and", and three or
@@ -2386,7 +2398,7 @@ mod tests {
                 PolicyError::MainnetMinimumUnmet { .. } => {}
                 PolicyError::PinUnusable { .. } => {}
                 PolicyError::TestOwnerKeyRefused => {}
-                PolicyError::NotImplemented => {}
+                PolicyError::NotImplemented { .. } => {}
                 PolicyError::PolicyFileLoadFailed { .. } => {}
                 PolicyError::PolicyFileParseFailed { .. } => {}
                 PolicyError::OwnerSignatureInvalid { .. } => {}
@@ -2423,7 +2435,9 @@ mod tests {
                 detail: detail.to_owned(),
             },
             PolicyError::TestOwnerKeyRefused,
-            PolicyError::NotImplemented,
+            PolicyError::NotImplemented {
+                chain: crate::profile::caip2::Caip2::Testnet,
+            },
             PolicyError::PolicyFileLoadFailed {
                 detail: detail.to_owned(),
             },
@@ -2467,7 +2481,7 @@ mod tests {
             PolicyError::MainnetMinimumUnmet { .. } => "policy.mainnet_minimum_unmet",
             PolicyError::PinUnusable { .. } => "policy.pin_unusable",
             PolicyError::TestOwnerKeyRefused => "policy.engine_unavailable",
-            PolicyError::NotImplemented => "policy.engine_required",
+            PolicyError::NotImplemented { .. } => "policy.engine_required",
             PolicyError::PolicyFileLoadFailed { .. } => "policy.policy_file_load_failed",
             PolicyError::PolicyFileParseFailed { .. } => "policy.policy_file_parse_failed",
             PolicyError::OwnerSignatureInvalid { .. } => "policy.owner_signature_invalid",
