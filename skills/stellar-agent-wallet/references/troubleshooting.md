@@ -875,8 +875,9 @@ the built-in default, or a presented or staged envelope's fee.
 Nothing was signed or sent.
 
 Follow the remedy in the message. Accept a lower percentile, lower the explicit
-fee, pass an explicit fee within the cap, or prepare again with a fee within
-the cap. Raising the cap or lowering `classic_fee_per_op_stroops` is an
+fee, or pass an explicit fee within the cap. For an envelope's fee, prepare again
+with a fee within the cap. If an operation record stores that envelope, first let
+the record's window end, then prepare under a new `business_id`. Raising the cap or lowering `classic_fee_per_op_stroops` is an
 operator decision.
 
 `validation.mainnet_fee_cap_required` means a protected action lacks its required

@@ -4387,7 +4387,7 @@ pub(super) struct SuppliedProof {
 
 impl SuppliedProof {
     /// Whether the call presents neither field.
-    fn is_absent(&self) -> bool {
+    pub(super) fn is_absent(&self) -> bool {
         self.nonce.is_none() && self.attestation.is_none()
     }
 }
@@ -6994,12 +6994,28 @@ pub(crate) mod tests {
                     ledger_reads: Arc::default(),
                 }
             }
-        }
 
-        impl Respond for FloorRpc {
-            fn respond(&self, request: &Request) -> ResponseTemplate {
-                let body: Value = serde_json::from_slice(&request.body).unwrap();
-                let method_name = body["method"].as_str().unwrap_or_default();
+            /// Serves `rpc`. A request without an answer here fails the test
+            /// that sent it, when the test drops `rpc`: a panic in a responder
+            /// only answers status 500.
+            pub(crate) async fn mount(self, rpc: &MockServer) {
+                let known = self.clone();
+                Mock::given(move |request: &Request| {
+                    known.result(&request.body_json().unwrap()).is_none()
+                })
+                .respond_with(ResponseTemplate::new(500))
+                .expect(0)
+                .named("a request that FloorRpc does not answer")
+                .mount(rpc)
+                .await;
+                Mock::given(method("POST"))
+                    .respond_with(self)
+                    .mount(rpc)
+                    .await;
+            }
+
+            /// The result of the request `body`, or `None` for an unknown method.
+            fn result(&self, body: &Value) -> Option<Value> {
                 let now_s = stellar_agent_network::clock::now_ms().unwrap() / 1_000;
                 let fees = json!({
                     "max": "100", "min": "100", "mode": "100", "p10": "100", "p20": "100",
@@ -7007,8 +7023,13 @@ pub(crate) mod tests {
                     "p80": "100", "p90": "100", "p95": "100", "p99": "100",
                     "transactionCount": "10", "ledgerCount": 5
                 });
-                let result = match method_name {
+                Some(match body["method"].as_str()? {
                     "getNetwork" => get_network_result(TESTNET_PASSPHRASE),
+                    "getLatestLedger" => json!({
+                        "id": "ab".repeat(32),
+                        "sequence": 2000,
+                        "protocolVersion": 27
+                    }),
                     "getHealth" => {
                         let status = if self.unhealthy_after_reads.load(Ordering::SeqCst)
                             && self.ledger_reads.load(Ordering::SeqCst) >= 1
@@ -7040,7 +7061,6 @@ pub(crate) mod tests {
                         "latestLedger": 2000
                     }),
                     "getLedgerEntries" => {
-                        self.ledger_reads.fetch_add(1, Ordering::SeqCst);
                         let requested: Vec<&str> = body["params"]["keys"]
                             .as_array()
                             .map(|keys| keys.iter().filter_map(Value::as_str).collect())
@@ -7071,7 +7091,7 @@ pub(crate) mod tests {
                         json!({ "entries": entries, "latestLedger": 2000 })
                     }
                     "sendTransaction" => json!({
-                        "hash": send_transaction_hash_hex(&body, TESTNET_PASSPHRASE),
+                        "hash": send_transaction_hash_hex(body, TESTNET_PASSPHRASE),
                         "status": "PENDING",
                         "latestLedger": 2000,
                         "latestLedgerCloseTime": now_s.to_string()
@@ -7084,12 +7104,21 @@ pub(crate) mod tests {
                         "latestLedger": 2002,
                         "oldestLedger": 1
                     }),
-                    other => panic!("unexpected RPC method {other}"),
-                };
+                    _ => return None,
+                })
+            }
+        }
+
+        impl Respond for FloorRpc {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let body: Value = request.body_json().unwrap();
+                if body["method"] == "getLedgerEntries" {
+                    self.ledger_reads.fetch_add(1, Ordering::SeqCst);
+                }
                 ResponseTemplate::new(200).set_body_json(json!({
                     "jsonrpc": "2.0",
                     "id": body["id"],
-                    "result": result,
+                    "result": self.result(&body),
                 }))
             }
         }
@@ -7184,10 +7213,7 @@ pub(crate) mod tests {
                 let unhealthy_after_reads = Arc::clone(&responder.unhealthy_after_reads);
                 let ledger_reads = Arc::clone(&responder.ledger_reads);
                 let rpc = MockServer::start().await;
-                Mock::given(method("POST"))
-                    .respond_with(responder)
-                    .mount(&rpc)
-                    .await;
+                responder.mount(&rpc).await;
 
                 let mut wallet = WalletConfig::default();
                 wallet.mlock_required = MlockRequired::Warn;
@@ -19891,6 +19917,33 @@ pub(crate) mod tests {
                     "{tool:?} allowed: {replay}"
                 );
                 assert_eq!(run.control.count("sendTransaction"), 0, "{tool:?}");
+            }
+        }
+
+        /// The enrollment is read once at the signature, and once more when a
+        /// nonce was spent: before it by the other tools, after it by a payment.
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn mainnet_classic_commits_read_the_enrollment_twice_only_with_a_nonce() {
+            for tool in Tool::ALL {
+                for envelope in [false, true] {
+                    let run = ClassicRun::new(tool).await;
+                    let run = if envelope { run.envelope_route() } else { run };
+                    let reads = Arc::new(AtomicU32::new(0));
+                    let counted = Arc::clone(&reads);
+                    observe(&run.f.on_identity_read, move || {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                    });
+                    let result = run.commit().await;
+                    assert_eq!(result["ok"], true, "{tool:?} {envelope}: {result}");
+                    assert_eq!(
+                        reads.load(Ordering::SeqCst),
+                        1 + u32::from(envelope),
+                        "{tool:?} {envelope}"
+                    );
+                }
             }
         }
 

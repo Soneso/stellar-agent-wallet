@@ -358,8 +358,8 @@ The grant lease spans nonce consumption, final resolution and submission.
 Submission holds it through the send, any oracle reads and the complete outcome report.
 Final resolution independently checks intent, exact grant facts and grant expiry.
 The commit reuses the catch-up source account and obtains one witness over the
-final rebuilt bytes. A witness or final cap, margin or grant refusal before
-nonce consumption leaves the original nonce usable. A later resolver or
+final rebuilt bytes. A witness, endpoint, signer or final cap, margin or grant
+refusal before nonce consumption leaves the original nonce usable. A later resolver or
 revalidation failure after consumption leaves it spent even if nothing is signed.
 
 Legacy envelope-only records retain their original bound and byte equality.
@@ -714,5 +714,6 @@ from that envelope. If the first-invoke gate fires, the call returns
 `toolset.first_invoke_approval_required` with the approval nonce; once a grant exists,
 the composed payment policies decide whether per-action approval is required. When
 they require it, a gated commit without `approval_nonce` and `approval_attestation`
-queues that approval and answers `policy.approval_required` without the nonce. The
+queues that approval and answers `policy.approval_required` without the nonce. A
+commit with only one of the two answers the same code and queues nothing. The
 operator reads the nonce from `stellar-agent approve list`.

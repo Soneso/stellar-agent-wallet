@@ -522,9 +522,6 @@ impl WalletServer {
                     attestation: args.approval_attestation.clone(),
                 },
                 witness_inputs: witness_inputs.into(),
-                identity_view: None,
-                payment: false,
-                toolset: None,
             },
         )
         .await
@@ -1709,6 +1706,7 @@ impl WalletServer {
             Some(&floor_hook),
             operation.as_ref(),
             None,
+            None::<crate::tools::submission_record::NoConsume>,
         )
         .await
         {

@@ -11,6 +11,8 @@
 //! The four MCP classic commit tools submit through one shared helper. Each
 //! tool's file owes exactly one call to that helper, and the helper's file is
 //! a covered source whose seam calls carry the recorders.
+//!
+//! A payment commit authorizes, then obtains the witness, then executes.
 
 #![allow(clippy::expect_used, clippy::panic, reason = "source-scan assertions")]
 
@@ -1065,6 +1067,26 @@ impl<'ast> Visit<'ast> for RecorderSites {
         }
         visit::visit_expr_method_call(self, call);
     }
+}
+
+#[test]
+fn a_payment_commit_authorizes_before_the_witness_and_the_execution() {
+    let file = "crates/stellar-agent-network/src/payment.rs";
+    let source = std::fs::read_to_string(workspace_root().join(file)).expect("source file");
+    stellar_agent_test_support::source_order::assert_calls_in_order(
+        file,
+        &source,
+        "pub async fn commit<",
+        &[
+            "checked_rebuild_intent(",
+            "= match self {",
+            "authorize(&envelope",
+            "finalize_canonical(",
+            "obtain_classic_witness_bound(",
+            "obtain_classic_witness(",
+            "execute(decision",
+        ],
+    );
 }
 
 #[test]

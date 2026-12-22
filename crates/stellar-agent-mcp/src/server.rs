@@ -653,7 +653,7 @@ fn build_policy_engine(
 #[derive(Clone)]
 pub struct WalletServer {
     #[cfg(test)]
-    behind_write_latch: bool,
+    pub(crate) behind_write_latch: bool,
     pub(crate) profile: Arc<Profile>,
     /// The audit binding check stored at startup from the profile's origin.
     ///
@@ -1897,7 +1897,11 @@ impl<'a, T> MainnetWriteGuard<'a, T> {
 pub(crate) type ClassicWriteGuard<'a> = MainnetWriteGuard<'a, WriteContext>;
 
 impl<'a> ClassicWriteGuard<'a> {
-    /// The classic payment routes execute only a mainnet context.
+    /// The same evidence with the mainnet context, for a write that runs only
+    /// on mainnet. A payment commit takes either context from [`Self::for_chain`].
+    ///
+    /// # Errors
+    /// Refuses a testnet context with `network.mainnet_write_forbidden`.
     pub(crate) fn execution(&self) -> Result<MainnetWriteGuard<'a>, rmcp::model::CallToolResult> {
         self.for_chain(|context| match context {
             WriteContext::Mainnet(context) => Some(context),

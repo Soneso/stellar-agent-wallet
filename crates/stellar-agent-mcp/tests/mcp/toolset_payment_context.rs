@@ -551,6 +551,8 @@ struct Harness {
     toolsets: TempDir,
     writers: Arc<Mutex<Option<Arc<Writers>>>>,
     nonce_lease_seen: Arc<Mutex<Vec<bool>>>,
+    /// Revokes the signer's enrollment at the next read of the nonce key.
+    revoke_at_nonce: Arc<std::sync::atomic::AtomicBool>,
     _grant_dir: TempDir,
     _home: stellar_agent_test_support::StellarAgentHomeGuard,
     _sandbox: stellar_agent_test_support::sandbox::StateSandbox,
@@ -569,11 +571,22 @@ impl Harness {
         let nonce_lease_seen = Arc::new(Mutex::new(Vec::new()));
         let observed = Arc::clone(&nonce_lease_seen);
         let during_nonce = Arc::clone(&writers);
+        let revoke_at_nonce = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let revoked = Arc::clone(&revoke_at_nonce);
+        let identity = stellar_agent_core::profile::schema::signer_identity_entry_ref(
+            &stellar_agent_core::profile::schema::KeyringEntryRef::new("svc", name),
+        );
         stellar_agent_test_support::keyring_mock::install_with_read_hooks(vec![
             stellar_agent_test_support::keyring_mock::ReadHook::new(
                 "n-svc",
                 "n-acct",
                 Arc::new(move || {
+                    if revoked.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        keyring_core::Entry::new(&identity.service, &identity.account)
+                            .unwrap()
+                            .delete_credential()
+                            .unwrap();
+                    }
                     if let Some(writers) = during_nonce.lock().unwrap().as_ref() {
                         let locked = matches!(writers.revoke(), Err(ApprovalError::WriterLocked));
                         let unchanged = writers.bytes() == *writers.before.lock().unwrap();
@@ -672,6 +685,7 @@ impl Harness {
             toolsets,
             writers,
             nonce_lease_seen,
+            revoke_at_nonce,
             _grant_dir: grant_dir,
             _home: home,
             _sandbox: sandbox,
@@ -1439,7 +1453,8 @@ async fn composition_bounds_ties_and_denials() {
 /// A composed approval requirement without a proof queues once, under the
 /// composed interval, before any nonce use or send. A repeat and a direct
 /// preparation of the same envelope reuse that approval, and the attested
-/// proof then submits once under the original nonce.
+/// proof then submits once under the original nonce. A proof with one half
+/// missing queues nothing.
 #[tokio::test]
 #[serial]
 async fn composed_approval_queues_before_the_nonce_and_submits_with_its_proof() {
@@ -1453,6 +1468,16 @@ async fn composed_approval_queues_before_the_nonce_and_submits_with_its_proof() 
         .decide("stellar_pay_commit", approval("routed", 300));
     h.engine
         .decide("stellar_toolset_invoke", approval("outer", 120));
+    // Half a proof refuses as the direct commit does and queues nothing.
+    for half in ["approval_nonce", "approval_attestation"] {
+        let mut partial = args.clone();
+        partial[half] = json!("A".repeat(43));
+        let refused = h.commit(&partial, DEST_G, AMOUNT).await;
+        let direct = h.direct_commit(&partial).await;
+        assert_eq!(code(&refused), "policy.approval_required", "{refused}");
+        assert_eq!(refused["error"], direct["error"], "{half}");
+        assert!(h.pending().is_empty(), "{half}");
+    }
     let mut queued = Vec::new();
     for _ in 0..2 {
         let body = h.commit(&args, DEST_G, AMOUNT).await;
@@ -1772,7 +1797,9 @@ async fn public_payment_reports_coordination_busy_without_writing() {
 }
 
 /// A grant revoked or expired before acquisition refuses with its own code
-/// before the nonce is used; after a new grant the same commit submits.
+/// before the nonce is used, and so does a missing signer key, also on a direct
+/// commit and before an expired nonce. With a new grant and the key the same
+/// commit submits.
 #[tokio::test]
 #[serial]
 async fn changed_or_expired_grant_refuses_before_the_nonce() {
@@ -1797,9 +1824,50 @@ async fn changed_or_expired_grant_refuses_before_the_nonce() {
     assert_eq!(h.sends().await, 0);
 
     grant(&h.name, &h.grants, DEST_G, now_unix_ms().unwrap()).unwrap();
+    let signer = keyring_core::Entry::new("svc", &h.name).unwrap();
+    let seed = signer.get_password().unwrap();
+    signer.delete_credential().unwrap();
+    let mut expired = args.clone();
+    expired["expires_at_unix_ms"] = json!(1);
+    for args in [&args, &expired] {
+        for body in [
+            h.commit(args, DEST_G, AMOUNT).await,
+            h.direct_commit(args).await,
+        ] {
+            assert_eq!(code(&body), "auth.keyring_not_found", "{body}");
+        }
+    }
+    signer.set_password(&seed).unwrap();
+    let body = h.direct_commit(&expired).await;
+    assert_eq!(code(&body), "nonce.expired", "{body}");
+    assert_eq!(h.sends().await, 0);
     let body = h.commit(&args, DEST_G, AMOUNT).await;
     assert_eq!(body["ok"], true, "{body}");
     assert_eq!(h.sends().await, 1);
+}
+
+/// An enrollment revoked while the nonce is spent blocks the signature on
+/// both routes. The nonce is used, so the same commit cannot run again.
+#[tokio::test]
+#[serial]
+async fn an_enrollment_revoked_at_the_nonce_blocks_the_signature() {
+    for toolset in [true, false] {
+        let h = Harness::new(&format!("revoked-at-nonce-{toolset}")).await;
+        let prepared = h.prepare(DEST_G, AMOUNT).await;
+        let args = h.commit_args(&prepared, DEST_G, AMOUNT);
+        h.revoke_at_nonce
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        for expected in ["auth.enrolled_identity_unusable", "nonce.replayed"] {
+            let body = if toolset {
+                h.commit(&args, DEST_G, AMOUNT).await
+            } else {
+                h.direct_commit(&args).await
+            };
+            assert_eq!(code(&body), expected, "{toolset}: {body}");
+            crate::common::store_signer_identity("svc", &h.name, [0x61; 32]);
+        }
+        assert_eq!(h.sends().await, 0, "{toolset}");
+    }
 }
 
 /// A grant whose end passes between lease acquisition and nonce recording

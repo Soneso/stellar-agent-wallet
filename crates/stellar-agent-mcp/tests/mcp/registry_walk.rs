@@ -1412,11 +1412,12 @@ fn write_audit_routes_both_branches_through_the_keyed_preflight() {
 /// checks: the invoke handler routes a signing action to the gated resolver,
 /// the resolver hands a verified invocation to the gated commit route, that
 /// route dispatches to the gated tool router with the payment context, and
-/// the router's payment arm calls `stellar_pay_commit_impl` with it. The
-/// handler reads the approval through `mainnet_authority` or the testnet gate,
-/// acquires the writer through `write_audit`, and only then signs through
-/// `sign_and_submit_classic`, so the toolset commit acquires the audit writer
-/// before the signing key loads on mainnet and off it.
+/// the router's payment arm calls `stellar_pay_commit_impl` with it. That
+/// handler runs every way of a payment through `commit_payment`, which reads the
+/// approval through `mainnet_authority` or the testnet gate, acquires the
+/// writer through `write_audit`, takes the grant lease, and only then signs
+/// through `sign_and_submit_classic`, which consumes the nonce after its own
+/// checks and before it resolves or signs.
 #[test]
 fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_signer() {
     let toolsets = include_str!("../../src/tools/toolsets.rs");
@@ -1464,17 +1465,21 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
             "mainnet_authority(",
             "finalize_canonical(",
             ".write_audit()",
-            "toolset_restriction(",
-            "commit_envelope_and_verify_nonce_with_candidate(",
             "sign_and_submit_classic(",
         ],
     );
     let pay = include_str!("../../src/tools/pay.rs");
+    assert_calls_in_order(
+        "pay.rs",
+        pay,
+        "pub(super) async fn stellar_pay_commit_impl(",
+        &["self.commit_payment(testnet", "self.commit_payment(mainnet"],
+    );
     for read in ["mainnet_authority(", "verify_attestation_gate("] {
         assert_called_between(
             "pay.rs",
             pay,
-            "pub(super) async fn stellar_pay_commit_impl(",
+            "async fn commit_payment<",
             read,
             ".write_audit()",
             "sign_and_submit_classic(",
@@ -1483,10 +1488,25 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
     assert_called_between(
         "pay.rs",
         pay,
-        "pub(super) async fn stellar_pay_commit_impl(",
+        "async fn commit_payment<",
         ".write_audit()",
         "toolset_restriction(",
         "sign_and_submit_classic(",
+    );
+    assert_calls_in_order(
+        "pay.rs",
+        pay,
+        "async fn commit_payment<",
+        &[
+            "async |(outcome, facts), candidate|",
+            "submission_flow::audit_legs(",
+            ".write_audit()",
+            "classic_commit_entry(",
+            "Nonce::from_base64(",
+            "sign_and_submit_classic(",
+            "commit_envelope_and_verify_nonce_with_candidate(",
+            "decision = \"submitted\"",
+        ],
     );
     assert_calls_in_order(
         "submission_record.rs",
@@ -1494,10 +1514,15 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
         "pub(super) async fn sign_and_submit_classic<",
         &[
             "audit.ok_or_else(",
-            "mainnet_enrolled_signer(",
+            "let signer = server.mainnet_enrolled_signer(",
+            "consume(request.restriction",
+            "  server.mainnet_enrolled_signer(",
             "resolve_canonical_tx_sign(",
             "begin_canonical_attempt(",
             "resolve_tx_sign(",
+            "enrolled_keyring_signer(",
+            "consume(restriction",
+            "attach_signature(",
         ],
     );
 }
@@ -1659,7 +1684,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
         (
             "pay.rs",
             include_str!("../../src/tools/pay.rs"),
-            "pub(super) async fn stellar_pay_commit_impl(",
+            "async fn commit_payment<",
         ),
         (
             "claim.rs",

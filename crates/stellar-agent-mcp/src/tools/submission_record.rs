@@ -18,6 +18,7 @@ use stellar_agent_core::policy::{PolicyEngine, ToolDescriptor};
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_defi::adapter::{DefiAdapter, DefiAdapterCtx};
 use stellar_agent_defi::dispatch::{GateOutcome, dispatch_gate};
+use stellar_agent_network::mainnet::restriction::ToolsetRestriction;
 use stellar_agent_network::submission_flow::{
     self, PreparedRecorder, RecorderInputs, UnresolvedSubmission, assemble_recorder,
     checked_sizing, open_receipts,
@@ -393,6 +394,10 @@ impl crate::server::WalletServer {
     }
 }
 
+/// The `consume` type of a caller that has no nonce to spend at the signature.
+pub(super) type NoConsume =
+    fn(Option<&ToolsetRestriction>) -> std::future::Ready<Result<(), CallToolResult>>;
+
 /// Signs and submits the approved bytes under the same client and consumer.
 ///
 /// Under a guard with an operation record, the record's next attempt is
@@ -406,11 +411,18 @@ impl crate::server::WalletServer {
 /// this function holds it through the signing and the awaited submission and
 /// drops it after the submission returns. Either way, the approval
 /// consumption a restricted outcome leaves owed completes after the drop.
+///
+/// `consume` spends the caller's single-use nonce under that restriction. It
+/// runs after every check here that needs no signature and before the
+/// authorization or the signature, so an earlier refusal leaves the nonce
+/// usable. The enrollment is then read again, since the replay store can wait.
+/// A caller without a nonce to spend here passes [`NoConsume`] and has one read.
+/// The mint repeats the authority, policy and ledger checks later.
 #[allow(
     clippy::too_many_arguments,
     reason = "one call owns the signing and submission lifecycle"
 )]
-pub(super) async fn sign_and_submit_classic<C: CheckedChain>(
+pub(super) async fn sign_and_submit_classic<C: CheckedChain, E: From<CallToolResult>>(
     server: &crate::server::WalletServer,
     guard: Option<&crate::server::MainnetWriteGuard<'_, CheckedWriteContext<C>>>,
     authority: Option<&stellar_agent_network::mainnet::authority::MainnetAuthority<'_>>,
@@ -423,8 +435,9 @@ pub(super) async fn sign_and_submit_classic<C: CheckedChain>(
     witness: Option<&stellar_agent_network::cross_check::CrossCheckWitness>,
     floor: Option<&dyn SequenceFloorHook>,
     operation: Option<&stellar_agent_network::policy_state::OperationHandle>,
-    restriction: Option<stellar_agent_network::mainnet::restriction::ToolsetRestriction>,
-) -> Result<stellar_agent_network::submit::SubmissionResult, CallToolResult>
+    restriction: Option<ToolsetRestriction>,
+    consume: Option<impl AsyncFnOnce(Option<&ToolsetRestriction>) -> Result<(), E>>,
+) -> Result<stellar_agent_network::submit::SubmissionResult, E>
 where
     RecorderSubmitGrant: From<SubmitGrant<C>>,
 {
@@ -543,6 +556,11 @@ where
             restriction,
             sac_payment_context: None,
         };
+        if let Some(consume) = consume {
+            consume(request.restriction.as_ref()).await?;
+            // An enrollment revoked during that wait still blocks the signature.
+            server.mainnet_enrolled_signer(guard).map_err(render)?;
+        }
         // A canonical operation's authorization is minted inside its attempt's
         // begin, so no mint, approval consumption or attempt commits alone; a
         // refusal there leaves nothing to clean up.
@@ -585,7 +603,7 @@ where
                     authorization.id(),
                     stellar_agent_network::mainnet::resolve::InvalidationStage::SignRefused,
                 );
-                return Err(render(error));
+                return Err(render(error).into());
             }
             authorization
         };
@@ -621,24 +639,38 @@ where
         result.map(|(_, submitted)| submitted).map_err(|failure| {
             policy_denial_result(&failure.error)
                 .unwrap_or_else(|| super::common::envelope_error_result(&failure.envelope))
+                .into()
         })
     } else {
-        let timeout = record.profile.submit_timeout();
+        let profile = record.profile;
+        let profile_name = record.profile_name.clone();
+        let timeout = profile.submit_timeout();
+        let owner = server.established_owner();
         let handle = stellar_agent_network::keyring::enrolled_keyring_signer(
-            &record.profile_name,
-            record.profile,
+            &profile_name,
+            profile,
             source,
-            server.established_owner().as_ref(),
+            owner.as_ref(),
         )
         .await
         .map_err(render)?;
-        let signed = attach_signature(envelope, &handle, server.context.network_passphrase())
-            .await
-            .map_err(render)?;
         let recorder = build_recorder(record, floor)
             .map_err(render)?
             .with_witness(witness)
             .with_deferred_approval(restricted);
+        if let Some(consume) = consume {
+            consume(restriction.as_ref()).await?;
+            // An enrollment revoked during that wait still blocks the signature.
+            stellar_agent_network::keyring::read_and_check_signer_binding(
+                &profile_name,
+                profile,
+                owner.as_ref(),
+            )
+            .map_err(render)?;
+        }
+        let signed = attach_signature(envelope, &handle, server.context.network_passphrase())
+            .await
+            .map_err(render)?;
         let result = submit_transaction_and_wait(
             client,
             &signed,
@@ -652,7 +684,7 @@ where
         // outcome report; the owed approval completes after it drops.
         drop(restriction);
         recorder.complete_owed_approval();
-        result.map_err(|error| submission_error_result(&error, &signed))
+        result.map_err(|error| submission_error_result(&error, &signed).into())
     }
 }
 
@@ -1546,7 +1578,9 @@ mod tests {
     /// approval without a store, an unregistered tool, unreadable receipts,
     /// an unreadable window and a window of another chain. Policy authority
     /// owes no tombstone: without an approval store its recorder is prepared,
-    /// and the resolver then refuses the missing witness.
+    /// and the resolver then refuses the missing witness. An enrollment that is
+    /// missing refuses too, and so does one revoked while the nonce is spent.
+    /// Only the last two rows reach the nonce.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
     #[serial_test::serial(keyring)]
@@ -1555,12 +1589,14 @@ mod tests {
         use crate::tools::common::tests::mainnet::{mount_rpc, payment_witness, routed_fixture};
         use stellar_agent_network::mainnet::{MainnetConsumer, authority::MainnetAuthority};
         for defect in [
-            "policy",
+            "signer",
             "approval_dir",
             "registry",
             "receipts",
             "window",
             "window_chain",
+            "revoked",
+            "policy",
         ] {
             let rpc = wiremock::MockServer::start().await;
             let f = routed_fixture(|raw| raw, &rpc);
@@ -1617,6 +1653,19 @@ mod tests {
             }
             let window_before = std::fs::read(f.server.window_store.path()).ok();
             let writer = Arc::clone(readiness.writer());
+            let identity = stellar_agent_core::profile::schema::signer_identity_entry_ref(
+                &profile.mcp_signer_default,
+            );
+            let revoke = || {
+                keyring_core::Entry::new(&identity.service, &identity.account)
+                    .unwrap()
+                    .delete_credential()
+                    .unwrap();
+            };
+            if defect == "signer" {
+                revoke();
+            }
+            let mut spent = false;
             let (capture, _capture_guard) =
                 stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent"));
             let result = sign_and_submit_classic(
@@ -1654,8 +1703,16 @@ mod tests {
                 None,
                 None,
                 None,
+                Some(async |_: Option<&ToolsetRestriction>| {
+                    spent = true;
+                    if defect == "revoked" {
+                        revoke();
+                    }
+                    Ok::<_, CallToolResult>(())
+                }),
             )
             .await;
+            assert_eq!(spent, matches!(defect, "revoked" | "policy"), "{defect}");
             let Err(result) = result else {
                 panic!("accepted {defect}")
             };
@@ -1663,6 +1720,7 @@ mod tests {
             let expected = match defect {
                 "policy" => "network.mainnet_authorization_refused",
                 "window_chain" => "policy.window_chain_mismatch",
+                "signer" | "revoked" => "auth.enrolled_identity_unusable",
                 _ => "submission.record_unavailable",
             };
             assert_eq!(code, expected, "{defect}");
@@ -1707,7 +1765,7 @@ mod tests {
     /// The post-send oracle client is built only for the signed oracle host:
     /// a write context whose stored profile names another oracle than the
     /// verified enablement refuses with `network.mainnet_authorization_refused`
-    /// before the signer loads.
+    /// before the nonce is spent and the signer loads.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
     #[serial_test::serial(keyring)]
@@ -1786,6 +1844,11 @@ mod tests {
             None,
             None,
             None,
+            Some(
+                async |_: Option<&ToolsetRestriction>| -> Result<(), CallToolResult> {
+                    panic!("the nonce is spent before the oracle client is built")
+                },
+            ),
         )
         .await;
         let refusal = match result {
@@ -1817,22 +1880,22 @@ mod tests {
         assert_eq!(f.seed_reads.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
-    /// Protected testnet runs the guarded body in both builds: the write is
-    /// signed under a testnet authorization and sent once.
-    #[tokio::test]
-    #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
-    #[serial_test::serial]
-    async fn protected_testnet_signs_and_submits_under_its_guard() {
-        use crate::server::{WalletServer, WriteContext};
+    /// A protected testnet server for profile `name` whose policy allows a payment of 17 stroops
+    /// under each of `tools`, with its fixture, endpoint and unsigned envelope.
+    async fn protected_testnet_server(
+        name: &str,
+        tools: &[&str],
+    ) -> (
+        crate::server::WalletServer,
+        stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture,
+        wiremock::MockServer,
+        stellar_agent_test_support::SignedTestEnvelope,
+    ) {
         use crate::tools::common::tests::classic_floor_fixture::{ACCOUNT_SEQUENCE, FloorRpc};
         use stellar_agent_core::approval::mainnet_fixtures::{
             ALLOWED_DESTINATION, ENDPOINT_HOST, MainnetConsentFixture, ORACLE_HOST,
         };
-        use stellar_agent_core::mainnet::decision::{AuthorityScope, MainnetDecision};
         use stellar_agent_core::profile::{caip2::Caip2, name::ProfileNameSource};
-        use stellar_agent_network::mainnet::{MainnetConsumer, authority::MainnetAuthority};
-        const NAME: &str = "mcp-testnet-write";
         const SEED: [u8; 32] = [8; 32];
         let now_ms = stellar_agent_network::clock::now_ms().unwrap();
         let recipient = stellar_agent_test_support::SignedTestEnvelope::builder(SEED).build();
@@ -1843,23 +1906,27 @@ mod tests {
             .muxed_destination_id(7)
             .time_bounds(0, now_ms / 1000 + 120)
             .build();
-        let fixture = MainnetConsentFixture::with_chain_profile(NAME, Caip2::Testnet, |profile| {
+        let fixture = MainnetConsentFixture::with_chain_profile(name, Caip2::Testnet, |profile| {
             profile.mcp_signer_default.account = envelope.source().to_owned();
             // No oracle witness is due below the threshold for a destination
             // that names its recipient.
             profile.cross_check_threshold_stroops = 1_000;
         });
-        fixture.write_signed(
-            &fixture
-                .policy_body(
-                    2,
-                    &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
-                )
-                .replace(ALLOWED_DESTINATION, recipient.destination())
-                .replace("\"stellar_pay\"", "\"stellar_pay_commit\"")
-                .replace("\"require_approval\"", "\"allow\"")
-                .replace("ttl_secs = 3600", ""),
-        );
+        let body = fixture
+            .policy_body(
+                2,
+                &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
+            )
+            .replace(ALLOWED_DESTINATION, recipient.destination())
+            .replace("\"require_approval\"", "\"allow\"")
+            .replace("ttl_secs = 3600", "");
+        let start = body.find("[[rules]]").unwrap();
+        let end = start + body[start..].find("\n\n[[rules]]").unwrap() + 2;
+        let rules: String = tools
+            .iter()
+            .map(|tool| body[start..end].replace("\"stellar_pay\"", &format!("\"{tool}\"")))
+            .collect();
+        fixture.write_signed(&format!("{}{rules}{}", &body[..start], &body[end..]));
         fixture.enroll_agent(SEED);
         for key in [
             &fixture.profile().audit_log_hash_chain_key_id,
@@ -1869,8 +1936,7 @@ mod tests {
                 .unwrap();
         }
         let rpc = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("POST"))
-            .respond_with(FloorRpc::healthy(envelope.source(), vec![]))
+        FloorRpc::healthy(envelope.source(), vec![])
             .mount(&rpc)
             .await;
         let server = WalletServer::new_with_selection_and_routes_for_test(
@@ -1880,9 +1946,56 @@ mod tests {
             &[(ENDPOINT_HOST, &rpc.uri()), (ORACLE_HOST, &rpc.uri())],
         )
         .unwrap();
-        let guard = server
-            .write_evidence()
-            .unwrap()
+        (server, fixture, rpc, envelope)
+    }
+
+    /// Asserts that the one attempt in the window of `server` recorded the
+    /// oracle's latest ledger before the exposure.
+    fn assert_pre_exposure_ledger(server: &crate::server::WalletServer) {
+        let state = crate::tools::common::tests::window_state(server.window_store.path()).unwrap();
+        let attempts = &state["operations"]["records"][0]["attempts"];
+        assert_eq!(attempts[0]["pre_exposure_ledger"], 2000, "{state}");
+    }
+
+    /// Protected testnet runs the guarded body in both builds: the write is
+    /// signed under a testnet authorization and sent once.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn protected_testnet_signs_and_submits_under_its_guard() {
+        use crate::server::WriteContext;
+        use stellar_agent_core::mainnet::decision::{AuthorityScope, MainnetDecision};
+        use stellar_agent_core::profile::caip2::Caip2;
+        use stellar_agent_network::mainnet::{MainnetConsumer, authority::MainnetAuthority};
+        use stellar_agent_network::operation_entry::{envelope_max_time, envelope_slot};
+        use stellar_agent_network::policy_state::{
+            BusinessId, OpenOutcome, OpenRequest, OperationKind, OperationTool,
+        };
+        const NAME: &str = "mcp-testnet-write";
+        let now_ms = stellar_agent_network::clock::now_ms().unwrap();
+        let (server, _fixture, rpc, envelope) =
+            protected_testnet_server(NAME, &["stellar_pay_commit"]).await;
+        let evidence = server.write_evidence().unwrap();
+        let xdr = envelope.envelope_xdr();
+        let operation = server
+            .operation_step(|recorder| {
+                let opened = recorder.open(&OpenRequest {
+                    business_id: Some(BusinessId::parse("testnet-signature").unwrap()),
+                    tool: OperationTool::StellarPay,
+                    kind: OperationKind::Pay,
+                    intent: envelope_slot(&[7; 32], xdr, envelope_max_time(xdr).unwrap()),
+                    envelope_xdr: Some(xdr.to_owned()),
+                    prepared_decision: None,
+                    rule_ttl_ms: None,
+                });
+                let OpenOutcome::New(handle) = opened.unwrap() else {
+                    panic!("a new record opens")
+                };
+                Ok(handle)
+            })
+            .unwrap();
+        let guard = evidence
             .for_chain(|context| match context {
                 WriteContext::Testnet(context) => Some(context),
                 WriteContext::Mainnet(_) => None,
@@ -1936,16 +2049,133 @@ mod tests {
             },
             None,
             None,
+            Some(&operation),
             None,
-            None,
+            None::<NoConsume>,
         )
         .await
         .unwrap_or_else(|refusal| panic!("{refusal:?} {:?}", capture.seen()));
         assert_eq!(submitted.tx_hash, envelope.tx_hash_hex());
+        assert_pre_exposure_ledger(&server);
         assert_eq!(
             stellar_agent_test_support::rpc_request_count(&rpc, "sendTransaction").await,
             1
         );
+    }
+
+    /// Behind the write latch a protected testnet payment commits on its own
+    /// chain by business id and through a toolset. The other way then answers
+    /// for the same operation without a second send.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn protected_testnet_commits_a_payment_once_on_either_way() {
+        use crate::tools::toolsets::StellarToolsetInvokeArgs;
+        use stellar_agent_core::approval::{AttestationBinding, process_uid_for_attestation};
+        use stellar_agent_core::profile::caip2::Caip2;
+        use stellar_agent_toolsets_runtime::{PinKey, record_first_invoke_grant};
+        const TOOLSET: &str = "payments";
+        const INSTALL: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let chain = Caip2::Testnet.caip2_str();
+        for (name, toolset_first) in [("testnet-direct", false), ("testnet-toolset", true)] {
+            let (mut server, fixture, rpc, envelope) = protected_testnet_server(
+                name,
+                &[
+                    "stellar_pay",
+                    "stellar_pay_commit",
+                    "stellar_toolset_invoke",
+                ],
+            )
+            .await;
+            server.behind_write_latch = true;
+            let attestation = &fixture.profile().attestation_key_id;
+            stellar_agent_network::keyring::rotate_keyring_secret_32(
+                &attestation.service,
+                &attestation.account,
+            )
+            .unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let grants = root.path().join("grants.toml");
+            let pin = PinKey::from_bytes(zeroize::Zeroizing::new([3; 32]));
+            stellar_agent_toolsets_install::write_toolset_for_test(
+                root.path(),
+                TOOLSET,
+                &["sign-payment"],
+                &[],
+                "2020-01-01T00:00:00Z",
+                INSTALL,
+                &pin,
+            )
+            .unwrap();
+            server.set_toolsets_root_for_test(root.path().to_owned());
+            server.set_toolset_pin_key_for_test(pin);
+            server.set_grant_store_path_for_test(grants.clone());
+            record_first_invoke_grant(
+                name,
+                TOOLSET,
+                INSTALL,
+                "1.0.0",
+                &"0".repeat(64),
+                "sign-payment",
+                envelope.destination(),
+                "XLM",
+                1,
+                i64::MAX,
+                &process_uid_for_attestation().unwrap(),
+                stellar_agent_core::timefmt::now_unix_ms().unwrap(),
+                &crate::tools::common::load_attestation_key(server.security_profile()).unwrap(),
+                &AttestationBinding::new(name, chain),
+                Some(grants),
+            )
+            .unwrap();
+            let args = serde_json::json!({
+                "chain_id": chain, "source": envelope.source(), "asset": "native",
+                "destination": envelope.destination(), "amount_in_stroops": "17",
+                "business_id": "testnet-commit",
+            });
+            let wire = |result: &CallToolResult| -> serde_json::Value {
+                serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap()
+            };
+            let prepared = server
+                .call_stellar_pay(serde_json::from_value(args.clone()).unwrap())
+                .await
+                .unwrap();
+            let prepared = wire(&prepared);
+            assert_eq!(prepared["ok"], true, "{prepared}");
+            for (index, toolset) in [toolset_first, !toolset_first].into_iter().enumerate() {
+                let mut args = args.clone();
+                let answer = if toolset {
+                    for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
+                        args[field] = prepared["data"][field].clone();
+                    }
+                    server
+                        .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
+                            toolset: TOOLSET.to_owned(),
+                            action: "stellar_pay_commit".to_owned(),
+                            chain_id: Some(chain.to_owned()),
+                            args,
+                        })
+                        .await
+                } else {
+                    server
+                        .call_stellar_pay_commit(serde_json::from_value(args).unwrap())
+                        .await
+                };
+                let answer = wire(&answer.unwrap());
+                assert_eq!(answer["ok"], true, "{toolset}: {answer}");
+                assert_eq!(
+                    answer["data"]["status"] == "replayed",
+                    index == 1,
+                    "{answer}"
+                );
+                assert_pre_exposure_ledger(&server);
+                assert_eq!(
+                    stellar_agent_test_support::rpc_request_count(&rpc, "sendTransaction").await,
+                    1
+                );
+            }
+        }
     }
 
     /// A profile under `dir` whose window key and audit chain key live in the

@@ -1092,60 +1092,124 @@ async fn retained_envelope_payment(run: &Run, bound: Option<u64>) -> (Value, Val
     (args, prepared)
 }
 
+/// After the witness a commit reads the clock, then opens the audit writer,
+/// then finds its record, and parses the nonce last. With several faults the
+/// first of these answers, by nonce, by business ID and through a toolset, and
+/// nothing is spent.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
-async fn legacy_pay_commit_clock_failure_is_business_wallet_clock_error() {
-    let run = Run::with_recording(
-        "allow",
-        "allow",
-        &["propose-transaction", "sign-payment"],
-        |raw| raw,
-        true,
-    )
-    .await;
-    run.grant(DESTINATIONS[0].0);
-    let (args, prepared) = retained_envelope_payment(&run, None).await;
-    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let observed = fail.clone();
-    run.oracle_control.on_request(move |method| {
-        if method == "getLedgerEntries" {
-            observed.store(true, Ordering::SeqCst);
-        }
-    });
-    let now = now_unix_ms().unwrap();
-    let _network = stellar_agent_network::clock::set_now_ms_for_test(now);
-    let failure = fail.clone();
-    let _clock = install_wall_clock(Arc::new(stellar_agent_core::timefmt::MockClock::new(
-        move || {
-            if failure.load(Ordering::SeqCst) {
-                Err(
-                    stellar_agent_core::wallet::WalletLifecycleError::ClockError {
-                        detail: "legacy commit clock failed after witness".to_owned(),
-                        source: None,
-                    },
-                )
-            } else {
-                Ok(now)
-            }
-        },
-    )));
-    let result = run
-        .f
-        .server
-        .call_stellar_pay_commit(serde_json::from_value(run.commit_args(args, &prepared)).unwrap())
+async fn late_pay_commit_refusals_keep_their_order() {
+    const CORRUPTED: &[u8] = b"not a window file";
+    for (route, faults, code) in [
+        (
+            "nonce",
+            &["clock", "audit", "record", "nonce"][..],
+            "wallet.clock_error",
+        ),
+        (
+            "nonce",
+            &["audit", "record", "nonce"],
+            "auth.keyring_not_found",
+        ),
+        (
+            "nonce",
+            &["record", "nonce"],
+            "submission.record_unavailable",
+        ),
+        ("nonce", &["nonce"], "nonce.expired"),
+        ("id", &["clock", "audit"], "wallet.clock_error"),
+        ("id", &["audit"], "auth.keyring_not_found"),
+        ("toolset", &["clock", "audit"], "wallet.clock_error"),
+        ("toolset", &["audit"], "auth.keyring_not_found"),
+    ] {
+        let label = format!("{route} {faults:?}");
+        let toolset = route == "toolset";
+        let run = Run::with_recording(
+            "allow",
+            "allow",
+            &["propose-transaction", "sign-payment"],
+            |raw| raw,
+            true,
+        )
         .await;
-    assert!(
-        fail.load(Ordering::SeqCst),
-        "the witness boundary was reached"
-    );
-    let result = wire(&result.expect("legacy clock failure must be a business result"));
-    assert_eq!(result["error"]["code"], "wallet.clock_error", "{result}");
-    assert!(run.f.server.replay_window.lock().await.is_empty());
-    assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
-    assert!(run.control.sent().is_empty());
-    assert!(authorizations(&run.f).is_empty());
+        run.grant(DESTINATIONS[0].0);
+        let commit = if route == "nonce" {
+            let (args, prepared) = retained_envelope_payment(&run, None).await;
+            let mut commit = run.commit_args(args, &prepared);
+            commit["nonce"] = "not a nonce".into();
+            commit
+        } else {
+            let args = Tool::Pay.prepare_args(&run.f);
+            let prepared = run.prepare_route(&args, toolset).await;
+            assert_eq!(prepared["ok"], true, "{label}: {prepared}");
+            if toolset {
+                run.commit_args(args, &prepared)
+            } else {
+                args
+            }
+        };
+        let window = run.f.server.window_store.path().to_owned();
+        let audit_key = run
+            .f
+            .server
+            .security_profile()
+            .audit_log_hash_chain_key_id
+            .clone();
+        let witnessed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = witnessed.clone();
+        run.oracle_control.on_request(move |method| {
+            if method != "getLedgerEntries" || observed.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            if faults.contains(&"audit") {
+                stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test("operator");
+                keyring_core::Entry::new(&audit_key.service, &audit_key.account)
+                    .unwrap()
+                    .delete_credential()
+                    .unwrap();
+            }
+            if faults.contains(&"record") {
+                std::fs::write(&window, CORRUPTED).unwrap();
+            }
+        });
+        let now = now_unix_ms().unwrap();
+        let _network = stellar_agent_network::clock::set_now_ms_for_test(now);
+        let failure = witnessed.clone();
+        let _clock = install_wall_clock(Arc::new(stellar_agent_core::timefmt::MockClock::new(
+            move || {
+                if faults.contains(&"clock") && failure.load(Ordering::SeqCst) {
+                    Err(
+                        stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                            detail: "the commit's clock failed after the witness".to_owned(),
+                            source: None,
+                        },
+                    )
+                } else {
+                    Ok(now)
+                }
+            },
+        )));
+        let result = run.commit_route(commit, toolset).await;
+        assert!(
+            witnessed.load(Ordering::SeqCst),
+            "{label}: the witness boundary was reached"
+        );
+        assert_eq!(result["error"]["code"], code, "{label}: {result}");
+        if faults.contains(&"record") {
+            let left = std::fs::read(run.f.server.window_store.path()).unwrap();
+            assert_eq!(left, CORRUPTED, "{label}: the window stays as injected");
+        } else {
+            assert!(
+                authorizations(&run.f).is_empty(),
+                "{label}: the refusal precedes the mint"
+            );
+        }
+        assert!(run.f.server.replay_window.lock().await.is_empty());
+        assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
+        assert!(run.control.sent().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -2621,7 +2685,7 @@ mainnet_clock_case!(
     "C6 canonical restriction",
     "allow",
     3,
-    24
+    28
 );
 
 mainnet_clock_case!(
@@ -2637,7 +2701,15 @@ mainnet_clock_case!(
     "C6 envelope restriction",
     "allow",
     4,
-    20
+    25
+);
+
+mainnet_clock_case!(
+    mainnet_clock_envelope_nonce_expiry,
+    "envelope commit nonce expiry",
+    "allow",
+    4,
+    24
 );
 
 mainnet_clock_case!(
@@ -2645,7 +2717,7 @@ mainnet_clock_case!(
     "envelope commit grant lease read",
     "allow",
     4,
-    18
+    20
 );
 
 mainnet_clock_case!(
@@ -2653,7 +2725,7 @@ mainnet_clock_case!(
     "envelope commit grant lease recheck",
     "allow",
     4,
-    19
+    21
 );
 
 mainnet_clock_case!(
@@ -3396,6 +3468,21 @@ async fn public_commit_is_unattended_or_queues_before_nonce_use() {
             );
             assert!(run.f.server.replay_window.lock().await.is_empty());
             entry.set_password(&enrolled).unwrap();
+        }
+        // Half a proof refuses on both routes alike and queues nothing.
+        for half in ["approval_nonce", "approval_attestation"] {
+            for toolset in [false, true] {
+                let mut partial = commit.clone();
+                partial[half] = "A".repeat(43).into();
+                let refused = run.commit_route(partial, toolset).await;
+                let expected = if toolset && outer == "deny" {
+                    "policy.deny.explicit_rule_deny"
+                } else {
+                    "policy.approval_required"
+                };
+                assert_eq!(refused["error"]["code"], expected, "{half}: {refused}");
+                assert!(run.pending().is_empty(), "{half}: nothing is queued");
+            }
         }
         let result = run.invoke("stellar_pay_commit", commit.clone()).await;
         if outer == "deny" {
@@ -4502,89 +4589,114 @@ async fn exact_muxed_mainnet_grant_preserves_its_id() {
     }
 }
 
+/// Two commits that verified the same live approval at the same time have one
+/// effect: of a stored intent with a nonce each, of a stored intent by nonce and
+/// by business id, and of an envelope record with one nonce.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn simultaneous_public_proofs_have_one_payment_effect() {
-    let mut run = Run::with_timeout(
-        "require_approval",
-        "require_approval",
-        &["propose-transaction", "sign-payment"],
-        |raw| raw,
-        false,
-        30,
-    )
-    .await;
-    let args = Tool::Pay.prepare_args(&run.f);
-    let first = run.invoke("stellar_pay", args.clone()).await;
-    let second = wire(&Tool::Pay.prepare(&run.f.server, &args).await);
-    assert_eq!(first["ok"], true, "{first}");
-    assert_eq!(second["ok"], true, "{second}");
-    assert_eq!(
-        first["data"]["envelope_xdr"],
-        second["data"]["envelope_xdr"]
-    );
-    assert_ne!(first["data"]["nonce"], second["data"]["nonce"]);
-    assert_eq!(
-        first["data"]["approval"]["approval_nonce"],
-        second["data"]["approval"]["approval_nonce"]
-    );
-    run.grant(args["destination"].as_str().unwrap());
-    let entry = run.pending().pop().unwrap();
-    let attestation = run.f.attest(&entry);
-    let mut first_args = run.commit_args(args.clone(), &first);
-    let mut second_args = run.commit_args(args, &second);
-    for commit in [&mut first_args, &mut second_args] {
-        commit["approval_nonce"] = entry.approval_nonce.clone().into();
-        commit["approval_attestation"] = attestation.clone().into();
-    }
-    let arrivals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    run.f.server.payment_proof_barrier = Some((
-        Arc::new(tokio::sync::Barrier::new(2)),
-        Arc::clone(&arrivals),
-    ));
-    // Keep confirmation pending until the loser observes the open attempt.
-    run.control
-        .transaction_unknown
-        .store(true, Ordering::SeqCst);
-    let finished = tokio::sync::Notify::new();
-    let (toolset, direct, ()) = tokio::join!(
-        async {
-            let result = run.invoke("stellar_pay_commit", first_args).await;
-            finished.notify_one();
-            result
-        },
-        async {
-            let result = Tool::Pay.commit(&run.f.server, second_args).await;
-            finished.notify_one();
-            result
-        },
-        async {
-            finished.notified().await;
-            run.control
-                .transaction_unknown
-                .store(false, Ordering::SeqCst);
+    for (envelope, by_id) in [(false, false), (false, true), (true, false)] {
+        let mut run = Run::with_timeout(
+            "require_approval",
+            "require_approval",
+            &["propose-transaction", "sign-payment"],
+            |raw| raw,
+            false,
+            30,
+        )
+        .await;
+        let (args, prepared) = if envelope {
+            let (args, prepared) = retained_envelope_payment(&run, None).await;
+            (args, [prepared.clone(), prepared])
+        } else {
+            let args = Tool::Pay.prepare_args(&run.f);
+            let first = run.prepare_route(&args, true).await;
+            let second = run.prepare_route(&args, false).await;
+            assert_ne!(first["data"]["nonce"], second["data"]["nonce"]);
+            (args, [first, second])
+        };
+        let [first, second] = &prepared;
+        assert_eq!(first["ok"], true, "{first}");
+        assert_eq!(second["ok"], true, "{second}");
+        assert_eq!(
+            first["data"]["envelope_xdr"],
+            second["data"]["envelope_xdr"]
+        );
+        assert_eq!(
+            first["data"]["approval"]["approval_nonce"],
+            second["data"]["approval"]["approval_nonce"]
+        );
+        run.grant(args["destination"].as_str().unwrap());
+        let entry = run
+            .pending()
+            .into_iter()
+            .find(|entry| first["data"]["approval"]["approval_nonce"] == entry.approval_nonce)
+            .unwrap();
+        let attestation = run.f.attest(&entry);
+        let mut first_args = run.commit_args(args.clone(), first);
+        let mut second_args = if by_id {
+            args
+        } else {
+            run.commit_args(args, second)
+        };
+        for commit in [&mut first_args, &mut second_args] {
+            commit["approval_nonce"] = entry.approval_nonce.clone().into();
+            commit["approval_attestation"] = attestation.clone().into();
         }
-    );
-    run.f.server.payment_proof_barrier = None;
-    let direct = wire(&direct.unwrap());
-    assert_eq!(
-        arrivals.load(Ordering::SeqCst),
-        2,
-        "both calls verified the same live proof before either could mint"
-    );
-    let results = [toolset, direct];
-    assert_eq!(
-        results.iter().filter(|result| result["ok"] == true).count(),
-        1,
-        "{results:?}"
-    );
-    let loser = results.iter().find(|result| result["ok"] == false).unwrap();
-    assert_eq!(loser["error"]["code"], "operation.attempt_open", "{loser}");
-    assert_eq!(run.control.sent().len(), 1);
-    assert_eq!(authorizations(&run.f).len(), 1);
-    assert_eq!(recorded_amount(&run, "native"), (10, 1));
+        let arrivals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        run.f.server.payment_proof_barrier = Some((
+            Arc::new(tokio::sync::Barrier::new(2)),
+            Arc::clone(&arrivals),
+        ));
+        // Keep confirmation pending until the loser observes the open attempt.
+        run.control
+            .transaction_unknown
+            .store(true, Ordering::SeqCst);
+        let finished = tokio::sync::Notify::new();
+        let (toolset, direct, ()) = tokio::join!(
+            async {
+                let result = run.invoke("stellar_pay_commit", first_args).await;
+                finished.notify_one();
+                result
+            },
+            async {
+                let result = Tool::Pay.commit(&run.f.server, second_args).await;
+                finished.notify_one();
+                result
+            },
+            async {
+                finished.notified().await;
+                run.control
+                    .transaction_unknown
+                    .store(false, Ordering::SeqCst);
+            }
+        );
+        run.f.server.payment_proof_barrier = None;
+        let direct = wire(&direct.unwrap());
+        assert_eq!(
+            arrivals.load(Ordering::SeqCst),
+            2,
+            "both calls verified the same live proof before either could mint"
+        );
+        let results = [toolset, direct];
+        assert_eq!(
+            results.iter().filter(|result| result["ok"] == true).count(),
+            1,
+            "{results:?}"
+        );
+        let loser = results.iter().find(|result| result["ok"] == false).unwrap();
+        let code = if envelope {
+            "nonce.replayed"
+        } else {
+            "operation.attempt_open"
+        };
+        assert_eq!(loser["error"]["code"], code, "{loser}");
+        assert_eq!(run.control.sent().len(), 1);
+        assert_eq!(authorizations(&run.f).len(), 1);
+        assert_eq!(recorded_amount(&run, "native"), (10, 1));
+    }
 }
 
 #[tokio::test]
@@ -6957,25 +7069,77 @@ async fn public_toolset_commit_of_another_intent_under_a_canonical_id_refuses() 
     }
 }
 
-/// One payment keeps one open attempt across both routes: after a commit on
-/// either route sends and leaves its outcome unknown, a commit of the same id
-/// on the other route sends nothing and keeps the one attempt.
+/// The requests on the primary after the first `skip`, in order; a ledger read
+/// names its entry.
+async fn primary_requests(run: &Run, skip: usize) -> Vec<String> {
+    use stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr;
+    let source = account_ledger_key_xdr(run.f.envelope.source());
+    let destination = account_ledger_key_xdr(DESTINATIONS[0].0);
+    let requests = run._primary.received_requests().await.unwrap();
+    requests
+        .iter()
+        .skip(skip)
+        .map(|request| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            match body["params"]["keys"][0].as_str() {
+                Some(key) if key == source => "source".to_owned(),
+                Some(key) if key == destination => "destination".to_owned(),
+                Some(_) => "memo".to_owned(),
+                None => body["method"].as_str().unwrap().to_owned(),
+            }
+        })
+        .collect()
+}
+
+/// One payment keeps one open attempt across every route and record kind:
+/// after a commit sends and leaves its outcome unknown, a commit of the same
+/// id on the other route sends nothing and keeps the one attempt. Each first
+/// commit reads the primary in its record's fixed order.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_open_attempt_is_one_across_routes() {
     use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
-    for first_toolset in [false, true] {
+    for (envelope, first_toolset) in [(false, false), (false, true), (true, false), (true, true)] {
+        let label = format!("envelope={envelope} first_toolset={first_toolset}");
         let run =
             Run::new_enforced("allow", "allow", &["propose-transaction", "sign-payment"]).await;
         run.grant(DESTINATIONS[0].0);
-        let args = Tool::Pay.prepare_args(&run.f);
-        let prepared = run.prepare_route(&args, first_toolset).await;
-        assert_eq!(prepared["ok"], true, "{prepared}");
-        let commit = run.commit_args(args.clone(), &prepared);
-        let sent = run.commit_route(commit.clone(), first_toolset).await;
-        assert_eq!(sent["ok"], true, "{sent}");
+        let (args, prepared) = if envelope {
+            retained_envelope_payment(&run, None).await
+        } else {
+            let args = Tool::Pay.prepare_args(&run.f);
+            let prepared = run.prepare_route(&args, first_toolset).await;
+            (args, prepared)
+        };
+        assert_eq!(prepared["ok"], true, "{label}: {prepared}");
+        let commit = |toolset: bool| {
+            // A direct commit of a stored intent names only its business id.
+            if envelope || toolset {
+                run.commit_args(args.clone(), &prepared)
+            } else {
+                args.clone()
+            }
+        };
+        let prepared_requests = primary_requests(&run, 0).await.len();
+        let sent = run.commit_route(commit(first_toolset), first_toolset).await;
+        assert_eq!(sent["ok"], true, "{label}: {sent}");
+        // The envelope route reads the source first; a stored intent is rebuilt
+        // from a source read after the payment facts and a second readiness check.
+        let facts = if envelope {
+            "source destination memo"
+        } else {
+            "destination memo getHealth getLedgers source"
+        };
+        assert_eq!(
+            primary_requests(&run, prepared_requests).await.join(" "),
+            format!(
+                "getNetwork getHealth getLedgers {facts} getHealth getLedgers \
+                 getNetwork source getNetwork source sendTransaction getTransaction"
+            ),
+            "{label}"
+        );
         let id = BusinessId::parse(args["business_id"].as_str().unwrap()).unwrap();
         let status =
             OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile());
@@ -6983,19 +7147,14 @@ async fn public_open_attempt_is_one_across_routes() {
         assert_eq!(open.state.wire_name(), "sent_outcome_unknown");
         assert_eq!(open.attempts, 1);
         assert_eq!(run.control.sent().len(), 1);
-        let again = run.commit_route(commit, !first_toolset).await;
-        assert_ne!(
-            again["data"]["status"], "submitted",
-            "first_toolset={first_toolset}: {again}"
-        );
-        assert_eq!(
-            run.control.sent().len(),
-            1,
-            "first_toolset={first_toolset}: {again}"
-        );
+        let again = run
+            .commit_route(commit(!first_toolset), !first_toolset)
+            .await;
+        assert_ne!(again["data"]["status"], "submitted", "{label}: {again}");
+        assert_eq!(run.control.sent().len(), 1, "{label}: {again}");
         assert_eq!(authorizations(&run.f).len(), 1);
         let kept = status.view(&id).unwrap().unwrap();
-        assert_eq!(kept.attempts, 1, "first_toolset={first_toolset}: {again}");
+        assert_eq!(kept.attempts, 1, "{label}: {again}");
         assert_eq!(kept.state.wire_name(), "sent_outcome_unknown");
     }
 }

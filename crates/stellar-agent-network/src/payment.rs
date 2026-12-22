@@ -41,7 +41,9 @@ use crate::{
         parse_classic_fee_choice, resolve_classic_fee_selection,
     },
     operation_entry::{
-        EnvelopeFacts, IdentityFacts, entry_business_id, envelope_facts, intent_asset,
+        CanonicalRebuildRequest, EnvelopeFacts, IdentityFacts, build_canonical_provisional,
+        builder_asset, builder_memo, checked_rebuild_intent, entry_business_id, envelope_facts,
+        fee_bound, finalize_canonical, intent_asset,
         preparation::{
             Bound, ClassicStart, RebuildInputs, Signing, Staging, bind_signing, classic_start,
             mainnet_business_id,
@@ -51,8 +53,8 @@ use crate::{
         OperationalReport, operational_check, read_within_readiness_deadline, readiness_deadline,
     },
     policy_state::{
-        BusinessId, FloorRequest, FloorSource, OperationKind, OperationTool, OperationView,
-        read_floor_source,
+        BusinessId, FloorRequest, FloorSource, OperationHandle, OperationKind, OperationTool,
+        OperationView, read_floor_source,
     },
     policy_view::{
         AccountViewAdapter, LoadedPolicyEngine, MainnetEvaluation, MainnetPolicy, pay_policy_args,
@@ -1903,6 +1905,7 @@ pub fn payment_payload(destination: &str, asset: &Asset, amount: StellarAmount) 
 }
 
 /// Validated terms on the admitted profile and endpoint.
+#[derive(Clone, Copy)]
 pub struct PayPreparation<'a> {
     /// Profile supplying protection bounds.
     pub profile: &'a Profile,
@@ -1941,7 +1944,40 @@ pub struct PaymentSimulation {
     pub facts: EnvelopeFacts,
 }
 
-/// Preparation failures with distinct diagnostic channels.
+/// The payment one commit may sign.
+pub enum CommitTerms<'a, C: CheckedChain> {
+    /// The envelope the caller's proof binds, unchanged.
+    Presented {
+        /// Terms the caller compares with the envelope in `rebuild`.
+        payment: PayPreparation<'a>,
+        /// Unsigned envelope in base64 XDR.
+        envelope: &'a str,
+    },
+    /// A new envelope of the operation's stored intent, at the fee per
+    /// operation of the envelope its preparation stored. The intent and the
+    /// context supply every term.
+    Stored {
+        /// Profile and chain the rebuild is checked against.
+        context: &'a CheckedWriteContext<C>,
+        /// Policy that binds the intent.
+        policy: &'a VerifiedPolicy,
+        /// Operation whose intent and prepared envelope are read.
+        handle: &'a OperationHandle,
+    },
+}
+
+/// The witnessed envelope a commit signs.
+pub struct CommitCandidate {
+    /// The unsigned envelope.
+    pub envelope: String,
+    /// The independent comparison bound to `envelope`.
+    pub cross_check: CrossCheckOutcome,
+    /// The deadline in Unix seconds, the authority's end in milliseconds and
+    /// the fee cap of a rebuilt envelope, for the caller's checks after a wait.
+    pub bounds: Option<(u64, u64, u32)>,
+}
+
+/// Payment failures with distinct diagnostic channels.
 #[derive(Debug)]
 pub enum PreparationError {
     /// Invalid bid or out-of-range percentile.
@@ -2033,8 +2069,10 @@ impl PayPreparation<'_> {
     /// The caller must enforce build refusal, the halt marker, the runtime write
     /// latch and freshness, then verify endpoint identity before calling.
     /// On protected profiles pass both the signed cap and the business ID.
-    /// Without the cap a fresh payment checks only the profile limit. Without
-    /// the ID it skips lookup. `govern` may return a deadline only for a fresh
+    /// Without the cap fresh and resumed payments check only the profile limit.
+    /// If another opener wins a fresh payment, its fee is checked too, and a
+    /// protected profile then refuses a missing cap.
+    /// Without the ID the preparation skips lookup. `govern` may return a deadline only for a fresh
     /// protected envelope.
     ///
     /// Lookup can settle earlier obligations. Only the winner can be offered for consent.
@@ -2196,5 +2234,223 @@ impl PayPreparation<'_> {
                 facts,
             },
         ))
+    }
+}
+
+impl<C: CheckedChain> CommitTerms<'_, C> {
+    /// Commits this payment, in one order for every caller.
+    ///
+    /// The caller must first enforce the halt marker, the runtime write latch and
+    /// admission, look the operation up and verify the endpoint's identity.
+    /// For a protected profile it passes the signed fee cap and the signed
+    /// thresholds. A protected profile without the cap refuses with
+    /// `validation.mainnet_fee_cap_required`. A standard profile without it
+    /// checks only the profile limit.
+    ///
+    /// `authorize` receives the envelope before the witness. It evaluates the
+    /// policy, verifies the approval and returns the end of that authority.
+    /// `rebuild` compares a presented envelope with the caller's terms at the
+    /// source's sequence and the envelope's fee. `execute` spends the nonce
+    /// where the caller holds one, then signs and submits. No check here
+    /// follows it.
+    ///
+    /// # Errors
+    /// A stored operation of another chain, source or policy, or one that is no
+    /// payment, refuses before the first read. Otherwise returns the first read,
+    /// fee, policy, timing, witness or execution refusal.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the caller supplies its terms, policy gates and execution"
+    )]
+    pub async fn commit<D, T, E: From<PreparationError>>(
+        self,
+        client: &StellarRpcClient,
+        deadline: tokio::time::Instant,
+        tracker: &dyn crate::SequenceFloorHook,
+        signed_cap: Option<u32>,
+        thresholds: &ThresholdSet<'_>,
+        tool: &'static str,
+        floor: impl Future<Output = Result<Option<FloorSource>, E>>,
+        authorize: impl AsyncFnOnce(&str, PaymentViews<'_>) -> Result<(D, u64), E>,
+        rebuild: impl FnOnce(i64, u32) -> Result<(), E>,
+        execute: impl AsyncFnOnce(D, CommitCandidate) -> Result<T, E>,
+    ) -> Result<T, E> {
+        use PreparationError::{Endpoint, Ledger};
+        let (intent, stored_asset, stored_memo);
+        let (profile, payer, payee, asset, memo) = match &self {
+            Self::Presented { payment, .. } => (
+                payment.profile,
+                payment.source,
+                payment.destination,
+                payment.asset,
+                payment.memo,
+            ),
+            Self::Stored {
+                context,
+                policy,
+                handle,
+            } => {
+                intent =
+                    checked_rebuild_intent(context, policy, handle.intent()).map_err(Endpoint)?;
+                let IntentPayload::Pay {
+                    destination,
+                    asset: sent,
+                    ..
+                } = intent.payload()
+                else {
+                    return Err(Endpoint(NetworkError::IntentDivergence.into()).into());
+                };
+                stored_asset = builder_asset(sent);
+                stored_memo = builder_memo(intent.base().memo()).map_err(Endpoint)?;
+                (
+                    context.profile(),
+                    intent.base().source(),
+                    destination.as_str(),
+                    &stored_asset,
+                    &stored_memo,
+                )
+            }
+        };
+        let capped_fee = |envelope: &str| {
+            let fee = envelope_facts(envelope)?.fee_per_op_stroops;
+            check_classic_fee_cap_signed(fee, FeeSource::Envelope, profile, signed_cap)?;
+            Ok(fee)
+        };
+        let read_source = || {
+            crate::sequence_floor::fetch_account_with_sequence_catchup_within(
+                Some(tracker),
+                client,
+                payer,
+                &[],
+                deadline,
+            )
+        };
+        let read_facts = async || {
+            let destination = read_destination(client, payee).await.map_err(Ledger)?;
+            let present = !matches!(memo, Memo::None);
+            let memo = crate::sep29::check_memo_required(client, payee, present)
+                .await
+                .map_err(Endpoint)?;
+            let trustline = TrustlineObservation::read_send_asset(client, payer, asset)
+                .await
+                .map_err(Ledger)?;
+            Ok::<_, PreparationError>((destination, memo, trustline))
+        };
+        let witness_inputs = |source: &AccountView, view: Option<&AccountView>, memo, trustline| {
+            Ok::<_, PreparationError>(PayWitnessInputs {
+                source: AccountObservation::from_view(source).map_err(Endpoint)?,
+                destination: DestinationObservation::from_view(
+                    &payment_account_address(payee),
+                    view,
+                ),
+                memo,
+                trustline,
+            })
+        };
+        // `Err` holds the terms of a presented envelope, which nothing rebuilds.
+        let (envelope, source, destination, inputs, stored) = match self {
+            Self::Presented { payment, envelope } => {
+                operational_check(client, deadline)
+                    .await
+                    .map_err(Endpoint)?;
+                let source = read_source().await.map_err(Ledger)?;
+                let (destination, memo, trustline) = read_facts().await?;
+                let inputs = witness_inputs(&source, destination.as_ref(), memo, trustline)?;
+                (
+                    envelope.to_owned(),
+                    source,
+                    destination,
+                    inputs,
+                    Err(payment),
+                )
+            }
+            Self::Stored {
+                context,
+                policy,
+                handle,
+            } => {
+                let (destination, memo, trustline) = read_facts().await?;
+                let fee = capped_fee(handle.envelope_xdr().unwrap_or_default()).map_err(Ledger)?;
+                let choice = ClassicFeeChoice::ProfileDefault;
+                let profile_cap = profile.classic_max_fee_per_op_stroops;
+                let cap = fee_bound(profile_cap, signed_cap, choice).map_err(Ledger)?;
+                let report = operational_check(client, deadline)
+                    .await
+                    .map_err(Endpoint)?;
+                let source = read_source().await.map_err(Endpoint)?;
+                let inputs = witness_inputs(&source, destination.as_ref(), memo, trustline)?;
+                let request = CanonicalRebuildRequest {
+                    policy,
+                    client,
+                    deadline,
+                    intent: handle.intent(),
+                    fee_choice: choice,
+                    default_fee_per_op_stroops: fee,
+                    default_fee_source: FeeSource::Envelope,
+                    fee_cap_stroops: cap,
+                    witness_inputs: inputs.clone().into(),
+                    thresholds,
+                    tool,
+                    authority_end_ms: u64::MAX,
+                };
+                let provisional =
+                    build_canonical_provisional(context, &request, source.clone(), report)
+                        .await
+                        .map_err(Endpoint)?;
+                let envelope = provisional.unsigned_envelope_b64().to_owned();
+                let end = handle.execution_expires_at_ms().unwrap_or(u64::MAX);
+                let stored = (context, request, provisional, end);
+                (envelope, source, destination, inputs, Ok(stored))
+            }
+        };
+        let floor = floor.await?;
+        let adapter = AccountViewAdapter::new(&source);
+        let identity = destination.as_ref().map(AccountViewAdapter::new);
+        let views = PaymentViews {
+            source: FloorSource::view_or(floor.as_ref(), &adapter),
+            destination: identity
+                .as_ref()
+                .map(|view| view as &dyn AccountIdentityView),
+        };
+        let (decision, authority_end) = authorize(&envelope, views).await?;
+        let candidate = match stored {
+            Ok((context, request, provisional, execution_end)) => {
+                // The first attempt's execution window also bounds a successor.
+                let end = authority_end.min(execution_end);
+                let rebuilt = finalize_canonical(context, &request, provisional, end)
+                    .await
+                    .map_err(Endpoint)?;
+                CommitCandidate {
+                    envelope: rebuilt.unsigned_envelope_b64,
+                    cross_check: rebuilt.cross_check,
+                    bounds: Some((rebuilt.max_time_s, end, request.fee_cap_stroops)),
+                }
+            }
+            Err(payment) => {
+                let fee = capped_fee(&envelope).map_err(Ledger)?;
+                rebuild(source.sequence_number, fee)?;
+                let asset = asset.to_canonical().map_err(Ledger)?;
+                let value = CrossCheckValue::Amount {
+                    asset: &asset,
+                    base_units: i128::from(payment.amount.as_stroops()),
+                };
+                let network = payment.context;
+                let cross_check = if profile.protection_requirements().is_protected() {
+                    obtain_classic_witness_bound(
+                        profile, network, value, inputs, &envelope, thresholds, tool,
+                    )
+                    .await
+                } else {
+                    obtain_classic_witness(profile, network, value, inputs, tool).await
+                }
+                .map_err(Endpoint)?;
+                CommitCandidate {
+                    envelope,
+                    cross_check,
+                    bounds: None,
+                }
+            }
+        };
+        execute(decision, candidate).await
     }
 }

@@ -1763,9 +1763,13 @@ mod tests {
         );
         let mut changed = fixture.profile().clone();
         changed.policy.engine = stellar_agent_core::profile::schema::PolicyEngineKind::Noop;
-        assert_eq!(
-            refusal(require_v1_engine("pay", &admit(&changed).unwrap()).unwrap_err()),
-            "network.mainnet_write_forbidden"
+        let refused = require_v1_engine("pay", &admit(&changed).unwrap()).unwrap_err();
+        let refused = refused.error.unwrap();
+        assert_eq!(refused.code, "network.mainnet_write_forbidden");
+        assert!(
+            refused.message.contains("profile enable-protections"),
+            "{}",
+            refused.message
         );
 
         let context = admit(fixture.profile()).unwrap();

@@ -502,13 +502,6 @@ pub fn intent_envelope(
         network_passphrase,
         fee_per_op_stroops,
     );
-    let asset = |asset: &IntentAsset| match asset {
-        IntentAsset::Native => crate::Asset::Native,
-        IntentAsset::Issued { code, issuer } => crate::Asset::Credit {
-            code: code.clone(),
-            issuer: issuer.clone(),
-        },
-    };
     match intent.payload() {
         IntentPayload::Pay {
             destination,
@@ -517,7 +510,7 @@ pub fn intent_envelope(
         } => builder.payment(
             destination,
             StellarAmount::from_stroops(*amount_stroops),
-            &asset(sent),
+            &builder_asset(sent),
         )?,
         IntentPayload::CreateAccount {
             destination,
@@ -541,18 +534,7 @@ pub fn intent_envelope(
             .claim_claimable_balance(balance_id.strip_prefix("00000000").unwrap_or(balance_id))?,
         IntentPayload::ContractPay { .. } => return Err(SacPaymentError::Unavailable.into()),
     };
-    let memo = match base.memo() {
-        MemoFact::None => None,
-        MemoFact::Text(text) => Some(Memo::Text(text.as_bytes().to_vec().try_into().map_err(
-            |_| unexpected_envelope("the intent's memo text exceeds the protocol limit"),
-        )?)),
-        MemoFact::Id(id) => Some(Memo::Id(*id)),
-        MemoFact::Hash(hash) => Some(Memo::Hash(stellar_xdr::Hash(*hash))),
-        MemoFact::Return(hash) => Some(Memo::Return(stellar_xdr::Hash(*hash))),
-    };
-    if let Some(memo) = memo {
-        builder.memo(&memo)?;
-    }
+    builder.memo(&builder_memo(base.memo())?)?;
     builder.with_time_bounds(0, max_time_s);
     builder.build()
 }
@@ -691,7 +673,7 @@ pub async fn rebuild_canonical<C: crate::CheckedChain>(
     context: &crate::CheckedWriteContext<C>,
     request: &CanonicalRebuildRequest<'_>,
 ) -> Result<CanonicalRebuild, WalletError> {
-    let intent = checked_rebuild_intent(context, request)?;
+    let intent = checked_rebuild_intent(context, request.policy, request.intent)?;
     let report = crate::operational::operational_check(request.client, request.deadline).await?;
     let account = crate::operational::read_within_readiness_deadline(
         request.deadline,
@@ -730,18 +712,17 @@ impl<C: crate::CheckedChain> CanonicalProvisional<C> {
     }
 }
 
-fn checked_rebuild_intent<C: crate::CheckedChain>(
+pub(crate) fn checked_rebuild_intent<C: crate::CheckedChain>(
     context: &crate::CheckedWriteContext<C>,
-    request: &CanonicalRebuildRequest<'_>,
+    policy: &VerifiedPolicy,
+    intent: &IntentSlot,
 ) -> Result<ClassicIntent, WalletError> {
     use crate::mainnet::{MainnetAuthorizationError, MainnetPrecondition};
-    let scope = request
-        .policy
+    let scope = policy
         .checked_requirements()
         .filter(|scope| scope.is_protected() && scope.chain() == context.chain());
     if scope.is_none()
-        || request
-            .policy
+        || policy
             .mainnet()
             .is_none_or(|body| body.profile != context.profile_name())
     {
@@ -750,11 +731,11 @@ fn checked_rebuild_intent<C: crate::CheckedChain>(
         );
     }
     canonical_slot_intent(
-        request.intent,
+        intent,
         &CanonicalUse {
             chain_id: context.chain().caip2_str(),
             source: &context.profile().mcp_signer_default.account,
-            policy_digest: request.policy.digest(),
+            policy_digest: policy.digest(),
         },
     )
     .map_err(|_| stellar_agent_core::error::NetworkError::IntentDivergence.into())
@@ -774,7 +755,7 @@ pub async fn build_canonical_provisional<C: crate::CheckedChain>(
     report: crate::operational::OperationalReport,
 ) -> Result<CanonicalProvisional<C>, WalletError> {
     use stellar_agent_core::error::DerivedFee;
-    let intent = checked_rebuild_intent(context, request)?;
+    let intent = checked_rebuild_intent(context, request.policy, request.intent)?;
     if account.account_id != intent.base().source() {
         return Err(stellar_agent_core::error::NetworkError::IntentDivergence.into());
     }
@@ -874,7 +855,7 @@ pub async fn finalize_canonical<C: crate::CheckedChain>(
 ) -> Result<CanonicalRebuild, WalletError> {
     use crate::cross_check::{AccountObservation, ClassicInputs};
     use stellar_agent_core::cross_check::CrossCheckValue;
-    let intent = checked_rebuild_intent(context, request)?;
+    let intent = checked_rebuild_intent(context, request.policy, request.intent)?;
     if provisional.profile != *context.profile() || provisional.intent != intent {
         return Err(stellar_agent_core::error::NetworkError::IntentDivergence.into());
     }
@@ -1010,6 +991,30 @@ pub fn intent_asset(asset: &crate::Asset) -> IntentAsset {
             issuer: issuer.clone(),
         },
     }
+}
+
+/// The builder asset of an intent asset.
+pub(crate) fn builder_asset(asset: &IntentAsset) -> crate::Asset {
+    match asset {
+        IntentAsset::Native => crate::Asset::Native,
+        IntentAsset::Issued { code, issuer } => crate::Asset::Credit {
+            code: code.clone(),
+            issuer: issuer.clone(),
+        },
+    }
+}
+
+/// The transaction memo of an intent's memo fact.
+pub(crate) fn builder_memo(memo: &MemoFact) -> Result<Memo, WalletError> {
+    Ok(match memo {
+        MemoFact::None => Memo::None,
+        MemoFact::Text(text) => Memo::Text(text.as_bytes().to_vec().try_into().map_err(|_| {
+            unexpected_envelope("the intent's memo text exceeds the protocol limit")
+        })?),
+        MemoFact::Id(id) => Memo::Id(*id),
+        MemoFact::Hash(hash) => Memo::Hash(stellar_xdr::Hash(*hash)),
+        MemoFact::Return(hash) => Memo::Return(stellar_xdr::Hash(*hash)),
+    })
 }
 
 /// The memo fact of a transaction memo.
@@ -5946,6 +5951,101 @@ pub(crate) mod tests {
                 .code(),
             "protocol.xdr_codec_failed"
         );
+    }
+
+    /// A commit of a stored operation takes every term from its intent and
+    /// context. A record of another chain, source or policy, or one that is no
+    /// payment, refuses before the first request and before any callback.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn a_stored_commit_refuses_foreign_terms_before_the_first_read() {
+        use crate::payment::{CommitTerms, PreparationError};
+        let rpc = wiremock::MockServer::start().await;
+        let fixture = checked_rebuild_fixture("stored-terms", SOURCE);
+        let policy = fixture.current_policy();
+        let context = checked_rebuild_context(&fixture, &rpc, &rpc);
+        let client = crate::StellarRpcClient::new(&rpc.uri()).unwrap();
+        let thresholds =
+            stellar_agent_core::cross_check::ThresholdSet::from_profile(fixture.profile());
+        let mut fx = crate::policy_state::operations::tests::Fx::new();
+        let testnet = IntentBaseFacts {
+            chain_id: "stellar:testnet",
+            ..base(policy.digest(), MemoFact::None)
+        };
+        let payment = IntentPayload::Pay {
+            destination: DESTINATION.into(),
+            asset: IntentAsset::Native,
+            amount_stroops: 10,
+        };
+        let creation = IntentPayload::CreateAccount {
+            destination: DESTINATION.into(),
+            starting_balance_stroops: 10,
+        };
+        for (part, facts, payload) in [
+            ("chain", base(policy.digest(), MemoFact::None), &payment),
+            (
+                "source",
+                IntentBaseFacts {
+                    source: DESTINATION,
+                    ..testnet.clone()
+                },
+                &payment,
+            ),
+            (
+                "policy",
+                IntentBaseFacts {
+                    policy_digest: [7; 32],
+                    ..testnet.clone()
+                },
+                &payment,
+            ),
+            ("payload", testnet.clone(), &creation),
+        ] {
+            let intent = classic_intent(facts, payload.clone()).unwrap();
+            let handle = fx.open_new(&OpenRequest {
+                business_id: Some(BusinessId::parse(part).unwrap()),
+                tool: crate::policy_state::OperationTool::StellarPay,
+                kind: OperationKind::Pay,
+                intent: IntentSlot::Canonical {
+                    intent_digest: *intent.digest().as_bytes(),
+                    intent: serde_json::to_value(&intent).unwrap(),
+                },
+                envelope_xdr: Some(envelope(41, 1_900_000_000)),
+                prepared_decision: None,
+                rule_ttl_ms: None,
+            });
+            let refusal = CommitTerms::Stored {
+                context: &context,
+                policy: &policy,
+                handle: &handle,
+            }
+            .commit(
+                &client,
+                crate::operational::readiness_deadline(),
+                &crate::sequence_floor::tests::FakeHook::new(),
+                Some(1_000),
+                &thresholds,
+                "stellar_pay_commit",
+                async { panic!("{part}: the floor is read") },
+                async |_, _| -> Result<((), u64), PreparationError> {
+                    panic!("{part}: the policy runs")
+                },
+                |_, _| panic!("{part}: a stored payment has no caller terms"),
+                async |(), _| -> Result<(), PreparationError> { panic!("{part}: it executes") },
+            )
+            .await
+            .unwrap_err();
+            let PreparationError::Endpoint(error) = refusal else {
+                panic!("{part}: {refusal:?}")
+            };
+            assert_eq!(error.code(), "simulation.divergence", "{part}");
+            assert!(
+                rpc.received_requests().await.unwrap().is_empty(),
+                "{part}: the refusal precedes the first read"
+            );
+        }
     }
 
     /// The operation-store fixture with a keyed audit writer, an envelope

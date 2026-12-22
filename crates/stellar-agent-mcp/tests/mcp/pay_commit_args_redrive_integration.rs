@@ -15,11 +15,11 @@
 //!    `G_REAL_DEST` while caller args supply `destination = G_ATTACKER` →
 //!    the policy engine sees `G_REAL_DEST` from the XDR, not `G_ATTACKER`.
 //!    An engine that records what it evaluates shows the destination it saw,
-//!    and the call proceeds to the nonce-expired gate.
+//!    and the call proceeds to the rebuild, which refuses.
 //!
-//! 3. `envelope_xdr` with a `Memo::Hash` → `nonce.expired`: Hash memos decode
-//!    as `Ok(None)`; the tamper is caught by the envelope-rebuild divergence
-//!    check, but nonce-parse fires first with the test fixture nonce.
+//! 3. `envelope_xdr` with a `Memo::Hash` → `simulation.divergence`: Hash memos
+//!    decode as `Ok(None)`, and the envelope rebuild catches the tamper before
+//!    the unparseable fixture nonce is read.
 //!
 //! # Keyring isolation
 //!
@@ -266,9 +266,8 @@ async fn pay_commit_with_create_account_xdr_returns_simulation_divergence() {
 // With authoritative args re-derivation, the policy engine receives the XDR-
 // encoded `G_REAL_DEST` as `destination`, not the caller-supplied `G_ATTACKER`.
 // An engine that allows and records what it evaluates shows the destination
-// the gate evaluated. The call then proceeds past the gate to the nonce step,
-// which fails with `nonce.expired` because the nonce ("dGVzdA") is a
-// trivially-invalid stub.
+// the gate evaluated. The call then proceeds past the gate to the rebuild,
+// which refuses the caller's destination with `simulation.divergence`.
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -305,7 +304,7 @@ async fn pay_commit_policy_engine_sees_xdr_destination_not_caller_destination() 
         memo_id: None,
         memo_hash_hex: None,
         memo_return_hex: None,
-        nonce: Some("dGVzdA".to_owned()), // invalid stub → nonce.expired after policy gate
+        nonce: Some("dGVzdA".to_owned()),
         expires_at_unix_ms: Some(u64::MAX),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
@@ -316,12 +315,13 @@ async fn pay_commit_policy_engine_sees_xdr_destination_not_caller_destination() 
     let result = server
         .call_stellar_pay_commit(args)
         .await
-        .expect("the nonce refusal is a tool result, not a protocol error");
+        .expect("the rebuild's refusal is a tool result, not a protocol error");
     let (code, _message, text) = crate::common::assert_business_envelope(&result);
     assert_eq!(
-        code, "nonce.expired",
-        "the call passes the gate and fails at the nonce step: {text}"
+        code, "simulation.divergence",
+        "the call passes the gate and fails at the rebuild: {text}"
     );
+    assert!(text.contains("re-built envelope"), "{text}");
     let evaluated = engine.arguments_for("stellar_pay_commit");
     assert_eq!(
         evaluated.len(),
@@ -338,18 +338,14 @@ async fn pay_commit_policy_engine_sees_xdr_destination_not_caller_destination() 
 // Test 3: Memo::Hash in XDR is not a hard decode error.
 //
 // Hash memos decode as Ok(None) — the memo is treated as absent for
-// re-derivation purposes.  The tamper is still caught later by the
-// envelope-rebuild divergence check (rebuilt envelope uses Memo::None because
-// memo_hash_hex is None, so it won't match the Hash-memo XDR).
-//
-// With this test fixture ("dGVzdA" is not a valid nonce), the call fails at
-// nonce-parse before it reaches the rebuild divergence check — still an error,
-// but nonce.expired rather than simulation.divergence.
+// re-derivation purposes.  The tamper is caught later by the envelope-rebuild
+// divergence check (rebuilt envelope uses Memo::None because memo_hash_hex is
+// None, so it won't match the Hash-memo XDR).
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
 #[serial]
-async fn pay_commit_hash_memo_xdr_reaches_nonce_check() {
+async fn pay_commit_hash_memo_xdr_reaches_the_rebuild() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -378,8 +374,6 @@ async fn pay_commit_hash_memo_xdr_reaches_nonce_check() {
         memo_id: None,
         memo_hash_hex: None,
         memo_return_hex: None,
-        // An invalid-format nonce: decode succeeds, policy allows (testnet
-        // NoopPolicyEngine), then nonce-parse fails here.
         nonce: Some("dGVzdA".to_owned()),
         expires_at_unix_ms: Some(u64::MAX),
         envelope_xdr: Some(envelope_xdr),
@@ -389,16 +383,12 @@ async fn pay_commit_hash_memo_xdr_reaches_nonce_check() {
     };
 
     // The Hash memo does not fail at decode.  The call proceeds past decode and
-    // dispatch_gate, then fails at nonce-parse (nonce.expired) because "dGVzdA"
-    // is not a valid Nonce wire format.
+    // dispatch_gate, then fails at the rebuild, before its nonce is parsed.
     let result = server
         .call_stellar_pay_commit(args)
         .await
-        .expect("hash-memo XDR reaches the nonce gate, surfaced as Ok(is_error) envelope");
-    let (code, _msg, _text) = crate::common::assert_business_envelope(&result);
-    // The nonce-parse gate fires before the envelope-rebuild divergence check.
-    assert_eq!(
-        code, "nonce.expired",
-        "Hash memo XDR reaches nonce-parse gate; expected nonce.expired"
-    );
+        .expect("hash-memo XDR reaches the rebuild, surfaced as Ok(is_error) envelope");
+    let (code, _msg, text) = crate::common::assert_business_envelope(&result);
+    assert_eq!(code, "simulation.divergence", "{text}");
+    assert!(text.contains("re-built envelope"), "{text}");
 }

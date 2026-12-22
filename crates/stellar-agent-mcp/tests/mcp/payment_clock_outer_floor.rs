@@ -907,9 +907,8 @@ fn last_before_the_nonce_key(mut runs: Vec<Run>) -> (Run, Vec<Run>) {
 /// - C2, the nonce-mint clock of a direct and a toolset preparation, is the
 ///   last wall-clock read before the nonce key; an approval persisted before
 ///   it stays.
-/// - C3, the envelope commit clock, is the last wall-clock read before the
-///   nonce key on the direct route; on the toolset route the grant lease
-///   reads twice more between them.
+/// - C3, the envelope commit clock, precedes the grant lease, the signer and
+///   the nonce key.
 /// - C9, the approval-insertion clock of a direct and a toolset preparation,
 ///   fails before the approval write and before any nonce.
 /// - C8, the off-mainnet toolset commit queue clock, fails before the
@@ -937,22 +936,15 @@ async fn payment_clock_failures_are_business_results() {
         failures.extend(c2.effect_failures(&label, routed == "require_approval"));
     }
 
-    // C3 on both envelope commit routes, and C6 on the toolset route. The
-    // stopped runs, by the wall-clock read that fails:
-    //
-    // - Direct route: reads 1, 3 and 4 stop before the nonce key, and read 2
-    //   is tolerated, so that commit sends. Read 4 is C3. Read 5 is the first
-    //   run that reads the nonce key.
-    // - Toolset route: reads 1, 2, 3, 5, 6, 7 and 8 stop before the nonce
-    //   key, and read 4 is tolerated, so that commit sends. Read 6 is C3, and
-    //   reads 7 and 8 are the grant lease reads. Read 9 is C6, the
-    //   restriction clock, and the first run that reads the nonce key.
-    //
-    // C3 and both lease reads return the same wallet clock error, so the read
-    // index identifies each run.
-    for (toolset, c3_read, nonce_key_read, nonce_key_role) in [
-        (false, 4, 5, "the first run that reads the nonce key"),
-        (true, 6, 9, "C6, the first run that reads the nonce key"),
+    // C3 on both envelope commit routes, and C6 on the toolset route. Every
+    // stopped run, by the wall-clock read that fails, is pinned; a run whose
+    // read is tolerated sends. After C3 the toolset route reads the clock
+    // twice for the grant lease. Both routes then load the signer, read the
+    // recorder's clock and read the nonce's expiry clock. C6, the restriction
+    // clock, is the only read after the nonce key.
+    for (toolset, stopping, c3_read, c6_read) in [
+        (false, &[1, 3, 4, 5, 6][..], 4, None),
+        (true, &[1, 2, 3, 5, 6, 7, 8, 9, 10, 11], 6, Some(11)),
     ] {
         let label = format!("C3 toolset={toolset}");
         let h = toolset_harness(
@@ -961,57 +953,26 @@ async fn payment_clock_failures_are_business_results() {
         )
         .await;
         let runs = stopping_reads(&h, Stage::Commit { toolset }).await;
-        let (mut before, after): (Vec<Run>, Vec<Run>) =
-            runs.into_iter().partition(|run| !run.nonce_read);
-        let first_after = after
-            .first()
-            .expect("a stopped run follows the nonce key")
-            .failing;
-        assert_eq!(
-            first_after, nonce_key_read,
-            "{label}: read {nonce_key_read} is {nonce_key_role}"
-        );
-        if toolset {
-            let lease_reads = 2;
-            assert!(
-                before.len() > lease_reads,
-                "{label}: C3 and {lease_reads} grant lease reads stop the stage before the nonce key, but {} stopped runs precede it",
-                before.len()
-            );
-            let leases = before.split_off(before.len() - lease_reads);
-            let lease_indexes: Vec<usize> = leases.iter().map(|run| run.failing).collect();
+        let reads: Vec<usize> = runs.iter().map(|run| run.failing).collect();
+        assert_eq!(reads, stopping, "{label}");
+        let recorder_read = c6_read.map_or(5, |c6| c6 - 2);
+        for run in runs.iter().filter(|run| run.failing >= c3_read) {
+            let label = format!("{label} nonce key={}", run.nonce_read);
+            failures.extend(run.effect_failures(&label, false));
+            if run.failing == recorder_read {
+                let answer = run.answer.as_ref().unwrap();
+                let (code, _, text) = crate::common::assert_business_envelope(answer);
+                assert_eq!(code, "submission.record_unavailable", "{label}: {text}");
+            } else {
+                failures.extend(clock_result_failure(&run.label(&label), &run.answer));
+            }
+            assert_eq!(run.nonce_read, c6_read == Some(run.failing), "{label}");
             assert_eq!(
-                lease_indexes,
-                [7, 8],
-                "{label}: reads 7 and 8 are the grant lease reads, the last stopped runs before the nonce key"
+                run.signer_reads.0 != run.signer_reads.1,
+                run.failing >= recorder_read,
+                "{}: the signer loads after the lease and before the nonce",
+                run.label(&label)
             );
-            for lease in leases {
-                let label = format!("{label} lease");
-                failures.extend(clock_result_failure(&lease.label(&label), &lease.answer));
-                failures.extend(lease.effect_failures(&label, false));
-                if lease.signer_reads.0 != lease.signer_reads.1 {
-                    failures.push(format!("{}: read the signer", lease.label(&label)));
-                }
-            }
-        }
-        let c3 = before.pop().expect("a stopped run precedes the nonce key");
-        assert_eq!(
-            c3.failing, c3_read,
-            "{label}: read {c3_read} is C3, the envelope commit clock"
-        );
-        failures.extend(clock_result_failure(&c3.label(&label), &c3.answer));
-        failures.extend(c3.effect_failures(&label, false));
-        if toolset {
-            let label = "C6";
-            let c6 = after
-                .into_iter()
-                .next()
-                .expect("a stopped run follows the nonce key");
-            failures.extend(clock_result_failure(&c6.label(label), &c6.answer));
-            failures.extend(c6.effect_failures(label, false));
-            if c6.signer_reads.0 != c6.signer_reads.1 {
-                failures.push(format!("{}: read the signer", c6.label(label)));
-            }
         }
     }
 
