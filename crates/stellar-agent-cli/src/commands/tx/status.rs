@@ -185,37 +185,9 @@ pub(crate) struct StatusArgs {
 
 /// The wallet's record of one submission, as reported to the operator.
 #[derive(Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
 struct RecordView {
-    /// The envelope hash the record is stored under. `tx receipt clear` takes
-    /// this value.
-    envelope_hash: String,
-    /// The receipt's settled status.
-    status: String,
-    /// Stable wire code for a failed submission.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    failure_code: Option<String>,
-    /// The ledger the transaction confirmed in.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ledger: Option<u32>,
-    /// The source account, redacted first-5-last-5.
-    source_redacted: String,
-    /// The sequence number the transaction consumes.
-    sequence: i64,
-    /// Whether the transaction was sent.
-    submitted: bool,
-    /// Whether a spending-window reservation is still open for it.
-    reservation_open: bool,
-    /// A display observation or the accounting disposition, such as
-    /// `submission.accounting_expired`. Absent when the receipt records none.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    release_code: Option<&'static str>,
-    /// Always `"unavailable"`: no receipt field authenticates a settlement.
-    settlement_evidence: &'static str,
-    /// The authenticated accounting decision a projection recorded. A copied
-    /// identifier proves nothing.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    settlement_decision_id: Option<String>,
+    #[serde(flatten)]
+    projection: ReceiptStatusProjection,
     /// Complete payment provenance carried by the receipt.
     #[serde(flatten)]
     destinations: stellar_agent_core::profile::receipt::DestinationFields,
@@ -426,20 +398,21 @@ async fn hash_status(
         crate::commands::submission_record::accounting_audit_writer(profile, profile_name, origin)
     };
     let approval_dir = stellar_agent_core::profile::schema::default_approval_dir;
+    let oracle = settle
+        .then(|| crate::commands::submission_record::settlement_oracle_in(profile, &context))
+        .flatten();
+    let request = StatusRequest {
+        profile,
+        profile_name,
+        tx_hash,
+        window,
+        client: &client,
+        oracle: oracle.as_ref(),
+        retry_recovery: args.retry_recovery,
+    };
     let outcome = if settle {
-        let oracle = crate::commands::submission_record::settlement_oracle_in(profile, &context);
-        let request = status_request(
-            args,
-            tx_hash,
-            profile,
-            profile_name,
-            window,
-            &client,
-            oracle.as_ref(),
-        );
         submission_flow::transaction_status(request, approval_dir, writer).await
     } else {
-        let request = status_request(args, tx_hash, profile, profile_name, window, &client, None);
         submission_flow::transaction_status_unsettled(request, approval_dir, writer).await
     }
     .map_err(|error| {
@@ -447,26 +420,6 @@ async fn hash_status(
         1
     })?;
     Ok(status_data(tx_hash, outcome))
-}
-
-fn status_request<'a>(
-    args: &'a StatusArgs,
-    tx_hash: &'a str,
-    profile: &'a stellar_agent_core::profile::schema::Profile,
-    profile_name: &'a str,
-    window: &'a PersistedWindowStore,
-    client: &'a stellar_agent_network::StellarRpcClient,
-    oracle: Option<&'a stellar_agent_network::StellarRpcClient>,
-) -> StatusRequest<'a> {
-    StatusRequest {
-        profile,
-        profile_name,
-        tx_hash,
-        window,
-        client,
-        oracle,
-        retry_recovery: args.retry_recovery,
-    }
 }
 
 fn status_data(tx_hash: &str, outcome: submission_flow::StatusOutcome) -> StatusData {
@@ -488,19 +441,8 @@ fn status_data(tx_hash: &str, outcome: submission_flow::StatusOutcome) -> Status
 }
 
 fn record_view(receipt: &SubmissionReceipt, reservation_open: bool) -> RecordView {
-    let projected = ReceiptStatusProjection::from_receipt(receipt, reservation_open);
     RecordView {
-        envelope_hash: projected.envelope_hash,
-        status: projected.status.to_owned(),
-        failure_code: projected.failure_code,
-        ledger: projected.ledger,
-        source_redacted: projected.source_redacted,
-        sequence: projected.sequence,
-        submitted: projected.submitted,
-        reservation_open: projected.reservation_open,
-        release_code: projected.release_code,
-        settlement_evidence: projected.settlement_evidence,
-        settlement_decision_id: projected.settlement_decision_id,
+        projection: ReceiptStatusProjection::from_receipt(receipt, reservation_open),
         destinations: stellar_agent_core::profile::receipt::DestinationFields(
             receipt.destinations.clone(),
         ),
@@ -629,29 +571,13 @@ pub(crate) mod tests {
         Ok(args)
     }
 
-    /// The real parser defaults the flag to false and forwards it into the
-    /// library request; the payload is the shared recovery projection.
+    /// Checks the parser defaults and the shared recovery projection.
     #[test]
-    #[serial_test::serial]
     fn status_recovery_result_and_retry_flag() {
-        use stellar_agent_network::policy_state::{
-            PersistedWindowStore, RecoveryRefusal, RecoveryReport,
-        };
-        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().expect("sandbox");
-        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        let profile = stellar_agent_core::profile::schema::Profile::builder_testnet(
-            "svc", "acct", "n-svc", "n-acct",
-        )
-        .with_noop_engine()
-        .build();
-        let window = PersistedWindowStore::for_profile("status-flag");
-        let client =
-            stellar_agent_network::StellarRpcClient::new("http://127.0.0.1:1").expect("client");
+        use stellar_agent_network::policy_state::{RecoveryRefusal, RecoveryReport};
         for (extra, expected) in [(&[][..], false), (&["--retry-recovery"][..], true)] {
             let args = parse(extra).expect("parse");
             assert_eq!(args.retry_recovery, expected);
-            let request = super::status_request(&args, HASH, &profile, "p", &window, &client, None);
-            assert_eq!(request.retry_recovery, expected);
         }
         assert!(parse(&["--retry-recovery=true"]).is_err());
         let mut recovery = RecoveryReport::default();
@@ -2146,6 +2072,19 @@ pub(crate) mod tests {
             assert_eq!(view["record"]["reservation_open"], true, "{view}");
             assert_eq!(view["chain_status"], "UNKNOWN", "{view}");
             assert!(view["ledger"].is_null(), "{view}");
+        }
+        for key in [
+            "failure_code",
+            "ledger",
+            "release_code",
+            "settlement_decision_id",
+        ] {
+            assert!(cli["data"]["record"].get(key).is_none(), "{key}: {cli}");
+            assert_eq!(
+                mcp["data"]["record"].get(key),
+                Some(&Value::Null),
+                "{key}: {mcp}"
+            );
         }
         assert!(holds_seeded(&fixture), "the hold stays pending");
         assert_eq!(

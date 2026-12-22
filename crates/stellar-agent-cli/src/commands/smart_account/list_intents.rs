@@ -4,9 +4,9 @@ use super::common::map_access_error;
 use crate::common::profile_access::load_profile_or_synthesize_testnet;
 use crate::common::{render::render_json, resolve_profile_name};
 use clap::Args;
+use stellar_agent_core::WalletError;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
-use stellar_agent_core::{SubmissionError, WalletError};
-use stellar_agent_network::policy_state::PersistedWindowStore;
+use stellar_agent_network::policy_state::{PersistedWindowStore, SignedIntentView};
 
 /// Arguments for the retained intent view.
 #[derive(Debug, Args)]
@@ -47,8 +47,8 @@ pub(super) async fn run(args: &ListIntentsArgs) -> i32 {
             ));
             0
         }
-        Err(error) => {
-            render_json(&Envelope::<()>::err(&error));
+        Err((code, message)) => {
+            render_json(&Envelope::<()>::err_raw(code, message));
             1
         }
     }
@@ -58,21 +58,15 @@ fn list(
     name: &str,
     profile: &stellar_agent_core::profile::schema::Profile,
     ensure: impl FnOnce() -> Result<(), WalletError>,
-) -> Result<Vec<stellar_agent_network::policy_state::SignedIntentView>, WalletError> {
-    ensure()?;
-    read_intents(name, profile)
-}
-
-fn read_intents(
-    name: &str,
-    profile: &stellar_agent_core::profile::schema::Profile,
-) -> Result<Vec<stellar_agent_network::policy_state::SignedIntentView>, WalletError> {
+) -> Result<Vec<SignedIntentView>, (&'static str, String)> {
+    ensure().map_err(|error| (error.code(), error.message()))?;
     PersistedWindowStore::for_profile(name)
         .signed_intents(name, profile)
         .map_err(|_| {
-            WalletError::Submission(SubmissionError::RecordUnavailable {
-                detail: "the authenticated intent window is unavailable".to_owned(),
-            })
+            (
+                "submission.record_unavailable",
+                "the authenticated intent window is unavailable".to_owned(),
+            )
         })
 }
 
@@ -137,7 +131,7 @@ mod tests {
                 name,
                 result
                     .map(|intents| intents.len())
-                    .map_err(|error| error.code().to_owned()),
+                    .map_err(|(code, _)| code),
                 calls,
             ));
         }
@@ -175,7 +169,7 @@ mod tests {
         )
         .unwrap();
         let generation_before = generation.get_password().unwrap();
-        let intents = read_intents("intent", &profile).unwrap();
+        let intents = list("intent", &profile, || Ok(())).unwrap();
         assert_eq!(intents.len(), 2);
         for intent in &intents {
             assert_eq!(
@@ -214,7 +208,7 @@ mod tests {
         std::fs::write(store.path(), &corrupt).unwrap();
         let corrupt_digest = stellar_agent_test_support::file_sha256(store.path());
         assert_eq!(
-            read_intents("intent", &profile).unwrap_err().code(),
+            list("intent", &profile, || Ok(())).unwrap_err().0,
             "submission.record_unavailable"
         );
         assert_eq!(
@@ -230,6 +224,17 @@ mod tests {
         use stellar_agent_network::intent_view_test_helpers::IntentViewFixture;
         for mode in ["invoke", "done", "unset", "unclassified"] {
             let fixture = IntentViewFixture::new(mode).await;
+            if mode == "invoke" {
+                let (code, message) = list("intent", &fixture.profile, || {
+                    Err(stellar_agent_core::AuthError::KeyringLocked.into())
+                })
+                .unwrap_err();
+                assert_eq!(code, "auth.keyring_locked");
+                assert_eq!(
+                    message,
+                    "the keyring is locked; unlock it before proceeding"
+                );
+            }
             for endpoint_state in ["complete", "missing", "unreadable"] {
                 fixture.set_endpoints(endpoint_state);
                 let value =
@@ -241,11 +246,9 @@ mod tests {
             }
             for missing in [false, true] {
                 fixture.damage_store(missing);
-                let error = list("intent", &fixture.profile, || Ok(())).unwrap_err();
-                assert!(
-                    matches!(&error, WalletError::Submission(SubmissionError::RecordUnavailable { detail }) if detail == "the authenticated intent window is unavailable")
-                );
-                assert_eq!(error.code(), "submission.record_unavailable");
+                let (code, message) = list("intent", &fixture.profile, || Ok(())).unwrap_err();
+                assert_eq!(code, "submission.record_unavailable");
+                assert_eq!(message, "the authenticated intent window is unavailable");
                 fixture.assert_resources_unchanged().await;
                 if missing {
                     assert!(!fixture.store.path().exists());
