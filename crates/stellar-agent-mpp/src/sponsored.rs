@@ -799,7 +799,7 @@ fn compute_expiration_ledger(latest_ledger: u32, remaining_seconds: i64) -> Resu
         .ok_or_else(simulation_error)
 }
 
-fn require_testnet(passphrase: &str) -> Result<(), MppError> {
+pub(crate) fn require_testnet(passphrase: &str) -> Result<(), MppError> {
     if passphrase != TESTNET_PASSPHRASE {
         return Err(MppError::network_forbidden());
     }

@@ -852,17 +852,17 @@ challenge, receipt, XDR, or signature.
 `MppChargeSimulated` is a dedicated short-lived approval kind. It binds the
 authorization fingerprint and prepared artifact hash. Every surface checks the
 profile, payer, amount, token, recipient, and challenge expiry against the
-fingerprint, and the network against its passphrase digest; the commit checks
-the transport, authority, and target against the prepared request
-(`approval.entry_inconsistent`). The simulated fee reads `not bound to this
-approval`. A mismatch, or an entry without binding digests, makes the entry
-inconsistent; prepare the charge again. The `approve list` output and the
+fingerprint, and the network against its passphrase digest. A mismatch or
+missing digests prevent approval with `approval.entry_inconsistent`.
+For charges with a nonce, every commit checks the attestation and compares the displayed transport,
+authority, target and simulated fee with the prepared charge. A mismatch returns
+`mpp.approval_invalid`, including on a retry. The inbox labels the fee
+`checked at commit`. The `approve list` output and the
 local and remote inbox pages redact payer and recipient. The `approve --id`
 prompt prints both in full, with the token contract. CLI and MCP record
 a pending request when prepare and commit policy both succeed and either
 requires consent.
-Commit re-evaluates its own tool name against current state and requires the matching
-attestation. An exhausted cap returns `policy.deny.per_period_cap_exceeded`.
+Commit re-evaluates its own tool name against current state. An exhausted cap returns `policy.deny.per_period_cap_exceeded`.
 The loaded policy document stays fixed for the server's lifetime.
 
 Each entry's hash is computed over its own canonical JSON (with the previous-hash

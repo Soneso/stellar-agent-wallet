@@ -20,6 +20,8 @@ use stellar_agent_core::profile::protections::{
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_test_support::ConnectionCounter;
 
+use super::mpp_first_run_vs_unavailable_state as mpp;
+
 const HEADLESS_KEY: [u8; 32] = [0x6c; 32];
 const ACCOUNT_G: &str = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
 const UNSET_SECRET_ENV: &str = "STELLAR_AGENT_PROTECTIONS_TEST_UNSET_SECRET";
@@ -669,6 +671,8 @@ fn a_write_verb_refuses_on_a_protected_testnet_profile_before_signer_and_rpc() {
     for args in [
         pay_args("prot").as_slice(),
         trustline_args("prot").as_slice(),
+        &mpp::fresh_args("prot"),
+        &mpp::resume_args("prot"),
     ] {
         let run = run_in(home.path(), args);
         assert_eq!(run.code, 1, "stdout={} stderr={}", run.stdout, run.stderr);
@@ -680,6 +684,9 @@ fn a_write_verb_refuses_on_a_protected_testnet_profile_before_signer_and_rpc() {
             run.stderr
         );
     }
+    let rotate = run_in(home.path(), &["profile", "rotate-audit-key", "prot"]);
+    assert_eq!(rotate.code, 0, "{}", rotate.stdout);
+    mpp::assert_recovery_available("prot", |args| command_in(home.path(), args));
     assert_eq!(
         counter.accepted().unwrap(),
         0,

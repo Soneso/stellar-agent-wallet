@@ -14,7 +14,7 @@ The supported Stellar ecosystem protocols, the wallet surface for each, and the 
 The scope table defines mainnet operation admission. Public SEP-43 signing,
 generic SEP-45 and SEP-53 signing, and MPP are excluded on mainnet in every build.
 Wallet entry guards use `network.mainnet_write_forbidden`; library refusals
-retain their namespaced codes. MPP refuses with `mpp.network_forbidden`. Read-only classification grants no signing
+retain their namespaced codes. The wallet guard covers `mpp charge authorize` and all four MPP write tools. Other `mpp` commands and the status tool use `mpp.network_forbidden`. Read-only classification grants no signing
 or transaction-write authority.
 
 ## Result envelope and conventions
@@ -344,8 +344,8 @@ Ed25519 signing.
 The surfaces are `stellar-agent mpp` and five MCP tools:
 `stellar_mpp_charge_prepare`, `stellar_mpp_charge_commit`,
 `stellar_mpp_record_receipt`, `stellar_mpp_reconcile_transaction`, and
-`stellar_mpp_authorization_status`. Each tool refuses a profile that is not on
-testnet with `mpp.network_forbidden`.
+`stellar_mpp_authorization_status`. Only status works on protected testnet.
+The four writes refuse with `profile.protected_writes_unavailable`.
 
 Flow: prepare with the exact HTTP or native MCP request context, wait for
 operator approval when required, commit once, then give the returned credential

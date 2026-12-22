@@ -43,7 +43,8 @@ use crate::commands::{
     policy_engine::build_v1_policy_engine, value_audit::drain_consent_rows_before_signing,
 };
 use crate::common::profile_access::{
-    ProfileAccessError, ensure_cli_write_admitted, load_profile_reconciled, profile_access_envelope,
+    ProfileAccessError, ensure_cli_write_supported, load_profile_reconciled,
+    profile_access_envelope,
 };
 use crate::common::resolve_profile_name;
 
@@ -250,17 +251,17 @@ pub(crate) async fn run(args: MppArgs) -> i32 {
 async fn authorize(args: MppAuthorizeArgs) -> i32 {
     let resolved = resolve_profile_name(args.profile.as_deref());
     let profile_name = resolved.name.clone();
-    let (profile, context) = match load_testnet_profile(&resolved) {
+    let profile = match load_profile_reconciled(&resolved) {
         Ok(profile) => profile,
+        Err(error) => return render_profile_error(&MppProfileError::Access(error)),
+    };
+    if let Err(error) = ensure_cli_write_supported(&profile, &profile_name) {
+        return render_wallet_error(&error);
+    }
+    let context = match testnet_context(&profile) {
+        Ok(context) => context,
         Err(error) => return render_profile_error(&error),
     };
-
-    // Halt check, fresh and resumed authorizations alike: before the keyring
-    // store, the MPP state, the approval store, and the signer.
-    if let Err(error) = ensure_cli_write_admitted(&profile, &profile_name) {
-        print_json(&Envelope::<()>::err(&error));
-        return 1;
-    }
 
     let now_ms = match stellar_agent_network::clock::now_ms() {
         Ok(now) => now,

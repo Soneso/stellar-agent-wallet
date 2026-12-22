@@ -163,7 +163,7 @@ fn cli_admission_delegation_checks_disk_then_loaded_protection() {
             "run_with_dependencies",
             WRITE_SUPPORTED,
         ),
-        ("commands/mpp.rs", "authorize", WRITE_ADMITTED),
+        ("commands/mpp.rs", "authorize", WRITE_SUPPORTED),
         ("commands/pool/init.rs", "execute", WRITE_SUPPORTED),
         (
             "commands/smart_account/deploy.rs",

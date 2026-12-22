@@ -1535,8 +1535,9 @@ The detail headline reads `Remove <code> trustline` for a zero limit and
 An MPP charge summary shows the profile, network, payer, transport, authority, target, amount in the token's base units, token contract, recipient, challenge expiry, and fee.
 Before the summary is shown and before consent is recorded, the profile, payer, amount, token contract, recipient, and challenge expiry are checked against the entry's authorization fingerprint, and the network against the passphrase digest the fingerprint binds.
 A mismatch, or an entry that holds no binding digests, makes the entry inconsistent and prevents approval; an MPP entry without binding digests must be prepared again.
-The charge commit refuses with `approval.entry_inconsistent`, and commits nothing, when the transport, authority, or target the entry shows differs from the prepared request.
-The fee reads `not bound to this approval`.
+Every commit checks the approval again, including retries of ready charges with a nonce.
+A missing, expired or rejected approval or a different transport, authority, target or simulated fee returns `mpp.approval_invalid`.
+The inbox labels the simulated fee `checked at commit`.
 MPP consent binds both the fingerprint and the prepared artifact.
 
 Every value the summary shows is rendered with control characters visible: backslash, C0, DEL, C1, the line and paragraph separators, and every Unicode format character (category Cf) appear as escapes such as `\u{1b}` and `\u{202e}`.

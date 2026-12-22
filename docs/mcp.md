@@ -2063,6 +2063,13 @@ has been signed or sent when a mainnet check refuses.
 
 MPP is testnet-only, sponsored-pull, and credential-only. The server refuses all
 five tools on a mainnet profile before state, RPC, keyring, or signer access.
+Prepare, commit, receipt recording and reconciliation return
+`network.mainnet_write_forbidden` on mainnet and
+`profile.protected_writes_unavailable` on protected testnet.
+Status returns `mpp.network_forbidden` on mainnet and works on either testnet profile.
+Every commit with an approval nonce requires a live, matching attestation.
+A missing approval or a mismatch in the displayed context or simulated fee
+returns `mpp.approval_invalid`, including on a retry.
 
 | Tool | Arguments | Purpose |
 | --- | --- | --- |

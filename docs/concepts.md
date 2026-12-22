@@ -141,7 +141,7 @@ this engine refuses it even when its action only reads.
 `smart-account multicall` requires the V1 engine. On standard testnet it refuses
 a Noop profile with `policy.engine_required`. A protected profile refuses it
 earlier: mainnet with `network.mainnet_write_forbidden`, protected testnet with
-`profile.protected_writes_unavailable`. Newly minted profiles default to the V1 engine; profiles carried over from schema version 1 are set to Noop explicitly until the operator completes the key-rotation steps that stand up a V1 owner key. The engine choice governs policy evaluation. Mainnet writes also need sealed authorization, checked independently by signing and submission. MPP refuses mainnet with `mpp.network_forbidden` instead.
+`profile.protected_writes_unavailable`. Newly minted profiles default to the V1 engine; profiles carried over from schema version 1 are set to Noop explicitly until the operator completes the key-rotation steps that stand up a V1 owner key. The engine choice governs policy evaluation. Mainnet writes also need sealed authorization, checked independently by signing and submission. On mainnet, `mpp charge authorize` and the four MPP write tools refuse with `network.mainnet_write_forbidden`. Other `mpp` commands, the status tool and the MPP library return `mpp.network_forbidden`.
 
 ### V1 engine
 

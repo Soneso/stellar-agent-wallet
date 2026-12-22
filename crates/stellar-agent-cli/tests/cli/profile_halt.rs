@@ -3,7 +3,7 @@
 //!
 //! # What the suite observes
 //!
-//! - Each of the 34 CLI check sites, one invocation per site, refuses a halted
+//! - All 34 CLI check sites, including both MPP charge paths, refuse a halted
 //!   profile with `profile.halted`. The fixture profile holds no signer
 //!   secret: its keyring signer entry is never written, and every
 //!   `--*-secret-env` variable a verb names is removed from the child's
@@ -23,7 +23,7 @@
 //!   whose marker cannot be removed leaves the profile halted.
 //! - `profile show` reports the halt state, a missing profile is refused
 //!   without a marker, and resuming a running profile exits 0.
-//! - An operator key ceremony and read-only verbs keep working while halted.
+//! - An operator key ceremony, MPP recovery and read-only verbs keep working while halted.
 //!
 //! # Hermetic fixtures
 //!
@@ -57,6 +57,8 @@ use stellar_agent_core::profile::loader::save_new_to_dir;
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::keyring::{KeyringAuditBindingStore, keyed_audit_access};
 use stellar_agent_test_support::ConnectionCounter;
+
+use super::mpp_first_run_vs_unavailable_state as mpp;
 
 /// The headless keyring key of every child and of the in-process store.
 const HEADLESS_KEY: [u8; 32] = [0x6b; 32];
@@ -587,7 +589,7 @@ fn run_in(home: &Path, args: &[&str]) -> Run {
     Run::from_output(&output)
 }
 
-/// One invocation per CLI check site, each naming the fixture profile and,
+/// Invocations for each CLI check site, naming the fixture profile and,
 /// where the verb takes one, the unset signer secret. The label names the
 /// verb and the source file of its check.
 fn checked_site_invocations(rpc_url: &str) -> Vec<(&'static str, Vec<String>)> {
@@ -735,16 +737,12 @@ fn checked_site_invocations(rpc_url: &str) -> Vec<(&'static str, Vec<String>)> {
             ]),
         ),
         (
-            "mpp charge authorize (mpp.rs)",
-            owned(&[
-                "mpp",
-                "charge",
-                "authorize",
-                "--profile",
-                PROFILE,
-                "--approval-id",
-                "halt-test",
-            ]),
+            "mpp charge authorize (fresh)",
+            owned(&mpp::fresh_args(PROFILE)),
+        ),
+        (
+            "mpp charge authorize (resumed)",
+            owned(&mpp::resume_args(PROFILE)),
         ),
         (
             "smart-account multicall (smart_account/multicall.rs)",
@@ -1027,7 +1025,7 @@ fn every_check_site_refuses_while_halted_and_proceeds_after_resume() {
         .to_owned();
     let expected = halted_message(&halted_at, "incident");
     let sites = checked_site_invocations(&f.rpc_url());
-    assert_eq!(sites.len(), 34, "one invocation per check site");
+    assert_eq!(sites.len(), 35, "includes fresh and resumed MPP charges");
     let mut failures = Vec::new();
     for (name, args) in &sites {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1245,6 +1243,8 @@ fn an_operator_ceremony_and_read_only_verbs_work_while_halted() {
     let f = Fixture::new();
     let halt = f.run(&["profile", "halt", "--profile", PROFILE]);
     assert_eq!(halt.code, 0, "{}", halt.describe());
+
+    mpp::assert_recovery_available(PROFILE, |args| command_in(f.home.path(), args));
 
     let rotate = f.run(&["profile", "rotate-nonce-key", "--profile", PROFILE]);
     assert_eq!(rotate.code, 0, "{}", rotate.describe());

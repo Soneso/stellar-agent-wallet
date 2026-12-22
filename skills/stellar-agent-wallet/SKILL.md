@@ -458,8 +458,9 @@ commit actions. See `references/toolsets-feature.md`.
 - In builds without `mainnet-write`, the four classic prepare tools also refuse
   a mainnet profile at entry with `network.mainnet_write_forbidden`, before
   endpoint requests, key access, or state writes.
-- Every MPP tool refuses `stellar:mainnet` at handler entry with
-  `mpp.network_forbidden`. Branch on all three codes,
+- The four MPP write tools refuse mainnet with `network.mainnet_write_forbidden`
+  and protected testnet with `profile.protected_writes_unavailable`.
+  `stellar_mpp_authorization_status` refuses mainnet with `mpp.network_forbidden`. Branch on all three codes,
   `network.mainnet_write_forbidden`, `policy.engine_required`, and
   `mpp.network_forbidden`, when handling a mainnet refusal.
 - Raw argument values are never written to the audit log, only key names.

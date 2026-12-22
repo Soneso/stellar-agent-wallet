@@ -11,7 +11,7 @@ Three principles shape every integration:
 - Fail-closed. Validation refuses on any failed check rather than proceeding on a guess. Unknown discriminants, ambiguous tokens, missing slippage floors, and stale oracle reads are refused before signing.
 - Never auto-submit untrusted requests. Inbound requests (a SEP-7 URI, a contract invocation) are parsed into a preview for the operator and policy engine. The wallet does not sign or submit on a dApp's behalf without going through the policy engine and [approval spine](concepts.md#the-approval-spine).
 
-The scope table defines mainnet admission for each build configuration. Public SEP-43 signing and generic SEP-45 and SEP-53 signing are excluded on mainnet in every build. Wallet entry guards use `network.mainnet_write_forbidden`; library refusals retain their namespaced codes. MPP refuses with `mpp.network_forbidden`. See the [submit-layer contract](maintainers/security-internals.md#ordinary-submission-order) for network binding and authorized submission.
+The scope table defines mainnet admission for each build configuration. Public SEP-43 signing and generic SEP-45 and SEP-53 signing are excluded on mainnet in every build. Wallet entry guards use `network.mainnet_write_forbidden`; library refusals retain their namespaced codes. The wallet guard covers `mpp charge authorize` and all four MPP write tools. Other `mpp` commands and the status tool use `mpp.network_forbidden`. See the [submit-layer contract](maintainers/security-internals.md#ordinary-submission-order) for network binding and authorized submission.
 
 ## SEP protocols
 

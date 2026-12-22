@@ -523,7 +523,9 @@ Public SEP-43 signing, generic SEP-53 signing, DeFi, and rule writes are
 excluded on mainnet. On mainnet, `stellar_toolset_invoke` admits only its exact
 `stellar_pay` and `stellar_pay_commit` actions; every other toolset action
 refuses. Wallet guards use `network.mainnet_write_forbidden`.
-MPP uses `mpp.network_forbidden`. On every protected profile, Noop allows
+The guard covers all four MPP writes, which also refuse protected testnet with
+`profile.protected_writes_unavailable`. Only `stellar_mpp_authorization_status`
+uses `mpp.network_forbidden` on mainnet. On every protected profile, Noop allows
 non-destructive tools and refuses destructive ones with `policy.engine_required`.
 
 In builds without `mainnet-write`, the four classic preparations refuse a mainnet
@@ -1470,8 +1472,8 @@ Mainnet retains consumption in authorization state after releasing the consent p
 
 ## Machine Payments Protocol
 
-MPP tools are available only on a testnet full-wallet server and are never
-toolset-routable.
+MPP writes require a standard testnet full-wallet server. Status also works on
+protected testnet. Toolsets cannot route MPP calls.
 
 | Tool | Required arguments | Result |
 |---|---|---|

@@ -25,11 +25,10 @@ pub enum MppErrorCode {
     NetworkForbidden,
     /// Approval is required before authorization.
     ApprovalRequired,
-    /// Approval was invalid or expired.
+    /// The approval is missing, expired, or inconsistent with the prepared charge.
     ApprovalInvalid,
-    /// The pending approval displays a request context other than the one
-    /// the authorization commits. The code belongs to the approval taxonomy,
-    /// which every approval surface shares.
+    /// Approval surfaces report inconsistent terms before attestation.
+    /// MPP commit reports all approval mismatches as [`Self::ApprovalInvalid`].
     EntryInconsistent,
     /// No authorization matches the supplied identifier.
     AuthorizationNotFound,

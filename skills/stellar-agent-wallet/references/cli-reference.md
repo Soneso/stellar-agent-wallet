@@ -234,8 +234,11 @@ Read-only inspection remains available. `tx` signs nothing. Smart-account writes
 DeFi, and pool submission are excluded on mainnet. `smart-account rules verify-pins`,
 `signers list`, and `signers refresh` retain local audit writes without signing.
 A persisted profile therefore needs its audit key initialized.
-Friendbot reports `network.friendbot_mainnet_forbidden`; MPP reports
-`mpp.network_forbidden`. On standard testnet, a conflicting `--network mainnet` flag
+Friendbot reports `network.friendbot_mainnet_forbidden`.
+Both fresh and resumed `mpp charge authorize` calls exit 1 with
+`network.mainnet_write_forbidden` on mainnet or
+`profile.protected_writes_unavailable` on protected testnet.
+Other `mpp` commands report `mpp.network_forbidden` on mainnet. On standard testnet, a conflicting `--network mainnet` flag
 reports `profile.network_flag_mismatch` when the command checks network flags.
 Smart-account writes and `accounts deploy-c` check halt and profile support first.
 They refuse mainnet with `network.mainnet_write_forbidden` and protected testnet
