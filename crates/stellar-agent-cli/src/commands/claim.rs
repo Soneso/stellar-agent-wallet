@@ -5543,7 +5543,7 @@ pub(crate) mod tests {
             bound_recorders_on_this_thread, submission_kinds_on_this_thread,
         };
         use crate::common::mainnet_write_fixture::{
-            AGENT_SEED, AGENT_VAR, CLOCK_LEAD_MS, DESTINATION, ISSUER, MainnetFixture, Spec,
+            AGENT_SEED, AGENT_VAR, DESTINATION, ISSUER, MainnetFixture, PinnedClock, Spec,
             assert_no_invalidation, balance_floor, claim_rule, install_ledger_double,
             minimum_reserve, open_authorizations_of, refusal_warnings,
         };
@@ -5699,8 +5699,8 @@ pub(crate) mod tests {
                 .rules(vec![claim_rule("allow", "")])
                 .build()
                 .await;
-            let base_ms = now() + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
-            let clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+            let base_ms = now();
+            let clock = PinnedClock::new(base_ms);
             let first = run(&fixture, &mainnet_args(&fixture)).await;
             assert_eq!(first.code, 0, "{}", first.envelope);
             let a_tx_hash = first.envelope["data"]["tx_hash"]
@@ -5708,7 +5708,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .to_owned();
             primary.advance_sequence(&agent(), -1);
-            clock.set(base_ms + 5_000);
+            clock.hand.set(base_ms + 5_000);
             let signers_before = signer_resolutions_on_this_thread();
 
             let mut second = mainnet_args(&fixture);
@@ -6848,8 +6848,8 @@ pub(crate) mod tests {
         async fn mainnet_time_bounds_claim() {
             let fixture = spec("mainnet-claim-accept").build().await;
 
-            let built_at_ms = stellar_agent_network::clock::now_ms().unwrap() + CLOCK_LEAD_MS;
-            let _clock = stellar_agent_network::clock::set_now_ms_for_test(built_at_ms);
+            let built_at_ms = now();
+            let _clock = PinnedClock::new(built_at_ms);
             let (capture, _guard) = WarningCapture::capture(None);
             let run = run(&fixture, &mainnet_args(&fixture)).await;
 
@@ -6880,10 +6880,8 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn mainnet_time_bounds_claim_elapsed_rebuilds_after_consent() {
             let mut fixture = spec("mainnet-claim-elapsed").build().await;
-            let clock = Rc::new(stellar_agent_network::clock::set_now_ms_for_test(
-                now() + CLOCK_LEAD_MS,
-            ));
-            fixture.present_past_the_deadline(Rc::clone(&clock));
+            let clock = PinnedClock::new(now());
+            fixture.present_past_the_deadline(std::sync::Arc::clone(&clock.hand));
             let (_ledger, calls) = install_ledger_double(|| Ok(()), || Ok(()));
             let mut args = mainnet_args(&fixture);
             args.sign_with_ledger = true;
@@ -7386,6 +7384,7 @@ pub(crate) mod tests {
         /// A matched balance floor reads the operating account: the claim's
         /// fee takes the observed balance below a floor at that balance.
         #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn the_floor_reads_the_observed_account_on_mainnet() {
             let fixture = Spec::new("mainnet-claim-floor")

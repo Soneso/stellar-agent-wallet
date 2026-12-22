@@ -859,6 +859,7 @@ pub(crate) mod tests {
     /// The control is a tombstone with stored standard provenance, which
     /// keeps one `getTransaction` per surface.
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn cancelled_status_preserves_protected_obligations() {
         use crate::common::selection_fixture::TestnetFixture;
@@ -1268,6 +1269,7 @@ pub(crate) mod tests {
     /// settlement and answers from cached results; a hash no operation
     /// exposed keeps its primary lookup on both surfaces.
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn status_target_precedes_settlement_readiness() {
         use crate::common::selection_fixture::TestnetFixture;
@@ -1417,6 +1419,7 @@ pub(crate) mod tests {
     /// provenance, the stored provenance is unchanged and nothing is sent. A
     /// protected-origin hash answers UNKNOWN with no request in every state.
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn retained_status_survives_disable_reenable() {
         use crate::common::selection_fixture::TestnetFixture;
@@ -2476,7 +2479,7 @@ pub(crate) mod tests {
 
         use crate::commands::pay::tests::mainnet_full as pay;
         use crate::common::mainnet_write_fixture::{
-            AGENT_SEED, DESTINATION, ISSUER, MainnetFixture, Spec, pay_rule,
+            AGENT_SEED, DESTINATION, ISSUER, MainnetFixture, PinnedClock, Spec, pay_rule,
         };
         use crate::test_rpc::ClassicRpc;
 
@@ -3065,9 +3068,8 @@ pub(crate) mod tests {
                     .oracle(scripted(funded(), &answers, 1))
                     .build()
                     .await;
-                let base_ms = stellar_agent_core::timefmt::now_unix_ms().expect("now")
-                    + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
-                let clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+                let base_ms = stellar_agent_core::timefmt::now_unix_ms().expect("now");
+                let clock = PinnedClock::new(base_ms);
                 /// Governing policy-authority horizon for the claimed-authorization
                 /// recovery fixture, in milliseconds (5 minutes).
                 const CLAIMED_GOVERNING_HORIZON_MS: u64 = 300_000;
@@ -3185,7 +3187,7 @@ pub(crate) mod tests {
                 );
 
                 // At due time with agreeing inclusion, CLI or MCP status recovers the claimed owner!
-                clock.set((max_time + 6) * 1_000);
+                clock.hand.set((max_time + 6) * 1_000);
                 let agreed = json!({
                     "status": "SUCCESS",
                     "txHash": tx_hex,
@@ -3218,7 +3220,7 @@ pub(crate) mod tests {
                 assert_eq!(projected.status, ReceiptStatus::Success, "{label}");
                 assert_eq!(projected.ledger, Some(INCLUDED_LEDGER), "{label}");
                 // Fresh independent B now succeeds!
-                clock.set(base_ms);
+                clock.hand.set(base_ms);
                 *answers.lock().expect("answers") = [None, None];
                 let mut b_ok_args = pay::mainnet_args(&fixture);
                 b_ok_args.memo_text = Some("after-claimed-recovery".to_owned());
@@ -3364,9 +3366,8 @@ pub(crate) mod tests {
                     .oracle(scripted(funded(), &answers, 1))
                     .build()
                     .await;
-                let base_ms = stellar_agent_core::timefmt::now_unix_ms().expect("now")
-                    + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
-                let clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+                let base_ms = stellar_agent_core::timefmt::now_unix_ms().expect("now");
+                let clock = PinnedClock::new(base_ms);
                 let max_time = base_ms / 1_000 + FIXTURE_TX_LIFETIME_SECS;
                 let (source, _, _, signed_sha, tx_hash, signed_xdr) =
                     signed_classic_for(AGENT_SEED, crate::test_rpc::ACCOUNT_SEQUENCE + 1, max_time);
@@ -3470,7 +3471,7 @@ pub(crate) mod tests {
                 );
 
                 // At due time with agreeing inclusion, verified LegacySigned recovery unlocks pair!
-                clock.set((max_time + 6) * 1_000);
+                clock.hand.set((max_time + 6) * 1_000);
                 *answers.lock().expect("answers") =
                     [Some(primary_success.clone()), Some(primary_success)];
                 let settled_view = if !use_mcp {
@@ -3508,7 +3509,7 @@ pub(crate) mod tests {
                     "{label}: orphan recovery must not create a business-operation record"
                 );
                 // Fresh independent B at S+1 now succeeds cleanly!
-                clock.set(base_ms);
+                clock.hand.set(base_ms);
                 *answers.lock().expect("answers") = [None, None];
                 let mut b_ok_args = pay::mainnet_args(&fixture);
                 b_ok_args.memo_text = Some("orphan-released".to_owned());

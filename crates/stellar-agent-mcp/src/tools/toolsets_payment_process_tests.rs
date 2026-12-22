@@ -109,34 +109,19 @@ async fn fixture() -> (Run, Value) {
     (run, args)
 }
 
-/// The wall, network and policy clock overrides of one fixture's processes.
-struct FrozenInstant {
-    _wall: super::super::common::tests::mainnet::WallClockGuard,
-    _network: stellar_agent_network::clock::TestClockGuard,
-    _policy: stellar_agent_core::policy::v1::criteria::state_store::QueryTimeGuard,
-}
-
 /// Every process of one fixture reads the same wall, network and policy
 /// instant: the `now_ms` the fixture wrote into `process.json` under `root`.
 ///
 /// The parent and each child hold the guards, so a consent taken in one
 /// process and a send made in another are measured at the same instant, and
 /// the consent's execution window and the send margin never depend on the
-/// real time spent between processes. The wall clock also drives the RPC
-/// doubles the calling thread mounted.
+/// real time spent between processes.
 fn frozen_instant(root: &Path) -> FrozenInstant {
-    let now = read_json(&root.join("process.json"))["now_ms"]
-        .as_u64()
-        .unwrap();
-    FrozenInstant {
-        _wall: install_wall_clock(Arc::new(stellar_agent_core::timefmt::MockClock::new(
-            move || Ok(now),
-        ))),
-        _network: stellar_agent_network::clock::set_now_ms_for_test(now),
-        _policy: stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(
-            now,
-        ),
-    }
+    FrozenInstant::at(
+        read_json(&root.join("process.json"))["now_ms"]
+            .as_u64()
+            .unwrap(),
+    )
 }
 
 async fn run_child(

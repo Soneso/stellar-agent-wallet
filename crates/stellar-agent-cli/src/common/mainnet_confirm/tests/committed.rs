@@ -417,6 +417,7 @@ fn committed_record(
 /// read image, so the check refuses as expired and names the execution
 /// window, while the wall clock is still inside the signed lifetime.
 #[tokio::test]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn committed_check_refuses_a_released_payload() {
     let (fixture, context, envelope) = confirmation_fixture("committed-released");

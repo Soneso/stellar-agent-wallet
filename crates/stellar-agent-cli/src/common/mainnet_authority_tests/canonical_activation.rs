@@ -925,9 +925,10 @@ async fn an_envelope_record_summary_names_the_ledger() {
 /// the resolver with `deadline_elapsed` before any signer is resolved. In
 /// neither case is anything sent.
 #[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn an_elapsed_envelope_record_refuses_before_signing() {
-    use crate::common::mainnet_write_fixture::{CLOCK_LEAD_MS, refusal_warnings};
+    use crate::common::mainnet_write_fixture::{PinnedClock, refusal_warnings};
     use crate::common::signer_ceremony::signer_resolutions_on_this_thread;
     let fixture = Verb::Pay
         .spec("canonical-legacy-expired")
@@ -946,9 +947,9 @@ async fn an_elapsed_envelope_record_refuses_before_signing() {
         .rules(rules(Verb::Pay, true))
         .build()
         .await;
-    let start_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
-    let clock = std::rc::Rc::new(stellar_agent_network::clock::set_now_ms_for_test(start_ms));
-    fixture.present_past_the_deadline(std::rc::Rc::clone(&clock));
+    let start_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+    let clock = PinnedClock::new(start_ms);
+    fixture.present_past_the_deadline(Arc::clone(&clock.hand));
     let id = crate::common::business_entry::fresh_business_id();
     open_envelope_record(&fixture, &id, start_ms / 1000 + 60);
     let resolutions = signer_resolutions_on_this_thread();

@@ -35,8 +35,8 @@ use crate::common::business_entry::{
     fresh_business_id, replay_exit_code, take_printed_replays_for_test,
 };
 use crate::common::mainnet_write_fixture::{
-    AGENT_SEED, AGENT_VAR, DESTINATION, ISSUER, MainnetFixture, Spec, TRUSTLINE_ASSET, claim_rule,
-    create_rule, pay_rule, trustline_rule,
+    AGENT_SEED, AGENT_VAR, DESTINATION, ISSUER, MainnetFixture, PinnedClock, Spec, TRUSTLINE_ASSET,
+    claim_rule, create_rule, pay_rule, trustline_rule,
 };
 use crate::common::signer_ceremony::signer_resolutions_on_this_thread;
 use crate::test_rpc::ClassicRpc;
@@ -131,7 +131,7 @@ async fn payment_process_lost_response_replays_without_effects() {
             crate::common::mainnet_presence::driver::fixture_credential(),
         );
         let now: u64 = std::env::var("CLI_PAYMENT_TIME").unwrap().parse().unwrap();
-        let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+        let _clock = PinnedClock::new(now);
         let name = std::env::var("CLI_PAYMENT_PROFILE").unwrap();
         let verb = Verb::ALL
             .into_iter()
@@ -222,8 +222,8 @@ async fn payment_process_lost_response_replays_without_effects() {
         let root = profile.audit_log_path.parent().unwrap().to_owned();
         fixture.save_process_keyring(&root.join("keys.json"));
         stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(name);
-        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + 30_000;
-        let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let clock = PinnedClock::new(now);
         let run_child = |mode: &str| {
             let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
             cmd.arg("--exact")
@@ -299,7 +299,7 @@ async fn payment_process_lost_response_replays_without_effects() {
                 "retained replay carries the literal stored destination"
             );
         }
-        let _due = stellar_agent_network::clock::set_now_ms_for_test((max_time + 6) * 1000);
+        clock.hand.set((max_time + 6) * 1000);
         *answers.lock().unwrap() =
             [2001, 2002].map(|latest| Some(success(&hash, &sent[0], max_time - 5, latest)));
         let resolutions = signer_resolutions_on_this_thread();
@@ -1241,7 +1241,6 @@ async fn delayed_replay_runs_no_recovery_stage_case(
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn cli_value_later_readiness_failure_blocks_signing() {
-    use std::rc::Rc;
     use stellar_agent_core::approval::IntentPayload;
     use stellar_agent_core::error::{ApprovalFailure, WalletError};
     use stellar_agent_network::fees::ClassicFeeChoice;
@@ -1290,9 +1289,8 @@ async fn cli_value_later_readiness_failure_blocks_signing() {
             .oracle(primary_rpc.clone());
             let mut fixture = spec.build().await;
 
-            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap()
-                + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
-            let clock = Rc::new(stellar_agent_network::clock::set_now_ms_for_test(base_ms));
+            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let clock = PinnedClock::new(base_ms);
 
             // 1. Seed a real unsigned envelope via one cancelled run under a canonical id.
             let seed_id = fresh_business_id();
@@ -1380,7 +1378,7 @@ async fn cli_value_later_readiness_failure_blocks_signing() {
             // 3. Resume the envelope record with a 65-second delayed consent ceremony.
             //    55 s remains inside the 120 s envelope deadline (> 30 s margin).
             let rpc_for_driver = primary_rpc.clone();
-            let clock_for_driver = Rc::clone(&clock);
+            let clock_for_driver = Arc::clone(&clock.hand);
             let mut answer = crate::common::mainnet_presence::driver::fixture_credential();
             fixture.present_with(move |ceremony| {
                 clock_for_driver.set(base_ms + 65_000);
@@ -1490,12 +1488,11 @@ async fn cli_value_later_readiness_failure_blocks_signing() {
             .oracle(primary_rpc.clone());
             let mut fixture = spec.build().await;
 
-            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap()
-                + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
-            let clock = Rc::new(stellar_agent_network::clock::set_now_ms_for_test(base_ms));
+            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let clock = PinnedClock::new(base_ms);
 
             let rpc_for_driver = primary_rpc.clone();
-            let clock_for_driver = Rc::clone(&clock);
+            let clock_for_driver = Arc::clone(&clock.hand);
             let mut answer = crate::common::mainnet_presence::driver::fixture_credential();
             fixture.present_with(move |ceremony| {
                 clock_for_driver.set(base_ms + 90_000);
@@ -1817,7 +1814,6 @@ async fn cli_value_budget_is_independent_of_submit_timeout() {
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn classic_public_send_margin_matrix() {
-    use std::rc::Rc;
     use stellar_agent_core::approval::IntentPayload;
     use stellar_agent_core::error::{ApprovalFailure, WalletError};
     use stellar_agent_network::fees::ClassicFeeChoice;
@@ -1852,9 +1848,8 @@ async fn classic_public_send_margin_matrix() {
             .oracle(primary_rpc.clone());
             let mut fixture = spec.build().await;
 
-            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap()
-                + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
-            let clock = Rc::new(stellar_agent_network::clock::set_now_ms_for_test(base_ms));
+            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let clock = PinnedClock::new(base_ms);
 
             // Seed waiting envelope built at `base_ms` (max_time = base_s + 120).
             let seed_id = fresh_business_id();
@@ -1944,7 +1939,7 @@ async fn classic_public_send_margin_matrix() {
                     .unwrap();
             }
 
-            let clock_for_driver = Rc::clone(&clock);
+            let clock_for_driver = Arc::clone(&clock.hand);
             let mut answer = crate::common::mainnet_presence::driver::fixture_credential();
             fixture.present_with(move |ceremony| {
                 clock_for_driver.set(base_ms + delay_ms);
@@ -1997,9 +1992,8 @@ async fn classic_public_send_margin_matrix() {
         .primary(short_rpc.clone())
         .oracle(short_rpc.clone());
         let short_fixture = short_spec.build().await;
-        let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap()
-            + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
-        let _short_clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+        let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let _short_clock = PinnedClock::new(base_ms);
         let short_bid = fresh_business_id();
         let short_run = verb
             .run(&short_fixture, Some(&short_bid), Intent::Default, false)
@@ -2036,13 +2030,13 @@ async fn classic_public_send_margin_matrix() {
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn classic_public_attempt_send_by_matrix() {
+    use crate::common::mainnet_write_fixture::ClockHand;
     use std::sync::{Mutex, Weak, mpsc};
     use std::time::Duration;
-    use stellar_agent_network::clock::TestClockGuard;
     use stellar_agent_network::policy_state::{OperationStatus, PersistedWindowStore};
     use stellar_agent_test_support::timing::{ClockHold, drive_call, wait_until};
 
-    type ClockHookSlot = Arc<Mutex<Option<(Weak<TestClockGuard>, u64)>>>;
+    type ClockHookSlot = Arc<Mutex<Option<(Weak<ClockHand>, u64)>>>;
 
     const OK_NAMES: [&str; 4] = [
         "cli-sb-ok-pay",
@@ -2063,20 +2057,13 @@ async fn classic_public_attempt_send_by_matrix() {
         "cli-sb-rt-trs",
     ];
     let _hold = ClockHold::new();
-    let pin_wall_clock = |now_ms: u64| {
-        stellar_agent_core::timefmt::test_clock::install(Arc::new(
-            stellar_agent_core::timefmt::MockClock::new(move || Ok(now_ms)),
-        ))
-    };
     for (verb_idx, verb) in Verb::ALL.into_iter().enumerate() {
         // 1. Successful run: inspect attempt send_by_ms vs submission max_time and restart persistence.
         {
             let ok_name = OK_NAMES[verb_idx];
-            let wall_now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
-            let _wall = pin_wall_clock(wall_now_ms);
-            let readiness_close_secs = wall_now_ms / 1_000;
-            let base_ms = wall_now_ms + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
-            let primary_rpc = verb.ledger().with_close_clock(move || readiness_close_secs);
+            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let _clock = PinnedClock::new(base_ms);
+            let primary_rpc = verb.ledger();
             let spec = match verb {
                 Verb::Pay | Verb::CreateAccount => Spec::new(ok_name),
                 Verb::Claim => claim::spec(ok_name),
@@ -2085,7 +2072,6 @@ async fn classic_public_attempt_send_by_matrix() {
             .primary(primary_rpc.clone())
             .oracle(primary_rpc.clone());
             let fixture = spec.build().await;
-            let _clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
             let bid = fresh_business_id();
             let run = verb.run(&fixture, Some(&bid), Intent::Default, false).await;
             assert_eq!(run.code, 0, "{verb:?}: {}", run.envelope);
@@ -2117,46 +2103,38 @@ async fn classic_public_attempt_send_by_matrix() {
         // unexposed NotSent cleanup and no open authorization.
         {
             let delay_name = DELAY_NAMES[verb_idx];
-            let wall_now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
-            let _wall = pin_wall_clock(wall_now_ms);
-            let readiness_close_secs = wall_now_ms / 1_000;
-            let base_ms = wall_now_ms + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
+            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let clock = PinnedClock::new(base_ms);
             let delay_sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let delay_sends_hook = Arc::clone(&delay_sends);
-            let primary_delay = verb
-                .ledger()
-                .with_close_clock(move || readiness_close_secs)
-                .with_script(move |method, _, _| {
-                    if method == "sendTransaction" {
-                        delay_sends_hook.fetch_add(1, Ordering::SeqCst);
-                    }
-                    None
-                });
+            let primary_delay = verb.ledger().with_script(move |method, _, _| {
+                if method == "sendTransaction" {
+                    delay_sends_hook.fetch_add(1, Ordering::SeqCst);
+                }
+                None
+            });
             // Keep only a weak handle inside the wiremock responder so the
             // guard always drops synchronously when this block ends.
             let clock_slot: ClockHookSlot = Arc::new(Mutex::new(None));
             let clock_slot_hook = Arc::clone(&clock_slot);
-            let oracle_delay = verb
-                .ledger()
-                .with_close_clock(move || readiness_close_secs)
-                .with_script(move |method, _, _| {
-                    // Fires during submission_observation right after mint_authorization and before
-                    // bind_authorized + sign_and_submit_authorized.
-                    // `canonical_max_time_s` truncates `base_ms` to whole seconds and caps it at the
-                    // last whole second before `authority_end_ms`:
-                    // `(base_ms / 1_000 + 120).min(authority_end_ms.saturating_sub(1) / 1_000)`.
-                    // Under the 300s approval rule that yields `max_time_s = base_ms / 1_000 + 120`, so
-                    // with auth TTL=120s `send_by_ms = min(max_time_s * 1_000 - 30_000, base_ms + 120_000)
-                    // = (base_ms / 1_000 + 90) * 1_000`. Advancing to `base_ms + 95_000` keeps auth valid
-                    // for signing while crossing `send_by_ms` and forbidding the first `sendTransaction`.
-                    if method == "getLatestLedger"
-                        && let Some((weak, target_ms)) = clock_slot_hook.lock().unwrap().as_ref()
-                        && let Some(clock) = weak.upgrade()
-                    {
-                        clock.set(*target_ms);
-                    }
-                    None
-                });
+            let oracle_delay = verb.ledger().with_script(move |method, _, _| {
+                // Fires during submission_observation right after mint_authorization and before
+                // bind_authorized + sign_and_submit_authorized.
+                // `canonical_max_time_s` truncates `base_ms` to whole seconds and caps it at the
+                // last whole second before `authority_end_ms`:
+                // `(base_ms / 1_000 + 120).min(authority_end_ms.saturating_sub(1) / 1_000)`.
+                // Under the 300s approval rule that yields `max_time_s = base_ms / 1_000 + 120`, so
+                // with auth TTL=120s `send_by_ms = min(max_time_s * 1_000 - 30_000, base_ms + 120_000)
+                // = (base_ms / 1_000 + 90) * 1_000`. Advancing to `base_ms + 95_000` keeps auth valid
+                // for signing while crossing `send_by_ms` and forbidding the first `sendTransaction`.
+                if method == "getLatestLedger"
+                    && let Some((weak, target_ms)) = clock_slot_hook.lock().unwrap().as_ref()
+                    && let Some(clock) = weak.upgrade()
+                {
+                    clock.set(*target_ms);
+                }
+                None
+            });
             let spec_delay = match verb {
                 Verb::Pay | Verb::CreateAccount => Spec::new(delay_name),
                 Verb::Claim => claim::spec(delay_name),
@@ -2166,8 +2144,7 @@ async fn classic_public_attempt_send_by_matrix() {
             .primary(primary_delay)
             .oracle(oracle_delay);
             let fixture_delay = spec_delay.build().await;
-            let clock = Arc::new(stellar_agent_network::clock::set_now_ms_for_test(base_ms));
-            *clock_slot.lock().unwrap() = Some((Arc::downgrade(&clock), base_ms + 95_000));
+            *clock_slot.lock().unwrap() = Some((Arc::downgrade(&clock.hand), base_ms + 95_000));
             let delay_bid = fresh_business_id();
             let delay_run = verb
                 .run(&fixture_delay, Some(&delay_bid), Intent::Default, false)
@@ -2213,48 +2190,40 @@ async fn classic_public_attempt_send_by_matrix() {
         // send_by_ms.
         {
             let retry_name = RETRY_NAMES[verb_idx];
-            let wall_now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
-            let _wall = pin_wall_clock(wall_now_ms);
-            let readiness_close_secs = wall_now_ms / 1_000;
-            let base_ms = wall_now_ms + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
+            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let clock = PinnedClock::new(base_ms);
             let sends_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let sends_hook = Arc::clone(&sends_seen);
             let send_started = Arc::new(AtomicBool::new(false));
             let send_started_hook = Arc::clone(&send_started);
             let (release_tx, release_rx) = mpsc::channel::<()>();
             let release_rx = Arc::new(Mutex::new(release_rx));
-            let primary_retry = verb
-                .ledger()
-                .with_close_clock(move || readiness_close_secs)
-                .with_script(move |method, _, _| {
-                    if method == "sendTransaction" {
-                        sends_hook.fetch_add(1, Ordering::SeqCst);
-                        send_started_hook.store(true, Ordering::SeqCst);
-                        let _ = release_rx.lock().unwrap().recv();
-                        Some(json!({
-                            "status": "TRY_AGAIN_LATER",
-                            "hash": "0".repeat(64),
-                            "latestLedger": 2000,
-                            "latestLedgerCloseTime": "1",
-                        }))
-                    } else {
-                        None
-                    }
-                });
+            let primary_retry = verb.ledger().with_script(move |method, _, _| {
+                if method == "sendTransaction" {
+                    sends_hook.fetch_add(1, Ordering::SeqCst);
+                    send_started_hook.store(true, Ordering::SeqCst);
+                    let _ = release_rx.lock().unwrap().recv();
+                    Some(json!({
+                        "status": "TRY_AGAIN_LATER",
+                        "hash": "0".repeat(64),
+                        "latestLedger": 2000,
+                        "latestLedgerCloseTime": "1",
+                    }))
+                } else {
+                    None
+                }
+            });
             let clock_slot: ClockHookSlot = Arc::new(Mutex::new(None));
             let clock_slot_hook = Arc::clone(&clock_slot);
-            let oracle_retry = verb
-                .ledger()
-                .with_close_clock(move || readiness_close_secs)
-                .with_script(move |method, _, _| {
-                    if method == "getLatestLedger"
-                        && let Some((weak, target_ms)) = clock_slot_hook.lock().unwrap().as_ref()
-                        && let Some(clock) = weak.upgrade()
-                    {
-                        clock.set(*target_ms);
-                    }
-                    None
-                });
+            let oracle_retry = verb.ledger().with_script(move |method, _, _| {
+                if method == "getLatestLedger"
+                    && let Some((weak, target_ms)) = clock_slot_hook.lock().unwrap().as_ref()
+                    && let Some(clock) = weak.upgrade()
+                {
+                    clock.set(*target_ms);
+                }
+                None
+            });
             let spec_retry = match verb {
                 Verb::Pay | Verb::CreateAccount => Spec::new(retry_name),
                 Verb::Claim => claim::spec(retry_name),
@@ -2265,9 +2234,8 @@ async fn classic_public_attempt_send_by_matrix() {
             .primary(primary_retry)
             .oracle(oracle_retry);
             let fixture_retry = spec_retry.build().await;
-            let clock = Arc::new(stellar_agent_network::clock::set_now_ms_for_test(base_ms));
             *clock_slot.lock().unwrap() = Some((
-                Arc::downgrade(&clock),
+                Arc::downgrade(&clock.hand),
                 (base_ms / 1_000 + 90) * 1_000 - 1_200,
             ));
             let retry_bid = fresh_business_id();

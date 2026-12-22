@@ -8,7 +8,8 @@
 )]
 
 use super::common::tests::mainnet::{
-    Fixture, RpcControl, Tool, authorizations, classic_policy, install_wall_clock, mount_rpc, wire,
+    Fixture, FrozenInstant, RpcControl, Tool, authorizations, classic_policy, install_wall_clock,
+    mount_rpc, wire,
 };
 use super::toolsets::StellarToolsetInvokeArgs;
 use serde_json::Value;
@@ -7597,6 +7598,7 @@ async fn toolset_primary_success_sequence_counterexample() {
     use stellar_agent_network::policy_state::{BusinessId, OperationState, OperationStatus};
     use stellar_xdr::WriteXdr as _;
 
+    let clock = FrozenInstant::at(now_unix_ms().unwrap());
     let mut run = Run::with_policy_enforced(
         "allow",
         "allow",
@@ -7609,16 +7611,6 @@ async fn toolset_primary_success_sequence_counterexample() {
     )
     .await;
     run.grant(DESTINATIONS[0].0);
-    let base_ms = now_unix_ms().unwrap() + 5_000;
-    let clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
-    let policy =
-        stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(base_ms);
-    run.control
-        .clock_secs
-        .store(base_ms / 1_000, Ordering::SeqCst);
-    run.oracle_control
-        .clock_secs
-        .store(base_ms / 1_000, Ordering::SeqCst);
     run.oracle_control
         .transaction_unknown
         .store(true, Ordering::SeqCst);
@@ -7674,13 +7666,7 @@ async fn toolset_primary_success_sequence_counterexample() {
     assert_eq!(run.control.sent().len(), 1);
 
     // 4. Real agreeing inclusion via stellar_transaction_status at due time projects A & frees pair.
-    let due_secs = a_max_time + 6;
-    clock.set(due_secs * 1_000);
-    policy.set(due_secs * 1_000);
-    run.control.clock_secs.store(due_secs, Ordering::SeqCst);
-    run.oracle_control
-        .clock_secs
-        .store(due_secs, Ordering::SeqCst);
+    clock.set((a_max_time + 6) * 1_000);
     let result_xdr = stellar_xdr::TransactionResult {
         fee_charged: 100,
         result: stellar_xdr::TransactionResultResult::TxSuccess(Default::default()),
@@ -7728,15 +7714,7 @@ async fn toolset_primary_success_sequence_counterexample() {
     // 5. Fresh toolset payment B3 now signs and sends!
     *run.control.transaction_override.lock().unwrap() = None;
     *run.oracle_control.transaction_override.lock().unwrap() = None;
-    let now_ms = now_unix_ms().unwrap() + 5_000;
-    clock.set(now_ms);
-    policy.set(now_ms);
-    run.control
-        .clock_secs
-        .store(now_ms / 1_000, Ordering::SeqCst);
-    run.oracle_control
-        .clock_secs
-        .store(now_ms / 1_000, Ordering::SeqCst);
+    clock.set((a_max_time + 11) * 1_000);
     let mut b3_args = Tool::Pay.prepare_args(&run.f);
     b3_args["fee"] = "103".into();
     let b3_prep = run.prepare_route(&b3_args, true).await;
@@ -7747,5 +7725,4 @@ async fn toolset_primary_success_sequence_counterexample() {
     assert_eq!(b3_ok["ok"], true, "{b3_ok}");
     assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 2);
     assert_eq!(run.control.sent().len(), 2);
-    drop((clock, policy));
 }

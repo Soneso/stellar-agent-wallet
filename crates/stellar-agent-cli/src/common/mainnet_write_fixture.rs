@@ -27,7 +27,8 @@
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use clap::Parser as _;
 use serde_json::Value;
@@ -42,6 +43,7 @@ use stellar_agent_core::profile::schema::{
     KeyringEntryRef, PolicyEngineKind, PrimaryProviderRecord, Profile, ProviderRecord,
     default_approval_dir, default_policy_dir, default_profile_dir,
 };
+use stellar_agent_network::clock::TestClockGuard;
 use stellar_agent_network::policy_state::{OpenAuthorization, PersistedWindowStore};
 use stellar_agent_network::{
     MessagePayload, Signer, SmartAccountAuthDigest, SorobanAuthPayload, TxSigningPayload,
@@ -59,12 +61,83 @@ use crate::common::mainnet_presence::driver::{self, Ceremony, Driver, DriverGuar
 use crate::common::mainnet_write::{TestRoutesGuard, set_test_routes};
 use crate::common::signer_ceremony::{LedgerSignerFactoryGuard, set_ledger_signer_factory};
 use crate::common::tty::tests::{TestTty, test_tty, tty_checks_on_this_thread};
-use crate::test_rpc::{ClassicRpc, EnvSigner, methods};
+use crate::test_rpc::{ClassicRpc, EnvSigner, PINNED_WALL_MS, methods};
 
-/// How far a test's fixed mainnet clock runs ahead of the system clock: the
-/// confirmation entry is created on the system clock, and the resolver
-/// refuses an entry created after its own now.
-pub(crate) const CLOCK_LEAD_MS: u64 = 5_000;
+/// Holds the mainnet clock, the calling thread's wall clock and the close
+/// times of every [`ClassicRpc`] at one instant until dropped.
+///
+/// Policy evaluations and approvals take their time from the wall clock, and
+/// the resolver refuses either when it lies after its own now. One instant
+/// for both keeps a test independent of the time its steps take.
+pub(crate) struct PinnedClock {
+    _wall: stellar_agent_core::timefmt::test_clock::Guard,
+    /// Moves the clocks. An endpoint script holds it weakly, because the
+    /// pooled mock server outlives the test.
+    pub(crate) hand: Arc<ClockHand>,
+}
+
+/// Moves the clocks of a [`PinnedClock`] from any thread, and nothing once
+/// that clock is dropped.
+pub(crate) struct ClockHand {
+    /// The mainnet override, `None` after the drop. Its lock orders each move
+    /// against the drop.
+    mainnet: Mutex<Option<TestClockGuard>>,
+}
+
+impl ClockHand {
+    /// Moves every pinned clock to `now_ms`.
+    pub(crate) fn set(&self, now_ms: u64) {
+        self.update(|| now_ms);
+    }
+
+    /// Moves every pinned clock to the instant `next_ms` returns. The clock's
+    /// drop waits for `next_ms`, so it can read the state of the test. It must
+    /// not move the clocks itself, because the lock is held.
+    pub(crate) fn update(&self, next_ms: impl FnOnce() -> u64) {
+        if let Some(mainnet) = &*self.mainnet.lock().unwrap() {
+            let now_ms = next_ms();
+            mainnet.set(now_ms);
+            PINNED_WALL_MS.store(now_ms, Ordering::SeqCst);
+        }
+    }
+
+    /// Moves the mainnet clock alone to `now_ms`.
+    fn set_mainnet(&self, now_ms: u64) {
+        if let Some(mainnet) = &*self.mainnet.lock().unwrap() {
+            mainnet.set(now_ms);
+        }
+    }
+}
+
+impl PinnedClock {
+    pub(crate) fn new(now_ms: u64) -> Self {
+        let mainnet = stellar_agent_network::clock::set_now_ms_for_test(now_ms);
+        PINNED_WALL_MS.store(now_ms, Ordering::SeqCst);
+        Self {
+            _wall: stellar_agent_core::timefmt::test_clock::install(Arc::new(
+                stellar_agent_core::timefmt::MockClock::new(|| {
+                    Ok(PINNED_WALL_MS.load(Ordering::SeqCst))
+                }),
+            )),
+            hand: Arc::new(ClockHand {
+                mainnet: Mutex::new(Some(mainnet)),
+            }),
+        }
+    }
+}
+
+impl Drop for PinnedClock {
+    fn drop(&mut self) {
+        // A panic inside `update` poisons the lock; the clocks still end here.
+        let mut mainnet = self
+            .hand
+            .mainnet
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        PINNED_WALL_MS.store(0, Ordering::SeqCst);
+        *mainnet = None;
+    }
+}
 
 /// Asserts that the signed envelope carries the deadline chosen at build time.
 pub(crate) fn assert_deadline_bound(envelope: &str, built_at_ms: u64) {
@@ -985,19 +1058,17 @@ impl MainnetFixture {
 
     /// Answers every later presence ceremony with the fixture credential one
     /// second past the on-chain deadline of an envelope built at the prompt:
-    /// before it answers, the driver sets `clock` to the prompt time plus
-    /// [`MAINNET_CLASSIC_DEADLINE_SECONDS`] and one second.
+    /// before it answers, the driver sets the mainnet clock to the prompt time
+    /// plus [`MAINNET_CLASSIC_DEADLINE_SECONDS`] and one second. The wall clock
+    /// stays, because the presence challenge expires on it before that.
     ///
     /// [`MAINNET_CLASSIC_DEADLINE_SECONDS`]: stellar_agent_network::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS
-    pub(crate) fn present_past_the_deadline(
-        &mut self,
-        clock: Rc<stellar_agent_network::clock::TestClockGuard>,
-    ) {
+    pub(crate) fn present_past_the_deadline(&mut self, clock: Arc<ClockHand>) {
         use stellar_agent_network::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS;
         let mut answer = driver::fixture_credential();
         self.present_with(move |ceremony| {
             let prompted_at = stellar_agent_network::clock::now_ms().unwrap();
-            clock.set(prompted_at + (MAINNET_CLASSIC_DEADLINE_SECONDS + 1) * 1000);
+            clock.set_mainnet(prompted_at + (MAINNET_CLASSIC_DEADLINE_SECONDS + 1) * 1000);
             answer(ceremony)
         });
     }
