@@ -42,6 +42,8 @@
 //!   `https://` endpoint.
 //! - `webauthn::TestAuthenticator` signs real ES256 WebAuthn assertions
 //!   with a fixed P-256 key, for tests of the assertion verifiers.
+//! - `window_file` reads the JSON body of a policy window file without what
+//!   native coverage sets, for tests that compare whole files.
 //! - [`source_order`] asserts that one call sits between two others inside a
 //!   production function, for tests that pin the order of a read, an
 //!   acquisition, and a signer load.
@@ -90,6 +92,8 @@ pub mod timing;
 pub mod verifier_registry;
 #[cfg(feature = "test-helpers")]
 pub mod webauthn;
+#[cfg(feature = "test-helpers")]
+pub mod window_file;
 #[cfg(feature = "test-helpers")]
 pub mod xdr_fixtures;
 

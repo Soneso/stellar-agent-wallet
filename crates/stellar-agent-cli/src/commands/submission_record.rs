@@ -332,7 +332,10 @@ pub(crate) fn policy_denial_envelope(err: &WalletError, verb: &str) -> Option<En
         stellar_agent_core::policy::DenyReason::EvaluationError { detail } => {
             format!("{verb} operation denied by operator policy: {detail}")
         }
-        _ => format!("{verb} operation denied by operator policy"),
+        reason => format!(
+            "{verb} operation denied by operator policy{}",
+            reason.retry_hint()
+        ),
     };
     let envelope = Envelope::<()>::err_raw(reason.wire_code(), message);
     Some(envelope.after_signed_request(err.signed_request()))

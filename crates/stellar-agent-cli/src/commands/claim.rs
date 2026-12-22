@@ -797,7 +797,13 @@ pub(crate) mod tests {
                     "{state} stage {stage}: {result}"
                 );
                 assert_eq!(init.get(), 0);
-                for path in ["policies", "approvals", "operations", "headless-keyring"] {
+                for path in [
+                    "policies",
+                    "policy",
+                    "approvals",
+                    "operations",
+                    "headless-keyring",
+                ] {
                     assert!(
                         !home.path().join(path).exists(),
                         "entry must create no {path}"
@@ -5895,7 +5901,7 @@ decision = "allow"
             assert_eq!(code, 1, "{raw}");
             assert_eq!(
                 crate::test_rpc::normalize_request_id(&raw),
-                "{\"ok\":false,\"error\":{\"code\":\"account.unread\",\"message\":\"claim operation denied by operator policy\",\"details\":{\"preview\":{\"amount_display\":\"10.0000000\",\"amount_stroops\":\"100000000\",\"asset_code\":null,\"asset_issuer\":null,\"balance_id_hex72\":\"00000000abababababababababababababababababababababababababababababababab\",\"balance_id_strkey\":\"BAAKXK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK6UVM\",\"claimants\":[{\"destination\":\"GDNZSX7CKFU5CQOKXG53VEV2UAPZ6LQ6ZZ67JSZKYBIZB437ZQPZ2L6I\",\"predicate_kind\":\"Unconditional\"}],\"clawback_enabled\":false,\"is_claimant\":true,\"predicate_satisfied\":true,\"window\":{\"valid_from\":null,\"valid_until\":null}}}},\"request_id\":\"REQUEST_ID\"}\n"
+                "{\"ok\":false,\"error\":{\"code\":\"account.unread\",\"message\":\"claim operation denied by operator policy; the operation can be repeated after 300 seconds\",\"details\":{\"preview\":{\"amount_display\":\"10.0000000\",\"amount_stroops\":\"100000000\",\"asset_code\":null,\"asset_issuer\":null,\"balance_id_hex72\":\"00000000abababababababababababababababababababababababababababababababab\",\"balance_id_strkey\":\"BAAKXK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK6UVM\",\"claimants\":[{\"destination\":\"GDNZSX7CKFU5CQOKXG53VEV2UAPZ6LQ6ZZ67JSZKYBIZB437ZQPZ2L6I\",\"predicate_kind\":\"Unconditional\"}],\"clawback_enabled\":false,\"is_claimant\":true,\"predicate_satisfied\":true,\"window\":{\"valid_from\":null,\"valid_until\":null}}}},\"request_id\":\"REQUEST_ID\"}\n"
             );
             assert_eq!(
                 stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(),

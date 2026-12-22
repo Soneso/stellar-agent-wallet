@@ -2574,6 +2574,35 @@ impl PersistedWindowStore {
         Ok(successor)
     }
 
+    /// Returns the verified window with the native coverage marker. When the
+    /// file has none, an otherwise unchanged successor establishes it first,
+    /// so a balance floor can count this window [`ESTABLISHMENT_ALLOWANCE_MS`]
+    /// later.
+    ///
+    /// # Errors
+    ///
+    /// Every lock, keyring, integrity, pin, and write error of the commit.
+    pub(super) fn ensure_native_coverage(
+        &self,
+        profile: &Profile,
+    ) -> Result<WireFile, WindowStoreError> {
+        ChainScope::for_profile(profile)?;
+        self.ensure_parent_dir()?;
+        let lock = WindowStoreLock::acquire_for_with_retry(
+            &self.path,
+            &profile.policy_window_state_key_id,
+        )?;
+        let (key, _) = self.load_or_mint_key(profile)?;
+        let gen_entry = generation_entry_ref(profile);
+        let original = self.read_verified(profile, &key, &gen_entry)?;
+        if original.native_coverage.is_some() {
+            return Ok(original);
+        }
+        let successor = self.retired_successor(&lock, profile, &original)?;
+        self.commit_generation(&key, &gen_entry, original, successor)?;
+        self.read_verified(profile, &key, &gen_entry)
+    }
+
     /// Lists authenticated signed intents without changing the window or its keyring.
     ///
     /// # Errors
@@ -26059,6 +26088,44 @@ mod tests {
                     assert_eq!(fs::read(&store.path).unwrap(), file);
                 },
             );
+        }
+    }
+
+    /// The coverage of a floor read fails like any prepared commit: the store
+    /// reads the side the keyring selects, and the next read marks it.
+    #[test]
+    #[serial]
+    fn a_failed_coverage_commit_leaves_a_readable_store() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        for step in COMMIT_STEPS {
+            keyring_mock::install().unwrap();
+            let dir = TempDir::new().unwrap();
+            let profile = test_profile(dir.path(), "coverage-commit");
+            let store = PersistedWindowStore::at_path(dir.path().join("coverage-commit.window"));
+            let k = key("coverage-commit", "native", 86_400);
+            let now = now_ms().unwrap();
+            store
+                .record_and_persist(&profile, &[entry(k.clone(), now, 40)])
+                .unwrap();
+            store.write_earlier_build_for_test(&profile).unwrap();
+
+            let armed = fail_commit_at(step, &generation_entry_ref(&profile));
+            let result = store.ensure_native_coverage(&profile);
+            drop(armed);
+
+            let committed = step == CommitStep::Compaction;
+            assert_eq!(result.is_ok(), committed, "{step:?}: {result:?}");
+            let image = store.read_for_inspection(&profile).unwrap().unwrap();
+            assert_eq!(image.native_coverage.is_some(), committed, "{step:?}");
+            let marked = store.ensure_native_coverage(&profile).unwrap();
+            assert!(marked.native_coverage.is_some(), "{step:?}");
+            let memory = PolicyStateStore::new();
+            store
+                .load_into("coverage-commit", &profile, &memory)
+                .unwrap();
+            assert_eq!(memory.query_window(&k, now).unwrap(), (40, 1), "{step:?}");
         }
     }
 

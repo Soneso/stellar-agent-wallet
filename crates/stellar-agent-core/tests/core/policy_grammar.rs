@@ -4508,6 +4508,10 @@ fn new_denials_serialize_exact_json() {
         ),
         (DenyReason::AccountUnread, r#""AccountUnread""#.to_owned()),
         (
+            DenyReason::AccountCoveragePending,
+            r#""AccountUnread""#.to_owned(),
+        ),
+        (
             DenyReason::AccountStale { age_ms: 120_001 },
             r#"{"AccountStale":{"age_ms":120001}}"#.to_owned(),
         ),

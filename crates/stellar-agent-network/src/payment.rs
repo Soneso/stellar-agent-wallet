@@ -744,6 +744,7 @@ impl PaymentSession<'_> {
         (tool, verb): (&'static str, &'static str),
         args: serde_json::Value,
         accounts: (&StellarRpcClient, &AccountView, Option<&AccountView>),
+        write_admitted: bool,
         gate: PayGate,
     ) -> Result<Option<ValueEffects>, PaymentError> {
         let (client, source, destination) = accounts;
@@ -757,6 +758,7 @@ impl PaymentSession<'_> {
                 tool_name: tool,
                 source: &source.account_id,
                 trustline_assets: &[],
+                write_admitted,
             },
         )
         .await?;
@@ -868,6 +870,7 @@ impl PaymentSession<'_> {
                 (tool, request.verb()),
                 args,
                 (client, &source, destination.as_ref()),
+                false,
                 gate,
             )
             .await?;
@@ -1029,7 +1032,14 @@ impl PaymentSession<'_> {
                         built.dest_account_view.as_ref(),
                     );
                     let effects = self
-                        .evaluate(&loaded, (tool, verb), built.facts(fee), accounts, gate)
+                        .evaluate(
+                            &loaded,
+                            (tool, verb),
+                            built.facts(fee),
+                            accounts,
+                            full,
+                            gate,
+                        )
                         .await?;
                     let trustline = built
                         .check_guards(guards, fee, || {
@@ -1415,6 +1425,7 @@ impl<'a> Request<'a> {
                 tool_name: self.tool(),
                 source: &built.source_account_view.account_id,
                 trustline_assets: &[],
+                write_admitted: true,
             },
         )
         .await?;

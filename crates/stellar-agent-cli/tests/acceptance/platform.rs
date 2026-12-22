@@ -2050,16 +2050,19 @@ impl From<AttemptFailure> for EntryFailure {
     }
 }
 impl EntryFailure {
-    fn valid(&self) -> bool {
-        [&self.role, &self.field, &self.category]
-            .into_iter()
-            .all(|value| {
-                !value.is_empty()
-                    && value.len() <= 96
-                    && value
-                        .bytes()
-                        .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
-            })
+    /// Whether `role` and `field` are fixed names, and `category` a fixed name
+    /// or a wire code.
+    pub(crate) fn valid(&self) -> bool {
+        let fits = |value: &str, code: bool| {
+            !value.is_empty()
+                && value.len() <= super::browser::MAX_DIAGNOSTIC_CODE_BYTES
+                && value.bytes().all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte == b'_'
+                        || (code && (byte.is_ascii_digit() || byte == b'.'))
+                })
+        };
+        fits(&self.role, false) && fits(&self.field, false) && fits(&self.category, true)
     }
 }
 

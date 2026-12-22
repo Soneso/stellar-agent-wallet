@@ -18,12 +18,14 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use serial_test::serial;
+use stellar_agent_core::profile::halt;
 use stellar_agent_core::profile::receipt::default_receipts_dir;
 use stellar_agent_core::profile::schema::{
     default_approval_dir, default_policy_window_state_path_for,
 };
 use stellar_agent_headless_keyring::{crypto::ProtectionMode, store::HeadlessStore};
 use stellar_agent_network::policy_state::PersistedWindowStore;
+use stellar_agent_test_support::window_file::body_without_coverage;
 use stellar_agent_test_support::xdr_fixtures::{
     account_entry_xdr, account_ledger_key_xdr, trustline_entry_xdr, trustline_ledger_key_xdr,
 };
@@ -330,11 +332,24 @@ fn assert_refusal_wrote_nothing(
     ledger: &ClassicLedger,
     window_path: &std::path::Path,
     window_before: Option<&[u8]>,
+    marked: bool,
 ) {
     assert_eq!(home.sign_requests(), 0);
     assert_eq!(ledger.sends(), 0);
     assert!(home.audit_rows(PROFILE, "value_action_pending").is_empty());
-    assert_eq!(std::fs::read(window_path).ok().as_deref(), window_before);
+    let window = std::fs::read(window_path).ok();
+    if marked {
+        assert_eq!(window_before, None);
+        let mut body = body_without_coverage(&window.unwrap());
+        body["chain_scope"].take();
+        assert_eq!(
+            body,
+            serde_json::json!({"chain_scope": null, "entries": []}),
+            "the first refusal writes the coverage marker and nothing else"
+        );
+    } else {
+        assert_eq!(window.as_deref(), window_before);
+    }
     with_home_store(home, || {
         let approval_path = default_approval_dir()
             .unwrap()
@@ -360,6 +375,19 @@ fn assert_refusal_wrote_nothing(
                 .is_empty()
         );
     });
+}
+
+/// `text`, whose message ends with the advice of a refusal that `marked` the
+/// window.
+fn with_retry_hint(text: &str, marked: bool) -> String {
+    if marked {
+        text.replace(
+            "operator policy",
+            "operator policy; the operation can be repeated after 300 seconds",
+        )
+    } else {
+        text.to_owned()
+    }
 }
 
 async fn check_refusal(refusal: PayRefusal) {
@@ -409,8 +437,19 @@ async fn check_refusal(refusal: PayRefusal) {
     let run = home.run(&argv, &envs);
     assert_eq!(run.code, 1, "{} stderr={}", run.stdout, run.stderr);
     let actual = normalize(&run.stdout);
-    assert_eq!(actual, refusal.expected(), "{actual}");
-    assert_refusal_wrote_nothing(&home, &ledger, &window_path, window_before.as_deref());
+    let marked = matches!(refusal, PayRefusal::AccountUnread);
+    assert_eq!(
+        actual,
+        with_retry_hint(refusal.expected(), marked),
+        "{actual}"
+    );
+    assert_refusal_wrote_nothing(
+        &home,
+        &ledger,
+        &window_path,
+        window_before.as_deref(),
+        marked,
+    );
     if matches!(&refusal, PayRefusal::UnlistedBudgetExceeded) {
         // A denied payment issued no approval nonce. Confirmation cannot
         // create authority for it, and retrying still applies the budget.
@@ -432,7 +471,13 @@ async fn check_refusal(refusal: PayRefusal) {
         let retried = home.run(&argv, &envs);
         assert_eq!(retried.code, 1, "{}", retried.stdout);
         assert_eq!(normalize(&retried.stdout), refusal.expected());
-        assert_refusal_wrote_nothing(&home, &ledger, &window_path, window_before.as_deref());
+        assert_refusal_wrote_nothing(
+            &home,
+            &ledger,
+            &window_path,
+            window_before.as_deref(),
+            false,
+        );
     }
 }
 
@@ -766,6 +811,10 @@ async fn check_route_floor(route: FloorRoute, kind: FloorKind) {
         FloorRoute::Trustline => Verb::Trustline.args(signer.public(), issuer.public()),
         FloorRoute::Create => Verb::Create.args(signer.public(), issuer.public()),
     };
+    if matches!(route, FloorRoute::PayBuildOnly | FloorRoute::ClaimBuildOnly) {
+        // A halted profile still builds, so the build reaches its floor read.
+        halt::write_halt(home.path(), PROFILE, &halt::HaltMarker::now(None).unwrap()).unwrap();
+    }
     args.extend(["--profile".to_owned(), PROFILE.to_owned()]);
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     let run = home.run(
@@ -774,8 +823,23 @@ async fn check_route_floor(route: FloorRoute, kind: FloorKind) {
     );
     assert_eq!(run.code, 1, "{} stderr={}", run.stdout, run.stderr);
     let actual = normalize(&run.stdout);
-    assert_eq!(actual, route.expected(kind), "{actual}");
-    assert_refusal_wrote_nothing(&home, &ledger, &window_path, window_before.as_deref());
+    let marked = matches!(kind, FloorKind::Unread)
+        && matches!(
+            route,
+            FloorRoute::Claim | FloorRoute::Trustline | FloorRoute::Create
+        );
+    assert_eq!(
+        actual,
+        with_retry_hint(route.expected(kind), marked),
+        "{actual}"
+    );
+    assert_refusal_wrote_nothing(
+        &home,
+        &ledger,
+        &window_path,
+        window_before.as_deref(),
+        marked,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -867,6 +931,20 @@ async fn create_account_unread_wire_text() {
 #[serial]
 async fn pay_build_only_account_floor_refused_wire_text() {
     check_route_floor(FloorRoute::PayBuildOnly, FloorKind::FloorRefused).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(mainnet_clock)]
+#[serial]
+async fn pay_build_only_account_unread_wire_text() {
+    check_route_floor(FloorRoute::PayBuildOnly, FloorKind::Unread).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(mainnet_clock)]
+#[serial]
+async fn claim_build_only_account_unread_wire_text() {
+    check_route_floor(FloorRoute::ClaimBuildOnly, FloorKind::Unread).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

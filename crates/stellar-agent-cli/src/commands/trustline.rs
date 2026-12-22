@@ -492,6 +492,7 @@ where
             tool_name: "stellar_trustline",
             source: &source_account_view.account_id,
             trustline_assets: &requested,
+            write_admitted: true,
         },
     )
     .await
@@ -1742,7 +1743,13 @@ pub(crate) mod tests {
                     "{state} stage {stage}: {result}"
                 );
                 assert_eq!(init.get(), 0);
-                for path in ["policies", "approvals", "operations", "headless-keyring"] {
+                for path in [
+                    "policies",
+                    "policy",
+                    "approvals",
+                    "operations",
+                    "headless-keyring",
+                ] {
                     assert!(
                         !home.path().join(path).exists(),
                         "entry must create no {path}"
@@ -4427,7 +4434,7 @@ pub(crate) mod tests {
             assert_eq!(code, 1, "{raw}");
             assert_eq!(
                 crate::test_rpc::normalize_request_id(&raw),
-                "{\"ok\":false,\"error\":{\"code\":\"account.unread\",\"message\":\"trustline operation denied by operator policy\"},\"request_id\":\"REQUEST_ID\"}\n"
+                "{\"ok\":false,\"error\":{\"code\":\"account.unread\",\"message\":\"trustline operation denied by operator policy; the operation can be repeated after 300 seconds\"},\"request_id\":\"REQUEST_ID\"}\n"
             );
             assert_eq!(
                 stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(),

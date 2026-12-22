@@ -1813,6 +1813,10 @@ The harness drives three distinct public surfaces without CLI TTY automation:
   and the harness waits until the primary and the oracle endpoint show both.
   The signed policy lists the owner account as recipient and asks approval for
   the amount. The configuration must therefore select `XLM`; `USDC` refuses.
+  The harness first waits until the policy's balance floor accepts a balance
+  read, which takes 300 seconds from the first window write. One limit of 360
+  seconds bounds the reads and pauses. Only `account.unread` repeats the read;
+  any other error ends the wait with its code.
   A `pay` child waits for consent, is interrupted and must leave no signature.
   An `approve --id` child then delivers the consent through the browser, and a
   second `pay` child with the same business id signs and sends once. Only the
@@ -1825,7 +1829,12 @@ The harness drives three distinct public surfaces without CLI TTY automation:
   transaction hash and ledger. A cancelled attempt starts no second `pay`. Once
   that child runs, neither a cancellation nor its time limit ends it, because its
   payment may have left. The limit exceeds the sum of the waits inside `pay`, and
-  an attempt whose child outlives it fails.
+  an attempt whose child outlives it fails. When a `pay` child refuses, the
+  report names codes that appear as string literals in `code()` or `wire_code()`
+  match arms in core's `error.rs` and `policy/mod.rs` or the CLI's
+  `common/profile_access.rs`. Other codes report `unlisted_code`. Output without a
+  refusal envelope reports `exited_before_ready` before the consent URL, and
+  `ceremony_failed` or `unexpected_exit` after it.
 - **Settlement and replay** use the same accounts. After the deadline and
   recovery margin, the driver repeats `tx status` while the outcome is unknown.
   Settlement must close the hold and record success for the proven hash. A retry under the same business id must exit zero. A changed

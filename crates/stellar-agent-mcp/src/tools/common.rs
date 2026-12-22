@@ -2346,11 +2346,15 @@ pub(super) fn policy_denial_error_result(reason: &DenyReason) -> rmcp::model::Ca
 }
 
 pub(super) fn policy_denial_envelope(reason: &DenyReason) -> stellar_agent_core::Envelope<()> {
+    stellar_agent_core::Envelope::err_raw(reason.wire_code(), policy_denial_message(reason))
+}
+
+pub(super) fn policy_denial_message(reason: &DenyReason) -> String {
     let redacted = redact_deny_reason(reason);
     let detail = serde_json::to_string(&redacted).unwrap_or_else(|_| reason.code().to_owned());
-    stellar_agent_core::Envelope::err_raw(
-        reason.wire_code(),
-        format!("policy denied this operation: {detail}"),
+    format!(
+        "policy denied this operation: {detail}{}",
+        reason.retry_hint()
     )
 }
 
@@ -3402,6 +3406,7 @@ impl WalletServer {
             engine: &engine,
             tools: &descriptors,
             deadline: stellar_agent_network::operational::readiness_deadline(),
+            write_admitted: true,
         })
         .await
         .map_err(|error| {
@@ -3707,6 +3712,7 @@ impl WalletServer {
                 &self.window_store,
                 self.security_profile(),
                 deadline,
+                true,
             )
             .await
             .map(|floor| Some(PayerView::Floor(floor)))
@@ -6876,6 +6882,15 @@ pub(crate) mod tests {
                             wire["error"]["code"], expected,
                             "{case} {tool_name}: {wire}"
                         );
+                        if case == "missing-coverage" {
+                            assert!(f.window_exists(), "{tool_name}");
+                            assert_eq!(
+                                wire["error"]["message"],
+                                "policy denied this operation: \"AccountUnread\"; \
+                                 the operation can be repeated after 300 seconds",
+                                "{tool_name}"
+                            );
+                        }
                     }
                 }
             }

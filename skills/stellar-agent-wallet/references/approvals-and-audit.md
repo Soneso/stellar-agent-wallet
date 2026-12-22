@@ -401,7 +401,12 @@ and evaluates both versions. Every nested value is signed.
   resolution binds the routed and outer first-rule floors under the mint lock.
   Mainnet x402 tools also read the payer's balance and reservations.
   A matched floor refuses `account.unread` before comparing the balance
-  while the window store lacks the native coverage marker.
+  while the window store lacks the native coverage marker. A complete CLI
+  operation, an MCP preparation or commit, or authorized signing sets the marker
+  at that refusal and can be repeated after 300 seconds. It can still refuse then:
+  a higher retained minimum, a missing amount or too little balance. Build-only,
+  sign-only and submit-only runs do not set it. The marker covers one
+  profile and does not know what another profile of the same account signs.
   With usable observed facts and covered reservations, a breach refuses
   `account.floor_refused`.
 - `memo_binding` (`bindings`, 1 to 64 distinct G destinations) requires the

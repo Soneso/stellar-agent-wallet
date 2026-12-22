@@ -4238,17 +4238,7 @@ where
             let mut failure = std::fs::read(attempt_root.paths().home().join("failure.json"))
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<EntryFailure>(&bytes).ok())
-                .filter(|failure| {
-                    [&failure.role, &failure.field, &failure.category]
-                        .into_iter()
-                        .all(|value| {
-                            !value.is_empty()
-                                && value.len() <= MAX_DIAGNOSTIC_CODE_BYTES
-                                && value
-                                    .bytes()
-                                    .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
-                        })
-                })
+                .filter(EntryFailure::valid)
                 .unwrap_or_else(|| error.into());
             failure.cleanup_failed |= cleanup_failed;
             failure

@@ -3315,7 +3315,15 @@ other removed row had no native effect, proved release, or raised a floor.
 A removal of an unreleased value-holding or
 fee-holding row clears the marker. A write that finds no marker, including
 the first write of a fresh file, the first write after an upgrade and a
-reset successor, establishes one. It raises the close-time floor to at least
+reset successor, establishes one. A payment writes the window only after its
+floor read, so `FloorSource::read` makes that write for a caller that passed its
+halt check and may write (`write_admitted`). `ensure_native_coverage` takes the
+window lock, returns the verified file when the marker is present, and otherwise
+commits an unchanged successor through `commit_generation`. The projection uses
+that verified image and refuses while the observed ledger lies below the marker's
+close-time floor. Build-only, sign-only and submit-only runs do not establish
+the marker. The marker covers one profile's file and does not know what another profile
+of the same account signs. The establishing write raises the close-time floor to at least
 300,000 ms past the store clock, the longest on-chain validity a mainnet
 signing path allows: 120 s for a classic envelope and 60 ledgers for an x402
 intent. That floor bounds an obligation an earlier history signed before the
@@ -3915,8 +3923,8 @@ Each evaluation must select its first matching rule, finish all required checks,
 A single-policy evaluation accepts no restriction facts, even when no floor applies.
 The proof retains the restriction's scope, digest and original expiry.
 Before minting, admission rechecks the bindings, expiry and observation age against authenticated state while holding the exclusive lock for that state keyring entry.
-An operation takes its audit-writer lock first; the floor check adds no lock or RPC request.
-Approval cannot bypass it; refusal writes no successor state or operation audit entry.
+An operation takes its audit-writer lock first; the floor check of the locked mint adds no lock or RPC request.
+Approval cannot bypass it; a refusal of the locked mint writes no successor state or operation audit entry.
 
 [Coverage requirements](../concepts.md#balance-floor-coverage) govern which balance observations can support a floor.
 The reservation calculation counts each value or fee authorization once across policy epochs and applies release evidence before requiring amounts.

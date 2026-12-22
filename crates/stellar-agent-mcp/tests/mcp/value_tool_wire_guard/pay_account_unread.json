@@ -2,7 +2,7 @@
   "ok": false,
   "error": {
     "code": "account.unread",
-    "message": "policy denied this operation: \"AccountUnread\""
+    "message": "policy denied this operation: \"AccountUnread\"; the operation can be repeated after 300 seconds"
   },
   "request_id": "REQUEST_ID"
 }

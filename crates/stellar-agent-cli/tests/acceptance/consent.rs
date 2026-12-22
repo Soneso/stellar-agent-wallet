@@ -38,7 +38,7 @@ use stellar_agent_core::{
         decision::{AuthorityScope, MainnetDecision},
         verified_policy::VerifiedPolicy,
     },
-    policy::{ApprovalRequest, Decision},
+    policy::{ApprovalRequest, Decision, DenyReason},
     profile::{Profile, caip2::Caip2, protections::runtime_write_latch},
 };
 use stellar_agent_network::{
@@ -243,69 +243,71 @@ pub(crate) fn payment_limit(profile: &Profile) -> Duration {
         + Duration::from_secs(60)
 }
 
-/// The refusal categories of the codes that end `pay`. No other text of a
-/// child reaches a report.
-const PAYMENT_CATEGORIES: [(&str, &str); 21] = [
-    ("operation.business_id_conflict", "business_id_conflict"),
-    (
-        "approval.consent_undelivered",
-        "approval_consent_undelivered",
-    ),
-    ("approval.expired", "approval_expired"),
-    ("approval.presence_canceled", "approval_presence_canceled"),
-    (
-        "approval.presence_unavailable",
-        "approval_presence_unavailable",
-    ),
-    (
-        "network.endpoint_identity_unavailable",
-        "network_endpoint_identity_unavailable",
-    ),
-    ("network.endpoint_not_ready", "network_endpoint_not_ready"),
-    (
-        "network.mainnet_authorization_refused",
-        "network_mainnet_authorization_refused",
-    ),
-    ("network.pre_send_timeout", "network_pre_send_timeout"),
-    ("network.rpc_divergence", "network_rpc_divergence"),
-    ("network.rpc_timeout", "network_rpc_timeout"),
-    ("network.rpc_unreachable", "network_rpc_unreachable"),
-    ("network.witness_unavailable", "network_witness_unavailable"),
-    (
-        "policy.window_state_unverifiable",
-        "policy_window_state_unverifiable",
-    ),
-    ("profile.halted", "profile_halted"),
-    (
-        "profile.protected_writes_unavailable",
-        "profile_protected_writes_unavailable",
-    ),
-    ("submission.on_chain_failed", "submission_on_chain_failed"),
-    (
-        "submission.record_unavailable",
-        "submission_record_unavailable",
-    ),
-    (
-        "submission.sequence_number_stale",
-        "submission_sequence_number_stale",
-    ),
-    ("submission.tx_malformed", "submission_tx_malformed"),
-    ("submission.tx_timeout", "submission_tx_timeout"),
-];
+/// String literals returned by match arms in `code()` and `wire_code()`.
+fn arm_codes(source: &str) -> impl Iterator<Item = &str> {
+    source
+        .split("fn ")
+        .skip(1)
+        .filter_map(|function| {
+            let (name, body) = function.split_once('(')?;
+            matches!(name, "code" | "wire_code").then_some(body)
+        })
+        .filter_map(|text| text.split_once("\n    }\n"))
+        .flat_map(|(body, _)| body.split("=>").skip(1))
+        .filter_map(|arm| {
+            let arm = arm.trim_start();
+            let value = arm.strip_prefix('{').unwrap_or(arm).trim_start();
+            let (code, rest) = value.strip_prefix('"')?.split_once('"')?;
+            rest.trim_start().starts_with([',', '}']).then_some(code)
+        })
+}
 
 impl OneShotOutcome {
-    /// The fixed category of the code a failed `pay` printed.
+    /// Returns the matching Rust literal or `unlisted_code` so a failed `pay`
+    /// cannot put arbitrary child output in the report.
     pub(crate) fn payment_category(&self) -> Option<&'static str> {
         if self.ok {
             return None;
         }
         let code = self.error_code.as_deref()?;
-        PAYMENT_CATEGORIES
-            .iter()
-            .find_map(|(known, category)| (*known == code).then_some(*category))
+        let known = [
+            include_str!("../../../stellar-agent-core/src/error.rs"),
+            include_str!("../../../stellar-agent-core/src/policy/mod.rs"),
+            include_str!("../../src/common/profile_access.rs"),
+        ]
+        .into_iter()
+        .flat_map(arm_codes)
+        .find(|known| *known == code);
+        Some(known.unwrap_or("unlisted_code"))
     }
 }
 
+/// The 300 s of the floor and a minute for the ledger that closes past them.
+pub(crate) const FLOOR_TIMEOUT: Duration = Duration::from_secs(360);
+
+/// Repeats `read` while the policy's floor refuses `account.unread`.
+/// [`FLOOR_TIMEOUT`] bounds the reads and the pauses between them.
+pub(crate) async fn wait_for_floor(
+    adapter: &(impl Adapter + ?Sized),
+    mut read: impl AsyncFnMut() -> Result<(), WalletError>,
+) -> Result<(), Refusal> {
+    let failed = |category| Err(platform::refused("payment", category));
+    let unread = DenyReason::AccountUnread.code();
+    tokio::time::timeout(FLOOR_TIMEOUT, async {
+        loop {
+            match read().await.map_err(|error| error.code()) {
+                Ok(()) => return Ok(()),
+                Err(code) if code != unread => return failed(code),
+                Err(_) if adapter.cancelled() => return failed("cancelled"),
+                Err(_) => tokio::time::sleep(Duration::from_secs(5)).await,
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| failed(unread))
+}
+
+/// `None` when the output is no envelope of a refusal.
 fn payment_category(stdout: &[u8]) -> Option<&'static str> {
     parse_oneshot_envelope(false, stdout)
         .ok()?
@@ -417,7 +419,7 @@ pub(crate) async fn settle_and_replay<T: Eq>(
         ) {
             Err(error)
                 if conflict
-                    && error.category == "business_id_conflict"
+                    && error.category == "operation.business_id_conflict"
                     && !error.cleanup_failed => {}
             Err(error) => return Err(stop(error)),
             Ok(_) if conflict => return Err(failed("conflict_accepted")),

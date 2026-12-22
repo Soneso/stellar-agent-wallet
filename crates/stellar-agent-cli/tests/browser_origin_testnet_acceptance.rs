@@ -84,6 +84,7 @@ use stellar_agent_network::{
     StellarRpcClient,
     friendbot::default_friendbot_url,
     keyring::live::{LivePlatformKeyring, init_platform_keyring_store_live},
+    policy_state::{FloorSource, PersistedWindowStore},
     rpc_endpoint::profile_rpc_client,
 };
 use stellar_agent_test_support::testnet_helpers::friendbot_fund;
@@ -2931,6 +2932,24 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 .await
                 .map_err(failed)?;
             let surface = ConsentSurface::pay(&payment);
+
+            // The policy's floor accepts only a balance read closed 300 s after
+            // the first write of the window, which the seeded approvals made.
+            let window = PersistedWindowStore::for_profile(profile_name);
+            consent::wait_for_floor(adapter, async || {
+                FloorSource::read(
+                    &primary,
+                    payment.source,
+                    &window,
+                    profile,
+                    stellar_agent_network::operational::readiness_deadline(),
+                    false,
+                )
+                .await
+                .map(drop)
+                .map_err(Into::into)
+            })
+            .await?;
 
             // Without consent the command ends unsigned.
             let (_, permit) =

@@ -956,7 +956,20 @@ async fn check_pay_refusal(refusal: PayRefusal) {
         "unexpected receipt store file at {}",
         receipt_path.display()
     );
-    assert_eq!(std::fs::read(&window_path).ok(), window_before);
+    let window = std::fs::read(&window_path).ok();
+    if matches!(refusal, PayRefusal::AccountUnread) {
+        assert_eq!(window_before, None);
+        let mut body =
+            stellar_agent_test_support::window_file::body_without_coverage(&window.unwrap());
+        body["chain_scope"].take();
+        assert_eq!(
+            body,
+            serde_json::json!({"chain_scope": null, "entries": []}),
+            "the first refusal writes the coverage marker and nothing else"
+        );
+    } else {
+        assert_eq!(window, window_before);
+    }
     assert!(
         PersistedWindowStore::for_profile(account)
             .pending_reservations(&profile)

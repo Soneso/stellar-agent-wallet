@@ -355,7 +355,13 @@ A passing floor needs authenticated coverage: the store accounts for every unrel
 The observed balance's ledger number and close time must reach the store's retained minimums; otherwise the check refuses with `account.unread`.
 Retention and reset preserve unreleased obligations.
 Reset releases expired authorizations that were never claimed for signing or exposed, then removes eligible records while preserving coverage.
+The first write of the store establishes coverage.
+So does the balance read of a complete payment, claim, trustline or account creation, of an MCP preparation or commit, and of authorized signing, when a floor matches; that operation then refuses with `account.unread`.
+Builds without a signature, sign-only and submit-only runs, and status queries do not establish it.
 Establishing coverage sets the earliest admissible close time for later balance observations to at least 300 seconds after the store's current clock reading.
+The first payment of a new profile can therefore refuse; the message then says that it can be repeated after 300 seconds.
+The repeated payment can still refuse because of a higher retained minimum, a missing amount or too little balance.
+Coverage belongs to one profile and does not know what another profile of the same account signs.
 A transaction signed before the marker by a host whose clock later moves
 backward lies outside that guarantee.
 An unreleased legacy claim whose amounts cannot be established continues to

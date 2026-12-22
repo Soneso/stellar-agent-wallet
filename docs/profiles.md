@@ -1352,7 +1352,9 @@ decides `allow`, and sets `allow_opaque_signing = false`.
   sign-only, and submit-only pay routes.
   The generated preset's rules match the profile's actual chain.
   A matched floor refuses `account.unread` before comparing the balance
-  while the window store lacks the native coverage marker.
+  while the window store lacks the native coverage marker. A complete payment
+  sets the marker at that refusal and can be repeated after 300 seconds; it can
+  still refuse for [another reason](concepts.md#balance-floor-coverage).
 - Each payment rule's `counterparty_allowlist` selects `G_ACCOUNT` and
   `C_ACCOUNT` with `allowlist = []`. G, M, C, and W recipients share that one
   list, and no listed recipient is paid until one is added. A G address

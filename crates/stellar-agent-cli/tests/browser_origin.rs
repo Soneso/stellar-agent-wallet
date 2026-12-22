@@ -67,6 +67,7 @@ use stellar_agent_core::{
     audit_log::BindingCheck,
     error::{NetworkError, WalletError},
     mainnet::verified_policy::VerifiedPolicy,
+    policy::DenyReason,
     policy::v1::{
         presets,
         verified::{OwnerKeySource, PinMode, PolicyLoad, load_verified_policy},
@@ -4340,17 +4341,14 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         );
     }
 
-    // The refusals of `pay` children name a fixed category and no text of
-    // the child.
+    // The refusal of a `pay` child names its code when the workspace knows it,
+    // and no other text of the child.
     let write_cli = |body: &str| {
         let script = format!("#!/bin/sh\n# STELLAR_AGENT_TEST_STORAGE_ISOLATED\n{body}\n");
         std::fs::write(&fake_cli, script).unwrap();
     };
-    let failing = |code: &str| {
-        write_cli(&format!(
-            "echo '{{\"ok\":false,\"error\":{{\"code\":\"{code}\"}}}}'\nexit 1"
-        ))
-    };
+    let refusal = |code: &str| format!(r#"{{"ok":false,"error":{{"code":"{code}"}}}}"#);
+    let failing = |output: &str| write_cli(&format!("echo '{output}'\nexit 1"));
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
     let surface = ConsentSurface::Pay { arguments: vec![] };
     let send =
@@ -4359,19 +4357,42 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
     let attempt = browser::OwnedAttemptRoot::temporary().unwrap();
     let readiness = OfflineReadiness::new(Arc::default());
     let env = FullEnv::new();
-    for (code, first, second) in [
+    for (output, first, second) in [
         (
-            "submission.tx_timeout",
-            "submission_tx_timeout",
-            "submission_tx_timeout",
+            refusal("account.unread"),
+            "account.unread",
+            "account.unread",
         ),
         (
-            "sentinel.child_text",
+            refusal("submission.tx_timeout"),
+            "submission.tx_timeout",
+            "submission.tx_timeout",
+        ),
+        (
+            refusal("policy.deny.sep10.session_missing"),
+            "policy.deny.sep10.session_missing",
+            "policy.deny.sep10.session_missing",
+        ),
+        (
+            "no envelope".to_owned(),
             "exited_before_ready",
             "ceremony_failed",
         ),
-    ] {
-        failing(code);
+    ]
+    .into_iter()
+    .chain(
+        // Text that the workspace quotes in another place than a code.
+        [
+            "sentinel.child_text",
+            "default.toml",
+            "1.0",
+            "encoding",
+            "payment withheld at payload release",
+            "audit writer setup",
+        ]
+        .map(|text| (refusal(text), "unlisted_code", "unlisted_code")),
+    ) {
+        failing(&output);
         let (_, permit) = tokio::runtime::Runtime::new()
             .unwrap()
             .block_on(browser::acquire_readiness_permit(
@@ -4388,14 +4409,74 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
             &surface,
             ample,
         );
-        assert_eq!(
-            started.err().unwrap(),
-            consent::refused("oneshot_child", first)
-        );
+        let started = started.err().unwrap();
+        assert_eq!(started, consent::refused("oneshot_child", first));
+        assert!(platform::EntryFailure::from(started).valid());
         assert_eq!(
             send(ample).unwrap_err(),
             platform::refused("payment", second)
         );
+    }
+    for (role, field, category, valid) in [
+        (
+            "consent",
+            "payment",
+            "policy.deny.sep10.session_missing",
+            true,
+        ),
+        ("consent.1", "payment", "failed", false),
+        ("consent", "payment.1", "failed", false),
+        ("consent", "payment", "Failed", false),
+    ] {
+        let failure = platform::EntryFailure {
+            role: role.into(),
+            field: field.into(),
+            category: category.into(),
+            cleanup_failed: false,
+        };
+        assert_eq!(failure.valid(), valid, "{role} {field} {category}");
+    }
+    // The floor wait repeats only `account.unread`, within one limit over the
+    // reads and the pauses. `None` is a read that never ends.
+    let limit = consent::FLOOR_TIMEOUT;
+    let unread = || Err(DenyReason::AccountCoveragePending);
+    let denied = || Err(DenyReason::ExplicitRuleDeny);
+    for (reads, expected, elapsed) in [
+        (vec![Some(unread()), Some(Ok(()))], Ok(()), 5),
+        (
+            vec![Some(denied())],
+            Err("policy.deny.explicit_rule_deny"),
+            0,
+        ),
+        (vec![None], Err("account.unread"), limit.as_secs()),
+        (
+            vec![Some(unread()); 100],
+            Err("account.unread"),
+            limit.as_secs(),
+        ),
+    ] {
+        let mut reads = reads.into_iter();
+        let (result, waited) = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let started = tokio::time::Instant::now();
+                let result =
+                    consent::wait_for_floor(&adapter, async || match reads.next().unwrap() {
+                        Some(read) => {
+                            read.map_err(|reason| stellar_agent_core::WalletError::PolicyDenied {
+                                reason: Box::new(reason),
+                            })
+                        }
+                        None => std::future::pending().await,
+                    })
+                    .await;
+                (result, started.elapsed().as_secs())
+            });
+        let expected = expected.map_err(|category| platform::refused("payment", category));
+        assert_eq!((result, waited), (expected, elapsed));
     }
     // A success needs the whole envelope.
     for (output, expected) in [
@@ -4473,7 +4554,7 @@ esac"#;
         ("exit 1", "exit 2", "unexpected_exit"),
         ("exit 1", "exit 0", "ceremony_refused"),
         ("false", "true", "ceremony_failed"),
-        ("business_id_conflict", "other", "ceremony_failed"),
+        ("business_id_conflict", "other", "unlisted_code"),
     ] {
         write_cli(&script.replacen(old, new, 1));
         let error = retries(0).unwrap_err();
@@ -4507,7 +4588,7 @@ fi"#,
         r#"{"ok":true,"data":{}}'"#,
     ));
     assert_eq!(retries(0).unwrap_err().category, "conflict_accepted");
-    failing("network.rpc_timeout");
+    failing(&refusal("network.rpc_timeout"));
     assert_eq!(retries(0).unwrap_err().field, "payment_sent");
     assert_eq!(calls.get(), 0);
 

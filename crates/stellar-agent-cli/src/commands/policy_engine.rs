@@ -840,6 +840,7 @@ pub(super) async fn classic_floor_source(
             tool_name,
             source,
             trustline_assets: &[],
+            write_admitted: true,
         },
     )
     .await
@@ -873,6 +874,7 @@ pub(super) async fn mainnet_floor_source_requesting(
             tool_name,
             source,
             trustline_assets,
+            write_admitted: true,
         },
     )
     .await
@@ -4432,6 +4434,7 @@ decision = "allow"
                 tool_name: "stellar_pay",
                 source: SOURCE,
                 trustline_assets: &f.assets(),
+                write_admitted: false,
             },
         )
         .await
@@ -4460,13 +4463,13 @@ decision = "allow"
             let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
                 std::time::Duration::from_millis(if case == "deadline" { 100 } else { 5000 }),
             );
-            for tool_name in [
-                "stellar_pay",
-                "stellar_pay_commit",
-                "stellar_claim",
-                "stellar_claim_commit",
-                "stellar_create_account",
-                "stellar_trustline",
+            for (tool_name, write_admitted) in [
+                ("stellar_pay_commit", false),
+                ("stellar_claim_commit", false),
+                ("stellar_pay", true),
+                ("stellar_claim", true),
+                ("stellar_create_account", true),
+                ("stellar_trustline", true),
             ] {
                 let result = classic_floor_source_requesting(
                     Some(&f.engine),
@@ -4478,6 +4481,7 @@ decision = "allow"
                         tool_name,
                         source: SOURCE,
                         trustline_assets: &f.assets(),
+                        write_admitted,
                     },
                 )
                 .await;
@@ -4486,13 +4490,21 @@ decision = "allow"
                 } else {
                     let error = result.expect_err("a failed floor read must stop the delegate");
                     assert_eq!(error.code(), expected, "{case} {tool_name}");
-                    assert_eq!(
-                        floor_error_envelope(&error, "floor-test")
-                            .error
-                            .unwrap()
-                            .code,
-                        expected
-                    );
+                    let rendered = floor_error_envelope(&error, "floor-test").error.unwrap();
+                    assert_eq!(rendered.code, expected);
+                    if case == "missing-coverage" {
+                        assert_eq!(f.window_exists(), write_admitted, "{tool_name}");
+                        assert_eq!(
+                            rendered.message,
+                            if write_admitted {
+                                "floor-test operation denied by operator policy; \
+                                 the operation can be repeated after 300 seconds"
+                            } else {
+                                "floor-test operation denied by operator policy"
+                            },
+                            "{tool_name}"
+                        );
+                    }
                 }
             }
         }

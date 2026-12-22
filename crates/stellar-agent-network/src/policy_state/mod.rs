@@ -745,6 +745,7 @@ impl WindowStoreError {
                 if matches!(
                     reason.as_ref(),
                     stellar_agent_core::policy::DenyReason::AccountUnread
+                        | stellar_agent_core::policy::DenyReason::AccountCoveragePending
                         | stellar_agent_core::policy::DenyReason::AccountStale { .. }
                         | stellar_agent_core::policy::DenyReason::AccountFloorRefused { .. }
                 ) =>
