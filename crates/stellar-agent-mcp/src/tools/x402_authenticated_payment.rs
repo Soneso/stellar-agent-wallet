@@ -473,7 +473,7 @@ impl WalletServer {
         // the signed simulation, and the submit authorization before the
         // payload release.
         if self.context.chain_id.is_mainnet() {
-            if self.mainnet_context.is_none() {
+            if self.write_context.is_none() {
                 return Ok(crate::tools::common::x402_mainnet_signing_forbidden_result());
             }
             // Feature-off mainnet calls already refused at entry, before halt
@@ -2217,7 +2217,7 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let server = make_mainnet_server();
-        assert!(server.mainnet_context.is_none());
+        assert!(server.write_context.is_none());
         let result = server
             .call_stellar_x402_authenticated_payment(X402AuthenticatedPaymentArgs {
                 chain_id: "stellar:mainnet".to_owned(),

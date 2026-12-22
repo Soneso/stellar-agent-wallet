@@ -126,7 +126,8 @@ pub struct VaultDepositMcpArgs {
     /// unconditionally.  The WASM-pin refusal is NON-overridable.
     #[serde(default)]
     pub override_upgradable: bool,
-    /// On testnet, overrides the profile secondary endpoint; absence uses that endpoint.
+    /// On standard testnet, this overrides the profile secondary endpoint.
+    /// If omitted, the tool uses the profile endpoint.
     /// Mainnet refuses an input value, including an equal value.
     /// URL credentials are refused.
     #[serde(default)]
@@ -164,7 +165,8 @@ pub struct VaultWithdrawMcpArgs {
     /// Override the upgradable-vault refusal.
     #[serde(default)]
     pub override_upgradable: bool,
-    /// On testnet, overrides the profile secondary endpoint; absence uses that endpoint.
+    /// On standard testnet, this overrides the profile secondary endpoint.
+    /// If omitted, the tool uses the profile endpoint.
     /// Mainnet refuses an input value, including an equal value.
     /// URL credentials are refused.
     #[serde(default)]

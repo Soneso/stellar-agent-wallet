@@ -135,8 +135,7 @@ impl DispatchOutcome {
         Ok(Self::RequireApproval(approval))
     }
 
-    /// The provenance-bearing decision of a mainnet evaluation; `None` off
-    /// mainnet and on a server without a verified mainnet policy.
+    /// The decision of a protected evaluation, absent on ordinary evaluations.
     pub(super) fn mainnet_decision(&self) -> Option<&MainnetDecision> {
         match self {
             Self::Allow(allowed) => allowed.decision.as_ref(),
@@ -193,8 +192,7 @@ impl GateSnapshot {
 /// Effects and governing lifetime captured from one allowed evaluation.
 ///
 /// `now_ms` is the instant the evaluation read and `decision` the
-/// provenance-bearing decision of a mainnet evaluation; `decision` is `None`
-/// off mainnet and on a server without a verified mainnet policy.
+/// provenance-bearing decision of a protected evaluation, absent for ordinary policy.
 #[derive(Debug)]
 pub(super) struct AllowOutcome {
     pub(super) value_effects: Option<stellar_agent_core::policy::v1::ValueEffects>,
@@ -244,7 +242,7 @@ pub(super) struct GateEvaluation {
 }
 
 impl GateEvaluation {
-    /// The gate evaluation of an engine evaluation off mainnet.
+    /// An ordinary engine evaluation.
     fn engine(evaluation: stellar_agent_core::policy::Evaluation) -> Self {
         Self {
             governing_ttl_ms: stellar_agent_core::approval::governing_ttl_ms(&evaluation),
@@ -274,6 +272,18 @@ impl GateEvaluation {
             mainnet: None,
         }
     }
+}
+
+fn engine_required(err: &stellar_agent_core::policy::PolicyError) -> ToolError {
+    use stellar_agent_core::policy::PolicyError;
+    let code = match err {
+        PolicyError::AccountingOverflow | PolicyError::AccountingInvalid => err.wire_code(),
+        _ => "policy.engine_required",
+    };
+    ToolError::Business(business_error_result(
+        code,
+        format!("policy engine evaluation failed: {err}"),
+    ))
 }
 
 /// The refusal of a policy evaluation whose instant cannot be read:
@@ -2873,11 +2883,11 @@ impl WalletServer {
 
     /// Evaluates a toolset payment's effects before the routed account read,
     /// in its own frame and instant, deferring `minimum_reserve` and
-    /// `balance_floor`. The off-mainnet route carries this provisional outer
+    /// `balance_floor`. The ordinary route carries this provisional outer
     /// outcome as a constraint, and [`Self::toolset_governing_outcome`]
     /// evaluates the same outer rule strictly in the routed frame.
     /// This gate records no spending and supplies no account views.
-    /// Its only caller passes a value on a server without mainnet context.
+    /// Its only caller passes a value on a server without a checked write context.
     pub(super) async fn dispatch_gate_provisional(
         &self,
         tool: &'static str,
@@ -3094,6 +3104,27 @@ impl WalletServer {
             )));
         }
 
+        if self.protected() {
+            let target = crate::server::halt_checked_tool_name(tool_name, args_value.as_object());
+            // Status can return recorded evidence without settling. Its handler
+            // checks settlement authority after selecting the target.
+            if target != "stellar_transaction_status"
+                && crate::server::halt_check_applies(self.tool_registry.get(target.as_ref()))
+                && let Err(refusal) = self.write_evidence()
+            {
+                if self.context.chain_id.is_mainnet()
+                    && descriptor.destructive_hint
+                    && self.profile.policy.engine
+                        == stellar_agent_core::profile::PolicyEngineKind::Noop
+                {
+                    return Err(engine_required(
+                        &stellar_agent_core::policy::PolicyError::NotImplemented,
+                    ));
+                }
+                return Err(ToolError::Business(refusal));
+            }
+        }
+
         Ok(descriptor)
     }
 
@@ -3126,27 +3157,20 @@ impl WalletServer {
         .await
     }
 
-    /// The verified mainnet policy a gate evaluates under: the server holds
-    /// a mainnet context, dispatches on that context's chain, and holds a
-    /// verified mainnet policy. `None` otherwise, so every other evaluation
-    /// runs through the server's engine. The descriptor binds to the mainnet
-    /// context's profile, so it names that context's chain.
+    /// Reads without admission can still use the ordinary engine.
     fn mainnet_evaluation_policy(
         &self,
     ) -> Option<&stellar_agent_core::mainnet::verified_policy::VerifiedPolicy> {
-        if self.context.chain_id != self.mainnet_context.as_ref()?.chain() {
+        if !self.protected() {
             return None;
         }
-        self.verified_policy
-            .as_deref()
-            .filter(|policy| policy.mainnet().is_some())
+        self.write_evidence().ok().map(|guard| guard.policy)
     }
 
     /// Evaluates policy for a descriptor that [`Self::checked_policy_descriptor`]
     /// returned, so a gate dispatch checks its inputs once.
     ///
-    /// Every criterion reads `now_ms`. A server dispatching on its mainnet
-    /// context's chain under a verified mainnet policy evaluates through
+    /// Every criterion reads `now_ms`. A server with checked protection evidence evaluates through
     /// [`evaluate_mainnet_in_snapshot`] for `scope`, and the result carries the
     /// provenance-bearing decision; every other server evaluates through its
     /// engine.
@@ -3181,17 +3205,6 @@ impl WalletServer {
         // Engine error → fail closed as `policy.engine_required` (fires for
         // `Noop` and for `V1` engine errors such as a missing policy document).
         // An accounting error keeps its own code.
-        let engine_required = |err: stellar_agent_core::policy::PolicyError| {
-            use stellar_agent_core::policy::PolicyError;
-            let code = match err {
-                PolicyError::AccountingOverflow | PolicyError::AccountingInvalid => err.wire_code(),
-                _ => "policy.engine_required",
-            };
-            ToolError::Business(business_error_result(
-                code,
-                format!("policy engine evaluation failed: {err}"),
-            ))
-        };
         if let Some(policy) = self.mainnet_evaluation_policy() {
             return match evaluate_mainnet_in_snapshot(
                 policy,
@@ -3219,7 +3232,7 @@ impl WalletServer {
             }) {
                 Ok(decision) => Ok(GateEvaluation::mainnet(decision)),
                 Err(MainnetRefusal::Denied { reason, .. }) => Ok(GateEvaluation::denied(reason)),
-                Err(MainnetRefusal::Engine(err)) => Err(engine_required(err)),
+                Err(MainnetRefusal::Engine(err)) => Err(engine_required(&err)),
                 Err(MainnetRefusal::Clock(error)) => Err(policy_clock_refusal(&error)),
             };
         }
@@ -3251,7 +3264,7 @@ impl WalletServer {
         );
         evaluation
             .map(GateEvaluation::engine)
-            .map_err(engine_required)
+            .map_err(|error| engine_required(&error))
     }
 
     /// Captures one gate's private frame at `now_ms`, or at the approval
@@ -3392,7 +3405,7 @@ impl WalletServer {
         commit_tool: &'static str,
         prepare_tool: &'static str,
     ) -> Result<Option<stellar_agent_network::policy_state::FloorSource>, ToolError> {
-        if self.mainnet_context.is_some() {
+        if self.protected() {
             self.classic_floor_source_requesting(
                 client,
                 source,
@@ -3407,7 +3420,7 @@ impl WalletServer {
     }
 
     /// Evaluates the paired commit before an admitted preparation persists approval.
-    /// Mainnet uses the tighter evaluated lifetime and refuses undecodable or denied actions.
+    /// Protected policy uses the tighter evaluated lifetime and refuses undecodable or denied actions.
     pub(super) async fn paired_commit_outcome(
         &self,
         outcome: DispatchOutcome,
@@ -3417,8 +3430,8 @@ impl WalletServer {
         account_view: Option<&dyn stellar_agent_core::policy::v1::AccountReservesView>,
         identity_view: Option<&dyn stellar_agent_core::policy::v1::AccountIdentityView>,
     ) -> Result<DispatchOutcome, ToolError> {
-        let mainnet = self.mainnet_context.is_some();
-        if !mainnet && !matches!(outcome, DispatchOutcome::Allow(_)) {
+        let protected = self.protected();
+        if !protected && !matches!(outcome, DispatchOutcome::Allow(_)) {
             return Ok(outcome);
         }
         // A contract transfer carries no asset context here, so it refuses
@@ -3440,7 +3453,7 @@ impl WalletServer {
                     error_kind = envelope_decode_error_kind(&err),
                     "paired commit arguments cannot be decoded"
                 );
-                return if mainnet {
+                return if protected {
                     Err(ToolError::Business(business_error_result(
                         "simulation.divergence",
                         "paired commit envelope cannot be decoded",
@@ -3466,7 +3479,7 @@ impl WalletServer {
             .await
         {
             Ok(evaluation) => evaluation,
-            Err(error) if mainnet => return Err(error),
+            Err(error) if protected => return Err(error),
             Err(_) => return Ok(outcome),
         };
         // The commit's own approval requirement governs a tie.
@@ -3474,7 +3487,7 @@ impl WalletServer {
             outcome,
             evaluation,
             now_ms,
-            mainnet,
+            protected,
             CommitSide::Evaluation,
             commit_tool == "stellar_pay_commit",
         )
@@ -3484,7 +3497,7 @@ impl WalletServer {
     /// `outcome` and its preparation `prepare_tool` evaluated over the
     /// commit's `authoritative_args`.
     ///
-    /// On an admitted mainnet server the preparation name evaluates at the
+    /// On an admitted protected server the preparation name evaluates at the
     /// commit outcome's instant. An approval requirement of either name
     /// governs, with the commit's own on a tie, and otherwise the commit's
     /// `Allow`. The lifetime is the shorter of the two. Every other server
@@ -3509,7 +3522,7 @@ impl WalletServer {
         account_view: Option<&dyn stellar_agent_core::policy::v1::AccountReservesView>,
         identity_view: Option<&dyn stellar_agent_core::policy::v1::AccountIdentityView>,
     ) -> Result<DispatchOutcome, ToolError> {
-        if self.mainnet_context.is_none() {
+        if !self.protected() {
             return Ok(outcome);
         }
         if let Some(policy) = self.mainnet_evaluation_policy() {
@@ -3560,11 +3573,11 @@ impl WalletServer {
     /// `routed`'s frame and instant. The strict outcome composes with
     /// `routed` first: an approval requirement of either rule governs, the
     /// routed one on a tie, and when only the outer rule requires approval
-    /// its request and mainnet decision govern. The routed effects stay the
+    /// its request and protected decision govern. The routed effects stay the
     /// audit and hold source, and the earlier absolute end bounds the
     /// result.
     ///
-    /// `carried`, the off-mainnet invocation's provisional outer gate
+    /// `carried`, the ordinary invocation's provisional outer gate
     /// outcome, then composes as a further constraint: its approval
     /// requirement governs when the fresh result allows, a fresh request
     /// wins a tie with it, and its absolute end, never restarted, bounds the
@@ -3593,7 +3606,7 @@ impl WalletServer {
     ) -> Result<DispatchOutcome, ToolError> {
         let snapshot = Arc::clone(routed.snapshot()?);
         let now_ms = snapshot.policy.now_ms();
-        let mainnet = self.mainnet_context.is_some();
+        let protected = self.protected();
         let mut outer_args = authoritative_args.clone();
         outer_args["toolset"] = Value::String(toolset.to_owned());
         outer_args["action"] = Value::String(action.to_owned());
@@ -3611,13 +3624,13 @@ impl WalletServer {
                 &snapshot,
             )
             .await?;
-        let governing = compose_toolset_outer(routed, strict, now_ms, mainnet)?;
+        let governing = compose_toolset_outer(routed, strict, now_ms, protected)?;
         match carried {
             Some(carried) => compose_toolset_outer(
                 governing,
                 carried_outer_evaluation(carried, now_ms)?,
                 now_ms,
-                mainnet,
+                protected,
             ),
             None => Ok(governing),
         }
@@ -3767,7 +3780,7 @@ impl WalletServer {
         //
         // Outside preparation, non-read-only dispatches with a window store
         // reconcile reservations when settlement is allowed, then observe the
-        // window store before policy evaluation. On mainnet, settlement checks
+        // window store before policy evaluation. For protected profiles, settlement checks
         // the startup enablement record again; a failed check refuses dispatch.
         if !matches!(mode, GateMode::Preparation)
             && descriptor.value_kind != stellar_agent_core::policy::ToolValueKind::ReadOnly
@@ -3875,7 +3888,7 @@ enum GateMode<'a> {
     /// Settles reservations like `Strict` and defers `minimum_reserve` and
     /// `balance_floor`. The routed gate checks its own criteria against a live
     /// account read, and the strict outer evaluation in the routed frame
-    /// checks the outer rule's; the off-mainnet route carries this
+    /// checks the outer rule's; the ordinary route carries this
     /// provisional outer outcome as a constraint.
     Provisional,
     /// Hydrates from the approval facade's verified image. The frame
@@ -3930,25 +3943,25 @@ fn invalid_policy_interval() -> ToolError {
 /// An approval requirement of either side governs, the `commit` side on a
 /// tie, and otherwise `outcome` governs. The governing decision takes the
 /// earlier absolute end for payments, preserving the declared request TTL.
-/// Other mainnet approvals take the shorter duration in their request.
-/// On mainnet a denial refuses. Off mainnet a
+/// Other protected approvals take the shorter duration in their request.
+/// Under protected policy a denial refuses. Under ordinary policy a
 /// denial leaves `outcome` unchanged.
 ///
 /// # Errors
 ///
-/// `policy.deny.<reason>` or `account.*` for a mainnet denial and
+/// `policy.deny.<reason>` or `account.*` for a protected denial and
 /// `policy.unexpected_decision` for a decision this build does not map or a
 /// lifetime the request cannot carry.
 fn stricter_outcome(
     outcome: DispatchOutcome,
     evaluation: GateEvaluation,
     now_ms: u64,
-    mainnet: bool,
+    protected: bool,
     commit: CommitSide,
     payment: bool,
 ) -> Result<DispatchOutcome, ToolError> {
     if let Decision::Deny(reason) = &evaluation.decision {
-        return if mainnet {
+        return if protected {
             Err(ToolError::Business(policy_denial_error_result(reason)))
         } else {
             Ok(outcome)
@@ -4011,7 +4024,7 @@ fn stricter_outcome(
         return Ok(governing);
     }
     governing.bound_governing_ttl(ttl_ms);
-    if mainnet {
+    if protected {
         governing.write_approval_lifetime(ttl_ms)
     } else {
         Ok(governing)
@@ -4062,12 +4075,12 @@ fn compose_toolset_outer(
     routed: DispatchOutcome,
     outer: GateEvaluation,
     now_ms: u64,
-    mainnet: bool,
+    protected: bool,
 ) -> Result<DispatchOutcome, ToolError> {
     if let Decision::Deny(reason) = &outer.decision {
         return Err(ToolError::Business(policy_denial_error_result(reason)));
     }
-    stricter_outcome(routed, outer, now_ms, mainnet, CommitSide::Outcome, true)
+    stricter_outcome(routed, outer, now_ms, protected, CommitSide::Outcome, true)
 }
 
 /// Names the kind of an envelope decode failure without the values its
@@ -4489,15 +4502,15 @@ pub(super) fn authority_refusal_result(
 /// 7. Attestation key loads from the keyring.
 /// 8. A version 4 scope verifies HMAC-SHA256 byte-for-byte (constant-time).
 ///
-/// This wrapper names no operation, so it admits no mainnet proof: on a
-/// mainnet server, after the receipt check, every supplied proof refuses.
+/// This wrapper names no operation. Protected proof requires an operation
+/// and refuses here after the receipt check.
 /// Mainnet commits obtain their authority through [`mainnet_authority`].
 ///
 /// # Errors
 ///
 /// Live rejection and consumption markers retain their terminal error codes.
 /// A durable receipt holding the nonce also reports `policy.approval_consumed`.
-/// Off mainnet, nonce-marker tools (`stellar_sep43_sign_transaction`,
+/// For ordinary approvals, nonce-marker tools (`stellar_sep43_sign_transaction`,
 /// `stellar_x402_create_payment`, `stellar_x402_authenticated_payment`)
 /// propagate `approval.spent_record_unavailable` when the protected spent
 /// record cannot be used, or its lock is unavailable without a matching nonce
@@ -4506,9 +4519,8 @@ pub(super) fn authority_refusal_result(
 /// [`approval_required_indistinguishable`].
 /// Internal debug tracing identifies the refusal for operator forensics.
 ///
-/// Returns `Ok(None)` when `dispatch_outcome` is `DispatchOutcome::Allow` off
-/// an admitted mainnet server, where the gate is a no-op, and `Ok(None)` off
-/// mainnet when every step passes.
+/// Returns `Ok(None)` for ordinary Allow or a verified ordinary approval.
+/// A supplied nonce must have no protected record.
 pub(super) async fn verify_attestation_gate(
     server: &WalletServer,
     dispatch_outcome: &DispatchOutcome,
@@ -4538,10 +4550,10 @@ pub(super) async fn verify_attestation_gate(
 
 /// The gate of [`verify_attestation_gate`] for the subject of `expected`.
 ///
-/// On a mainnet server, after the receipt check, [`mainnet_proof_gate`]
+/// On a protected server, after the receipt check, [`mainnet_proof_gate`]
 /// decides the proof for the call's admitted `operation`, and the approval
-/// inbox grants nothing. Off mainnet `operation` is unused. `intent` names
-/// the canonical intent and the decision a mainnet proof must consent to,
+/// inbox grants nothing. An operation always requires durable proof. `intent` names
+/// the canonical intent and the decision a protected proof must consent to,
 /// for a commit of a canonical operation.
 #[allow(
     clippy::too_many_arguments,
@@ -4568,10 +4580,23 @@ pub(super) async fn verify_attestation_subject_gate(
         DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, open_with_retry, verify_attestation,
     };
 
-    // Off an admitted mainnet server an `Allow` needs no proof. On one, a
-    // proof presented under `Allow` verifies like an approval requirement,
-    // and the stricter proof governs.
-    if matches!(dispatch_outcome, DispatchOutcome::Allow(_)) && server.mainnet_context.is_none() {
+    // Only the durable proof path supplies an operation. A later standard
+    // profile cannot turn that operation into an ordinary approval.
+    let protected = server.protected() || operation.is_some();
+    // Every durable approval has protected provenance. Ordinary callers
+    // can still present its nonce after a profile change, without an ID.
+    let ordinary = |nonce| {
+        matches!(
+            stellar_agent_network::policy_state::ApprovalStatus::new(
+                &server.window_store,
+                server.security_profile()
+            )
+            .find_by_nonce(nonce),
+            Ok(None)
+        )
+    };
+    let allowed = matches!(dispatch_outcome, DispatchOutcome::Allow(_));
+    if allowed && !protected && approval_nonce.is_none_or(ordinary) {
         return Ok(None);
     }
 
@@ -4623,11 +4648,9 @@ pub(super) async fn verify_attestation_subject_gate(
             | "stellar_x402_authenticated_payment"
     );
 
-    // A mainnet approval verifies only against its durable record, so the
-    // version 4 HMAC below never admits a mainnet commit, also on a server
-    // without mainnet admission state.
-    if server.mainnet_context.is_some() || server.context.chain_id.is_mainnet() {
-        // An unreadable receipt store refuses before any approval record is read.
+    // A protected approval verifies only against its durable record.
+    if protected {
+        // An unreadable receipt store refuses before durable verification.
         receipt_hold.map_err(|_| approval_required_indistinguishable(&profile_name))?;
         return mainnet_proof_gate(
             server,
@@ -4640,6 +4663,10 @@ pub(super) async fn verify_attestation_subject_gate(
         )
         .await
         .map(Some);
+    }
+
+    if allowed {
+        return Err(approval_required_indistinguishable(&profile_name));
     }
 
     let spent = uses_nonce_marker
@@ -4865,7 +4892,9 @@ pub(super) async fn verify_attestation_subject_gate(
         );
         return Err(approval_required_indistinguishable(&profile_name));
     }
-    // Attestation key zeroized here on `attestation_key` drop (Zeroizing fires).
+    if !ordinary(approval_nonce_str) {
+        return Err(approval_required_indistinguishable(&profile_name));
+    }
 
     Ok(None)
 }
@@ -4909,7 +4938,7 @@ async fn mainnet_proof_gate(
     let Some(policy) = server.current_mainnet_policy() else {
         tracing::debug!(
             tool = tool_name,
-            code = if server.mainnet_context.is_some() {
+            code = if server.write_context.is_some() {
                 "policy.changed_before_proof"
             } else {
                 "mainnet.admission_absent"
@@ -5138,14 +5167,25 @@ impl WalletServer {
             .map(|body| body.classic_max_fee_per_op_stroops)
     }
 
-    /// The cross-check thresholds of `context`'s profile and the verified
+    fn protected_write_context(
+        &self,
+    ) -> Result<Option<&crate::server::WriteContext>, stellar_agent_core::error::NetworkError> {
+        if !self.protected() {
+            return Ok(None);
+        }
+        self.write_evidence()
+            .map(|guard| Some(guard.context))
+            .map_err(|_| stellar_agent_core::error::NetworkError::MainnetWriteForbidden)
+    }
+
+    /// The cross-check thresholds of the profile and the verified
     /// mainnet policy.
     pub(super) fn mainnet_thresholds<'a>(
         &'a self,
-        context: &'a stellar_agent_network::MainnetWriteContext,
+        profile: &'a stellar_agent_core::profile::Profile,
     ) -> stellar_agent_core::cross_check::ThresholdSet<'a> {
         stellar_agent_core::cross_check::ThresholdSet::from_profile_and_signed(
-            context.profile(),
+            profile,
             self.verified_policy
                 .as_ref()
                 .and_then(|policy| policy.mainnet())
@@ -5163,8 +5203,8 @@ impl WalletServer {
         stellar_agent_network::cross_check::CrossCheckOutcome,
         stellar_agent_core::WalletError,
     > {
-        if let Some(context) = &self.mainnet_context {
-            let thresholds = self.mainnet_thresholds(context);
+        if let Some(context) = self.protected_write_context()? {
+            let thresholds = self.mainnet_thresholds(context.profile());
             stellar_agent_network::cross_check::obtain_classic_witness_bound(
                 context.profile(),
                 &context.network_context(),
@@ -5196,7 +5236,7 @@ impl WalletServer {
         ),
         stellar_agent_core::WalletError,
     > {
-        if let Some(context) = &self.mainnet_context {
+        if let Some(context) = self.protected_write_context()? {
             let readiness = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
                 context.profile(),
                 context.profile_name(),
@@ -7480,20 +7520,49 @@ pub(crate) mod tests {
                     .protections(setting)
                     .build(),
             );
-            assert!(server.mainnet_context.is_none());
+            assert!(server.write_context.is_none());
             let snapshot = server
                 .capture_gate_snapshot("stellar_pay", 1000, GateMode::Strict)
                 .await
                 .unwrap();
-            let evaluation = server.evaluate_policy_in_snapshot("stellar_pay", &serde_json::json!({"chain_id":"stellar:testnet", "destination":"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF", "asset":"native", "amount_stroops":"101", "total_fee_stroops":0}), "stellar:testnet", None, None, None, &snapshot).await.unwrap();
+            let args = serde_json::json!({"chain_id":"stellar:testnet", "destination":"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF", "asset":"native", "amount_stroops":"101", "total_fee_stroops":0});
+            let evaluation = server
+                .evaluate_policy_in_snapshot(
+                    "stellar_pay",
+                    &args,
+                    "stellar:testnet",
+                    None,
+                    None,
+                    None,
+                    &snapshot,
+                )
+                .await;
             if setting == ProtectionSetting::Standard {
                 assert!(matches!(
-                    evaluation.decision,
+                    evaluation.unwrap().decision,
                     Decision::Deny(DenyReason::UnlistedBudgetExceeded { .. })
                 ));
             } else {
-                assert!(matches!(evaluation.decision, Decision::RequireApproval(_)));
-                assert!(evaluation.value_effects.is_some());
+                let descriptor = server.registered_descriptor("stellar_pay").unwrap();
+                let budget = server
+                    .evaluate_with_descriptor(
+                        &descriptor,
+                        &args,
+                        None,
+                        None,
+                        None,
+                        stellar_agent_core::mainnet::decision::EvaluationScope::Classic,
+                        &snapshot,
+                        GateMode::Strict,
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(budget.decision, Decision::RequireApproval(_)));
+                assert!(budget.value_effects.is_some());
+                assert_eq!(
+                    evaluation.unwrap_err().code(),
+                    "network.mainnet_write_forbidden"
+                );
             }
         }
     }
@@ -8053,6 +8122,82 @@ pub(crate) mod tests {
             matches!(result, Ok(DispatchOutcome::Allow(_))),
             "Decision::Allow must produce DispatchOutcome::Allow; got {result:?}"
         );
+        let protected = super::bounds_test_support::server(true);
+        assert!(
+            protected
+                .dispatch_gate("stellar_balances", &args, "stellar:testnet")
+                .await
+                .is_ok()
+        );
+        let broken =
+            stellar_agent_core::policy::v1::criteria::state_store::set_policy_clock_error_for_test(
+            );
+        for tool in ["stellar_pay", "stellar_sep43_sign_message"] {
+            assert_eq!(
+                protected
+                    .dispatch_gate(tool, &args, "stellar:testnet")
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "network.mainnet_write_forbidden"
+            );
+        }
+        drop(broken);
+        assert!(
+            matches!(protected.write_audit(), Err(error) if error.code() == "network.mainnet_write_forbidden")
+        );
+        use stellar_agent_network::cross_check::{AccountObservation, CreateAccountWitnessInputs};
+        let witness = protected
+            .classic_witness(
+                stellar_agent_core::cross_check::CrossCheckValue::Amount {
+                    asset: &stellar_agent_core::asset_id::CanonicalAsset::Native,
+                    base_units: 1,
+                },
+                CreateAccountWitnessInputs {
+                    source: AccountObservation {
+                        account_id: super::bounds_test_support::source(),
+                        sequence: 1,
+                        native_balance: 1,
+                        subentry_count: 0,
+                        flags: None,
+                    },
+                },
+                "",
+                "stellar_create_account_commit",
+            )
+            .await;
+        assert_eq!(
+            witness.unwrap_err().code(),
+            "network.mainnet_write_forbidden"
+        );
+        let allowed = result.unwrap();
+        assert!(
+            verify_attestation_gate(
+                &protected,
+                &allowed,
+                GatedApprovalKind::Payment,
+                "envelope",
+                None,
+                None,
+                "stellar_pay_commit"
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            super::verify_attestation_subject_gate(
+                &server,
+                &allowed,
+                GatedApprovalKind::Payment.expectation([0; 32]),
+                None,
+                None,
+                None,
+                Some(stellar_agent_network::policy_state::OperationId::from_bytes([1; 16])),
+                "stellar_pay_commit"
+            )
+            .await
+            .is_err()
+        );
     }
 
     #[tokio::test]
@@ -8353,6 +8498,22 @@ pub(crate) mod tests {
                 }))
             ),
             "an undecodable envelope leaves the outcome unchanged, got {undecodable:?}"
+        );
+        let protected = super::bounds_test_support::server(true);
+        assert_eq!(
+            protected
+                .paired_commit_outcome(
+                    undecodable.unwrap(),
+                    "not-an-envelope",
+                    "stellar_pay_commit",
+                    "stellar:testnet",
+                    None,
+                    None
+                )
+                .await
+                .unwrap_err()
+                .code(),
+            "simulation.divergence"
         );
     }
 
@@ -9009,6 +9170,122 @@ pub(crate) mod tests {
             "a core-minted attestation must verify through verify_attestation_gate: {result:?}; debug log: {}",
             capture.captured_str()
         );
+        let subject = stellar_agent_core::approval::subject::approval_subject_classic(envelope_xdr);
+        let expected = GatedApprovalKind::Payment.expectation(subject);
+        assert!(
+            super::verify_attestation_subject_gate(
+                &server,
+                &dispatch_outcome,
+                expected,
+                None,
+                Some(&approval_nonce),
+                Some(&attestation_b64),
+                Some(stellar_agent_network::policy_state::OperationId::from_bytes([1; 16])),
+                "stellar_pay_commit"
+            )
+            .await
+            .is_err()
+        );
+        let standard = server.profile.clone();
+        let mut raw = serde_json::to_value(&*server.profile).unwrap();
+        raw["protections"] = serde_json::json!("mainnet-equivalent");
+        server.profile = Arc::new(serde_json::from_value(raw).unwrap());
+        assert!(
+            verify_attestation_gate(
+                &server,
+                &dispatch_outcome,
+                GatedApprovalKind::Payment,
+                envelope_xdr,
+                Some(&approval_nonce),
+                Some(&attestation_b64),
+                "stellar_pay_commit"
+            )
+            .await
+            .is_err()
+        );
+        use stellar_agent_network::policy_state::{
+            ApprovalRecorder, BusinessId, IntentSlot, OpenOutcome, OpenRequest, OperationKind,
+            OperationRecorder, OperationTool,
+        };
+        let profile = server.security_profile();
+        let OpenOutcome::New(handle) = OperationRecorder::new(
+            &server.window_store,
+            profile,
+            &mut consent_writer,
+            "retained",
+        )
+        .open(&OpenRequest {
+            business_id: Some(BusinessId::parse("retained").unwrap()),
+            tool: OperationTool::StellarPay,
+            kind: OperationKind::Pay,
+            intent: IntentSlot::Envelope {
+                intent_digest: [9; 32],
+                unsigned_envelope_sha256: subject,
+                max_time: 0,
+            },
+            envelope_xdr: Some(envelope.clone()),
+            prepared_decision: None,
+            rule_ttl_ms: Some(DEFAULT_TTL_MS),
+        })
+        .unwrap() else {
+            panic!("new operation")
+        };
+        let facts = stellar_agent_network::operation_entry::pending_approval_facts(
+            &entry,
+            &handle,
+            stellar_agent_core::approval::witness::ApprovedKind::Payment,
+            subject,
+            DEFAULT_TTL_MS,
+        );
+        ApprovalRecorder::new(
+            &server.window_store,
+            profile,
+            &mut consent_writer,
+            "retained",
+        )
+        .open_pending(
+            handle.id(),
+            &facts,
+            stellar_agent_core::audit_log::PolicyDecision::RequireApproval,
+        )
+        .unwrap();
+        server.profile = standard;
+        assert!(
+            stellar_agent_network::policy_state::ApprovalStatus::new(
+                &server.window_store,
+                server.security_profile()
+            )
+            .find_by_nonce(&approval_nonce)
+            .unwrap()
+            .is_some()
+        );
+        let allow = server
+            .dispatch_gate(
+                "stellar_balances",
+                &serde_json::json!({}),
+                "stellar:testnet",
+            )
+            .await
+            .unwrap();
+        for unreadable in [false, true] {
+            if unreadable {
+                std::fs::write(server.window_store.path(), b"broken").unwrap();
+            }
+            for outcome in [&allow, &dispatch_outcome] {
+                let refusal = verify_attestation_gate(
+                    &server,
+                    outcome,
+                    GatedApprovalKind::Payment,
+                    envelope_xdr,
+                    Some(&approval_nonce),
+                    Some(&attestation_b64),
+                    "stellar_pay_commit",
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(error_envelope_parts(&refusal).1, "policy.approval_required");
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -9049,7 +9326,7 @@ pub(crate) mod tests {
         policy.remove("mainnet");
         fixture.write_signed(&policy.to_string());
         let server = WalletServer::new(standard).unwrap();
-        assert!(server.mainnet_context.is_none());
+        assert!(server.write_context.is_none());
         assert!(
             !server
                 .security_profile()
@@ -11389,11 +11666,11 @@ pub(crate) mod tests {
             let f = Fixture::new(|raw| raw);
             for (missing, expected) in [
                 ("engine", "V1 policy engine"),
-                ("policy", "verified mainnet policy"),
+                ("policy", "verified policy for this protection level"),
                 ("enablement", "verified enablement"),
                 ("context", "enabled profile context"),
                 ("directory", "selected profiles directory"),
-                ("injected", "verified mainnet policy"),
+                ("injected", "verified policy for this protection level"),
             ] {
                 let mut server = f.server.clone();
                 match missing {
@@ -11402,7 +11679,7 @@ pub(crate) mod tests {
                     }
                     "policy" => server.verified_policy = None,
                     "enablement" => server.enablement = None,
-                    "context" => server.mainnet_context = None,
+                    "context" => server.write_context = None,
                     "directory" => server.profiles_dir = None,
                     "injected" => server.set_policy_engine_for_test(Arc::new(
                         MockPolicyEngine::returns(Ok(Decision::Allow)),
@@ -11458,7 +11735,7 @@ pub(crate) mod tests {
                     "{error}"
                 ),
             }
-            f.server.mainnet_context = Some(Arc::new(
+            f.server.write_context = Some(Arc::new(crate::server::WriteContext::Mainnet(
                 stellar_agent_network::NetworkContext::mainnet_write(
                     &stored,
                     &stellar_agent_core::profile::name::ResolvedProfileName::from_flag("operator"),
@@ -11466,7 +11743,7 @@ pub(crate) mod tests {
                     stellar_agent_network::MainnetEndpointFlags::default(),
                 )
                 .unwrap(),
-            ));
+            )));
             for consumer in [
                 MainnetConsumer::McpPay,
                 MainnetConsumer::McpClaim,
@@ -20196,7 +20473,7 @@ pub(crate) mod tests {
                     &default_profile_dir().unwrap(),
                 )
                 .unwrap()
-                .mainnet_context
+                .write_context
                 .is_some()
             );
         }
@@ -23901,7 +24178,7 @@ pub(super) mod restricted_nonce_tests {
             "nonce-svc",
             "mcp-prot-testnet-latch",
         )
-        .rpc_url("https://protected.example.invalid")
+        .rpc_url(rpc.uri())
         .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
         .with_noop_engine()
         .build();

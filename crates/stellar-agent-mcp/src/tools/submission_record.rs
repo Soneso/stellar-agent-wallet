@@ -1513,7 +1513,7 @@ mod tests {
             ));
         let profiles = stellar_agent_core::profile::schema::default_profile_dir().unwrap();
         stellar_agent_core::profile::loader::save_to_dir("operator", &moved, &profiles).unwrap();
-        f.server.mainnet_context = Some(Arc::new(
+        f.server.write_context = Some(Arc::new(crate::server::WriteContext::Mainnet(
             stellar_agent_network::NetworkContext::mainnet_write(
                 &moved,
                 &stellar_agent_core::profile::name::ResolvedProfileName::from_flag("operator"),
@@ -1521,7 +1521,7 @@ mod tests {
                 stellar_agent_network::MainnetEndpointFlags::default(),
             )
             .unwrap(),
-        ));
+        )));
         let guard = f
             .server
             .mainnet_write_admission(MainnetConsumer::McpPay)

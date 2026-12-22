@@ -22,9 +22,7 @@ use stellar_agent_network::friendbot::{default_friendbot_url, validate_friendbot
 ///
 /// # Schema
 ///
-/// - `chain_id`: CAIP-2 chain identifier (`stellar:testnet`).  Mainnet is
-///   rejected at the policy gate (destructive tool, mainnet profile →
-///   `NoopPolicyEngine` returns `Err(NotImplemented)`).
+/// - `chain_id`: Friendbot supports only `stellar:testnet`.
 /// - `account_id`: Stellar G-strkey (ed25519 public key, 56 chars).
 /// - `friendbot_url`: optional override URL.  When supplied it is validated
 ///   against the allow-list in `stellar-agent-network::friendbot`.  When
@@ -37,8 +35,9 @@ pub struct StellarFriendbotArgs {
     /// CAIP-2 chain identifier.
     ///
     /// Only `stellar:testnet` succeeds. A mainnet profile on the Noop engine
-    /// returns `policy.engine_required`. On another engine it ends in a
-    /// Friendbot URL refusal or `network.friendbot_mainnet_forbidden`.
+    /// returns `policy.engine_required`. On V1 without write evidence, it
+    /// returns `network.mainnet_write_forbidden`. Even if policy allows the
+    /// call, the URL check or `network.friendbot_mainnet_forbidden` stops it.
     pub chain_id: String,
 
     /// Stellar account G-strkey (ed25519 public key, 56 characters).
@@ -70,9 +69,7 @@ impl WalletServer {
     /// # Tool annotations
     ///
     /// - `readOnlyHint = false`: this tool creates on-chain state.
-    /// - `destructiveHint = true`: mainnet profiles are rejected at the policy
-    ///   gate (`NoopPolicyEngine` returns `Err(NotImplemented)` for destructive
-    ///   tools on mainnet).
+    /// - `destructiveHint = true`: the tool can fund an account.
     ///
     /// # URL allow-listing
     ///
@@ -93,8 +90,7 @@ impl WalletServer {
     /// # Errors
     ///
     /// Returns a tool-level error (not a JSON-RPC error) when:
-    /// - The policy engine denies the call (mainnet + destructive →
-    ///   `policy.engine_required`).
+    /// - The server refuses the call at admission or policy evaluation.
     /// - `chain_id` does not match the profile's configured chain.
     /// - `account_id` is not a valid G-strkey.
     /// - `friendbot_url` is not in the allow-list (when supplied).
@@ -119,9 +115,11 @@ impl WalletServer {
     #[tool(
         name = "stellar_friendbot",
         description = "Fund a testnet account via the Stellar Friendbot HTTP endpoint. \
-                       Only available on testnet profiles. Mainnet never succeeds: the Noop \
-                       engine refuses at the policy gate, and the network layer refuses the \
-                       mainnet passphrase. Returns the same JSON envelope as \
+                       Only `stellar:testnet` succeeds. A mainnet profile on the Noop engine \
+                       returns `policy.engine_required`. On V1 without write evidence, it returns \
+                       `network.mainnet_write_forbidden`. Even if policy allows the call, the URL \
+                       check or `network.friendbot_mainnet_forbidden` stops it. \
+                       Returns the same JSON envelope as \
                        `stellar-agent friendbot --account <G>`. \
                        read_only_hint=false; destructive_hint=true.",
         annotations(read_only_hint = false, destructive_hint = true)

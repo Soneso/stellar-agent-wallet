@@ -1,0 +1,2 @@
+- The MCP server refuses to start for an enabled testnet profile with mainnet protections if it cannot verify the enrolled signer. Previously it checked the signer only for enabled mainnet profiles in builds with mainnet writes.
+- On mainnet without write evidence, `stellar_sep24_interactive_url` now returns `network.mainnet_write_forbidden` before evaluating policy or contacting the anchor. This applies to every mainnet profile in builds without `mainnet-write`.

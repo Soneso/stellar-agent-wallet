@@ -40,6 +40,7 @@ landed = [
   "key-scope-signer-binding",
   "keyring-payload-signing",
   "local-consent-admission",
+  "mcp-checked-admission",
   "message-authorization-receipts",
   "mpp-prepare-policy",
   "operation-provenance-storage",
@@ -1512,3 +1513,17 @@ absent = ["fn gate_frame", "fn capture_status_snapshot", "fn capture_and_evaluat
 retain = ["fn capture_gate_snapshot", "fn hydrate"]
 delegates_to = "load_into_at"
 reason = "Both load their private image from the window file."
+
+[[donor]]
+key = "mcp-write-evidence"
+summary = "Require one checked context, signed policy and enablement before protected dispatch."
+owner = "mcp-checked-admission"
+deletes = "mcp-checked-admission"
+kind = "remove"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-mcp/src/server.rs", "crates/stellar-agent-mcp/src/tools/common.rs"]
+single = "write_evidence"
+retain = ["fn write_admission", "fn settlement_allowed", "fn current_mainnet_policy", "fn mainnet_evaluation_policy", "fn protected_write_context"]
+delegates_to = "write_evidence"
+sequences = [["verified_policy.as_deref()", "enablement.as_deref()", "write_context.as_deref()"]]

@@ -273,9 +273,8 @@ pub struct StellarPayCommitArgs {
     ///
     /// Required when the simulate step returned an `approval` block. On
     /// mainnet a supplied nonce is verified under `Allow` too.
-    /// Off mainnet, the commit handler verifies the HMAC-SHA256 attestation
-    /// blob and confirms the envelope hash matches before proceeding. On
-    /// mainnet it verifies the proof against the approval's durable record.
+    /// The server checks an ordinary approval against the envelope hash and
+    /// verifies a protected approval against its durable record.
     #[serde(default)]
     pub approval_nonce: Option<String>,
 
@@ -283,13 +282,11 @@ pub struct StellarPayCommitArgs {
     ///
     /// Written to the pending-approvals store by `stellar-agent approve --id
     /// <approval_nonce> --profile <name>` after the operator approves. On
-    /// testnet the operator confirms at a terminal or in the `approve serve`
-    /// page. On mainnet the operator approves with a verified passkey
-    /// assertion, in the local browser or at the signed approval origin. Off
-    /// mainnet, the commit handler re-computes and constant-time-compares the
-    /// HMAC against the stored attestation key before proceeding to signing.
-    /// On mainnet it verifies the blob against the approval's durable record
-    /// and its presence receipt instead.
+    /// standard testnet, the operator confirms at a terminal or on the
+    /// `approve serve` page. The server verifies the HMAC in constant time.
+    /// On mainnet, the operator approves with a passkey. The server checks
+    /// the durable approval and its presence receipt. A protected nonce
+    /// cannot authorize a standard testnet commit.
     ///
     /// Required alongside `approval_nonce` when the policy engine requires
     /// approval. An absent, invalid, or expired proof returns
@@ -643,7 +640,7 @@ pub(super) struct ToolsetPreparationContext {
 /// The toolset invocation a payment commit runs for.
 ///
 /// It holds the raw toolset and action names, the grant the gated resolver
-/// verified for them, and, on a server without a mainnet context, the
+/// verified for them, and, on a server without a checked write context, the
 /// provisional outcome of the invocation's early outer
 /// `stellar_toolset_invoke` gate, which the commit keeps as a constraint on
 /// its own strict outer evaluation. The public dispatcher builds one only
@@ -2251,7 +2248,7 @@ impl WalletServer {
             Err(result) => return Ok(result),
         };
         let mut floor_tools = vec!["stellar_pay_commit"];
-        if self.mainnet_context.is_some() {
+        if self.write_context.is_some() {
             floor_tools.push("stellar_pay");
         }
         if toolset.is_some() {

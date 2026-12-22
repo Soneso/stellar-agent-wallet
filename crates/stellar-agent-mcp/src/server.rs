@@ -184,7 +184,7 @@ const ROUTED_HALT_CHECK_TOOL: &str = "stellar_toolset_invoke";
 /// descriptor is refused like any unknown tool. Every other call, a
 /// dispatcher call without a string `action` included, is decided by `tool`
 /// itself.
-fn halt_checked_tool_name<'a>(
+pub(crate) fn halt_checked_tool_name<'a>(
     tool: &'a str,
     arguments: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> std::borrow::Cow<'a, str> {
@@ -662,7 +662,7 @@ pub struct WalletServer {
     /// Network identity shared by all transaction tools.
     pub(crate) context: stellar_agent_network::NetworkContext,
     pub(crate) policy_engine: Arc<dyn PolicyEngine>,
-    pub(crate) mainnet_context: Option<Arc<stellar_agent_network::MainnetWriteContext>>,
+    pub(crate) write_context: Option<Arc<WriteContext>>,
     pub(crate) verified_policy:
         Option<Arc<stellar_agent_core::mainnet::verified_policy::VerifiedPolicy>>,
     pub(crate) enablement: Option<Arc<stellar_agent_core::mainnet::enablement::EnablementRecord>>,
@@ -881,14 +881,15 @@ impl WalletServer {
     /// how the profile name was selected and `profile_dir` holds the profile
     /// file. Both builds verify installation bindings for protected profiles
     /// with a verified protections table. Evidence is retained for read access.
-    /// A mainnet write context also requires the build capability and mainnet chain.
+    /// Enabled protected profiles check the stored endpoints and enrolled signer.
+    /// Mainnet requires the build capability for these checks.
     /// Selected Noop construction tolerates unavailable owner-name derivation,
     /// like unselected Noop; V1 still requires a valid derived namespace.
     ///
     /// # Errors
     /// Returns the errors of [`WalletServer::new`], and
     /// [`BuildRegistryError::PolicyEngineError`] when the installation binding
-    /// fails.
+    /// fails or the enabled profile fails its context or signer check.
     pub fn new_with_selection(
         profile: Profile,
         source: stellar_agent_core::profile::name::ProfileNameSource,
@@ -923,32 +924,44 @@ impl WalletServer {
             .transpose()?
             .flatten();
         let (built, policy_path) = build_policy_engine(&profile, policy_dir_override, selection)?;
-        let mainnet_context = if stellar_agent_core::build_info::MAINNET_WRITE
-            && profile.chain_id.is_mainnet()
+        let write_context = if (stellar_agent_core::build_info::MAINNET_WRITE
+            || !profile.chain_id.is_mainnet())
+            && profile.protection_requirements().is_protected()
             && built.enablement.is_some()
         {
             let (resolved, directory) = resolved
                 .as_ref()
                 .zip(selection.map(|(_, dir)| dir))
                 .ok_or_else(|| BuildRegistryError::PolicyEngineError {
-                    detail: "mainnet enablement requires explicit profile selection".to_owned(),
+                    detail: "enabling protected writes requires explicit profile selection"
+                        .to_owned(),
                 })?;
-            let context = stellar_agent_network::NetworkContext::mainnet_write(
-                &profile,
-                resolved,
-                directory,
-                stellar_agent_network::MainnetEndpointFlags::default(),
-            )
+            use stellar_agent_network::{MainnetEndpointFlags, NetworkContext};
+            let flags = MainnetEndpointFlags::default();
+            let context = if profile.chain_id.is_mainnet() {
+                NetworkContext::mainnet_write(&profile, resolved, directory, flags)
+                    .map(WriteContext::Mainnet)
+            } else {
+                NetworkContext::testnet_write(&profile, resolved, directory, flags)
+                    .map(WriteContext::Testnet)
+            }
             .map_err(|error| BuildRegistryError::PolicyEngineError {
                 detail: error.to_string(),
             })?;
             #[cfg(any(test, feature = "test-helpers"))]
-            let context = context.with_test_transport_routes(routes);
+            let context = match context {
+                WriteContext::Mainnet(c) => {
+                    WriteContext::Mainnet(c.with_test_transport_routes(routes))
+                }
+                WriteContext::Testnet(c) => {
+                    WriteContext::Testnet(c.with_test_transport_routes(routes))
+                }
+            };
             Some(Arc::new(context))
         } else {
             None
         };
-        if let Some(context) = &mainnet_context {
+        if let Some(context) = &write_context {
             stellar_agent_network::keyring::read_and_check_signer_binding(
                 context.profile_name(),
                 context.profile(),
@@ -962,7 +975,7 @@ impl WalletServer {
                 detail: error.to_string(),
             })?;
         }
-        let context = mainnet_context.as_ref().map_or_else(
+        let context = write_context.as_ref().map_or_else(
             || {
                 let context = stellar_agent_network::NetworkContext::from_profile(&profile);
                 #[cfg(any(test, feature = "test-helpers"))]
@@ -971,7 +984,7 @@ impl WalletServer {
             },
             |context| context.network_context(),
         );
-        let security_profile = mainnet_context
+        let security_profile = write_context
             .as_ref()
             .map_or(&profile, |context| context.profile());
         let nonce_mint = NonceMint::from_profile(
@@ -998,7 +1011,7 @@ impl WalletServer {
             profile: Arc::new(profile),
             audit_binding: BindingCheck::Enforce,
             policy_engine: built.engine,
-            mainnet_context,
+            write_context,
             verified_policy: built.verified.map(Arc::new),
             enablement: built.enablement.map(Arc::new),
             selection: resolved,
@@ -1181,18 +1194,18 @@ impl WalletServer {
     ///
     /// Signing through a supplied secondary endpoint does not give that endpoint authority to close retained intents.
     ///
-    /// On a mainnet context a supplied value is refused with
+    /// On a protected profile a supplied value is refused with
     /// `profile.non_overlayable_field`; a value with credentials is refused on
     /// every chain. An absent value yields the context's secondary endpoint.
     ///
     /// The DeFi tools refuse a mainnet context with
     /// `network.mainnet_write_forbidden` before they call this method. Its
-    /// mainnet arm guards any other caller.
+    /// protected arm guards any other caller.
     pub(crate) fn secondary_override(
         &self,
         requested: Option<&str>,
     ) -> Result<Option<String>, rmcp::ErrorData> {
-        if self.context.chain_id.is_mainnet() && requested.is_some() {
+        if requested.is_some() && (self.context.chain_id.is_mainnet() || self.protected()) {
             let refusal = stellar_agent_core::error::ValidationError::ProfileNonOverlayableField {
                 field: "secondary_rpc_url",
             };
@@ -1362,7 +1375,7 @@ impl WalletServer {
     /// Gated on `test-helpers` feature or `#[cfg(test)]`.
     #[doc(hidden)]
     pub fn set_policy_engine_for_test(&mut self, engine: Arc<dyn PolicyEngine>) {
-        self.mainnet_context = None;
+        self.write_context = None;
         self.verified_policy = None;
         self.enablement = None;
         self.policy_engine = engine;
@@ -1812,17 +1825,50 @@ impl ServerHandler for WalletServer {
     }
 }
 
-/// Startup proofs borrowed for one admitted mainnet action.
-pub(crate) struct MainnetWriteGuard<'a> {
-    pub(crate) context: &'a stellar_agent_network::MainnetWriteContext,
+pub(crate) enum WriteContext {
+    Mainnet(stellar_agent_network::MainnetWriteContext),
+    Testnet(stellar_agent_network::CheckedWriteContext<stellar_agent_network::Testnet>),
+}
+
+impl WriteContext {
+    pub(crate) fn profile(&self) -> &Profile {
+        match self {
+            Self::Mainnet(c) => c.profile(),
+            Self::Testnet(c) => c.profile(),
+        }
+    }
+    pub(crate) fn profile_name(&self) -> &str {
+        match self {
+            Self::Mainnet(c) => c.profile_name(),
+            Self::Testnet(c) => c.profile_name(),
+        }
+    }
+    pub(crate) fn network_context(&self) -> stellar_agent_network::NetworkContext {
+        match self {
+            Self::Mainnet(c) => c.network_context(),
+            Self::Testnet(c) => c.network_context(),
+        }
+    }
+}
+
+/// Concrete execution still takes the mainnet specialization.
+pub(crate) struct MainnetWriteGuard<'a, T = stellar_agent_network::MainnetWriteContext> {
+    pub(crate) context: &'a T,
+    profile: &'a Profile,
     pub(crate) policy: &'a stellar_agent_core::mainnet::verified_policy::VerifiedPolicy,
     pub(crate) enablement: &'a stellar_agent_core::mainnet::enablement::EnablementRecord,
     profiles_dir: &'a Path,
 }
 
 impl WalletServer {
+    pub(crate) fn protected(&self) -> bool {
+        self.security_profile()
+            .protection_requirements()
+            .is_protected()
+    }
+
     pub(crate) fn security_profile(&self) -> &Profile {
-        self.mainnet_context
+        self.write_context
             .as_ref()
             .map_or(&self.profile, |context| context.profile())
     }
@@ -1846,44 +1892,27 @@ impl WalletServer {
     /// dispatch gate uses; a status lookup of a selected target uses
     /// [`Self::settlement_allowed_for`].
     ///
-    /// Off mainnet the answer is `true`; the write latch refuses a protected
-    /// testnet profile before dispatch. On mainnet it is `true` only when
-    /// the startup mainnet write context, verified policy, enablement record,
-    /// and profiles directory all exist and
-    /// [`Self::verify_mainnet_freshness`] succeeds; the steps then use the
-    /// startup snapshot clients, whose hosts that record binds. Missing any
-    /// prerequisite returns `false`, including in feature-off builds.
+    /// Standard profiles may settle. Protected profiles need fresh startup evidence.
     ///
     /// # Errors
     /// The build, halt, loaded-latch, or freshness refusal the value tools give.
     pub(crate) fn settlement_allowed(&self) -> Result<bool, rmcp::model::CallToolResult> {
-        if !self.security_profile().chain_id.is_mainnet() {
+        if !self.protected() {
             return Ok(true);
         }
-        let (Some(context), Some(policy), Some(enablement), Some(profiles_dir)) = (
-            self.mainnet_context.as_deref(),
-            self.verified_policy.as_deref(),
-            self.enablement.as_deref(),
-            self.profiles_dir.as_deref(),
-        ) else {
+        let Ok(guard) = self.write_evidence() else {
             return Ok(false);
         };
-        self.verify_mainnet_freshness(&MainnetWriteGuard {
-            context,
-            policy,
-            enablement,
-            profiles_dir,
-        })?;
+        self.verify_mainnet_freshness(&guard)?;
         Ok(true)
     }
 
     /// Whether this call may run settlement steps for a selected status
     /// target whose opening requirements are `requirements`.
     ///
-    /// A testnet target with protected opening requirements runs no settlement
-    /// through this server; the lookup answers from its cached results without
-    /// requiring a write context. Every other target gets the
-    /// [`Self::settlement_allowed`] answer of this server's profile.
+    /// A latched profile or target keeps status readable without settlement,
+    /// including an unrecorded hash with standard opening requirements.
+    /// Other targets use [`Self::settlement_allowed`].
     ///
     /// # Errors
     /// The refusals of [`Self::settlement_allowed`].
@@ -1891,7 +1920,13 @@ impl WalletServer {
         &self,
         requirements: stellar_agent_core::profile::ProtectionRequirements,
     ) -> Result<bool, rmcp::model::CallToolResult> {
-        if requirements.is_protected() && !requirements.chain().is_mainnet() {
+        if [
+            requirements,
+            self.security_profile().protection_requirements(),
+        ]
+        .into_iter()
+        .any(|scope| scope.is_protected() && !scope.chain().is_mainnet())
+        {
             return Ok(false);
         }
         self.settlement_allowed()
@@ -1901,17 +1936,27 @@ impl WalletServer {
         &self,
         surface: stellar_agent_network::mainnet::MainnetConsumer,
     ) -> Result<MainnetWriteGuard<'_>, rmcp::model::CallToolResult> {
-        use crate::tools::common::business_error_result;
+        let guard = self.write_admission(surface)?;
+        let WriteContext::Mainnet(context) = guard.context else {
+            return Err(crate::tools::common::mainnet_write_forbidden_result());
+        };
+        Ok(MainnetWriteGuard {
+            context,
+            profile: guard.profile,
+            policy: guard.policy,
+            enablement: guard.enablement,
+            profiles_dir: guard.profiles_dir,
+        })
+    }
+
+    fn write_admission(
+        &self,
+        surface: stellar_agent_network::mainnet::MainnetConsumer,
+    ) -> Result<MainnetWriteGuard<'_, WriteContext>, rmcp::model::CallToolResult> {
         use stellar_agent_network::mainnet::MainnetConsumer;
         if let Some(refusal) = self.write_entry_refusal("mainnet_write_admission", None) {
             return Err(refusal);
         }
-        let refuse = |detail| {
-            business_error_result(
-                "network.mainnet_write_forbidden",
-                format!("network.mainnet_write_forbidden: {detail}"),
-            )
-        };
         if !matches!(
             surface,
             MainnetConsumer::McpPay
@@ -1921,31 +1966,58 @@ impl WalletServer {
                 | MainnetConsumer::X402Create
                 | MainnetConsumer::X402Authenticated
         ) {
-            return Err(refuse("this tool has no mainnet write authority"));
+            return Err(crate::tools::common::business_error_result(
+                "network.mainnet_write_forbidden",
+                "network.mainnet_write_forbidden: this tool has no mainnet write authority",
+            ));
         }
+        self.write_evidence()
+    }
+
+    pub(crate) fn write_evidence(
+        &self,
+    ) -> Result<MainnetWriteGuard<'_, WriteContext>, rmcp::model::CallToolResult> {
+        use crate::tools::common::business_error_result;
+        let refuse = |detail: &str| {
+            business_error_result(
+                "network.mainnet_write_forbidden",
+                format!("network.mainnet_write_forbidden: {detail}"),
+            )
+        };
         if self.profile.policy.engine != PolicyEngineKind::V1 {
-            return Err(refuse("mainnet writes require the V1 policy engine"));
+            return Err(refuse("protected writes require the V1 policy engine"));
         }
         let policy = self
             .verified_policy
             .as_deref()
             .filter(|policy| policy.mainnet().is_some())
-            .ok_or_else(|| refuse("mainnet writes require a verified mainnet policy"))?;
+            .ok_or_else(|| {
+                refuse("protected writes require a verified policy for this protection level")
+            })?;
         let enablement = self
             .enablement
             .as_deref()
-            .ok_or_else(|| refuse("mainnet writes require verified enablement"))?;
+            .ok_or_else(|| refuse("protected writes require verified enablement"))?;
         let context = self
-            .mainnet_context
+            .write_context
             .as_deref()
-            .ok_or_else(|| refuse("mainnet writes require the enabled profile context"))?;
-        stellar_agent_core::mainnet::oracle::require_mainnet_oracle(context.profile())
+            .ok_or_else(|| refuse("protected writes require the enabled profile context"))?;
+        let profile = context.profile();
+        if self.context.chain_id != profile.chain_id
+            || policy.checked_requirements() != Some(profile.protection_requirements())
+        {
+            return Err(refuse(
+                "protected writes require matching policy and profile",
+            ));
+        }
+        stellar_agent_core::mainnet::oracle::require_mainnet_oracle(profile)
             .map_err(|error| business_error_result(error.code(), error.to_string()))?;
         let profiles_dir = self
             .profiles_dir
             .as_deref()
-            .ok_or_else(|| refuse("mainnet writes require the selected profiles directory"))?;
+            .ok_or_else(|| refuse("protected writes require the selected profiles directory"))?;
         Ok(MainnetWriteGuard {
+            profile,
             context,
             policy,
             enablement,
@@ -1955,11 +2027,18 @@ impl WalletServer {
 
     pub(crate) fn verify_mainnet_freshness(
         &self,
-        guard: &MainnetWriteGuard<'_>,
+        guard: &MainnetWriteGuard<'_, impl Sized>,
     ) -> Result<(), rmcp::model::CallToolResult> {
         if let Some(refusal) = self.write_entry_refusal("verify_mainnet_freshness", None) {
             return Err(refusal);
         }
+        self.compare_startup(guard)
+    }
+
+    fn compare_startup(
+        &self,
+        guard: &MainnetWriteGuard<'_, impl Sized>,
+    ) -> Result<(), rmcp::model::CallToolResult> {
         use stellar_agent_core::mainnet::enablement::{read_enablement_nonce, verify_enablement};
         use stellar_agent_core::policy::v1::{
             PolicyStateStore,
@@ -1979,7 +2058,7 @@ impl WalletServer {
         let fresh = load_verified_policy(
             &PolicyLoad {
                 path,
-                profile: guard.context.profile(),
+                profile: guard.profile,
                 profile_name: &selection.name,
                 owner_pubkey: &owner,
                 owner_source: stellar_agent_core::policy::v1::verified::OwnerKeySource::Keyring,
@@ -1993,7 +2072,7 @@ impl WalletServer {
             &fresh,
             &selection.name,
             selection.source,
-            guard.context.profile(),
+            guard.profile,
             guard.profiles_dir,
             &read_enablement_nonce,
         )
@@ -2006,26 +2085,18 @@ impl WalletServer {
         Ok(())
     }
 
-    /// The startup mainnet policy, when the signed policy and enablement on
+    /// The startup protected policy, when the signed policy and enablement on
     /// disk still verify to the startup facts; `None` on a server without
-    /// mainnet admission state or after any change.
+    /// protected admission state or after any change.
     pub(crate) fn current_mainnet_policy(
         &self,
     ) -> Option<&stellar_agent_core::mainnet::verified_policy::VerifiedPolicy> {
-        let guard = MainnetWriteGuard {
-            context: self.mainnet_context.as_deref()?,
-            policy: self
-                .verified_policy
-                .as_deref()
-                .filter(|policy| policy.mainnet().is_some())?,
-            enablement: self.enablement.as_deref()?,
-            profiles_dir: self.profiles_dir.as_deref()?,
-        };
+        let guard = self.write_evidence().ok()?;
         self.verify_mainnet_freshness(&guard).ok()?;
         Some(guard.policy)
     }
 
-    /// The owner of the policy the server verified, which a mainnet
+    /// The owner of the policy the server verified, which a protected
     /// profile's signer identity record must name; `None` without a verified
     /// policy.
     pub(crate) fn established_owner(&self) -> Option<[u8; 32]> {
@@ -2034,18 +2105,18 @@ impl WalletServer {
 
     pub(crate) fn mainnet_enrolled_signer(
         &self,
-        guard: &MainnetWriteGuard<'_>,
+        guard: &MainnetWriteGuard<'_, impl Sized>,
     ) -> Result<stellar_agent_network::keyring::EnrolledSigner, stellar_agent_core::WalletError>
     {
         let pin = stellar_strkey::ed25519::PublicKey::from_string(
-            &guard.context.profile().mcp_signer_default.account,
+            &guard.profile.mcp_signer_default.account,
         )
         .map_err(|_| stellar_agent_core::AuthError::EnrolledSignerUnpinned {
-            profile: guard.context.profile_name().to_owned(),
+            profile: guard.enablement.profile().to_owned(),
             reason: "malformed",
         })?;
         stellar_agent_network::keyring::enrolled_signer(
-            guard.context.profile_name(),
+            guard.enablement.profile(),
             guard.profiles_dir,
             &self.profile,
             stellar_agent_network::keyring::EnrolledRole::Agent,
@@ -2058,7 +2129,7 @@ impl WalletServer {
     ///
     /// In builds without `mainnet-write`, the four classic prepares refuse a
     /// mainnet profile at entry, before client construction or endpoint requests.
-    /// An admitted mainnet write uses the client of its mainnet context. Other
+    /// An admitted protected write uses the checked context client. Other
     /// routes reaching this helper use the profile's client. Without admission,
     /// [`Self::probe_write_endpoint`] refuses that client with
     /// `network.mainnet_write_forbidden` when its endpoint reports mainnet,
@@ -2066,8 +2137,8 @@ impl WalletServer {
     pub(crate) fn write_primary_client(
         &self,
     ) -> Result<stellar_agent_network::StellarRpcClient, stellar_agent_core::WalletError> {
-        match &self.mainnet_context {
-            Some(context) => context.primary_client(),
+        match &self.write_context {
+            Some(context) => context.network_context().primary_client(),
             None => self.context.primary_client(),
         }
     }
@@ -2083,7 +2154,7 @@ impl WalletServer {
         client: &stellar_agent_network::StellarRpcClient,
         deadline: tokio::time::Instant,
     ) -> Result<(), stellar_agent_core::WalletError> {
-        if self.mainnet_context.is_some() {
+        if self.write_context.is_some() {
             client
                 .probe_endpoint(self.profile.protection_requirements(), deadline)
                 .await
@@ -2424,7 +2495,7 @@ pub(crate) mod tests {
             )
             .unwrap();
             assert_eq!(
-                server.mainnet_context.is_some(),
+                server.write_context.is_some(),
                 stellar_agent_core::build_info::MAINNET_WRITE
             );
             if stellar_agent_core::build_info::MAINNET_WRITE {
@@ -2492,7 +2563,7 @@ pub(crate) mod tests {
                 .build(),
         )
         .unwrap();
-        assert!(server.mainnet_context.is_none());
+        assert!(server.write_context.is_none());
         let client = stellar_agent_network::StellarRpcClient::new(&rpc.uri()).unwrap();
         let error = server
             .probe_write_endpoint(
@@ -2756,8 +2827,8 @@ pub(crate) mod tests {
                     halt::write_halt(home.path(), "entry", &halt::HaltMarker::now(None).unwrap())
                         .unwrap();
                 }
-                assert_eq!(server.settlement_allowed().unwrap(), !mainnet);
-                assert_target_settlement(&server, mainnet);
+                assert_eq!(server.settlement_allowed().unwrap(), !protected);
+                assert_target_settlement(&server, protected);
                 assert!(server.current_mainnet_policy().is_none());
                 assert_eq!(reads.load(Ordering::SeqCst), 0);
             }
@@ -2767,8 +2838,8 @@ pub(crate) mod tests {
     /// The target-level settlement answer: a testnet target with protected
     /// opening requirements is never settled through this server, whatever
     /// the startup profile; a standard testnet target and a mainnet target
-    /// get the profile-level answer, `true` off mainnet.
-    fn assert_target_settlement(server: &WalletServer, mainnet: bool) {
+    /// get the profile-level answer on these servers without admission.
+    fn assert_target_settlement(server: &WalletServer, protected: bool) {
         use stellar_agent_core::profile::caip2::Caip2;
         use stellar_agent_core::profile::{ProtectionRequirements, ProtectionSetting};
         let requirements = |chain, setting| ProtectionRequirements::derive(chain, setting).unwrap();
@@ -2797,7 +2868,7 @@ pub(crate) mod tests {
                 .unwrap(),
             profile_level
         );
-        if !mainnet {
+        if !protected {
             assert!(profile_level, "an ordinary testnet target settles");
         }
     }
@@ -2968,7 +3039,7 @@ pub(crate) mod tests {
         .expect("selected Noop tolerates the same unavailable namespace as unselected Noop");
         assert!(server.verified_policy.is_none());
         assert!(server.enablement.is_none());
-        assert!(server.mainnet_context.is_none());
+        assert!(server.write_context.is_none());
         let result =
             call_over_transport(server, "stellar_sep43_get_network", serde_json::json!({})).await;
         assert_ne!(result["result"]["isError"], true);
@@ -3479,23 +3550,26 @@ pub(crate) mod tests {
                 body = document.to_string();
             }
             body.push_str(&format!("\n[[rules]]\nmatch = {{ chain = \"{chain}\", tool = \"stellar_sep43_get_network\" }}\ncriteria = []\ndecision = \"allow\"\n"));
-            let signature = stellar_agent_core::policy::v1::signature::sign(
-                &stellar_agent_core::policy::v1::signature::digest(
-                    &canonical_bytes(&body).unwrap(),
-                ),
-                &key,
-            );
-            let policies = default_policy_dir().unwrap();
-            std::fs::create_dir_all(&policies).unwrap();
-            std::fs::write(
-                policies.join("operator.toml"),
-                format!(
-                    "{body}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
-                    stellar_strkey::ed25519::PublicKey(key.verifying_key().to_bytes()),
-                    stellar_agent_core::hex::encode(&signature)
-                ),
-            )
-            .unwrap();
+            let install = |body: &str| {
+                let signature = stellar_agent_core::policy::v1::signature::sign(
+                    &stellar_agent_core::policy::v1::signature::digest(
+                        &canonical_bytes(body).unwrap(),
+                    ),
+                    &key,
+                );
+                let policies = default_policy_dir().unwrap();
+                std::fs::create_dir_all(&policies).unwrap();
+                std::fs::write(
+                    policies.join("operator.toml"),
+                    format!(
+                        "{body}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
+                        stellar_strkey::ed25519::PublicKey(key.verifying_key().to_bytes()),
+                        stellar_agent_core::hex::encode(&signature)
+                    ),
+                )
+                .unwrap();
+            };
+            install(&body);
             if enabled {
                 drop(WalletServer::new(profile.clone()).unwrap());
             }
@@ -3524,10 +3598,9 @@ pub(crate) mod tests {
                     &profiles,
                 )
             };
-            if mainnet
-                && enabled
+            if enabled
                 && !identity_written
-                && stellar_agent_core::build_info::MAINNET_WRITE
+                && (!mainnet || stellar_agent_core::build_info::MAINNET_WRITE)
             {
                 let error = server
                     .err()
@@ -3549,13 +3622,57 @@ pub(crate) mod tests {
                 enabled.then_some("operator")
             );
             assert_eq!(
-                server.mainnet_context.is_some(),
-                mainnet && enabled && stellar_agent_core::build_info::MAINNET_WRITE
+                server.write_context.is_some(),
+                enabled && (!mainnet || stellar_agent_core::build_info::MAINNET_WRITE)
             );
-            if server.mainnet_context.is_none() {
+            if !mainnet && enabled {
+                let standard = stellar_agent_core::profile::ProtectionRequirements::derive(
+                    profile.chain_id,
+                    None,
+                )
+                .unwrap();
+                assert!(!server.settlement_allowed_for(standard).unwrap());
+                let guard = server.write_evidence().unwrap();
+                server.compare_startup(&guard).unwrap();
+                server.mainnet_enrolled_signer(&guard).unwrap();
+                assert!(server.secondary_override(Some(&profile.rpc_url)).is_err());
+                keyring_core::Entry::new(&nonce.service, &nonce.account)
+                    .unwrap()
+                    .set_password("changed")
+                    .unwrap();
+                assert!(server.compare_startup(&guard).is_err());
+                keyring_core::Entry::new(&nonce.service, &nonce.account)
+                    .unwrap()
+                    .set_password("installation-nonce")
+                    .unwrap();
+                let mut overlay = profile.clone();
+                overlay.secondary_rpc_url = Some("https://override.example.invalid".into());
+                assert!(
+                    WalletServer::new_with_selection(overlay, ProfileNameSource::Flag, &profiles)
+                        .is_err()
+                );
+                install(&body.replace("sequence = 7", "sequence = 8"));
+                let next = WalletServer::new_with_selection(
+                    profile.clone(),
+                    ProfileNameSource::Flag,
+                    &profiles,
+                )
+                .unwrap();
+                let mut mixed = next.write_evidence().unwrap();
+                mixed.policy = guard.policy;
+                assert!(server.compare_startup(&mixed).is_err());
+                mixed.policy = next.verified_policy.as_deref().unwrap();
+                mixed.enablement = guard.enablement;
+                assert!(server.compare_startup(&mixed).is_err());
+                if count_rpc {
+                    // Exercise the loaded latch alone on the transport run that counts connections.
+                    std::fs::remove_file(profiles.join("operator.toml")).unwrap();
+                }
+            }
+            if server.write_context.is_none() {
                 reads.store(0, std::sync::atomic::Ordering::SeqCst);
-                assert_eq!(server.settlement_allowed().unwrap(), !mainnet);
-                assert_target_settlement(&server, mainnet);
+                assert!(!server.settlement_allowed().unwrap());
+                assert_target_settlement(&server, true);
                 assert!(server.current_mainnet_policy().is_none());
                 assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
             }

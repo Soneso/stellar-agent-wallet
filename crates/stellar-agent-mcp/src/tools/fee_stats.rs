@@ -288,7 +288,7 @@ mod tests {
         );
         if stellar_agent_core::build_info::MAINNET_WRITE {
             let context = context.unwrap();
-            server.mainnet_context = Some(Arc::new(context));
+            server.write_context = Some(Arc::new(crate::server::WriteContext::Mainnet(context)));
             // A stale public view cannot replace the checked profile's admission endpoints.
             Arc::make_mut(&mut server.profile).rpc_url = "https://stale.example/rpc".into();
             let active_res = server

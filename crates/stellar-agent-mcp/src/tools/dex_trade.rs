@@ -110,7 +110,8 @@ pub struct DexTradeArgs {
     /// When absent, defaults to `now + 300s`. The deadline is bounded.
     #[serde(default)]
     pub deadline: Option<u64>,
-    /// On testnet, overrides the profile secondary endpoint; absence uses that endpoint.
+    /// On standard testnet, this overrides the profile secondary endpoint.
+    /// If omitted, the tool uses the profile endpoint.
     /// Mainnet refuses an input value, including an equal value.
     /// URL credentials are refused.
     #[serde(default)]

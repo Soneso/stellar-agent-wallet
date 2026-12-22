@@ -304,8 +304,7 @@ impl WalletServer {
             };
             #[cfg(feature = "mainnet-write")]
             return self.mainnet_x402_payment(args, guard).await;
-            // Without mainnet writes the server holds no write context, so no
-            // admission succeeds and the guard is never present here.
+            // A build without mainnet writes cannot admit a mainnet call.
             #[cfg(not(feature = "mainnet-write"))]
             {
                 let _ = (args, guard);
@@ -4529,7 +4528,7 @@ mod tests {
         assert_eq!(
             message,
             if stellar_agent_core::build_info::MAINNET_WRITE {
-                "network.mainnet_write_forbidden: mainnet writes require the V1 policy engine"
+                "network.mainnet_write_forbidden: protected writes require the V1 policy engine"
             } else {
                 "this mainnet write is structurally refused"
             }

@@ -249,7 +249,7 @@ impl WalletServer {
             Ok(view) => view,
             Err(error) => return Ok(crate::tools::common::endpoint_refusal_result(&error)),
         };
-        let thresholds = self.mainnet_thresholds(guard.context);
+        let thresholds = self.mainnet_thresholds(guard.context.profile());
         let rebuild_request = stellar_agent_network::operation_entry::CanonicalRebuildRequest {
             policy: guard.policy,
             client,

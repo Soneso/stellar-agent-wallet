@@ -167,7 +167,9 @@ Without a matching marker, a rejected entry above that floor returns JSON-RPC er
 Testnet payment, account-creation and trustline commits, including SEP-43 sign-and-submit, read only the floor, after the rejection, consumption and subject checks. An unreadable or malformed record refuses them with `policy.approval_required`.
 Receipt-backed classic commits and SEP-43 sign-and-submit use receipts.
 Classic MCP commits decode arguments, check addresses, probe the endpoint and apply policy before checking consumption.
-On testnet, `Allow` ignores a stray proof when the call needs no approval.
+On standard testnet under `Allow`, classic commits ignore ordinary proofs.
+They refuse a nonce from a protected approval or one whose history they cannot read.
+Under the same policy, x402 and SEP-43 tools ignore any proof without spending it.
 Expired tombstones without that evidence use `policy.approval_required`.
 On mainnet a repeated proof of a completed payment
 answers `policy.approval_required`; only a submission receipt or a proof of
@@ -618,9 +620,10 @@ slot binds the tag to the exact transaction envelope that will be signed. The
 `process_uid` (numeric OS uid on Unix) gives cross-account-on-host non-replay: a
 tag minted by one local user cannot be replayed by another.
 
-Off mainnet, the MCP commit-path verifier recomputes the tag and compares it in
-constant time. On mainnet it verifies the proof against the approval's durable
-record. A live rejection returns `policy.approval_rejected`. A live consumed
+For an ordinary approval, the MCP server recomputes the tag and compares it in constant time.
+For a protected approval, it checks the proof against the durable record.
+Switching to standard testnet cannot turn a protected approval into an ordinary one.
+A live rejection returns `policy.approval_rejected`. A live consumed
 testnet approval, an approval held by a submission receipt, or a mainnet proof
 of another operation returns `policy.approval_consumed`. A repeated mainnet
 proof of a completed payment returns `policy.approval_required`. Off mainnet, an

@@ -2469,8 +2469,9 @@ Selected protected profiles with a verified table verify installation bindings
 in both builds. Stored, supplied and verified protection requirements must agree.
 The verifier validates stored protection/version identity and consumed oracle records
 before nonce access. It checks no secondary RPC configuration and grants no signing capability.
-MCP creates a mainnet write context only with the build capability, actual
-mainnet chain, and verified enablement. Signer-binding checks accompany that context.
+The MCP server builds a checked write context and verifies the enrolled signer
+for enabled protected testnet profiles in both builds. It does the same for
+enabled mainnet profiles when the build includes `mainnet-write`.
 Protected testnet V1 initialization authors an actual-chain unsigned draft.
 Enrollment and installation enablement work in both builds; runtime writes remain latched.
 
@@ -3876,10 +3877,10 @@ Trustline floor reads include the requested trustline for reserve accounting.
 The CLI helpers `classic_floor_source_requesting` and `mainnet_floor_source_requesting` call `read_floor_source`.
 Their non-requesting wrappers delegate to them; each evaluation instant follows its read.
 MCP pay, claim, create-account, and trustline preparations and commits use observed floor facts too.
-Off mainnet, direct commits select floors from their own rule; a prepare-only floor adds no floor readiness, account, or history read.
+On standard profiles, direct commits select floors from their own rule. A floor on the preparation rule alone adds no floor readiness, account or history read.
 Toolset payment preparation and commit also select the outer invocation descriptor and forward the selected source view to the strict outer evaluation on every chain.
-On Testnet that strict evaluation applies the outer floor and reserve that the carried provisional outer outcome deferred.
-Mainnet commits consider both rules, and the classic resolver reads and evaluates the source again before minting. Both mainnet x402 preparations read the enrolled payer before `dispatch_preparation` through `x402_payer_view`: a floor rule reads `FloorSource`, and a rule with `minimum_reserve` alone reads a bounded plain view. The x402 intent resolver reads `FloorSource` for the payer. `refuse_uncovered_floor` refuses a permitting strict decision whose deciding rule carries a floor with `account.unread` unless its view carries an observation and a projected reservation sum, which only a `FloorSource` on a marked file supplies. Classic resolution binds the routed first-rule floor and, for a restricted MCP payment, the outer first-rule floor into one `CheckedFloor`.
+On standard profiles that strict evaluation applies the outer floor and reserve that the carried provisional outer outcome deferred.
+On protected profiles, direct commits consider both rules. On mainnet, the classic resolver reads and evaluates the source again before minting. Both mainnet x402 preparations read the enrolled payer before `dispatch_preparation` through `x402_payer_view`: a floor rule reads `FloorSource`, and a rule with `minimum_reserve` alone reads a bounded plain view. The x402 intent resolver reads `FloorSource` for the payer. `refuse_uncovered_floor` refuses a permitting strict decision whose deciding rule carries a floor with `account.unread` unless its view carries an observation and a projected reservation sum, which only a `FloorSource` on a marked file supplies. Classic resolution binds the routed first-rule floor and, for a restricted MCP payment, the outer first-rule floor into one `CheckedFloor`.
 Both x402 intent consumers retain singleton first-rule binding.
 The proof repeats the projection on the locked image with the request's amounts. The action refuses `account.floor_refused` when exposure committed after the read takes the balance below the floor.
 
