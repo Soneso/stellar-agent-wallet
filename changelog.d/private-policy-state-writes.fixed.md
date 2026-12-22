@@ -1,0 +1,1 @@
+- Publish policy window state with mode `0600` on Unix when a readable temporary file is left from an earlier write; a write fails if the mode cannot be set. Thanks to @ifaizk5.

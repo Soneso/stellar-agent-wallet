@@ -14533,6 +14533,45 @@ mod tests {
         );
     }
 
+    /// A state write publishes mode `0600` whether or not a readable temporary
+    /// file is left at the path it writes through.
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn preexisting_readable_temporary_file_never_publishes_readable_state() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().unwrap();
+        let dir = TempDir::new().unwrap();
+        let profile = test_profile(dir.path(), "default");
+        let path = dir.path().join("default.window");
+        let tmp = dir.path().join("default.window.tmp");
+        let store = PersistedWindowStore::at_path(path.clone());
+        let k = key("default", "native", 86_400);
+        let now = now_ms().unwrap();
+
+        for (leftover, expected_sum) in [(false, 1), (true, 2)] {
+            if leftover {
+                fs::write(&tmp, b"leftover").unwrap();
+                fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).unwrap();
+            } else {
+                assert!(!tmp.exists());
+            }
+            store
+                .record_and_persist(&profile, &[entry(k.clone(), now, 1)])
+                .unwrap();
+
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "leftover: {leftover}; got {mode:o}");
+            let memory = PolicyStateStore::new();
+            store.load_into("default", &profile, &memory).unwrap();
+            assert_eq!(memory.query_window(&k, now).unwrap().0, expected_sum);
+        }
+    }
+
     // ── owner key refusals ───────────────────────────────────────────────
 
     const OWNER_KEY: [u8; 32] = [0x6a; 32];
