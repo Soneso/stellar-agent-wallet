@@ -27,19 +27,25 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 use serial_test::serial;
+use sha2::{Digest as _, Sha256};
+use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore, SubmissionReceipt};
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_mcp::server::{StellarTransactionStatusArgs, WalletServer};
 use stellar_agent_test_support::StellarAgentHomeGuard;
 use stellar_agent_test_support::keyring_mock::DefaultStoreGuard;
 use stellar_agent_test_support::signed_envelope::{
-    TESTNET_PASSPHRASE, get_network_result, send_transaction_hash_hex,
+    TESTNET_PASSPHRASE, get_network_result, send_transaction_hash_hex, transaction_hash_hex,
 };
-use stellar_agent_test_support::xdr_fixtures::{account_entry_xdr, account_ledger_key_xdr};
+use stellar_agent_test_support::xdr_fixtures::{
+    account_entry_xdr, account_ledger_key_xdr, data_ledger_key_xdr, trustline_ledger_key_xdr,
+};
 use stellar_xdr::{
-    AccountId, HostFunction, Limits, OperationBody, PublicKey, ReadXdr as _, ScAddress, ScVal,
-    SorobanAddressCredentials, SorobanAuthorizationEntry, SorobanAuthorizedFunction,
-    SorobanAuthorizedInvocation, SorobanCredentials, TransactionEnvelope, Uint256, VecM,
-    WriteXdr as _,
+    AccountId, AlphaNum4, Asset, AssetCode4, ChangeTrustAsset, ChangeTrustOp,
+    ClaimClaimableBalanceOp, ClaimableBalanceId, CreateAccountOp, Hash, HostFunction, Limits,
+    Memo as XdrMemo, MuxedAccount, OperationBody, PaymentOp, Preconditions, PublicKey,
+    ReadXdr as _, ScAddress, ScVal, SorobanAddressCredentials, SorobanAuthorizationEntry,
+    SorobanAuthorizedFunction, SorobanAuthorizedInvocation, SorobanCredentials,
+    TransactionEnvelope, Uint256, VecM, WriteXdr as _,
 };
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -183,12 +189,16 @@ fn owner() -> Keypair {
     Keypair::from_seed(OWNER_SEED)
 }
 
-fn account_id(g: &str) -> AccountId {
-    AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+fn key_bytes(g: &str) -> Uint256 {
+    Uint256(
         stellar_strkey::ed25519::PublicKey::from_string(g)
             .unwrap()
             .0,
-    )))
+    )
+}
+
+fn account_id(g: &str) -> AccountId {
+    AccountId(PublicKey::PublicKeyTypeEd25519(key_bytes(g)))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -557,45 +567,16 @@ fn result_json(result: &impl serde::Serialize) -> Value {
     serde_json::from_str(wire["content"][0]["text"].as_str().unwrap()).unwrap()
 }
 
-/// Calls the MCP preparation tool `tool` on `server` with `args` and, with
-/// its prepared envelope, the tool's commit handler; returns both envelopes.
-/// A refused preparation reaches no commit handler, and its commit envelope
-/// is `null`.
-async fn prepare_and_commit(server: &WalletServer, tool: &str, args: Value) -> (Value, Value) {
-    fn from<T: serde::de::DeserializeOwned>(value: &Value) -> T {
-        serde_json::from_value(value.clone()).unwrap()
-    }
-    let prepared = result_json(
-        &match tool {
-            "stellar_pay" => server.call_stellar_pay(from(&args)).await,
-            "stellar_create_account" => server.call_stellar_create_account(from(&args)).await,
-            "stellar_claim" => server.call_stellar_claim(from(&args)).await,
-            "stellar_trustline" => server.call_stellar_trustline(from(&args)).await,
-            other => panic!("{other} has no commit handler"),
-        }
-        .unwrap(),
-    );
-    if prepared["ok"] != true {
-        return (prepared, Value::Null);
-    }
-    let mut commit = args;
-    for field in ["nonce", "expires_at_unix_ms", "envelope_xdr"] {
-        commit[field] = prepared["data"][field].clone();
-    }
-    let committed = result_json(
-        &match tool {
-            "stellar_pay" => server.call_stellar_pay_commit(from(&commit)).await,
-            "stellar_create_account" => {
-                server
-                    .call_stellar_create_account_commit(from(&commit))
-                    .await
-            }
-            "stellar_claim" => server.call_stellar_claim_commit(from(&commit)).await,
-            _ => server.call_stellar_trustline_commit(from(&commit)).await,
-        }
-        .unwrap(),
-    );
-    (prepared, committed)
+/// Prepares the classic MCP `tool` on `server` with `args` and commits the
+/// prepared envelope; returns the commit envelope. A refused preparation
+/// reaches no commit handler and comes back as the error.
+async fn prepare_and_commit(
+    server: &WalletServer,
+    tool: &str,
+    args: Value,
+) -> Result<Value, Value> {
+    let commit = prepare_commit_args(server, tool, args).await?;
+    Ok(commit_prepared(server, tool, commit).await)
 }
 
 /// The preparation arguments of a classic MCP row.
@@ -631,10 +612,9 @@ fn preparation_tool(row: Row) -> &'static str {
 
 /// Prepares and commits a classic MCP row and returns the commit envelope.
 async fn mcp_commit(server: &WalletServer, row: Row, source: &str) -> Value {
-    let (prepared, committed) =
-        prepare_and_commit(server, preparation_tool(row), prepare_args(row, source)).await;
-    assert_eq!(prepared["ok"], true, "{}: {prepared}", row.id());
-    committed
+    prepare_and_commit(server, preparation_tool(row), prepare_args(row, source))
+        .await
+        .unwrap_or_else(|refused| panic!("{}: {refused}", row.id()))
 }
 
 /// Calls an x402 MCP row and returns its envelope.
@@ -695,7 +675,15 @@ fn cli_args(row: Row, source: &str) -> Vec<String> {
             "--secret-env",
             SIGNER_ENV,
         ],
-        Row::CliTrustline => vec!["trustline", "--from", source, "--asset", &issued],
+        Row::CliTrustline => vec![
+            "trustline",
+            "--from",
+            source,
+            "--asset",
+            &issued,
+            "--limit-stroops",
+            "1000000000",
+        ],
         Row::CliAccountsCreate => vec![
             "accounts",
             "create",
@@ -715,6 +703,84 @@ fn cli_args(row: Row, source: &str) -> Vec<String> {
         .collect()
 }
 
+async fn rpc_requests(rpc: &MockServer) -> Vec<Value> {
+    rpc.received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect()
+}
+
+fn sent_envelope(requests: &[Value]) -> &str {
+    requests
+        .iter()
+        .find(|request| request["method"] == "sendTransaction")
+        .and_then(|request| request["params"]["transaction"].as_str())
+        .unwrap()
+}
+
+/// The hash that names an envelope in receipts and audit rows: SHA-256 over
+/// its base64 text.
+fn envelope_hash(envelope_xdr: &str) -> String {
+    stellar_agent_core::hex::encode(&Sha256::digest(envelope_xdr.as_bytes()))
+}
+
+/// The methods of `requests`, in order, each ledger read with the entries it
+/// asks for. Consecutive `getTransaction` polls count once, and so do
+/// consecutive `getLedgers` reads.
+fn request_log(requests: &[Value]) -> Vec<String> {
+    let signer = signer();
+    let signer = signer.public();
+    let names = [
+        ("source", account_ledger_key_xdr(signer)),
+        ("destination", account_ledger_key_xdr(DESTINATION)),
+        (
+            "destination memo_required",
+            data_ledger_key_xdr(DESTINATION, "config.memo_required"),
+        ),
+        ("new account", account_ledger_key_xdr(NEW_ACCOUNT)),
+        ("issuer", account_ledger_key_xdr(USDC_ISSUER)),
+        ("balance", claimable_entry(signer).0),
+        (
+            "trustline",
+            trustline_ledger_key_xdr(signer, "USDC", USDC_ISSUER),
+        ),
+    ];
+    let mut log: Vec<String> = requests
+        .iter()
+        .map(|request| {
+            let method = request["method"].as_str().unwrap();
+            if method != "getLedgerEntries" {
+                return method.to_owned();
+            }
+            let keys: Vec<&str> = request["params"]["keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|key| {
+                    let key = key.as_str().unwrap();
+                    names
+                        .iter()
+                        .find(|(_, known)| known == key)
+                        .map_or(key, |(name, _)| name)
+                })
+                .collect();
+            format!("{method}: {}", keys.join(", "))
+        })
+        .collect();
+    log.dedup_by(|next, last| next == last && (last == "getTransaction" || last == "getLedgers"));
+    log
+}
+
+fn receipt(home: &RowHome, envelope_xdr: &str) -> SubmissionReceipt {
+    ReceiptStore::open_at(&home.home.path().join("receipts"), &home.name)
+        .unwrap()
+        .get(&envelope_hash(envelope_xdr))
+        .unwrap()
+        .unwrap()
+}
+
 /// Sends one classic row's call through the home's endpoint and returns its
 /// envelope: the commit tool's for an MCP row, the verb's for a CLI row.
 async fn send_classic(home: &RowHome, row: Row) -> Value {
@@ -727,6 +793,224 @@ async fn send_classic(home: &RowHome, row: Row) -> Value {
         let _in_process = home.enter();
         let server = home.server();
         mcp_commit(&server, row, &source).await
+    }
+}
+
+/// What a classic row's applied call sends and records.
+struct ExpectedSend {
+    tool: &'static str,
+    operation: OperationBody,
+    legs: Value,
+    requests: &'static [&'static str],
+}
+
+fn expected_send(row: Row) -> ExpectedSend {
+    match row {
+        Row::CliPay => ExpectedSend {
+            tool: "stellar_pay",
+            operation: OperationBody::Payment(PaymentOp {
+                destination: MuxedAccount::Ed25519(key_bytes(DESTINATION)),
+                asset: Asset::Native,
+                amount: 10_000_000,
+            }),
+            legs: json!([{
+                "action": "payment", "amount": "10000000", "asset": "native",
+                "destination_redacted": "GA5ZS...4KZVN",
+                "destination_sha256":
+                    "21a69b39409ada7a918f60199db819ed7a2c4f11f049c48dca37e3db2688adad",
+            }]),
+            requests: &[
+                "getNetwork",
+                "getHealth",
+                "getLedgers",
+                "getLedgerEntries: source",
+                "getLedgerEntries: destination memo_required",
+                "getLedgerEntries: destination",
+                "getNetwork",
+                "getLedgerEntries: source",
+                "sendTransaction",
+                "getTransaction",
+            ],
+        },
+        Row::CliClaim => ExpectedSend {
+            tool: "stellar_claim",
+            operation: OperationBody::ClaimClaimableBalance(ClaimClaimableBalanceOp {
+                balance_id: ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash([0xab; 32])),
+            }),
+            legs: json!([{"action": "claim"}]),
+            requests: &[
+                "getNetwork",
+                "getHealth",
+                "getLedgers",
+                "getLedgerEntries: balance",
+                "getLedgerEntries: source",
+                "getNetwork",
+                "getLedgerEntries: source",
+                "sendTransaction",
+                "getTransaction",
+            ],
+        },
+        Row::CliTrustline => ExpectedSend {
+            tool: "stellar_trustline",
+            operation: OperationBody::ChangeTrust(ChangeTrustOp {
+                line: ChangeTrustAsset::CreditAlphanum4(AlphaNum4 {
+                    asset_code: AssetCode4(*b"USDC"),
+                    issuer: account_id(USDC_ISSUER),
+                }),
+                limit: 1_000_000_000,
+            }),
+            legs: json!([{
+                "action": "trustline",
+                "asset": "USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
+            }]),
+            requests: &[
+                "getNetwork",
+                "getHealth",
+                "getLedgers",
+                "getLedgerEntries: issuer",
+                "getLedgerEntries: source, trustline",
+                "getNetwork",
+                "getLedgerEntries: source",
+                "sendTransaction",
+                "getTransaction",
+            ],
+        },
+        Row::CliAccountsCreate => ExpectedSend {
+            tool: "stellar_create_account",
+            operation: OperationBody::CreateAccount(CreateAccountOp {
+                destination: account_id(NEW_ACCOUNT),
+                starting_balance: 20_000_000,
+            }),
+            legs: json!([{
+                "action": "account_creation", "amount": "20000000", "asset": "native",
+                "destination_redacted": "GBPXX...MWIVL",
+            }]),
+            requests: &[
+                "getNetwork",
+                "getHealth",
+                "getLedgers",
+                "getLedgerEntries: source",
+                "getNetwork",
+                "getLedgerEntries: source",
+                "sendTransaction",
+                "getTransaction",
+            ],
+        },
+        Row::McpPayCommit => ExpectedSend {
+            tool: "stellar_pay_commit",
+            operation: OperationBody::Payment(PaymentOp {
+                destination: MuxedAccount::Ed25519(key_bytes(DESTINATION)),
+                asset: Asset::Native,
+                amount: 10_000_000,
+            }),
+            legs: json!([{
+                "action": "payment", "amount": "10000000", "asset": "native",
+                "destination_redacted": "GA5ZS...4KZVN",
+                "destination_sha256":
+                    "21a69b39409ada7a918f60199db819ed7a2c4f11f049c48dca37e3db2688adad",
+            }]),
+            requests: &[
+                "getNetwork",
+                "getHealth",
+                "getLedgers",
+                "getLedgerEntries: source",
+                "getLedgerEntries: destination",
+                "getLedgerEntries: destination memo_required",
+                "-- commit",
+                "getNetwork",
+                "getHealth",
+                "getLedgers",
+                "getLedgerEntries: source",
+                "getLedgerEntries: destination",
+                "getLedgerEntries: destination memo_required",
+                "getNetwork",
+                "getLedgerEntries: source",
+                "sendTransaction",
+                "getTransaction",
+            ],
+        },
+        Row::McpClaimCommit => ExpectedSend {
+            tool: "stellar_claim_commit",
+            operation: OperationBody::ClaimClaimableBalance(ClaimClaimableBalanceOp {
+                balance_id: ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash([0xab; 32])),
+            }),
+            legs: json!([{"action": "claim"}]),
+            requests: &[
+                "getNetwork",
+                "getHealth",
+                "getLedgers",
+                "getLedgerEntries: balance",
+                "getLedgerEntries: source",
+                "-- commit",
+                "getNetwork",
+                "getHealth",
+                "getLedgers",
+                "getLedgerEntries: source",
+                "getLedgerEntries: balance",
+                "getNetwork",
+                "getLedgerEntries: source",
+                "sendTransaction",
+                "getTransaction",
+            ],
+        },
+        Row::McpTrustlineCommit => ExpectedSend {
+            tool: "stellar_trustline_commit",
+            operation: OperationBody::ChangeTrust(ChangeTrustOp {
+                line: ChangeTrustAsset::CreditAlphanum4(AlphaNum4 {
+                    asset_code: AssetCode4(*b"USDC"),
+                    issuer: account_id(USDC_ISSUER),
+                }),
+                limit: 1_000_000_000,
+            }),
+            legs: json!([{
+                "action": "trustline",
+                "asset": "USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
+            }]),
+            requests: &[
+                "getNetwork",
+                "getHealth",
+                "getLedgers",
+                "getLedgerEntries: issuer",
+                "getLedgerEntries: source, trustline",
+                "-- commit",
+                "getNetwork",
+                "getHealth",
+                "getLedgers",
+                "getLedgerEntries: source, trustline",
+                "getLedgerEntries: issuer",
+                "getNetwork",
+                "getLedgerEntries: source",
+                "sendTransaction",
+                "getTransaction",
+            ],
+        },
+        Row::McpCreateAccountCommit => ExpectedSend {
+            tool: "stellar_create_account_commit",
+            operation: OperationBody::CreateAccount(CreateAccountOp {
+                destination: account_id(NEW_ACCOUNT),
+                starting_balance: 20_000_000,
+            }),
+            legs: json!([{
+                "action": "account_creation", "amount": "20000000", "asset": "native",
+                "destination_redacted": "GBPXX...MWIVL",
+            }]),
+            requests: &[
+                "getNetwork",
+                "getHealth",
+                "getLedgers",
+                "getLedgerEntries: source",
+                "-- commit",
+                "getNetwork",
+                "getHealth",
+                "getLedgers",
+                "getLedgerEntries: source",
+                "getNetwork",
+                "getLedgerEntries: source",
+                "sendTransaction",
+                "getTransaction",
+            ],
+        },
+        other => panic!("{other:?} sends no classic transaction"),
     }
 }
 
@@ -746,44 +1030,99 @@ async fn legacy_adapters_preserve_surface_contracts() {
         let ledger = ClassicRows::new(Answer::Applied);
         let rpc = ledger.serve().await;
         let home = RowHome::provision(&row.profile("submit-delegate"), &rpc.uri());
-        let result = send_classic(&home, row).await;
+        let source = signer().public().to_owned();
+        let (result, prepared) = if row.is_cli() {
+            (send_classic(&home, row).await, None)
+        } else {
+            let _in_process = home.enter();
+            let server = home.server();
+            let tool = preparation_tool(row);
+            let commit = prepare_commit_args(&server, tool, prepare_args(row, &source))
+                .await
+                .unwrap_or_else(|refused| panic!("{}: {refused}", row.id()));
+            let prepared = rpc_requests(&rpc).await.len();
+            let nonce = commit["nonce"].as_str().unwrap().to_owned();
+            (
+                commit_prepared(&server, tool, commit).await,
+                Some((prepared, nonce)),
+            )
+        };
         assert!(reports(row, Outcome::Applied, &result), "{row:?}: {result}");
         assert_eq!(ledger.sends(), 1, "{row:?}");
-        let requests: Vec<Value> = rpc
-            .received_requests()
-            .await
-            .unwrap()
-            .iter()
-            .map(|request| serde_json::from_slice(&request.body).unwrap())
-            .collect();
-        let send = requests
-            .iter()
-            .find(|request| request["method"] == "sendTransaction")
-            .unwrap();
-        let bytes = send["params"]["transaction"].as_str().unwrap();
-        let hash = send_transaction_hash_hex(send, TESTNET_PASSPHRASE);
+        let requests = rpc_requests(&rpc).await;
+        let envelope_xdr = sent_envelope(&requests);
+        let hash = transaction_hash_hex(envelope_xdr, TESTNET_PASSPHRASE);
         assert!(result.to_string().contains(&hash), "{row:?}: {result}");
-        let polls: Vec<_> = requests
-            .iter()
-            .filter(|request| request["method"] == "getTransaction")
-            .collect();
-        assert!(!polls.is_empty());
         assert!(
-            polls
+            requests
                 .iter()
+                .filter(|request| request["method"] == "getTransaction")
                 .all(|request| request["params"]["hash"] == hash)
         );
-        let envelope_hash = stellar_agent_network::envelope_hash_hex(bytes);
-        let receipts = stellar_agent_core::profile::receipt::ReceiptStore::open_at(
-            &home.home.path().join("receipts"),
-            &home.name,
-        )
-        .unwrap();
-        let receipt = receipts.get(&envelope_hash).unwrap().unwrap();
+
+        let TransactionEnvelope::Tx(envelope) =
+            TransactionEnvelope::from_xdr_base64(envelope_xdr, Limits::none()).unwrap()
+        else {
+            panic!("{row:?}: not a v1 envelope");
+        };
+        let key = key_bytes(&source);
+        assert_eq!(
+            envelope.tx.source_account,
+            MuxedAccount::Ed25519(key.clone()),
+            "{row:?}"
+        );
+        assert_eq!(envelope.tx.fee, 100, "{row:?}");
+        assert_eq!(envelope.tx.seq_num.0, 101, "{row:?}");
+        assert_eq!(envelope.tx.memo, XdrMemo::None, "{row:?}");
+        assert_eq!(envelope.tx.cond, Preconditions::None, "{row:?}");
+        let [signature] = envelope.signatures.as_slice() else {
+            panic!("{row:?}: {:?}", envelope.signatures);
+        };
+        assert_eq!(signature.hint.0, key.0[28..], "{row:?}");
+
+        let expected = expected_send(row);
+        let [operation] = envelope.tx.operations.as_slice() else {
+            panic!("{row:?}: {:?}", envelope.tx.operations);
+        };
+        assert_eq!(operation.source_account, None, "{row:?}");
+        assert_eq!(operation.body, expected.operation, "{row:?}");
+
+        let split = prepared.as_ref().map_or(0, |(count, _)| *count);
+        let mut log = request_log(&requests[..split]);
+        if prepared.is_some() {
+            log.push("-- commit".to_owned());
+        }
+        log.extend(request_log(&requests[split..]));
+        assert_eq!(log, expected.requests, "{row:?}");
+
+        let receipt = receipt(&home, envelope_xdr);
         assert_eq!(receipt.tx_hash, hash);
         assert_eq!(receipt.source, signer().public());
         assert!(receipt.submitted);
         assert_eq!(home.value_rows(), ["value_action_pending"], "{row:?}");
+
+        let audit = &home.home.audit_rows(&home.name, "value_action_pending")[0];
+        assert_eq!(audit["tool"], expected.tool, "{row:?}");
+        assert_eq!(audit["chain_id"], "stellar:testnet", "{row:?}");
+        assert_eq!(audit["policy_decision"], "allow", "{row:?}");
+        assert_eq!(audit["legs"], expected.legs, "{row:?}");
+        assert_eq!(audit["sequence"], 101, "{row:?}");
+        assert_eq!(audit["source_redacted"], "GBVXG...GXSAA", "{row:?}");
+        assert_eq!(
+            audit["transaction_hash_redacted"],
+            format!("{}...{}", &hash[..8], &hash[56..]),
+            "{row:?}"
+        );
+        assert_eq!(
+            audit["envelope_hash"],
+            envelope_hash(envelope_xdr),
+            "{row:?}"
+        );
+        assert_eq!(
+            audit["nonce_id"],
+            json!(prepared.as_ref().map(|(_, nonce)| &nonce[..8])),
+            "{row:?}"
+        );
     }
 }
 
@@ -1052,9 +1391,9 @@ impl Outcome {
     }
 }
 
-/// Runs `row` to `outcome` in a fresh home and returns the call's envelope
-/// and the home.
-async fn reach(row: Row, outcome: Outcome) -> (Value, RowHome) {
+/// Runs `row` to `outcome` in a fresh home and returns the call's envelope,
+/// the home and, for a classic row, the envelope it sent.
+async fn reach(row: Row, outcome: Outcome) -> (Value, RowHome, Option<String>) {
     let profile = row.profile(outcome.name());
     if row.is_classic() {
         let ledger = ClassicRows::new(match outcome {
@@ -1065,9 +1404,10 @@ async fn reach(row: Row, outcome: Outcome) -> (Value, RowHome) {
         });
         let rpc = ledger.serve().await;
         let home = RowHome::provision(&profile, &rpc.uri());
-        let sent = send_classic(&home, row).await;
+        let answered = send_classic(&home, row).await;
+        let sent = sent_envelope(&rpc_requests(&rpc).await).to_owned();
         drop(rpc);
-        (sent, home)
+        (answered, home, Some(sent))
     } else {
         let endpoint = X402Endpoint::new(signer().public(), outcome == Outcome::Withheld);
         let rpc = endpoint.serve().await;
@@ -1077,7 +1417,7 @@ async fn reach(row: Row, outcome: Outcome) -> (Value, RowHome) {
             mcp_x402(&home.server(), row).await
         };
         drop(rpc);
-        (paid, home)
+        (paid, home, None)
     }
 }
 
@@ -1108,11 +1448,47 @@ fn reports(row: Row, outcome: Outcome, envelope: &Value) -> bool {
     }
 }
 
+/// Checks the receipt and the hold `outcome` leaves for the sent envelope
+/// `sent`: an applied transaction has a successful receipt with its ledger
+/// beside an exposure; every other outcome stays pending without a ledger.
+/// One hold names the sent transaction, its source and its sequence.
+fn recorded(home: &RowHome, outcome: Outcome, sent: &str) -> Result<(), String> {
+    let (status, ledger, hold) = match outcome {
+        Outcome::Applied => (ReceiptStatus::Success, Some(1005), "exposure"),
+        Outcome::TimedOut | Outcome::Failed | Outcome::SendRefused => {
+            (ReceiptStatus::Pending, None, "pending")
+        }
+        Outcome::Paid | Outcome::Withheld => panic!("{outcome:?} sends no transaction"),
+    };
+    let hash = transaction_hash_hex(sent, TESTNET_PASSPHRASE);
+    let receipt = receipt(home, sent);
+    let _in_process = home.enter();
+    let held = holds(&home.home, &home.name);
+    let statuses = hold_statuses(&home.name);
+    if receipt.status == status
+        && receipt.ledger == ledger
+        && receipt.submitted
+        && receipt.tx_hash == hash
+        && matches!(held.as_slice(), [hold] if hold.id == envelope_hash(sent)
+            && hold.tx_hash == hash
+            && hold.source == signer().public()
+            && hold.sequence == 101)
+        && statuses == [[hold]]
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "sent {hash}: receipt {receipt:?}, held {held:?} as {statuses:?}"
+        ))
+    }
+}
+
 /// For each value row, every terminal outcome it reaches offline writes one
 /// audit row that records it. A classic call that is applied, times out,
 /// fails on chain or has its send refused leaves exactly one
 /// `value_action_pending` row and no other value row: no answer after the
-/// send writes a further row. A paid x402 payment leaves exactly
+/// send writes a further row. Each also leaves the receipt and the hold that
+/// [`recorded`] checks. A paid x402 payment leaves exactly
 /// one `x402_payment_authorized` row, and a payment withheld after the
 /// transmit gate leaves exactly one `x402_authorization_withheld` row,
 /// paired with the gate's authorization row.
@@ -1122,7 +1498,7 @@ async fn every_terminal_outcome_writes_one_audit_row() {
     let mut failures = Vec::new();
     for &row in OUTCOME_ROWS {
         for &outcome in Outcome::of(row) {
-            let (envelope, home) = reach(row, outcome).await;
+            let (envelope, home, sent) = reach(row, outcome).await;
             if !reports(row, outcome, &envelope) {
                 failures.push(format!(
                     "{} {}: unexpected answer: {envelope}",
@@ -1139,6 +1515,11 @@ async fn every_terminal_outcome_writes_one_audit_row() {
                     outcome.name(),
                     outcome.rows()
                 ));
+            }
+            if let Some(sent) = sent
+                && let Err(failure) = recorded(&home, outcome, &sent)
+            {
+                failures.push(format!("{} {}: {failure}", row.id(), outcome.name()));
             }
         }
     }
@@ -1835,46 +2216,6 @@ impl Rows {
         }
     }
 
-    /// The pending reservations of `profile`'s window store.
-    fn holds(&self, profile: &str) -> Vec<stellar_agent_network::policy_state::SubmissionHold> {
-        self.open_keyring();
-        stellar_agent_network::policy_state::PersistedWindowStore::for_profile(profile)
-            .pending_reservations(&self.home.load_profile(profile))
-            .unwrap()
-    }
-
-    /// The statuses of `profile`'s window records that carry a submission:
-    /// for each submission id, in id order, the status of every record of
-    /// it, in bucket order. The store's own decoder is private to its crate,
-    /// so this reads the JSON body that follows the store's authentication
-    /// tag; the body starts at the first offset whose rest parses as JSON.
-    fn hold_statuses(&self, profile: &str) -> Vec<Vec<String>> {
-        let path =
-            stellar_agent_core::profile::schema::default_policy_window_state_path_for(profile);
-        let bytes = std::fs::read(path).unwrap();
-        let body: Value = (0..bytes.len())
-            .filter(|&at| bytes[at] == b'{')
-            .find_map(|at| serde_json::from_slice(&bytes[at..]).ok())
-            .unwrap();
-        let mut statuses: std::collections::BTreeMap<String, Vec<String>> =
-            std::collections::BTreeMap::new();
-        for record in body["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .flat_map(|bucket| bucket["records"].as_array().unwrap())
-        {
-            let Some(id) = record["id"].as_str().filter(|id| !id.is_empty()) else {
-                continue;
-            };
-            statuses
-                .entry(id.to_owned())
-                .or_default()
-                .push(record["status"].as_str().unwrap().to_owned());
-        }
-        statuses.into_values().collect()
-    }
-
     /// The preparation arguments of the MCP `tool`.
     fn mcp_args(&self, tool: &str) -> Value {
         let source = self.signer.public();
@@ -1892,9 +2233,8 @@ impl Rows {
         }
     }
 
-    /// Prepares `tool` on `server` and commits the prepared envelope through
-    /// the tool's commit handler; returns both results.
-    async fn mcp_commit(&self, server: &WalletServer, tool: &str) -> (Value, Value) {
+    /// [`prepare_and_commit`] of `tool` with the row's arguments.
+    async fn mcp_commit(&self, server: &WalletServer, tool: &str) -> Result<Value, Value> {
         prepare_and_commit(server, tool, self.mcp_args(tool)).await
     }
 
@@ -1950,12 +2290,9 @@ impl Rows {
             Some((_, tool)) => {
                 self.open_keyring();
                 let server = WalletServer::new(self.home.load_profile(profile)).unwrap();
-                let (prepared, committed) = self.mcp_commit(&server, tool).await;
-                if prepared["ok"] == true {
-                    committed
-                } else {
-                    json!({ "preparation_refused": prepared })
-                }
+                self.mcp_commit(&server, tool)
+                    .await
+                    .unwrap_or_else(|refused| json!({ "preparation_refused": refused }))
             }
             None => {
                 let row = CLI_PROOF_ROWS.iter().find(|row| row.id == id).unwrap();
@@ -1963,6 +2300,48 @@ impl Rows {
             }
         }
     }
+}
+
+/// The pending reservations of `profile`'s window store. The caller
+/// installs the home's keyring store.
+fn holds(
+    home: &IsolatedHome,
+    profile: &str,
+) -> Vec<stellar_agent_network::policy_state::SubmissionHold> {
+    stellar_agent_network::policy_state::PersistedWindowStore::for_profile(profile)
+        .pending_reservations(&home.load_profile(profile))
+        .unwrap()
+}
+
+/// The statuses of `profile`'s window records that carry a submission:
+/// for each submission id, in id order, the status of every record of
+/// it, in bucket order. The store's own decoder is private to its crate,
+/// so this reads the JSON body that follows the store's authentication
+/// tag; the body starts at the first offset whose rest parses as JSON.
+fn hold_statuses(profile: &str) -> Vec<Vec<String>> {
+    let path = window_path(profile);
+    let bytes = std::fs::read(path).unwrap();
+    let body: Value = (0..bytes.len())
+        .filter(|&at| bytes[at] == b'{')
+        .find_map(|at| serde_json::from_slice(&bytes[at..]).ok())
+        .unwrap();
+    let mut statuses: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for record in body["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|bucket| bucket["records"].as_array().unwrap())
+    {
+        let Some(id) = record["id"].as_str().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        statuses
+            .entry(id.to_owned())
+            .or_default()
+            .push(record["status"].as_str().unwrap().to_owned());
+    }
+    statuses.into_values().collect()
 }
 
 /// The refusal code of row `id` with its signing key withheld, as a run of
@@ -2083,21 +2462,21 @@ async fn every_commit_row_settles_its_hold_only_on_outcome_evidence() {
         let mcp = MCP_COMMIT_ROWS.iter().find(|(row, _)| *row == id);
         let server = mcp.map(|_| WalletServer::new(rows.home.load_profile(&profile)).unwrap());
         let envelope = match (mcp, &server) {
-            (Some((_, tool)), Some(server)) => {
-                let (prepared, committed) = rows.mcp_commit(server, tool).await;
-                json!({"prepared": prepared, "committed": committed["error"]})
-            }
+            (Some((_, tool)), Some(server)) => match rows.mcp_commit(server, tool).await {
+                Ok(committed) => json!({"committed": committed["error"]}),
+                Err(prepared) => json!({ "prepared": prepared }),
+            },
             _ => {
                 let row = CLI_PROOF_ROWS.iter().find(|row| row.id == id).unwrap();
                 json!({"committed": rows.run(row, &profile, true).envelope["error"]})
             }
         };
         let sent = rows.ledger.sends() - before;
-        let held = rows.holds(&profile);
+        let held = holds(&rows.home, &profile);
         if envelope["committed"]["code"] != "submission.tx_timeout"
             || sent != 1
             || held.len() != 1
-            || rows.hold_statuses(&profile) != one("pending")
+            || hold_statuses(&profile) != one("pending")
         {
             failures.push(format!(
                 "{id}: unconfirmed send: {sent} sent, {} held: {envelope}",
@@ -2107,23 +2486,23 @@ async fn every_commit_row_settles_its_hold_only_on_outcome_evidence() {
         }
         let hash = held[0].tx_hash.clone();
         let kept = rows.reconcile(server.as_ref(), &profile, &hash).await;
-        let after_absence = rows.hold_statuses(&profile);
+        let after_absence = hold_statuses(&profile);
         rows.failed.store(true, Ordering::SeqCst);
         let failed = rows.reconcile(server.as_ref(), &profile, &hash).await;
         rows.failed.store(false, Ordering::SeqCst);
-        let after_failure = rows.hold_statuses(&profile);
+        let after_failure = hold_statuses(&profile);
         rows.consumed.store(true, Ordering::SeqCst);
         let consumed = rows.reconcile(server.as_ref(), &profile, &hash).await;
         rows.consumed.store(false, Ordering::SeqCst);
-        let after_consumed = rows.hold_statuses(&profile);
+        let after_consumed = hold_statuses(&profile);
         rows.confirmed.store(true, Ordering::SeqCst);
         let confirmed = rows.reconcile(server.as_ref(), &profile, &hash).await;
-        let after_success = rows.hold_statuses(&profile);
+        let after_success = hold_statuses(&profile);
         if after_absence != one("pending")
             || after_failure != one("pending")
             || after_consumed != one("pending")
             || after_success != one("exposure")
-            || rows.holds(&profile).len() != 1
+            || holds(&rows.home, &profile).len() != 1
             || rows.ledger.sends() - before != 1
         {
             failures.push(format!(
@@ -2379,13 +2758,9 @@ fn bucket_rows(path: &std::path::Path) -> std::collections::BTreeMap<String, usi
         .collect()
 }
 
-/// The refusal code of a call's envelope, or of the preparation that
-/// refused in its place.
+/// The refusal code of a call's envelope.
 fn refusal_code(envelope: &Value) -> &str {
-    envelope["error"]["code"]
-        .as_str()
-        .or_else(|| envelope["preparation_refused"]["error"]["code"].as_str())
-        .unwrap_or("")
+    envelope["error"]["code"].as_str().unwrap_or("")
 }
 
 /// Checks the window of a row after its first call was sent and after its
@@ -2433,7 +2808,7 @@ async fn prepare_commit_args(
         .unwrap(),
     );
     if prepared["ok"] != true {
-        return Err(json!({ "preparation_refused": prepared }));
+        return Err(prepared);
     }
     let mut commit = args;
     for field in ["nonce", "expires_at_unix_ms", "envelope_xdr"] {
@@ -2506,8 +2881,8 @@ async fn classic_accounting_case(rows: &Rows, row: Row, input: AccountingInput) 
                     return finish(rows, id, input, before, &first, &second, &sent, &profile);
                 }
                 (first, second) => (
-                    first.unwrap_or_else(|refused| refused),
-                    second.unwrap_or_else(|refused| refused),
+                    first.unwrap_or_else(std::convert::identity),
+                    second.unwrap_or_else(std::convert::identity),
                 ),
             }
         }
