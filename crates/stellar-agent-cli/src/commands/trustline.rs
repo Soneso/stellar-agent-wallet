@@ -53,7 +53,7 @@
 //! passkey ceremony, which records consent from an approval credential in the
 //! signed policy. The signed fee cap applies
 //! before the audit pre-flight and the clawback gate, and the keyring seed is
-//! read only after the authorization is minted.
+//! read only after the wallet claims the authorization.
 //!
 //! # Policy engine
 //!

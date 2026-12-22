@@ -1383,9 +1383,8 @@ impl Signer for LedgerDouble {
 /// agent key until the guard drops, and returns the guard with the double's
 /// call record.
 ///
-/// `construct` runs when the signer is constructed and refuses the
-/// construction with its error; `before_sign` runs inside every transaction
-/// signing call.
+/// `construct` runs when signing opens the Ledger, and its error refuses the
+/// opening; `before_sign` runs inside every transaction signing call.
 pub(crate) fn install_ledger_double(
     construct: impl Fn() -> Result<(), WalletError> + 'static,
     before_sign: impl Fn() -> Result<(), WalletError> + Send + Sync + 'static,

@@ -340,14 +340,17 @@ impl HardwareSigningKey {
 impl Signer for HardwareSigningKey {
     /// Signs a SEP-23 transaction payload on the Ledger device.
     ///
+    /// Authorized signing claims authority before key access.
+    ///
     /// # Errors
     ///
     /// The errors of the device's hash-signing command: user refusal, device
     /// not found, wrong app, timeout, blind signing disabled, or an
-    /// unexpected response. A mainnet binding to another key, or an
-    /// authorization that is not valid after the device returns its key,
-    /// returns `network.mainnet_authorization_refused`.
+    /// unexpected response. A binding to another key, or an authorization
+    /// outside its validity interval before device access or again immediately
+    /// before signing, returns `network.mainnet_authorization_refused`.
     async fn sign_tx_payload(&self, payload: &TxSigningPayload) -> Result<[u8; 64], WalletError> {
+        payload.check_authorization_interval()?;
         payload.check_authorized_signer(self).await?;
         payload.check_authorization_interval()?;
         self.sign_hash(payload.as_bytes(), "transaction").await
@@ -370,13 +373,15 @@ impl Signer for HardwareSigningKey {
     ///
     /// # Errors
     ///
-    /// Same variants as [`HardwareSigningKey::sign_tx_payload`], plus
-    /// `network.mainnet_authorization_refused` for a binding to another key.
+    /// Same variants as [`HardwareSigningKey::sign_tx_payload`], with the same
+    /// interval checks before device access and again immediately before signing.
     async fn sign_soroban_address_auth_payload(
         &self,
         payload: &SorobanAuthPayload,
     ) -> Result<[u8; 64], WalletError> {
+        payload.check_authorization_interval()?;
         payload.check_authorized_signer(self).await?;
+        payload.check_authorization_interval()?;
         self.sign_hash(payload.as_bytes(), "soroban-auth-payload")
             .await
     }
@@ -1142,54 +1147,66 @@ mod tests {
         }
     }
 
-    /// The device signs an authorized transaction payload only while its
-    /// authorization is valid on the trusted clock after the device returned
-    /// its key. A clock that leaves the interval during that exchange sends
-    /// no signing command.
+    /// Both payload kinds check the interval before and after the key exchange.
+    /// An invalid initial time sends no command; expiry during access sends no signature command.
     #[tokio::test]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn transaction_signing_rechecks_the_authorization_after_the_key_exchange() {
         let own_key = [7; 32];
         let payload = TxSigningPayload::bound_between_for_test([0x3c; 32], own_key, 1_000, 2_000);
+        let soroban = SorobanAuthPayload::bound_between_for_test([0x3c; 32], own_key, 1_000, 2_000);
         let clock = Arc::new(crate::clock::set_now_ms_for_test(1_500));
-        for (answered_at_ms, refusal) in [
-            (999, Some("not_yet_valid")),
-            (2_000, Some("expired")),
-            (1_999, None),
-        ] {
-            let mut mock = MockExchange::empty();
-            for mut answer in [own_key.to_vec(), vec![0x5a; 64]] {
-                answer.extend_from_slice(&[0x90, 0x00]);
-                mock.answers.lock().unwrap().push_back(answer);
-            }
-            let device_clock = Arc::clone(&clock);
-            mock.on_exchange = Some(Box::new(move || device_clock.set(answered_at_ms)));
-            let commands = Arc::clone(&mock.commands);
-            let key = key_with_mock(mock);
-            let (warnings, _guard) =
-                stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent_network"));
-            let result = key.sign_tx_payload(&payload).await;
-            let sign_commands = commands
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|command| command.ins == 0x08)
-                .count();
-            if let Some(label) = refusal {
-                assert_eq!(
-                    result.err().map(|error| error.code()),
-                    Some("network.mainnet_authorization_refused"),
-                    "answered at {answered_at_ms}"
-                );
-                assert_eq!(
-                    crate::signing::test_doubles::refused_preconditions(&warnings),
-                    [label]
-                );
-                assert_eq!(sign_commands, 0, "answered at {answered_at_ms}");
-            } else {
-                assert_eq!(result.unwrap(), [0x5a; 64]);
-                assert_eq!(sign_commands, 1);
+        for is_soroban in [false, true] {
+            for (initial_ms, answered_at_ms, refusal) in [
+                (999, 1_500, Some("not_yet_valid")),
+                (2_000, 1_500, Some("expired")),
+                (1_500, 999, Some("not_yet_valid")),
+                (1_500, 2_000, Some("expired")),
+                (1_500, 1_999, None),
+            ] {
+                clock.set(initial_ms);
+                let mut mock = MockExchange::empty();
+                for mut answer in [own_key.to_vec(), vec![0x5a; 64]] {
+                    answer.extend_from_slice(&[0x90, 0x00]);
+                    mock.answers.lock().unwrap().push_back(answer);
+                }
+                let device_clock = Arc::clone(&clock);
+                mock.on_exchange = Some(Box::new(move || device_clock.set(answered_at_ms)));
+                let commands = Arc::clone(&mock.commands);
+                let key = key_with_mock(mock);
+                let (warnings, _guard) = stellar_agent_test_support::WarningCapture::capture(Some(
+                    "stellar_agent_network",
+                ));
+                let result = if is_soroban {
+                    key.sign_soroban_address_auth_payload(&soroban).await
+                } else {
+                    key.sign_tx_payload(&payload).await
+                };
+                if initial_ms != 1_500 {
+                    assert!(commands.lock().unwrap().is_empty());
+                }
+                let sign_commands = commands
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|command| command.ins == 0x08)
+                    .count();
+                if let Some(label) = refusal {
+                    assert_eq!(
+                        result.err().map(|error| error.code()),
+                        Some("network.mainnet_authorization_refused"),
+                        "answered at {answered_at_ms}"
+                    );
+                    assert_eq!(
+                        crate::signing::test_doubles::refused_preconditions(&warnings),
+                        [label]
+                    );
+                    assert_eq!(sign_commands, 0, "answered at {answered_at_ms}");
+                } else {
+                    assert_eq!(result.unwrap(), [0x5a; 64]);
+                    assert_eq!(sign_commands, 1);
+                }
             }
         }
     }

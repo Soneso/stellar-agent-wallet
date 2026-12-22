@@ -30,7 +30,8 @@ use stellar_xdr::{
     DecoratedSignature, Limits, ReadXdr, Signature, SignatureHint, TransactionEnvelope, WriteXdr,
 };
 
-use crate::mainnet::authorization::MainnetTxSignAuthorization;
+use crate::CheckedChain;
+use crate::mainnet::authorization::{Authorization, MainnetTxSignAuthorization, Transaction};
 use crate::mainnet::digest::approval_subject_classic;
 use crate::mainnet::refusal::{AuthorizedPathError, require};
 use crate::mainnet::{MainnetConsumer, MainnetPrecondition, SignerRole};
@@ -103,7 +104,7 @@ pub async fn attach_signature(
 /// the passphrase, the source account, and the sequence. Only a `Tx` is signed.
 /// The signer's reported public key must be the bound agent signer's; that is the
 /// first call on `signer`. The window store durably claims the authorization
-/// after that key check and before the signing call. A late signature is
+/// before that key check and every signer callback. A late signature is
 /// discarded; a refusal after the claim keeps its spend counted. After signing,
 /// the signature must verify under the transaction's mainnet payload against
 /// that key before it is attached.
@@ -146,12 +147,12 @@ pub async fn attach_signature_authorized(
 
 /// [`attach_signature_authorized`] with the broken precondition kept for the
 /// caller.
-pub(crate) async fn authorized_signature(
+pub(crate) async fn authorized_signature<C: CheckedChain>(
     unsigned_envelope_xdr: &str,
     signer: &dyn Signer,
     network_passphrase: &str,
     consumer: MainnetConsumer,
-    authorization: &MainnetTxSignAuthorization,
+    authorization: &Authorization<C, Transaction>,
 ) -> Result<String, AuthorizedPathError> {
     let envelope = decode_envelope(unsigned_envelope_xdr)?;
     // A transaction authorization covers a transaction envelope; a fee bump
@@ -174,9 +175,9 @@ pub(crate) async fn authorized_signature(
     let (source, sequence) = replay_identity(&envelope)?;
     authorization.check_source_sequence(&source, sequence)?;
 
+    authorization.claim()?;
     let public_key = signer.public_key().await?;
     authorization.check_signer(&public_key.0, SignerRole::AgentSigner)?;
-    authorization.claim()?;
     #[cfg(feature = "test-hooks")]
     record_sign_request_for_test();
     let sig_bytes = signer.sign_tx_payload(&payload).await?;
@@ -1190,7 +1191,7 @@ mod tests {
                 .await,
                 P::NotOpen
             );
-            assert_eq!(signer.sign_calls(), 0);
+            assert_eq!(signer.key_accesses(), 0);
             assert!(
                 attach_signature_authorized(
                     envelope.envelope_xdr(),
@@ -1202,7 +1203,7 @@ mod tests {
                 .await
                 .is_err()
             );
-            assert_eq!(signer.sign_calls(), 0);
+            assert_eq!(signer.key_accesses(), 0);
         }
 
         #[tokio::test]
@@ -1228,6 +1229,7 @@ mod tests {
                 P::StoreUnavailable
             );
             drop(armed);
+            assert_eq!(signer.key_accesses(), 0);
             assert!(f.is_open(auth.id()));
         }
 
@@ -1253,6 +1255,7 @@ mod tests {
                 .await,
                 P::PolicyPinMismatch
             );
+            assert_eq!(signer.key_accesses(), 0);
             assert!(f.is_open(auth.id()));
         }
 
@@ -1370,8 +1373,8 @@ mod tests {
 
         /// The authorization's end reached after the claim and before the key
         /// signs refuses at the signer: the payload carries the authorization's
-        /// interval, the key checks it immediately before signing, and the
-        /// claim keeps its spend counted.
+        /// interval, the signer checks it before it signs, and the claim keeps
+        /// its spend counted.
         #[tokio::test]
         #[serial(mainnet_clock)]
         #[serial]
@@ -1598,11 +1601,26 @@ mod tests {
                 &signer,
                 MAINNET,
                 MainnetConsumer::CliPay,
-                &case.authorization(|_, _| {}),
+                &case.minted_authorization(),
             )
             .await;
             assert_eq!(precondition, P::SignerKeyMismatch);
             assert_eq!(signer.public_key_calls(), 1);
+            assert_eq!(signer.sign_calls(), 0);
+            let f = fixtures::LedgerFixture::new("mismatched-classic", NOW);
+            let (envelope, auth) = ledger_authorization(&f);
+            assert_eq!(
+                refusal(
+                    envelope.envelope_xdr(),
+                    &signer,
+                    MAINNET,
+                    MainnetConsumer::CliPay,
+                    &auth
+                )
+                .await,
+                P::SignerKeyMismatch
+            );
+            f.assert_claimed_holds(auth.id(), 70);
         }
 
         #[tokio::test]

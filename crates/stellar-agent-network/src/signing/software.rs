@@ -61,7 +61,7 @@ enum SeedHome {
 
 #[cfg(test)]
 thread_local! {
-    static KEY_ADDRESSES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static KEY_ADDRESSES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -183,11 +183,11 @@ impl Signer for SoftwareSigningKey {
     /// # Errors
     ///
     /// `network.mainnet_authorization_refused` when the mainnet binding
-    /// names another signer key or its authorization is not valid
-    /// immediately before signing.
+    /// names another signer key or its authorization is outside its validity
+    /// interval before key access.
     async fn sign_tx_payload(&self, payload: &TxSigningPayload) -> Result<[u8; 64], WalletError> {
-        payload.check_authorized_signer(self).await?;
         payload.check_authorization_interval()?;
+        payload.check_authorized_signer(self).await?;
         Ok(self.sign_raw(payload.as_bytes()))
     }
 
@@ -211,11 +211,12 @@ impl Signer for SoftwareSigningKey {
     /// # Errors
     ///
     /// `network.mainnet_authorization_refused` when the mainnet binding
-    /// names another signer key.
+    /// names another signer key or its authorization interval is invalid.
     async fn sign_soroban_address_auth_payload(
         &self,
         payload: &SorobanAuthPayload,
     ) -> Result<[u8; 64], WalletError> {
+        payload.check_authorization_interval()?;
         payload.check_authorized_signer(self).await?;
         Ok(self.sign_raw(payload.as_bytes()))
     }
@@ -350,9 +351,7 @@ mod tests {
         }
     }
 
-    /// A mainnet transaction payload signs only while its authorization is
-    /// valid on the mainnet clock. Outside the interval the key derives its
-    /// public key once for the binding check and never reaches `sign_raw`.
+    /// Authorized payloads outside their interval never access the key.
     #[tokio::test]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
@@ -361,32 +360,44 @@ mod tests {
         let own_key = key.public_key().await.unwrap().0;
         let bytes = [0x3c; 32];
         let payload = TxSigningPayload::bound_between_for_test(bytes, own_key, 1_000, 2_000);
+        let soroban = SorobanAuthPayload::bound_between_for_test(bytes, own_key, 1_000, 2_000);
         let clock = crate::clock::set_now_ms_for_test(1_000);
-        for (now_ms, label) in [(999, "not_yet_valid"), (2_000, "expired")] {
-            clock.set(now_ms);
-            KEY_ADDRESSES.with_borrow_mut(Vec::clear);
-            let (warnings, _guard) =
-                stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent_network"));
-            let code = key.sign_tx_payload(&payload).await.err().map(|e| e.code());
-            assert_eq!(
-                code,
-                Some("network.mainnet_authorization_refused"),
-                "at {now_ms}"
-            );
-            assert_eq!(
-                crate::signing::test_doubles::refused_preconditions(&warnings),
-                [label]
-            );
-            KEY_ADDRESSES.with_borrow(|addresses| assert_eq!(addresses.len(), 1, "at {now_ms}"));
-        }
-        for now_ms in [1_000, 1_999] {
-            clock.set(now_ms);
-            KEY_ADDRESSES.with_borrow_mut(Vec::clear);
-            assert_eq!(
-                key.sign_tx_payload(&payload).await.unwrap(),
-                key.sign_raw(&bytes)
-            );
-            KEY_ADDRESSES.with_borrow(|addresses| assert_eq!(addresses.len(), 3));
+        for is_soroban in [false, true] {
+            for (now_ms, label) in [(999, "not_yet_valid"), (2_000, "expired")] {
+                clock.set(now_ms);
+                KEY_ADDRESSES.with_borrow_mut(Vec::clear);
+                let (warnings, _guard) = stellar_agent_test_support::WarningCapture::capture(Some(
+                    "stellar_agent_network",
+                ));
+                let result = if is_soroban {
+                    key.sign_soroban_address_auth_payload(&soroban).await
+                } else {
+                    key.sign_tx_payload(&payload).await
+                };
+                let code = result.err().map(|e| e.code());
+                assert_eq!(
+                    code,
+                    Some("network.mainnet_authorization_refused"),
+                    "at {now_ms}"
+                );
+                assert_eq!(
+                    crate::signing::test_doubles::refused_preconditions(&warnings),
+                    [label]
+                );
+                KEY_ADDRESSES.with_borrow(|addresses| assert!(addresses.is_empty(), "at {now_ms}"));
+            }
+            for now_ms in [1_000, 1_999] {
+                clock.set(now_ms);
+                KEY_ADDRESSES.with_borrow_mut(Vec::clear);
+                let signature = if is_soroban {
+                    key.sign_soroban_address_auth_payload(&soroban).await
+                } else {
+                    key.sign_tx_payload(&payload).await
+                }
+                .unwrap();
+                assert_eq!(signature, key.sign_raw(&bytes));
+                KEY_ADDRESSES.with_borrow(|addresses| assert_eq!(addresses.len(), 3));
+            }
         }
     }
 

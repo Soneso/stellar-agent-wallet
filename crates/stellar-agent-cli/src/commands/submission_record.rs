@@ -749,19 +749,18 @@ mod tests {
         cli_bind_stores_the_bound("recovery-bound-none", None).await;
     }
 
-    /// A signer that refuses ends the run before the bound read, so the
-    /// oracle receives no request of it.
+    /// The oracle bound read completes before deferred Ledger opening refuses.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]
-    async fn recovery_refused_signer_sends_no_bound_read() {
+    async fn recovery_observation_precedes_deferred_ledger_failure() {
         use crate::commands::pay::tests::mainnet_full as pay;
         use crate::common::mainnet_write_fixture::{Spec, install_ledger_double, pay_rule};
         let fixture = Spec::new("recovery-signer-refused")
             .rules(vec![pay_rule("allow", "")])
             .build()
             .await;
-        let (_ledger, _calls) = install_ledger_double(
+        let (_ledger, calls) = install_ledger_double(
             || {
                 Err(WalletError::WalletState(
                     stellar_agent_core::error::WalletStateError::HardwareNotFound,
@@ -772,12 +771,20 @@ mod tests {
         let mut args = pay::mainnet_args(&fixture);
         args.sign_with_ledger = true;
         let run = pay::run(&fixture, &args).await;
-        assert_ne!(run.code, 0, "{}", run.envelope);
+        assert_eq!(
+            run.envelope["error"]["code"], "wallet_state.hardware_not_found",
+            "{}",
+            run.envelope
+        );
+        assert_eq!(*calls.lock().unwrap(), ["construct"]);
+        assert!(fixture.sent_envelopes().await.is_empty());
         let oracle = fixture.oracle_methods().await;
         assert!(
-            !oracle
-                .iter()
-                .any(|method| method == "getLatestLedger" || method == "getLedgers"),
+            oracle.iter().any(|method| method == "getLatestLedger"),
+            "{oracle:?}"
+        );
+        assert!(
+            oracle.iter().any(|method| method == "getLedgers"),
             "{oracle:?}"
         );
     }

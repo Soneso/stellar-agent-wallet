@@ -37,14 +37,13 @@ pub(crate) fn refused_preconditions(
 #[derive(Clone)]
 pub struct CountingSigner {
     key: Arc<SoftwareSigningKey>,
-    #[cfg(feature = "mainnet-write")]
     key_bytes: [u8; 32],
     corrupt: bool,
-    #[cfg(all(feature = "mainnet-write", any(test, feature = "test-hooks")))]
+    #[cfg(any(test, feature = "test-hooks"))]
     advance_clock: Option<Arc<crate::clock::TestClockGuard>>,
-    #[cfg(all(feature = "mainnet-write", any(test, feature = "test-hooks")))]
+    #[cfg(any(test, feature = "test-hooks"))]
     advance_to: u64,
-    #[cfg(all(feature = "mainnet-write", any(test, feature = "test-hooks")))]
+    #[cfg(any(test, feature = "test-hooks"))]
     advance_before_signing: bool,
     public_keys: Arc<AtomicUsize>,
     signs: Arc<AtomicUsize>,
@@ -55,16 +54,15 @@ impl CountingSigner {
     pub fn new(seed: [u8; 32]) -> Self {
         Self {
             key: Arc::new(SoftwareSigningKey::new_from_bytes(seed)),
-            #[cfg(feature = "mainnet-write")]
             key_bytes: ed25519_dalek::SigningKey::from_bytes(&seed)
                 .verifying_key()
                 .to_bytes(),
             corrupt: false,
-            #[cfg(all(feature = "mainnet-write", any(test, feature = "test-hooks")))]
+            #[cfg(any(test, feature = "test-hooks"))]
             advance_clock: None,
-            #[cfg(all(feature = "mainnet-write", any(test, feature = "test-hooks")))]
+            #[cfg(any(test, feature = "test-hooks"))]
             advance_to: 0,
-            #[cfg(all(feature = "mainnet-write", any(test, feature = "test-hooks")))]
+            #[cfg(any(test, feature = "test-hooks"))]
             advance_before_signing: false,
             public_keys: Arc::new(AtomicUsize::new(0)),
             signs: Arc::new(AtomicUsize::new(0)),
@@ -73,7 +71,6 @@ impl CountingSigner {
 
     /// A signer over the key with `seed` whose every signature has its first
     /// byte flipped, so it no longer verifies.
-    #[cfg(feature = "mainnet-write")]
     pub fn corrupting(seed: [u8; 32]) -> Self {
         Self {
             corrupt: true,
@@ -86,7 +83,7 @@ impl CountingSigner {
     /// # Panics
     ///
     /// Panics if the test clock is unavailable.
-    #[cfg(all(feature = "mainnet-write", any(test, feature = "test-hooks")))]
+    #[cfg(any(test, feature = "test-hooks"))]
     #[allow(
         clippy::unwrap_used,
         reason = "test helper requires an available test clock"
@@ -102,12 +99,12 @@ impl CountingSigner {
     }
 
     /// A signer that advances the shared test clock when it is asked for a
-    /// transaction signature, before its key checks the payload and signs.
+    /// transaction or Soroban signature, before its key checks the payload and signs.
     ///
     /// # Panics
     ///
     /// Panics if the test clock is unavailable.
-    #[cfg(all(feature = "mainnet-write", any(test, feature = "test-hooks")))]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn advancing_clock_before_signing_to(seed: [u8; 32], ms: u64) -> Self {
         Self {
             advance_before_signing: true,
@@ -116,7 +113,6 @@ impl CountingSigner {
     }
 
     /// The key's public key bytes, read without counting.
-    #[cfg(feature = "mainnet-write")]
     pub fn key_bytes(&self) -> [u8; 32] {
         self.key_bytes
     }
@@ -137,7 +133,7 @@ impl CountingSigner {
     }
 
     /// Advances the test clock when this signer advances it at `before_signing`.
-    #[cfg(all(feature = "mainnet-write", any(test, feature = "test-hooks")))]
+    #[cfg(any(test, feature = "test-hooks"))]
     fn advance_clock(&self, before_signing: bool) {
         if let Some(clock) = &self.advance_clock
             && self.advance_before_signing == before_signing
@@ -148,7 +144,7 @@ impl CountingSigner {
 
     fn finish(&self, signature: Result<[u8; 64], WalletError>) -> Result<[u8; 64], WalletError> {
         self.signs.fetch_add(1, Ordering::SeqCst);
-        #[cfg(all(feature = "mainnet-write", any(test, feature = "test-hooks")))]
+        #[cfg(any(test, feature = "test-hooks"))]
         self.advance_clock(false);
         signature.map(|mut bytes| {
             if self.corrupt {
@@ -162,7 +158,7 @@ impl CountingSigner {
 #[async_trait]
 impl Signer for CountingSigner {
     async fn sign_tx_payload(&self, payload: &TxSigningPayload) -> Result<[u8; 64], WalletError> {
-        #[cfg(all(feature = "mainnet-write", any(test, feature = "test-hooks")))]
+        #[cfg(any(test, feature = "test-hooks"))]
         self.advance_clock(true);
         self.finish(self.key.sign_tx_payload(payload).await)
     }
@@ -178,6 +174,8 @@ impl Signer for CountingSigner {
         &self,
         payload: &SorobanAuthPayload,
     ) -> Result<[u8; 64], WalletError> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.advance_clock(true);
         self.finish(self.key.sign_soroban_address_auth_payload(payload).await)
     }
 

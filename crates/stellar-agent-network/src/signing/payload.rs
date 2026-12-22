@@ -97,7 +97,7 @@
 //!
 //! ```compile_fail,E0451
 //! use stellar_agent_network::signing::payload::SorobanAuthPayload;
-//! let _ = SorobanAuthPayload { bytes: [0u8; 32], authorized_signer: None };
+//! let _ = SorobanAuthPayload { bytes: [0u8; 32], binding: None };
 //! ```
 //!
 //! ```compile_fail,E0423
@@ -515,7 +515,8 @@ use stellar_xdr::{
 };
 
 use crate::mainnet::authorization::{
-    Authorization, MainnetSignedSorobanIntent, SorobanIntent, Transaction, check_validity,
+    Authorization, MainnetSignedSorobanIntent, SignedSorobanIntent, SorobanIntent, Transaction,
+    check_validity,
 };
 use crate::mainnet::refusal::{AuthorizedPathError, require};
 use crate::mainnet::soroban::{
@@ -582,13 +583,24 @@ pub struct TxSigningPayload {
     binding: Option<AuthorizedTxBinding>,
 }
 
-/// What an authorized transaction payload keeps from its authorization: the
+/// What an authorized signing payload keeps from its authorization: the
 /// agent key and the interval in which a signature may be produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AuthorizedTxBinding {
     signer: [u8; 32],
     issued_at_ms: u64,
     expires_at_ms: u64,
+}
+
+impl AuthorizedTxBinding {
+    fn check_interval(self, path: &'static str) -> Result<(), WalletError> {
+        check_validity(
+            self.issued_at_ms,
+            self.expires_at_ms,
+            crate::clock::now_ms()?,
+        )
+        .map_err(|error| error.report(path))
+    }
 }
 
 impl TxSigningPayload {
@@ -682,11 +694,10 @@ impl TxSigningPayload {
     /// Requires an authorized payload's interval to be valid on a fresh
     /// trusted clock: issued at or before now and not yet expired.
     ///
-    /// Each terminal signer calls it once its key or device is ready and
-    /// immediately before it starts signing. The check runs after key or
-    /// public-key access and before starting signing; the envelope path
-    /// discards late results. An unbound payload passes without reading the
-    /// clock.
+    /// Each terminal signer checks before key access. Hardware and keyring
+    /// signers check again after blocking access, immediately before signing.
+    /// The envelope path discards late results. An unbound payload passes
+    /// without reading the clock.
     ///
     /// # Errors
     ///
@@ -696,12 +707,7 @@ impl TxSigningPayload {
         let Some(binding) = self.binding else {
             return Ok(());
         };
-        check_validity(
-            binding.issued_at_ms,
-            binding.expires_at_ms,
-            crate::clock::now_ms()?,
-        )
-        .map_err(|error| error.report("sign_tx_payload"))
+        binding.check_interval("sign_tx_payload")
     }
 
     /// A payload bound to `signer` and valid at every instant, for this
@@ -785,8 +791,8 @@ impl TxSigningPayload {
 pub struct SorobanAuthPayload {
     /// The digest computed from the domain preimage.
     bytes: [u8; 32],
-    /// The authorized agent key for an authorized payload.
-    authorized_signer: Option<[u8; 32]>,
+    /// The authorized agent key and validity interval for an authorized payload.
+    binding: Option<AuthorizedTxBinding>,
 }
 
 impl SorobanAuthPayload {
@@ -805,7 +811,7 @@ impl SorobanAuthPayload {
         refuse_mainnet_preimage(preimage)?;
         Ok(Self {
             bytes: preimage_hash(preimage)?,
-            authorized_signer: None,
+            binding: None,
         })
     }
 
@@ -884,7 +890,11 @@ impl SorobanAuthPayload {
         Ok(AuthorizedSorobanAuthPayload {
             payload: Self {
                 bytes: preimage_hash(preimage)?,
-                authorized_signer: Some(bound_key),
+                binding: Some(AuthorizedTxBinding {
+                    signer: bound_key,
+                    issued_at_ms: authorization.issued_at_ms(),
+                    expires_at_ms: authorization.expires_at_ms(),
+                }),
             },
             authorization,
         })
@@ -902,11 +912,19 @@ impl SorobanAuthPayload {
         signer: &dyn Signer,
     ) -> Result<(), WalletError> {
         check_authorized_signer(
-            self.authorized_signer,
+            self.binding.map(|binding| binding.signer),
             signer,
             "sign_soroban_address_auth_payload",
         )
         .await
+    }
+
+    /// Checks the authorized interval before key access and after blocking access.
+    pub(crate) fn check_authorization_interval(&self) -> Result<(), WalletError> {
+        let Some(binding) = self.binding else {
+            return Ok(());
+        };
+        binding.check_interval("sign_soroban_address_auth_payload")
     }
 
     /// A payload over `bytes`, for this crate's tests of the signers.
@@ -914,16 +932,31 @@ impl SorobanAuthPayload {
     pub(crate) fn from_bytes_for_test(bytes: [u8; 32]) -> Self {
         Self {
             bytes,
-            authorized_signer: None,
+            binding: None,
         }
     }
 
     /// A payload bound to `signer`, for this crate's trusted-signer tests.
     #[cfg(test)]
     pub(crate) fn bound_for_test(bytes: [u8; 32], signer: [u8; 32]) -> Self {
+        Self::bound_between_for_test(bytes, signer, 0, u64::MAX)
+    }
+
+    /// A payload with a bounded interval for signer-boundary tests.
+    #[cfg(test)]
+    pub(crate) fn bound_between_for_test(
+        bytes: [u8; 32],
+        signer: [u8; 32],
+        issued_at_ms: u64,
+        expires_at_ms: u64,
+    ) -> Self {
         Self {
             bytes,
-            authorized_signer: Some(signer),
+            binding: Some(AuthorizedTxBinding {
+                signer,
+                issued_at_ms,
+                expires_at_ms,
+            }),
         }
     }
 }
@@ -947,6 +980,29 @@ pub struct AuthorizedSorobanAuthPayload<C: CheckedChain> {
 pub type MainnetSorobanAuthPayload = AuthorizedSorobanAuthPayload<Mainnet>;
 
 impl<C: CheckedChain> AuthorizedSorobanAuthPayload<C> {
+    /// Claims the authorization before accessing the signer and verifies its result.
+    pub(crate) async fn sign_authorized(
+        self,
+        signer: &(dyn Signer + Send + Sync),
+    ) -> Result<([u8; 64], Authorization<C, SignedSorobanIntent>), AuthorizedPayloadError> {
+        self.authorization
+            .check_not_expired(crate::clock::now_ms()?)?;
+        self.authorization.claim()?;
+        let public_key = signer.public_key().await?;
+        self.authorization
+            .check_signer(&public_key.0, SignerRole::AgentSigner)?;
+        let signature = signer
+            .sign_soroban_address_auth_payload(&self.payload)
+            .await?;
+        self.authorization
+            .check_not_expired(crate::clock::now_ms()?)?;
+        require(
+            signature_verifies(&public_key.0, self.payload.as_bytes(), &signature),
+            P::SignatureInvalid,
+        )?;
+        Ok((signature, self.authorization.into_signed()))
+    }
+
     /// Returns the retained authorization by value, for this crate's
     /// uninhabitedness and ownership tests.
     #[cfg(test)]
@@ -964,8 +1020,8 @@ impl MainnetSorobanAuthPayload {
     /// signer before it is asked to sign; that is the first call on `signer`,
     /// and the signature is the second. The signature must verify under that
     /// key over the payload before it is returned. The authorization must
-    /// also be fresh on the trusted clock immediately before signing. The store
-    /// durably claims it after these checks and before the signing call. A signature
+    /// also be fresh on the trusted clock before any signer callback. The store
+    /// durably claims it before the public-key check and signing call. A signature
     /// returned after its lifetime is discarded; the claim keeps its spend counted.
     ///
     /// # Errors
@@ -987,22 +1043,7 @@ impl MainnetSorobanAuthPayload {
         self,
         signer: &(dyn Signer + Send + Sync),
     ) -> Result<([u8; 64], MainnetSignedSorobanIntent), AuthorizedPayloadError> {
-        let public_key = signer.public_key().await?;
-        self.authorization
-            .check_signer(&public_key.0, SignerRole::AgentSigner)?;
-        self.authorization
-            .check_not_expired(crate::clock::now_ms()?)?;
-        self.authorization.claim()?;
-        let signature = signer
-            .sign_soroban_address_auth_payload(&self.payload)
-            .await?;
-        self.authorization
-            .check_not_expired(crate::clock::now_ms()?)?;
-        require(
-            signature_verifies(&public_key.0, self.payload.as_bytes(), &signature),
-            P::SignatureInvalid,
-        )?;
-        Ok((signature, self.authorization.into_signed()))
+        self.sign_authorized(signer).await
     }
 }
 

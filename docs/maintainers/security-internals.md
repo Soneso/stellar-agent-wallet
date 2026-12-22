@@ -8,7 +8,7 @@ for build configuration, admitted operations, and exclusions.
 
 This document describes the cryptographic primitives behind the Stellar Agent Wallet guardrail spine: the approval attestation, the hash-chained audit log, the wallet unlock window, the nonce scheme, the V1 policy evaluator, and the smart-account auth digest. It is written for a maintainer or security reviewer who needs the byte-level detail, not the operator-facing model. For the model itself see [Concepts](../concepts.md); for how the crates fit together see [Architecture](architecture.md).
 
-The CLI and MCP server share attestation, audit, nonce, policy, and auth-digest primitives. The unlock window protects CLI `--secret-env` seeds. MCP signs through keyring handles without `Wallet::unlock`. Testnet is the default. Mainnet operation admission depends on build configuration and installation setup. Policy evaluation, sealed authorization, signing checks, and submit checks are independent boundaries. The wallet's own signing paths sign mainnet payloads only under mainnet authorization. The library signers enforce it too: every `Signer`, the public keyring handle included, signs a mainnet transaction or Soroban authorization payload only under a mainnet authorization. Raw payload constructors refuse mainnet; checked transaction and Soroban payload constructors bind their authorization's actual chain (`AuthorizedSorobanAuthPayload<C>`, with `MainnetSorobanAuthPayload` as its mainnet alias). Authorized Soroban wrapper signing remains specialized to mainnet, and public protected-testnet execution remains latched. Code running as the same OS user with access to a keyring entry can read its seed directly. The keyring entry is the custody boundary. Ordinary submission refuses the declared mainnet passphrase or known mainnet host before RPC. Authorized consumers bind each action to its endpoint, signer, policy, authority, audit state, and window reservation. CLI Allow uses policy authority without a passkey ceremony. CLI RequireApproval uses verified passkey consent. Both retain setup, signed policy minimums, and sealed authorization.
+The CLI and MCP server share attestation, audit, nonce, policy, and auth-digest primitives. The unlock window protects CLI `--secret-env` seeds. MCP signs through keyring handles without `Wallet::unlock`. Testnet is the default. Mainnet operation admission depends on build configuration and installation setup. Policy evaluation, sealed authorization, signing checks, and submit checks are independent boundaries. The wallet's own signing paths sign mainnet payloads only under mainnet authorization. The library signers enforce it too: every `Signer`, the public keyring handle included, signs a mainnet transaction or Soroban authorization payload only under a mainnet authorization. Raw payload constructors refuse mainnet; checked transaction and Soroban payload constructors bind their authorization's actual chain (`AuthorizedSorobanAuthPayload<C>`, with `MainnetSorobanAuthPayload` as its mainnet alias). Public authorized Soroban wrapper signing remains specialized to mainnet, and public protected-testnet execution remains latched. Code running as the same OS user with access to a keyring entry can read its seed directly. The keyring entry is the custody boundary. Ordinary submission refuses the declared mainnet passphrase or known mainnet host before RPC. Authorized consumers bind each action to its endpoint, signer, policy, authority, audit state, and window reservation. CLI Allow uses policy authority without a passkey ceremony. CLI RequireApproval uses verified passkey consent. Both retain setup, signed policy minimums, and sealed authorization.
 
 ## Offline contract payment API
 
@@ -1481,21 +1481,27 @@ typed transaction and Soroban payloads from
 [`signing::payload`](../../crates/stellar-agent-network/src/signing/payload.rs).
 Raw constructors reject mainnet while accepting standard Testnet, Futurenet, and custom networks.
 Checked transaction construction binds the chain, transaction hash, signer key, and validity interval.
-Checked Soroban construction binds the checked chain and signer in an opaque
+Checked Soroban construction binds the checked chain, signer, and validity interval in an opaque
 `AuthorizedSorobanAuthPayload<C>`; `MainnetSorobanAuthPayload` is its mainnet alias.
-Protected-Testnet payload construction works in both builds; the Soroban wrapper's signing method is specialized to Mainnet.
+Protected-Testnet payload construction works in both builds; the Soroban wrapper's public signing method is specialized to Mainnet.
 Without `mainnet-write`, no value of the `Mainnet` chain type can exist, so callers cannot construct mainnet checked payloads.
 
-Transaction signing checks authority, then durably claims it before requesting a signature.
-The shipped signers check the bound key and transaction interval immediately before signing.
+Transaction and Soroban signing check authority, then durably claim it before any signer callback, including public-key access.
+The shipped signers check the authorized interval before key access and enforce the bound key.
+Hardware and keyring signers check the interval again after blocking access, immediately before signing.
+Software derives its key synchronously and checks the interval once before key access.
 The authorized signing entry checks freshness again and verifies the returned signature.
-Soroban signing checks expiry before claiming and after signing; a signature produced during expiry is discarded.
 A refusal after claiming retains spend because a local record cannot withdraw a produced signature.
+Authorized CLI Ledger construction and public-key reporting use enrolled evidence without opening the device.
+Signing opens and verifies the Ledger after the claim; an opening failure reports `signer_unavailable` and retains the claimed hold.
+A device refusal during signing remains `sign_refused`.
 The [payload contracts](../../crates/stellar-agent-network/src/signing/payload.rs)
 and [transaction signing entry](../../crates/stellar-agent-network/src/signing/envelope_signing.rs)
 define the checks and their errors.
 
 `KeyringSignHandle` reads the seed through an entry in the registered default keyring store, either the OS platform keyring or a headless file store, to sign.
+Lazy handles refuse empty or reserved coordinates before opening the store or checking the expected account.
+Checked Soroban keyring signing runs the caller's check after the final interval check and retains its guard through signing.
 Code running as the same OS user with access to that entry can read the seed directly.
 Typed signing APIs enforce authorization within the library; the keyring entry remains the custody boundary.
 

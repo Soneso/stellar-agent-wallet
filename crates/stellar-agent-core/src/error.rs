@@ -1069,6 +1069,12 @@ impl std::fmt::Display for AddressField {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ValidationError {
+    /// An input field is empty after trimming whitespace.
+    #[error("`{field}` must not be empty")]
+    EmptyInput {
+        /// The field name, never its rejected value.
+        field: &'static str,
+    },
     /// A closed refusal from offline contract payment validation.
     #[error(transparent)]
     SacPayment(#[from] crate::sac_payment::SacPaymentError),
@@ -2666,6 +2672,7 @@ impl ValidationError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::SacPayment(reason) => reason.code(),
+            Self::EmptyInput { .. } => "validation.empty_input",
             Self::AmountUnitsRequired => "validation.amount_units_required",
             Self::AmountPrecisionExceeded { .. } => "validation.amount_precision_exceeded",
             Self::MemoRequired { .. } => "validation.memo_required",

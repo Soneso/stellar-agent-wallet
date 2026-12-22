@@ -31,9 +31,9 @@
 //! run signs with policy authority and no passkey ceremony. An
 //! `approval_above` escalation or a `require_approval` rule runs the passkey
 //! ceremony, which records consent from an approval credential in the signed
-//! policy. The seed is read and the Ledger opened only after
-//! the authorization is minted, and the submit layer checks the endpoint and
-//! passphrase again.
+//! policy. The seed is read and the Ledger opened only after the wallet claims
+//! the authorization, and the submit layer checks the endpoint and passphrase
+//! again.
 //!
 //! # Endpoint identity
 //!
@@ -10144,11 +10144,10 @@ pub(crate) mod tests {
             args
         }
 
-        /// Ledger order: the device is opened after the mint, and its calls
-        /// run constructor, public key, signature.
+        /// Ledger opening follows the durable claim; its calls construct and sign.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
-        async fn the_ledger_is_opened_after_the_mint() {
+        async fn the_ledger_is_opened_after_the_claim() {
             let fixture = Spec::new("mainnet-pay-ledger-order").build().await;
             let open = Rc::new(std::cell::RefCell::new(Vec::new()));
             let seen = Rc::clone(&open);
@@ -10167,14 +10166,12 @@ pub(crate) mod tests {
             let open = open.borrow();
             assert_eq!(open.len(), 1);
             assert_eq!(open[0].len(), 1, "{:?}", open[0]);
+            assert!(open[0][0].claimed_at_ms.is_some());
             assert_eq!(
                 open[0][0].consumer,
                 stellar_agent_network::mainnet::MainnetConsumer::CliPay
             );
-            assert_eq!(
-                *calls.lock().unwrap(),
-                ["construct", "public_key", "sign_tx_payload"]
-            );
+            assert_eq!(*calls.lock().unwrap(), ["construct", "sign_tx_payload"]);
         }
 
         fn device_error() -> WalletError {
@@ -10186,7 +10183,10 @@ pub(crate) mod tests {
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
         async fn a_ledger_constructor_failure_is_signer_unavailable() {
-            let fixture = Spec::new("mainnet-pay-ledger-construct").build().await;
+            let fixture = Spec::new("mainnet-pay-ledger-construct")
+                .rules(vec![pay_rule_capped("require_approval", AMOUNT, 100)])
+                .build()
+                .await;
             let (_ledger, _calls) = install_ledger_double(|| Err(device_error()), || Ok(()));
 
             let run = run(&fixture, &ledger_args(&fixture)).await;
@@ -10196,7 +10196,14 @@ pub(crate) mod tests {
                 run.message()
                     .ends_with(" The signature was withheld and nothing was sent.")
             );
-            assert_invalidated("signer_unavailable", Ok(()));
+            assert_invalidated(
+                "signer_unavailable",
+                Err(MainnetAuthorizationError::Refused(
+                    MainnetPrecondition::NotOpen,
+                )),
+            );
+            assert_claim_keeps_spend(&fixture, "claimed");
+            assert!(fixture.sent_envelopes().await.is_empty());
         }
 
         /// Ledger refusals: a refusal on the device means signing was
@@ -10234,23 +10241,25 @@ pub(crate) mod tests {
         #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn an_expired_authorization_refuses_at_the_attach() {
-            let fixture = Spec::new("mainnet-pay-expired-attach").build().await;
-            let clock = Rc::new(stellar_agent_network::clock::set_now_ms_for_test(
+            let name = "mainnet-pay-expired-attach";
+            let clock = Arc::new(stellar_agent_network::clock::set_now_ms_for_test(
                 now() + CLOCK_LEAD_MS,
             ));
-            let advance = Rc::clone(&clock);
-            let minted = Rc::new(std::cell::Cell::new(0_u64));
-            let minted_at = Rc::clone(&minted);
-            let name = fixture.name;
-            let (_ledger, calls) = install_ledger_double(
-                move || {
-                    let open = open_authorizations_of(name, mainnet_now());
-                    minted_at.set(open[0].minted_at_ms);
-                    advance.set(open[0].expires_at_ms + 1);
-                    Ok(())
-                },
-                || Ok(()),
-            );
+            let advance = Arc::downgrade(&clock);
+            let minted = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let minted_at = Arc::clone(&minted);
+            let fixture = Spec::new(name)
+                .oracle(accounts().with_script(move |method, _, _| {
+                    if method == "getLatestLedger" {
+                        let open = open_authorizations_of(name, mainnet_now());
+                        minted_at.store(open[0].minted_at_ms, std::sync::atomic::Ordering::SeqCst);
+                        advance.upgrade().unwrap().set(open[0].expires_at_ms + 1);
+                    }
+                    None
+                }))
+                .build()
+                .await;
+            let (_ledger, calls) = install_ledger_double(|| Ok(()), || Ok(()));
 
             let run = run(&fixture, &ledger_args(&fixture)).await;
 
@@ -10264,14 +10273,18 @@ pub(crate) mod tests {
                 run.message(),
                 "the mainnet write was refused; the signature was withheld and nothing was sent"
             );
-            assert!(!calls.lock().unwrap().contains(&"sign_tx_payload"));
+            assert!(calls.lock().unwrap().is_empty());
             assert_invalidated(
                 "sign_refused",
                 Err(MainnetAuthorizationError::Refused(
                     MainnetPrecondition::NotOpen,
                 )),
             );
-            assert!(fixture.open_authorizations(minted.get()).is_empty());
+            assert!(
+                fixture
+                    .open_authorizations(minted.load(std::sync::atomic::Ordering::SeqCst))
+                    .is_empty()
+            );
             let body = fixture.window_body();
             let mut snapshots = vec![body.clone()];
             if let Some(prepared) = body.get("prepared") {
@@ -10781,12 +10794,22 @@ pub(crate) mod tests {
                 "failed admission commit must add no submission tool_invocation audit row"
             );
 
-            // 2a. Pre-claim cleanup failure: admission commits an open
-            //     authorization and hold, signer construction fails, and
-            //     invalidation cleanup fails on the read-only window directory.
+            // 2a. Pre-claim cleanup failure: the oracle observation makes the
+            //     window directory read-only after admission. Both the claim
+            //     and invalidation cleanup fail before the device opens.
             //     The obligation stays visible and held rather than dropped.
+            let cleanup_slot = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
+            let lock_cleanup = Arc::clone(&cleanup_slot);
             let fixture_cleanup = Spec::new("mainnet-pay-preclaim-cleanup-fault")
                 .rules(vec![pay_rule_capped("require_approval", AMOUNT, 100)])
+                .oracle(accounts().with_script(move |method, _, _| {
+                    if method == "getLatestLedger" {
+                        let directory = lock_cleanup.lock().unwrap().clone().unwrap();
+                        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o500))
+                            .unwrap();
+                    }
+                    None
+                }))
                 .build()
                 .await;
             let cleanup_dir = fixture_cleanup
@@ -10794,20 +10817,13 @@ pub(crate) mod tests {
                 .parent()
                 .unwrap()
                 .to_path_buf();
-            let lock_cleanup = cleanup_dir.clone();
-            let (_ledger_c, calls_c) = install_ledger_double(
-                move || {
-                    std::fs::set_permissions(&lock_cleanup, std::fs::Permissions::from_mode(0o500))
-                        .unwrap();
-                    Err(device_error())
-                },
-                || Ok(()),
-            );
+            *cleanup_slot.lock().unwrap() = Some(cleanup_dir.clone());
+            let (_ledger_c, calls_c) = install_ledger_double(|| Ok(()), || Ok(()));
             let cleanup_run = run(&fixture_cleanup, &ledger_args(&fixture_cleanup)).await;
             std::fs::set_permissions(&cleanup_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
             drop(_ledger_c);
             assert_eq!(cleanup_run.code, 1, "{}", cleanup_run.envelope);
-            assert_eq!(*calls_c.lock().unwrap(), ["construct"]);
+            assert!(calls_c.lock().unwrap().is_empty());
             assert!(fixture_cleanup.sent_envelopes().await.is_empty());
             let cleanup_auths = records(&fixture_cleanup);
             assert_eq!(cleanup_auths.len(), 1);
@@ -10878,10 +10894,7 @@ pub(crate) mod tests {
                     marker,
                 );
             }
-            assert_eq!(
-                *calls_h.lock().unwrap(),
-                ["construct", "public_key", "sign_tx_payload"]
-            );
+            assert_eq!(*calls_h.lock().unwrap(), ["construct", "sign_tx_payload"]);
             assert!(fixture_handoff.sent_envelopes().await.is_empty());
             assert_claim_keeps_spend(&fixture_handoff, "claimed");
 
@@ -10905,7 +10918,7 @@ pub(crate) mod tests {
             assert!(fixture_handoff.sent_envelopes().await.is_empty());
         }
 
-        /// Invalidation failure: a store the invalidation cannot write is
+        /// Invalidation failure: a store the invalidation cannot lock is
         /// logged once by the helper, and the device's refusal is what the
         /// operator sees.
         #[cfg(unix)]
@@ -10916,9 +10929,9 @@ pub(crate) mod tests {
             let fixture = Spec::new("mainnet-pay-invalidation-failure").build().await;
             let dir = fixture.window_path().parent().unwrap().to_path_buf();
             let locked = dir.clone();
-            let (_ledger, _calls) = install_ledger_double(
+            let (_ledger, calls) = install_ledger_double(
                 move || {
-                    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500))
+                    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
                         .unwrap();
                     Err(device_error())
                 },
@@ -10929,7 +10942,14 @@ pub(crate) mod tests {
             let run = run(&fixture, &ledger_args(&fixture)).await;
 
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-            assert_eq!(run.code(), device_error().code(), "{}", run.envelope);
+            assert_eq!(
+                run.code(),
+                "wallet_state.hardware_not_found",
+                "{}",
+                run.envelope
+            );
+            assert!(!calls.lock().unwrap().contains(&"sign_tx_payload"));
+            assert!(fixture.sent_envelopes().await.is_empty());
             assert_invalidated(
                 "signer_unavailable",
                 Err(MainnetAuthorizationError::Refused(

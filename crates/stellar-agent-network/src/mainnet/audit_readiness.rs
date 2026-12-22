@@ -229,7 +229,11 @@ impl AuditReadiness {
 
     /// A proof over an arbitrary writer, for this crate's tests of the types
     /// that hold one and for its test fixtures.
-    #[cfg(all(feature = "mainnet-write", any(test, feature = "test-helpers")))]
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[allow(
+        dead_code,
+        reason = "test-helper builds without mainnet have no external fixture caller"
+    )]
     pub(crate) fn for_crate_tests(
         profile: &str,
         facts: VerifiedTipFacts,
@@ -1127,23 +1131,16 @@ mod tests {
         let writer =
             stellar_agent_core::audit_log::AuditWriter::open(dir.path().join("audit.jsonl"), None)
                 .unwrap();
-        let proof = AuditReadiness {
-            profile: "p".to_owned(),
-            verified_at_ms: 5,
-            facts: VerifiedTipFacts {
-                entry_count: 3,
-                tip_hash: [1; 32],
-                log_path_sha256: [2; 32],
-                segment_start_hash: [4; 32],
-                anchor_covers_tip: true,
-                entry_tags_in_force: true,
-            },
-            writer: Arc::new(std::sync::Mutex::new(writer)),
-            expected: KeyringTipAnchorStore::for_path_digest(
-                &stellar_agent_core::profile::schema::KeyringEntryRef::default_audit_key("p"),
-                &[2; 32],
-            ),
+        let facts = VerifiedTipFacts {
+            entry_count: 3,
+            tip_hash: [1; 32],
+            log_path_sha256: [2; 32],
+            segment_start_hash: [4; 32],
+            anchor_covers_tip: true,
+            entry_tags_in_force: true,
         };
+        let writer = Arc::new(std::sync::Mutex::new(writer));
+        let proof = AuditReadiness::for_crate_tests("p", facts, 5, writer);
         assert_eq!(
             stellar_agent_core::hex::encode(&proof.fact_digest()),
             "4b0d9b85e088227fb53242993d919e15f854e69a9816a7c82a85eed3bab8e603"
