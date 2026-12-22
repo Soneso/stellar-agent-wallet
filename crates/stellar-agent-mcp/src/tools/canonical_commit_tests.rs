@@ -2198,6 +2198,12 @@ async fn assert_conflicts(run: &ClassicRun, changes: &[(&str, Value)], stage: &s
             "{:?} {stage} {field}: {refused}",
             run.tool
         );
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("choose another business_id")
+        );
         assert_eq!(run.control.count("sendTransaction"), 0, "{:?}", run.tool);
     }
 }
@@ -2240,6 +2246,26 @@ async fn mcp_four_classics_restart_without_process_nonce() {
         assert_eq!(result["ok"], true, "{tool:?}: {result}");
         assert!(result["data"]["tx_hash"].is_string(), "{tool:?}: {result}");
         assert_eq!(run.control.count("sendTransaction"), 1, "{tool:?}");
+
+        for id in [
+            run.args["business_id"].clone(),
+            Value::Null,
+            json!("invalid id"),
+        ] {
+            let mut wrong_chain = run.args.clone();
+            wrong_chain["chain_id"] = json!("stellar:testnet");
+            wrong_chain["business_id"] = id;
+            let result = run.commit_raw(wrong_chain).await;
+            assert!(
+                matches!(&result, Err(error) if error.code == rmcp::model::ErrorCode::INVALID_PARAMS
+                && error.message.starts_with("chain_id mismatch:")),
+                "{tool:?} must check the chain regardless of business id: {result:?}"
+            );
+            assert!(
+                run.control.methods().is_empty(),
+                "{tool:?} probed before chain validation"
+            );
+        }
 
         let mut repeat = nonce_free(&run);
         repeat["nonce"] = json!("not-a-minted-nonce");

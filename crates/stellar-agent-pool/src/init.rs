@@ -127,6 +127,9 @@ pub fn total_init_fee(fee_per_op: u32, channel_count: usize) -> Result<u32, Pool
 ///
 /// # Errors
 ///
+/// Returns [`PoolError::Wallet`] for a mainnet passphrase or recognized
+/// mainnet URL before checking the channel count or signing.
+///
 /// Returns [`PoolError::SizeOutOfRange`] if the number of channels is `0` or
 /// `> ChannelPool::MAX_SIZE` (currently 19, bounded by the 20-signature `VecM`
 /// cap).
@@ -145,6 +148,8 @@ pub async fn init_pool(
     client: &StellarRpcClient,
     params: InitParams<'_>,
 ) -> Result<InitResult, PoolError> {
+    stellar_agent_network::submit::refuse_mainnet_write(params.network_passphrase, client.url())
+        .map_err(stellar_agent_core::WalletError::Network)?;
     let n = params.channel_strkeys.len();
     validate_pool_size(n)?;
     if params.channel_signers.len() != n || params.channel_indices.len() != n {

@@ -42,7 +42,7 @@ use crate::server::WalletServer;
 /// - `chain_id` — CAIP-2 chain identifier.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
-struct Sep53SignMessageArgs {
+pub(crate) struct Sep53SignMessageArgs {
     /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
     chain_id: String,
 
@@ -130,7 +130,9 @@ impl WalletServer {
         description = "Sign an arbitrary message using SEP-53 (SHA-256('Stellar Signed Message:\\n' + message) → ed25519). \
                        message_encoding: 'utf8' (default) or 'base64' for binary messages. \
                        Returns { signature: string (base64), signer_public_key: string (G-strkey), message_encoding: string }. \
-                       Testnet only. A mainnet profile refuses with network.mainnet_write_forbidden before signing. \
+                       Standard testnet only. Before signing, mainnet refuses with \
+                       network.mainnet_write_forbidden and protected testnet with \
+                       profile.protected_writes_unavailable. \
                        read_only_hint=false; destructive_hint=false. \
                        Produces the same SEP-53 signature bytes as stellar_sep43_sign_message; differs only in response field naming (signature/signer_public_key vs signedMessage/signerAddress) and accepts base64 binary input.",
         annotations(read_only_hint = false, destructive_hint = false)
@@ -139,12 +141,10 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<Sep53SignMessageArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // Mainnet structural refusal, before any key access or signing.
-        // This tool returns a signature the caller can use externally; refuse on
-        // a mainnet profile so no mainnet signature is ever produced. Wire code:
-        // network.mainnet_write_forbidden.
-        if self.context.chain_id.is_mainnet() {
-            return Ok(crate::tools::common::sep53_mainnet_signing_forbidden_result());
+        if let Some(refusal) = self
+            .unsupported_write_refusal(crate::tools::common::sep53_mainnet_signing_forbidden_result)
+        {
+            return Ok(refusal);
         }
 
         let args_value = json!({
@@ -343,7 +343,7 @@ impl WalletServer {
     /// # Feature gate
     ///
     /// Available in unit tests.
-    async fn call_stellar_sep53_sign_message(
+    pub(crate) async fn call_stellar_sep53_sign_message(
         &self,
         args: Sep53SignMessageArgs,
     ) -> Result<CallToolResult, rmcp::ErrorData> {

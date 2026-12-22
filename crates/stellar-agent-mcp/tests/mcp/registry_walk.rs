@@ -1446,7 +1446,7 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
     assert_calls_in_order(
         "canonical_commit.rs",
         include_str!("../../src/tools/canonical_commit.rs"),
-        "pub(super) async fn canonical_commit(",
+        "async fn canonical_commit_on<",
         &[
             "build_canonical_provisional(",
             "mainnet_authority(",
@@ -1479,7 +1479,7 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
     assert_calls_in_order(
         "submission_record.rs",
         include_str!("../../src/tools/submission_record.rs"),
-        "pub(super) async fn sign_and_submit_classic(",
+        "pub(super) async fn sign_and_submit_classic<",
         &[
             "audit.ok_or_else(",
             "mainnet_enrolled_signer(",
@@ -1691,7 +1691,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
     assert_calls_in_order(
         "submission_record.rs",
         include_str!("../../src/tools/submission_record.rs"),
-        "pub(super) async fn sign_and_submit_classic(",
+        "pub(super) async fn sign_and_submit_classic<",
         &[
             "audit.ok_or_else(",
             "mainnet_enrolled_signer(",
@@ -1702,7 +1702,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
     assert_calls_in_order(
         "x402_create_payment.rs",
         include_str!("../../src/tools/x402_create_payment.rs"),
-        "async fn mainnet_x402_payment(",
+        "async fn protected_x402_payment<",
         &[
             "mainnet_authority(",
             "audit_readiness(",
@@ -1726,7 +1726,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
         (
             "x402_create_payment.rs",
             include_str!("../../src/tools/x402_create_payment.rs"),
-            "async fn mainnet_x402_payment(",
+            "async fn protected_x402_payment<",
         ),
         (
             "x402_authenticated_payment.rs",

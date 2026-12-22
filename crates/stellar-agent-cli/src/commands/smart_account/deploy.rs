@@ -3,7 +3,7 @@
 
 use stellar_agent_core::DEFAULT_CLASSIC_FEE_STROOPS;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
-use stellar_agent_core::error::{NetworkError, WalletError};
+use stellar_agent_core::error::WalletError;
 use stellar_agent_network::{
     NetworkContext, StellarRpcClient, parse_classic_fee_choice, resolve_classic_fee_selection,
 };
@@ -13,7 +13,7 @@ use stellar_agent_smart_account::deployment::{DeployerKeypair, ResolvedFeePerOp}
 use super::common::smart_account_error;
 use crate::common::network::{EndpointFlags, TargetNetwork, network_context_for_command};
 use crate::common::profile_access::{
-    ensure_cli_write_admitted, load_profile_or_synthesize_testnet,
+    ensure_cli_write_supported, load_profile_or_synthesize_testnet,
 };
 use crate::common::render::{print_error, render_json};
 use crate::common::resolve_profile_name;
@@ -73,10 +73,8 @@ impl Refusal {
     }
 }
 
-/// Runs the steps before a deployment call, in order: profile load, halt
-/// check, network context, mainnet refusal before any key access, deployer
-/// resolution, and fee resolution. A dry run takes the default base fee and
-/// sends no fee request.
+/// Checks profile support before network flags, deployer resolution and fee
+/// resolution. Dry runs also refuse protected profiles and use the default fee.
 ///
 /// These verbs open no audit writer, so an `mlock` degradation is reported
 /// only through the warning `Wallet::unlock` emits.
@@ -87,7 +85,7 @@ pub(super) async fn preflight(flags: DeployFlags<'_>) -> Result<Preflight, Refus
             code: e.code(),
             message: e.message(),
         })?;
-    ensure_cli_write_admitted(&profile, &resolved.name)?;
+    ensure_cli_write_supported(&profile, &resolved.name)?;
     let context = network_context_for_command(
         &profile,
         &resolved.name,
@@ -97,9 +95,6 @@ pub(super) async fn preflight(flags: DeployFlags<'_>) -> Result<Preflight, Refus
             secondary_rpc_url: None,
         },
     )?;
-    if context.chain_id.is_mainnet() {
-        return Err(WalletError::Network(NetworkError::MainnetWriteForbidden).into());
-    }
     let (deployer, _mlock_degradation) = resolve_deployer_keypair(
         flags.deployer_secret_env,
         flags.sign_with_ledger,

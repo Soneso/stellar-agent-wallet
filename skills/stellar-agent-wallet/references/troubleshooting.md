@@ -120,7 +120,7 @@ Every mainnet value call names its operation with a business id: the MCP
 |---|---|---|
 | `validation.business_id_required` | A mainnet value call has no business id. | Resend with an id that names this operation, such as an invoice number. Keep it for every retry of the same operation. |
 | `validation.business_id_invalid` | The id is longer than 64 bytes or holds a character outside printable ASCII, a space included. | Resend with 1 to 64 printable ASCII characters and no space. |
-| `operation.business_id_conflict` | The id names another intent, or the operation does not bind the envelope. A resumed canonical toolset payment first refuses a matching live consumed preparation with `nonce.replayed`. Nothing signs or sends. | Use a new id for a new operation. Retry the earlier operation only with its original arguments. |
+| `operation.business_id_conflict` | The id names another intent, or the operation does not bind the envelope. A resumed canonical toolset payment first refuses a matching live consumed preparation with `nonce.replayed`. Nothing signs or sends. | A compacted payment may already have paid even if its terms can no longer be compared. Ask `stellar_transaction_status` for the original `business_id` before using a new one. Retry the earlier operation only with its original arguments. |
 | `operation.business_id_mismatch` | A commit names an id other than its preparation's. Nothing signs or sends. | Commit with the id the preparation used. |
 | `operation.capacity` | The profile's operation store holds no room for a new record. | Finish or reconcile waiting operations, then retry. |
 
@@ -168,7 +168,7 @@ engine is first-match, default-deny over signed, typed criteria.
 | `account.floor_refused` | The payment would leave the native balance, after reservations, debit, and fee, below the floor. | Do not retry unchanged; pay less or ask the operator to fund the account. |
 | `trustline.clawback_opt_in_required` | Trusting a clawback-enabled issuer requires a recorded operator opt-in. | Ask the operator to run the printed `stellar-agent approve --id <nonce> --profile <name>` opt-in, then re-invoke. |
 | `policy.approval_required` | A two-phase signing verb reached its commit step without a valid operator approval, or the attestation was absent, invalid, or expired. This code covers missing, expired, wrong-kind, hash mismatch, and HMAC mismatch approvals, so callers cannot probe which. Live rejected and consumed approvals use `policy.approval_rejected` and `policy.approval_consumed`. On testnet, CLI `pay`, `claim`, sponsored `accounts create`, and `trustline` also return it for an approval decision, with a message that points to MCP. | Ask the operator to run `stellar-agent approve --id <nonce> --profile <name>`, then re-submit the commit with the returned `approval_nonce` and `approval_attestation`. Use the approval nonce from simulation, which checks both tool names. If the request expires or no request exists, simulate again and review the new response. |
-| `policy.approval_required_unsupported` | The policy requires approval for a tool without an approval flow: the SEP-43 auth-entry and message verbs, SEP-53 `sign_message`, or a DeFi tool (`stellar_dex_trade`, `stellar_defindex_vault_deposit`, `stellar_defindex_vault_withdraw`). For the auth-entry verb this includes a `stellar_pay_commit` approval requirement on one of its token transfers. The SEP-43 transaction tools refuse with it for a transaction that is not one payment, path payment, account creation or trustline change. An x402 address mismatch without proof under RequireApproval also uses this refusal. The wallet refuses fail-closed rather than sign without approval. | Cannot proceed via the agent. Ask the operator to either adjust policy so this operation does not require approval, or perform it through a two-phase tool (`stellar_pay`, `stellar_create_account`, `stellar_trustline`, `stellar_claim`, `stellar_rule_create` and their `*_commit`). On mainnet, Allow without proof pays in one call. RequireApproval without proof queues. After owner approval, repeat with both approval arguments. The operator approves with `stellar-agent approve --id <nonce> --profile <name>`. Testnet x402 approvals use the terminal command. |
+| `policy.approval_required_unsupported` | The policy requires approval for a tool without an approval flow: the SEP-43 auth-entry and message verbs, SEP-53 `sign_message`, or a DeFi tool (`stellar_dex_trade`, `stellar_defindex_vault_deposit`, `stellar_defindex_vault_withdraw`). For the auth-entry verb this includes a `stellar_pay_commit` approval requirement on one of its token transfers. The SEP-43 transaction tools refuse with it for a transaction that is not one payment, path payment, account creation or trustline change. A standard testnet x402 address mismatch without proof under RequireApproval also uses this refusal. The wallet refuses fail-closed rather than sign without approval. | Cannot proceed via the agent. Ask the operator to either adjust policy so this operation does not require approval, or perform it through a two-phase tool (`stellar_pay`, `stellar_create_account`, `stellar_trustline`, `stellar_claim`, `stellar_rule_create` and their `*_commit`). On mainnet, Allow without proof pays in one call. RequireApproval without proof queues. After owner approval, repeat with both approval arguments. The operator approves with `stellar-agent approve --id <nonce> --profile <name>`. Standard testnet x402 approvals use the terminal command. |
 | `policy.engine_required` | The active engine cannot decide the call. Fires for the Noop engine on a destructive tool of a protected profile (mainnet or protected testnet), and for V1 engine errors such as a missing or unverifiable policy document. | Report the refusal to the operator. The profile needs a valid V1 policy and admitted context. Do not switch networks. |
 | `policy.unexpected_decision` | Forward-compatibility catch-all for an engine decision the gate does not recognize. Fail-closed. | Treat as a hard refusal. Report to the operator; do not retry. |
 
@@ -322,17 +322,18 @@ tool.
 3. Signed locally, no signed material sent.
    - Authorization: the signer and the signature check.
    - Submission (CLI, classic MCP): the shared checks before the send: authorization, envelope shape, endpoint identity recheck, signature network binding, transaction hash, pre-send record, consumption proof.
-   - x402: the entry signature, the post-sign `getLatestLedger` headroom check (protected/mainnet), wall-clock `send_by_ms` recheck, the audit row, and the intent consumption before the re-simulation.
+   - x402: the entry signature, the post-sign `getLatestLedger` headroom check (protected/mainnet), wall-clock `send_by_ms` recheck, the audit row, intent consumption, and the exposure write before signed re-simulation.
    - Codes: `network.mainnet_authorization_refused`, `network.endpoint_not_ready`, `wallet.clock_error`, keyring and signer codes, `audit.*`, `protocol.xdr_codec_failed`, endpoint and protocol codes, `submission.record_unavailable`, `submission.tx_already_submitted`, `policy.deny.*`, `x402.transaction_build_failed`, `x402.payment_build_failed` (authenticated).
 4. Signed material sent.
    - Submission (CLI, classic MCP): the send and the confirmation; reconcile an unknown outcome.
-   - x402: the signed re-simulation sends the signed authorization to the configured RPC (checking the unchanged wall-clock `send_by_ms` before the first request and each busy retry). After it, the re-simulation answer checks, the release authorization, the payload encoding, wall-clock `send_by_ms` checks before and after release consumption (no ledger read after exposure), release consumption, and pending-approval consumption withhold the payload.
+   - x402: the signed re-simulation sends the signed authorization to the configured RPC (checking the unchanged wall-clock `send_by_ms` before the first request and each busy retry). The wallet checks the answer, obtains the release authorization and encodes the payload. It checks the wall-clock `send_by_ms` bound before consuming the release authorization and again after consuming any pending approval. It reads no ledger after exposure. The release write must succeed before the caller receives the payload.
    - Codes: `submission.*`, `x402.rpc_simulate_failed`, `x402.transaction_build_failed`, `x402.unexpected_auth_entries`, `x402.payment_build_failed` (authenticated), encoding codes, approval-store codes, `wallet.clock_error`, `network.mainnet_authorization_refused` (payload withheld).
 
 A code can appear in more than one state. For the plain x402 tool, the message
 prefix names the stage: `payment withheld before signed transmission`,
 `at intent transmit gate`, `after intent authorization`, `at payload encoding`,
-`at payload release`, or `at terminal approval`. A withheld payment payload
+`at payload release`, `at terminal approval`, or `while recording release`.
+A withheld payment payload
 does not mean the configured RPC saw no signed authorization. For authenticated
 x402, a refusal after the identity exchange does not mean the web-auth server
 saw nothing: the wallet can already have submitted the signed SEP-10 challenge.
@@ -357,12 +358,14 @@ in the `x402_authorization_withheld` audit row.
 | `payment withheld at payload encoding` | message prefix | Signed material sent |
 | `payment withheld at payload release` | message prefix | Signed material sent |
 | `payment withheld at terminal approval` | message prefix | Signed material sent |
+| `payment withheld while recording release` | message prefix | The signed request reached the RPC, but the wallet could not confirm the release write. |
 | `anchor_unavailable` | `failure_stage` | Signed locally, no signed material sent |
 | `resimulation` | `failure_stage` | Signed material sent |
-| `response_processing` | `failure_stage` | Signed locally, no signed material sent (a refused mainnet intent consumption), or signed material sent |
+| `response_processing` | `failure_stage` | No transmission on failed intent consumption or exposure write. Otherwise the RPC may have received signed material. |
 | `encoding` | `failure_stage` | Signed material sent |
 | `payload_release` | `failure_stage` | Signed material sent |
 | `terminal_approval` | `failure_stage` | Signed material sent |
+| `release_record` | `failure_stage` | Signed material sent. Release could not be confirmed. No signature returned. |
 
 
 ### Library and substrate refusals
@@ -574,7 +577,7 @@ transaction again.
 | `submission.hash_mismatch` | The endpoint reported a transaction hash that does not describe the transaction that was sent. `details` carries both hashes. | Reconcile `details.tx_hash`. Report the mismatch to the operator: the endpoint is not describing what it was handed. |
 | `submission.record_unavailable` | A receipt, spending-window, or audit-record failure. Before submission, this means that attempt sent nothing; a pending-row anchor failure carries `audit.tip_anchor_unavailable` in the message. During status recovery, it concerns an existing submission and does not establish whether it was sent. From `stellar_sep43_sign_transaction`, it means the approval could not be spent, so no signature was returned. | Report to the operator. After repair, repeat `stellar_transaction_status` for an existing submission; do not rebuild or resubmit it. Retry submission only when the failure precedes exposure and every send. |
 | `submission.tx_malformed` | The endpoint refused the transaction outright, reporting a validation error for the envelope (for example the fee was below the current floor). The wallet never sends those bytes again. A reported failure or missing transaction does not release possible spending: the record stays `pending`. Unlinked window entries keep counting through their accounting horizon or, without a time bound, until the operator clears them with both acknowledgement flags. Classified bound signed-intent window legs retain their ledger-witness horizon after clear. Intents without an authenticated purpose or execution bound count indefinitely. On a mainnet profile a refusal is reported as `submission.tx_timeout` instead, because no second endpoint confirms it. | The error carries no `details` object. Report it to the operator. Once the accounting horizon has passed or the operator has cleared the record, a fresh attempt must still pass the spending window's duplicate and cap checks. Do not resubmit the same bytes. |
-| `policy.approval_consumed` | The approval presented was already spent. A classic approval was spent on a submission. A `stellar_sep43_sign_transaction` approval is spent before the signature is returned; a tombstone write failure after the protected marker is written withholds the signature (`submission.record_unavailable`) while leaving the approval spent. A `stellar_rule_create_commit` approval stays unspent on refusals of the audit outbox drain, signer load, manager build, and local install checks (run without taking a rule lock), and is spent before rule locks, deadline-bounded baseline reads, signing, and RPC calls start, so any post-spend refusal (including `rule_lock`, `baseline_read`, signer, or RPC failures) leaves it spent. A consumed x402 approval cannot be replayed. Its stored digest identifies the final envelope on mainnet or signed authorization entries on testnet. It is not a chain transaction hash. On mainnet the code also answers a proof of another operation, such as a call under another `business_id`. | Do not re-present the same approval. For another operation, present it only under the `business_id` of the call that prepared it. For a classic approval, check that transaction's status before asking for the action again. For `stellar_sep43_sign_transaction`, request a new approval if the signature was withheld. For `stellar_rule_create_commit`, list the account's rules before proposing again. For an x402 payment, request a new payment intent with call 1 and a fresh approval. |
+| `policy.approval_consumed` | The approval presented was already spent. A classic approval was spent on a submission. A `stellar_sep43_sign_transaction` approval is spent before the signature is returned; a tombstone write failure after the protected marker is written withholds the signature (`submission.record_unavailable`) while leaving the approval spent. A `stellar_rule_create_commit` approval stays unspent on refusals of the audit outbox drain, signer load, manager build, and local install checks (run without taking a rule lock), and is spent before rule locks, deadline-bounded baseline reads, signing, and RPC calls start, so any post-spend refusal (including `rule_lock`, `baseline_read`, signer, or RPC failures) leaves it spent. A consumed x402 approval cannot be replayed. Its stored digest identifies the final envelope for protected payments or signed authorization entries on standard testnet. It is not a chain transaction hash. On mainnet the code also answers a proof of another operation, such as a call under another `business_id`. | Do not re-present the same approval. For another operation, present it only under the `business_id` of the call that prepared it. For a classic approval, check that transaction's status before asking for the action again. For `stellar_sep43_sign_transaction`, request a new approval if the signature was withheld. For `stellar_rule_create_commit`, list the account's rules before proposing again. For an x402 payment, request a new payment intent with call 1 and a fresh approval. |
 
 For `pay`, `claim`, sponsored `accounts create`, and `trustline`, `--timeout-seconds` bounds the send and the confirmation poll.
 Each CLI endpoint identity check and each readiness check gets its own 30-second budget.
@@ -939,7 +942,7 @@ the operator. A running MCP server applies a halt from its next call.
 |---|---|---|
 | `profile.halted` | The operator halted the profile. The message names the halt time, the operator's reason, and the resume command. The call was refused before any call-time keyring access, signer read, policy evaluation, or network request; nothing was signed, reserved, or sent. Read-only tools, the resources, and read-only commands keep working. | Stop. Do not retry, do not switch to another profile, and never run `profile resume` yourself. Report the message to the operator; the halt stays until the operator lifts it. |
 | `profile.halt_unreadable` | The data root cannot be resolved, or a halt marker exists but cannot be read: a directory at its path, a file without read permission, or malformed or oversized content. The stop fails closed, so the same actions refuse as under `profile.halted`. | Stop and report the message to the operator. Restore data-directory resolution if it failed. `stellar-agent profile resume <name>` refuses an unreadable marker too, so the operator repairs the file or removes the marker path by hand. |
-| `profile.protected_writes_unavailable` | The profile selects `protections = "mainnet-equivalent"` on testnet (schema version 3). After applicable structural, build, and CLI endpoint checks, every runtime CLI verb that signs or submits and every MCP tool that is not read-only refuses after the halt check before any signer read or network request. Read-only tools and resources keep answering. | Stop and report the message to the operator. Do not retry under another profile. |
+| `profile.protected_writes_unavailable` | The profile selects `protections = "mainnet-equivalent"` on testnet (schema version 3). After applicable structural, build, and CLI endpoint checks, every runtime CLI verb that signs or submits, except the staged `pay` modes, and every MCP tool that is not read-only refuses after the halt check before any signer read or network request. The staged `pay` modes, `--build-only` included, refuse before the endpoint flags and the halt check. Read-only tools and resources keep answering. | Stop and report the message to the operator. Do not retry under another profile. |
 | `validation.reason_invalid` | `profile halt --reason` holds more than 128 characters or a control character. Nothing changed. A blank reason reports `validation.reason_empty`. | Operator-side: shorten the reason or drop the control character. |
 | `io.halt_marker` | `profile halt` could not write the marker, and the profile's halt state is what it was before the command. Or `profile resume` recorded its `profile_resumed` row and could not remove the marker, and the profile stays halted. | Operator-side: check the permissions of the data directory's `profiles` folder, then run the command again. |
 
@@ -1025,8 +1028,8 @@ These outcomes carry `approval.*`, `approve.*`, and audit outbox codes:
 | `approval.consumed` | This approval has already been used. On a CLI mainnet value verb after the passkey ceremony, a submission receipt names the approval and its attempt is no checked non-inclusion of the admitted canonical operation (`this approval was already spent on a submission`), or its durable record belongs to another operation (`this approval belongs to another operation`). The verb exits 1 before signing. | Request a new simulation before seeking another approval. For the CLI case, check the earlier submission's status when a receipt names the approval; for another operation, run the verb again with a new `--business-id`. |
 | `approval.operator_credential_revoked` | The remote operator credential that approved the entry is missing from the profile's `allowed_credentials` list or from the operator-credential store, so its approvals do not count. | Stop. Ask the operator to approve the action again through a surface they still authorize. |
 | `approval.remote_authorization_unavailable` | The profile's remote-approval authorization or the operator-credential store cannot be read, or the profile does not enable remote approval for that chain and relying-party ID. A remote approval cannot be honored while this holds. | Report the code. Have the operator repair the profile or the credential store, then request fresh consent. |
-| `approval.spent_record_unavailable` | The protected spent record is shared by rule approvals, testnet x402, and SEP-43 sign-only. Its cap is 16 markers. An x402 or SEP-43 spend needs one free marker and a rule approval needs two. An unreadable, unwritable or malformed record, or one without those free markers, refuses before releasing a signature or installing a rule. A matching protected nonce marker reports `policy.approval_consumed` on both rule-commit routes and toolset invoke, even while another commit holds the spent-record or pending-store lock. Without that evidence, an unavailable lock reports `approval.spent_record_unavailable`. | Restore keyring access, or wait for capacity to become available. Preserve live markers. |
-| `approval.entry_inconsistent` | The legacy pending payment, claim, or trustline request's stored digest is not the digest of its stored envelope, or its envelope does not decode; or a rule proposal's stored digest is not the digest of what it shows; or the pending MPP charge shows terms that do not match what it would authorize, holds no binding digests, or at commit shows another transport, authority, or target than the prepared request. No surface approves it. | Stop. Report it: the approval store was changed outside the wallet, or the rule proposal holds a digest of another version. Request a fresh simulation for the intended action. |
+| `approval.spent_record_unavailable` | The protected spent record is shared by rule approvals, standard testnet x402, and SEP-43 sign-only. Its cap is 16 markers. An x402 or SEP-43 spend needs one free marker and a rule approval needs two. An unreadable, unwritable or malformed record, or one without those free markers, refuses before releasing a signature or installing a rule. A matching protected nonce marker reports `policy.approval_consumed` on both rule-commit routes and toolset invoke, even while another commit holds the spent-record or pending-store lock. Without that evidence, an unavailable lock reports `approval.spent_record_unavailable`. | Restore keyring access, or wait for capacity to become available. Preserve live markers. |
+| `approval.entry_inconsistent` | The legacy pending payment, claim, or trustline request's stored digest is not the digest of its stored envelope, or its envelope does not decode; or a rule proposal's stored digest is not the digest of what it shows; or the pending MPP charge shows terms that do not match what it would authorize, or holds no binding digests. No surface approves it. | Stop. Report it: the approval store was changed outside the wallet, or the rule proposal holds a digest of another version. Request a fresh simulation for the intended action. |
 | `approve.credential_enroll_code_exhausted` | A signed-origin credential enrollment receives five wrong enrollment codes, then a sixth attempt. No policy credential is exported. | Have the operator restart `approve credential enroll --origin-from` for a new code and type it carefully on the page. |
 | `approve.credential_enroll_origin_missing` | The unsigned policy body passed to `approve credential enroll --origin-from` lacks `approval_origin` and `approval_cert_spki_sha256`. | Have the operator add both keys to the bootstrap body, or enroll locally without `--origin-from`. |
 | `approval.clock_error`, `approval.sha256_hex_error`, `approval.key_decode_failed`, `approval.key_length_error`, `approval.binding_mismatch`, `approval.grant_persist`, `approval.wrong_kind`, `approval.record_failed`, `approval.uid_unavailable`, `approval.store_dir_error`, `approval.permission_denied`, `approval.invalid_nonce_length`, `approval.writer_locked`, `approval.store_open_failed`, `approval.gc_failed` | Approval validation, attestation, storage, or expired-entry collection refuses. | Report the code and diagnostic. Have the operator resolve the approval state, key, identity, clock, or store condition before requesting fresh consent. |
@@ -1120,7 +1123,7 @@ sub-code. A rotation-spanning outage can require `audit reanchor` after restart.
 | `x402.invalid_asset_address` | The requirement's `asset` is not a contract address (C-strkey). | Do not pay with this requirement. Pick another `accepts[]` element, or report the requirement to the operator. |
 | `x402.fees_not_sponsored` | The requirement's `extra.areFeesSponsored` is not the JSON boolean `true`. | Do not pay with this requirement. Pick another `accepts[]` element with sponsored fees, or report the requirement to the operator. |
 | `x402.amount_conversion` | The requirement's `amount` is not a positive integer, or does not fit in a signed 128-bit integer. | Do not pay with this requirement. Pick another `accepts[]` element, or report the requirement to the operator. |
-| `x402.muxed_contract_protocol_unsupported` | The W payee requires protocol 30 or later; the checked endpoint reports an older protocol. Before dispatch, a complete testnet approval pair answers `policy.approval_required`. A later protocol refusal keeps its x402 code. | Choose an eligible requirement or wait for the network upgrade. Preserve the full payee and id. |
+| `x402.muxed_contract_protocol_unsupported` | The W payee requires protocol 30 or later; the checked endpoint reports an older protocol. Before dispatch, a complete standard testnet approval pair answers `policy.approval_required`. A later protocol refusal keeps its x402 code. | Choose an eligible requirement or wait for the network upgrade. Preserve the full payee and id. |
 | `x402.keyring_load_failed` | The signer cannot be loaded, for a reason that has no `auth.*` code of its own. | Do not retry. Ask the operator to check the profile's signer entry. |
 | `x402.auth_entry_sign_failed` | `stellar_x402_create_payment` cannot sign the payer's authorization entry. `stellar_x402_authenticated_payment` reports this as `x402.payment_build_failed`. | Do not retry in a loop. Report it to the operator. |
 | `x402.transaction_build_failed` | `stellar_x402_create_payment` cannot assemble the payment, for example because the re-simulation data does not decode. `stellar_x402_authenticated_payment` reports this as `x402.payment_build_failed`. | Do not retry in a loop. Report it to the operator. |
@@ -1158,9 +1161,10 @@ MPP codes are closed and redacted. Input/selection failures include
 `mpp.authorization_indeterminate`, `mpp.state_unavailable`,
 `mpp.simulation_failed`, `mpp.signing_failed`, and
 `mpp.credential_too_large`. Observation failures are `mpp.receipt_invalid`,
-`mpp.receipt_conflict`, and `mpp.reconciliation_unavailable`. A charge commit
-whose pending approval shows another transport, authority, or target than the
-prepared request refuses with `approval.entry_inconsistent` and commits nothing.
+`mpp.receipt_conflict`, and `mpp.reconciliation_unavailable`. Every commit checks
+the approval again. A missing, expired, rejected or replaced approval returns
+`mpp.approval_invalid`. The same code covers a different transport, authority,
+target or simulated fee. Check the approval and prepared charge before proceeding.
 
 `mpp.authorization_not_found` means no authorization matches the identifier
 you supplied, including on a profile that has never prepared a charge. It is a
@@ -1244,44 +1248,46 @@ Signing through a supplied secondary endpoint does not give that endpoint author
 
 ### x402 owner approval
 
+These approval steps apply to mainnet and standard testnet.
 Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.
-On testnet, a clock reading before approval creation refuses the approval without consuming it.
+On standard testnet, a clock reading before approval creation refuses the approval without consuming it.
 
 When the policy requires approval, the tool queues the payment and returns
 `data.approval` with the approval nonce. Nothing is signed.
 The owner approves with `stellar-agent approve`. The repeated call with
 `approval_nonce` and `approval_attestation` pays.
-Queueing reads no key and runs no SEP-10 exchange.
+Queueing reads no signing seed and runs no SEP-10 exchange.
 
 The approval binds the network, asset, payer, payee including its mux id, and amount.
 The authenticated tool also binds the home domain.
-A call with changed terms or an expired approval answers `policy.approval_required`
-and signs nothing. Final verification follows attestation and payer-key reads,
+On mainnet, a call that reuses a retained business id for a different payment intent answers `operation.business_id_conflict`.
+On mainnet, reusing a completed payment's id and intent returns the recorded outcome before proof verification.
+A proof that fails verification because its terms changed or it expired answers `policy.approval_required` and signs nothing. Final verification follows attestation and payer-key reads,
 immediately before the signing primitive, with no intervening I/O or await.
 
 An approval releases at most one signed authorization.
 A failed or interrupted call can spend it without returning a payment payload.
-On testnet a protected spent marker answers `policy.approval_consumed`, including after payload collection or restoration.
+On standard testnet a protected spent marker answers `policy.approval_consumed`, including after payload collection or restoration.
 Expired markers can be pruned; the protected time floor refuses a restored expired payload with `policy.approval_required`.
-On mainnet a repeated proof of a completed payment answers `policy.approval_required`; only a submission receipt or a proof of another operation answers `policy.approval_consumed`.
+On mainnet, if verification runs, a repeated proof of a completed payment answers `policy.approval_required`. Only a submission receipt or a proof of another operation answers `policy.approval_consumed`.
 The authorization expires within 60 ledgers of the paying call's simulation ledger.
 The protocol estimates five seconds per ledger.
 
 On mainnet, Allow without approval arguments pays in one call under policy authority.
 A supplied proof must verify, even under Allow.
-On testnet, Allow pays without owner approval and ignores supplied approval arguments for valid terms.
+On standard testnet, Allow pays without owner approval and ignores supplied approval arguments for valid terms.
 Owner approval is required only when the policy requires it.
 
-Before testnet dispatch, a complete approval pair answers `policy.approval_required` for invalid network,
+Before standard testnet dispatch, a complete approval pair answers `policy.approval_required` for invalid network,
 asset, amount, or payee terms, including a W payee on an unsupported protocol.
 A later protocol refusal keeps `x402.muxed_contract_protocol_unsupported`.
-On testnet, without approval arguments, an address mismatch under RequireApproval
+On standard testnet, without approval arguments, an address mismatch under RequireApproval
 answers `policy.approval_required_unsupported`. Nothing is queued or signed.
 On mainnet, an address mismatch refuses with `x402.invalid_payment_required`
 before the policy decision.
 
 The CLI labels spent x402 approvals with `payment digest`.
 On mainnet, this hashes the final envelope's base64 text.
-On testnet, this hashes the XDR vector of signed authorization entries.
-Testnet spends approval inside the transmit gate before its authorized audit row and signed RPC request.
-Mainnet retains consumption in authorization state after releasing the consent payload.
+On standard testnet, this hashes the XDR vector of signed authorization entries.
+Standard testnet spends approval inside the transmit gate before its authorized audit row and signed RPC request.
+Mainnet payments retain consumption in authorization state after releasing the consent payload.

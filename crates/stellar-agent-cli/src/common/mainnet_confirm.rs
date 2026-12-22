@@ -1,4 +1,4 @@
-//! Presence-gated consent for one decoded mainnet transaction.
+//! Presence-gated consent for one decoded transaction of a protected profile.
 //!
 //! [`confirm_mainnet_write`] renders the authoritative summary of the
 //! stored intent or envelope, parks its pending entry, releases the pending store and awaits
@@ -63,10 +63,10 @@ use stellar_agent_network::policy_state::{
     PendingApprovalFacts, PersistedWindowStore,
 };
 use stellar_agent_network::{
-    MainnetWriteContext, mainnet::MainnetConsumer, operational::OperationalReport,
+    CheckedChain, CheckedWriteContext, mainnet::MainnetConsumer, operational::OperationalReport,
 };
 
-/// The four classic CLI consumers admitted to mainnet confirmation and writes.
+/// The four classic CLI consumers admitted to checked confirmation and writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClassicCliConsumer {
     /// Classic `pay`.
@@ -219,7 +219,7 @@ impl MainnetWriteSummary {
 
     fn render(
         &self,
-        context: &MainnetWriteContext,
+        context: &CheckedWriteContext<impl CheckedChain>,
         output: &mut impl Write,
     ) -> std::io::Result<()> {
         let esc = super::render::escape_for_terminal;
@@ -380,7 +380,7 @@ impl MainnetWriteSummary {
 pub(crate) async fn cli_mainnet_authority<'w>(
     decision: &MainnetDecision,
     summary: &MainnetWriteSummary,
-    context: &MainnetWriteContext,
+    context: &CheckedWriteContext<impl CheckedChain>,
     policy: &VerifiedPolicy,
     store_path: &Path,
     operation: &OperationHandle,
@@ -436,7 +436,7 @@ pub(crate) fn render_authority_refusal(verb: &str, refusal: CliAuthorityRefusal)
     }
 }
 
-/// Records the operator's presence-gated consent to the mainnet write that
+/// Records the operator's presence-gated consent to the protected write that
 /// `summary` decodes, and returns its witness under `policy`.
 ///
 /// The summary goes to stderr for orientation. The pending entry is parked in
@@ -480,7 +480,7 @@ pub(crate) fn render_authority_refusal(verb: &str, refusal: CliAuthorityRefusal)
 pub(crate) async fn confirm_mainnet_write(
     summary: &MainnetWriteSummary,
     ttl_ms: u64,
-    context: &MainnetWriteContext,
+    context: &CheckedWriteContext<impl CheckedChain>,
     policy: &VerifiedPolicy,
     store_path: &Path,
     operation: &OperationHandle,
@@ -514,7 +514,7 @@ pub(crate) async fn confirm_mainnet_write(
             .replace(CONSENT_LINE, SIGNED_CONSENT_LINE)
             .into_bytes();
     }
-    let integrated = profile.chain_id.is_mainnet() && delivery_enforced(name, summary.kind);
+    let integrated = delivery_enforced(name, summary.kind);
     if !integrated {
         show_summary(&rendered)?;
     }
@@ -606,7 +606,7 @@ enum DurableStart {
 /// Selects and reserves under the producer guard, releasing the audit writer
 /// before opening the inbox. A missing winner refuses unless this call owns its facts.
 fn start_integrated(
-    context: &MainnetWriteContext,
+    context: &CheckedWriteContext<impl CheckedChain>,
     store_path: &Path,
     handle: &OperationHandle,
     entry: PendingApproval,
@@ -723,7 +723,7 @@ fn start_integrated(
 /// A refused open removes only an authenticated disposable orphan, preserving
 /// bindings, attestations and every durable nonce reference.
 fn start_durable(
-    context: &MainnetWriteContext,
+    context: &CheckedWriteContext<impl CheckedChain>,
     store_path: &Path,
     handle: &OperationHandle,
     entry: PendingApproval,
@@ -797,7 +797,7 @@ fn start_durable(
 /// Maps shared validation to CLI refusals and missing-payload guidance.
 fn linked_durable_start(
     pending: &mut PendingApprovalStore,
-    context: &MainnetWriteContext,
+    context: &CheckedWriteContext<impl CheckedChain>,
     handle: &OperationHandle,
     facts: &PendingApprovalFacts,
 ) -> Result<DurableStart, WalletError> {
@@ -861,7 +861,7 @@ fn remove_orphans(
     status: &ApprovalStatus<'_>,
     handle: &OperationHandle,
     facts: &PendingApprovalFacts,
-    context: &MainnetWriteContext,
+    context: &CheckedWriteContext<impl CheckedChain>,
     only_nonce: Option<&str>,
 ) -> Result<PendingApprovalStore, WalletError> {
     let Some(subject) = handle.envelope_xdr().map(approval_subject_classic) else {
@@ -906,7 +906,7 @@ struct CommitCheck<'a> {
 )]
 fn commit_durable(
     pending: PendingApprovalStore,
-    context: &MainnetWriteContext,
+    context: &CheckedWriteContext<impl CheckedChain>,
     policy: &VerifiedPolicy,
     nonce: &str,
     row: ConsentRow,
@@ -975,7 +975,7 @@ fn commit_durable(
 /// `approval.revoked`, `approval.expired` and `approval.attestation_invalid`;
 /// and `approval.consumed` when the record belongs to another operation.
 fn verify_committed(
-    context: &MainnetWriteContext,
+    context: &CheckedWriteContext<impl CheckedChain>,
     policy: &VerifiedPolicy,
     nonce: &str,
     presented: &[u8; 32],
@@ -1128,7 +1128,7 @@ fn open_store(store_path: &Path) -> Result<PendingApprovalStore, WalletError> {
 )]
 fn persist_confirmation(
     summary: &MainnetWriteSummary,
-    context: &MainnetWriteContext,
+    context: &CheckedWriteContext<impl CheckedChain>,
     policy: &VerifiedPolicy,
     store_path: &Path,
     entry: &PendingApproval,
@@ -1665,7 +1665,11 @@ pub(crate) mod tests {
     #[cfg(feature = "mainnet-write")]
     pub(crate) fn confirmation_fixture(
         name: &str,
-    ) -> (ConfirmationFixture, MainnetWriteContext, String) {
+    ) -> (
+        ConfirmationFixture,
+        stellar_agent_network::MainnetWriteContext,
+        String,
+    ) {
         confirmation_fixture_with(name, |_| {})
     }
     /// An enabled mainnet profile whose owner-signed policy admits the
@@ -1675,7 +1679,11 @@ pub(crate) mod tests {
     fn confirmation_fixture_with(
         name: &str,
         edit: impl FnOnce(&mut stellar_agent_core::profile::schema::Profile),
-    ) -> (ConfirmationFixture, MainnetWriteContext, String) {
+    ) -> (
+        ConfirmationFixture,
+        stellar_agent_network::MainnetWriteContext,
+        String,
+    ) {
         use stellar_agent_core::profile::name::ResolvedProfileName;
         // The served source account is at sequence 1, so its next
         // transaction carries sequence 2.
@@ -1711,7 +1719,7 @@ pub(crate) mod tests {
     #[cfg(feature = "mainnet-write")]
     async fn confirm(
         fixture: &MainnetConsentFixture,
-        context: &MainnetWriteContext,
+        context: &stellar_agent_network::MainnetWriteContext,
         summary: &MainnetWriteSummary,
     ) -> Result<ApprovalWitness, WalletError> {
         let handle = prepared_operation(context, "confirm-op", &summary.envelope);
@@ -1731,7 +1739,7 @@ pub(crate) mod tests {
     /// A fresh classic RequireApproval decision of `ttl_ms` under `policy`.
     #[cfg(feature = "mainnet-write")]
     pub(crate) fn governing(
-        context: &MainnetWriteContext,
+        context: &stellar_agent_network::MainnetWriteContext,
         policy: &VerifiedPolicy,
         ttl_ms: u64,
     ) -> MainnetDecision {
@@ -1753,10 +1761,8 @@ pub(crate) mod tests {
     }
 
     /// The audit sink of fixture operation opens, which keeps no rows.
-    #[cfg(feature = "mainnet-write")]
     struct NoRows;
 
-    #[cfg(feature = "mainnet-write")]
     impl stellar_agent_network::policy_state::OperationAudit for NoRows {
         fn append(
             &mut self,
@@ -1767,9 +1773,8 @@ pub(crate) mod tests {
     }
 
     /// A `Prepared` operation under `business_id` whose slot binds `envelope`.
-    #[cfg(feature = "mainnet-write")]
     pub(crate) fn prepared_operation(
-        context: &MainnetWriteContext,
+        context: &CheckedWriteContext<impl CheckedChain>,
         business_id: &str,
         envelope: &str,
     ) -> OperationHandle {
@@ -2170,7 +2175,7 @@ pub(crate) mod tests {
     #[cfg(feature = "mainnet-write")]
     pub(crate) struct Minted<'a> {
         pub(crate) fixture: &'a MainnetConsentFixture,
-        pub(crate) context: &'a MainnetWriteContext,
+        pub(crate) context: &'a stellar_agent_network::MainnetWriteContext,
         pub(crate) policy: &'a VerifiedPolicy,
         pub(crate) operation: &'a OperationHandle,
         pub(crate) envelope: &'a str,
@@ -2190,11 +2195,7 @@ pub(crate) mod tests {
         use stellar_agent_core::approval::mainnet_fixtures::ENABLEMENT_NONCE;
         use stellar_agent_core::cross_check::{CrossCheckValue, ThresholdSet};
         use stellar_agent_core::{
-            mainnet::enablement::verify_enablement,
-            profile::{
-                name::ProfileNameSource, schema::signer_identity_entry_ref,
-                signer_identity::SignerIdentityRecord,
-            },
+            mainnet::enablement::verify_enablement, profile::name::ProfileNameSource,
         };
         use stellar_agent_network::{
             cross_check::{
@@ -2317,20 +2318,7 @@ pub(crate) mod tests {
         let public = ed25519_dalek::SigningKey::from_bytes(&[8; 32])
             .verifying_key()
             .to_bytes();
-        let identity = signer_identity_entry_ref(&profile.mcp_signer_default);
-        keyring_core::Entry::new(&identity.service, &identity.account)
-            .unwrap()
-            .set_password(
-                &SignerIdentityRecord::signed_for_test(
-                    public,
-                    name,
-                    &profile,
-                    &ed25519_dalek::SigningKey::from_bytes(&[11; 32]),
-                )
-                .render()
-                .unwrap(),
-            )
-            .unwrap();
+        fixture.enroll_agent([8; 32]);
         let source = SignedTestEnvelope::builder([8; 32]).unsigned().build();
         let enablement = verify_enablement(
             &policy,
@@ -2469,7 +2457,7 @@ pub(crate) mod tests {
 
     /// The `approval_attested` rows of the profile's audit log.
     #[cfg(feature = "mainnet-write")]
-    fn consent_rows(context: &MainnetWriteContext) -> usize {
+    fn consent_rows(context: &stellar_agent_network::MainnetWriteContext) -> usize {
         std::fs::read_to_string(&context.profile().audit_log_path)
             .unwrap_or_default()
             .lines()
@@ -2773,7 +2761,7 @@ pub(crate) mod tests {
     #[cfg(feature = "mainnet-write")]
     async fn durable(
         fixture: &MainnetConsentFixture,
-        context: &MainnetWriteContext,
+        context: &stellar_agent_network::MainnetWriteContext,
         envelope: &str,
         handle: &OperationHandle,
         ttl_ms: u64,
@@ -2796,7 +2784,7 @@ pub(crate) mod tests {
     /// The authenticated record linked to `handle`'s operation.
     #[cfg(feature = "mainnet-write")]
     fn durable_record(
-        context: &MainnetWriteContext,
+        context: &stellar_agent_network::MainnetWriteContext,
         handle: &OperationHandle,
     ) -> Option<stellar_agent_network::policy_state::WireApproval> {
         let store = PersistedWindowStore::for_profile(context.profile_name());
@@ -2809,7 +2797,7 @@ pub(crate) mod tests {
     /// The stored window record of `handle`'s operation.
     #[cfg(feature = "mainnet-write")]
     fn stored_operation(
-        context: &MainnetWriteContext,
+        context: &stellar_agent_network::MainnetWriteContext,
         handle: &OperationHandle,
     ) -> serde_json::Value {
         let path = stellar_agent_core::profile::schema::default_policy_window_state_path_for(
@@ -3317,7 +3305,7 @@ pub(crate) mod tests {
     #[cfg(feature = "mainnet-write")]
     async fn crash_after_attestation(
         fixture: &MainnetConsentFixture,
-        context: &MainnetWriteContext,
+        context: &stellar_agent_network::MainnetWriteContext,
         envelope: &str,
         handle: &OperationHandle,
     ) -> WalletError {
@@ -3423,7 +3411,7 @@ pub(crate) mod tests {
 
     /// The nonce prefixes of the consent rows in the profile's audit log.
     #[cfg(feature = "mainnet-write")]
-    fn consent_row_nonces(context: &MainnetWriteContext) -> Vec<String> {
+    fn consent_row_nonces(context: &stellar_agent_network::MainnetWriteContext) -> Vec<String> {
         std::fs::read_to_string(&context.profile().audit_log_path)
             .unwrap_or_default()
             .lines()

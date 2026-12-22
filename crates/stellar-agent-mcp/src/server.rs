@@ -652,6 +652,8 @@ fn build_policy_engine(
 /// Both are `Arc`-wrapped for the `Clone` requirement on `WalletServer`.
 #[derive(Clone)]
 pub struct WalletServer {
+    #[cfg(test)]
+    behind_write_latch: bool,
     pub(crate) profile: Arc<Profile>,
     /// The audit binding check stored at startup from the profile's origin.
     ///
@@ -1007,6 +1009,8 @@ impl WalletServer {
         let counterparty_resolver = resolver_for_profile(security_profile);
 
         Ok(Self {
+            #[cfg(test)]
+            behind_write_latch: false,
             context,
             profile: Arc::new(profile),
             audit_binding: BindingCheck::Enforce,
@@ -1274,6 +1278,26 @@ impl WalletServer {
         self.halt_refusal_for_tool(checked)
     }
 
+    /// Reads the security profile directly so the refusal holds even when
+    /// a caller bypasses the transport's write latch. Each tool keeps its
+    /// own mainnet message.
+    pub(crate) fn unsupported_write_refusal(
+        &self,
+        mainnet: impl FnOnce() -> rmcp::model::CallToolResult,
+    ) -> Option<rmcp::model::CallToolResult> {
+        let requirements = self.security_profile().protection_requirements();
+        let error = stellar_agent_core::profile::protections::refuse_unsupported_write(
+            &self.profile_name_for_approval(),
+            requirements,
+        )
+        .err()?;
+        Some(if requirements.chain().is_mainnet() {
+            mainnet()
+        } else {
+            crate::tools::common::business_error_result(error.code(), error.to_string())
+        })
+    }
+
     /// Returns the halt or write-latch refusal for a call of `tool_name`, or
     /// `None` when the call may proceed.
     ///
@@ -1289,25 +1313,29 @@ impl WalletServer {
             return None;
         }
         let name = self.profile_name_for_approval();
-        halt::ensure_not_halted(&name)
+        let refusal = halt::ensure_not_halted(&name)
             .and_then(|()| {
                 stellar_agent_core::profile::protections::runtime_write_latch(
                     &name,
                     self.security_profile().protection_requirements(),
                 )
             })
-            .err()
-            .map(|error| {
-                tracing::warn!(
-                    tool = %stellar_agent_toolsets::sanitise_display(
-                        tool_name,
-                        MAX_LOGGED_TOOL_NAME_CHARS,
-                    ),
-                    code = error.code(),
-                    "stellar-agent-mcp: tool call refused"
-                );
-                crate::tools::common::business_error_result(error.code(), error.to_string())
-            })
+            .err();
+        #[cfg(test)]
+        let refusal = refusal.filter(|error| {
+            !self.behind_write_latch || error.code() != "profile.protected_writes_unavailable"
+        });
+        refusal.map(|error| {
+            tracing::warn!(
+                tool = %stellar_agent_toolsets::sanitise_display(
+                    tool_name,
+                    MAX_LOGGED_TOOL_NAME_CHARS,
+                ),
+                code = error.code(),
+                "stellar-agent-mcp: tool call refused"
+            );
+            crate::tools::common::business_error_result(error.code(), error.to_string())
+        })
     }
 
     /// Resolves the pending-approval store directory, honoring the test-only
@@ -1596,7 +1624,7 @@ impl ServerHandler for WalletServer {
              stellar_sep43_sign_message (SEP-43 signMessage: signs the SEP-53 \
              digest SHA-256('Stellar Signed Message:\\n' + message) with \
              ed25519, returns signedMessage (base64) + signerAddress, NOT \
-             destructive); \
+             destructive; a mainnet or protected testnet profile refuses at entry); \
              stellar_sep43_sign_and_submit_transaction (SEP-43 signAndSubmit / \
              WC v2 stellar_signAndSubmitXDR: signs and submits a \
              TransactionEnvelope XDR, returns signedTxXdr + txHash + status, \
@@ -1619,7 +1647,8 @@ impl ServerHandler for WalletServer {
              the contractmetav0 sep meta entry and return the list of SEPs the \
              contract claims to implement, returns supported_seps:[...], \
              read_only=true); \
-             stellar_sep53_sign_message (SEP-53 prefixed message signing: \
+             stellar_sep53_sign_message (refuses mainnet and protected testnet; \
+             SEP-53 prefixed message signing: \
              SHA-256('Stellar Signed Message:\\n' + message) → ed25519, accepts \
              utf8 or base64 message_encoding, returns signature (base64) + \
              signer_public_key, read_only=false, not destructive); \
@@ -1702,14 +1731,16 @@ impl ServerHandler for WalletServer {
              snapshot (spending_limit, period_ledgers, in_window_spent, \
              remaining_budget, as_of_ledger); in_window_spent/remaining_budget are \
              exact only as of as_of_ledger, read_only=true); \
-             stellar_rule_create (propose step, testnet-only: resolve signers \
+             stellar_rule_create (propose step, refuses mainnet and protected testnet: \
+             resolve signers \
              (delegated, raw external, or webauthn passkey by credential name — \
              resolved to bytes at propose time), policies (raw or typed \
              spending-limit), context, name, expiry, and auth_rule_ids; simulate \
              the add_context_rule installation, mint a domain-separated proposal \
              digest, and park the full resolved definition as a pending \
              approval, returns approval_nonce+expires_at_unix_ms+summary); \
-             stellar_rule_create_commit (commit step, testnet-only: ALWAYS \
+             stellar_rule_create_commit (commit step, refuses mainnet and protected testnet: \
+             ALWAYS \
              requires operator attestation regardless of the policy verdict — \
              the agent never holds rule-write authority; verify the operator's \
              attestation over the resolved definition via a dedicated gate, \
@@ -1851,13 +1882,48 @@ impl WriteContext {
     }
 }
 
-/// Concrete execution still takes the mainnet specialization.
+/// The checked context and startup evidence of an admitted protected write.
 pub(crate) struct MainnetWriteGuard<'a, T = stellar_agent_network::MainnetWriteContext> {
-    pub(crate) context: &'a T,
+    context: &'a T,
     profile: &'a Profile,
     pub(crate) policy: &'a stellar_agent_core::mainnet::verified_policy::VerifiedPolicy,
     pub(crate) enablement: &'a stellar_agent_core::mainnet::enablement::EnablementRecord,
     profiles_dir: &'a Path,
+}
+
+impl<'a, T> MainnetWriteGuard<'a, T> {
+    /// Read-only outside this module, so the context stays with its evidence.
+    pub(crate) fn context(&self) -> &'a T {
+        self.context
+    }
+}
+
+pub(crate) type ClassicWriteGuard<'a> = MainnetWriteGuard<'a, WriteContext>;
+
+impl<'a> ClassicWriteGuard<'a> {
+    /// The classic payment routes execute only a mainnet context.
+    pub(crate) fn execution(&self) -> Result<MainnetWriteGuard<'a>, rmcp::model::CallToolResult> {
+        self.for_chain(|context| match context {
+            WriteContext::Mainnet(context) => Some(context),
+            WriteContext::Testnet(_) => None,
+        })
+        .ok_or_else(crate::tools::common::mainnet_write_forbidden_result)
+    }
+
+    /// The same evidence with the context of the chain that `select` picks.
+    /// The higher-ranked lifetime admits no context of another guard.
+    pub(crate) fn for_chain<T>(
+        &self,
+        select: impl for<'b> FnOnce(&'b WriteContext) -> Option<&'b T>,
+    ) -> Option<MainnetWriteGuard<'a, T>> {
+        Some(MainnetWriteGuard {
+            context: select(self.context)?,
+            profile: self.profile,
+            policy: self.policy,
+            enablement: self.enablement,
+            profiles_dir: self.profiles_dir,
+        })
+    }
 }
 
 impl WalletServer {
@@ -1932,27 +1998,18 @@ impl WalletServer {
         self.settlement_allowed()
     }
 
+    #[cfg(test)]
     pub(crate) fn mainnet_write_admission(
         &self,
         surface: stellar_agent_network::mainnet::MainnetConsumer,
     ) -> Result<MainnetWriteGuard<'_>, rmcp::model::CallToolResult> {
-        let guard = self.write_admission(surface)?;
-        let WriteContext::Mainnet(context) = guard.context else {
-            return Err(crate::tools::common::mainnet_write_forbidden_result());
-        };
-        Ok(MainnetWriteGuard {
-            context,
-            profile: guard.profile,
-            policy: guard.policy,
-            enablement: guard.enablement,
-            profiles_dir: guard.profiles_dir,
-        })
+        self.write_admission(surface)?.execution()
     }
 
-    fn write_admission(
+    pub(crate) fn write_admission(
         &self,
         surface: stellar_agent_network::mainnet::MainnetConsumer,
-    ) -> Result<MainnetWriteGuard<'_, WriteContext>, rmcp::model::CallToolResult> {
+    ) -> Result<ClassicWriteGuard<'_>, rmcp::model::CallToolResult> {
         use stellar_agent_network::mainnet::MainnetConsumer;
         if let Some(refusal) = self.write_entry_refusal("mainnet_write_admission", None) {
             return Err(refusal);
@@ -1976,7 +2033,7 @@ impl WalletServer {
 
     pub(crate) fn write_evidence(
         &self,
-    ) -> Result<MainnetWriteGuard<'_, WriteContext>, rmcp::model::CallToolResult> {
+    ) -> Result<ClassicWriteGuard<'_>, rmcp::model::CallToolResult> {
         use crate::tools::common::business_error_result;
         let refuse = |detail: &str| {
             business_error_result(
@@ -2118,7 +2175,7 @@ impl WalletServer {
         stellar_agent_network::keyring::enrolled_signer(
             guard.enablement.profile(),
             guard.profiles_dir,
-            &self.profile,
+            guard.profile,
             stellar_agent_network::keyring::EnrolledRole::Agent,
             &pin.0,
             &guard.policy.owner(),
@@ -3461,7 +3518,9 @@ pub(crate) mod tests {
                 count_rpc.then(|| stellar_agent_test_support::ConnectionCounter::start().unwrap());
             let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
-            let account = stellar_strkey::ed25519::PublicKey([21; 32]).to_string();
+            let signer = SigningKey::from_bytes(&[21; 32]);
+            let public = signer.verifying_key().to_bytes();
+            let account = stellar_strkey::ed25519::PublicKey(public).to_string();
             let mut profile = if mainnet {
                 Profile::builder_mainnet_named(
                     "operator",
@@ -3525,7 +3584,7 @@ pub(crate) mod tests {
             );
             let record =
                 stellar_agent_core::profile::signer_identity::SignerIdentityRecord::signed_for_test(
-                    [21; 32], "operator", &profile, &key,
+                    public, "operator", &profile, &key,
                 );
             if identity_written {
                 keyring_core::Entry::new(&identity.service, &identity.account)
@@ -3550,6 +3609,26 @@ pub(crate) mod tests {
                 body = document.to_string();
             }
             body.push_str(&format!("\n[[rules]]\nmatch = {{ chain = \"{chain}\", tool = \"stellar_sep43_get_network\" }}\ncriteria = []\ndecision = \"allow\"\n"));
+            let rpc = if !mainnet && enabled && identity_written && !count_rpc {
+                let rule = body
+                    .split_once("[[rules]]")
+                    .unwrap()
+                    .1
+                    .split_once("decision =")
+                    .unwrap()
+                    .0
+                    .replace("stellar_pay", "stellar_x402_create_payment")
+                    .replace(
+                        "criteria = [",
+                        r#"criteria = [
+    { kind = "minimum_reserve", margin_stroops = 1 },
+    { kind = "approval_above", asset = "native", max_stroops = "10" },"#,
+                    );
+                body.push_str(&format!("\n[[rules]]{rule}decision = \"allow\"\n"));
+                Some(wiremock::MockServer::start().await)
+            } else {
+                None
+            };
             let install = |body: &str| {
                 let signature = stellar_agent_core::policy::v1::signature::sign(
                     &stellar_agent_core::policy::v1::signature::digest(
@@ -3580,8 +3659,11 @@ pub(crate) mod tests {
                     .set_password("installation-nonce")
                     .unwrap();
             }
-            let server = if let Some(counter) = &counter {
-                let endpoint = counter.https_uri();
+            let endpoint = counter
+                .as_ref()
+                .map(|counter| counter.https_uri())
+                .or_else(|| rpc.as_ref().map(wiremock::MockServer::uri));
+            let server = if let Some(endpoint) = endpoint {
                 WalletServer::new_with_selection_and_routes_for_test(
                     profile.clone(),
                     ProfileNameSource::Flag,
@@ -3608,7 +3690,7 @@ pub(crate) mod tests {
                 assert!(error.to_string().contains("signer"), "{error}");
                 continue;
             }
-            let server = server.unwrap();
+            let mut server = server.unwrap();
             assert!(server.verified_policy.is_some());
             assert_eq!(
                 server
@@ -3632,6 +3714,48 @@ pub(crate) mod tests {
                 )
                 .unwrap();
                 assert!(!server.settlement_allowed_for(standard).unwrap());
+                server.behind_write_latch = true;
+                use crate::tools::mainnet_entry_refusal_tests::{call_direct, startup_write_cases};
+                if !count_rpc {
+                    let rpc = wiremock::MockServer::start().await;
+                    wiremock::Mock::given(wiremock::matchers::method("POST"))
+                        .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                            serde_json::json!({
+                                "passphrase": profile.network_passphrase, "protocolVersion": 30
+                            }),
+                        ))
+                        .expect(1)
+                        .mount(&rpc)
+                        .await;
+                    let mut routed = WalletServer::new_with_selection_and_routes_for_test(
+                        profile.clone(),
+                        ProfileNameSource::Flag,
+                        &profiles,
+                        &[
+                            ("rpc.example.invalid", &rpc.uri()),
+                            ("oracle.example.invalid", &rpc.uri()),
+                        ],
+                    )
+                    .unwrap();
+                    routed.behind_write_latch = true;
+                    let (_, mut pay) = startup_write_cases(chain)
+                        .into_iter()
+                        .find(|(name, _)| *name == "stellar_pay")
+                        .unwrap();
+                    pay["business_id"] = "protected-prepare".into();
+                    pay["fee"] = "invalid".into();
+                    let result = routed
+                        .call_stellar_pay(serde_json::from_value(pay).unwrap())
+                        .await;
+                    assert!(
+                        matches!(&result, Err(error) if error.message.starts_with("invalid fee:")),
+                        "protected preparation binds the fee before account reads: {result:?}"
+                    );
+                }
+                Arc::make_mut(&mut server.profile)
+                    .mcp_signer_default
+                    .account
+                    .clear();
                 let guard = server.write_evidence().unwrap();
                 server.compare_startup(&guard).unwrap();
                 server.mainnet_enrolled_signer(&guard).unwrap();
@@ -3640,11 +3764,177 @@ pub(crate) mod tests {
                     .unwrap()
                     .set_password("changed")
                     .unwrap();
-                assert!(server.compare_startup(&guard).is_err());
+                for (tool, args) in startup_write_cases(chain) {
+                    if matches!(
+                        tool,
+                        "stellar_pay"
+                            | "stellar_pay_commit"
+                            | "stellar_toolset_invoke"
+                            | "stellar_x402_create_payment"
+                    ) {
+                        let refusal = call_direct(&server, tool, args).await;
+                        assert_eq!(
+                            crate::tools::common::assert_business_envelope(&refusal).1,
+                            "enablement or policy changed, restart the server",
+                            "{tool}"
+                        );
+                    }
+                }
                 keyring_core::Entry::new(&nonce.service, &nonce.account)
                     .unwrap()
                     .set_password("installation-nonce")
                     .unwrap();
+                if let Some(rpc) = &rpc {
+                    use crate::tools::x402_create_payment::approval_tests::{mount_rpc, value};
+                    let simulations = mount_rpc(rpc, &account).await;
+                    let coord = &profile.mcp_signer_default;
+                    keyring_core::Entry::new(&coord.service, &coord.account)
+                        .unwrap()
+                        .set_password(
+                            &stellar_strkey::ed25519::PrivateKey(signer.to_bytes())
+                                .as_unredacted()
+                                .to_string(),
+                        )
+                        .unwrap();
+                    for key in [
+                        &profile.policy_window_state_key_id,
+                        &profile.audit_log_hash_chain_key_id,
+                        &profile.attestation_key_id,
+                    ] {
+                        stellar_agent_network::keyring::rotate_keyring_secret_32(
+                            &key.service,
+                            &key.account,
+                        )
+                        .unwrap();
+                    }
+                    let (tool, mut args) = startup_write_cases(chain)
+                        .into_iter()
+                        .find(|(name, _)| *name == "stellar_x402_create_payment")
+                        .unwrap();
+                    let mut terms: Value =
+                        serde_json::from_str(args["payment_required"].as_str().unwrap()).unwrap();
+                    terms["amount"] = "10".into();
+                    terms["asset"] = stellar_agent_core::asset_id::CanonicalAsset::Native
+                        .sac_contract_id(&profile.network_passphrase)
+                        .unwrap()
+                        .into();
+                    terms["payTo"] =
+                        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".into();
+                    args["payment_required"] = terms.to_string().into();
+                    for missing in [true, false] {
+                        let mut invalid = server.clone();
+                        let reason = if missing {
+                            invalid.write_context = None;
+                            "protected writes require the enabled profile context"
+                        } else {
+                            invalid.context.chain_id =
+                                stellar_agent_core::profile::caip2::Caip2::Mainnet;
+                            "protected writes require matching policy and profile"
+                        };
+                        let refusal = value(&call_direct(&invalid, tool, args.clone()).await);
+                        assert_eq!(refusal["error"]["code"], "network.mainnet_write_forbidden");
+                        assert_eq!(
+                            refusal["error"]["message"],
+                            format!("network.mainnet_write_forbidden: {reason}")
+                        );
+                    }
+                    assert!(rpc.received_requests().await.unwrap().is_empty());
+                    let mut incomplete = args.clone();
+                    incomplete["business_id"] = Value::Null;
+                    let missing = value(&call_direct(&server, tool, incomplete).await);
+                    assert_eq!(missing["error"]["code"], "validation.business_id_required");
+                    let paid = value(&call_direct(&server, tool, args.clone()).await);
+                    assert!(paid["data"]["paymentSignature"].is_string(), "{paid}");
+                    let replay = value(&call_direct(&server, tool, args.clone()).await);
+                    assert_eq!(
+                        replay["data"]["operation"]["state"], "payload_released",
+                        "{replay}"
+                    );
+                    assert!(replay["data"].get("paymentSignature").is_none());
+                    let authorized = || {
+                        use stellar_agent_core::audit_log::{
+                            EventKind, test_helpers::verified_audit_entries_from_path,
+                        };
+                        verified_audit_entries_from_path(&profile.audit_log_path)
+                            .iter()
+                            .filter(|row| {
+                                matches!(
+                                    row.event_kind,
+                                    EventKind::X402PaymentAuthorized {
+                                        policy_sequence: Some(7),
+                                        ..
+                                    }
+                                )
+                            })
+                            .count()
+                    };
+                    assert_eq!(authorized(), 1);
+                    terms["amount"] = "11".into();
+                    args["payment_required"] = terms.to_string().into();
+                    let conflict = value(&call_direct(&server, tool, args.clone()).await);
+                    assert_eq!(conflict["error"]["code"], "operation.business_id_conflict");
+                    use crate::tools::x402_create_payment::approval_tests::{
+                        RECORD_FAILURES, check_record_fault,
+                    };
+                    use stellar_agent_network::policy_state::{ApprovalState, ApprovalStatus};
+                    for (n, fault) in std::iter::once(None)
+                        .chain(RECORD_FAILURES.map(Some))
+                        .enumerate()
+                    {
+                        let id = format!("approved-payment-{n}");
+                        let mut args = args.clone();
+                        args["business_id"] = id.clone().into();
+                        terms["amount"] = (11 + n).to_string().into();
+                        args["payment_required"] = terms.to_string().into();
+                        let pending = value(&call_direct(&server, tool, args.clone()).await);
+                        let nonce = pending["data"]["approval"]["approval_nonce"].as_str();
+                        assert!(nonce.is_some(), "{pending}");
+                        let nonce = nonce.unwrap();
+                        if fault.is_none() {
+                            let retry = value(&call_direct(&server, tool, args.clone()).await);
+                            assert_eq!(
+                                retry["data"]["approval"]["approval_nonce"], nonce,
+                                "{retry}"
+                            );
+                            assert_eq!(simulations.load(std::sync::atomic::Ordering::SeqCst), 2);
+                        }
+                        let entry = stellar_agent_core::approval::PendingApprovalStore::open(
+                            server.resolve_approval_dir().unwrap().join("operator.toml"),
+                        )
+                        .unwrap()
+                        .get(nonce)
+                        .unwrap()
+                        .clone();
+                        args["approval_nonce"] = nonce.into();
+                        args["approval_attestation"] = crate::tools::common::tests::attest_with(
+                            &server, &entry, "operator", chain, true,
+                        )
+                        .into();
+                        let payment =
+                            async { value(&call_direct(&server, tool, args.clone()).await) };
+                        if let Some(expected) = fault {
+                            check_record_fault(&server, &id, expected, payment).await;
+                        } else {
+                            let paid = payment.await;
+                            assert!(paid["data"]["paymentSignature"].is_string(), "{paid}");
+                            let replay = value(&call_direct(&server, tool, args).await);
+                            assert_eq!(
+                                replay["data"]["operation"]["state"], "payload_released",
+                                "{replay}"
+                            );
+                        }
+                        assert_eq!(authorized(), n + 2);
+                        assert_eq!(
+                            ApprovalStatus::new(&server.window_store, server.security_profile())
+                                .find_by_nonce(nonce)
+                                .unwrap()
+                                .unwrap()
+                                .record
+                                .state,
+                            ApprovalState::Consumed
+                        );
+                    }
+                }
                 let mut overlay = profile.clone();
                 overlay.secondary_rpc_url = Some("https://override.example.invalid".into());
                 assert!(
@@ -3664,6 +3954,7 @@ pub(crate) mod tests {
                 mixed.policy = next.verified_policy.as_deref().unwrap();
                 mixed.enablement = guard.enablement;
                 assert!(server.compare_startup(&mixed).is_err());
+                server.behind_write_latch = false;
                 if count_rpc {
                     // Exercise the loaded latch alone on the transport run that counts connections.
                     std::fs::remove_file(profiles.join("operator.toml")).unwrap();

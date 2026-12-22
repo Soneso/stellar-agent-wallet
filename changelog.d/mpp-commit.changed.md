@@ -1,0 +1,2 @@
+- `verify_pending_approval` returns the checked MPP record without changing its state. Commit reports a mismatched request context as `mpp.approval_invalid`, replacing `approval.entry_inconsistent`.
+- `persist_prepared_authorization` returns `mpp.network_forbidden` for a non-testnet passphrase before storing an authorization or creating an approval entry.

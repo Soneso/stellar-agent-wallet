@@ -23,7 +23,7 @@ These commands do not accept `--output`; they always emit JSON. The `pool` subco
 
 ### Network constraint
 
-The default network is testnet (`stellar:testnet`). `vault deposit`, `vault withdraw`, `trade`, and `pool init` refuse a mainnet profile with `network.mainnet_write_forbidden` before signer access and any RPC call. Of the `pool` commands, only `pool init` signs. Per-network contract pins constrain the DeFi commands as well. Soroswap pins a different router per network, and `trade` signs against the testnet router. The DeFindex vault WASM hash is identical on testnet and mainnet. Friendbot funding remains testnet-only. For the contract-pinning and venue model, see [Protocols and venues](../protocols.md).
+The default network is testnet (`stellar:testnet`). `vault deposit`, `vault withdraw`, `trade`, and `pool init` refuse a mainnet profile with `network.mainnet_write_forbidden` before signer access and any RPC call. Of the `pool` commands, only `pool init` signs. It also refuses protected testnet before taking the lock. Per-network contract pins constrain the DeFi commands as well. Soroswap pins a different router per network, and `trade` signs against the testnet router. The DeFindex vault WASM hash is identical on testnet and mainnet. Friendbot funding remains testnet-only. For the contract-pinning and venue model, see [Protocols and venues](../protocols.md).
 
 ## `stellar-agent vault deposit`
 
@@ -141,7 +141,9 @@ A sent creation the endpoint reports as failed, or whose outcome is unknown, hol
 
 `--size` must be in `1..=19`; the funder plus the channels must fit the 20-signature cap. Size and existing-pool refusals use `internal.unexpected_state`, with the pool reason in the message. Recovery-checkpoint failures use `submission.record_unavailable`; keyring and network failures retain their typed codes when available.
 
-`pool init` keeps an advisory lock file `profiles/<name>.pool-init.lock`. The first run creates it, also when the run refuses, and nothing removes it. A second run while the lock is held refuses with `submission.record_unavailable` and `another pool initialization is running`.
+After checking size, `pool init` checks the profile before creating or taking the advisory lock at `profiles/<name>.pool-init.lock`. This applies to fresh runs, `--resume` and `--force`. Mainnet returns `network.mainnet_write_forbidden` and protected testnet returns `profile.protected_writes_unavailable`.
+
+The command reloads and checks the profile under the lock in case it changed. The lock file stays on disk. A second run that passes the profile checks while the lock is held refuses with `submission.record_unavailable` and `another pool initialization is running`.
 
 An existing pool seed requires `--force` for replacement. Replacing a completed pool's seed makes its funded channels unreachable through that seed. While initialization is pending, `--force` refuses: use `--resume` to complete it. An ambiguous keyring existence probe also refuses replacement.
 

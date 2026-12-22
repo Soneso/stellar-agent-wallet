@@ -44,7 +44,7 @@ pub enum AuthorizationStatus {
     Prepared,
     /// A dedicated approval is pending.
     ApprovalPending,
-    /// All pre-signing gates passed and commit may claim the record.
+    /// Commit must still verify any approval nonce before claiming the record.
     Ready,
     /// Commit has exclusively claimed the record.
     Authorizing,

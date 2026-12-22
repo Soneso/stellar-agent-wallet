@@ -14,8 +14,8 @@
 //! | `--function <NAME>` | yes | Function name (must match scheduled). |
 //! | `--operation-id <HEX>` | yes | 64-char hex operation identifier. |
 //! | `--salt <HEX>` | yes | 64-char hex salt used when scheduling. |
-//! | `--rpc-url <URL>` | no | Primary Soroban RPC; the profile endpoint when absent; refused on mainnet. |
-//! | `--secondary-rpc-url <URL>` | yes, unless the profile sets it | Ledger witness and cross-RPC validation, on a host other than the primary's; refused on mainnet. |
+//! | `--rpc-url <URL>` | no | Primary Soroban RPC; the profile endpoint when absent. |
+//! | `--secondary-rpc-url <URL>` | yes, unless the profile sets it | Ledger witness and cross-RPC validation, on a host other than the primary's. |
 //! | `--network {testnet\|mainnet}` | no | Must equal the profile's chain when given. |
 //! | `--signer-secret-env <VAR>` | no | Env var holding the executor S-strkey. |
 //! | `--profile <NAME>` | no | Profile name. |
@@ -97,14 +97,12 @@ pub(super) struct ExecuteArgs {
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
     rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
     secondary_rpc_url: Option<String>,

@@ -101,15 +101,12 @@ use uuid::Uuid;
 
 use crate::commands::policy_engine::load_v1_policy_engine;
 use crate::commands::smart_account::common::{
-    SignerSourceFlags, construct_signers_manager_from_fields, emit_multicall_registry_error,
-    emit_sa_error, map_access_error, open_audit_writer, resolve_signer, signing_secondary_rpc_url,
+    SignerSourceFlags, WriteEntry, construct_signers_manager_from_fields,
+    emit_multicall_registry_error, emit_sa_error, open_audit_writer, resolve_signer,
+    signing_secondary_rpc_url, write_entry,
 };
-use crate::common::network::{
-    EndpointFlags, EndpointUrlFlag, TargetNetwork, network_context_for_command,
-};
-use crate::common::profile_access::load_profile_or_synthesize_testnet;
+use crate::common::network::{EndpointFlags, EndpointUrlFlag, TargetNetwork};
 use crate::common::render::render_json;
-use crate::common::resolve_profile_name;
 use crate::common::signer_ceremony::record_mlock_degradation;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -174,7 +171,6 @@ pub(super) struct MulticallArgs {
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
     secondary_rpc_url: Option<String>,
@@ -186,7 +182,6 @@ pub(super) struct MulticallArgs {
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
     rpc_url: Option<String>,
@@ -288,43 +283,26 @@ pub(super) async fn run(args: &MulticallArgs) -> i32 {
         return 1;
     }
 
-    let resolved_profile = resolve_profile_name(args.profile.as_deref());
-    let profile_name = resolved_profile.name.clone();
-    let (profile, origin) = match load_profile_or_synthesize_testnet(&resolved_profile) {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            render_json(&Envelope::<()>::err(&map_access_error(&error)));
-            return 1;
-        }
-    };
-    // Write admission: before the policy engine, the keyring, the signer and any RPC request.
-    if let Err(error) =
-        crate::common::profile_access::ensure_cli_write_admitted(&profile, &profile_name)
-    {
-        render_json(&Envelope::<()>::err(&error));
-        return 1;
-    }
-    let context = match network_context_for_command(
-        &profile,
-        &profile_name,
+    let WriteEntry {
+        resolved,
+        profile,
+        origin,
+        context,
+    } = match write_entry(
+        args.profile.as_deref(),
         EndpointFlags {
             network: args.network,
             rpc_url: args.rpc_url.as_deref(),
             secondary_rpc_url: args.secondary_rpc_url.as_deref(),
         },
     ) {
-        Ok(context) => context,
+        Ok(entry) => entry,
         Err(e) => {
             render_json(&Envelope::<()>::err(&e));
             return 1;
         }
     };
-    if context.chain_id.is_mainnet() {
-        let e =
-            WalletError::Network(stellar_agent_core::error::NetworkError::MainnetWriteForbidden);
-        render_json(&Envelope::<()>::err(&e));
-        return 1;
-    }
+    let profile_name = resolved.name;
 
     // Load the multicall registry.
     let networks_toml_path = match default_networks_toml_path() {

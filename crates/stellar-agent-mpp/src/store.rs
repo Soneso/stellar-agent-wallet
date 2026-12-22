@@ -826,7 +826,27 @@ impl MppAuthorizationStore {
         authorization_id: &str,
         now_unix: i64,
     ) -> Result<AuthorizationRecord, MppError> {
+        self.claim(authorization_id, now_unix, None)
+    }
+
+    pub(crate) fn claim(
+        &self,
+        authorization_id: &str,
+        now_unix: i64,
+        checked: Option<(&AuthorizationRecord, &[u8; 32])>,
+    ) -> Result<AuthorizationRecord, MppError> {
         self.update_record(authorization_id, MppError::state_unavailable, |record| {
+            if let Some((expected, artifact_hash)) = checked {
+                if record.approval_nonce() != expected.approval_nonce()
+                    || record.fingerprint() != expected.fingerprint()
+                    || record.prepared_charge()?.artifact_hash() != artifact_hash
+                {
+                    return Err(concurrent_update_error());
+                }
+                if record.status() == AuthorizationStatus::ApprovalPending {
+                    record.allow_commit(now_unix)?;
+                }
+            }
             let remaining = record
                 .expires_at()
                 .checked_sub(now_unix)

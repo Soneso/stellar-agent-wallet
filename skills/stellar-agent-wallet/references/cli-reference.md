@@ -5,12 +5,14 @@ for build configuration, admitted operations, and exclusions.
 
 The four classic CLI writes reconcile the profile, check structural/build
 refusal, validate endpoint flags, then check disk halt and the loaded latch.
-Mainnet staged pay/claim refuses in both builds. Mainnet Friendbot creation returns
+Mainnet staged pay/claim refuses in both builds. Protected testnet staged pay refuses
+with `profile.protected_writes_unavailable` before flags or halt. Mainnet Friendbot creation returns
 `network.friendbot_mainnet_forbidden` before flags or halt in both builds.
 Without `mainnet-write`, full classic writes return `network.mainnet_write_forbidden`
 with `this mainnet write is structurally refused` before flags or halt.
-Network mismatch precedes protected endpoint-override refusal, including testnet build-only.
-Trustline has no endpoint flags. Testnet build-only keeps its halt exemption.
+Network mismatch precedes protected endpoint-override refusal, including testnet claim build-only.
+Trustline has no endpoint flags. Standard testnet pay build-only and testnet claim build-only
+keep their halt exemption.
 
 Use MCP tools for agent payments, account creation, trustlines, and claims.
 Their paired commit tools carry the pending-store approval loop; see
@@ -55,8 +57,8 @@ allows the action.
 Passkey registration creates a pending ceremony entry too.
 Every transaction-signing or submitting verb retains the halt check and the
 protected-testnet write latch (`profile.protected_writes_unavailable`).
-Smart-account governance, deployment, and `pool init` also keep the mainnet
-refusal.
+Smart-account writes and `pool init` refuse mainnet and protected testnet
+independently of the latch. This includes deployment with `--dry-run`.
 Reads, key, policy, and approval ceremonies, and CLI state recording and
 reconciliation stay usable while halted or on a protected testnet profile.
 
@@ -234,9 +236,15 @@ Read-only inspection remains available. `tx` signs nothing. Smart-account writes
 DeFi, and pool submission are excluded on mainnet. `smart-account rules verify-pins`,
 `signers list`, and `signers refresh` retain local audit writes without signing.
 A persisted profile therefore needs its audit key initialized.
-Friendbot reports `network.friendbot_mainnet_forbidden`; MPP reports
-`mpp.network_forbidden`. `--network mainnet` on a testnet profile reports
-`profile.network_flag_mismatch` before write admission.
+Friendbot reports `network.friendbot_mainnet_forbidden`.
+Both fresh and resumed `mpp charge authorize` calls exit 1 with
+`network.mainnet_write_forbidden` on mainnet or
+`profile.protected_writes_unavailable` on protected testnet.
+Other `mpp` commands report `mpp.network_forbidden` on mainnet. On standard testnet, a conflicting `--network mainnet` flag
+reports `profile.network_flag_mismatch` when the command checks network flags.
+Smart-account writes and `accounts deploy-c` check halt and profile support first.
+They refuse mainnet with `network.mainnet_write_forbidden` and protected testnet
+with `profile.protected_writes_unavailable`, even with conflicting flags.
 
 The wallet's own signing paths sign mainnet payloads only under mainnet
 authorization. The library signers enforce it too: every `Signer`, the public
@@ -260,6 +268,7 @@ before policy evaluation. `accounts create` reads the sponsoring account.
 Testnet `pay` and `claim` check floors in full and build-only mode under
 `stellar_pay` and `stellar_claim`. Sign-only and submit-only check decoded
 envelopes under `stellar_pay_commit` and `stellar_claim_commit`.
+The stages of `pay` check floors only on standard testnet.
 The additional trustline floor read includes the requested trustline.
 Typed classic floor denials retain their code and use
 `<verb> operation denied by operator policy` as the CLI message.
@@ -333,7 +342,7 @@ no envelope hash.
 
 ### `accounts deploy-c [flags]`
 
-Deploys a new OpenZeppelin smart-account (C-account) contract via `CreateContractV2`; the genesis signer is installed through the contract `__constructor`. Signs source-account credentials with the deployer key (except `--dry-run`, which derives the C-strkey deterministically with no signing or RPC). `mainnet` parses but is structurally refused for writes.
+Deploys a new OpenZeppelin smart-account (C-account) contract via `CreateContractV2`; the genesis signer is installed through the contract `__constructor`. Signs source-account credentials with the deployer key (except `--dry-run`, which derives the C-strkey deterministically with no signing or RPC). Deployment refuses mainnet and protected testnet, including `--dry-run`.
 
 Argument groups: deployer (exactly one) `--deployer-secret-env` xor `--sign-with-ledger`; salt (at most one) `--salt-hex` xor `--salt-random` (random when neither given); genesis signer source (exactly one) `--initial-signer` xor `--signer-webauthn` xor `--signer-ed25519` xor `--signer-external` (with `--signer-key-data`). `__constructor` takes a single-element signer vec, so exactly one genesis signer is ever installed.
 
@@ -370,7 +379,7 @@ unset DEPLOYER_SK
 
 ## pay
 
-`pay <DESTINATION> <AMOUNT> [ASSET] [flags]`: sends a classic payment, enforcing SEP-29 memo-required before signing. By default builds, signs, and submits atomically. Configured mainnet full mode requires feature-enabled authorization. Staged modes are excluded on mainnet. `--use-oz-relayer` is not implemented and declines.
+`pay <DESTINATION> <AMOUNT> [ASSET] [flags]`: sends a classic payment, enforcing SEP-29 memo-required before signing. By default builds, signs, and submits atomically. Configured mainnet full mode requires feature-enabled authorization. Staged modes are excluded on protected profiles. `--use-oz-relayer` is not implemented and declines.
 
 Staged pipeline (mutually exclusive): `--build-only` emits unsigned envelope XDR and exits; `--sign-only <XDR>` signs a prebuilt envelope and emits signed XDR; `--submit-only <XDR>` submits a pre-signed envelope.
 
@@ -396,7 +405,7 @@ Memo flags are a mutually exclusive group (at most one).
 
 Under `policy.engine = "v1"` `pay` evaluates operator policy before signing. The staged `--sign-only` / `--submit-only` stages gate too: they decode the supplied envelope and match rules under the `stellar_pay_commit` tool name, and deny `policy.deny.unsizable_value_effect` on an envelope the decoder cannot size unless the matched rule sets `allow_opaque_signing = true`. A staged envelope holding one `transfer(Account, Contract, I128)` invocation is a payment, never an unsizable envelope: it refuses before the keyring and any request, also under `allow_opaque_signing = true`. Without a valid `ASSET` the code is `validation.contract_payment_invalid`. Otherwise it is `validation.contract_payment_memo_unsupported` when the envelope carries a memo, `validation.contract_payment_unavailable` once proven for `ASSET`, and `validation.contract_payment_invalid` when not proven.
 
-A C contract or W muxed contract destination refuses in the full pipeline and `--build-only` with `validation.contract_payment_unavailable` ("Contract payments are not available on this payment surface."), or with `validation.contract_payment_memo_unsupported` when any memo flag is set. On mainnet the mode refusal of `--build-only`, `--sign-only` and `--submit-only` and the mainnet-write feature refusal come first; the contract refusal follows them and precedes the keyring and any request.
+A C contract or W muxed contract destination refuses in the full pipeline and `--build-only` with `validation.contract_payment_unavailable` ("Contract payments are not available on this payment surface."), or with `validation.contract_payment_memo_unsupported` when any memo flag is set. On a protected profile the mode refusal of `--build-only`, `--sign-only` and `--submit-only`, and on mainnet the mainnet-write feature refusal, come first; the contract refusal follows them and precedes the keyring and any request.
 
 `--submit-only` runs the endpoint identity check before the policy gate and before the audit-key pre-flight, on the client that later reconciles, reads the gate's account views, and sends. An `--rpc-url` pointing at a different network than `--network` is therefore refused early. The check reads the endpoint's protocol version too and applies the same protocol rule as the submit layer, under its own pre-send budget; the submission then starts a fresh one. It also requires an already-signed envelope: handing it the unsigned XDR that `--build-only` emitted is refused with `network.envelope_unsigned` before anything is sent. `claim --submit-only` behaves the same way.
 
@@ -404,10 +413,11 @@ After the policy gate every `pay` stage checks the per-operation fee against the
 effective signed/profile `classic_max_fee_per_op_stroops`: the selected fee in the full
 pipeline and `--build-only`, the decoded envelope fee in `--sign-only` and
 `--submit-only`. A fee above the cap exits 1 with `fees.percentile_exceeds_cap`,
-and the message names the fee's source and the remedy. A protected action without
+and the message names the fee's source and the remedy. A protected profile reaches
+this check only in the full pipeline of `pay`. A protected action without
 its required cap refuses with `validation.mainnet_fee_cap_required`.
 Protected signed checks require a signed cap even when the profile sets one.
-Unsigned build checks require the stored cap on protected profiles.
+An unsigned `claim --build-only` check requires the stored cap on protected testnet.
 
 The full pipeline, `--sign-only`, and `--submit-only` then obtain the
 cross-check witness before the audit pre-flight, the signer, and the send. The
@@ -674,9 +684,11 @@ stellar-agent counterparty refresh circle.com --profile default
 
 ## smart-account
 
-Invoke as `stellar-agent smart-account <verb>` or via the shorter `sa` alias. Administration of an on-chain OpenZeppelin smart-account: context rules, signer sets and thresholds, policy contracts, supporting infrastructure (verifier registry, multicall router registry, upgrade timelock), and multicall submission. Context-rule-authorized operations sign the smart-account auth digest, binding the authorizing rule ids. Timelock writes use direct G-key Soroban authorization. Signing verbs take a signer source (exactly one of `--signer-secret-env <VAR>` or `--sign-with-ledger`, plus `--account-index <INDEX>`, default `0`). Most on-chain signing verbs structurally refuse `mainnet`. `--output` is available on `rules`, `execute`, `list-rules`, `list-verifiers`, `list-intents`, `deploy-webauthn-verifier`, `deploy-ed25519-verifier`, `deploy-spending-limit-policy`, and `deploy-policy` (`json` default, `table` where offered). The `signers`, `timelock`, `migrate-verifier`, `multicall`, `register-multicall`, and `unregister-multicall` verbs do not accept it.
+Invoke as `stellar-agent smart-account <verb>` or via the shorter `sa` alias. Administration of an on-chain OpenZeppelin smart-account: context rules, signer sets and thresholds, policy contracts, supporting infrastructure (verifier registry, multicall router registry, upgrade timelock), and multicall submission. Context-rule-authorized operations sign the smart-account auth digest, binding the authorizing rule ids. Timelock writes use direct G-key Soroban authorization. Signing verbs take a signer source (exactly one of `--signer-secret-env <VAR>` or `--sign-with-ledger`, plus `--account-index <INDEX>`, default `0`). `--output` is available on `rules`, `execute`, `list-rules`, `list-verifiers`, `list-intents`, `deploy-webauthn-verifier`, `deploy-ed25519-verifier`, `deploy-spending-limit-policy`, and `deploy-policy` (`json` default, `table` where offered). The `signers`, `timelock`, `migrate-verifier`, `multicall`, `register-multicall`, and `unregister-multicall` verbs do not accept it.
 
-Every verb's exact flags, the mainnet-refusal matrix, signer-kind discriminators, WASM-hash pinning and override flags, and worked examples live in [`smart-accounts.md`](smart-accounts.md). Per-verb index:
+Smart-account transactions refuse mainnet and protected testnet. This includes `--dry-run` for all four deploy verbs.
+
+Every verb's exact flags, the network restrictions, signer-kind discriminators, WASM-hash pinning and override flags, and worked examples live in [`smart-accounts.md`](smart-accounts.md). Per-verb index:
 
 | Verb | Purpose |
 |---|---|
@@ -701,15 +713,15 @@ Every verb's exact flags, the mainnet-refusal matrix, signer-kind discriminators
 | `signers batch-add` | Add multiple signers in one transaction (cap 15). A rule without a simple-threshold policy accepts a batch. Pin-record update and override flags as `signers add` |
 | `execute` | Submit one `CallContract` invocation authorized by a rule and signed by an External-Ed25519 rule signer (the delegation verb); `--auth-rule-id` has NO default; no MCP equivalent. Refuses before signing with `sa.signer_set_missing_baseline` when a rule has no signer-set baseline, and `sa.audit_log` on an audit-log integrity error. It refuses with `sa.verifier_hash_drift` / `sa.policy_hash_drift` when a rule's verifier or policy differs from its pin, and `sa.pin_check_unavailable` when the drift check cannot run. `sa.pinned_policy_absent` refuses a rule whose record holds policy pins while the rule has no policy on chain. `sa.pinned_verifier_absent` refuses a rule holding an `External` signer while its record pins no verifier. `sa.verifier_wasm_revoked` / `sa.verifier_wasm_retired` refuses a rule whose pin record pins a verifier hash the allowlist marks revoked or retired. `sa.signer_set_diverged` refuses a rule whose signers differ from its baseline |
 | `multicall` | Submit an atomic bundle of 1 to 50 invocations through the registered router; requires `--secondary-rpc-url` (flag or profile, else `smart_account.ledger_witness_unavailable`). Requires `policy.engine = "v1"`: the bundle is evaluated as `wallet_multicall` against the profile's signed policy, a Noop profile refuses with `policy.engine_required`, and a policy that cannot load refuses with `policy.engine_unavailable`. A policy refusal or a refused pre-submission check of a `--rule-id` other than `0` is `sa.multicall_failed` at phase `policy_gate` |
-| `deploy-webauthn-verifier` | Deploy the OZ WebAuthn-verifier WASM; idempotent; testnet only |
-| `deploy-ed25519-verifier` | Deploy the OZ Ed25519-verifier WASM (backs `--signer-ed25519`); testnet only |
-| `deploy-spending-limit-policy` | Deploy the OZ spending-limit-policy WASM (per-network singleton); testnet only |
-| `deploy-policy` | Deploy any of the three OZ policy contracts via one `--kind`; recommended; testnet only |
-| `migrate-verifier` | Move all External signers from one verifier to another across rules; mainnet submit refused, mainnet dry-run allowed. Each remove/add pair runs under the rule's lock against its version-2 state and records `SaSignerRemovedV2`, `SaContextRulePinsUpdatedV2` (pinned rule, names the destination's full hash), `SaSignerAddedV2`, `SaVerifierMigrated`; checks each migrating rule's policies before signing. A failure after a removal was sent returns `pending_add` and prints the `signers add` (or refresh then add) that completes the pair |
+| `deploy-webauthn-verifier` | Deploy the OZ WebAuthn-verifier WASM; idempotent |
+| `deploy-ed25519-verifier` | Deploy the OZ Ed25519-verifier WASM (backs `--signer-ed25519`) |
+| `deploy-spending-limit-policy` | Deploy the OZ spending-limit-policy WASM (per-network singleton) |
+| `deploy-policy` | Deploy any of the three OZ policy contracts via one `--kind`; recommended |
+| `migrate-verifier` | Move all External signers from one verifier to another across rules; mainnet and protected testnet allow only the read-only `--dry-run`. Each remove/add pair runs under the rule's lock against its version-2 state and records `SaSignerRemovedV2`, `SaContextRulePinsUpdatedV2` (pinned rule, names the destination's full hash), `SaSignerAddedV2`, `SaVerifierMigrated`; checks each migrating rule's policies before signing. A failure after a removal was sent returns `pending_add` and prints the `signers add` (or refresh then add) that completes the pair |
 | `list-verifiers` | Enumerate the compile-time verifier allowlist and audit-status taxonomy (read-only, no network) |
 | `list-intents` | List the profile's signed smart-account intents from the verified window state (read-only, mainnet OK, writes nothing) |
 | `register-multicall` / `unregister-multicall` | Edit the local multicall-router registry |
-| `timelock schedule` / `cancel` / `execute` / `list-pending` | OpenZeppelin upgrade-timelock lifecycle; write verbs refuse `mainnet`, `list-pending` is read-only |
+| `timelock schedule` / `cancel` / `execute` / `list-pending` | OpenZeppelin upgrade-timelock lifecycle; write verbs refuse mainnet and protected testnet, `list-pending` is read-only |
 
 Flags for every verb: see [`smart-accounts.md`](smart-accounts.md).
 
@@ -1336,7 +1348,7 @@ Missing pin uses `enroll_signer.repair_unpinned`; conflicts use
 
 `profile halt <NAME> [--reason <REASON>]` is the operator's emergency stop. It loads the profile, then writes `profiles/<name>.halt` in the data directory with `halted_at` and the reason, and records a `profile_halted` audit row. A profile that does not load is refused with the profile's load or reconciliation code and gets no marker; the reason is examined only after the profile loads. The marker is written before the row, so the halt holds even when the row cannot be written; `audit_row` in the result reports `written`, `queued`, or `not_written`. Halting again rewrites the marker. A blank `--reason` refuses with `validation.reason_empty`; one over 128 characters or with a control character refuses with `validation.reason_invalid`. A marker write or removal failure refuses with `io.halt_marker`.
 
-After applicable structural, build, and endpoint refusals, these refuse with `profile.halted` (exit `1`), before reading a signer or sending a request: `pay` and `claim` (each except `--build-only`), `accounts create` in both modes, `accounts deploy-c`, `trustline`, `trade`, `vault deposit` and `withdraw`, `mpp charge authorize`, `pool init`, `smart-account multicall` and `execute`, the `rules` and `signers` write verbs, `migrate-verifier` (except `--dry-run`), the four `deploy-*` commands, and `timelock schedule`, `cancel`, and `execute`. The MCP server refuses every tool that is not read-only from its next call. Read-only commands, `profile show`, `audit verify`, `profile sign-policy`, `profile policy add-counterparty`, the `enroll-*` and `rotate-*` subcommands, `approve`, and the verbs that only record or reconcile local state (`mpp receipt record`, `mpp settlement reconcile`, `mpp state prune`, `tx status`) keep working. An unreadable marker refuses the same actions with `profile.halt_unreadable`. A protected testnet profile (`protections = "mainnet-equivalent"`) refuses the same set of verbs and tools after the halt check with `profile.protected_writes_unavailable`.
+After applicable structural, build, and endpoint refusals, these refuse with `profile.halted` (exit `1`), before reading a signer or sending a request: `pay` and `claim` (each except `--build-only`), `accounts create` in both modes, `accounts deploy-c`, `trustline`, `trade`, `vault deposit` and `withdraw`, `mpp charge authorize`, `pool init`, `smart-account multicall` and `execute`, the `rules` and `signers` write verbs, `migrate-verifier` (except `--dry-run`), the four `deploy-*` commands, and `timelock schedule`, `cancel`, and `execute`. The MCP server refuses every tool that is not read-only from its next call. Read-only commands, `profile show`, `audit verify`, `profile sign-policy`, `profile policy add-counterparty`, the `enroll-*` and `rotate-*` subcommands, `approve`, and the verbs that only record or reconcile local state (`mpp receipt record`, `mpp settlement reconcile`, `mpp state prune`, `tx status`) keep working. An unreadable marker refuses the same actions with `profile.halt_unreadable`. A protected testnet profile (`protections = "mainnet-equivalent"`) refuses the same set of verbs and tools, except the staged `pay` modes, after the halt check with `profile.protected_writes_unavailable`. The staged `pay` modes, `--build-only` included, refuse with that code before the endpoint flags and the halt check.
 
 `profile resume <NAME>` loads the profile, reads the marker, appends a `profile_resumed` row, and removes the marker only after the row is written or queued in the audit outbox. A queued row is reported as `queued`, and a dropped tail of queued rows that carry no reference, such as halt and resume, is not detected before delivery. On a halted profile a marker that cannot be read, such as a directory at its path, refuses with `profile.halt_unreadable` and writes no row; the operator repairs the file or removes the path by hand. A row that cannot be appended refuses with its audit code and keeps the marker. A marker that cannot be removed after the row refuses with `io.halt_marker` and keeps the halt; fix the file and run `profile resume` again. A `profile_resumed` row records that the command ran; the marker file decides the state, and exit `1` means the profile is still halted. Resuming a profile that is not halted exits `0` with `halted: false` and `was_halted: false`.
 
@@ -1630,7 +1642,7 @@ when any are listed. No keyring access, no network calls.
 
 `data.profile` is present only when the name resolves to a saved profile, in `approve list` and `approve gc` alike. `data.expired_count` always reports the number of expired entries regardless of `--include-expired`, so the operator can tell whether `approve gc` is due even when expired entries are hidden.
 
-For a consumed x402 approval, the tombstone's `tx_hash` holds the payment digest. It is not a chain transaction hash. Mainnet hashes the final envelope's base64 text. Testnet hashes the signed authorization entries' XDR vector. JSON reports it redacted in `summary.tx_hash_redacted`. Its table row reads `spent (X402Payment), payment digest <redacted digest>, outcome <outcome>`.
+For a consumed x402 approval, the tombstone's `tx_hash` holds the payment digest. It is not a chain transaction hash. Mainnet payments hash the final envelope's base64 text. Standard testnet hashes the signed authorization entries' XDR vector. JSON reports it redacted in `summary.tx_hash_redacted`. Its table row reads `spent (X402Payment), payment digest <redacted digest>, outcome <outcome>`.
 
 `attested` is `true` only for a request entry that holds unspent consent, and a `Consumed` entry reports `false`. To see that an approval was attested, read `approve status`, whose `state` is `attested` while the consent is unspent, or the `approval_attested` audit row.
 
@@ -2117,47 +2129,49 @@ The CLI has no x402 command; x402 payment is MCP-only.
 See the x402 section of the [MCP tools reference](mcp-tools.md#x402).
 This section describes the MCP tool and the CLI approval that releases it.
 
+These approval steps apply to mainnet and standard testnet.
 Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.
-On testnet, a clock reading before approval creation refuses the approval without consuming it.
+On standard testnet, a clock reading before approval creation refuses the approval without consuming it.
 
 When the policy requires approval, the tool queues the payment and returns
 `data.approval` with the approval nonce. Nothing is signed.
 The owner approves with `stellar-agent approve`. The repeated call with
 `approval_nonce` and `approval_attestation` pays.
-Queueing reads no key and runs no SEP-10 exchange.
+Queueing reads no signing seed and runs no SEP-10 exchange.
 
 The approval binds the network, asset, payer, payee including its mux id, and amount.
 The authenticated tool also binds the home domain.
-A call with changed terms or an expired approval answers `policy.approval_required`
-and signs nothing. Final verification follows attestation and payer-key reads,
+On mainnet, a call that reuses a retained business id for a different payment intent answers `operation.business_id_conflict`.
+On mainnet, reusing a completed payment's id and intent returns the recorded outcome before proof verification.
+A proof that fails verification because its terms changed or it expired answers `policy.approval_required` and signs nothing. Final verification follows attestation and payer-key reads,
 immediately before the signing primitive, with no intervening I/O or await.
 
 An approval releases at most one signed authorization.
 A failed or interrupted call can spend it without returning a payment payload.
-On testnet a protected spent marker answers `policy.approval_consumed`, including after payload collection or restoration.
+On standard testnet a protected spent marker answers `policy.approval_consumed`, including after payload collection or restoration.
 Expired markers can be pruned; the protected time floor refuses a restored expired payload with `policy.approval_required`.
-On mainnet a repeated proof of a completed payment answers `policy.approval_required`; only a submission receipt or a proof of another operation answers `policy.approval_consumed`.
+On mainnet, if verification runs, a repeated proof of a completed payment answers `policy.approval_required`. Only a submission receipt or a proof of another operation answers `policy.approval_consumed`.
 The authorization expires within 60 ledgers of the paying call's simulation ledger.
 The protocol estimates five seconds per ledger.
 
 On mainnet, Allow without approval arguments pays in one call under policy authority.
 A supplied proof must verify, even under Allow.
-On testnet, Allow pays without owner approval and ignores supplied approval arguments for valid terms.
+On standard testnet, Allow pays without owner approval and ignores supplied approval arguments for valid terms.
 Owner approval is required only when the policy requires it.
 
-Before testnet dispatch, a complete approval pair answers `policy.approval_required` for invalid network,
+Before standard testnet dispatch, a complete approval pair answers `policy.approval_required` for invalid network,
 asset, amount, or payee terms, including a W payee on an unsupported protocol.
 A later protocol refusal keeps `x402.muxed_contract_protocol_unsupported`.
-On testnet, without approval arguments, an address mismatch under RequireApproval
+On standard testnet, without approval arguments, an address mismatch under RequireApproval
 answers `policy.approval_required_unsupported`. Nothing is queued or signed.
 On mainnet, an address mismatch refuses with `x402.invalid_payment_required`
 before the policy decision.
 
 The CLI labels spent x402 approvals with `payment digest`.
 On mainnet, this hashes the final envelope's base64 text.
-On testnet, this hashes the XDR vector of signed authorization entries.
-Testnet spends approval inside the transmit gate before its authorized audit row and signed RPC request.
-Mainnet retains consumption in authorization state after releasing the consent payload.
+On standard testnet, this hashes the XDR vector of signed authorization entries.
+Standard testnet spends approval inside the transmit gate before its authorized audit row and signed RPC request.
+Mainnet payments retain consumption in authorization state after releasing the consent payload.
 
 ### Mainnet receipt finality and sequence ownership
 

@@ -791,9 +791,8 @@ pub const INCONSISTENT_NOTICE: &str = concat!(
     "</div>"
 );
 
-/// The qualification shown beside an MPP charge's simulated fee, which
-/// neither the authorization fingerprint nor the commit binds.
-pub const SIMULATED_FEE_NOTE: &str = "not bound to this approval";
+/// Commit compares the displayed simulated fee with the prepared charge.
+pub const SIMULATED_FEE_NOTE: &str = "checked at commit";
 
 /// The kind pill's label, and whether it takes the amber `.warn` variant.
 ///

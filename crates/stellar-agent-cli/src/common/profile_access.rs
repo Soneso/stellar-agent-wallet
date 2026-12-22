@@ -71,6 +71,15 @@ pub(crate) fn ensure_cli_write_admitted(profile: &Profile, name: &str) -> Result
     )
 }
 
+/// Checks write admission first so a halted profile keeps its halt refusal.
+pub(crate) fn ensure_cli_write_supported(profile: &Profile, name: &str) -> Result<(), WalletError> {
+    ensure_cli_write_admitted(profile, name)?;
+    stellar_agent_core::profile::protections::refuse_unsupported_write(
+        name,
+        profile.protection_requirements(),
+    )
+}
+
 /// The wire code a name mismatch carries, on every surface and both rendering
 /// paths.
 ///

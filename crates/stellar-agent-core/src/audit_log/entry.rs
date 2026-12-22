@@ -2807,8 +2807,8 @@ impl AuditEntry {
     ///
     /// Written after an `x402_payment_authorized` row when the payment then
     /// failed. `request_id` MUST be that row's, which pairs the two.
-    /// `failure_stage` is one of `resimulation`, `response_processing`, or
-    /// `encoding`. The outer fields are those `x402_payment_authorized` writes:
+    /// See [`EventKind::X402AuthorizationWithheld`] for the failure stages.
+    /// The outer fields are those `x402_payment_authorized` writes:
     /// empty `arg_keys` and an `Allow` policy decision, since the gate allowed
     /// the payment and the event kind records the withholding. `network` and
     /// `scheme` are bounded the way that constructor bounds them.

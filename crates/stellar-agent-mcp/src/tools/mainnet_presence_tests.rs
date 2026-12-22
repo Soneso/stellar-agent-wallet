@@ -209,20 +209,39 @@ mod producers {
                 .await;
                 let args = run.args(HOME, None);
                 // Establish the operation, then leave only an unattested inbox orphan.
-                let root = stellar_agent_x402::exact::payment_root(
-                    &run.f.requirements(),
-                    run.f.envelope.source(),
-                )
-                .unwrap();
-                let digest = stellar_agent_x402::exact::intent_digest(
-                    &run.f.requirements(),
-                    run.f.envelope.source(),
-                )
-                .unwrap();
-                let handle = run.f.server.x402_entry("stellar:mainnet", args.business_id.as_deref(), if authenticated { stellar_agent_network::policy_state::OperationTool::X402AuthenticatedPayment } else { stellar_agent_network::policy_state::OperationTool::X402CreatePayment }, if authenticated { stellar_agent_network::policy_state::OperationKind::X402AuthenticatedPayment } else { stellar_agent_network::policy_state::OperationKind::X402Payment }, digest, stellar_agent_network::policy_state::X402Intent {
-                    network: run.f.requirements().network, asset: run.f.requirements().asset,
-                    payer: run.f.envelope.source().to_owned(), pay_to: run.f.requirements().pay_to, amount: run.f.requirements().amount,
-                }).unwrap().unwrap();
+                let requirements = run.f.requirements();
+                let payer = run.f.envelope.source();
+                let root = stellar_agent_x402::exact::payment_root(&requirements, payer).unwrap();
+                let digest =
+                    stellar_agent_x402::exact::intent_digest(&requirements, payer).unwrap();
+                use stellar_agent_network::policy_state::{
+                    OperationKind, OperationTool, X402Intent,
+                };
+                let (tool, kind) = if authenticated {
+                    (
+                        OperationTool::X402AuthenticatedPayment,
+                        OperationKind::X402AuthenticatedPayment,
+                    )
+                } else {
+                    (OperationTool::X402CreatePayment, OperationKind::X402Payment)
+                };
+                let handle = run
+                    .f
+                    .server
+                    .x402_entry(
+                        args.business_id.as_deref(),
+                        tool,
+                        kind,
+                        digest,
+                        X402Intent {
+                            network: requirements.network,
+                            asset: requirements.asset,
+                            payer: payer.to_owned(),
+                            pay_to: requirements.pay_to,
+                            amount: requirements.amount,
+                        },
+                    )
+                    .unwrap();
                 use sha2::Digest as _;
                 let orphan = PendingApproval::new_x402_pending(
                     &sha2::Sha256::digest(run.f.server.context.network_passphrase().as_bytes())
@@ -4753,6 +4772,7 @@ mod durable_gate {
                 OperationKind::Pay,
                 Some(&BusinessId::parse(run.args["business_id"].as_str().unwrap()).unwrap()),
                 xdr,
+                || panic!("a continuing operation must not rebuild for replay"),
             );
             assert_eq!(found.ok(), Some(Some(view.operation_id)));
         }

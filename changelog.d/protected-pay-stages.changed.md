@@ -1,0 +1,2 @@
+- On a testnet profile with mainnet protections, `pay --build-only` refuses with `profile.protected_writes_unavailable` before any request. Previously it contacted the endpoint and could return an unsigned envelope. `pay --sign-only` and `pay --submit-only` return the same code before the endpoint flags and the halt check.
+- `sign_and_submit_authorized` and `attach_signature_authorized` in the network library also accept checked testnet authorizations.

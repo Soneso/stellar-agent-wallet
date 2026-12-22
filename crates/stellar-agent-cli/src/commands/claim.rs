@@ -4169,7 +4169,7 @@ pub(crate) mod tests {
         args.rpc_url = None;
         args.business_id = Some("bounds-claim".into());
         let _routes = crate::common::mainnet_write::set_test_routes(&[("rpc.example", &rpc.uri())]);
-        let build_profile = bounds::build_profile(profile.clone(), None);
+        let build_profile = bounds::build_profile(profile.clone());
         let signer_before = crate::common::signer_ceremony::signer_resolutions_on_this_thread();
         let public = claim_outcome(&args, |_| Ok(build_profile.clone()), || Ok(())).await;
         let ClaimEnd::Stage(Ok(result)) = public.result else {

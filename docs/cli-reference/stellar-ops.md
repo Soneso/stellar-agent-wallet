@@ -6,13 +6,15 @@ for build configuration, admitted operations, and exclusions.
 For `pay`, `claim`, `accounts create`, and `trustline`, reconciled profile
 loading precedes pure structural and build refusals. These precede endpoint
 flags, then disk halt and the loaded profile's write latch.
-Mainnet staged pay/claim modes refuse in both builds. Mainnet Friendbot creation
+Mainnet staged pay/claim modes refuse in both builds. Protected testnet staged pay
+modes refuse with `profile.protected_writes_unavailable` before flags or halt. Mainnet Friendbot creation
 returns `network.friendbot_mainnet_forbidden` before flags or halt in both builds.
 Without `mainnet-write`, the four full sponsored write entries return
 `network.mainnet_write_forbidden`: `this mainnet write is structurally refused`.
 Network mismatch precedes endpoint-override refusal. Protected testnet and mainnet
-refuse RPC overrides with `profile.non_overlayable_field`, including testnet build-only.
-Trustline exposes no endpoint flags. Testnet build-only keeps its halt exemption.
+refuse RPC overrides with `profile.non_overlayable_field`, including testnet claim build-only.
+Trustline exposes no endpoint flags. Standard testnet pay build-only and testnet claim
+build-only keep their halt exemption.
 
 This page documents the everyday Stellar operations exposed by the `stellar-agent` CLI: creating and funding accounts, deploying a smart-account contract, sending payments, reading balances, managing trustlines, funding via Friendbot, reading fee statistics, and managing the counterparty resolution cache.
 
@@ -91,6 +93,7 @@ The mainnet authorization resolver maps a failed readiness or account read to
 Testnet `pay` and `claim` check floors in full and build-only mode under
 `stellar_pay` and `stellar_claim`. Sign-only and submit-only check decoded
 envelopes under `stellar_pay_commit` and `stellar_claim_commit`.
+The stages of `pay` check floors only on standard testnet.
 The additional trustline floor read includes the requested trustline.
 Typed classic floor denials retain their code and use
 `<verb> operation denied by operator policy` as the CLI message.
@@ -242,7 +245,7 @@ unset SPONSOR_SK
 Deploys a new OpenZeppelin smart-account (C-account) contract instance on Soroban via `CreateContractV2`. The genesis signer is installed through the contract's `__constructor`.
 
 - Signing: Signs the transaction's source-account credentials with the deployer key. The exception is `--dry-run`, which derives the resulting C-strkey deterministically with no signing and no RPC traffic.
-- Network: `--network` accepts `testnet` or `mainnet`; `mainnet` is structurally refused (`network.mainnet_write_forbidden`) before any RPC or key access, with a passphrase-layer refusal at submit as defense in depth.
+- Even with `--dry-run`, the command checks halt and profile support before network flags, RPC or key access. Mainnet returns `network.mainnet_write_forbidden` and protected testnet returns `profile.protected_writes_unavailable`. Submission also checks the passphrase.
 - Salt: The salt determines the deployed C-strkey. By default a fresh random 32-byte salt is generated. Pass `--salt-hex` to re-derive a known address (for example, recovery or interop verification); the same deployer plus the same salt always recovers the same C-strkey.
 - Audit: Pass `--profile` to route deployment entries to that profile's audit-log writer. When omitted, the handler emits no `deploy-c` audit entries.
 - Genesis signer source: Exactly one signer is installed at genesis: `__constructor` takes a single-element `Vec<Signer>`. Four mutually exclusive sources cover this: a Delegated (native) G-key, an already-registered WebAuthn passkey by name, a raw External-Ed25519 public key, or a generic External signer against any registered verifier contract. Only the Delegated source is fail-open by default; the other three require an explicit acknowledgement flag because the resulting account has no built-in G-key fallback until a second signer is added post-deploy.
@@ -269,7 +272,7 @@ Argument groups (enforced by the parser):
 | `--salt-random` | Generate a fresh random 32-byte salt | one of the salt group | random when `--salt-hex` absent |
 | `--profile <NAME>` | Profile supplying the chain and endpoints; the explicit flag also opens the audit writer | optional | `STELLAR_AGENT_PROFILE`, else `default` |
 | `--network <NETWORK>` | Must match the profile chain | optional | profile chain |
-| `--rpc-url <URL>` | Standard-testnet RPC override; protected profiles refuse | optional | profile endpoint |
+| `--rpc-url <URL>` | Standard-testnet RPC override | optional | profile endpoint |
 | `--fee <STROOPS\|auto[:pNN]>` | Classic per-op fee; see [Shared flags](#shared-flags) | optional | command default (100) |
 | `--timeout-seconds <SECONDS>` | Submission timeout | optional | `60` |
 | `--output <FORMAT>` | `json` or `table` | optional | `json` |
@@ -314,9 +317,9 @@ Sends a payment from a source account to a destination, enforcing SEP-29 memo-re
 
 A version 2 policy's `memo_binding` criterion can also require an exact memo kind and value for a destination and its muxed addresses. The full pipeline and `--build-only` evaluate the parsed memo flag; `--sign-only` and `--submit-only` evaluate the memo encoded in the envelope. A missing or different memo refuses `policy.deny.memo_binding_mismatch`.
 
-- Contract recipients: A C contract or W muxed contract destination refuses `validation.contract_payment_unavailable` in the full pipeline and `--build-only`, or `validation.contract_payment_memo_unsupported` with a memo flag. The refusal comes after the mainnet mode and feature refusals and before the keyring and any request. A `--sign-only` or `--submit-only` envelope holding one `transfer(Account, Contract, I128)` invocation is a payment, never an opaque envelope. These stages skip the destination check, and the envelope decides, also under `allow_opaque_signing = true`. Without a valid `ASSET` it refuses with `validation.contract_payment_invalid`. Otherwise it refuses with `validation.contract_payment_memo_unsupported` when it carries a memo, `validation.contract_payment_unavailable` once proven for `ASSET` on the selected network, and `validation.contract_payment_invalid` when not proven.
-- Signing: By default the command builds, signs, and submits atomically. Three staged flags split the pipeline: `--build-only` emits the unsigned envelope XDR and exits (no signing); `--sign-only <XDR>` signs a prebuilt envelope and emits signed XDR; `--submit-only <XDR>` submits a pre-signed envelope. The stage flags are mutually exclusive. `--submit-only` requires an envelope that is already signed: handing it the unsigned XDR that `--build-only` emitted is refused with `network.envelope_unsigned` before anything is sent.
-- Policy: After the envelope is built and before signing (in both the full pipeline and `--build-only`), the amount/asset/destination are evaluated against `--profile`'s policy engine. This is the same evaluation the `stellar_pay` MCP tool runs. When no profile was named and no `default.toml` exists, an in-memory `Noop`-engine testnet profile is synthesized. So the command works without an authored profile file until an operator opts into `policy.engine = "v1"`. A profile named through `--profile` or `STELLAR_AGENT_PROFILE` whose file does not exist is refused (`profile.load_failed`). A profile file whose owner-key coordinate names a different profile is refused (`profile.name_mismatch`). The staged `--sign-only` and `--submit-only` flows are gated too. Each decodes the supplied envelope through the same decoder the MCP `stellar_pay_commit` path uses. It evaluates the decoded amount/asset/destination before signing (`--sign-only`) or before broadcasting (`--submit-only`). For `--submit-only`, the envelope arrives pre-signed, but broadcasting still spends funds. An envelope the decoder cannot classify into a sized shape follows the opaque-signing posture: under a matched value rule it denies `policy.deny.unsizable_value_effect` unless the rule sets `allow_opaque_signing = true`. The staged flows match policy rules under the `stellar_pay_commit` tool name (the same name the MCP commit phase matches). A ruleset that names only `stellar_pay` default-denies them, so author rules for both names, or `tool = "*"`, for uniform behavior. Under `policy.engine = "noop"`, the staged flows are ungated on a standard testnet profile. On a protected testnet profile, `--build-only` refuses with `policy.engine_required`, and `--sign-only` and `--submit-only` refuse with `profile.protected_writes_unavailable`. Every stage that reads from the endpoint checks its identity first, on the client that later reads and sends. An `--rpc-url` pointing at a different network than `--network` is therefore refused before the policy gate and before the audit-key pre-flight. See [Endpoint identity before the first read](index.md#endpoint-identity-before-the-first-read).
+- Contract recipients: A C contract or W muxed contract destination refuses `validation.contract_payment_unavailable` in the full pipeline and `--build-only`, or `validation.contract_payment_memo_unsupported` with a memo flag. The refusal comes after the protected mode and mainnet feature refusals and before the keyring and any request. A `--sign-only` or `--submit-only` envelope holding one `transfer(Account, Contract, I128)` invocation is a payment, never an opaque envelope. These stages skip the destination check, and the envelope decides, also under `allow_opaque_signing = true`. Without a valid `ASSET` it refuses with `validation.contract_payment_invalid`. Otherwise it refuses with `validation.contract_payment_memo_unsupported` when it carries a memo, `validation.contract_payment_unavailable` once proven for `ASSET` on the selected network, and `validation.contract_payment_invalid` when not proven.
+- Signing: By default the command builds, signs, and submits atomically. Three staged flags split the pipeline: `--build-only` emits the unsigned envelope XDR and exits (no signing); `--sign-only <XDR>` signs a prebuilt envelope and emits signed XDR; `--submit-only <XDR>` submits a pre-signed envelope. The stage flags are mutually exclusive, and every protected profile refuses them. `--submit-only` requires an envelope that is already signed: handing it the unsigned XDR that `--build-only` emitted is refused with `network.envelope_unsigned` before anything is sent.
+- Policy: After the envelope is built and before signing (in both the full pipeline and `--build-only`), the amount/asset/destination are evaluated against `--profile`'s policy engine. This is the same evaluation the `stellar_pay` MCP tool runs. When no profile was named and no `default.toml` exists, an in-memory `Noop`-engine testnet profile is synthesized. So the command works without an authored profile file until an operator opts into `policy.engine = "v1"`. A profile named through `--profile` or `STELLAR_AGENT_PROFILE` whose file does not exist is refused (`profile.load_failed`). A profile file whose owner-key coordinate names a different profile is refused (`profile.name_mismatch`). The staged `--sign-only` and `--submit-only` flows are gated too. Each decodes the supplied envelope through the same decoder the MCP `stellar_pay_commit` path uses. It evaluates the decoded amount/asset/destination before signing (`--sign-only`) or before broadcasting (`--submit-only`). For `--submit-only`, the envelope arrives pre-signed, but broadcasting still spends funds. An envelope the decoder cannot classify into a sized shape follows the opaque-signing posture: under a matched value rule it denies `policy.deny.unsizable_value_effect` unless the rule sets `allow_opaque_signing = true`. The staged flows match policy rules under the `stellar_pay_commit` tool name (the same name the MCP commit phase matches). A ruleset that names only `stellar_pay` default-denies them, so author rules for both names, or `tool = "*"`, for uniform behavior. Under `policy.engine = "noop"`, the staged flows are ungated on a standard testnet profile. On a protected testnet profile, all three stages refuse with `profile.protected_writes_unavailable` before the policy. Every stage that reads from the endpoint checks its identity first, on the client that later reads and sends. An `--rpc-url` pointing at a different network than `--network` is therefore refused before the policy gate and before the audit-key pre-flight. See [Endpoint identity before the first read](index.md#endpoint-identity-before-the-first-read).
 - Network: Default builds enable the `mainnet-write` feature, and builds
   with `--no-default-features` omit it. These builds admit configured mainnet writes in
   full mode. Staged modes refuse with `network.mainnet_write_forbidden`.
@@ -332,9 +335,10 @@ A version 2 policy's `memo_binding` criterion can also require an exact memo kin
   auto[:pNN]`, explicit with `--fee <STROOPS>`, otherwise the command's default
   of 100. `--sign-only` and `--submit-only` check the fee of the envelope they
   decoded. A fee above the cap exits 1 with `fees.percentile_exceeds_cap`, and
-  the message names the fee's source and the remedy. A protected profile without
-  the required cap refuses with `validation.mainnet_fee_cap_required`. An envelope the
-  decoder cannot classify is not checked.
+  the message names the fee's source and the remedy. A protected profile reaches
+  this check only in the full pipeline. Without the required cap it refuses with
+  `validation.mainnet_fee_cap_required`. An envelope the decoder cannot classify
+  is not checked.
 - Cross-check witness: The full pipeline, `--sign-only`, and `--submit-only`
   obtain a cross-check witness after the fee check and before the audit
   pre-flight, the signer, and the send. The oracle (`oracle_provider_url`)

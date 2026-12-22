@@ -358,26 +358,6 @@ impl AccountReservesView for SpentAccountView<'_> {
 }
 
 impl WalletServer {
-    /// Refuses every protected profile, mainnet and testnet.
-    ///
-    /// It reads the security profile itself and not the transport's write
-    /// latch, so it holds on every route into the sequence.
-    fn sep43_entry_refusal(&self) -> Result<(), ToolError> {
-        let requirements = self.security_profile().protection_requirements();
-        if !requirements.is_protected() {
-            return Ok(());
-        }
-        Err(ToolError::Business(if requirements.chain().is_mainnet() {
-            mainnet_signing_forbidden_result()
-        } else {
-            ledger_err_result(&WalletError::Validation(
-                ValidationError::ProtectedWritesUnavailable {
-                    profile: self.profile_name_for_approval(),
-                },
-            ))
-        }))
-    }
-
     /// Refuses a caller `address` when the profile signer account is no
     /// G-strkey or is another account, then a caller `network_passphrase`
     /// that is not the profile's.
@@ -423,7 +403,9 @@ impl WalletServer {
         &self,
         call: SuppliedCall<'_>,
     ) -> Result<CallToolResult, ToolError> {
-        self.sep43_entry_refusal()?;
+        if let Some(result) = self.unsupported_write_refusal(mainnet_signing_forbidden_result) {
+            return Err(ToolError::Business(result));
+        }
         let (tool, length_key) = match call.mode {
             SuppliedMode::Sign(_) => ("stellar_sep43_sign_transaction", "transaction_xdr_len"),
             SuppliedMode::Submit(_) => (

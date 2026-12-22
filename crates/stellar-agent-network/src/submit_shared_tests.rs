@@ -9,7 +9,8 @@
 
 use super::*;
 use crate::mainnet::resolve::final_tests::{CONSUMER_SIGNER_SEED, ClassicCase, audit, checked};
-use crate::mainnet::resolve::resolve_tx_sign;
+use crate::mainnet::resolve::{InvalidationStage, resolve_tx_sign};
+use crate::signing::test_doubles::CountingSigner;
 use crate::submission_record::WalletSubmissionRecorder;
 use serde_json::json;
 use std::sync::Mutex;
@@ -2472,6 +2473,48 @@ async fn all_submit_entries_use_one_workflow() {
                 "checked adapter reaches the workflow: {result:?}"
             );
             assert_eq!(WORKFLOW_ENTRIES.get().get(), 3);
+            // The signature check refuses a foreign consumer before the claim.
+            for consumer in [MainnetConsumer::CliPay, MainnetConsumer::McpPay] {
+                let signer = CountingSigner::new(CONSUMER_SIGNER_SEED);
+                let c = case("submit-execution", MainnetConsumer::CliPay).await;
+                let auth = resolve_tx_sign(c.request(None)).await.unwrap();
+                let id = serde_json::to_value(auth.id()).unwrap();
+                answers(&c, "PENDING", "SUCCESS").await;
+                let result = crate::submission_flow::sign_and_submit_authorized(
+                    crate::submission_flow::AuthorizedSubmissionRequest {
+                        context: &c.context,
+                        client: &c.client,
+                        oracle: None,
+                        consumer,
+                        timeout: Duration::from_secs(2),
+                        unsigned_xdr: &c.rebuilt.unsigned_envelope_b64,
+                        signer: &signer,
+                        signer_kind: SubmissionSignerKind::Keyring,
+                        recorder: &crate::submission_flow::StageMarkedRecorder::new(
+                            recorder(&c, &auth).inner,
+                        ),
+                        reconcile_with: "tx status",
+                    },
+                    auth,
+                    |_| InvalidationStage::SignRefused,
+                )
+                .await;
+                // A refused signature never reaches the submit workflow.
+                assert_eq!(WORKFLOW_ENTRIES.get().get(), 4);
+                if consumer == c.consumer {
+                    let (envelope, _) = result.unwrap();
+                    assert_eq!(envelope, signed(&c).await, "signed for the checked chain");
+                    continue;
+                }
+                assert!(!result.unwrap_err().signed);
+                assert_eq!(signer.key_accesses(), 0);
+                let wire: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(c.store.path()).unwrap()[32..]).unwrap();
+                let record = &wire["authorizations"][0];
+                assert_eq!(record["id"], id);
+                assert_eq!(record["state"], "invalidated");
+                assert_eq!(record["invalidation"], "sign_refused");
+            }
         })
         .await;
 }

@@ -1424,6 +1424,9 @@ async fn multicall_chain_mismatch_has_no_side_effects() -> Result<(), Box<dyn st
         fixture._root.path(),
     ));
     let before = snapshot_tree(fixture._root.path())?;
+    let mainnet = fixture.multicall(&format!("{}/pubnet", server.uri())).await;
+    assert!(matches!(mainnet, Err(SaError::MainnetWriteForbidden)));
+    assert_eq!(snapshot_tree(fixture._root.path())?, before);
     let result = fixture
         .multicall_on_chain(
             &server.uri(),

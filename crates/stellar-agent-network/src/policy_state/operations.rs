@@ -4809,8 +4809,9 @@ impl Session<'_> {
 
     /// Commits the release of one obligation the verified window holds at
     /// `observation`, with its proof, in one generation. A live x402 record
-    /// also becomes `Expired` with its transition audit row; a terminal
-    /// record keeps its state.
+    /// becomes `Expired` with one audit row per transition. From `Sending`
+    /// it first passes through `SentOutcomeUnknown` in the same commit.
+    /// A terminal record keeps its state.
     fn release_obligation(
         &mut self,
         operation_id: OperationId,
@@ -4848,18 +4849,20 @@ impl Session<'_> {
         if matches!(obligation.kind, ObligationKind::X402Expired { .. })
             && !record.state.is_terminal()
         {
-            let from = record.state;
-            check_edge(Some(from), S::Expired)?;
-            if record.current_attempt().map(|current| current.index) == Some(attempt_index) {
-                record.attempt_mut(attempt_index)?.outcome = Some(S::Expired);
+            let steps: &[S] = if record.state == S::Sending {
+                &[S::SentOutcomeUnknown, S::Expired]
+            } else {
+                &[S::Expired]
+            };
+            for &to in steps {
+                let from = record.state;
+                if record.current_attempt().map(|current| current.index) == Some(attempt_index) {
+                    record.attempt_mut(attempt_index)?.outcome = Some(to);
+                }
+                record.step(to, self.now, None, commit)?;
+                self.audit
+                    .transition(&record, Some(attempt_index), Some(from), to.wire_name());
             }
-            record.step(S::Expired, self.now, None, commit)?;
-            self.audit.transition(
-                &record,
-                Some(attempt_index),
-                Some(from),
-                S::Expired.wire_name(),
-            );
             section_mut(&mut self.wire).records[index] = record;
         }
         let auth = self
@@ -6082,7 +6085,7 @@ impl<'a> OperationRecorder<'a> {
     ///
     /// x402 entries strictly past their expiration ledger get an `unknown`
     /// row bound at that ledger. A live x402 record also becomes `Expired`
-    /// with its transition audit row. A terminal timed classic attempt
+    /// with one audit row per transition. A terminal timed classic attempt
     /// needs a close-time floor strictly past its `max_time` and gets a row
     /// bound at `max_time` in milliseconds. A terminal untimed one needs
     /// `acknowledged_clear` and gets an `Always` row. Terminal states stay.
@@ -16645,9 +16648,11 @@ pub(crate) mod tests {
                 Some(400),
             )
             .unwrap();
-        fx.recorder()
-            .transition(handle.id(), Some(1), to, &TransitionEvidence::default())
-            .unwrap();
+        if to != OperationState::Sending {
+            fx.recorder()
+                .transition(handle.id(), Some(1), to, &TransitionEvidence::default())
+                .unwrap();
+        }
         handle
     }
 
@@ -16699,7 +16704,14 @@ pub(crate) mod tests {
             observed_at_ms: T0,
         };
         type Build = fn(&mut Fx) -> (OperationHandle, OperationState, bool);
-        let proofs: [(&str, Build); 4] = [
+        let proofs: [(&str, Build); 5] = [
+            ("sending x402", |fx| {
+                (
+                    x402_exposed(fx, 5, OperationState::Sending),
+                    OperationState::Expired,
+                    false,
+                )
+            }),
             ("live x402", |fx| {
                 (
                     x402_exposed(fx, 1, OperationState::SentOutcomeUnknown),
@@ -16768,7 +16780,7 @@ pub(crate) mod tests {
     /// proof holds strictly. An x402 needs its expiration ledger passed, a
     /// timed classic its `max_time` passed, an untimed one its acknowledged
     /// clear. Each release commits its row atomically. A live x402 also
-    /// becomes `Expired` with one transition row. Terminal states stay,
+    /// becomes `Expired` with one row per transition. Terminal states stay,
     /// obligations take no classic slot, and a repeated pass releases
     /// nothing again.
     #[test]

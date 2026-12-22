@@ -11,7 +11,7 @@
 //! the subprocess suite does not name yet:
 //!
 //! - every production file under `src/` that calls a signer constructor also
-//!   calls `halt::ensure_not_halted(`, `ensure_cli_write_admitted(`, or the
+//!   calls `halt::ensure_not_halted(`, either CLI write check, or the
 //!   smart-account `write_entry(`, which checks halt itself, except the files
 //!   that define those constructors;
 //! - in the multi-verb files `smart_account/rules.rs` and
@@ -44,7 +44,9 @@ const SIGNER_CONSTRUCTORS: &[&str] = &[
     "require_enrolled_signer(",
 ];
 
-/// The call form of the halt check.
+// Direct and delegated halt checks.
+const WRITE_ADMITTED: &str = "ensure_cli_write_admitted(";
+const WRITE_SUPPORTED: &str = "ensure_cli_write_supported(";
 const HALT_CHECK: &str = "halt::ensure_not_halted(";
 
 /// The smart-account write entry, which checks the halt marker after the
@@ -55,7 +57,8 @@ const WRITE_ENTRY: &str = "write_entry(";
 /// checks it.
 fn checks_halt(line: &str) -> bool {
     line.contains(HALT_CHECK)
-        || line.contains("ensure_cli_write_admitted(")
+        || line.contains(WRITE_ADMITTED)
+        || line.contains(WRITE_SUPPORTED)
         || line.contains(WRITE_ENTRY)
 }
 
@@ -136,16 +139,42 @@ fn cli_admission_delegation_checks_disk_then_loaded_protection() {
         .expect("loaded latch");
     assert!(disk < loaded);
     assert!(body[loaded..].contains("profile.protection_requirements()"));
-    for (file, entry) in [
-        ("commands/pay.rs", "run_loaded"),
-        ("commands/claim.rs", "claim_outcome_loaded"),
-        ("commands/accounts/create.rs", "run_with_dependencies"),
-        ("commands/trustline.rs", "run_with_dependencies"),
-        ("commands/accounts/deploy_c.rs", "run_with_dependencies"),
-        ("commands/mpp.rs", "authorize"),
-        ("commands/pool/init.rs", "execute"),
-        ("commands/smart_account/deploy.rs", "preflight"),
-        ("commands/smart_account/migrate_verifier.rs", "run"),
+    stellar_agent_test_support::source_order::assert_calls_in_order(
+        "common/profile_access.rs",
+        &source,
+        "pub(crate) fn ensure_cli_write_supported(",
+        &[WRITE_ADMITTED, "protections::refuse_unsupported_write("],
+    );
+    for (file, entry, check) in [
+        ("commands/pay.rs", "run_loaded", WRITE_ADMITTED),
+        ("commands/claim.rs", "claim_outcome_loaded", WRITE_ADMITTED),
+        (
+            "commands/accounts/create.rs",
+            "run_with_dependencies",
+            WRITE_ADMITTED,
+        ),
+        (
+            "commands/trustline.rs",
+            "run_with_dependencies",
+            WRITE_ADMITTED,
+        ),
+        (
+            "commands/accounts/deploy_c.rs",
+            "run_with_dependencies",
+            WRITE_SUPPORTED,
+        ),
+        ("commands/mpp.rs", "authorize", WRITE_SUPPORTED),
+        ("commands/pool/init.rs", "execute", WRITE_SUPPORTED),
+        (
+            "commands/smart_account/deploy.rs",
+            "preflight",
+            WRITE_SUPPORTED,
+        ),
+        (
+            "commands/smart_account/migrate_verifier.rs",
+            "run",
+            WRITE_SUPPORTED,
+        ),
     ] {
         let source = std::fs::read_to_string(root.join(file)).expect("caller source");
         let lines = production_lines(&source);
@@ -155,8 +184,7 @@ fn cli_admission_delegation_checks_disk_then_loaded_protection() {
             .find(|(name, _)| name == entry)
             .expect("production caller");
         assert!(
-            body.iter()
-                .any(|line| line.contains("ensure_cli_write_admitted(")),
+            body.iter().any(|line| line.contains(check)),
             "{file}::{entry}"
         );
     }
@@ -290,9 +318,8 @@ fn the_smart_account_write_entry_checks_the_halt_marker() {
         "pub(super) fn write_entry(",
         &[
             "load_profile_or_synthesize_testnet(",
-            "ensure_cli_write_admitted(",
+            WRITE_SUPPORTED,
             "network_context_for_command(",
-            "mainnet_write_refusal(",
         ],
     );
 }

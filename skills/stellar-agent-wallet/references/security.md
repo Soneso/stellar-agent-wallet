@@ -292,7 +292,7 @@ carries the endpoint's protocol version. This release supports protocols 29
 and 30. Protected profile probes refuse other versions with
 `network.unsupported_protocol_version`. Standard testnet and matching custom
 passphrase probes warn instead. Ordinary submission refuses mainnet before
-this rule. Protected-testnet runtime writes remain latched.
+this rule.
 
 After authorization refusal, report the failed action to the operator.
 Do not switch networks, nor point at a different RPC endpoint to get past a
@@ -457,18 +457,19 @@ value legs) and
 `x402_payment_authorized`, with a passed cross-check witness when the payment
 required one, before a signed x402 authorization leaves the wallet
 in the RPC re-simulation, and `x402_authorization_withheld` when that payment
-then fails. The configured RPC observes the signed x402 authorization.
+then fails. The configured RPC can observe the signed authorization during re-simulation.
 Approval and rejection rows are written before the decision takes effect.
 
 The `x402_authorization_withheld` stages are `anchor_unavailable`,
-`resimulation`, `response_processing`, `encoding`, `payload_release`, and
-`terminal_approval`. The transmit gate checks the anchor before and after its
+`resimulation`, `response_processing`, `encoding`, `payload_release`,
+`terminal_approval`, and `release_record`. A failed exposure write counts as `response_processing` before signed re-simulation.
+A failed release write counts as `release_record` after re-simulation. The wallet withholds the payment and retains the debit.
+The transmit gate checks the anchor before and after its
 authorization row. At `anchor_unavailable`, the signature stays in the wallet.
-On testnet, the spend that policy admitted earlier in the call remains.
+On standard testnet, the spend that policy admitted earlier in the call remains.
 
-On an admitted
-mainnet server, payload release additionally requires the consumed release
-authorization and, under `RequireApproval`, the consumed pending approval. For an authenticated payment, the ephemeral
+On an admitted mainnet server, payload release additionally requires the consumed release
+authorization, consumption of any pending approval and a successful release record write. For an authenticated payment, the ephemeral
 key signs the SEP-10 challenge and the wallet submits it to the web-auth server
 before the payment build. On mainnet, that submission follows the consumption of
 its Message authorization.
@@ -578,8 +579,8 @@ secrets and are zeroized without rendering them. Record-key/pin and
 expected-source/pin checks precede eager keyring seed access, and the derived key
 is still checked afterward. The source passed to final signer construction must
 match enrolled Agent or FeePayer evidence. These checks grant no write authority.
-Protected-testnet binding is an operator ceremony in both builds, while runtime
-writes remain latched.
+Protected-testnet binding is an operator ceremony in both builds.
+Runtime writes there currently refuse with `profile.protected_writes_unavailable`.
 
 Enrollment is an explicit operator ceremony. Signer enrollment derives and
 persists one zeroizing environment snapshot. Repair validates the raw pin and

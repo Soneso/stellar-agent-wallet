@@ -109,7 +109,7 @@ impl DispatchOutcome {
         }
     }
 
-    /// Writes the mainnet lifetime `ttl_ms` into an approval requirement: its
+    /// Writes the protected policy lifetime `ttl_ms` into an approval requirement: its
     /// request and its governing lifetime both take it. An `Allow` keeps its
     /// own lifetime.
     ///
@@ -203,7 +203,7 @@ pub(super) struct AllowOutcome {
 }
 
 /// An approval request together with the effects its policy criteria sized,
-/// the instant the evaluation read and, for a mainnet evaluation, the
+/// the instant the evaluation read and, for a protected evaluation, the
 /// provenance-bearing decision.
 #[derive(Debug)]
 pub(super) struct ApprovalOutcome {
@@ -231,7 +231,7 @@ impl From<ApprovalRequest> for ApprovalOutcome {
 }
 
 /// One gate evaluation: the decision, the effects its criteria sized, its
-/// governing lifetime and, for a mainnet evaluation, the provenance-bearing
+/// governing lifetime and, for a protected evaluation, the provenance-bearing
 /// decision.
 #[derive(Debug)]
 pub(super) struct GateEvaluation {
@@ -818,20 +818,60 @@ fn commit_classic_deadline(
 
 /// Rebuild facts retain the actual context independently of protection selection.
 pub(super) struct ClassicCommit<'a> {
-    pub(super) requirements: stellar_agent_core::profile::ProtectionRequirements,
-    pub(super) context: &'a stellar_agent_network::NetworkContext,
-    pub(super) source: &'a str,
-    pub(super) sequence: i64,
-    pub(super) fee: u32,
+    bounds: CommitBounds,
+    context: &'a stellar_agent_network::NetworkContext,
+    source: &'a str,
+    sequence: i64,
+    fee: u32,
 }
 
-impl ClassicCommit<'_> {
+enum CommitBounds {
+    Live(stellar_agent_core::profile::ProtectionRequirements),
+    Replay,
+}
+
+impl<'a> ClassicCommit<'a> {
+    pub(super) fn live(server: &'a WalletServer, source: &'a str, sequence: i64, fee: u32) -> Self {
+        Self {
+            bounds: CommitBounds::Live(server.security_profile().protection_requirements()),
+            context: &server.context,
+            source,
+            sequence,
+            fee,
+        }
+    }
+
+    pub(super) fn replay(
+        server: &'a WalletServer,
+        source: &'a str,
+        envelope: &str,
+    ) -> Result<Self, rmcp::model::CallToolResult> {
+        let facts = stellar_agent_network::operation_entry::envelope_facts(envelope)
+            .map_err(|error| ledger_err_result(&error))?;
+        Ok(Self {
+            bounds: CommitBounds::Replay,
+            context: &server.context,
+            source,
+            sequence: facts.source_sequence,
+            fee: facts.fee_per_op_stroops,
+        })
+    }
+
     /// Copies accepted bounds; standard rebuilds retain absent preconditions.
     pub(super) fn builder(
         self,
         envelope_xdr: &str,
     ) -> Result<stellar_agent_network::ClassicOpBuilder, rmcp::model::CallToolResult> {
-        let deadline = commit_classic_deadline(envelope_xdr, self.requirements)?;
+        let deadline = match self.bounds {
+            CommitBounds::Live(requirements) => {
+                commit_classic_deadline(envelope_xdr, requirements)?
+            }
+            // A historical comparison must also work after the envelope expired.
+            CommitBounds::Replay => match presented_classic_bounds(envelope_xdr)? {
+                stellar_xdr::Preconditions::Time(bounds) => Some(bounds.max_time.0),
+                _ => None,
+            },
+        };
         let mut builder = stellar_agent_network::ClassicOpBuilder::new(
             self.source,
             self.sequence,
@@ -1400,13 +1440,7 @@ pub(super) mod bounds_test_support {
         }
 
         fn facts<'a>(server: &'a WalletServer, source: &'a str) -> ClassicCommit<'a> {
-            ClassicCommit {
-                requirements: server.security_profile().protection_requirements(),
-                context: &server.context,
-                source,
-                sequence: 91,
-                fee: 137,
-            }
+            ClassicCommit::live(server, source, 91, 137)
         }
 
         fn preserves(tool: &str) {
@@ -2561,8 +2595,8 @@ pub(super) fn single_shot_require_approval_error() -> rmcp::model::CallToolResul
 /// submit-layer mainnet refusal. This result is the documented business-error
 /// envelope (`ok:false`, `is_error = true`) carrying the canonical
 /// `network.mainnet_write_forbidden` wire code, so it correlates with the CLI
-/// and submit-layer guards. A protected testnet profile gets another result:
-/// the transaction and auth-entry tools refuse it at entry with
+/// and submit-layer guards. All four SEP-43 signing tools refuse a protected
+/// testnet profile at entry with
 /// `profile.protected_writes_unavailable`.
 ///
 /// # Security
@@ -2613,15 +2647,10 @@ pub(super) fn x402_mainnet_signing_forbidden_result() -> rmcp::model::CallToolRe
 /// Returns the structural mainnet-signing refusal for the SEP-53 message-signing
 /// tool.
 ///
-/// `stellar_sep53_sign_message` returns a signature the caller can use
-/// externally; on a mainnet profile it MUST refuse structurally, before any key
-/// access, so no signature is produced. SEP-53 defines a signing payload, not a
-/// wallet error wire object, so the refusal surfaces through the documented
-/// business-error envelope (`is_error = true`) with the canonical
-/// `network.mainnet_write_forbidden` code, correlating with the CLI, submit-layer,
-/// and SEP-43/x402 signing guards; the
-/// [`stellar_agent_sep53::Sep53Error::MainnetSigningForbidden`] Display (which
-/// also embeds that canonical code) is the `error.message`.
+/// Protected profiles refuse before key access. On mainnet the envelope
+/// carries `network.mainnet_write_forbidden` and the message from
+/// [`stellar_agent_sep53::Sep53Error::MainnetSigningForbidden`].
+/// Protected testnet uses `profile.protected_writes_unavailable`.
 pub(super) fn sep53_mainnet_signing_forbidden_result() -> rmcp::model::CallToolResult {
     let err = stellar_agent_sep53::Sep53Error::MainnetSigningForbidden {
         detail: stellar_agent_core::error::MAINNET_SIGNING_REFUSAL_DETAIL.to_owned(),
@@ -2632,11 +2661,12 @@ pub(super) fn sep53_mainnet_signing_forbidden_result() -> rmcp::model::CallToolR
     )
 }
 
-/// Returns the structural mainnet-write refusal for the tools that load a
-/// ledger signing key to sign and submit.
+/// Returns the structural mainnet-write refusal for tools that perform
+/// or propose ledger writes.
 ///
-/// The DeFi, commit, and rule-commit tools and the toolset signing route
-/// return it first on a mainnet context, before the policy gate, any key
+/// DeFi trades, vault deposits and withdrawals, rule proposal and commit,
+/// and non-payment signing actions in toolsets return it on mainnet
+/// before the policy gate, any key
 /// access, and any RPC request. The DeFi submit-error renderer
 /// `defi_submit_error_result` returns it for
 /// `DefiAdapterError::MainnetWriteForbidden`. It is the business-error envelope
@@ -2887,7 +2917,7 @@ impl WalletServer {
     /// outcome as a constraint, and [`Self::toolset_governing_outcome`]
     /// evaluates the same outer rule strictly in the routed frame.
     /// This gate records no spending and supplies no account views.
-    /// Its only caller passes a value on a server without a checked write context.
+    /// Its only caller passes a value on a standard profile.
     pub(super) async fn dispatch_gate_provisional(
         &self,
         tool: &'static str,
@@ -3066,6 +3096,11 @@ impl WalletServer {
         })
     }
 
+    pub(super) fn validate_call_chain(&self, chain: &str) -> Result<(), ErrorData> {
+        validate_chain_id_matches_profile(chain, self.security_profile())
+            .map_err(|error| ErrorData::invalid_params(format!("chain_id mismatch: {error}"), None))
+    }
+
     /// Checks policy inputs against the profile-bound descriptor.
     pub(super) fn checked_policy_descriptor(
         &self,
@@ -3095,13 +3130,9 @@ impl WalletServer {
         let descriptor = self.registered_descriptor(tool_name)?;
 
         // Required call chains match the profile before policy evaluation.
-        if descriptor.chain_id_required
-            && let Err(err) = validate_chain_id_matches_profile(chain_id, self.security_profile())
-        {
-            return Err(ToolError::Protocol(ErrorData::invalid_params(
-                format!("chain_id mismatch: {err}"),
-                None,
-            )));
+        if descriptor.chain_id_required {
+            self.validate_call_chain(chain_id)
+                .map_err(ToolError::Protocol)?;
         }
 
         if self.protected() {
@@ -3638,8 +3669,8 @@ impl WalletServer {
         }
     }
 
-    /// The payer's account input of a mainnet x402 preparation of `tool`
-    /// under a verified mainnet policy: a floor source when the first rule
+    /// The payer's account input of a protected x402 preparation of `tool`
+    /// under a verified policy: a floor source when the first rule
     /// matching `tool` carries a `balance_floor`, a plain read within the
     /// readiness deadline when it carries a `minimum_reserve` alone, and
     /// `None` otherwise. `client` is built only for a read.
@@ -3648,7 +3679,6 @@ impl WalletServer {
     ///
     /// The client, readiness, account read, and native exposure refusals,
     /// as business results.
-    #[cfg(feature = "mainnet-write")]
     pub(super) async fn x402_payer_view<F>(
         &self,
         primary: &mut LazyPrimaryClient<F>,
@@ -3708,7 +3738,6 @@ impl WalletServer {
 
     /// Refreshes verified local state without reconciling through RPC and
     /// evaluates `tool` for `scope` on `account_view`.
-    #[cfg(feature = "mainnet-write")]
     pub(super) async fn dispatch_preparation(
         &self,
         tool: &'static str,
@@ -3882,10 +3911,6 @@ enum GateMode<'a> {
     /// every criterion.
     Strict,
     /// Skips the reservation pass and evaluates every criterion.
-    #[cfg_attr(
-        not(feature = "mainnet-write"),
-        allow(dead_code, reason = "preparation requires mainnet-write")
-    )]
     Preparation,
     /// Settles reservations like `Strict` and defers `minimum_reserve` and
     /// `balance_floor`. The routed gate checks its own criteria against a live
@@ -4352,7 +4377,7 @@ impl GatedApprovalKind {
     }
 }
 
-/// The approval proof a mainnet call presents: its approval nonce and its
+/// The approval proof a protected call presents: its approval nonce and its
 /// attestation, each when present.
 #[derive(Debug, Clone, Default)]
 pub(super) struct SuppliedProof {
@@ -4367,7 +4392,7 @@ impl SuppliedProof {
     }
 }
 
-/// The authority an admitted mainnet call proceeds under, from the
+/// The authority an admitted protected call proceeds under, from the
 /// outcome's governing decision and the call's proof.
 ///
 /// Without a proof, an `Allow` is policy authority and an approval
@@ -4383,7 +4408,7 @@ impl SuppliedProof {
 ///
 /// [`AuthorityRefusal::ApprovalRequired`] for an approval requirement without
 /// a proof, [`AuthorityRefusal::Gate`] with the gate's refusal, and
-/// [`AuthorityRefusal::Internal`] for an outcome without a mainnet decision
+/// [`AuthorityRefusal::Internal`] for an outcome without a `MainnetDecision`
 /// or a decision that gives no authority.
 #[allow(
     clippy::result_large_err,
@@ -4440,7 +4465,7 @@ pub(super) async fn mainnet_authority<'w>(
     MainnetAuthority::from_decision(decision, Some(&*slot)).map_err(AuthorityRefusal::Internal)
 }
 
-/// The tool result of a mainnet authority refusal.
+/// The tool result of a protected authority refusal.
 ///
 /// An approval requirement renders the uniform approval-required refusal,
 /// the answer to an absent proof. A gate refusal renders unchanged. Every
@@ -5176,7 +5201,7 @@ impl WalletServer {
             return Ok(None);
         }
         self.write_evidence()
-            .map(|guard| Some(guard.context))
+            .map(|guard| Some(guard.context()))
             .map_err(|_| stellar_agent_core::error::NetworkError::MainnetWriteForbidden)
     }
 
@@ -6965,13 +6990,27 @@ pub(crate) mod tests {
         const BELOW_FLOOR_BALANCE_STROOPS: i64 = 40_000_000;
 
         #[derive(Clone)]
-        struct FloorRpc {
+        pub(crate) struct FloorRpc {
             source: String,
             source_key: String,
             source_balance: Arc<AtomicI64>,
             static_entries: Arc<Vec<(String, String)>>,
             unhealthy_after_reads: Arc<AtomicBool>,
             ledger_reads: Arc<AtomicUsize>,
+        }
+
+        impl FloorRpc {
+            /// A healthy endpoint that funds `source` and holds `entries`.
+            pub(crate) fn healthy(source: &str, entries: Vec<(String, String)>) -> Self {
+                Self {
+                    source: source.to_owned(),
+                    source_key: account_ledger_key_xdr(source),
+                    source_balance: Arc::new(AtomicI64::new(HEALTHY_BALANCE_STROOPS)),
+                    static_entries: Arc::new(entries),
+                    unhealthy_after_reads: Arc::default(),
+                    ledger_reads: Arc::default(),
+                }
+            }
         }
 
         impl Respond for FloorRpc {
@@ -7157,19 +7196,13 @@ pub(crate) mod tests {
                 }
                 static_entries.extend(extra_entries);
 
-                let source_balance = Arc::new(AtomicI64::new(HEALTHY_BALANCE_STROOPS));
-                let unhealthy_after_reads = Arc::new(AtomicBool::new(false));
-                let ledger_reads = Arc::new(AtomicUsize::new(0));
+                let responder = FloorRpc::healthy(&source, static_entries);
+                let source_balance = Arc::clone(&responder.source_balance);
+                let unhealthy_after_reads = Arc::clone(&responder.unhealthy_after_reads);
+                let ledger_reads = Arc::clone(&responder.ledger_reads);
                 let rpc = MockServer::start().await;
                 Mock::given(method("POST"))
-                    .respond_with(FloorRpc {
-                        source: source.clone(),
-                        source_key: account_ledger_key_xdr(&source),
-                        source_balance: Arc::clone(&source_balance),
-                        static_entries: Arc::new(static_entries),
-                        unhealthy_after_reads: Arc::clone(&unhealthy_after_reads),
-                        ledger_reads: Arc::clone(&ledger_reads),
-                    })
+                    .respond_with(responder)
                     .mount(&rpc)
                     .await;
 
@@ -10751,6 +10784,213 @@ pub(crate) mod tests {
             );
         }
     }
+    /// The window state at `path`, as the fixture's store wrote it.
+    pub(crate) fn window_state(path: &std::path::Path) -> Option<Value> {
+        let bytes = std::fs::read(path).ok()?;
+        Some(serde_json::from_slice(&bytes[32..]).unwrap())
+    }
+
+    /// Approves the pending intent under the selected server's binding. A
+    /// foreign chain supplies a standard proof for the rejection case.
+    pub(crate) fn attest_with(
+        server: &WalletServer,
+        entry: &stellar_agent_core::approval::PendingApproval,
+        profile_name: &str,
+        chain: &str,
+        complete: bool,
+    ) -> String {
+        use base64::Engine as _;
+        use stellar_agent_core::approval::{
+            AttestationBinding, ConsentAudit, ConsentAuthorization, Surface, attest_and_persist,
+            attestation::AttestationScope, compute_attestation_v5, issue_mainnet_intent_presence,
+            load_attestation_key, mainnet_consent_subject, mainnet_fixtures::MainnetConsentFixture,
+            verify_mainnet_presence,
+        };
+        let profile = server.security_profile();
+        let mut store = stellar_agent_core::approval::PendingApprovalStore::open(
+            server.resolve_approval_dir().unwrap().join("operator.toml"),
+        )
+        .unwrap();
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        if store.get(&entry.approval_nonce).is_none() {
+            store.insert(entry.clone(), now).unwrap();
+        }
+        let readiness =
+            stellar_agent_network::mainnet::audit_readiness::audit_readiness(profile, "operator")
+                .unwrap();
+        let key = load_attestation_key(
+            &profile.attestation_key_id,
+            &stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile(
+                "operator", profile,
+            ),
+        )
+        .unwrap();
+        if chain != profile.chain_id.caip2_str() {
+            attest_and_persist(
+                &mut store,
+                entry,
+                &key,
+                &AttestationBinding::new(profile_name, chain),
+                Surface::Cli,
+                ConsentAudit::Writer(&mut readiness.writer().lock().unwrap()),
+                ConsentAuthorization::Standard(
+                    &stellar_agent_core::approval::AttestedApprover::Local,
+                ),
+                |_, _| Err("unexpected grant".to_owned()),
+            )
+            .unwrap();
+            return store
+                .get(&entry.approval_nonce)
+                .unwrap()
+                .attestation_blob_b64
+                .clone()
+                .unwrap();
+        }
+        let binding = AttestationBinding::new("operator", chain);
+        let policy =
+            stellar_agent_core::approval::MainnetApprovalAuthority::for_profile("operator")
+                .unwrap()
+                .load_current()
+                .unwrap()
+                .into_policy();
+        let intent = stellar_agent_network::operation_entry::consent_intent(
+            &server.window_store,
+            profile,
+            entry,
+            &policy,
+        )
+        .unwrap();
+        let origin = MainnetConsentFixture::origin();
+        let pending = issue_mainnet_intent_presence(
+            entry,
+            &binding,
+            &policy,
+            stellar_agent_core::approval::PresenceListener::Loopback(&origin),
+            intent.as_ref(),
+            stellar_agent_core::timefmt::now_unix_ms().unwrap(),
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        let assertion = MainnetConsentFixture::sign(
+            &stellar_agent_test_support::webauthn::fixture_authenticator(),
+            &pending,
+        );
+        let presence = verify_mainnet_presence(
+            pending,
+            MainnetConsentFixture::input(&assertion),
+            stellar_agent_core::timefmt::now_unix_ms().unwrap(),
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        // The selected testnet server enforces publication. The legacy mainnet
+        // fixtures exercise approvals without delivery evidence.
+        let publish = !profile.chain_id.is_mainnet();
+        {
+            let audit = ConsentAudit::Writer(&mut readiness.writer().lock().unwrap());
+            let auth = ConsentAuthorization::Mainnet {
+                presence,
+                policy: &policy,
+            };
+            if publish {
+                stellar_agent_core::approval::attest::attest_and_persist_with_row(
+                    &mut store,
+                    entry,
+                    &key,
+                    &binding,
+                    Surface::Cli,
+                    audit,
+                    auth,
+                    |_, _| Err("unexpected grant".to_owned()),
+                )
+                .unwrap();
+            } else {
+                attest_and_persist(
+                    &mut store,
+                    entry,
+                    &key,
+                    &binding,
+                    Surface::Cli,
+                    audit,
+                    auth,
+                    |_, _| Err("unexpected grant".to_owned()),
+                )
+                .unwrap();
+            }
+        }
+        drop(store);
+        let admission =
+            stellar_agent_core::approval::MainnetApprovalAuthority::for_profile("operator")
+                .unwrap()
+                .admit()
+                .unwrap();
+        let store = stellar_agent_core::approval::PendingApprovalStore::open(
+            server.resolve_approval_dir().unwrap().join("operator.toml"),
+        )
+        .unwrap();
+        let completion = stellar_agent_network::policy_state::ApprovalStatus::new(
+            &server.window_store,
+            profile,
+        )
+        .find_by_nonce(&entry.approval_nonce)
+        .unwrap()
+        .filter(|_| complete)
+        .map(|_| {
+            if publish {
+                return stellar_agent_network::operation_entry::publication_completion_admitted(
+                    &store,
+                    &server.window_store,
+                    profile,
+                    "operator",
+                    &entry.approval_nonce,
+                    &policy,
+                    &admission,
+                )
+                .unwrap();
+            }
+            stellar_agent_network::operation_entry::consent_completion(
+                &store,
+                &server.window_store,
+                profile,
+                "operator",
+                &entry.approval_nonce,
+                &policy,
+                stellar_agent_network::policy_state::ConsentRow::Written,
+                &admission,
+            )
+            .unwrap()
+        });
+        let stored = store.get(&entry.approval_nonce).unwrap().clone();
+        drop(store);
+        drop(admission);
+        if let Some(completion) = completion {
+            stellar_agent_network::operation_entry::commit_consent(
+                &server.window_store,
+                profile,
+                &completion,
+            )
+            .unwrap();
+        }
+        if profile_name == "operator" {
+            return stored.attestation_blob_b64.clone().unwrap();
+        }
+        let other = AttestationBinding::new(profile_name, chain);
+        let Some(AttestationScope::V5(lifetime, approver, receipt)) = stored.attestation_scope()
+        else {
+            unreachable!("a mainnet consent records a version 5 scope")
+        };
+        let blob = compute_attestation_v5(
+            &<[u8; 32]>::try_from(key.as_slice()).unwrap(),
+            &other,
+            &stored.approval_nonce,
+            &mainnet_consent_subject(&stored, &other).unwrap(),
+            &stored.process_uid,
+            &lifetime,
+            approver,
+            receipt,
+        );
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(blob)
+    }
+
     #[cfg(feature = "mainnet-write")]
     pub(crate) mod mainnet {
         use super::*;
@@ -11142,15 +11382,7 @@ pub(crate) mod tests {
                 let business_id = crate::tools::common::tests::fresh_business_id();
                 let handle = self
                     .server
-                    .x402_entry(
-                        "stellar:mainnet",
-                        Some(&business_id),
-                        tool,
-                        kind,
-                        digest,
-                        intent,
-                    )
-                    .unwrap()
+                    .x402_entry(Some(&business_id), tool, kind, digest, intent)
                     .unwrap();
                 let path = self
                     .server
@@ -11219,13 +11451,13 @@ pub(crate) mod tests {
             /// Attests `entry` as the operator does and returns the
             /// attestation the agent presents for `profile` and `chain`.
             ///
-            /// On mainnet the consent is the production one: a challenge
+            /// On the protected chain the consent is the production one: a challenge
             /// issued under the current owner-signed policy, an assertion of
             /// the test-support fixture credential over it, the core verifier
             /// and the mainnet attester, for the operator's binding. For
             /// another profile the returned blob is the version 5 HMAC of
             /// the same record under that profile's binding, which no gate of
-            /// this profile accepts. A testnet binding records the standard
+            /// this profile accepts. A foreign testnet binding records the standard
             /// version 4 consent of the local operator.
             pub(crate) fn attest_bound(
                 &self,
@@ -11242,7 +11474,7 @@ pub(crate) mod tests {
                 &self,
                 entry: &stellar_agent_core::approval::PendingApproval,
             ) -> String {
-                Self::attest_with(&self.server, entry, "operator", "stellar:mainnet", false)
+                super::attest_with(&self.server, entry, "operator", "stellar:mainnet", false)
             }
 
             pub(crate) fn attest_server(
@@ -11251,176 +11483,7 @@ pub(crate) mod tests {
                 profile_name: &str,
                 chain: &str,
             ) -> String {
-                Self::attest_with(server, entry, profile_name, chain, true)
-            }
-
-            fn attest_with(
-                server: &WalletServer,
-                entry: &stellar_agent_core::approval::PendingApproval,
-                profile_name: &str,
-                chain: &str,
-                complete: bool,
-            ) -> String {
-                use base64::Engine as _;
-                use stellar_agent_core::approval::{
-                    AttestationBinding, ConsentAudit, ConsentAuthorization, Surface,
-                    attest_and_persist, attestation::AttestationScope, compute_attestation_v5,
-                    issue_mainnet_intent_presence, load_attestation_key, mainnet_consent_subject,
-                    mainnet_fixtures::MainnetConsentFixture, presence::MAINNET_CHAIN_ID,
-                    verify_mainnet_presence,
-                };
-                let profile = server.security_profile();
-                let mut store = stellar_agent_core::approval::PendingApprovalStore::open(
-                    server.resolve_approval_dir().unwrap().join("operator.toml"),
-                )
-                .unwrap();
-                let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
-                if store.get(&entry.approval_nonce).is_none() {
-                    store.insert(entry.clone(), now).unwrap();
-                }
-                let readiness = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
-                    profile, "operator",
-                )
-                .unwrap();
-                let key = load_attestation_key(
-                    &profile.attestation_key_id,
-                    &stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile(
-                        "operator", profile,
-                    ),
-                )
-                .unwrap();
-                if chain != MAINNET_CHAIN_ID {
-                    attest_and_persist(
-                        &mut store,
-                        entry,
-                        &key,
-                        &AttestationBinding::new(profile_name, chain),
-                        Surface::Cli,
-                        ConsentAudit::Writer(&mut readiness.writer().lock().unwrap()),
-                        ConsentAuthorization::Standard(
-                            &stellar_agent_core::approval::AttestedApprover::Local,
-                        ),
-                        |_, _| Err("unexpected grant".to_owned()),
-                    )
-                    .unwrap();
-                    return store
-                        .get(&entry.approval_nonce)
-                        .unwrap()
-                        .attestation_blob_b64
-                        .clone()
-                        .unwrap();
-                }
-                let binding = AttestationBinding::new("operator", chain);
-                let policy =
-                    stellar_agent_core::approval::MainnetApprovalAuthority::for_profile("operator")
-                        .unwrap()
-                        .load_current()
-                        .unwrap()
-                        .into_policy();
-                let intent = stellar_agent_network::operation_entry::consent_intent(
-                    &server.window_store,
-                    profile,
-                    entry,
-                    &policy,
-                )
-                .unwrap();
-                let origin = MainnetConsentFixture::origin();
-                let pending = issue_mainnet_intent_presence(
-                    entry,
-                    &binding,
-                    &policy,
-                    stellar_agent_core::approval::PresenceListener::Loopback(&origin),
-                    intent.as_ref(),
-                    stellar_agent_core::timefmt::now_unix_ms().unwrap(),
-                    std::time::Instant::now(),
-                )
-                .unwrap();
-                let assertion = MainnetConsentFixture::sign(
-                    &stellar_agent_test_support::webauthn::fixture_authenticator(),
-                    &pending,
-                );
-                let presence = verify_mainnet_presence(
-                    pending,
-                    MainnetConsentFixture::input(&assertion),
-                    stellar_agent_core::timefmt::now_unix_ms().unwrap(),
-                    std::time::Instant::now(),
-                )
-                .unwrap();
-                attest_and_persist(
-                    &mut store,
-                    entry,
-                    &key,
-                    &binding,
-                    Surface::Cli,
-                    ConsentAudit::Writer(&mut readiness.writer().lock().unwrap()),
-                    ConsentAuthorization::Mainnet {
-                        presence,
-                        policy: &policy,
-                    },
-                    |_, _| Err("unexpected grant".to_owned()),
-                )
-                .unwrap();
-                drop(store);
-                let admission =
-                    stellar_agent_core::approval::MainnetApprovalAuthority::for_profile("operator")
-                        .unwrap()
-                        .admit()
-                        .unwrap();
-                let store = stellar_agent_core::approval::PendingApprovalStore::open(
-                    server.resolve_approval_dir().unwrap().join("operator.toml"),
-                )
-                .unwrap();
-                let completion = stellar_agent_network::policy_state::ApprovalStatus::new(
-                    &server.window_store,
-                    profile,
-                )
-                .find_by_nonce(&entry.approval_nonce)
-                .unwrap()
-                .filter(|_| complete)
-                .map(|_| {
-                    stellar_agent_network::operation_entry::consent_completion(
-                        &store,
-                        &server.window_store,
-                        profile,
-                        "operator",
-                        &entry.approval_nonce,
-                        &policy,
-                        stellar_agent_network::policy_state::ConsentRow::Written,
-                        &admission,
-                    )
-                    .unwrap()
-                });
-                let stored = store.get(&entry.approval_nonce).unwrap().clone();
-                drop(store);
-                drop(admission);
-                if let Some(completion) = completion {
-                    stellar_agent_network::operation_entry::commit_consent(
-                        &server.window_store,
-                        profile,
-                        &completion,
-                    )
-                    .unwrap();
-                }
-                if profile_name == "operator" {
-                    return stored.attestation_blob_b64.clone().unwrap();
-                }
-                let other = AttestationBinding::new(profile_name, chain);
-                let Some(AttestationScope::V5(lifetime, approver, receipt)) =
-                    stored.attestation_scope()
-                else {
-                    unreachable!("a mainnet consent records a version 5 scope")
-                };
-                let blob = compute_attestation_v5(
-                    &<[u8; 32]>::try_from(key.as_slice()).unwrap(),
-                    &other,
-                    &stored.approval_nonce,
-                    &mainnet_consent_subject(&stored, &other).unwrap(),
-                    &stored.process_uid,
-                    &lifetime,
-                    approver,
-                    receipt,
-                );
-                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(blob)
+                super::attest_with(server, entry, profile_name, chain, true)
             }
         }
 
@@ -11442,8 +11505,8 @@ pub(crate) mod tests {
                 .server
                 .mainnet_write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay)
                 .unwrap();
-            assert_eq!(guard.context.profile_name(), "operator");
-            assert_eq!(guard.context.authority(), "https://rpc.example.invalid");
+            assert_eq!(guard.context().profile_name(), "operator");
+            assert_eq!(guard.context().authority(), "https://rpc.example.invalid");
             assert!(f.server.verify_mainnet_freshness(&guard).is_ok());
             assert!(
                 f.server
@@ -13166,8 +13229,7 @@ pub(crate) mod tests {
 
         /// The authorization ledger, or `None` before its first write.
         pub(crate) fn ledger(f: &Fixture) -> Option<serde_json::Value> {
-            let bytes = std::fs::read(f.server.window_store.path()).ok()?;
-            Some(serde_json::from_slice(&bytes[32..]).unwrap())
+            window_state(f.server.window_store.path())
         }
 
         fn ledger_state(f: &Fixture) -> serde_json::Value {
@@ -17757,16 +17819,11 @@ pub(crate) mod tests {
             }
         }
 
-        /// The direct pay commit refuses a mismatched amount unit after
-        /// admission and before the freshness check reads the owner key. The
-        /// owner entry is removed, so a freshness check that ran first would
-        /// answer the restart refusal instead; the valid commit afterwards
-        /// shows that it does.
         #[tokio::test]
         #[serial_test::serial(keyring)]
         #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
-        async fn mainnet_pay_commit_refuses_a_mismatched_unit_before_the_freshness_check() {
+        async fn payment_freshness_precedes_amount_validation() {
             let run = ClassicRun::new(Tool::Pay).await;
             let owner = KeyringEntryRef::default_owner_key("operator");
             keyring_core::Entry::new(&owner.service, &owner.account)
@@ -17778,21 +17835,18 @@ pub(crate) mod tests {
             fields.remove("amount_in_stroops");
             fields.insert("amount".to_owned(), serde_json::json!("1 USD"));
             fields.insert("asset".to_owned(), serde_json::json!("native"));
-            let error = run.commit_raw(mismatched).await.unwrap_err();
-            assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-            assert_eq!(error.data.unwrap()["code"], "validation.amount_malformed");
-            assert_eq!(
-                error.message,
-                "validation.amount_malformed: the amount has the wrong unit; expected unit 'XLM'"
-            );
-            assert_eq!(run.seed_reads(), 0);
-            assert!(run.control.methods().is_empty());
-            assert!(run.oracle_control.methods().is_empty());
-            assert!(authorizations(&run.f).is_empty());
-
-            let result = run.commit().await;
+            run.control.clear();
+            run.oracle_control.clear();
+            let result = wire(&Tool::Pay.prepare(&run.f.server, &mismatched).await);
             assert_restart_refusal(
-                "owner entry removed",
+                "prepare",
+                &result,
+                &run.f,
+                run.control.methods().len() + run.oracle_control.methods().len(),
+            );
+            let result = run.commit_with(mismatched).await;
+            assert_restart_refusal(
+                "commit",
                 &result,
                 &run.f,
                 run.control.methods().len() + run.oracle_control.methods().len(),
@@ -19861,8 +19915,10 @@ pub(crate) mod tests {
         async fn mainnet_classic_commits_refuse_a_changed_enrollment() {
             use stellar_agent_core::profile::signer_identity::SignerIdentityRecord;
             for tool in Tool::ALL {
-                for change in ["missing", "other"] {
+                for (change, envelope) in [("missing", true), ("missing", false), ("other", false)]
+                {
                     let run = ClassicRun::new(tool).await;
+                    let run = if envelope { run.envelope_route() } else { run };
                     let identity = signer_identity_entry_ref(
                         &run.f.server.security_profile().mcp_signer_default,
                     );
@@ -19894,6 +19950,10 @@ pub(crate) mod tests {
                             .unwrap()
                             .starts_with("auth."),
                         "{tool:?} {change}: {result}"
+                    );
+                    assert!(
+                        run.f.server.replay_window.lock().await.is_empty(),
+                        "{tool:?} {change}"
                     );
                     assert!(authorizations(&run.f).is_empty(), "{tool:?} {change}");
                     assert_eq!(run.seed_reads(), 0, "{tool:?} {change}");
@@ -21695,7 +21755,7 @@ pub(crate) mod tests {
             /// A one-use audit readiness lease of the guard's profile.
             fn audit(&self) -> stellar_agent_network::mainnet::audit_readiness::AuditReadiness {
                 stellar_agent_network::mainnet::audit_readiness::audit_readiness(
-                    self.guard.context.profile(),
+                    self.guard.context().profile(),
                     "operator",
                 )
                 .unwrap()
@@ -21713,14 +21773,14 @@ pub(crate) mod tests {
                 use stellar_agent_network::mainnet::resolve::{
                     SorobanIntent, SorobanIntentRequest, resolve_soroban_intent,
                 };
-                let client = self.guard.context.primary_client().unwrap();
+                let client = self.guard.context().primary_client().unwrap();
                 let intent = SorobanIntent {
                     consumer: stellar_agent_network::mainnet::MainnetConsumer::X402Create,
                     root_invocation: &self.root,
                     network_id: self.network_id,
                 };
                 resolve_soroban_intent(SorobanIntentRequest {
-                    context: self.guard.context,
+                    context: self.guard.context(),
                     intent: &intent,
                     nonce,
                     signature_expiration_ledger,
@@ -22085,7 +22145,7 @@ pub(crate) mod tests {
                 &requirements,
                 MainnetConsumer::X402Create,
                 X402MainnetProofs::new(
-                    approved.guard.context,
+                    approved.guard.context(),
                     approved.guard.policy,
                     approved.guard.enablement,
                     &stellar_agent_network::mainnet::authority::MainnetAuthority::from_decision(
@@ -22549,9 +22609,9 @@ pub(crate) mod tests {
                 .mainnet_write_admission(MainnetConsumer::McpPay)
                 .unwrap();
             let signer = server.mainnet_enrolled_signer(&guard).unwrap();
-            let client = guard.context.primary_client().unwrap();
+            let client = guard.context().primary_client().unwrap();
             let audit = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
-                guard.context.profile(),
+                guard.context().profile(),
                 "operator",
             )
             .unwrap();
@@ -22559,7 +22619,7 @@ pub(crate) mod tests {
             let authority =
                 MainnetAuthority::from_decision(outcome.mainnet_decision().unwrap(), None).unwrap();
             let resolved = resolve_tx_sign(TxSignRequest {
-                context: guard.context,
+                context: guard.context(),
                 consumer: MainnetConsumer::McpPay,
                 unsigned_envelope_xdr: f.envelope.envelope_xdr(),
                 client: &client,
@@ -22628,16 +22688,16 @@ pub(crate) mod tests {
                 .mainnet_write_admission(MainnetConsumer::McpPay)
                 .unwrap();
             let signer = f.server.mainnet_enrolled_signer(&guard).unwrap();
-            let client = guard.context.primary_client().unwrap();
+            let client = guard.context().primary_client().unwrap();
             let store = f.server.window_store.clone();
             let audit = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
-                guard.context.profile(),
+                guard.context().profile(),
                 "operator",
             )
             .unwrap();
             let witness = bound_payment_witness(f, &client, xdr).await;
             let failure = resolve_tx_sign(TxSignRequest {
-                context: guard.context,
+                context: guard.context(),
                 consumer: MainnetConsumer::McpPay,
                 unsigned_envelope_xdr: xdr,
                 client: &client,
@@ -22677,7 +22737,7 @@ pub(crate) mod tests {
             assert!(
                 store
                     .open_authorizations(
-                        guard.context.profile(),
+                        guard.context().profile(),
                         stellar_agent_core::timefmt::now_unix_ms().unwrap()
                     )
                     .unwrap()

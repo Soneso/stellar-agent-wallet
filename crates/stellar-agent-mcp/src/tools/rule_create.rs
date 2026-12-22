@@ -39,24 +39,13 @@
 //! the key bytes the operator approves, and renaming or deleting the
 //! credential after the proposal does not change what the commit installs.
 //!
-//! # Mainnet write defence
+//! # Profile and argument refusals
 //!
-//! On a direct call with an unhalted mainnet server,
-//! both tools refuse the server context before parsing with a
-//! `network.mainnet_write_forbidden` business envelope.
-//! On a direct call with a non-mainnet, unhalted server and an unprotected
-//! profile, both tools refuse a `stellar:mainnet` `chain_id` with JSON-RPC
-//! error -32602, whose message starts with `network.mainnet_write_forbidden`.
-//! On the toolset route and on a halted or protected profile, an earlier
-//! refusal can answer first. The toolset proposal route on an unhalted mainnet server
-//! can answer `policy.deny.no_matching_rule` first.
-//! These mainnet refusals match every other smart-account
-//! write surface (`stellar-agent smart-account rules create`, `add-policy`,
-//! etc.). `stellar_rule_create` refuses at propose time, before any RPC
-//! call; `stellar_rule_create_commit` refuses AGAIN at commit time as
-//! defense in depth. It does not rely solely on the propose-time refusal,
-//! since a commit call's `chain_id` is caller-supplied and independent of
-//! whatever chain_id a (possibly different) propose call used.
+//! Proposal and commit refuse mainnet with `network.mainnet_write_forbidden`
+//! and protected testnet with `profile.protected_writes_unavailable`.
+//! The toolset dispatcher checks both actions before its policy gate.
+//! On standard testnet each direct call independently rejects a caller's
+//! `stellar:mainnet` chain ID as invalid parameters (JSON-RPC -32602).
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -825,8 +814,8 @@ impl WalletServer {
     ///
     /// # Errors
     ///
-    /// An unhalted mainnet server returns the canonical business refusal before parsing
-    /// or other effects. Invalid account, context, signer or policy input returns
+    /// Protected profiles refuse before parsing or other effects.
+    /// Invalid account, context, signer or policy input returns
     /// invalid parameters. Manager, pin and simulation refusals retain their
     /// business envelopes; pending-store failures return an internal error.
     #[mcp_tool_item(
@@ -838,7 +827,10 @@ impl WalletServer {
     #[tool(
         name = "stellar_rule_create",
         description = "Resolve and simulate an agent-proposed add_context_rule installation (propose step). \
-                       Testnet-only; refuses chain_id=stellar:mainnet. Signers accept delegated (G-strkey \
+                       Standard testnet only. Mainnet refuses with network.mainnet_write_forbidden \
+                       and protected testnet with profile.protected_writes_unavailable. \
+                       A standard testnet server rejects chain_id=stellar:mainnet as invalid parameters. \
+                       Signers accept delegated (G-strkey \
                        account or C-strkey contract address), external (raw verifier and pubkey hex), or \
                        webauthn (passkey credential name resolved to bytes). Policies accept raw (address and \
                        XDR) or spending_limit (typed). Install and simulation refuse an invalid \
@@ -864,10 +856,11 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<StellarRuleCreateArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        if self.context.chain_id.is_mainnet() {
-            return Ok(crate::tools::common::mainnet_write_forbidden_result());
+        if let Some(refusal) =
+            self.unsupported_write_refusal(crate::tools::common::mainnet_write_forbidden_result)
+        {
+            return Ok(refusal);
         }
-        // ── Mainnet write defence (structural, before any RPC call) ───────────
         if args.chain_id == "stellar:mainnet" {
             return Err(rmcp::ErrorData::invalid_params(
                 "network.mainnet_write_forbidden: stellar_rule_create is testnet-only; \
@@ -1085,7 +1078,10 @@ impl WalletServer {
     #[tool(
         name = "stellar_rule_create_commit",
         description = "Verify the operator's attestation and install the proposed context rule (commit \
-                       step). Testnet-only; refuses chain_id=stellar:mainnet. Always requires operator \
+                       step). Standard testnet only. Mainnet refuses with network.mainnet_write_forbidden \
+                       and protected testnet with profile.protected_writes_unavailable. \
+                       A standard testnet server rejects chain_id=stellar:mainnet as invalid parameters. \
+                       Always requires operator \
                        attestation, regardless of the policy verdict. Requires approval_nonce from \
                        stellar_rule_create and approval_attestation. The commit runs the local \
                        pre-install checks decidable from the profile, rule definition, and stored \
@@ -1138,13 +1134,11 @@ impl WalletServer {
         Box::pin(async move {
             use crate::tools::common::approval_required_indistinguishable;
 
-            // Structural mainnet refusal, keyed on the server's profile context:
-            // before the argument check below, the policy gate, any key access,
-            // and any RPC request, on the tool route and the toolset route alike.
-            if self.context.chain_id.is_mainnet() {
-                return Ok(crate::tools::common::mainnet_write_forbidden_result());
+            if let Some(refusal) =
+                self.unsupported_write_refusal(crate::tools::common::mainnet_write_forbidden_result)
+            {
+                return Ok(refusal);
             }
-
             // ── Mainnet write defence (defense in depth) ──────────────────────────
             // Does NOT rely solely on stellar_rule_create's propose-time refusal:
             // this commit call's chain_id is caller-supplied and independent of
@@ -3379,26 +3373,6 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
-    async fn rule_proposal_mainnet_context_precedes_parsing() {
-        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        let (mut server, _dir) = test_server();
-        server.context.chain_id = stellar_agent_core::profile::caip2::Caip2::Mainnet;
-        let mut args = rule_create_test_args(vec![]);
-        args.smart_account = "invalid".into();
-        let result = server
-            .call_stellar_rule_create(args)
-            .await
-            .expect("mainnet context precedes malformed input");
-        assert_eq!(
-            crate::tools::common::assert_business_envelope(&result).0,
-            "network.mainnet_write_forbidden"
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(keyring)]
-    #[serial_test::serial]
     async fn rule_proposal_mainnet_context_refuses_before_effects() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3503,14 +3477,7 @@ mod tests {
                 })
                 .await
                 .expect("toolset refusal must return a business envelope");
-            assert_eq!(
-                crate::tools::common::assert_business_envelope(&result).0,
-                if stellar_agent_core::build_info::MAINNET_WRITE {
-                    "policy.deny.no_matching_rule"
-                } else {
-                    "network.mainnet_write_forbidden"
-                }
-            );
+            crate::tools::common::assert_mainnet_write_forbidden(&result);
             assert!(!approvals.exists());
             assert_eq!(spent.load().unwrap(), None);
             assert_eq!(signer_reads.load(Ordering::SeqCst), 0);
@@ -8130,9 +8097,6 @@ mod tests {
                 Some("network.mainnet_write_forbidden")
             );
 
-            // Toolset route on mainnet without a signed policy refuses at the
-            // dispatcher's outer policy gate before reaching rule-create
-            // context/passkey validation.
             let ts_res = server
                 .call_stellar_toolset_invoke(toolset_rule_create_invoke_args(
                     "rule-proposer",
@@ -8143,7 +8107,7 @@ mod tests {
             assert_eq!(ts_res.is_error, Some(true));
             assert_eq!(
                 tool_result_error_code(&ts_res).as_deref(),
-                Some("policy.engine_required")
+                Some("network.mainnet_write_forbidden")
             );
         }
 

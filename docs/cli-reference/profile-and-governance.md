@@ -1339,7 +1339,7 @@ The CLI verbs that only record or reconcile local state, `mpp receipt record`, `
 profile "default" is halted since 2026-10-31T12:00:00Z: agent sent unexpected payments; run "stellar-agent profile resume --profile default" to lift it
 ```
 
-Read-only commands, `profile show`, `audit verify`, the operator ceremonies (`profile sign-policy`, `profile policy add-counterparty`, and the `enroll-*` and `rotate-*` subcommands), and the approval surfaces (`approve`, `approve serve`, and the remote approver) keep working, so the operator can inspect the profile and replace its keys while it is halted. A marker that exists but cannot be read, such as a directory at its path, a file without read permission, or malformed or oversized content, refuses the same verbs and tools with `profile.halt_unreadable` until it is readable again. `profile resume` refuses it too, so the operator repairs the file or removes the marker path by hand. A protected testnet profile (`protections = "mainnet-equivalent"`) refuses the same set of verbs and tools after the halt check with `profile.protected_writes_unavailable`.
+Read-only commands, `profile show`, `audit verify`, the operator ceremonies (`profile sign-policy`, `profile policy add-counterparty`, and the `enroll-*` and `rotate-*` subcommands), and the approval surfaces (`approve`, `approve serve`, and the remote approver) keep working, so the operator can inspect the profile and replace its keys while it is halted. A marker that exists but cannot be read, such as a directory at its path, a file without read permission, or malformed or oversized content, refuses the same verbs and tools with `profile.halt_unreadable` until it is readable again. `profile resume` refuses it too, so the operator repairs the file or removes the marker path by hand. A protected testnet profile (`protections = "mainnet-equivalent"`) refuses the same set of verbs and tools, except the staged `pay` modes, after the halt check with `profile.protected_writes_unavailable`. The staged `pay` modes, `--build-only` included, refuse with that code before the endpoint flags and the halt check.
 
 The `profile_halted` audit row records the profile, `halted_at`, and the reason. The marker is written first, so the halt is in effect even when the row cannot be written. The result's `audit_row` field reports where the row went: `written`, `queued` when a running MCP server or `approve serve` inbox holds the audit writer and the row waits in the audit outbox, or `not_written` with the cause in the log.
 
@@ -1535,8 +1535,9 @@ The detail headline reads `Remove <code> trustline` for a zero limit and
 An MPP charge summary shows the profile, network, payer, transport, authority, target, amount in the token's base units, token contract, recipient, challenge expiry, and fee.
 Before the summary is shown and before consent is recorded, the profile, payer, amount, token contract, recipient, and challenge expiry are checked against the entry's authorization fingerprint, and the network against the passphrase digest the fingerprint binds.
 A mismatch, or an entry that holds no binding digests, makes the entry inconsistent and prevents approval; an MPP entry without binding digests must be prepared again.
-The charge commit refuses with `approval.entry_inconsistent`, and commits nothing, when the transport, authority, or target the entry shows differs from the prepared request.
-The fee reads `not bound to this approval`.
+Every commit checks the approval again, including retries of ready charges with a nonce.
+A missing, expired or rejected approval or a different transport, authority, target or simulated fee returns `mpp.approval_invalid`.
+The inbox labels the simulated fee `checked at commit`.
 MPP consent binds both the fingerprint and the prepared artifact.
 
 Every value the summary shows is rendered with control characters visible: backslash, C0, DEL, C1, the line and paragraph separators, and every Unicode format character (category Cf) appear as escapes such as `\u{1b}` and `\u{202e}`.
@@ -1564,7 +1565,7 @@ Other codes include `approval.writer_locked`, `approval.store_open_failed`, `app
 `approval.origin_signed_remote`: The owner-signed policy serves protected consent at its approval origin; approve there.
 `approval.gc_failed` reports a collection failure from `approve gc`.
 `approval.operator_credential_revoked` reports a remote approval whose operator credential is missing from the profile's `allowed_credentials` list or from the operator-credential store; `approval.remote_authorization_unavailable` reports that the profile's remote-approval authorization or the operator-credential store could not be read, or that the profile does not enable remote approval for that chain.
-`approval.spent_record_unavailable`: The protected spent record is shared by rule approvals, testnet x402, and SEP-43 sign-only. Its cap is 16 markers. An x402 or SEP-43 spend needs one free marker and a rule approval needs two. An unreadable, unwritable or malformed record, or one without those free markers, refuses before releasing a signature or installing a rule. A matching protected nonce marker reports `policy.approval_consumed` on both rule-commit routes and toolset invoke, even while another commit holds the spent-record or pending-store lock. Without that evidence, an unavailable lock reports `approval.spent_record_unavailable`.
+`approval.spent_record_unavailable`: The protected spent record is shared by rule approvals, standard testnet x402, and SEP-43 sign-only. Its cap is 16 markers. An x402 or SEP-43 spend needs one free marker and a rule approval needs two. An unreadable, unwritable or malformed record, or one without those free markers, refuses before releasing a signature or installing a rule. A matching protected nonce marker reports `policy.approval_consumed` on both rule-commit routes and toolset invoke, even while another commit holds the spent-record or pending-store lock. Without that evidence, an unavailable lock reports `approval.spent_record_unavailable`.
 `approval.entry_inconsistent` reports a legacy payment, claim, or trustline request whose stored digest is not the digest of its stored envelope, or whose envelope does not decode; a rule proposal whose stored digest is not the digest of what it shows; and an MPP charge request whose shown terms do not match what it would authorize.
 Authentication, validation, and audit failures on approval paths carry their own codes.
 A nonce the store does not hold gets a different answer on each path:
@@ -1776,8 +1777,8 @@ JSON uses `summary.kind: "trustline"` with the full holder and issuer.
 Its `limit_stroops` is a decimal string, or `null` for unlimited.
 
 For a consumed x402 approval, the tombstone's `tx_hash` holds the payment digest.
-It is not a chain transaction hash. Mainnet hashes the final envelope's base64 text.
-Testnet hashes the signed authorization entries' XDR vector. JSON reports it redacted in `summary.tx_hash_redacted`.
+It is not a chain transaction hash. Mainnet payments hash the final envelope's base64 text.
+Standard testnet hashes the signed authorization entries' XDR vector. JSON reports it redacted in `summary.tx_hash_redacted`.
 Its table row reads
 `spent (X402Payment), payment digest <redacted digest>, outcome <outcome>`.
 
@@ -2330,18 +2331,19 @@ Key rotation backs this loop. After `rotate-attestation-key`, attestations minte
 
 ## x402 owner approval
 
+These approval steps apply to mainnet and standard testnet.
 Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.
-On testnet, a clock reading before approval creation refuses the approval without consuming it.
+On standard testnet, a clock reading before approval creation refuses the approval without consuming it.
 
 When the policy requires approval, the x402 tools queue the payment and return
 `data.approval`. The owner approves with `stellar-agent approve`.
 Repeat with `approval_nonce` and `approval_attestation` to pay once.
-On mainnet each x402 payment call also needs `business_id`.
-Queueing signs nothing, reads no key, and runs no SEP-10.
+Each mainnet x402 payment call also needs `business_id`.
+Queueing signs nothing, reads no signing seed, and runs no SEP-10.
 On mainnet, Allow without proof pays in one call; a supplied proof must verify.
 
 The CLI labels spent x402 approvals with `payment digest`.
 On mainnet, this hashes the final envelope's base64 text.
-On testnet, this hashes the XDR vector of signed authorization entries.
-Testnet spends approval inside the transmit gate before its authorized audit row and signed RPC request.
-Mainnet retains consumption in authorization state after releasing the consent payload.
+On standard testnet, this hashes the XDR vector of signed authorization entries.
+Standard testnet spends approval inside the transmit gate before its authorized audit row and signed RPC request.
+Mainnet payments retain consumption in authorization state after releasing the consent payload.

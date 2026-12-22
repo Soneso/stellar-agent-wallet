@@ -27,11 +27,11 @@ use stellar_agent_test_support::signed_envelope::{
     MAINNET_PASSPHRASE, envelope_hash, transaction_hash_hex,
 };
 
-use super::common::tests::fresh_business_id;
 use super::common::tests::mainnet::{
     ClassicRun, Fixture, Tool, X402Run, authorizations, fixture_entries, ledger, mount_rpc,
     observe, put, stored_approval, wire, x402_args,
 };
+use super::common::tests::{fresh_business_id, window_state};
 use super::x402_authenticated_mainnet_tests::{HOME, Run as AuthenticatedRun, signings};
 
 /// The operation records of the fixture's window file.
@@ -810,12 +810,6 @@ async fn begin_attempt_commits_sending_before_the_signature() {
     }
 }
 
-/// The window state at `path`, as the fixture's store wrote it.
-fn window_state(path: &std::path::Path) -> Option<Value> {
-    let bytes = std::fs::read(path).ok()?;
-    Some(serde_json::from_slice(&bytes[32..]).unwrap())
-}
-
 /// The first attempt of the record under `business_id` in `state`, and
 /// the authorization that attempt links, when both exist.
 fn attempt_and_intent(state: &Value, business_id: &str) -> Option<(Value, Value)> {
@@ -992,6 +986,28 @@ async fn x402_exposure_commits_after_consumption_before_signed_simulation() {
 #[serial_test::serial(keyring)]
 #[serial_test::serial]
 async fn x402_payload_and_error_outcomes() {
+    use super::x402_create_payment::approval_tests::{RECORD_FAILURES, check_record_fault};
+    for expected in RECORD_FAILURES {
+        let id = fresh_business_id();
+        let (run, approval) = x402_run_under(&id).await;
+        check_record_fault(
+            &run.f.server,
+            &id,
+            expected,
+            x402_pay_under(&run, &approval, &id),
+        )
+        .await;
+        if expected == stellar_agent_network::policy_state::OperationState::NotSent {
+            assert!(record(&run.f, &id)["attempts"][0].get("exposure").is_none());
+            assert!(run.control.state_at_signed_simulation().is_empty());
+        }
+        drop(run);
+        let run = AuthenticatedRun::new().await;
+        let approval = run.prepare().await;
+        let args = run.args(HOME, Some((&approval.0, &approval.1)));
+        let id = args.business_id.clone().unwrap();
+        check_record_fault(&run.f.server, &id, expected, run.call(args)).await;
+    }
     let id = fresh_business_id();
     let (run, approval) = x402_run_under(&id).await;
     let paid = x402_pay_under(&run, &approval, &id).await;
@@ -1158,6 +1174,32 @@ async fn a_commit_of_an_envelope_a_retained_record_does_not_bind_conflicts() {
         let committed = run.commit().await;
         assert_eq!(committed["ok"], true, "{tool:?}: {committed}");
         assert_eq!(record(&run.f, &id)["state"], "sent_outcome_unknown");
+        let other = stellar_agent_test_support::signed_envelope::account_id_for_seed([9; 32]);
+        let changes = match tool {
+            Tool::Pay => vec![
+                ("destination", json!(other)),
+                ("amount_in_stroops", json!("11")),
+                ("memo_id", json!(7)),
+            ],
+            Tool::CreateAccount => vec![
+                ("destination", json!(other)),
+                ("starting_balance", json!("2 XLM")),
+            ],
+            Tool::Trustline => vec![("from", json!(other))],
+            Tool::Claim => vec![],
+        };
+        let before = Effects::of(&run.f);
+        for (field, value) in changes {
+            let mut args = run.args.clone();
+            args[field] = value;
+            let result = run.commit_with(args).await;
+            assert_eq!(
+                result["error"]["code"], "simulation.divergence",
+                "{tool:?} {field}: {result}"
+            );
+            assert_eq!(run.control.methods(), BEFORE_LOOKUP);
+            assert_eq!(Effects::of(&run.f), before);
+        }
         assert_foreign_envelope_conflicts(&run, &format!("{tool:?}")).await;
     }
 }
@@ -1268,6 +1310,17 @@ async fn compacted_run(
     (run, clock)
 }
 
+pub(super) fn assert_closed_payment(result: &Value) {
+    assert_eq!(
+        result["error"]["code"], "operation.business_id_conflict",
+        "{result}"
+    );
+    assert_eq!(
+        result["error"]["message"],
+        "An operation with this business_id is already closed and may have paid. Its terms can no longer be compared with this call. Ask stellar_transaction_status for this business_id before using a new one."
+    );
+}
+
 /// A commit under the business id of a tombstone, with other request facts in
 /// an envelope no record binds, refuses with `operation.business_id_conflict`.
 /// The tombstone keeps only its slot kind and intent digest, and the
@@ -1289,6 +1342,9 @@ async fn a_commit_of_other_facts_under_a_tombstone_conflicts() {
             result["error"]["code"], "operation.business_id_conflict",
             "{tool:?}: {result}"
         );
+        if matches!(tool, Tool::Pay) {
+            assert_closed_payment(&result);
+        }
         assert_eq!(run.control.methods(), BEFORE_LOOKUP, "{tool:?}");
         assert_eq!(Effects::of(&run.f), before, "{tool:?}");
     }

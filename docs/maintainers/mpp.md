@@ -60,12 +60,23 @@ entry, and evaluates the canonical value leg for prepare and then commit.
 A denial or evaluation error stops preparation before the wallet opens MPP
 state or the approval store.
 
-Commit re-evaluates policy from persisted terms and verifies the dedicated MPP
-approval when present. It atomically claims `ready` before value-window
-accounting or signer access, records policy usage before signing, lazily opens
-the payer key, signs the address authorization, re-simulates, re-inspects the
-final envelope, stores only the credential digest, appends the authorization
-audit event, persists `authorized`, and returns the credential once.
+The CLI and MCP check commit policy and approval before draining the audit
+log or opening the signer. The approval store stays locked through commit.
+`commit_authorization` checks the testnet passphrase first. It then verifies
+the attestation for pending charges and ready charges with a nonce. It compares
+the displayed transport, authority, target and simulated fee with the prepared
+charge. An invalid approval returns `mpp.approval_invalid`. Only a ready charge
+without a nonce can proceed without an entry if current policy allows it.
+
+Verification leaves the record unchanged. Under the state lock the claim compares
+the nonce, fingerprint and artifact hash with the checked charge and checks
+the remaining challenge lifetime. A change returns `mpp.state_unavailable`.
+Insufficient lifetime returns `mpp.challenge_expired`. A pending charge passes
+through `ready` to `authorizing` in one update.
+
+Commit records policy usage, opens the payer key, signs the authorization,
+re-simulates and checks the final envelope. It stores only the credential digest,
+appends the audit event, persists `authorized` and returns the credential once.
 
 The configured RPC observes signed authorization during re-simulation and is a
 trusted endpoint. Simulation responses expose encoded authorization entries,
@@ -109,7 +120,7 @@ insertion. Repeated prepare reuses the stored authorization and pending approval
 artifact hash. The entry also stores three digests: the request context, the
 network passphrase, and the exact challenge. Every surface uses them to check
 the displayed profile, payer, amount, token, recipient, and expiry against the
-fingerprint. An entry without them refuses with `approval.entry_inconsistent`.
+fingerprint. Approval of an entry without them fails with `approval.entry_inconsistent`.
 The operator-visible terms are profile, network, payer, transport,
 authority, target, amount, token, recipient, challenge expiry, and simulated fee.
 Its attestation covers the SHA-256 of the domain `stellar-agent-mpp-approval:v1\0`,

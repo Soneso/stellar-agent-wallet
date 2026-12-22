@@ -140,11 +140,11 @@ impl std::fmt::Debug for AuthorizedCharge<'_> {
 /// creates its dedicated approval entry.
 ///
 /// The caller must evaluate policy from [`crate::mpp_value_effects`] before
-/// invoking this function. Mainnet refusal and challenge validation occur
-/// before this persistence boundary.
+/// invoking this function with a validated challenge.
 ///
 /// # Errors
 ///
+/// Returns `mpp.network_forbidden` for any passphrase other than testnet.
 /// Fails closed on approval validation/persistence or MPP state integrity and
 /// I/O errors.
 #[allow(
@@ -161,6 +161,7 @@ pub fn persist_prepared_authorization(
     state_store: &MppAuthorizationStore,
     mut approval_store: Option<&mut PendingApprovalStore>,
 ) -> Result<AuthorizationPreview, MppError> {
+    crate::sponsored::require_testnet(network_passphrase)?;
     let mut record =
         AuthorizationRecord::new(profile_name, network_passphrase, prepared, now_unix)?;
 
@@ -310,14 +311,8 @@ fn new_pending_approval(
     Ok(entry)
 }
 
-/// Refuses unless the pending approval `approval_nonce` displays the
-/// transport, authority and target of `prepared`'s request context.
-///
-/// The authorization fingerprint covers these three terms only through the
-/// request-context digest, so the commit compares them with the context of the
-/// authenticated MPP record before it accepts the operator's attestation. An
-/// absent entry or an entry of another kind is left to the attestation check,
-/// which refuses it.
+/// Checks the displayed request and simulated fee against the authenticated
+/// charge. The fingerprint covers the context by digest and omits the fee.
 fn require_displayed_context(
     approvals: &PendingApprovalStore,
     approval_nonce: &str,
@@ -327,18 +322,20 @@ fn require_displayed_context(
         transport,
         authority,
         target,
+        simulated_fee_stroops,
         ..
     }) = approvals.get(approval_nonce).map(|entry| &entry.kind)
     else {
-        return Ok(());
+        return Err(MppError::approval_invalid());
     };
     let (prepared_transport, prepared_authority, prepared_target) =
         context_terms(prepared.selected().context());
     if *transport != prepared_transport
         || *authority != prepared_authority
         || *target != prepared_target
+        || *simulated_fee_stroops != prepared.simulated_fee_stroops()
     {
-        return Err(entry_inconsistent_error());
+        return Err(MppError::approval_invalid());
     }
     Ok(())
 }
@@ -421,6 +418,7 @@ pub fn accounting_error(
 ///
 /// # Errors
 ///
+/// Returns `mpp.network_forbidden` for any passphrase other than testnet.
 /// Fails closed on missing/invalid approval, replay, policy/accounting gate,
 /// signing/re-simulation, state persistence, or delivery-audit failure. The
 /// error is the one that stopped the commit: a transition that fails while
@@ -452,7 +450,8 @@ where
     BeforeDelivery: FnOnce(&AuthorizedCharge<'_>) -> Result<(), MppError>,
     OnWithheld: FnMut(&WithheldCharge<'_>),
 {
-    let ready = verify_pending_approval(
+    crate::sponsored::require_testnet(network_passphrase)?;
+    let checked = verify_pending_approval(
         state_store,
         approval_store,
         approval_key,
@@ -461,9 +460,13 @@ where
         now_unix,
     )?;
 
-    let prepared = ready.prepared_charge()?;
+    let prepared = checked.prepared_charge()?;
     let payer = prepared.payer().to_owned();
-    let mut record = state_store.claim_ready(authorization_id, now_unix)?;
+    let mut record = state_store.claim(
+        authorization_id,
+        now_unix,
+        Some((&checked, prepared.artifact_hash())),
+    )?;
     let effects = crate::mpp_value_effects(prepared.selected());
     if let Err(error) = before_sign(&record, &prepared, &effects) {
         return match error {
@@ -828,13 +831,14 @@ pub fn write_settlement_row(
     audit_acquisition::write_strict(profile, profile_name, audit_binding, entry)
 }
 
-/// Verifies a required dedicated approval and moves the authorization to
-/// ready before signer-key access. Ready authorizations are idempotently
-/// accepted.
+/// Returns the checked record without changing its state. Every commit checks
+/// the attestation, request context and simulated fee again, including retries
+/// of ready records with an approval nonce.
 ///
 /// # Errors
 ///
-/// Returns an indistinguishable approval error or replay/state error.
+/// Returns `mpp.approval_invalid` for missing, expired or mismatched approval,
+/// or a replay or state error if the record cannot be used.
 pub fn verify_pending_approval(
     state_store: &MppAuthorizationStore,
     approval_store: Option<&PendingApprovalStore>,
@@ -844,11 +848,10 @@ pub fn verify_pending_approval(
     now_unix: i64,
 ) -> Result<AuthorizationRecord, MppError> {
     let record = state_store.load(authorization_id)?;
-    if record.status() == AuthorizationStatus::Ready {
-        return Ok(record);
-    }
-    if record.status() != AuthorizationStatus::ApprovalPending {
-        return Err(replay_error());
+    match record.status() {
+        AuthorizationStatus::Ready if record.approval_nonce().is_none() => return Ok(record),
+        AuthorizationStatus::Ready | AuthorizationStatus::ApprovalPending => {}
+        _ => return Err(replay_error()),
     }
     let nonce = record
         .approval_nonce()
@@ -868,7 +871,7 @@ pub fn verify_pending_approval(
     ) {
         return Err(MppError::approval_invalid());
     }
-    state_store.mark_ready(authorization_id, now_unix)
+    Ok(record)
 }
 
 fn preview(record: &AuthorizationRecord) -> Result<AuthorizationPreview, MppError> {
@@ -911,13 +914,6 @@ fn context_terms(context: &RequestContext) -> (String, String, String) {
     }
 }
 
-fn entry_inconsistent_error() -> MppError {
-    MppError::new(
-        crate::MppErrorCode::EntryInconsistent,
-        "the pending approval does not show the request this authorization commits",
-    )
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -936,7 +932,9 @@ mod tests {
         ReceiptInput,
         limits::MAX_CHALLENGE_LIFETIME_SECS,
         parse_receipt,
-        sponsored::tests::{prepared_fixture, prepared_fixture_expiring},
+        sponsored::tests::{
+            prepared_fixture, prepared_fixture_expiring, prepared_fixture_for_resource,
+        },
     };
 
     const NOW: i64 = 1_700_000_000;
@@ -997,9 +995,9 @@ mod tests {
         for commit in [false, true] {
             let directory = TempDir::new().expect("tempdir");
             let state = store(&directory);
-            let (prepared, signer, rpc) = prepared_fixture(now).await;
-            let mut approvals = PendingApprovalStore::open(directory.path().join("approvals.toml"))
-                .expect("approval store");
+            let (prepared, signer, rpc) = prepared_fixture_expiring(now, now + 300).await;
+            let path = directory.path().join("approvals.toml");
+            let mut approvals = PendingApprovalStore::open(path.clone()).expect("approval store");
             let preview = persist_prepared_authorization(
                 "mpp-profile",
                 TESTNET_PASSPHRASE,
@@ -1031,49 +1029,47 @@ mod tests {
                 |_, _| Err("MPP cannot persist a toolset grant".to_owned()),
             )
             .expect("attest MPP entry");
+            let commit_at =
+                async |store: &PendingApprovalStore, binding: &AttestationBinding<'_>, at| {
+                    commit_authorization(
+                        &state,
+                        Some(store),
+                        Some(&key),
+                        binding,
+                        &preview.authorization_id,
+                        at,
+                        TESTNET_PASSPHRASE,
+                        &signer,
+                        &rpc,
+                        |_, _, _| Ok(()),
+                        |_| Ok(()),
+                        |_| {},
+                    )
+                    .await
+                };
+            let snapshot = std::fs::read(&path).expect("attested entry");
             if commit {
-                let path = directory.path().join("approvals.toml");
-                let snapshot = std::fs::read(&path).expect("pending snapshot");
-                let error = commit_authorization(
-                    &state,
-                    Some(&approvals),
-                    Some(&key),
-                    &other,
-                    &preview.authorization_id,
-                    now + 1,
-                    TESTNET_PASSPHRASE,
-                    &signer,
-                    &rpc,
-                    |_, _, _| Ok(()),
-                    |_| Ok(()),
-                    |_| {},
-                )
-                .await
-                .expect_err("commit must refuse another profile");
-                assert_eq!(error.code(), "mpp.approval_invalid");
-                assert_eq!(
-                    state
-                        .load(&preview.authorization_id)
-                        .expect("pending state")
-                        .status(),
-                    AuthorizationStatus::ApprovalPending
-                );
-                commit_authorization(
-                    &state,
-                    Some(&approvals),
-                    Some(&key),
-                    &binding,
-                    &preview.authorization_id,
-                    now + 1,
-                    TESTNET_PASSPHRASE,
-                    &signer,
-                    &rpc,
-                    |_, _, _| Ok(()),
-                    |_| Ok(()),
-                    |_| {},
-                )
-                .await
-                .expect("commit must accept the attested binding");
+                for (who, at, code) in [
+                    (&other, now + 1, "mpp.approval_invalid"),
+                    (
+                        &binding,
+                        preview.expires_at_unix - 20,
+                        "mpp.challenge_expired",
+                    ),
+                ] {
+                    let error = commit_at(&approvals, who, at).await.expect_err(code);
+                    assert_eq!(error.code(), code);
+                    assert_eq!(
+                        state
+                            .load(&preview.authorization_id)
+                            .expect("pending state")
+                            .status(),
+                        AuthorizationStatus::ApprovalPending
+                    );
+                }
+                commit_at(&approvals, &binding, now + 1)
+                    .await
+                    .expect("commit must accept the attested binding");
                 let calls = rpc.call_count();
                 approvals.allow_collection_with(|entry| {
                     state
@@ -1089,22 +1085,9 @@ mod tests {
                         std::fs::write(&path, &snapshot).expect("restore pending file");
                     }
                     let restored = PendingApprovalStore::open(path.clone()).expect("reopen");
-                    let error = commit_authorization(
-                        &state,
-                        Some(&restored),
-                        Some(&key),
-                        &binding,
-                        &preview.authorization_id,
-                        now + 1,
-                        TESTNET_PASSPHRASE,
-                        &signer,
-                        &rpc,
-                        |_, _, _| Ok(()),
-                        |_| Ok(()),
-                        |_| {},
-                    )
-                    .await
-                    .expect_err("collected or restored consent remains consumed");
+                    let error = commit_at(&restored, &binding, now + 1)
+                        .await
+                        .expect_err("collected or restored consent remains consumed");
                     assert_eq!(error.code(), "mpp.authorization_replayed");
                     assert_eq!(rpc.call_count(), calls);
                 }
@@ -1138,15 +1121,41 @@ mod tests {
                     now + 1,
                 )
                 .expect("pending verification must accept the attested binding");
-                assert_eq!(verified.status(), AuthorizationStatus::Ready);
+                assert_eq!(verified.status(), AuthorizationStatus::ApprovalPending);
+                let id = verified.authorization_id();
+                assert_eq!(state.load(id).expect("stored").status(), verified.status());
+                state.mark_ready(id, now + 1).expect("previously verified");
+                let expired = i64::try_from(entry.expires_at_unix_ms / 1000).expect("expiry") + 1;
+                for change in ["expired", "rejected", "removed"] {
+                    if change == "rejected" {
+                        assert!(
+                            approvals
+                                .reject(&nonce, unix_secs_to_ms(now).expect("clock"), 60_000)
+                                .expect("reject")
+                        );
+                    } else if change == "removed" {
+                        assert!(approvals.remove(&nonce).expect("remove"));
+                    }
+                    let at = if change == "expired" {
+                        expired
+                    } else {
+                        now + 1
+                    };
+                    let error = commit_at(&approvals, &binding, at).await.expect_err(change);
+                    assert_eq!(error.code(), "mpp.approval_invalid", "{change}");
+                }
+                drop(approvals);
+                std::fs::write(&path, snapshot).expect("restore live approval");
+                let restored = PendingApprovalStore::open(path).expect("reopen");
+                commit_at(&restored, &binding, now + 1)
+                    .await
+                    .expect("ready with live approval");
             }
         }
     }
 
-    /// The fingerprint covers transport, authority and target only through
-    /// the request-context digest, so an entry edited in those fields still
-    /// verifies on display and attests. Both commit paths compare them with
-    /// the authenticated record's context and refuse before the record moves.
+    /// Edits to the displayed context or fee survive attestation. Commit
+    /// compares them with the authenticated charge before the record moves.
     #[tokio::test]
     #[serial_test::serial]
     async fn commit_refuses_an_entry_that_shows_another_request_context() {
@@ -1161,6 +1170,7 @@ mod tests {
             ("transport", true),
             ("authority", true),
             ("target", true),
+            ("simulated_fee_stroops", true),
             ("authority", false),
         ] {
             let directory = TempDir::new().expect("tempdir");
@@ -1183,17 +1193,19 @@ mod tests {
             drop(approvals);
             let nonce = preview.approval_id.expect("approval nonce");
             let (transport, authority, target) = context_terms(prepared.selected().context());
+            let fee = prepared.simulated_fee_stroops();
             let (shown, edited) = match field {
-                "transport" => (transport, "mcp".to_owned()),
-                "authority" => (authority, "https://other.example".to_owned()),
-                _ => (target, "https://merchant.example/other".to_owned()),
+                "simulated_fee_stroops" => (json!(fee), json!(fee + 1)),
+                "transport" => (json!(transport), json!("mcp")),
+                "authority" => (json!(authority), json!("https://other.example")),
+                _ => (json!(target), json!("https://merchant.example/other")),
             };
             let text = std::fs::read_to_string(&approvals_path).expect("approval file");
-            let line = format!("{field} = \"{shown}\"");
+            let line = format!("{field} = {shown}");
             assert_eq!(text.matches(&line).count(), 1, "{field}: {text}");
             std::fs::write(
                 &approvals_path,
-                text.replace(&line, &format!("{field} = \"{edited}\"")),
+                text.replace(&line, &format!("{field} = {edited}")),
             )
             .expect("edit approval file");
 
@@ -1246,7 +1258,7 @@ mod tests {
                 )
                 .expect_err("pending verification must refuse the edited entry")
             };
-            assert_eq!(error.code(), "approval.entry_inconsistent", "{field}");
+            assert_eq!(error.code(), "mpp.approval_invalid", "{field}");
             assert_eq!(
                 state
                     .load(&preview.authorization_id)
@@ -1308,7 +1320,6 @@ mod tests {
     #[serial_test::serial]
     async fn preview_and_approval_target_never_carry_query_values() {
         stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
-        use crate::sponsored::tests::prepared_fixture_for_resource;
 
         let directory = TempDir::new().expect("tempdir");
         let state = store(&directory);
@@ -1407,6 +1418,57 @@ mod tests {
         let directory = TempDir::new().expect("tempdir");
         let state = store(&directory);
         let (prepared, signer, rpc) = prepared_fixture(NOW).await;
+        let binding = AttestationBinding::new("default", "stellar:testnet");
+        let path = directory.path().join("pending");
+        let pending_store = crate::store::tests::test_store(path.clone(), [7; 32]);
+        let mut approvals = PendingApprovalStore::open(directory.path().join("approvals.toml"))
+            .expect("approval store");
+        let mainnet = stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
+        let error = persist_prepared_authorization(
+            "default",
+            mainnet,
+            &prepared,
+            ApprovalDisposition::RequireApproval,
+            "424242",
+            NOW,
+            &pending_store,
+            Some(&mut approvals),
+        )
+        .expect_err("mainnet preparation");
+        assert_eq!(error.code(), "mpp.network_forbidden");
+        assert!(!path.try_exists().expect("state file"));
+        assert!(approvals.is_empty());
+
+        let mut pending = AuthorizationRecord::new("default", TESTNET_PASSPHRASE, &prepared, NOW)
+            .expect("record");
+        pending
+            .require_approval("approval_nonce_value12".to_owned(), NOW)
+            .expect("pending");
+        let pending = pending_store
+            .insert_prepared(pending, NOW)
+            .expect("persist");
+        let error = commit_authorization(
+            &pending_store,
+            None,
+            None,
+            &binding,
+            pending.authorization_id(),
+            NOW + 1,
+            mainnet,
+            &signer,
+            &rpc,
+            |_, _, _| unreachable!("accounting on mainnet"),
+            |_| unreachable!("delivery on mainnet"),
+            |_| unreachable!("withheld row before claim"),
+        )
+        .await
+        .expect_err("network before approval");
+        assert_eq!(error.code(), "mpp.network_forbidden");
+        let stored = pending_store
+            .load(pending.authorization_id())
+            .expect("stored");
+        assert_eq!(json!(stored), json!(pending));
+
         let preview = persist_prepared_authorization(
             "default",
             TESTNET_PASSPHRASE,
@@ -1423,7 +1485,7 @@ mod tests {
             &state,
             None,
             None,
-            &stellar_agent_core::approval::AttestationBinding::new("default", "stellar:testnet"),
+            &binding,
             &preview.authorization_id,
             NOW + 1,
             TESTNET_PASSPHRASE,
@@ -1468,7 +1530,7 @@ mod tests {
             &state,
             None,
             None,
-            &stellar_agent_core::approval::AttestationBinding::new("default", "stellar:testnet"),
+            &binding,
             &preview.authorization_id,
             NOW + 2,
             TESTNET_PASSPHRASE,
@@ -1666,6 +1728,43 @@ mod tests {
             None,
         )
         .expect("persist");
+        let id = &preview.authorization_id;
+        let checked = state.load(id).expect("ready");
+        let pending = state
+            .mark_approval_pending(id, "approval_nonce_value12".to_owned(), NOW + 1)
+            .expect("policy now requires approval");
+        let (other, _, _) =
+            prepared_fixture_for_resource(NOW, "https://merchant.example/other").await;
+        let mut different = AuthorizationRecord::new("concurrent", TESTNET_PASSPHRASE, &other, NOW)
+            .expect("other record");
+        different
+            .require_approval(pending.approval_nonce().expect("nonce").to_owned(), NOW + 1)
+            .expect("pending");
+        let hash = prepared.artifact_hash();
+        for (expected, artifact, at, code) in [
+            (&checked, hash, NOW + 1, "mpp.state_unavailable"),
+            (&different, hash, NOW + 1, "mpp.state_unavailable"),
+            (&pending, &[0; 32], NOW + 1, "mpp.state_unavailable"),
+            (
+                &pending,
+                hash,
+                pending.expires_at(),
+                "mpp.challenge_expired",
+            ),
+        ] {
+            let error = state
+                .claim(id, at, Some((expected, artifact)))
+                .expect_err("claim must fail");
+            assert_eq!(error.code(), code);
+            if code == "mpp.state_unavailable" {
+                assert_eq!(
+                    error.message(),
+                    "MPP authorization state changed during this update; retry the operation"
+                );
+            }
+            assert_eq!(json!(state.load(id).expect("unchanged")), json!(pending));
+        }
+        state.mark_ready(id, NOW + 1).expect("ready");
         let barrier = Arc::new(Barrier::new(2));
         let mut handles = Vec::new();
         for _ in 0..2 {

@@ -4,9 +4,9 @@
 //! protected testnet, and accepts an optional id on standard testnet. The
 //! helpers here build the canonical intent of a classic request and the record
 //! slot that binds it, look the record up and open it, and render the answer a
-//! retry of a retained operation receives. Current CLI and MCP surface
-//! execution routing still creates retained records only on mainnet and echoes
-//! supplied ids on standard testnet.
+//! retry of a retained operation receives. Standard testnet echoes supplied
+//! ids. Behind the protected testnet write latch, the classic MCP tools and
+//! `stellar_x402_create_payment` also retain operations on testnet.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
@@ -2398,9 +2398,7 @@ fn checked_commit_target(
         {
             Ok(view)
         }
-        Some(CommitTarget::Tombstone(_)) => {
-            Err(operation_refusal(WindowStoreError::BusinessIdConflict))
-        }
+        Some(CommitTarget::Tombstone(_)) => Err(ValidationError::CompactedOperationConflict.into()),
         Some(CommitTarget::Record {
             view,
             envelope_sha256: bound,

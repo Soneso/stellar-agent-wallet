@@ -194,8 +194,8 @@ The table distinguishes tested properties from operational claims that are not p
 | Operator-credential store | Per store path. Enrollment, removal, enrolled sign-count updates, and policy sign-count checks are its writers. | Advisory sidecar lock (the store path plus `.lock`) held across load and atomic replacement, with bounded retries; the sidecar is never deleted. | Concurrent writers keep every enrollment and never lower a counter: core `approval::operator_credentials::tests::concurrent_enrollments_preserve_both_entries` and `concurrent_counter_updates_never_regress`. A stale writer cannot restore a removed record: `removal_cannot_be_undone_by_stale_writer`. A held lock refuses `enroll`, `update_sign_count`, and `remove` with `ApprovalError::WriterLocked` (`approval.writer_locked`) and writes nothing: `held_lock_refuses_every_mutation_without_writing`. `check_policy_sign_count` takes the same write lock; that test does not exercise it. | The store file persists; actual restart is not pinned. | Reads take no lock and see either the old or the new file. That claim is not pinned. |
 | Approval and MPP stores | Per store path. | Approval lifetime lock; MPP operation lock. | Exclusion refuses without waiting: core `approval::store::tests::second_opener_returns_writer_locked`; MPP `store::tests::lock_contention_fails_without_mutation`. Codes are `approval.writer_locked` and `mpp.state_unavailable`; wire mapping is not pinned by those store tests. | Durable state remains; actual restart is not pinned by these contention tests. | These locks do not authorize a transaction. That negative claim is not pinned. |
 | Counterparty cache | Per profile cache. CLI list, refresh, warm-up and MCP startup pass the one-hour `DEFAULT_TTL`; this caller choice is not pinned by a test. | Cooperating refresh writers hold the cache lock; `concurrent_refresh_second_gets_writer_locked` in network `counterparty_cache_integration.rs`. | Fetch time is authenticated: network `counterparty::cache::tests::hmac_v2_different_fetched_at_returns_mismatch`. Reads recover that time from the file body: `counterparty::cache::tests::write_and_read_cache_round_trip`. Listing skips expired entries: `expired_cache_entry_is_skipped_by_list_cached`. Expiry at equality and the five-minute future-fetch tolerance: the `is_expired_*` unit tests and `future_fetch_tolerance_is_five_minutes`. Snapshot filtering: `snapshot_keeps_only_live_bindings`. | The disk cache persists. Listing checks expiry when it reads; snapshot construction filters once, and later queries do not recheck time. Actual restart is not pinned. | The stale-return setter exists only under `test` or `test-helpers` and has no production caller. Opt-in fallback on a transient failure until one TTL past expiry, including the deadline: `stale_if_error_returns_expired_hmac_verified_cache_entry` and `stale_fallback_permitted_at_grace_deadline`. Refusals: `stale_fallback_refused_one_nanosecond_past_grace_deadline`, `stale_if_error_refuses_entry_past_grace_bound`, `stale_if_error_refuses_permanent_fetch_failure`, `stale_read_refuses_an_entry_fetched_in_the_future`, and `stale_if_error_false_ignores_stale_cache_on_failure`. `stale_if_error_false_fail_closed_no_stale_return` pins that a failed fetch without a cached entry refuses. Expired fallback evidence cannot enter newly constructed policy snapshots. |
-| Per-period admission | Classic reservations and testnet x402 authorization usage share persisted window accounting. Mainnet x402 intent minting reserves window headroom. Intent consumption records the debit before signed re-simulation. | Comparison and persistence under the window lock; not pinned. | Classic refusal: network `submission_record_integration::a_reservation_the_window_cannot_admit_is_refused_as_a_policy_denial`; testnet x402 refusal before signing: MCP `x402_audit_gate_integration::window_admission_refusal_precedes_signing`. | State is persisted; actual restart is not pinned by these admission tests. | A second reset handle cannot enter during the recorder: network `policy_state::store::tests::reset_holds_window_lock_during_recorder`. |
-| x402 usage after a later failure | On testnet, admitted usage stays charged after a later failure. A consumed mainnet payment intent retains its debit after a later failure. An intent releases its holds through invalidation or expiry only before its signing claim. | The admission lock ends before the later payment attempt. Lifetime: not pinned. | A later testnet failure does not refund usage: MCP `x402_audit_gate_integration::post_admission_failure_keeps_spend`. | Actual restart after that failure: not pinned. | The admission-refusal test in the preceding row pins the before-signing boundary separately. |
+| Per-period admission | Classic reservations and standard testnet x402 authorization usage share persisted window accounting. Mainnet x402 intent minting reserves window headroom. Intent consumption records the debit before signed re-simulation. | Comparison and persistence under the window lock; not pinned. | Classic refusal: network `submission_record_integration::a_reservation_the_window_cannot_admit_is_refused_as_a_policy_denial`; standard testnet x402 refusal before signing: MCP `x402_audit_gate_integration::window_admission_refusal_precedes_signing`. | State is persisted; actual restart is not pinned by these admission tests. | A second reset handle cannot enter during the recorder: network `policy_state::store::tests::reset_holds_window_lock_during_recorder`. |
+| x402 usage after a later failure | On standard testnet, admitted usage stays charged after a later failure. A consumed mainnet payment intent retains its debit after a later failure. An intent releases its holds through invalidation or expiry only before its signing claim. | The admission lock ends before the later payment attempt. Lifetime: not pinned. | A later testnet failure does not refund usage: MCP `x402_audit_gate_integration::post_admission_failure_keeps_spend`. | Actual restart after that failure: not pinned. | The admission-refusal test in the preceding row pins the before-signing boundary separately. |
 | Authorization per process with a durable record of single use | Per-profile authorization records and holds persist in the window store, carrying `max_time` and `unsigned_envelope_sha256` for classic pair ownership. `a_mint_records_the_authorization_its_holds_and_its_reservation` in network `policy_state::ledger`. | Mint, claim, consume, and invalidation run under the state lock. Claim retention: `an_invalidation_after_the_claim_keeps_the_holds` and `an_expired_claim_keeps_its_spend_counted`. Mint contention: `a_held_lock_refuses_a_mint`. Two store paths over one keyring entry: `two_paths_mint_one_approval_once`. Consume pin reread: `a_consume_rereads_the_pin_under_its_lock`. Invalidation under the lock: `every_store_transition_takes_the_entry_lock`. | A second consume refuses without rewriting the file: `a_second_consume_refuses`. An approval nonce stays single use while its approval can be presented: `an_approval_nonce_is_single_use_within_retention`. Through a reset and pruning: `a_reset_keeps_every_record_whose_approval_can_be_presented` and `a_reset_settles_a_record_minted_ahead_of_the_store_clock`. Claimed pair owners survive authority expiry, invalidation, compaction, and reset until checked release; unclaimed open authorizations release on expiry or invalidation. | A reopened store refuses a second claim and approval reuse: `a_reopened_store_cannot_claim_twice_or_mint_the_approval_again`. Actual process restart: not pinned. | Concurrent mints produce one open record: `concurrent_mints_of_one_content_yield_one_open_record`. Invalidation releases holds without reopening authority: `an_invalidation_releases_the_holds_and_never_reopens`. All named tests are in network `policy_state::ledger`. |
 
 The receipt store remains an unanchored map; a missing file reads as empty.
@@ -204,7 +204,7 @@ approval-nonce checks, reconciliation identity, approval-consumption repair,
 and operator-clear state. The chain refuses a reused source sequence after
 receipt loss or rollback. At the MCP gate's approval-nonce check, the receipt
 hold refuses before the pending store opens, after proof-field decoding.
-Testnet x402 and SEP-43 sign-only approvals then check the nonce's own marker.
+Standard testnet x402 and SEP-43 sign-only approvals then check the nonce's own marker.
 A direct rule commit checks its marker outside this gate, after the policy gate and before it opens the pending store. It decodes its proof fields after the payload checks.
 It reads the attestation key after these checks, with both snapshot locks released.
 Before consumption it rereads the current entry and clock under both locks,
@@ -686,7 +686,7 @@ Plain appends retry a behind anchor before rotation and still write their rows d
 A submission recorded through the pending row, the window-state reset, and
 an x402 payment check the anchor before and after their pre-action row. They
 refuse before send or wipe while the tip anchor cannot be written. MPP's
-charge row keeps its best-effort anchor flow. On testnet, an x402 refusal keeps
+charge row keeps its best-effort anchor flow. On standard testnet, an x402 refusal keeps
 the spend admitted before the gate. The audit gate checks the anchor before and
 after the authorization row. On mainnet, this gate precedes intent consumption
 and signed re-simulation.
@@ -860,18 +860,28 @@ The library uses one primary client for both simulations. Before the first simul
 
 On the ordinary path, the tool prepares the cross-check witness before the signer load when the payment's amount reaches the asset's threshold. Its oracle client is the only other client of the payment; `create_payment` builds none. Between the first simulation and the health read, the oracle simulates the same unsigned envelope. Its answer must carry no error and no restore preamble and hold exactly one result. Its authorization entries match the primary's in count, `Address` credentials, address, and root invocation, with a `Void` signature. Its `minResourceFee` lies between 1 stroop and the ceiling. Its ledger trails the primary's by at most two and lies before the signature expiration. Nonce and expiration are not compared. A disagreement returns `CrossCheck` with `simulation.divergence` before a signing primitive runs. That comparison is the independent evidence that the transfer simulates and that the ledger the expiration derives from is current. The oracle's answer is never signed and never replaces the primary's: the nonce, the resource data, and the fee still come from the primary RPC. The health read keeps the identity deadline, so a witness that runs past it refuses at the health read, before signing.
 
-On protected profiles, bound Soroban checks retain an oracle ledger observation below threshold and return `not_required`, without a full simulation witness. See the [protected bound-payment requirement](../protocols.md#x402-v2-exact-stellar-payer-side) for the operator consequence and API contract.
+The checked Soroban library retains an oracle ledger observation below threshold and returns `not_required`, without a full simulation witness. See the [protected bound-payment requirement](../protocols.md#x402-v2-exact-stellar-payer-side) for the operator consequence and API contract.
 
 The transmit gate writes the row under the writer guard and requires a current anchor before and after it. The `x402_payment_authorized` rows record the governing Allow or RequireApproval decision, the payment value leg, network, scheme, any required witness, and `signature_expiration_ledger`.
-That ledger bounds the signed authorization's validity. Every mainnet x402 error reply after the transmit gate passes appends a sentence that names that ledger. The signed authorization may have reached the configured RPC, and the host accepts it through that ledger whatever the wallet does next. A failure withholds the authorization with the mapped audit refusal. A failure after the row adds an `x402_authorization_withheld` row with the same `request_id` and a `failure_stage` label. The labels are `anchor_unavailable`, `resimulation`, `response_processing`, `encoding`, `payload_release`, and `terminal_approval`. On testnet, the anchor stage precedes transmission and keeps admitted spend. On mainnet, it precedes intent consumption, and the claimed intent keeps its spend counted. A missing or undecodable re-simulation result is stage `resimulation`. The same stage covers restoration requests and results outside the fee or ledger bounds. Re-simulated entries other than the signed entries are stage `response_processing`. On mainnet, a refused intent consumption after the gate is also stage `response_processing`; the signed authorization has not reached the RPC then. `payload_release` marks a refused release consumption, and `terminal_approval` a pending approval that could not be consumed after it. That row is best-effort, and a failure to write it is logged at `error`.
+That ledger bounds the signed authorization's validity. Every mainnet x402 error reply after the transmit gate passes appends a sentence that names that ledger. The signed authorization may have reached the configured RPC, and the host accepts it through that ledger whatever the wallet does next. A failure withholds the authorization with the mapped audit refusal. A failure after the row adds an `x402_authorization_withheld` row with the same `request_id` and a `failure_stage` label. The labels are `anchor_unavailable`, `resimulation`, `response_processing`, `encoding`, `payload_release`, `terminal_approval`, and `release_record`. On standard testnet, the anchor stage precedes transmission and keeps admitted spend. On mainnet, it precedes intent consumption, and the claimed intent keeps its spend counted. A missing or undecodable re-simulation result is stage `resimulation`. The same stage covers restoration requests and results outside the fee or ledger bounds. Re-simulated entries other than the signed entries are stage `response_processing`. Intent consumption or exposure recording can fail after the gate and before the signed request. Both failures use `response_processing`. A failed send-by check or release consumption uses `payload_release`.
+A failure to consume a pending approval after child consumption uses `terminal_approval`.
+The withheld row is best-effort. The wallet logs a write failure at `error`.
+
+On mainnet, a failed exposure write leaves the signed request in the wallet.
+The wallet tries to record `not_sent` and reports `response_processing` in the withheld row.
+After exposure a failure normally leaves `sent_outcome_unknown`.
+The wallet must confirm `payload_released` before returning a signature.
+If that write fails, the wallet withholds the signature, reports `release_record` and keeps the debit, spent authorization and any used approval.
+The record reads `sent_outcome_unknown` if the fallback write succeeds, `payload_released` if the release committed despite the error, or `sending` if neither write committed.
+Once both endpoints report a ledger past the signature expiration ledger, recovery can move an exposed `sending` record through `sent_outcome_unknown` to `expired` in one commit.
 
 The payment intent authorization binds the entry's nonce and signature expiration ledger beside the intent digest, in memory; the ledger record binds the intent digest. `check_preimage_against_authorization` checks the network before the address: a preimage for another network refuses with `chain_mismatch`, on mainnet a foreign or unknown network with `chain_not_mainnet`, a type 10 preimage bound to anything but the enrolled agent account with `preimage_address`, another nonce with `entry_nonce` and another expiration ledger, earlier or later, with `entry_expiration`. A type 9 preimage encodes no address; the approved invocation binds its payer. `sign_soroban_auth_entry_authorized` takes a Testnet authorization in both builds, or a Mainnet one with `mainnet-write`, by value and returns the signature with the matching `Authorization<C, SignedSorobanIntent>`, so one authorization signs one entry. A signed intent is a relinquished signing authority, the only value `consume_soroban_intent` accepts; `into_signed` makes the same transition without signing, so a signed intent alone is no proof that a signature exists.
 
-The x402 library accepts a checked testnet context in both builds. A mainnet context requires `mainnet-write`. The MCP payment tools use these authorized functions only on mainnet and still refuse protected testnet payments. Intent consumption, submission derivation and payload release each check the continued header's profile (`profile_mismatch`) and chain (`chain_not_mainnet` on mainnet, `chain_mismatch` on testnet), then that the store is the one that minted the record (`store_mismatch`), before any audit read or store transition. Intent consumption refuses an intent for another network (`intent_network_mismatch`) or consumer (`consumer_mismatch`), and its receipt keeps the entry's nonce and signature expiration ledger. The derivation requires exactly one final authorization entry (`derivation_mismatch` for any other count) equal to the expected entries, whose root is the consumed intent and whose `Address` or `AddressV2` credentials name the enrolled agent account (`preimage_address`) with the consumed nonce (`entry_nonce`) and signature expiration ledger (`entry_expiration`); source-account and delegated credentials refuse with `auth_entries_mismatch`.
+The x402 library accepts a checked testnet context in both builds. A mainnet context requires `mainnet-write`. Both MCP payment tools use these functions on mainnet. Behind the write latch, only `stellar_x402_create_payment` uses the retained mainnet payment flow on protected testnet in either build. `stellar_x402_authenticated_payment` still selects its flow by chain. Intent consumption, submission derivation and payload release each check the continued header's profile (`profile_mismatch`) and chain (`chain_not_mainnet` on mainnet, `chain_mismatch` on testnet), then that the store is the one that minted the record (`store_mismatch`), before any audit read or store transition. Intent consumption refuses an intent for another network (`intent_network_mismatch`) or consumer (`consumer_mismatch`), and its receipt keeps the entry's nonce and signature expiration ledger. The derivation requires exactly one final authorization entry (`derivation_mismatch` for any other count) equal to the expected entries, whose root is the consumed intent and whose `Address` or `AddressV2` credentials name the enrolled agent account (`preimage_address`) with the consumed nonce (`entry_nonce`) and signature expiration ledger (`entry_expiration`); source-account and delegated credentials refuse with `auth_entries_mismatch`.
 
-Three consumption boundaries order the authorized path on both chains. The Message authorization of an authenticated payment is consumed before the SEP-10 signature. The payment intent is consumed before the signed simulation. The submit authorization is consumed before payload release. See [Authorization records and recovery](#authorization-records-and-recovery) for message receipt facts, ownership, and continuation.
+On mainnet, the authenticated tool consumes the Message authorization before the SEP-10 signature. The payment intent is consumed before the signed simulation. The submit authorization is consumed before payload release. See [Authorization records and recovery](#authorization-records-and-recovery) for message receipt facts, ownership, and continuation.
 
-On mainnet, after release authorization is consumed, the tool consumes the pending approval. A failed or absent pending-record consume withholds the payload. The `payment withheld at terminal approval` prefix marks a refusal after the signed re-simulation. The x402 tombstone's `tx_hash` contains the lowercase final-envelope digest. The digest hashes the final envelope's base64 text, rather than a chain transaction.
+On mainnet, the tool consumes any pending approval after it consumes the release authorization. A failed or absent pending-record consume withholds the payload. The `payment withheld at terminal approval` prefix marks a refusal after the signed re-simulation. The x402 tombstone's `tx_hash` contains the lowercase final-envelope digest. The digest hashes the final envelope's base64 text, rather than a chain transaction.
 
 | Surface | Verb / tool | Row |
 | --- | --- | --- |
@@ -953,7 +963,7 @@ Admitted usage is durable before the signer loads and is never refunded.
 is the one sequence of the two transaction tools and the auth-entry tool. An
 explicit mode selects sign, submit or auth entry. It runs:
 
-1. `sep43_entry_refusal`: every protected profile, read from
+1. `unsupported_write_refusal`: every protected profile, read from
    `security_profile()` and not from the transport's write latch. Mainnet
    refuses with `network.mainnet_write_forbidden`, protected testnet with
    `profile.protected_writes_unavailable`.
@@ -1204,7 +1214,7 @@ marker or the new one.
   `crates/stellar-agent-cli/tests/cli/halt_check_discipline.rs` holds the rule for new code: every
   production file that calls a signer constructor also calls the check, and
   every write verb of `smart-account rules` and `smart-account signers` calls
-  it. `pay --build-only`, `claim --build-only` and
+  it. Standard testnet `pay --build-only`, `claim --build-only` and
   `smart-account migrate-verifier --dry-run` build no signer and skip the
   check. `accounts create` checks before it splits into its sponsored and its
   Friendbot mode. The `accounts deploy-c` and `deploy-*` dry runs
@@ -1231,6 +1241,18 @@ server's security checks read, so a protected testnet profile keeps refusing
 even if the file changes on disk. CLI `ensure_cli_write_admitted` checks disk
 halt first and then the loaded protections, for every CLI verb that signs or submits.
 Missing or downgraded files therefore cannot weaken either loaded snapshot.
+
+Independently of the latch, `refuse_unsupported_write` returns
+`network.mainnet_write_forbidden` on mainnet and
+`profile.protected_writes_unavailable` on protected testnet.
+The staged modes of `pay` call it at their entry, before the endpoint flags and the halt check.
+For smart-account writes, `accounts deploy-c` and `pool init`, the CLI calls
+`ensure_cli_write_supported`. It runs `ensure_cli_write_admitted` first, then
+checks route support before network flags or signer access.
+Pool initialization checks before the lifecycle lock and
+again on the profile reloaded under it. MCP checks the server's security profile
+before dispatch or approval lookup for SEP-43 transaction and authorization-entry
+signing, SEP-43 and SEP-53 message signing, and rule creation.
 
 ### Audit rows
 
@@ -2030,7 +2052,8 @@ Reconciliation of an ordinary testnet reservation reads the primary alone. The l
 The covered stages check the per-operation fee against
 `classic_max_fee_per_op_stroops` before obtaining a witness.
 CLI `pay` and `claim` check the cap in the full pipeline, `--build-only`,
-`--sign-only`, and `--submit-only`. MCP pay, create-account, trustline, and
+`--sign-only`, and `--submit-only`. On a protected profile, `pay` checks it only
+in the full pipeline. MCP pay, create-account, trustline, and
 claim check it in both prepare and commit. CLI sponsored `accounts create`,
 `trustline`, and every sending `pool init` path also check the cap.
 Opaque, fee-bump, and multi-operation staged envelopes remain outside this
@@ -2407,7 +2430,7 @@ Their routed handler evaluates the outer `stellar_toolset_invoke` rule in its ow
 A floor on either selected rule supplies one observed source view to both evaluations.
 The resolver binds both first matching rules to that observation and enforces their greatest minimum under the mint lock.
 It composes that decision with the routed decision.
-Other mainnet toolset signing actions refuse with `network.mainnet_write_forbidden` before the outer gate.
+`stellar_rule_create` and all non-payment signing actions on mainnet refuse with `network.mainnet_write_forbidden` before the outer gate.
 Every other mainnet toolset action meets the outer gate first and then refuses with the gate's code or `network.mainnet_write_forbidden`.
 
 `total_budget` entries carry the policy digest as their epoch, use the key
@@ -2672,7 +2695,7 @@ Delivery holds the writer guard, verifies retained history, and appends only whe
 
 Restart before append replays the obligation. Restart after append finds a retained identifier and acknowledges it without duplication. Restart after acknowledgement retries incomplete receipt projection. Operator clears write their acknowledgement row before changing capacity.
 
-MPP and testnet x402 authorizers use `record_authorized_window_state`, which applies the reservation comparison under the file lock before signing or signed RPC re-simulation. Refusal records no entries, withholds the credential, and carries the governing policy denial to the caller. Admitted authorization spend consumes window headroom even if subsequent signing or delivery fails. Its total-budget rows are final charges, which fold after retention without lowering the charge. A later remote failure is not proof that an issued authorization went unused. The x402 tools validate the payment requirements in full before the dispatch gate, so invalid requirements consume no headroom. On testnet, admission precedes the endpoint identity check inside `create_payment`, so an identity refusal keeps the admitted spend. Mainnet x402 payments use authorization records instead. Mainnet payment minting follows endpoint, simulation, witness, and health checks. The payment intent is consumed immediately before signed re-simulation.
+MPP and standard testnet x402 authorizers use `record_authorized_window_state`, which applies the reservation comparison under the file lock before signing or signed RPC re-simulation. Refusal records no entries, withholds the credential, and carries the governing policy denial to the caller. Admitted authorization spend consumes window headroom even if subsequent signing or delivery fails. Its total-budget rows are final charges, which fold after retention without lowering the charge. A later remote failure is not proof that an issued authorization went unused. The x402 tools validate the payment requirements in full before the dispatch gate, so invalid requirements consume no headroom. On standard testnet, admission precedes the endpoint identity check inside `create_payment`, so an identity refusal keeps the admitted spend. Mainnet x402 payments use authorization records. Minting follows endpoint, simulation, witness, and health checks. The payment intent is consumed immediately before signed re-simulation.
 
 ### Authorization records and recovery
 
@@ -2948,7 +2971,7 @@ and the profile instead, under its own label. The amount and the asset its
 build reads are execution facts. The lookup runs after the argument and
 endpoint refusals and before any build, and in the CLI before the
 confirmation ceremony. A claim looks its id up before the balance read and
-the predicate check. A retained record answers with its stored state and a
+the predicate check. A matching retained record answers with its stored state and a
 waiting envelope record yields its stored envelope. On mainnet the MCP tools
 `stellar_pay`, `stellar_create_account`, `stellar_trustline` and
 `stellar_claim` look the id up by their canonical intent. A payment through a
@@ -2975,7 +2998,7 @@ the intent digest. An unknown id of the CLI verb `pay`, `claim`,
 the full intent, the policy decision and the unsigned envelope just built; a
 claim's intent takes the exact facts of the balance successfully compared with the oracle before staging.
 
-A classic commit reads its record before it verifies the approval, rebuilds
+On the envelope route a classic commit reads its record before it verifies the approval, rebuilds
 the envelope or consumes the nonce. One window read yields the record under
 the id and every record that binds the supplied envelope's hash. An id
 without a record, or an envelope that only other ids bind, refuses with
@@ -2984,13 +3007,16 @@ envelope, or none, refuses with `operation.business_id_conflict`. A tombstone
 answers only when it holds an envelope slot whose digest is the identity of the
 intent the supplied envelope decodes to. That identity is computed under the
 current policy, with the envelope's fee or the cap bound as the fee bound. Any
-other tombstone refuses with that conflict. A retained record answers there
-without a lock or a write. A record that continues runs
-the gates and is decided again under the recorder.
+other tombstone refuses with that conflict. Before returning a replay, MCP rebuilds
+payments, account creations and trustlines from caller terms using the envelope's
+sequence, fee and original bounds. An expired deadline is valid for comparison.
+A difference returns `simulation.divergence`. This read takes no lock and writes
+nothing. A continuing record runs the gates and is checked again under the recorder.
 
-A mainnet commit of those four MCP tools first reads the record under its
-id without a lock. A `Canonical` record takes the canonical route; any other
-record, an unknown id and an unreadable window keep the envelope route above
+A mainnet commit of those four MCP tools checks the chain before looking up
+the id or probing the endpoint, even for an absent or malformed id.
+It reads the record under a valid id without a lock. A `Canonical` record takes
+the canonical route. Any other record, an unknown id and an unreadable window keep the envelope route above
 when the call presents all three fields. A call that omits one answers the
 fixed argument refusal for an envelope record, and for a missing, malformed
 or unknown id or an unreadable window the id's own refusal. A present value,
@@ -3008,8 +3034,11 @@ payment's source, destination, asset, amount and memo, the account and the
 destination and starting balance, the trustline account, or the claim's
 balance and claimant. Any other refuses with
 `operation.business_id_conflict`, also against a record that already ran; a
-matching record that does no further work answers with its stored state. A
-payment also reads the destination's base account for the policy's identity
+matching record that does no further work answers with its stored state.
+After compaction the canonical payment compares the caller's terms under the current policy with the retained digest.
+It tries the current fee cap and, when available, the fee in the envelope.
+An unmatched digest can reflect a changed policy or cap. MCP warns that the operation may have paid and directs the caller to `stellar_transaction_status`.
+A payment also reads the destination's base account for the policy's identity
 criteria and the oracle witness, with the memo requirement and the source
 trustline. The route builds through `build_canonical_provisional` using its
 catch-up source view, then clips through `finalize_canonical` and obtains
@@ -3433,7 +3462,7 @@ Under a canonical preparation, `lookup_canonical` answers an envelope record of 
 The record stays an envelope record, so a rebuilt envelope with a fresh sequence refuses at its attempt with `operation.business_id_conflict`.
 The x402 parent retains its separate meaning. Malformed canonical content refuses resolution while lifecycle operations remain available.
 The CLI verbs `pay`, `claim`, `trustline` and sponsored `accounts create` create canonical slots.
-On mainnet the MCP payment, create-account, trustline and claim tools create canonical slots; a payment through a toolset also creates a canonical slot, and both x402 payment tools create `X402` slots. No other MCP tool creates a slot, and off mainnet no MCP tool creates one.
+On mainnet the MCP payment, create-account, trustline and claim tools create canonical slots; a payment through a toolset also creates a canonical slot, and both x402 payment tools create `X402` slots. Behind the write latch, `stellar_x402_create_payment` also creates an `X402` slot on protected testnet. Standard testnet creates no slot.
 A CLI run of a canonical record shows the stored intent at the confirmation, whose challenge is the stored envelope.
 Before the ceremony, the confirmation requires the durable record's subject to equal the stored intent digest and the entry's challenge subject to equal the stored envelope's subject.
 After confirmation, the CLI checks endpoint readiness, then rebuilds using the current source sequence, the selected fee and a fresh deadline.
@@ -3875,7 +3904,7 @@ Locked mint admission uses the same reducer against its authenticated successor.
 
 `PolicyEngine::evaluate_provisional` defers `minimum_reserve` and `balance_floor`, applies every other criterion and marks the evaluation provisional. Strict evaluation before signing requires the observed facts. For matched classic floors on testnet and mainnet, `FloorSource::read_requesting` checks readiness, reads the operating account under the readiness deadline, and projects `floor_reserved_stroops` at that read.
 The CLI `pay`, `claim`, `trustline`, and sponsored `accounts create` verbs evaluate on that source.
-Testnet pay and claim include full, build-only, sign-only, and submit-only routes.
+Standard testnet pay and claim include full, build-only, sign-only, and submit-only routes.
 Full and build-only routes use the preparation tool name; sign-only and submit-only use the commit tool name.
 Trustline floor reads include the requested trustline for reserve accounting.
 The CLI helpers `classic_floor_source_requesting` and `mainnet_floor_source_requesting` call `read_floor_source`.
@@ -3897,7 +3926,7 @@ for the shipped TTL and refresh cadence.
 
 ### `minimum_reserve` is inapplicable to smart-account verbs
 
-`account_view` is populated for classic-account tools (`stellar_pay`, `stellar_create_account`, `stellar_claim`, `stellar_trustline`) and the SEP-43 effects gate, whose acting account is a plain Stellar account with a classic `AccountEntry`. A toolset payment on every admitted chain shares that source view with its strict outer toolset evaluation. It is also populated for the mainnet x402 tools, whose payer is the enrolled G account, under a rule with `minimum_reserve` or `balance_floor`. The smart-account verbs (MCP `stellar_dex_trade` / `stellar_defindex_vault_deposit` / `stellar_defindex_vault_withdraw`, and the corresponding CLI `trade` / `vault` commands) act through a deployed smart-account contract (C-strkey). A contract has no classic `AccountEntry`, so there is no reserve state to fetch and `account_view` stays `None` on these tools by design. A rule that configures `minimum_reserve` on one of them fails closed on every call via the criterion's own `CriterionEvaluationFailed` path. The same applies to `identity_view` on these tools: the DeFi counterparty (pool / router / vault) is a contract, so a configured identity-class criterion (`home_domain_resolved`) is equally unanswerable and fails closed. Operators should not configure `minimum_reserve` or identity-class criteria on rules matching the smart-account verbs.
+`account_view` is populated for classic-account tools (`stellar_pay`, `stellar_create_account`, `stellar_claim`, `stellar_trustline`) and the SEP-43 effects gate, whose acting account is a plain Stellar account with a classic `AccountEntry`. A toolset payment on every admitted chain shares that source view with its strict outer toolset evaluation. It is also populated for mainnet x402 payments, whose payer is the enrolled G account, under a rule with `minimum_reserve` or `balance_floor`. The smart-account verbs (MCP `stellar_dex_trade` / `stellar_defindex_vault_deposit` / `stellar_defindex_vault_withdraw`, and the corresponding CLI `trade` / `vault` commands) act through a deployed smart-account contract (C-strkey). A contract has no classic `AccountEntry`, so there is no reserve state to fetch and `account_view` stays `None` on these tools by design. A rule that configures `minimum_reserve` on one of them fails closed on every call via the criterion's own `CriterionEvaluationFailed` path. The same applies to `identity_view` on these tools: the DeFi counterparty (pool / router / vault) is a contract, so a configured identity-class criterion (`home_domain_resolved`) is equally unanswerable and fails closed. Operators should not configure `minimum_reserve` or identity-class criteria on rules matching the smart-account verbs.
 
 ### Fail-closed registry construction
 
@@ -4117,47 +4146,49 @@ Smart-account audit constructors require their strkey and hash fields to be pre-
 
 ## x402 owner approval
 
+These approval steps apply to mainnet and standard testnet.
 Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.
-On testnet, a clock reading before approval creation refuses the approval without consuming it.
+On standard testnet, a clock reading before approval creation refuses the approval without consuming it.
 
 When the policy requires approval, the tool queues the payment and returns
 `data.approval` with the approval nonce. Nothing is signed.
 The owner approves with `stellar-agent approve`. The repeated call with
 `approval_nonce` and `approval_attestation` pays.
-Queueing reads no key and runs no SEP-10 exchange.
+Queueing reads no signing seed and runs no SEP-10 exchange.
 
 The approval binds the network, asset, payer, payee including its mux id, and amount.
 The authenticated tool also binds the home domain.
-A call with changed terms or an expired approval answers `policy.approval_required`
-and signs nothing. Final verification follows attestation and payer-key reads,
+On mainnet, a call that reuses a retained business id for a different payment intent answers `operation.business_id_conflict`.
+On mainnet, reusing a completed payment's id and intent returns the recorded outcome before proof verification.
+A proof that fails verification because its terms changed or it expired answers `policy.approval_required` and signs nothing. Final verification follows attestation and payer-key reads,
 immediately before the signing primitive, with no intervening I/O or await.
 
 An approval releases at most one signed authorization.
 A failed or interrupted call can spend it without returning a payment payload.
-On testnet a protected spent marker answers `policy.approval_consumed`, including after payload collection or restoration.
+On standard testnet a protected spent marker answers `policy.approval_consumed`, including after payload collection or restoration.
 Expired markers can be pruned; the protected time floor refuses a restored expired payload with `policy.approval_required`.
-On mainnet a repeated proof of a completed payment answers `policy.approval_required`; only a submission receipt or a proof of another operation answers `policy.approval_consumed`.
+On mainnet, if verification runs, a repeated proof of a completed payment answers `policy.approval_required`. Only a submission receipt or a proof of another operation answers `policy.approval_consumed`.
 The authorization expires within 60 ledgers of the paying call's simulation ledger.
 The protocol estimates five seconds per ledger.
 
 On mainnet, Allow without approval arguments pays in one call under policy authority.
 A supplied proof must verify, even under Allow.
-On testnet, Allow pays without owner approval and ignores supplied approval arguments for valid terms.
+On standard testnet, Allow pays without owner approval and ignores supplied approval arguments for valid terms.
 Owner approval is required only when the policy requires it.
 
-Before testnet dispatch, a complete approval pair answers `policy.approval_required` for invalid network,
+Before standard testnet dispatch, a complete approval pair answers `policy.approval_required` for invalid network,
 asset, amount, or payee terms, including a W payee on an unsupported protocol.
 A later protocol refusal keeps `x402.muxed_contract_protocol_unsupported`.
-On testnet, without approval arguments, an address mismatch under RequireApproval
+On standard testnet, without approval arguments, an address mismatch under RequireApproval
 answers `policy.approval_required_unsupported`. Nothing is queued or signed.
 On mainnet, an address mismatch refuses with `x402.invalid_payment_required`
 before the policy decision.
 
 The CLI labels spent x402 approvals with `payment digest`.
 On mainnet, this hashes the final envelope's base64 text.
-On testnet, this hashes the XDR vector of signed authorization entries.
-Testnet spends approval inside the transmit gate before its authorized audit row and signed RPC request.
-Mainnet retains consumption in authorization state after releasing the consent payload.
+On standard testnet, this hashes the XDR vector of signed authorization entries.
+Standard testnet spends approval inside the transmit gate before its authorized audit row and signed RPC request.
+Mainnet payments retain consumption in authorization state after releasing the consent payload.
 
 ## Signer identity before key access
 

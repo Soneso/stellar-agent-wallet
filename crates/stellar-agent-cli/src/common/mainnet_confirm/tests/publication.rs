@@ -13,13 +13,13 @@ mod tests {
     };
 
     fn enabled(
-        context: &MainnetWriteContext,
+        context: &stellar_agent_network::MainnetWriteContext,
         kind: ApprovedKind,
     ) -> ConsentEvidenceEnforcementGuard {
         ConsentEvidenceEnforcementGuard::new(context.profile_name(), kind)
     }
 
-    fn fill_scope(context: &MainnetWriteContext) {
+    fn fill_scope(context: &stellar_agent_network::MainnetWriteContext) {
         let profile = context.profile();
         let name = context.profile_name();
         let OperatorRowSink::Writer(writer) = acquire_operator_row_sink(profile, name).unwrap()
@@ -342,7 +342,7 @@ mod tests {
 
     /// Switches ownership during presence, forcing the real queued sink.
     fn queued_presence(
-        context: &MainnetWriteContext,
+        context: &stellar_agent_network::MainnetWriteContext,
     ) -> crate::common::mainnet_presence::driver::DriverGuard {
         let mut answer = driver::fixture_credential();
         let profile = context.profile().clone();

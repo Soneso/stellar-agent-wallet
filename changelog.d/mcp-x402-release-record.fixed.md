@@ -1,0 +1,1 @@
+- Withhold the payment signature when either mainnet x402 tool cannot confirm the release record. Report the authorization's expiration ledger and record a withheld audit row on exposure or release write failures. Recovery now expires payments left in `sending` after a failed release write once both endpoints report a ledger past the authorization's expiration ledger.

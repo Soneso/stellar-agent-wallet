@@ -883,7 +883,7 @@ protected. On macOS and Windows the CLI sets no such flag.
 
 ### Staged pipeline
 
-You can run the stages independently. The flags are mutually exclusive:
+On standard testnet you can run the stages independently. The flags are mutually exclusive:
 
 - `--build-only`: emit the unsigned envelope XDR and exit (no signing).
 - `--sign-only <BASE64_XDR>`: sign a built envelope and emit signed
@@ -935,7 +935,7 @@ set pinned and verified by the release.
 | `mainnet-write` on, classic MCP | Authorizes each supported commit before signing and submission. | `stellar_pay_commit`, `stellar_claim_commit`, `stellar_create_account_commit`, and `stellar_trustline_commit`. `stellar_toolset_invoke` admits only its exact `stellar_pay` and `stellar_pay_commit` actions. | Other generic signing tools, every other `stellar_toolset_invoke` action, and the excluded surfaces below. | Requires the same installation and policy checks. Allow signs without an approval; RequireApproval needs a verified approval bound to the action. Both prepare and commit policy names need matching rules. |
 | Classic failure classification | Reports the boundary that refused the action. | No admission follows from an error code. | A policy decision alone does not authorize signing. | Structural and context refusals use `network.mainnet_write_forbidden`. CLI engine construction preserves enablement errors and wraps other failures as `policy.engine_unavailable` or `trustline.policy_engine_unavailable`. Resolver setup gaps use `network.mainnet_authorization_refused`. Policy evaluation denials retain `policy.deny.*` or the balance floor's `account.*` code. Resolver balance-floor denials retain `account.*` under approval and policy authority. Other CLI resolver denials under approval retain `policy.deny.*`; under policy authority, they use `network.mainnet_authorization_refused` and log the refused precondition. |
 | `mainnet-write` on, x402 | Releases an authorized payment payload through the supported flow. | `stellar_x402_create_payment`; `stellar_x402_authenticated_payment`, including its bound SEP-10 identity operation. | Generic SEP-10 signing, generic message signing, and unrelated Soroban operations. | Requires installation binding, signed policy, policy or approval authority, required witness, authorized signing, and authorized payload release. Authenticated payments also bind the identity operation. |
-| `mainnet-write` on, excluded operation | Refuses the operation on mainnet. | None. | Smart-account deployment and writes; rules, signers, policies, execute, multicall, migration-submit, and timelock writes; DeFi; pool submission; MPP; public SEP-43 signing; generic SEP-45/53 signing; fee bumps; idempotent mainnet submission. | Ceremony, policy, and approval do not admit these operations. MPP uses `mpp.network_forbidden`. Wallet and library interfaces retain their documented refusal codes. |
+| `mainnet-write` on, excluded operation | Refuses the operation on mainnet. | None. | Smart-account deployment and writes; rules, signers, policies, execute, multicall, migration-submit, and timelock writes; DeFi; pool submission; MPP; public SEP-43 signing; generic SEP-45/53 signing; fee bumps; idempotent mainnet submission. | Ceremony, policy, and approval do not admit these operations. On mainnet, `mpp charge authorize` and the four MPP write tools refuse with `network.mainnet_write_forbidden`. Other `mpp` commands, the status tool and the MPP library return `mpp.network_forbidden`. |
 | Either build, read or local operation | Applies the operation's profile, policy, audit, and protocol requirements. | No transaction-write admission follows from a read or local operation. | Read-only classification does not override a protocol refusal. | Mainnet selection and key-scope checks apply. On a protected profile, Noop allows non-destructive tools and refuses destructive ones with `policy.engine_required`. |
 
 On an admitted mainnet MCP server, a classic commit signs without an approval
@@ -1020,11 +1020,11 @@ tool.
 3. Signed locally, no signed material sent.
    - Authorization: the signer and the signature check.
    - Submission (CLI, classic MCP): the shared checks before the send: authorization, envelope shape, endpoint identity recheck, signature network binding, transaction hash, pre-send record, consumption proof.
-   - x402: the entry signature, the post-sign `getLatestLedger` headroom check, the audit row, and the intent consumption before the re-simulation.
+   - x402: the entry signature, the post-sign `getLatestLedger` headroom check, the audit row, intent consumption, and the exposure write before signed re-simulation.
    - Codes: `network.mainnet_authorization_refused`, `network.endpoint_not_ready` (x402 post-sign headroom read), `wallet.clock_error`, keyring and signer codes, `audit.*`, `protocol.xdr_codec_failed`, endpoint and protocol codes, `submission.record_unavailable`, `submission.tx_already_submitted`, `policy.deny.*`, `x402.transaction_build_failed`, `x402.payment_build_failed` (authenticated).
 4. Signed material sent.
    - Submission (CLI, classic MCP): the send and the confirmation; reconcile an unknown outcome.
-   - x402: the signed re-simulation sends the signed authorization to the configured RPC. After it, the re-simulation answer checks, the release authorization, the payload encoding, the release consumption, and the pending-approval consumption withhold the payload.
+   - x402: the signed re-simulation sends the signed authorization to the configured RPC. The wallet checks the answer, obtains the release authorization and encodes the payload. It checks the wall-clock `send_by_ms` bound before consuming the release authorization and again after consuming any pending approval. It reads no ledger after exposure. The release write must succeed before the caller receives the payload.
    - Codes: `submission.*`, `x402.rpc_simulate_failed`, `x402.transaction_build_failed`, `x402.unexpected_auth_entries`, `x402.payment_build_failed` (authenticated), encoding codes, approval-store codes, `network.mainnet_authorization_refused` (payload withheld).
 
 In builds without `mainnet-write`, the four classic MCP preparations, their
@@ -1043,7 +1043,8 @@ exposure).
 A code can appear in more than one state. For the plain x402 tool, the message
 prefix names the stage: `payment withheld before signed transmission`,
 `at intent transmit gate`, `after intent authorization`, `at payload encoding`,
-`at payload release`, or `at terminal approval`. A withheld payment payload
+`at payload release`, `at terminal approval`, or `while recording release`.
+A withheld payment payload
 does not mean the configured RPC saw no signed authorization. For authenticated
 x402, a refusal after the identity exchange does not mean the web-auth server
 saw nothing: the wallet can already have submitted the signed SEP-10 challenge.

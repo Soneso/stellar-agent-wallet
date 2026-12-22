@@ -386,6 +386,34 @@ impl MainnetConsentFixture {
         mainnet_presence_origin(ORIGIN_PORT)
     }
 
+    /// Stores `seed` and its owner-signed agent identity, as the enrollment
+    /// of a protected profile does.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the mock keyring refuses a write.
+    pub fn enroll_agent(&self, seed: [u8; 32]) {
+        let signer = &self.profile.mcp_signer_default;
+        put(
+            signer,
+            &stellar_strkey::ed25519::PrivateKey(seed)
+                .as_unredacted()
+                .to_string(),
+        );
+        let record = crate::profile::signer_identity::SignerIdentityRecord::signed_for_test(
+            ed25519_dalek::SigningKey::from_bytes(&seed)
+                .verifying_key()
+                .to_bytes(),
+            &self.name,
+            &self.profile,
+            &self.owner,
+        );
+        put(
+            &crate::profile::schema::signer_identity_entry_ref(signer),
+            &record.render().expect("a signed record renders"),
+        );
+    }
+
     /// The pending store path of the fixture profile.
     #[must_use]
     pub fn store_path(&self) -> PathBuf {

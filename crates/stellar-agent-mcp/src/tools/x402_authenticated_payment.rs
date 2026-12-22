@@ -199,7 +199,7 @@ pub struct X402AuthenticatedPaymentArgs {
     ///
     /// Validated against the active profile after the payment requirements:
     /// invalid requirements answer their own `x402.*` code first. A mismatch
-    /// returns a JSON-RPC `ErrorData` from the `dispatch_gate` preamble.
+    /// returns a JSON-RPC `ErrorData` before policy evaluation.
     pub chain_id: String,
 
     /// Operator-supplied home domain for SEP-10 counterparty identity
@@ -486,9 +486,12 @@ impl WalletServer {
                 if self.x402_identity_session_override.is_some() {
                     return Ok(crate::tools::common::x402_mainnet_signing_forbidden_result());
                 }
-                let guard = match self.mainnet_write_admission(
-                    stellar_agent_network::mainnet::MainnetConsumer::X402Authenticated,
-                ) {
+                let guard = match self
+                    .write_admission(
+                        stellar_agent_network::mainnet::MainnetConsumer::X402Authenticated,
+                    )
+                    .and_then(|guard| guard.execution())
+                {
                     Ok(guard) => guard,
                     Err(result) => return Ok(result),
                 };
@@ -536,7 +539,7 @@ impl WalletServer {
         // Off mainnet a supplied id is validated here and echoed. A mainnet
         // call takes its own path and checks its id at its record lookup,
         // after every refusal a call without one gives.
-        let business_id = match self.echoed_business_id(&args.chain_id, args.business_id.as_deref())
+        let business_id = match self.entry_business_id(&args.chain_id, args.business_id.as_deref())
         {
             Ok(id) => id,
             Err(result) => return Ok(result),
@@ -1104,21 +1107,21 @@ impl WalletServer {
         use stellar_agent_x402_identity::MainnetIdentityInputs;
 
         const TOOL: &str = "stellar_x402_authenticated_payment";
-        let profile = guard.context.profile();
-        let name = guard.context.profile_name();
+        let profile = guard.context().profile();
+        let name = guard.context().profile_name();
         let requirements = match decode_payment_required_input(&args.payment_required) {
             Ok(requirements) => requirements,
             Err(error) => return Ok(x402_error_to_tool_result(&error)),
         };
         let amount = match validate_requirements_for_payment(
             &requirements,
-            guard.context.network_passphrase(),
+            guard.context().network_passphrase(),
         ) {
             Ok(amount) => amount,
             Err(error) => return Ok(x402_error_to_tool_result(&error)),
         };
         let mut primary =
-            crate::tools::common::LazyPrimaryClient::new(|| guard.context.primary_client());
+            crate::tools::common::LazyPrimaryClient::new(|| guard.context().primary_client());
         let mut early_deadline = crate::tools::common::LazyReadinessDeadline::new();
         if let Err(result) = crate::tools::common::check_x402_payee_protocol(
             &requirements.pay_to,
@@ -1158,7 +1161,8 @@ impl WalletServer {
             .to_owned();
         // On mainnet the address check precedes the identity gate, so a
         // mismatching address spends no approval.
-        if let Some(result) = Self::x402_mainnet_address_mismatch(args.address.as_deref(), &payer) {
+        if let Some(result) = Self::x402_enrolled_address_mismatch(args.address.as_deref(), &payer)
+        {
             return Ok(result);
         }
         let root = match payment_root(&requirements, &payer) {
@@ -1172,7 +1176,6 @@ impl WalletServer {
         // The payment names its operation; a retained one answers here with
         // its stored state, and an unknown id opens its record.
         let entry = match self.x402_entry(
-            &args.chain_id,
             args.business_id.as_deref(),
             stellar_agent_network::policy_state::OperationTool::X402AuthenticatedPayment,
             stellar_agent_network::policy_state::OperationKind::X402AuthenticatedPayment,
@@ -1188,11 +1191,10 @@ impl WalletServer {
             Ok(entry) => entry,
             Err(result) => return Ok(result),
         };
-        let business_id = entry
-            .as_ref()
-            .and_then(|handle| handle.business_id().cloned());
-        let value = ValueClass::single(x402_value_leg(&requirements, amount));
-        let audit_leg = ValueLegRecord::from(&x402_value_leg(&requirements, amount));
+        let business_id = entry.business_id().cloned();
+        let leg = x402_value_leg(&requirements, amount);
+        let audit_leg = ValueLegRecord::from(&leg);
+        let value = ValueClass::single(leg);
         let payer_view = match self
             .x402_payer_view(&mut primary, &mut early_deadline, &payer, TOOL)
             .await
@@ -1235,7 +1237,7 @@ impl WalletServer {
                 nonce: args.approval_nonce.clone(),
                 attestation: args.approval_attestation.clone(),
             },
-            entry.as_ref().map(|handle| handle.id()),
+            Some(entry.id()),
             TOOL,
             &mut witness,
         )
@@ -1250,7 +1252,7 @@ impl WalletServer {
                     .x402_pending_entry(&root, Some(args.home_domain.clone()), approval)
                     .and_then(|pending| {
                         self.x402_pending_approval(
-                            entry.as_ref(),
+                            Some(&entry),
                             approval_subject_x402_authenticated(&digest, &args.home_domain),
                             dispatch.audit_decision(),
                             |now| crate::tools::business_entry::Staged {
@@ -1322,7 +1324,7 @@ impl WalletServer {
             root_invocation: &root,
             network_id: {
                 use sha2::{Digest, Sha256};
-                Sha256::digest(guard.context.network_passphrase().as_bytes()).into()
+                Sha256::digest(guard.context().network_passphrase().as_bytes()).into()
             },
         };
         let identity_audit = match audit_readiness(profile, name) {
@@ -1330,8 +1332,8 @@ impl WalletServer {
             Err(error) => return Ok(endpoint_refusal_result(&error)),
         };
         let inputs = MainnetIdentityInputs {
-            approval_operation: entry.as_ref().map(|handle| handle.id()),
-            context: guard.context,
+            approval_operation: Some(entry.id()),
+            context: guard.context(),
             intent: &intent,
             policy: guard.policy,
             enablement: guard.enablement,
@@ -1377,15 +1379,10 @@ impl WalletServer {
             Err(result) => return Ok(result),
         };
         let mut audit = X402AuthorizationAudit::new(self, TOOL, &args.chain_id, audit_leg)
-            .with_decision(dispatch.audit_decision())
-            .with_provenance(
-                dispatch
-                    .mainnet_decision()
-                    .map(stellar_agent_core::mainnet::decision::MainnetDecision::provenance),
-            );
+            .with_dispatch(&dispatch);
         let steps = crate::tools::business_entry::X402Steps::new(self, entry);
         let proofs = X402MainnetProofs::new(
-            guard.context,
+            guard.context(),
             guard.policy,
             guard.enablement,
             &authority,
@@ -1395,11 +1392,8 @@ impl WalletServer {
             &store,
         )
         .with_authenticated(receipt)
-        .with_observed_ledger(entry_report.latest_ledger);
-        let proofs = match steps.link() {
-            Some(link) => proofs.with_operation(link),
-            None => proofs,
-        };
+        .with_observed_ledger(entry_report.latest_ledger)
+        .with_operation(steps.link());
         let created = proofs
             .create_payment_with_timeout(
                 client,
@@ -1419,33 +1413,11 @@ impl WalletServer {
         let created = match created {
             Ok(created) => created,
             Err(error) => {
-                steps.failed(error.wire_code());
-                if let Some(result) = steps.refusal_result() {
-                    return Ok(result);
-                }
-                // An audit refusal at the transmit gate answers its own
-                // `audit.*` code.
-                if let Some(error) = audit.refusal.take() {
-                    return Ok(business_error_result(
-                        error.code(),
-                        format!("payment withheld at intent transmit gate: {error}"),
-                    ));
-                }
-                let withheld = if audit.gate_passed {
-                    "after intent authorization"
-                } else {
-                    "before signed transmission"
-                };
-                audit.record_withheld(X402Failure::CreatePayment(&error));
-                return Ok(mainnet_payment_error(
-                    &error,
-                    withheld,
-                    audit.transmitted_ledger(),
-                ));
+                return Ok(audit.creation_failure(&steps, &error, mainnet_payment_error));
             }
         };
-        Ok(self.finalize_mainnet_x402_release(
-            guard.context,
+        Ok(self.finalize_x402_release(
+            guard.context(),
             &store,
             &authority,
             &steps,
@@ -1517,14 +1489,14 @@ fn mainnet_payment_error(
     withheld: &str,
     transmitted: Option<u32>,
 ) -> CallToolResult {
-    use crate::tools::x402_create_payment::transmitted_authorization;
-    use stellar_agent_network::mainnet::MainnetAuthorizationError;
+    use crate::tools::x402_create_payment::{protected_x402_error, transmitted_authorization};
+    use stellar_agent_network::{Mainnet, mainnet::MainnetAuthorizationError};
     use stellar_agent_x402::X402Error;
     match error {
         X402Error::MuxedContractProtocolUnsupported { .. } => x402_error_to_tool_result(error),
         X402Error::MainnetAuthorization(
             MainnetAuthorizationError::PolicyDenied(_) | MainnetAuthorizationError::TotalEpoch(_),
-        ) => crate::tools::x402_create_payment::mainnet_x402_error(error, withheld, transmitted),
+        ) => protected_x402_error::<Mainnet>(error, withheld, transmitted),
         X402Error::MainnetAuthorization(_) | X402Error::MainnetAuthorizationRefused => {
             crate::tools::common::business_error_result(
                 stellar_agent_core::error::NetworkError::MainnetAuthorizationRefused.code(),
@@ -1545,7 +1517,7 @@ fn mainnet_payment_error(
             ),
         ),
         X402Error::Deadline | X402Error::Margin => {
-            crate::tools::x402_create_payment::mainnet_x402_error(error, withheld, transmitted)
+            protected_x402_error::<Mainnet>(error, withheld, transmitted)
         }
         other => payment_build_error_result(&format!(
             "{other}{}",
@@ -1554,7 +1526,7 @@ fn mainnet_payment_error(
     }
 }
 
-/// Renders the refusal tombstone of the pending approval after the release
+/// Renders an approval or release record failure after release
 /// consumption. A refused authorization answers with the payment refusal
 /// text, every other error with its own message after "payment withheld" and
 /// `withheld`; both end with the sentence of
@@ -2528,6 +2500,12 @@ mod tests {
                 None,
                 "payload_release",
                 "at payload release",
+            ),
+            (
+                ReleaseFailure::ReleaseRecord,
+                None,
+                "release_record",
+                "while recording release",
             ),
         ] {
             let decision = release_decision(failure);

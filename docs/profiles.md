@@ -421,7 +421,8 @@ The owner key must differ from the signer key.
 | `submit_timeout_seconds` | integer | no | `60` | How long the wallet waits for classic send and confirmation polling, and for x402 signed re-simulation. CLI `pay`, `claim`, sponsored `accounts create`, and `trustline` use it without `--timeout-seconds`. Endpoint identity, readiness, and x402 preparation checks use the fixed 30-second pre-send budget instead. The submit layer's identity probe and signer-set read share a separate 30-second budget. On mainnet, an earlier signed send-by deadline ends submission or x402 re-simulation first with `network.mainnet_authorization_refused`. |
 
 CLI `pay` and `claim` check the cap in the full pipeline, `--build-only`,
-`--sign-only`, and `--submit-only`. MCP pay, create-account, trustline, and
+`--sign-only`, and `--submit-only`. On a protected profile, `pay` checks it only
+in the full pipeline. MCP pay, create-account, trustline, and
 claim check it in both prepare and commit. CLI sponsored `accounts create`,
 `trustline`, and every sending `pool init` path also check the cap.
 Opaque, fee-bump, and multi-operation staged envelopes are outside this coverage.
@@ -897,10 +898,14 @@ After applicable structural, build, and endpoint refusals, every action that sig
 `profile.halted`, and so does every MCP tool that is not read-only. A marker
 that cannot be read refuses the same actions with `profile.halt_unreadable`.
 On a protected testnet profile (`protections = "mainnet-equivalent"`), the same
-actions refuse after the halt check with `profile.protected_writes_unavailable`.
+actions, except the staged `pay` modes, refuse after the halt check with
+`profile.protected_writes_unavailable`.
 Every CLI command that signs or submits also checks the protections of the profile
 it loaded, so deleting or downgrading the file cannot remove the latch.
-Testnet `pay --build-only` and `claim --build-only` keep their halt exemption,
+A protected profile refuses `pay --build-only`, `--sign-only` and `--submit-only`
+before the endpoint and halt checks: mainnet with `network.mainnet_write_forbidden`,
+protected testnet with `profile.protected_writes_unavailable`. Standard testnet
+`pay --build-only` and testnet `claim --build-only` keep their halt exemption,
 but both endpoint override fields remain forbidden on protected profiles.
 `profile show` reports `halted`, `halted_at`, `halt_reason`, and the effective
 `protections` level. See
@@ -1016,7 +1021,7 @@ security-key reference names but mints no key material; the rotation commands
 below mint the actual keys. Note that the engine choice governs the policy
 layer only. Admitted mainnet writes also require installation binding and
 sealed authorization at signing and submission.
-MPP refuses mainnet with `mpp.network_forbidden` instead.
+On mainnet, `mpp charge authorize` and the four MPP write tools refuse with `network.mainnet_write_forbidden`. Other `mpp` commands, the status tool and the MPP library return `mpp.network_forbidden`.
 
 ### Migrate first
 
@@ -1343,7 +1348,8 @@ decides `allow`, and sets `allow_opaque_signing = false`.
   `stellar-agent pay` supplies both. With usable observed facts and covered
   reservations, a breach refuses `account.floor_refused`. Mainnet MCP `stellar_pay` reads both as
   well. These floor reads also apply to matching testnet rules, including
-  CLI build-only, sign-only, and submit-only pay routes and MCP pay commits.
+  MCP pay commits. On standard testnet they include the CLI build-only,
+  sign-only, and submit-only pay routes.
   The generated preset's rules match the profile's actual chain.
   A matched floor refuses `account.unread` before comparing the balance
   while the window store lacks the native coverage marker.

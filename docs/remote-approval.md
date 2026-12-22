@@ -39,8 +39,9 @@ The detail page carries a digest of the request it renders: its terms, nonce, re
 A request that changed after the page loaded is refused with HTTP 409 `approval.presence_changed` before any passkey prompt, or at the decision when it changed after the prompt, and nothing is attested. Reload the page to review the current request.
 Every summary value renders control characters as visible escapes such as `\u{1b}` and `\u{202e}`.
 Memos retain their type: `none`, `text "<escaped value>"`, `id <n>`, `hash <hex>`, or `return <hex>`.
-MPP terms and the network are checked against the authorization fingerprint before display or attestation; the charge commit checks the transport, authority, and target against the prepared request.
-The simulated fee reads `not bound to this approval`.
+The inbox checks MPP terms and network against the authorization fingerprint before display or attestation.
+The simulated fee reads `checked at commit`.
+Each commit checks the live approval and compares the transport, authority, target and simulated fee with the prepared charge. A mismatch returns `mpp.approval_invalid`.
 A legacy request whose stored digest is not the digest of its stored envelope, a request whose envelope does not decode, one whose MPP terms do not match its fingerprint, or one whose rule proposal digest does not match what it shows appears as `INCONSISTENT`.
 The local inbox and the standard-testnet listener offer only Reject on it.
 A signed-origin listener shows it without actions.

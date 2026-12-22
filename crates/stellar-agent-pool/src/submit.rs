@@ -42,9 +42,8 @@
 
 use std::time::Duration;
 
-use stellar_agent_core::error::{NetworkError, WalletError};
+use stellar_agent_core::WalletError;
 use stellar_agent_core::observability::redact_strkey_first5_last5;
-use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
 use stellar_agent_network::{
     ClassicOpBuilder, StellarRpcClient, SubmissionRecorder, submit::SubmissionResult,
     submit_transaction_and_wait,
@@ -112,14 +111,14 @@ pub struct PoolSubmitResult {
 ///
 /// # Mainnet
 ///
-/// A mainnet `network_passphrase` is refused at entry, before a channel is
-/// acquired and before the seed is copied or a key derived from it.
+/// The pool rejects a mainnet passphrase or recognized mainnet URL before
+/// acquiring a channel, copying the seed or deriving a key.
 ///
 /// # Errors
 ///
 /// - [`PoolError::Wallet`] wrapping
-///   [`NetworkError::MainnetWriteForbidden`]: `network_passphrase` is the
-///   mainnet passphrase.
+///   [`stellar_agent_core::error::NetworkError::MainnetWriteForbidden`]
+///   for a mainnet passphrase or recognized mainnet URL.
 /// - [`PoolError::PoolExhausted`]: all channels in-flight; call returned immediately.
 /// - [`PoolError::DeriveFailed`]: channel key derivation failed.
 /// - [`PoolError::Wallet`]: signing or submission failed; the channel is
@@ -189,11 +188,8 @@ where
     // Internal error which maps to PoolError::Wallet.
     F: FnOnce(&mut ClassicOpBuilder),
 {
-    if network_passphrase == MAINNET_PASSPHRASE {
-        return Err(PoolError::Wallet(WalletError::Network(
-            NetworkError::MainnetWriteForbidden,
-        )));
-    }
+    stellar_agent_network::submit::refuse_mainnet_write(network_passphrase, client.url())
+        .map_err(WalletError::Network)?;
 
     // ── Step 1: acquire a free channel ──────────────────────────────────────
     // Lock taken and dropped inside acquire(); returns ChannelLease by value.

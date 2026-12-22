@@ -141,7 +141,7 @@ this engine refuses it even when its action only reads.
 `smart-account multicall` requires the V1 engine. On standard testnet it refuses
 a Noop profile with `policy.engine_required`. A protected profile refuses it
 earlier: mainnet with `network.mainnet_write_forbidden`, protected testnet with
-`profile.protected_writes_unavailable`. Newly minted profiles default to the V1 engine; profiles carried over from schema version 1 are set to Noop explicitly until the operator completes the key-rotation steps that stand up a V1 owner key. The engine choice governs policy evaluation. Mainnet writes also need sealed authorization, checked independently by signing and submission. MPP refuses mainnet with `mpp.network_forbidden` instead.
+`profile.protected_writes_unavailable`. Newly minted profiles default to the V1 engine; profiles carried over from schema version 1 are set to Noop explicitly until the operator completes the key-rotation steps that stand up a V1 owner key. The engine choice governs policy evaluation. Mainnet writes also need sealed authorization, checked independently by signing and submission. On mainnet, `mpp charge authorize` and the four MPP write tools refuse with `network.mainnet_write_forbidden`. Other `mpp` commands, the status tool and the MPP library return `mpp.network_forbidden`.
 
 ### V1 engine
 
@@ -326,7 +326,7 @@ Provisional evaluation skips the floor; the strict evaluation before signing
 runs it. The criterion is enforceable only where a caller supplies an observed
 read with its reservation sum. On testnet and mainnet, CLI `pay`, `claim`,
 `trustline`, and sponsored `accounts create` supply both for a matched floor.
-Testnet `pay` and `claim` include build-only, sign-only, and submit-only
+On standard testnet, `pay` and `claim` include build-only, sign-only, and submit-only
 routes; the staged signing and submission routes use their commit tool's rule.
 The MCP pay, claim, create-account, and trustline preparations and commits
 also supply both. Off mainnet, a direct commit reads floor facts only for its own
@@ -449,7 +449,7 @@ integer within the `u32` range. A call is denied with
 `policy.deny.rate_limit_exceeded` when the window already holds `max_calls`
 counted calls.
 A submission counts when the wallet reserves it immediately before the send.
-A testnet x402 or MPP payment counts when the wallet records its authorization,
+A standard testnet x402 or MPP payment counts when the wallet records its authorization,
 before it signs. A mainnet x402 intent reserves headroom when it is minted and
 records the debit when it is consumed.
 The policy gate only reads the count, so simulations and read-only calls do not
@@ -458,8 +458,8 @@ A call refused before its submission is reserved or its authorization is
 recorded does not count either.
 A recorded x402 or MPP authorization stays counted when a later step fails,
 such as signing or delivering the credential.
-For testnet x402 that includes a refused endpoint identity check. On mainnet
-the endpoint identity check runs before the intent is minted.
+On standard testnet, a later endpoint identity refusal keeps the admitted spend.
+Both mainnet x402 tools check endpoint identity before minting the intent.
 A sent submission keeps counting after an endpoint report alone, including a failure on chain or a refusal at the send.
 Windowed value caps, unlisted budgets, and call limits account for submissions as follows:
 
@@ -482,7 +482,7 @@ Only cancellation with the original unexposed proof releases a signed intent's c
 The classic envelopes the wallet builds on standard testnet carry no time bound. Their window charges count until an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`; `total_budget` stays charged after that clear.
 Requirements-aware classic preparation gives protected testnet a zero minimum time and a deadline 120 seconds after the common clock's whole Unix seconds.
 Protection preserves the actual testnet passphrase. Stored envelopes and explicitly presented deadlines keep their bounds.
-Protected-testnet runtime writes remain latched; the existing unsigned CLI pay and claim build-only paths remain available with their prerequisite checks.
+Protected-testnet runtime writes remain latched, and staged `pay` modes, `--build-only` included, refuse at their entry. The unsigned `claim --build-only` path remains available with its prerequisite checks.
 Classic mainnet envelopes carry a deadline of at most 120 seconds, which bounds their horizon.
 The authorization lifetime bounds when the wallet sends.
 The envelope's on-chain deadline bounds when the chain can apply it.
@@ -734,8 +734,10 @@ every tool that is not read-only:
 After applicable structural, build, and CLI endpoint refusals, both refuse with `profile.halted`, naming the halt time, the reason, and the
 resume command. A marker that exists but cannot be read refuses with
 `profile.halt_unreadable`: the stop fails closed. On a protected testnet profile
-(`protections = "mainnet-equivalent"`), the same check sites refuse after the
-halt check with `profile.protected_writes_unavailable`.
+(`protections = "mainnet-equivalent"`), the same check sites, except those of the
+staged `pay` modes, refuse after the halt check with
+`profile.protected_writes_unavailable`. The staged `pay` modes
+refuse with that code before the endpoint flags and the halt check.
 
 The halt stops new signatures, not the ones the wallet already handed out. A
 SEP-43 sign-only signature, an x402 payment payload, or an MPP credential

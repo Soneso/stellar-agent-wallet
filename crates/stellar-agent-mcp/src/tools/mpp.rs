@@ -1,4 +1,5 @@
-//! Testnet-only sponsored MPP charge tools.
+//! Sponsored MPP writes require standard testnet. Status accepts any testnet
+//! profile. Commit rechecks the approval even on a retry.
 
 use rmcp::{
     handler::server::wrapper::Parameters,
@@ -99,6 +100,11 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<MppPrepareArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
+        if let Some(result) =
+            self.unsupported_write_refusal(crate::tools::common::mainnet_write_forbidden_result)
+        {
+            return Ok(result);
+        }
         if let Err(result) = self.mpp_preflight_profile(&args.profile) {
             return Ok(result);
         }
@@ -261,6 +267,11 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<MppCommitArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
+        if let Some(result) =
+            self.unsupported_write_refusal(crate::tools::common::mainnet_write_forbidden_result)
+        {
+            return Ok(result);
+        }
         if let Err(result) = self.mpp_testnet_only() {
             return Ok(result);
         }
@@ -446,6 +457,11 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<MppReceiptArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
+        if let Some(result) =
+            self.unsupported_write_refusal(crate::tools::common::mainnet_write_forbidden_result)
+        {
+            return Ok(result);
+        }
         if let Err(result) = self.mpp_testnet_only() {
             return Ok(result);
         }
@@ -506,6 +522,11 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<MppReconcileArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
+        if let Some(result) =
+            self.unsupported_write_refusal(crate::tools::common::mainnet_write_forbidden_result)
+        {
+            return Ok(result);
+        }
         if let Err(result) = self.mpp_testnet_only() {
             return Ok(result);
         }
@@ -900,7 +921,7 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().expect("mock keyring");
-        let server = WalletServer::new(
+        let mainnet = WalletServer::new(
             Profile::builder_mainnet(
                 "https://rpc.example.invalid",
                 "svc",
@@ -912,60 +933,78 @@ mod tests {
             .build(),
         )
         .expect("server");
-        let context = stellar_agent_mpp::McpRequestContext::from_params(
-            "merchant",
-            stellar_agent_mpp::McpOperationKind::Tool,
-            "charge",
-            None,
-        )
-        .expect("context");
-        let results = [
-            server
-                .stellar_mpp_charge_prepare(Parameters(MppPrepareArgs {
-                    profile: server.profile_name_for_approval(),
-                    challenge: ChallengeInput::Mcp {
-                        challenges: Vec::new(),
-                        selected_challenge_id: None,
-                        context,
-                    },
-                }))
-                .await
-                .expect("business error"),
-            server
-                .stellar_mpp_charge_commit(Parameters(MppCommitArgs {
-                    authorization_id: "mpp_00000000000000000000000000000000".to_owned(),
-                    nonce: "invalid".to_owned(),
-                    expires_at_unix_ms: 0,
-                }))
-                .await
-                .expect("business error"),
-            server
-                .stellar_mpp_record_receipt(Parameters(MppReceiptArgs {
-                    authorization_id: "mpp_00000000000000000000000000000000".to_owned(),
-                    receipt: ReceiptInput::Mcp {
-                        receipt: serde_json::Value::Null,
-                    },
-                }))
-                .await
-                .expect("business error"),
-            server
-                .stellar_mpp_reconcile_transaction(Parameters(MppReconcileArgs {
-                    authorization_id: "mpp_00000000000000000000000000000000".to_owned(),
-                    transaction_hash: "invalid".to_owned(),
-                }))
-                .await
-                .expect("business error"),
-            server
+        let protected = crate::tools::common::bounds_test_support::server(true);
+        for (server, write_code, status_code) in [
+            (
+                mainnet,
+                "network.mainnet_write_forbidden",
+                "mpp.network_forbidden",
+            ),
+            (
+                protected,
+                "profile.protected_writes_unavailable",
+                "mpp.authorization_not_found",
+            ),
+        ] {
+            let context = stellar_agent_mpp::McpRequestContext::from_params(
+                "merchant",
+                stellar_agent_mpp::McpOperationKind::Tool,
+                "charge",
+                None,
+            )
+            .expect("context");
+            let results = [
+                server
+                    .stellar_mpp_charge_prepare(Parameters(MppPrepareArgs {
+                        profile: server.profile_name_for_approval(),
+                        challenge: ChallengeInput::Mcp {
+                            challenges: Vec::new(),
+                            selected_challenge_id: None,
+                            context,
+                        },
+                    }))
+                    .await
+                    .expect("business error"),
+                server
+                    .stellar_mpp_charge_commit(Parameters(MppCommitArgs {
+                        authorization_id: UNKNOWN_ID.to_owned(),
+                        nonce: "invalid".to_owned(),
+                        expires_at_unix_ms: 0,
+                    }))
+                    .await
+                    .expect("business error"),
+                server
+                    .stellar_mpp_record_receipt(Parameters(MppReceiptArgs {
+                        authorization_id: UNKNOWN_ID.to_owned(),
+                        receipt: ReceiptInput::Mcp {
+                            receipt: serde_json::Value::Null,
+                        },
+                    }))
+                    .await
+                    .expect("business error"),
+                server
+                    .stellar_mpp_reconcile_transaction(Parameters(MppReconcileArgs {
+                        authorization_id: UNKNOWN_ID.to_owned(),
+                        transaction_hash: "invalid".to_owned(),
+                    }))
+                    .await
+                    .expect("business error"),
+            ];
+            let status = server
                 .stellar_mpp_authorization_status(Parameters(MppStatusArgs {
-                    authorization_id: "mpp_00000000000000000000000000000000".to_owned(),
+                    authorization_id: UNKNOWN_ID.to_owned(),
                 }))
                 .await
-                .expect("business error"),
-        ];
-        for result in results {
-            let (code, message, _text) = crate::tools::common::assert_business_envelope(&result);
-            assert_eq!(code, "mpp.network_forbidden");
-            assert!(!message.contains("keyring") && !message.contains("state"));
+                .expect("business error");
+            for (result, expected) in results
+                .iter()
+                .map(|result| (result, write_code))
+                .chain([(&status, status_code)])
+            {
+                let (code, message, _) = crate::tools::common::assert_business_envelope(result);
+                assert_eq!(code, expected);
+                assert!(!message.contains("keyring") && !message.contains("state"));
+            }
         }
     }
 

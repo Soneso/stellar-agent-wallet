@@ -1,0 +1,2 @@
+- MPP commit rejects a non-testnet passphrase before reading approvals, claiming state, booking budget or calling audit callbacks. CLI charge authorization and the four MCP write tools refuse mainnet and protected testnet at entry.
+- Every MPP commit rechecks required approval, including the displayed request and simulated fee. The claim checks the nonce, fingerprint, artifact hash and remaining lifetime under the state lock. A failed claim leaves no intermediate ready state.

@@ -271,8 +271,7 @@ impl Sep45Client {
 
     /// Returns the network passphrase this client was constructed with.
     ///
-    /// The signing functions read it for their mainnet refusal and for the
-    /// network id of the authorization preimage.
+    /// Signing uses it for the network ID of the authorization preimage.
     #[must_use]
     pub(super) fn network_passphrase(&self) -> &str {
         &self.network_passphrase
@@ -287,15 +286,15 @@ impl Sep45Client {
     ///
     /// **NOT for production use.** Only available under `#[cfg(any(test, feature = "test-helpers"))]`.
     ///
-    /// Any passphrase is accepted, the mainnet one included, so tests reach
-    /// the signing functions' own mainnet refusal.
-    ///
     /// # Errors
     ///
+    /// - [`Sep45Error::MainnetSigningForbidden`] for the mainnet passphrase.
     /// - [`Sep45Error::HttpError`] if the underlying `reqwest::Client` cannot
     ///   be constructed (extremely rare; indicates system-level TLS init failure).
     #[cfg(any(test, feature = "test-helpers"))]
     pub fn new_for_unit_test(network_passphrase: impl Into<String>) -> Result<Self, Sep45Error> {
+        let network_passphrase = network_passphrase.into();
+        refuse_mainnet(&network_passphrase)?;
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT)
@@ -306,7 +305,7 @@ impl Sep45Client {
             })?;
         Ok(Self {
             http,
-            network_passphrase: network_passphrase.into(),
+            network_passphrase,
         })
     }
 
@@ -664,7 +663,7 @@ fn system_time_unix_secs() -> Result<u64, Sep45Error> {
 /// # Errors
 ///
 /// [`Sep45Error::MainnetSigningForbidden`] for the mainnet passphrase.
-pub(crate) fn refuse_mainnet(network_passphrase: &str) -> Result<(), Sep45Error> {
+fn refuse_mainnet(network_passphrase: &str) -> Result<(), Sep45Error> {
     if network_passphrase == MAINNET_PASSPHRASE {
         return Err(Sep45Error::MainnetSigningForbidden {
             detail: MAINNET_SIGNING_REFUSAL_DETAIL.to_owned(),
@@ -1645,16 +1644,20 @@ mod tests {
 
     #[test]
     fn new_refuses_the_mainnet_passphrase() {
-        let result = Sep45Client::new("Public Global Stellar Network ; September 2015");
-        assert!(
-            matches!(
-                &result,
-                Err(Sep45Error::MainnetSigningForbidden { detail })
-                    if detail.contains("network.mainnet_write_forbidden")
-            ),
-            "got: {:?}",
-            result.err()
-        );
+        for result in [
+            Sep45Client::new(MAINNET_PASSPHRASE),
+            Sep45Client::new_for_unit_test(MAINNET_PASSPHRASE),
+        ] {
+            assert!(
+                matches!(
+                    &result,
+                    Err(Sep45Error::MainnetSigningForbidden { detail })
+                        if detail.contains("network.mainnet_write_forbidden")
+                ),
+                "got: {:?}",
+                result.err()
+            );
+        }
     }
 
     #[test]

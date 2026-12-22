@@ -1056,7 +1056,13 @@ async fn muxed_sep29_exception() {
     assert!(read_keys(&rpc).await.contains(&data_key));
     let mut with_memo = pay_args(&g(key));
     with_memo.memo_id = Some(7);
-    prepare(&server, &with_memo).await;
+    let data = prepare(&server, &with_memo).await;
+    let mut commit = commit_args(&with_memo, &data);
+    commit.memo_text = Some("".try_into().unwrap());
+    assert_eq!(
+        refusal_code(server.call_stellar_pay_commit(commit).await),
+        "validation.memo_required"
+    );
 }
 
 /// The prepare preview and the pending approval carry the

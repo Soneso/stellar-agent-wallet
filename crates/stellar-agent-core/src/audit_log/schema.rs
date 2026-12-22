@@ -3659,28 +3659,25 @@ pub enum EventKind {
     /// return a payment signature to the caller.
     ///
     /// Paired with that row by the outer `request_id`. The signed authorization
-    /// reached, or may have reached, the configured RPC in the re-simulation at
-    /// the `resimulation`, `encoding`, `payload_release`, and `terminal_approval`
-    /// stages, and at `response_processing` when the RPC answered. It never left
-    /// the wallet at `anchor_unavailable`, nor at `response_processing` when the
-    /// mainnet payment intent could not be consumed. `failure_stage` is one of a
-    /// closed set:
+    /// may have reached the configured RPC unless the failure preceded signed
+    /// re-simulation. The following values of `failure_stage` identify the point
+    /// of failure.
     ///
     /// - `anchor_unavailable`: the tip anchor could not be written after the
     ///   authorized row, so the signed authorization never left the wallet. The
     ///   spend admitted before the transmit gate stays admitted.
     /// - `resimulation`: the signed re-simulation request failed in transport,
     ///   or the RPC answered it with an error or with no resource data.
-    /// - `response_processing`: the RPC answered, and the payload could not be
-    ///   built from the answer; or, on mainnet, the payment intent could not be
-    ///   consumed after the transmit gate, before the signed re-simulation
-    ///   request was sent.
+    /// - `response_processing`: the wallet could not build the payload from the
+    ///   RPC response. This stage also covers failures to consume the intent or
+    ///   record exposure after the gate, before the signed request leaves the wallet.
     /// - `encoding`: the payload was built, and it could not be encoded as the
     ///   `PAYMENT-SIGNATURE` header value.
-    /// - `payload_release`: the payload was built under a mainnet authorization,
-    ///   and the release consumption of its child authorization was refused.
+    /// - `payload_release`: the send-by check or child authorization consumption failed.
     /// - `terminal_approval`: the child authorization was consumed, and the
-    ///   mainnet pending approval could not be tombstoned.
+    ///   pending approval could not be tombstoned.
+    /// - `release_record`: the wallet could not confirm the release write.
+    ///   The authorization, any approval and the debit stay spent.
     ///
     /// This variant intentionally has NO field named `request_id` or `tool`
     /// (the outer [`AuditEntry`](super::entry::AuditEntry) owns those). A binary

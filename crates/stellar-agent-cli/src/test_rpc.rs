@@ -75,7 +75,6 @@ pub(crate) mod bounds {
 
     pub fn build_profile(
         mut profile: stellar_agent_core::profile::Profile,
-        pay_destination: Option<&str>,
     ) -> stellar_agent_core::profile::Profile {
         use stellar_agent_core::approval::mainnet_fixtures::policy_body_for;
         use stellar_agent_core::profile::schema::PolicyEngineKind;
@@ -87,27 +86,12 @@ pub(crate) mod bounds {
             .unwrap();
         policy["protections"] = policy.remove("mainnet").unwrap();
         policy["protections"]["chain"] = toml_edit::value("stellar:testnet");
-        let tool = if pay_destination.is_some() {
-            "stellar_pay"
-        } else {
-            "stellar_claim"
-        };
         let rules = policy["rules"].as_array_of_tables_mut().unwrap();
-        rules.retain(|rule| rule["match"]["tool"].as_str() == Some(tool));
+        rules.retain(|rule| rule["match"]["tool"].as_str() == Some("stellar_claim"));
         let rule = rules.get_mut(0).unwrap();
         rule["match"]["chain"] = toml_edit::value("stellar:testnet");
         rule["decision"] = toml_edit::value("allow");
         rule.remove("ttl_secs");
-        if let Some(destination) = pay_destination {
-            for criterion in rule["criteria"].as_array_mut().unwrap().iter_mut() {
-                let criterion = criterion.as_inline_table_mut().unwrap();
-                if let Some(list) = criterion.get_mut("allowlist") {
-                    *list.as_array_mut().unwrap().get_mut(0).unwrap() = destination.into();
-                } else if let Some(cap) = criterion.get_mut("max_stroops") {
-                    *cap = "20000000".into();
-                }
-            }
-        }
         super::install_signed_policy(&profile, "bounds", &policy.to_string());
         profile
     }

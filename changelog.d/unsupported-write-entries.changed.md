@@ -1,0 +1,4 @@
+- Smart-account writes and `accounts deploy-c` report `network.mainnet_write_forbidden` before network or RPC flag errors on mainnet. The exit code stays 1.
+- `init_pool` returns `PoolError::Wallet` for a mainnet passphrase or recognized mainnet URL, including when the pool size is invalid.
+- While another `pool init` holds the lock, `pool init` on a halted, mainnet or protected testnet profile reports `profile.halted`, `network.mainnet_write_forbidden` or `profile.protected_writes_unavailable`. Previously, it reported `submission.record_unavailable`.
+- A smart-account bundle with a mainnet passphrase or a recognized mainnet URL writes no denied audit row, because the refusal comes before the policy evaluation.

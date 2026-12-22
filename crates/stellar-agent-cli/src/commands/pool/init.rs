@@ -55,8 +55,8 @@ use zeroize::Zeroizing;
 
 use super::pool_err_to_wallet_err;
 use crate::commands::submission_record::{SubmitRecord, build_recorder};
-use crate::common::network::{check_endpoint_identity, mainnet_write_refusal};
-use crate::common::profile_access::{ensure_cli_write_admitted, load_profile_reconciled};
+use crate::common::network::check_endpoint_identity;
+use crate::common::profile_access::{ensure_cli_write_supported, load_profile_reconciled};
 use crate::common::{render::render_json, resolve_profile_name};
 
 /// Default deadline for the endpoint check and for confirming the creation
@@ -381,20 +381,17 @@ where
         return Err(pool_err_to_wallet_err(&PoolError::SizeOutOfRange));
     }
     let resolved = resolve_profile_name(args.profile.as_deref());
-    // Validate the name and existing profile before constructing the sidecar path.
-    load_profile_reconciled(&resolved).map_err(|error| error.to_wallet_error())?;
+    let load_supported = || -> Result<Profile, WalletError> {
+        let profile =
+            load_profile_reconciled(&resolved).map_err(|error| error.to_wallet_error())?;
+        ensure_cli_write_supported(&profile, &resolved.name)?;
+        Ok(profile)
+    };
+    // Refuse before creating the sidecar, then recheck in case the profile changed.
+    load_supported()?;
     let _lock = lifecycle_lock(&resolved.name)?;
-    let profile = load_profile_reconciled(&resolved).map_err(|error| error.to_wallet_error())?;
-    // Halt check: ahead of the fresh and the resume branch, the keyring store,
-    // the seed, the signer and any RPC request.
-    ensure_cli_write_admitted(&profile, &resolved.name)?;
+    let profile = load_supported()?;
     let context = NetworkContext::from_profile(&profile);
-    // Structural mainnet refusal: ahead of the pending-initialization branch,
-    // the keyring store, the seed, the signer, and any RPC request, on both the
-    // fresh and the resume path.
-    if let Some(error) = mainnet_write_refusal(context.chain_id) {
-        return Err(error);
-    }
     let name = &resolved.name;
     if profile.pool_initialization.is_some() && !args.resume {
         return Err(unavailable(format!(
@@ -1282,12 +1279,17 @@ mod tests {
     #[serial]
     async fn fresh_pool_init_refuses_mainnet_before_keyring_and_any_connection() {
         let counter = stellar_agent_test_support::ConnectionCounter::start().unwrap();
-        let _fixture = mainnet_pool_fixture(&counter.https_uri(), None);
+        let (dir, _home, _env) = mainnet_pool_fixture(&counter.https_uri(), None);
         let code = run_with_dependencies(&pool_init_args(Some(1), false), || {
             panic!("a mainnet pool init must not initialise the keyring")
         })
         .await;
         assert_eq!(code, 1, "a mainnet pool init must exit with code 1");
+        assert!(
+            !dir.path()
+                .join("profiles/pool-mainnet.pool-init.lock")
+                .exists()
+        );
         assert_eq!(
             counter.accepted().unwrap(),
             0,
@@ -1433,6 +1435,21 @@ mod tests {
             !production.contains("loader::save("),
             "pool init must not persist via loader::save: re-saving a loaded \
              profile writes the env-merged view into the profile TOML"
+        );
+    }
+
+    #[test]
+    fn pool_init_rechecks_and_uses_the_profile_under_lock() {
+        stellar_agent_test_support::source_order::assert_calls_in_order(
+            "init.rs",
+            include_str!("init.rs"),
+            "async fn execute<",
+            &[
+                "load_supported()?",
+                "lifecycle_lock(",
+                "let profile = load_supported()?",
+                "NetworkContext::from_profile(&profile)",
+            ],
         );
     }
 

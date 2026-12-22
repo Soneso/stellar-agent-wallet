@@ -42,7 +42,6 @@ use crate::deployment::pipeline::{
     DeployLogSink, SingletonDeployInput, SingletonDeploySpec, run_singleton_deploy,
 };
 use crate::signers::policy_identification::{THRESHOLD_POLICY_WASM, THRESHOLD_POLICY_WASM_HASHES};
-use crate::submit::refuse_mainnet_sa;
 use crate::weighted_threshold_policy::{
     WEIGHTED_THRESHOLD_POLICY_WASM, WEIGHTED_THRESHOLD_POLICY_WASM_SHA256,
 };
@@ -165,8 +164,6 @@ pub async fn deploy_policy(
     args: PolicyDeployArgs,
     audit_writer: Option<&mut AuditWriter>,
 ) -> Result<PolicyDeployResult, SaError> {
-    refuse_mainnet_sa(&args.network_passphrase, &args.rpc_url)?;
-
     match args.kind {
         PolicyDeployKind::SpendingLimit => {
             let inner = SpendingLimitPolicyDeployArgs {

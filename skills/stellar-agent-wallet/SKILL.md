@@ -157,9 +157,8 @@ The six `stellar_sep43_*` tools use this same standard envelope.
 The SEP-43 raw protocol payload, such as `{ address }`, appears inside `data`
 on success. Failures use `{ ok: false, error: { code, message } }` with dotted
 `sep43.*` codes, including `sep43.invalid_xdr` and `sep43.invalid_network_passphrase`.
-Wallet entry guards report structural mainnet signing refusal with
-`network.mainnet_write_forbidden`. The transaction and auth-entry tools refuse
-a protected testnet profile with `profile.protected_writes_unavailable`. An RPC
+All four SEP-43 signing tools refuse mainnet at entry with
+`network.mainnet_write_forbidden` and protected testnet with `profile.protected_writes_unavailable`. An RPC
 credential failure keeps its own code, such as `auth.keyring_not_found` for a
 missing entry. Do
 not expect the raw SEP-43 `{ code, message }` numeric-code object at the top
@@ -459,8 +458,9 @@ commit actions. See `references/toolsets-feature.md`.
 - In builds without `mainnet-write`, the four classic prepare tools also refuse
   a mainnet profile at entry with `network.mainnet_write_forbidden`, before
   endpoint requests, key access, or state writes.
-- Every MPP tool refuses `stellar:mainnet` at handler entry with
-  `mpp.network_forbidden`. Branch on all three codes,
+- The four MPP write tools refuse mainnet with `network.mainnet_write_forbidden`
+  and protected testnet with `profile.protected_writes_unavailable`.
+  `stellar_mpp_authorization_status` refuses mainnet with `mpp.network_forbidden`. Branch on all three codes,
   `network.mainnet_write_forbidden`, `policy.engine_required`, and
   `mpp.network_forbidden`, when handling a mainnet refusal.
 - Raw argument values are never written to the audit log, only key names.

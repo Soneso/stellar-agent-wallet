@@ -138,7 +138,12 @@ fn run_cli(home: &Path, args: &[&str], stdin: Option<&[u8]>) -> Run {
             stellar_agent_headless_keyring::BACKEND_ENV_VAR,
             "headless-env",
         )
-        .env(stellar_agent_headless_keyring::ENV_KEY_VAR, HEADLESS_KEY)
+        .env(stellar_agent_headless_keyring::ENV_KEY_VAR, HEADLESS_KEY);
+    run_with_input(command, stdin)
+}
+
+fn run_with_input(mut command: std::process::Command, stdin: Option<&[u8]>) -> Run {
+    command
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -252,27 +257,38 @@ fn status_args_for(authorization_id: &str) -> Vec<&str> {
     ]
 }
 
+pub(super) fn fresh_args(profile: &str) -> [&str; 6] {
+    [
+        "mpp",
+        "charge",
+        "authorize",
+        "--profile",
+        profile,
+        "--input-stdin",
+    ]
+}
+
 /// `charge authorize --approval-id` reaches the store before it reads any
 /// input, so this argv exercises the resume path's own store open.
-fn resume_args() -> Vec<&'static str> {
+pub(super) fn resume_args(profile: &str) -> Vec<&str> {
     vec![
         "mpp",
         "charge",
         "authorize",
         "--profile",
-        PROFILE,
+        profile,
         "--approval-id",
         UNKNOWN_APPROVAL_ID,
     ]
 }
 
-fn receipt_args() -> Vec<&'static str> {
+fn receipt_args(profile: &str) -> Vec<&str> {
     vec![
         "mpp",
         "receipt",
         "record",
         "--profile",
-        PROFILE,
+        profile,
         "--authorization-id",
         UNKNOWN_ID,
         "--transport",
@@ -281,15 +297,55 @@ fn receipt_args() -> Vec<&'static str> {
     ]
 }
 
-fn prune_args() -> Vec<&'static str> {
+fn prune_args(profile: &str) -> Vec<&str> {
     vec![
         "mpp",
         "state",
         "prune",
         "--profile",
-        PROFILE,
+        profile,
         "--reason-stdin",
     ]
+}
+
+fn reconcile_args(profile: &str) -> Vec<&str> {
+    vec![
+        "mpp",
+        "settlement",
+        "reconcile",
+        "--profile",
+        profile,
+        "--authorization-id",
+        UNKNOWN_ID,
+        "--reference-stdin",
+    ]
+}
+
+pub(super) fn assert_recovery_available(
+    profile: &str,
+    command: impl Fn(&[&str]) -> std::process::Command,
+) {
+    for (args, input) in [
+        (receipt_args(profile), RECEIPT_JSON.as_bytes()),
+        (reconcile_args(profile), &[b'a'; 64]),
+    ] {
+        let run = run_with_input(command(&args), Some(input));
+        assert_eq!(run.code_field(), NOT_FOUND_CODE, "{args:?}: {}", run.stdout);
+    }
+    let prune = run_with_input(command(&prune_args(profile)), Some(REASON));
+    assert_eq!(prune.code, 0, "{} {}", prune.stdout, prune.stderr);
+    let reset = run_with_input(
+        command(&[
+            "profile",
+            "reset-mpp-state",
+            profile,
+            "--reason",
+            "recovery",
+            "--acknowledge",
+        ]),
+        None,
+    );
+    assert_eq!(reset.code, 0, "{} {}", reset.stdout, reset.stderr);
 }
 
 /// Contents of the profile's audit log, or an empty string if no row was ever
@@ -323,16 +379,7 @@ fn the_pinned_codes_are_the_library_wire_codes() {
 #[serial]
 fn a_reconcile_reference_is_bounded_at_128_bytes() {
     let home = fresh_home();
-    let args = [
-        "mpp",
-        "settlement",
-        "reconcile",
-        "--profile",
-        PROFILE,
-        "--authorization-id",
-        UNKNOWN_ID,
-        "--reference-stdin",
-    ];
+    let args = reconcile_args(PROFILE);
     for (length, expected) in [
         (128, NOT_FOUND_CODE),
         (129, stellar_agent_mpp::MppErrorCode::InputTooLarge.as_str()),
@@ -380,7 +427,7 @@ fn a_profile_with_no_mpp_state_reports_not_found_and_prunes_nothing() {
 
     // The resume path takes an approval identifier rather than an
     // authorization one and reaches the store before it reads any input.
-    let resume = run_cli(home.path(), &resume_args(), None);
+    let resume = run_cli(home.path(), &resume_args(PROFILE), None);
     assert_eq!(
         resume.code_field(),
         NOT_FOUND_CODE,
@@ -390,7 +437,11 @@ fn a_profile_with_no_mpp_state_reports_not_found_and_prunes_nothing() {
         resume.stderr
     );
 
-    let receipt = run_cli(home.path(), &receipt_args(), Some(RECEIPT_JSON.as_bytes()));
+    let receipt = run_cli(
+        home.path(),
+        &receipt_args(PROFILE),
+        Some(RECEIPT_JSON.as_bytes()),
+    );
     assert_eq!(
         receipt.code_field(),
         NOT_FOUND_CODE,
@@ -410,7 +461,7 @@ fn a_profile_with_no_mpp_state_reports_not_found_and_prunes_nothing() {
         malformed.stdout
     );
 
-    let prune = run_cli(home.path(), &prune_args(), Some(REASON));
+    let prune = run_cli(home.path(), &prune_args(PROFILE), Some(REASON));
     assert_eq!(
         prune.code, 0,
         "`state prune` must succeed on a profile with nothing to prune; stdout={} stderr={}",
@@ -482,7 +533,7 @@ fn a_state_file_without_its_key_refuses_on_every_read_verb() {
         status.stderr
     );
 
-    let prune = run_cli(home.path(), &prune_args(), Some(REASON));
+    let prune = run_cli(home.path(), &prune_args(PROFILE), Some(REASON));
     assert_eq!(
         prune.code_field(),
         STATE_UNAVAILABLE_CODE,
@@ -524,7 +575,11 @@ fn an_unknown_id_on_a_minted_empty_store_reports_not_found() {
     // `load`. It answered the state code here while the first-run path answered
     // "not found", which made one user error read two ways depending on store
     // state the caller cannot see — and told the caller which state that was.
-    let receipt = run_cli(home.path(), &receipt_args(), Some(RECEIPT_JSON.as_bytes()));
+    let receipt = run_cli(
+        home.path(),
+        &receipt_args(PROFILE),
+        Some(RECEIPT_JSON.as_bytes()),
+    );
     assert_eq!(
         receipt.code_field(),
         NOT_FOUND_CODE,
@@ -549,7 +604,7 @@ fn an_unknown_id_on_a_minted_empty_store_reports_not_found() {
         malformed.stdout
     );
 
-    let prune = run_cli(home.path(), &prune_args(), Some(REASON));
+    let prune = run_cli(home.path(), &prune_args(PROFILE), Some(REASON));
     assert_eq!(
         prune.code, 0,
         "`state prune` must succeed against a minted store; stdout={} stderr={}",
@@ -603,7 +658,7 @@ fn reset_verbs_refuse_blank_reasons_without_changes() {
     let home = fresh_home();
     mint_audit_key(home.path());
     mint_mpp_state_key(home.path());
-    let seeded = run_cli(home.path(), &prune_args(), Some(REASON));
+    let seeded = run_cli(home.path(), &prune_args(PROFILE), Some(REASON));
     assert_eq!(seeded.code, 0, "{} {}", seeded.stdout, seeded.stderr);
     let seeded = run_cli(
         home.path(),

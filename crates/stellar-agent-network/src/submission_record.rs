@@ -9768,7 +9768,7 @@ mod tests {
             let signer = CountingSigner::new(fixtures::SIGNER_SEED);
             let (capture, _subscriber) =
                 stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent"));
-            let failure = crate::submission_flow::sign_and_submit_authorized(
+            let request: crate::submission_flow::AuthorizedSubmissionRequest<'_, '_> =
                 crate::submission_flow::AuthorizedSubmissionRequest {
                     context,
                     client: &crate::StellarRpcClient::new(&server.uri()).unwrap(),
@@ -9780,12 +9780,13 @@ mod tests {
                     signer_kind: crate::SubmissionSignerKind::Keyring,
                     recorder: &crate::submission_flow::StageMarkedRecorder::new(recorder),
                     reconcile_with: "tx status",
-                },
-                authorization,
-                |_| crate::mainnet::resolve::InvalidationStage::SignRefused,
-            )
-            .await
-            .unwrap_err();
+                };
+            let failure =
+                crate::submission_flow::sign_and_submit_authorized(request, authorization, |_| {
+                    crate::mainnet::resolve::InvalidationStage::SignRefused
+                })
+                .await
+                .unwrap_err();
             assert!(!failure.signed);
             assert_eq!(signer.key_accesses(), 0);
             assert!(server.received_requests().await.unwrap().is_empty());

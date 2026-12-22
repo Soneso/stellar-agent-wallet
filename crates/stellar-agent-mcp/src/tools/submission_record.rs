@@ -20,7 +20,10 @@ use stellar_agent_network::submission_flow::{
     self, PreparedRecorder, RecorderInputs, UnresolvedSubmission, assemble_recorder,
     checked_sizing, open_receipts,
 };
-use stellar_agent_network::{ApprovalTombstone, SequenceFloorHook, WalletSubmissionRecorder};
+use stellar_agent_network::{
+    ApprovalTombstone, CheckedChain, CheckedWriteContext, RecorderSubmitGrant, SequenceFloorHook,
+    SubmitGrant, WalletSubmissionRecorder,
+};
 
 use super::common::profile_bound_descriptor;
 
@@ -218,15 +221,33 @@ fn sign_failure_stage(
     }
 }
 
+impl crate::server::WalletServer {
+    /// Refuse a missing enrollment before spending the protocol nonce.
+    /// Submission rechecks after the replay wait and late endpoint probe
+    /// so a revocation during either wait still blocks signing.
+    pub(super) fn nonce_execution<'a>(
+        &self,
+        guard: Option<&crate::server::ClassicWriteGuard<'a>>,
+    ) -> Result<Option<crate::server::MainnetWriteGuard<'a>>, CallToolResult> {
+        guard
+            .map(|guard| {
+                self.mainnet_enrolled_signer(guard)
+                    .map_err(|error| submission_error_result(&error, ""))?;
+                guard.execution()
+            })
+            .transpose()
+    }
+}
+
 /// Signs and submits the approved bytes under the same client and consumer.
 ///
-/// Under a mainnet guard with an operation record, the record's next attempt is
+/// Under a guard with an operation record, the record's next attempt is
 /// committed as `Sending` after the mint and before the signature; a canonical
 /// record's attempt commits in the same write as its mint. Every refusal
 /// before any send ends it as `NotSent`.
 ///
 /// A toolset `restriction` holds its grant lease through the outcome report.
-/// Under a mainnet guard it moves into the resolved authorization, and the
+/// Under a guard it moves into the resolved authorization, and the
 /// submit workflow drops it after the awaited outcome report. Without a guard
 /// this function holds it through the signing and the awaited submission and
 /// drops it after the submission returns. Either way, the approval
@@ -235,9 +256,9 @@ fn sign_failure_stage(
     clippy::too_many_arguments,
     reason = "one call owns the signing and submission lifecycle"
 )]
-pub(super) async fn sign_and_submit_classic(
+pub(super) async fn sign_and_submit_classic<C: CheckedChain>(
     server: &crate::server::WalletServer,
-    guard: Option<&crate::server::MainnetWriteGuard<'_>>,
+    guard: Option<&crate::server::MainnetWriteGuard<'_, CheckedWriteContext<C>>>,
     authority: Option<&stellar_agent_network::mainnet::authority::MainnetAuthority<'_>>,
     audit: Option<stellar_agent_network::mainnet::audit_readiness::AuditReadiness>,
     consumer: stellar_agent_network::mainnet::MainnetConsumer,
@@ -249,7 +270,10 @@ pub(super) async fn sign_and_submit_classic(
     floor: Option<&dyn SequenceFloorHook>,
     operation: Option<&stellar_agent_network::policy_state::OperationHandle>,
     restriction: Option<stellar_agent_network::mainnet::restriction::ToolsetRestriction>,
-) -> Result<stellar_agent_network::submit::SubmissionResult, CallToolResult> {
+) -> Result<stellar_agent_network::submit::SubmissionResult, CallToolResult>
+where
+    RecorderSubmitGrant: From<SubmitGrant<C>>,
+{
     use stellar_agent_network::{
         mainnet::authority::MainnetAuthority,
         signing::envelope_signing::attach_signature,
@@ -277,7 +301,7 @@ pub(super) async fn sign_and_submit_classic(
         // submit path checks the client against the grant's signed oracle
         // scope again before any oracle request.
         let oracle = guard
-            .context
+            .context()
             .oracle_client(guard.enablement)
             .map_err(render)?;
         // Mandatory late primary readiness check before resolver/mint: any
@@ -297,7 +321,7 @@ pub(super) async fn sign_and_submit_classic(
         .map_err(render)?;
         let store = server.window_store.clone();
         // The recorder follows the checked context that mints the authorization.
-        let profile = guard.context.profile();
+        let profile = guard.context().profile();
         let timeout = profile.submit_timeout();
         let unrecorded = |detail| {
             render(WalletError::Submission(
@@ -349,7 +373,7 @@ pub(super) async fn sign_and_submit_classic(
             deferred_approval: restricted,
         };
         let request = stellar_agent_network::mainnet::resolve::TxSignRequest {
-            context: guard.context,
+            context: guard.context(),
             consumer,
             unsigned_envelope_xdr: envelope,
             client,
@@ -403,7 +427,7 @@ pub(super) async fn sign_and_submit_classic(
             {
                 let _ = stellar_agent_network::mainnet::resolve::invalidate_unconsumed(
                     &store,
-                    guard.context,
+                    guard.context(),
                     authorization.id(),
                     stellar_agent_network::mainnet::resolve::InvalidationStage::SignRefused,
                 );
@@ -423,7 +447,7 @@ pub(super) async fn sign_and_submit_classic(
         let recorder = prepared.bind_authorized(&authorization, observation);
         let result = submission_flow::sign_and_submit_authorized(
             submission_flow::AuthorizedSubmissionRequest {
-                context: guard.context,
+                context: guard.context(),
                 client,
                 oracle: oracle.as_ref(),
                 consumer,
@@ -1364,7 +1388,7 @@ mod tests {
                 .server
                 .mainnet_write_admission(MainnetConsumer::McpPay)
                 .unwrap();
-            let client = guard.context.primary_client().unwrap();
+            let client = guard.context().primary_client().unwrap();
             let profile = f.server.security_profile();
             let readiness = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
                 profile, "operator",
@@ -1531,7 +1555,7 @@ mod tests {
         let readiness =
             stellar_agent_network::mainnet::audit_readiness::audit_readiness(profile, "operator")
                 .unwrap();
-        let client = guard.context.primary_client().unwrap();
+        let client = guard.context().primary_client().unwrap();
         let writer = Arc::clone(readiness.writer());
         let record = CommitRecord {
             profile,
@@ -1595,6 +1619,137 @@ mod tests {
             )]
         );
         assert_eq!(f.seed_reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// Protected testnet runs the guarded body in both builds: the write is
+    /// signed under a testnet authorization and sent once.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn protected_testnet_signs_and_submits_under_its_guard() {
+        use crate::server::{WalletServer, WriteContext};
+        use crate::tools::common::tests::classic_floor_fixture::{ACCOUNT_SEQUENCE, FloorRpc};
+        use stellar_agent_core::approval::mainnet_fixtures::{
+            ALLOWED_DESTINATION, ENDPOINT_HOST, MainnetConsentFixture, ORACLE_HOST,
+        };
+        use stellar_agent_core::mainnet::decision::{AuthorityScope, MainnetDecision};
+        use stellar_agent_core::profile::{caip2::Caip2, name::ProfileNameSource};
+        use stellar_agent_network::mainnet::{MainnetConsumer, authority::MainnetAuthority};
+        const NAME: &str = "mcp-testnet-write";
+        const SEED: [u8; 32] = [8; 32];
+        let now_ms = stellar_agent_network::clock::now_ms().unwrap();
+        let recipient = stellar_agent_test_support::SignedTestEnvelope::builder(SEED).build();
+        let envelope = stellar_agent_test_support::SignedTestEnvelope::builder(SEED)
+            .unsigned()
+            .sequence(ACCOUNT_SEQUENCE + 1)
+            .amount_stroops(17)
+            .muxed_destination_id(7)
+            .time_bounds(0, now_ms / 1000 + 120)
+            .build();
+        let fixture = MainnetConsentFixture::with_chain_profile(NAME, Caip2::Testnet, |profile| {
+            profile.mcp_signer_default.account = envelope.source().to_owned();
+            // No oracle witness is due below the threshold for a destination
+            // that names its recipient.
+            profile.cross_check_threshold_stroops = 1_000;
+        });
+        fixture.write_signed(
+            &fixture
+                .policy_body(
+                    2,
+                    &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
+                )
+                .replace(ALLOWED_DESTINATION, recipient.destination())
+                .replace("\"stellar_pay\"", "\"stellar_pay_commit\"")
+                .replace("\"require_approval\"", "\"allow\"")
+                .replace("ttl_secs = 3600", ""),
+        );
+        fixture.enroll_agent(SEED);
+        for key in [
+            &fixture.profile().audit_log_hash_chain_key_id,
+            &fixture.profile().mcp_nonce_key_alias,
+        ] {
+            stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account)
+                .unwrap();
+        }
+        let rpc = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(FloorRpc::healthy(envelope.source(), vec![]))
+            .mount(&rpc)
+            .await;
+        let server = WalletServer::new_with_selection_and_routes_for_test(
+            fixture.profile().clone(),
+            ProfileNameSource::Flag,
+            &fixture.home().join("profiles"),
+            &[(ENDPOINT_HOST, &rpc.uri()), (ORACLE_HOST, &rpc.uri())],
+        )
+        .unwrap();
+        let guard = server
+            .write_evidence()
+            .unwrap()
+            .for_chain(|context| match context {
+                WriteContext::Testnet(context) => Some(context),
+                WriteContext::Mainnet(_) => None,
+            })
+            .expect("a testnet context");
+        let context = guard.context();
+        let decision = MainnetDecision::for_test(
+            stellar_agent_core::policy::Decision::Allow,
+            None,
+            guard.policy.digest(),
+            guard.policy.sequence(),
+            0,
+            NAME,
+            Caip2::Testnet.caip2_str(),
+            now_ms,
+            300_000,
+            AuthorityScope::Classic,
+        );
+        let profile = context.profile();
+        let readiness =
+            stellar_agent_network::mainnet::audit_readiness::audit_readiness(profile, NAME)
+                .unwrap();
+        let writer = Arc::clone(readiness.writer());
+        let (capture, _capture) =
+            stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent"));
+        let submitted = sign_and_submit_classic(
+            &server,
+            Some(&guard),
+            Some(&MainnetAuthority::from_decision(&decision, None).unwrap()),
+            Some(readiness),
+            MainnetConsumer::McpPay,
+            &context.primary_client().unwrap(),
+            envelope.envelope_xdr(),
+            envelope.source(),
+            CommitRecord {
+                profile,
+                profile_name: NAME.to_owned(),
+                tool: "stellar_pay_commit",
+                policy_decision: stellar_agent_core::audit_log::PolicyDecision::Allow,
+                chain_id: Caip2::Testnet.caip2_str().to_owned(),
+                legs: Vec::new(),
+                engine: server.policy_engine.as_ref(),
+                registry: &server.tool_registry,
+                value_class: ValueClass::ReadOnly,
+                audit: writer,
+                nonce_id: None,
+                approval_nonce: None,
+                approval_dir: None,
+                now_ms,
+                provenance: Some(decision.provenance()),
+            },
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_or_else(|refusal| panic!("{refusal:?} {:?}", capture.seen()));
+        assert_eq!(submitted.tx_hash, envelope.tx_hash_hex());
+        assert_eq!(
+            stellar_agent_test_support::rpc_request_count(&rpc, "sendTransaction").await,
+            1
+        );
     }
 
     /// A profile under `dir` whose window key and audit chain key live in the

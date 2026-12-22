@@ -311,8 +311,8 @@ fn leaf_subcommands(home: &Path, words: &[String]) -> std::collections::BTreeSet
         .collect()
 }
 
-/// Every `mpp` subcommand the CLI exposes refuses a mainnet profile with
-/// `mpp.network_forbidden` before it contacts the profile's endpoint.
+/// Every `mpp` subcommand the CLI exposes refuses a mainnet profile
+/// before it contacts the profile's endpoint.
 #[test]
 fn every_mpp_subcommand_refuses_a_mainnet_profile_before_any_connection() {
     use stellar_agent_core::profile::loader::save_new_to_dir;
@@ -336,9 +336,13 @@ fn every_mpp_subcommand_refuses_a_mainnet_profile_before_any_connection() {
         .build();
     save_new_to_dir(PROFILE, &profile, &home.path().join("profiles")).unwrap();
 
-    let forbidden = stellar_agent_mpp::MppErrorCode::NetworkForbidden.as_str();
     let mut failures = Vec::new();
     for (words, extra) in MPP_SUBCOMMANDS {
+        let forbidden = if *words == "charge authorize" {
+            "network.mainnet_write_forbidden"
+        } else {
+            stellar_agent_mpp::MppErrorCode::NetworkForbidden.as_str()
+        };
         let args: Vec<String> = std::iter::once("mpp")
             .chain(words.split(' '))
             .chain(["--profile", PROFILE])

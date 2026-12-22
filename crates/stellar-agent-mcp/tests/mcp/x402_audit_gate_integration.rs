@@ -4182,7 +4182,7 @@ fn x402_chain_id_schema_uses_mainnet() {
         "\n",
         "Validated against the active profile after the payment requirements:\n",
         "invalid requirements answer their own `x402.*` code first. A mismatch\n",
-        "returns a JSON-RPC `ErrorData` from the `dispatch_gate` preamble.",
+        "returns a JSON-RPC `ErrorData` before policy evaluation.",
     );
     for name in [
         "stellar_x402_create_payment",

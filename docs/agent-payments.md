@@ -25,7 +25,12 @@ request and never submits the sponsored transaction itself.
 Mainnet, unsponsored transactions, push payments, smart-account payers,
 automatic transport retries, channel settlement, and toolset routing are not
 implemented. Every MPP entry point rejects a mainnet profile before RPC, state,
-keyring, or signer access.
+keyring, or signer access. CLI `mpp charge authorize` and the four MPP write
+tools return `network.mainnet_write_forbidden`. Other `mpp` commands, the
+status tool and the MPP library return `mpp.network_forbidden`.
+On protected testnet, charge authorization and the four write tools return
+`profile.protected_writes_unavailable`. CLI receipt recording, reconciliation,
+pruning and `profile reset-mpp-state` remain available even while halted.
 
 MPP is separate from the wallet's x402 v2 support. x402 accepts an x402
 `PaymentRequirements` object and returns a `PAYMENT-SIGNATURE`. MPP accepts a
@@ -202,7 +207,8 @@ means key access or accounting may have begun and safe replay cannot be proven.
 In both cases, inspect status and audit records and reconcile any known
 transaction. Never sign again for the same charge.
 
-Stable errors use the `mpp.*` namespace, including `mpp.challenge_invalid`,
+Profile refusals include `network.mainnet_write_forbidden` and
+`profile.protected_writes_unavailable`. MPP errors include `mpp.challenge_invalid`,
 `mpp.challenge_ambiguous`, `mpp.challenge_mismatch`, `mpp.challenge_expired`,
 `mpp.unsupported_method`, `mpp.unsupported_intent`, `mpp.unsupported_mode`,
 `mpp.input_too_large`, `mpp.approval_required`, `mpp.approval_invalid`,
@@ -210,10 +216,14 @@ Stable errors use the `mpp.*` namespace, including `mpp.challenge_invalid`,
 `mpp.authorization_replayed`, `mpp.authorization_indeterminate`,
 `mpp.state_unavailable`, `mpp.simulation_failed`, `mpp.signing_failed`,
 `mpp.credential_too_large`, `mpp.receipt_invalid`, `mpp.receipt_conflict`, and
-`mpp.reconciliation_unavailable`. A charge commit whose pending approval shows
-another transport, authority, or target than the prepared request refuses
-with `approval.entry_inconsistent`, the approval code every approval surface
-uses for such a request, and commits nothing.
+`mpp.reconciliation_unavailable`.
+
+Approval surfaces report `approval.entry_inconsistent` when the displayed
+terms fail the fingerprint check. A charge with an approval nonce requires a
+live, matching attestation at every commit attempt, even if its status is `ready`.
+A missing, expired, rejected or replaced approval returns `mpp.approval_invalid`.
+The same code covers a transport, authority, target or simulated fee that
+differs from the prepared charge.
 
 The verbs that record an audit row before they return (charge commit, record
 receipt, reconcile, prune) answer a problem with the audit log under its own

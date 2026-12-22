@@ -119,6 +119,26 @@ pub(crate) async fn call_direct(
     args: serde_json::Value,
 ) -> CallToolResult {
     let result = match tool {
+        "stellar_sep43_sign_message" => {
+            server
+                .call_stellar_sep43_sign_message(serde_json::from_value(args).unwrap())
+                .await
+        }
+        "stellar_sep53_sign_message" => {
+            server
+                .call_stellar_sep53_sign_message(serde_json::from_value(args).unwrap())
+                .await
+        }
+        "stellar_rule_create" => {
+            server
+                .call_stellar_rule_create(serde_json::from_value(args).unwrap())
+                .await
+        }
+        "stellar_rule_create_commit" => {
+            server
+                .call_stellar_rule_create_commit(serde_json::from_value(args).unwrap())
+                .await
+        }
         "stellar_pay" => {
             server
                 .call_stellar_pay(serde_json::from_value(args).unwrap())
@@ -257,9 +277,11 @@ direct_entry_test!(
 );
 
 async fn direct_entry_cases(only: Option<&str>) {
+    use serde_json::json;
     use std::sync::atomic::Ordering;
     use stellar_agent_core::profile::{ProtectionSetting, halt};
     for (mainnet, protected, marker, downgraded) in [
+        (true, false, false, false),
         (true, false, true, false),
         (false, false, true, false),
         (false, true, true, false),
@@ -311,66 +333,63 @@ async fn direct_entry_cases(only: Option<&str>) {
         let state = entry_state(home.path());
         let clients = stellar_agent_network::client::constructions_on_this_thread();
         let mutations = stellar_agent_test_support::keyring_mock::record_mutations().unwrap();
-        for (tool, args) in startup_write_cases(if mainnet {
-            "stellar:mainnet"
+        let mut cases = if mainnet && !marker {
+            Vec::new()
         } else {
-            "stellar:testnet"
-        }) {
+            startup_write_cases(if mainnet {
+                "stellar:mainnet"
+            } else {
+                "stellar:testnet"
+            })
+        };
+        cases.retain(|(tool, _)| {
+            !matches!(
+                *tool,
+                "stellar_rule_create_commit" | "stellar_sep43_sign_and_submit_transaction"
+            )
+        });
+        if !marker && only.is_none() {
+            let message = json!({"chain_id": "stellar:testnet", "message": "hello"});
+            let proposal = json!({
+                "chain_id": "stellar:testnet", "smart_account": "invalid", "name": "daily", "signers": []
+            });
+            let commit = json!({"chain_id": "stellar:testnet", "approval_nonce": "any-nonce"});
+            cases.extend([
+                ("stellar_sep43_sign_message", message.clone()),
+                ("stellar_sep53_sign_message", message),
+            ]);
+            for (action, args) in [
+                ("stellar_rule_create", proposal),
+                ("stellar_rule_create_commit", commit),
+            ] {
+                cases.push((
+                    "stellar_toolset_invoke",
+                    json!({"toolset": "fixture", "action": action, "args": args}),
+                ));
+                cases.push((action, args));
+            }
+        }
+        for (tool, args) in cases {
             if only.is_some_and(|only| match only.split_once(':') {
                 Some((expected, action)) => tool != expected || args["action"] != action,
                 None => tool != only,
             }) {
                 continue;
             }
-            if matches!(
-                tool,
-                "stellar_rule_create_commit" | "stellar_sep43_sign_and_submit_transaction"
-            ) {
-                continue;
-            }
-            for (repeat, malformed) in [(false, false), (true, false), (false, true)] {
-                let mut args = args.clone();
-                if repeat && tool.starts_with("stellar_x402_") {
-                    args["approval_nonce"] = serde_json::json!("repeat");
-                    args["approval_attestation"] = serde_json::json!("repeat");
-                }
-                if malformed {
-                    let target = if tool == "stellar_toolset_invoke" {
-                        &mut args["args"]
-                    } else {
-                        &mut args
-                    };
-                    for field in [
-                        "chain_id",
-                        "source",
-                        "source_account",
-                        "from",
-                        "destination",
-                        "balance_id",
-                        "asset",
-                        "amount",
-                        "envelope_xdr",
-                        "payment_required",
-                    ] {
-                        if target.get(field).is_some() {
-                            target[field] = serde_json::json!("invalid semantic value");
-                        }
-                    }
-                }
+            for args in entry_arguments(tool, &args) {
                 let result = call_direct(&server, tool, args).await;
                 let (code, message, _) = crate::tools::common::assert_business_envelope(&result);
-                let expected = if mainnet && !stellar_agent_core::build_info::MAINNET_WRITE {
-                    "network.mainnet_write_forbidden"
-                } else if marker {
-                    "profile.halted"
-                } else {
-                    "profile.protected_writes_unavailable"
-                };
-                assert_eq!(
-                    code, expected,
-                    "{tool}, repeat {repeat}, malformed {malformed}"
-                );
-                if expected == "network.mainnet_write_forbidden" {
+                let expected =
+                    if mainnet && (!marker || !stellar_agent_core::build_info::MAINNET_WRITE) {
+                        "network.mainnet_write_forbidden"
+                    } else if marker {
+                        "profile.halted"
+                    } else {
+                        "profile.protected_writes_unavailable"
+                    };
+                assert_eq!(code, expected, "{tool}");
+                if expected == "network.mainnet_write_forbidden" && !tool.starts_with("stellar_sep")
+                {
                     assert_eq!(message, "this mainnet write is structurally refused");
                 }
                 assert_eq!(reads.load(Ordering::SeqCst), 0, "{tool}");
@@ -913,37 +932,6 @@ async fn rule_create_commit_case(allow_all: bool) {
     let server = mainnet_server(&rpc.uri(), allow_all);
     let args = serde_json::from_value(serde_json::json!({
         "chain_id": "stellar:mainnet",
-        "approval_nonce": "any-nonce"
-    }))
-    .unwrap();
-    let result = server.call_stellar_rule_create_commit(args).await;
-    assert_refused_without_requests(&rpc, result).await;
-}
-
-/// A mainnet context over a testnet profile and a testnet `chain_id`
-/// argument refuses with the canonical code. The argument check that follows
-/// the entry refusal keys on the caller's `chain_id` and passes here, so this
-/// case pins the refusal that keys on the context.
-#[tokio::test]
-#[serial_test::serial(keyring)]
-#[serial_test::serial]
-async fn rule_create_commit_refuses_a_mainnet_context_over_a_testnet_argument() {
-    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    let _storage_home =
-        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let rpc = wiremock::MockServer::start().await;
-    stellar_agent_test_support::keyring_mock::install().unwrap();
-    let profile = Profile::builder_testnet_named("refusal", "s", "default", "n", "a")
-        .rpc_url(rpc.uri())
-        .with_noop_engine()
-        .build();
-    let mut server = WalletServer::new(profile).unwrap();
-    server.context = stellar_agent_network::NetworkContext::new(
-        stellar_agent_core::profile::caip2::Caip2::Mainnet,
-        rpc.uri(),
-    );
-    let args = serde_json::from_value(serde_json::json!({
-        "chain_id": "stellar:testnet",
         "approval_nonce": "any-nonce"
     }))
     .unwrap();

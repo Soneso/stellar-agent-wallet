@@ -29,8 +29,7 @@
 //!   `TxSigningPayload::authorized` under an
 //!   [`Authorization<C, Transaction>`](crate::mainnet::authorization::Authorization).
 //!   It hashes under `C::CHAIN.network_passphrase()` and checks the bound
-//!   transaction hash. Public authorized transaction signing
-//!   (`attach_signature_authorized`) remains specialized to mainnet here.
+//!   transaction hash. `attach_signature_authorized` signs it.
 //! - A checked Soroban payload is built by [`SorobanAuthPayload::authorized`],
 //!   which takes an
 //!   [`Authorization<C, SorobanIntent>`](crate::mainnet::authorization::Authorization)

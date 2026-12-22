@@ -47,8 +47,8 @@
 ///   with a different network passphrase than the client is configured for.
 /// - **HTTP client** (`InvalidWebAuthEndpoint`, `SessionAccountMismatch`):
 ///   endpoint URL parsing and session integrity.
-/// - **Mainnet** (`MainnetSigningForbidden`): a client or a signing on
-///   mainnet.
+/// - **Mainnet** (`MainnetSigningForbidden`): client construction with the
+///   mainnet passphrase.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Sep45Error {
@@ -542,7 +542,7 @@ pub enum Sep45Error {
     },
 
     // ── Mainnet ──────────────────────────────────────────────────────────────
-    /// A client or a challenge signing targeted mainnet.
+    /// A client constructor received the mainnet passphrase.
     ///
     /// A signed SEP-45 challenge authenticates the client account to the web
     /// auth server, so it is refused structurally on mainnet before any key
@@ -552,10 +552,8 @@ pub enum Sep45Error {
     ///
     /// # Errors
     ///
-    /// Returned by [`crate::client::Sep45Client::new`],
-    /// [`crate::ephemeral::auth_with_ephemeral_key`] and
-    /// [`crate::ephemeral::sign_authorization_entries`] for the mainnet
-    /// passphrase.
+    /// Returned by [`crate::client::Sep45Client::new`] and the test constructor
+    /// `Sep45Client::new_for_unit_test` for the mainnet passphrase.
     #[error("mainnet signing forbidden: {detail}")]
     MainnetSigningForbidden {
         /// Non-secret description of the refusal, carrying the canonical

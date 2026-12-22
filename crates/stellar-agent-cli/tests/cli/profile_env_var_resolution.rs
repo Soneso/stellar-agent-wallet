@@ -687,7 +687,7 @@ fn the_moved_verbs_let_the_profile_flag_beat_the_environment_variable() {
 /// endpoint contact passes a
 /// [`ConnectionCounter`]'s URL and checks its count: a plaintext HTTP mock
 /// records no request for a TLS attempt.
-fn write_mainnet_profile(home: &Path, name: &str, rpc_url: &str) {
+pub(super) fn write_mainnet_profile(home: &Path, name: &str, rpc_url: &str) {
     let profile = Profile::builder_mainnet_named(name, rpc_url, "s", "a", "n", "a")
         .audit_log_path(home.join("audit").join(format!("{name}.jsonl")))
         .with_noop_engine()

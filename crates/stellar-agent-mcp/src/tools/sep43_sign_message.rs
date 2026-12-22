@@ -104,8 +104,9 @@ impl WalletServer {
         description = "Sign an arbitrary UTF-8 message (SEP-43 signMessage). \
                        Signs the SEP-53 prefixed digest SHA-256('Stellar Signed Message:\\n' + message). \
                        Returns { signedMessage: string (base64), signerAddress: string }. \
-                       Testnet only. A mainnet profile refuses with \
-                       network.mainnet_write_forbidden before signing. \
+                       Standard testnet only. Before signing, mainnet refuses with \
+                       network.mainnet_write_forbidden and protected testnet with \
+                       profile.protected_writes_unavailable. \
                        read_only_hint=false; destructive_hint=false.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
@@ -113,12 +114,10 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<Sep43SignMessageArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // Mainnet structural refusal, before any key access or signing.
-        // This tool returns a signature the caller can use externally; refuse on
-        // a mainnet profile so no mainnet signature is ever produced. Wire code:
-        // network.mainnet_write_forbidden.
-        if self.context.chain_id.is_mainnet() {
-            return Ok(crate::tools::common::mainnet_signing_forbidden_result());
+        if let Some(refusal) =
+            self.unsupported_write_refusal(crate::tools::common::mainnet_signing_forbidden_result)
+        {
+            return Ok(refusal);
         }
 
         let args_value = json!({
@@ -336,41 +335,6 @@ mod tests {
             !text.contains("signedMessage"),
             "no signature must be produced on mainnet; got: {text}"
         );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(keyring)]
-    #[serial_test::serial]
-    async fn sign_message_mainnet_refusal_reads_context() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use crate::tools::common::{assert_business_envelope, mainnet_signing_forbidden_result};
-        stellar_agent_test_support::keyring_mock::install().unwrap();
-        let profile = Profile::builder_testnet_named("context", "s", "a", "n", "a")
-            .with_noop_engine()
-            .build();
-        let mut server = crate::server::WalletServer::new(profile).unwrap();
-        server.context = stellar_agent_network::NetworkContext::new(
-            stellar_agent_core::profile::caip2::Caip2::Mainnet,
-            server.profile.rpc_url.clone(),
-        );
-        let result = server
-            .stellar_sep43_sign_message(rmcp::handler::server::wrapper::Parameters(
-                crate::tools::sep43_sign_message::Sep43SignMessageArgs {
-                    chain_id: "stellar:testnet".to_owned(),
-                    message: "context pin".to_owned(),
-                    network_passphrase: None,
-                    address: None,
-                },
-            ))
-            .await
-            .unwrap();
-        let (code, message, _) = assert_business_envelope(&result);
-        let (expected_code, expected_message, _) =
-            assert_business_envelope(&mainnet_signing_forbidden_result());
-        assert_eq!(code, expected_code);
-        assert_eq!(message, expected_message);
     }
 
     /// A `RequireApproval` policy verdict on `stellar_sep43_sign_message` must

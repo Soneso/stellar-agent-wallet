@@ -85,9 +85,9 @@ action reads, as does commit before consuming its nonce.
 In builds without `mainnet-write`, the four classic prepares, their commits, and
 both x402 payment tools refuse a mainnet profile at entry with
 `network.mainnet_write_forbidden`, before endpoint requests, key access, or
-state writes. Protected testnet writes remain latched with
-`profile.protected_writes_unavailable`.
-On standard testnet and in builds with `mainnet-write`, each classic prepare,
+state writes. Protected testnet writes currently refuse with `profile.protected_writes_unavailable`.
+Behind the write latch, only `stellar_x402_create_payment` uses the retained mainnet payment flow on protected testnet in either build. `stellar_x402_authenticated_payment` still selects its flow by chain.
+On standard testnet and on mainnet with `mainnet-write`, each classic prepare,
 each classic commit (both supplied-envelope and canonical routes), and both x402
 payment tools run the shared operational readiness check (healthy status and
 latest ledger closed within 60 seconds of the host clock) before operating reads,
@@ -267,11 +267,10 @@ invocation refuses first. Without a valid `asset` its code is
 `validation.contract_payment_invalid`. Otherwise it is
 `validation.contract_payment_memo_unsupported` when the envelope carries a
 memo, `validation.contract_payment_unavailable` once proven for `asset`, and
-`validation.contract_payment_invalid` when not proven. On mainnet the commit's
-admission and freshness refusals come first.
-In builds without `mainnet-write`, `stellar_pay` also answers
-`network.mainnet_write_forbidden` at entry on a mainnet profile, before the
-C or W contract refusal.
+`validation.contract_payment_invalid` when not proven. On mainnet both steps check admission
+and freshness before parsing the asset and amount or checking the contract.
+Without `mainnet-write`, both refuse mainnet at entry with
+`network.mainnet_write_forbidden`.
 
 **Annotations:** `readOnlyHint=false`, `destructiveHint=false`.
 
@@ -288,7 +287,13 @@ percentile, an explicit `fee` argument, or the profile's
 
 ## stellar_pay_commit
 
-Commit step: checks the retained transaction, signs via the profile keyring, and submits it. A direct Mainnet canonical commit under `business_id` needs no preparation nonce, expiry or envelope. A canonical toolset continuation rebuilds with a fresh sequence and bounded deadline at the stored prepared fee, keeping the original envelope, nonce and expiry as proof. Exact-envelope commits retain byte equality. Configured mainnet writes require a feature-enabled build and per-action authorization. Before the nonce is burned, the tool establishes which network the RPC endpoint actually serves and refuses a mismatch. The submit layer verifies every signature against that network.
+Commit step: checks the retained transaction, signs via the profile keyring, and submits it. A direct mainnet commit with a stored intent needs no preparation nonce, expiry or envelope. A canonical toolset continuation rebuilds with a fresh sequence and bounded deadline at the stored prepared fee, keeping the original envelope, nonce and expiry as proof. Exact-envelope commits retain byte equality. Configured mainnet writes require a feature-enabled build and per-action authorization. Before the nonce is burned, the tool establishes which network the RPC endpoint actually serves and refuses a mismatch. The submit layer verifies every signature against that network.
+
+Mainnet checks the chain before lookup or RPC even with a missing or invalid business id, and verifies enrollment before spending a nonce.
+Empty memo text counts as absent for SEP-29.
+After compaction the original envelope can supply an explicit fee, but a policy or cap change can still prevent a match.
+A compacted payment returning `operation.business_id_conflict` may already have paid. Check `stellar_transaction_status` with the original `business_id` before using a new one.
+A retry of an older envelope record with different payment arguments returns `simulation.divergence`.
 
 Canonical commits obtain one witness over the final rebuilt envelope. A witness or final cap, margin or grant refusal before nonce consumption leaves the original nonce usable; a later resolver or revalidation failure after consumption leaves it spent even if nothing is signed.
 
@@ -577,7 +582,9 @@ On a mainnet profile no second endpoint confirms a refusal at the send, so the c
 
 No recovery path sends a transaction again.
 
-`submission.record_unavailable` is different: the wallet could not write the record, so nothing was sent. The condition is local: an unwritable receipt store, an unreadable spending-window file, an audit log that cannot be appended, or a pending audit row the audit log's tip anchor does not cover, whose message carries `audit.tip_anchor_unavailable`. The submission is safe to retry once it is fixed.
+For transaction submissions, `submission.record_unavailable` means the wallet could not write the pre-send record. The wallet did not submit the transaction. Fix the local problem before retrying. The receipt store may be unwritable, the spending-window file unreadable, or the audit log unable to accept a new row. If the tip anchor does not cover the pending audit row, the message includes `audit.tip_anchor_unavailable`.
+
+For `stellar_x402_create_payment` and `stellar_x402_authenticated_payment`, the same code with `payment withheld while recording release` means the signed re-simulation already reached the RPC. The wallet could not confirm release and returned no payment signature. Check settlement before paying again. A new `business_id` can pay twice while the authorization remains valid through the ledger named in the error.
 
 Every submitting tool reports these codes, `stellar_dex_trade`, the two vault tools and `stellar_sep43_sign_and_submit_transaction` included. The SEP-43 tool keeps its own `status: "pending"` response shape for a timeout and records the submission the same way, so `stellar_transaction_status` reconciles it too.
 
@@ -585,7 +592,7 @@ An operator policy that lists tools explicitly must include `stellar_transaction
 
 ## SEP-43 signing
 
-The transaction and auth-entry tools sign on standard testnet only. A mainnet profile refuses with `network.mainnet_write_forbidden` and a protected testnet profile with `profile.protected_writes_unavailable`, before any key access or request. A caller `address` or `network_passphrase` that does not match the profile refuses before anything is charged.
+All four SEP-43 signing tools require standard testnet. A mainnet profile refuses with `network.mainnet_write_forbidden` and a protected testnet profile with `profile.protected_writes_unavailable`, before any key access or request. For transactions and authorization entries, a caller `address` or `network_passphrase` that does not match the profile refuses before anything is charged.
 
 Both SEP-43 transaction tools, `stellar_sep43_sign_transaction` and `stellar_sep43_sign_and_submit_transaction`, decide each payment in a caller-supplied transaction under its payment tool's rule and charge the policy windows before the signer loads. The charge stands through a signer, signing or send failure, and repeated sign-only calls charge again. The pending row of the submitting tool and the `opaque_payload_signed` row of the sign-only tool carry the allowed payment legs. `stellar_sep43_sign_auth_entry` decides each token transfer its signer's account authorizes under the `stellar_pay_commit` rule, charges those payments and its own count before the signer loads, and records the legs in its `opaque_payload_signed` row; an approval requirement refuses with `policy.approval_required_unsupported`. The SEP-43 library interface itself evaluates no policy; this decision belongs to the MCP tools. An operation of another source account counts only when that account's signer set, read once per call, lists the wallet key; a failed read refuses with its own code.
 

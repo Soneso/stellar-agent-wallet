@@ -54,7 +54,7 @@ The selected name must also be the name the profile file carries. Every command 
 ### Network
 
 Transaction commands read the chain from the resolved profile. An unnamed, missing profile uses the zero-config testnet profile.
-`--network <NETWORK>` optionally asserts `testnet` or `mainnet`, case-insensitive. A value differing from the profile refuses with `profile.network_flag_mismatch`. For `pay`, `claim` and `accounts create`, mode and build refusals precede network and endpoint flags, which precede the write halt check. Mainnet Friendbot refusal also precedes these flags. `trustline` checks the build before halt and has no endpoint flags.
+`--network <NETWORK>` optionally asserts `testnet` or `mainnet`, case-insensitive. A mismatch returns `profile.network_flag_mismatch` if the command reaches this check. Smart-account writes and `accounts deploy-c` check halt and profile support before network and RPC flags. For `pay`, `claim` and `accounts create`, mode and build refusals precede network and endpoint flags, which precede the write halt check. Mainnet Friendbot refusal also precedes these flags. `trustline` checks the build before halt and has no endpoint flags.
 
 `balances` keeps its endpoint-based selection, standalone `friendbot` keeps its testnet-class network selector, and `profile init --network` selects the chain for a new file.
 `trustline` reads its chain from the profile.
@@ -232,9 +232,15 @@ Read-only inspection remains available. `tx` signs nothing. Smart-account writes
 DeFi, and pool submission remain excluded. `smart-account rules verify-pins`,
 `signers list`, and `signers refresh` retain local audit writes without signing.
 A persisted profile therefore needs its audit key initialized.
-Friendbot reports `network.friendbot_mainnet_forbidden`; MPP reports
-`mpp.network_forbidden`. `--network mainnet` on a testnet profile reports
-`profile.network_flag_mismatch` before write admission.
+Friendbot reports `network.friendbot_mainnet_forbidden`.
+Both fresh and resumed `mpp charge authorize` calls exit 1 with
+`network.mainnet_write_forbidden` on mainnet or
+`profile.protected_writes_unavailable` on protected testnet.
+Other `mpp` commands report `mpp.network_forbidden` on mainnet. On standard testnet, a conflicting `--network mainnet` flag
+reports `profile.network_flag_mismatch` when the command checks network flags.
+Smart-account writes and `accounts deploy-c` check halt and profile support first.
+They refuse mainnet with `network.mainnet_write_forbidden` and protected testnet
+with `profile.protected_writes_unavailable`, even with conflicting flags.
 
 The wallet's own signing paths sign mainnet payloads only under mainnet
 authorization. The library signers enforce it too: every `Signer`, the public
@@ -252,7 +258,7 @@ Authorized signing and submission independently check sealed authorization.
 
 `stellar-agent profile halt <name>` stops the agent actions on a profile that sign or submit until `stellar-agent profile resume <name>` runs. After applicable structural, build, and endpoint refusals, every halted verb that signs or submits refuses with `profile.halted` and exits `1`. The refusal comes after the reconciled profile load and before the verb reads a signer or sends a request. The message names the halt time, the operator's reason, and the resume command. A halt marker that exists but cannot be read refuses the same verbs with `profile.halt_unreadable`.
 
-Read-only commands, `pay --build-only`, `claim --build-only`, `smart-account migrate-verifier --dry-run`, the operator ceremonies (`profile sign-policy`, `profile enroll-*`, `profile rotate-*`), `approve`, and the verbs that only record or reconcile local state (`mpp receipt record`, `mpp settlement reconcile`, `mpp state prune`, `tx status`) keep working. [`profile halt`](profile-and-governance.md#profile-halt-name---reason-reason) lists every refused verb. A protected testnet profile (`protections = "mainnet-equivalent"`) refuses the same verbs after the halt check with `profile.protected_writes_unavailable`.
+Read-only commands, `pay --build-only` on standard testnet, `claim --build-only`, `smart-account migrate-verifier --dry-run`, the operator ceremonies (`profile sign-policy`, `profile enroll-*`, `profile rotate-*`), `approve`, and the verbs that only record or reconcile local state (`mpp receipt record`, `mpp settlement reconcile`, `mpp state prune`, `tx status`) keep working. [`profile halt`](profile-and-governance.md#profile-halt-name---reason-reason) lists every refused verb. A protected testnet profile (`protections = "mainnet-equivalent"`) refuses the same verbs after the halt check with `profile.protected_writes_unavailable`, and refuses the staged `pay` modes with that code before it.
 
 ## Endpoint identity before the first read
 

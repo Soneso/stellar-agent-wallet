@@ -31,7 +31,7 @@ use stellar_xdr::{
 };
 
 use crate::CheckedChain;
-use crate::mainnet::authorization::{Authorization, MainnetTxSignAuthorization, Transaction};
+use crate::mainnet::authorization::{Authorization, Transaction};
 use crate::mainnet::digest::approval_subject_classic;
 use crate::mainnet::refusal::{AuthorizedPathError, require};
 use crate::mainnet::{MainnetConsumer, MainnetPrecondition, SignerRole};
@@ -93,12 +93,12 @@ pub async fn attach_signature(
     append_signature(envelope, &public_key.0, &sig_bytes)
 }
 
-/// Signs a classic `Tx` envelope for mainnet under a transaction
+/// Signs a classic `Tx` envelope for the chain `C` under a transaction
 /// authorization, and returns the re-encoded signed envelope.
 ///
 /// A fee-bump envelope is refused first, after decoding and before reading the
-/// clock. Before any signer call, checks start with the chain: both the passphrase
-/// and bound chain must name mainnet. The consumer must then match the bound verb.
+/// clock. Before any signer call, checks start with the chain: the passphrase
+/// must name the bound chain. The consumer must then match the bound verb.
 /// Next comes expiry on [`crate::clock::now_ms`], followed by the digest of
 /// the unsigned envelope text. Finally, checks compare the transaction hash under
 /// the passphrase, the source account, and the sequence. Only a `Tx` is signed.
@@ -106,17 +106,17 @@ pub async fn attach_signature(
 /// first call on `signer`. The window store durably claims the authorization
 /// before that key check and every signer callback. A late signature is
 /// discarded; a refusal after the claim keeps its spend counted. After signing,
-/// the signature must verify under the transaction's mainnet payload against
+/// the signature must verify under the transaction's payload for `C` against
 /// that key before it is attached.
 ///
-/// Compiled in every build; without mainnet writes no authorization value
-/// exists, so the function cannot be called.
+/// Without mainnet writes no mainnet authorization value exists, so only
+/// protected testnet can call it.
 ///
 /// # Errors
 ///
 /// - [`WalletError::Network`] wrapping
 ///   [`NetworkError::MainnetAuthorizationRefused`] if a check fails, the
-///   passphrase is not mainnet's, the envelope is a fee bump, or the
+///   passphrase is not that of `C`, the envelope is a fee bump, or the
 ///   signature does not verify. The broken precondition is logged.
 /// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`] if
 ///   the envelope cannot be decoded or re-encoded, or is a legacy `TxV0`
@@ -127,12 +127,12 @@ pub async fn attach_signature(
 /// # Panics
 ///
 /// Never panics.
-pub async fn attach_signature_authorized(
+pub async fn attach_signature_authorized<C: CheckedChain>(
     unsigned_envelope_xdr: &str,
     signer: &dyn Signer,
     network_passphrase: &str,
     consumer: MainnetConsumer,
-    authorization: &MainnetTxSignAuthorization,
+    authorization: &Authorization<C, Transaction>,
 ) -> Result<String, WalletError> {
     authorized_signature(
         unsigned_envelope_xdr,
@@ -1049,7 +1049,7 @@ mod tests {
 
         use super::*;
         use crate::clock::set_now_ms_for_test;
-        use crate::mainnet::authorization::Header;
+        use crate::mainnet::authorization::{Header, MainnetTxSignAuthorization};
         use crate::mainnet::fixtures::{self, SEQUENCE, SIGNER_SEED, TTL_MS};
         use crate::mainnet::{MainnetConsumer, MainnetPrecondition as P};
         use crate::policy_state::DomainBinding;

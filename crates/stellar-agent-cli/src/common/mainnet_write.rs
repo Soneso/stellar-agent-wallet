@@ -1,6 +1,10 @@
 //! The steps every classic CLI verb takes on mainnet from the signer choice
 //! to the submit.
 //!
+//! [`authorize_and_submit`] takes mainnet and protected testnet through
+//! [`CheckedWriteContext`]. The write latch keeps every verb from reaching it
+//! on protected testnet.
+//!
 //! A verb builds its unsigned envelope, evaluates the verified policy, checks
 //! the fee and obtains its witness in its own mainnet pipeline. It then hands
 //! the result to [`authorize_and_submit`], which runs the same order for all
@@ -59,7 +63,8 @@ use stellar_agent_network::submission_flow::{
 };
 use stellar_agent_network::submit::SubmissionResult;
 use stellar_agent_network::{
-    CheckedChain, CheckedWriteContext, MainnetEndpointFlags, MainnetWriteContext, StellarRpcClient,
+    CheckedChain, CheckedWriteContext, MainnetEndpointFlags, RecorderSubmitGrant, StellarRpcClient,
+    SubmitGrant,
 };
 
 use crate::commands::approve::approval_store_dir;
@@ -200,9 +205,9 @@ pub(crate) fn require_v1_engine<C: CheckedChain>(
 }
 
 /// Everything [`authorize_and_submit`] takes from the verb.
-pub(crate) struct MainnetWriteRequest<'a> {
+pub(crate) struct MainnetWriteRequest<'a, C: CheckedChain> {
     /// The validated stored profile and endpoint.
-    pub(crate) context: &'a MainnetWriteContext,
+    pub(crate) context: &'a CheckedWriteContext<C>,
     /// The directory holding the stored profile files.
     pub(crate) profiles_dir: &'a Path,
     /// The verb's name in messages.
@@ -266,7 +271,7 @@ pub(crate) struct RebuildInputs<'a> {
     pub(super) thresholds: &'a ThresholdSet<'a>,
 }
 
-/// A mainnet submission whose primary endpoint reported success.
+/// A checked submission whose primary endpoint reported success.
 /// The receipt remains unresolved until checked status recovery establishes the outcome.
 #[derive(Debug)]
 pub(crate) struct MainnetSubmitted {
@@ -401,26 +406,22 @@ fn enrollment_refusal(err: &WalletError, choice: &MainnetSignerChoice) -> Envelo
     envelope
 }
 
-/// The open authorization a refusal after the mint invalidates.
-struct Minted<'a> {
-    store: &'a PersistedWindowStore,
-    context: &'a MainnetWriteContext,
-    id: AuthorizationId,
-}
-
 /// Renders the refusal `err` at `step` with the signature withheld,
-/// invalidating the open authorization when `refusal_stage` selects a stage.
+/// invalidating the open authorization `minted` when `refusal_stage` selects a
+/// stage.
 ///
 /// [`invalidate_unconsumed`] logs its own refusal once; this function adds no
 /// log line and always renders the original refusal.
 fn refused(
+    context: &CheckedWriteContext<impl CheckedChain>,
     step: PipelineStep,
     err: &WalletError,
     verb: &str,
-    minted: Option<&Minted<'_>>,
+    minted: Option<AuthorizationId>,
 ) -> Envelope<()> {
-    if let (Some(stage), Some(minted)) = (refusal_stage(step), minted) {
-        let _ = invalidate_unconsumed(minted.store, minted.context, minted.id, stage);
+    if let (Some(stage), Some(id)) = (refusal_stage(step), minted) {
+        let store = PersistedWindowStore::for_profile(context.profile_name());
+        let _ = invalidate_unconsumed(&store, context, id, stage);
     }
     render_mainnet_refusal(
         error_envelope(err, "", verb),
@@ -428,7 +429,7 @@ fn refused(
     )
 }
 
-/// Runs a mainnet write from the signer choice to the submit.
+/// Runs a checked write from the signer choice to the submit.
 ///
 /// The enrolled proof and the confirmation run before the rebuild of a
 /// canonical record's envelope, the consent drain, the readiness proof, the
@@ -445,15 +446,21 @@ fn refused(
 /// on, every refusal renders through [`render_mainnet_refusal`]: with the
 /// signature withheld before signing succeeds, and after signing once
 /// [`sign_and_submit_authorized`] reports a signed transaction.
-pub(crate) async fn authorize_and_submit(
-    req: MainnetWriteRequest<'_>,
-) -> Result<MainnetSubmitted, Envelope<()>> {
+pub(crate) async fn authorize_and_submit<C: CheckedChain>(
+    req: MainnetWriteRequest<'_, C>,
+) -> Result<MainnetSubmitted, Envelope<()>>
+where
+    RecorderSubmitGrant: From<SubmitGrant<C>>,
+{
     Box::pin(authorize_and_submit_inner(req)).await
 }
 
-async fn authorize_and_submit_inner(
-    req: MainnetWriteRequest<'_>,
-) -> Result<MainnetSubmitted, Envelope<()>> {
+async fn authorize_and_submit_inner<C: CheckedChain>(
+    req: MainnetWriteRequest<'_, C>,
+) -> Result<MainnetSubmitted, Envelope<()>>
+where
+    RecorderSubmitGrant: From<SubmitGrant<C>>,
+{
     let MainnetWriteRequest {
         context,
         profiles_dir,
@@ -535,7 +542,7 @@ async fn authorize_and_submit_inner(
     // observation; the confirmation covered the stored intent.
     let canonical = match rebuild {
         Some(inputs) => preparation_intent(operation, profile, &policy.verified)
-            .map_err(|e| refused(PipelineStep::Resolver, &e, verb, None))?
+            .map_err(|e| refused(context, PipelineStep::Resolver, &e, verb, None))?
             .map(|_intent| (operation, inputs)),
         None => None,
     };
@@ -567,7 +574,7 @@ async fn authorize_and_submit_inner(
             };
             let rebuilt = rebuild_canonical(context, &request)
                 .await
-                .map_err(|e| refused(PipelineStep::Resolver, &e, verb, None))?;
+                .map_err(|e| refused(context, PipelineStep::Resolver, &e, verb, None))?;
             let report = rebuilt.report.clone();
             (Some(rebuilt), report)
         }
@@ -580,7 +587,7 @@ async fn authorize_and_submit_inner(
                 stellar_agent_network::operational::readiness_deadline(),
             )
             .await
-            .map_err(|e| refused(PipelineStep::Resolver, &e, verb, None))?;
+            .map_err(|e| refused(context, PipelineStep::Resolver, &e, verb, None))?;
             (None, report)
         }
     };
@@ -593,7 +600,7 @@ async fn authorize_and_submit_inner(
     };
 
     drain_consent_rows_before_signing(profile, name)
-        .map_err(|e| refused(PipelineStep::ConsentDrain, &e, verb, None))?;
+        .map_err(|e| refused(context, PipelineStep::ConsentDrain, &e, verb, None))?;
     consent_delivered(
         profile,
         name,
@@ -604,9 +611,9 @@ async fn authorize_and_submit_inner(
             stellar_agent_network::mainnet::authority::MainnetAuthority::Policy(_) => None,
         },
     )
-    .map_err(|e| refused(PipelineStep::ConsentDrain, &e, verb, None))?;
+    .map_err(|e| refused(context, PipelineStep::ConsentDrain, &e, verb, None))?;
     let readiness = audit_readiness(profile, name)
-        .map_err(|e| refused(PipelineStep::Readiness, &e, verb, None))?;
+        .map_err(|e| refused(context, PipelineStep::Readiness, &e, verb, None))?;
     let prepared = prepare_mainnet_recorder(
         context,
         tool,
@@ -617,7 +624,7 @@ async fn authorize_and_submit_inner(
         cross_check_witness,
         &authority,
     )
-    .map_err(|e| refused(PipelineStep::RecorderPreparation, &e, verb, None))?;
+    .map_err(|e| refused(context, PipelineStep::RecorderPreparation, &e, verb, None))?;
 
     let mainnet_consumer = consumer.mainnet_consumer();
     let window_store = PersistedWindowStore::for_profile(name);
@@ -639,7 +646,13 @@ async fn authorize_and_submit_inner(
         sac_payment_context: None,
     };
     let resolver_refused = |e: MainnetAuthorizationError| {
-        refused(PipelineStep::Resolver, &WalletError::from(e), verb, None)
+        refused(
+            context,
+            PipelineStep::Resolver,
+            &WalletError::from(e),
+            verb,
+            None,
+        )
     };
     // The attempt commits `Sending` with its authorization before any
     // signature, so a crash from here on never reads as a run that signed
@@ -658,16 +671,11 @@ async fn authorize_and_submit_inner(
                 unsigned_xdr,
                 pending,
             )
-            .map_err(|e| refused(PipelineStep::Attempt, &e, verb, None))?
+            .map_err(|e| refused(context, PipelineStep::Attempt, &e, verb, None))?
             .1
         }
         None => {
             let auth = resolve_tx_sign(request).await.map_err(resolver_refused)?;
-            let minted = Minted {
-                store: &window_store,
-                context,
-                id: auth.id(),
-            };
             begin_classic_attempt(
                 &window_store,
                 profile,
@@ -676,19 +684,20 @@ async fn authorize_and_submit_inner(
                 operation,
                 unsigned_xdr,
             )
-            .map_err(|e| refused(PipelineStep::Attempt, &e, verb, Some(&minted)))?;
+            .map_err(|e| refused(context, PipelineStep::Attempt, &e, verb, Some(auth.id())))?;
             auth
         }
-    };
-    let minted = Minted {
-        store: &window_store,
-        context,
-        id: auth.id(),
     };
     let signer = match mainnet_signer(name, &choice, &enrolled, source, source_flag).await {
         Ok(signer) => signer,
         Err(e) => {
-            let envelope = refused(PipelineStep::SignerConstruction, &e, verb, Some(&minted));
+            let envelope = refused(
+                context,
+                PipelineStep::SignerConstruction,
+                &e,
+                verb,
+                Some(auth.id()),
+            );
             let recorder = prepared.bind_authorized(&auth, Default::default());
             record_bound_recorder(&recorder);
             recorder.end_refused_attempt(e.code());
@@ -1794,6 +1803,151 @@ mod tests {
         );
     }
 
+    /// Protected testnet runs the one execution body in both builds. Policy
+    /// authority and a passkey approval, whose consent is published before the
+    /// mint, each sign and send one testnet transaction.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn protected_testnet_signs_and_submits_through_the_checked_body() {
+        use crate::commands::policy_engine::{MainnetVerdict, load_mainnet_policy_engine};
+        use crate::common::mainnet_confirm::tests::prepared_operation;
+        use crate::common::mainnet_presence::driver;
+        use stellar_agent_core::approval::mainnet_fixtures::{
+            ALLOWED_DESTINATION, ENDPOINT_HOST, MainnetConsentFixture, ORACLE_HOST,
+        };
+        use stellar_agent_core::mainnet::decision::{AuthorityScope, MainnetDecision};
+        use stellar_agent_core::policy::{ApprovalRequest, Decision};
+        use stellar_agent_core::profile::name::ProfileNameSource;
+        const SEED: [u8; 32] = [8; 32];
+        for approval in [false, true] {
+            let now_ms = stellar_agent_network::clock::now_ms().unwrap();
+            let envelope = stellar_agent_test_support::SignedTestEnvelope::builder(SEED)
+                .unsigned()
+                .sequence(2)
+                .amount_stroops(17)
+                .muxed_destination_id(7)
+                .time_bounds(0, now_ms / 1000 + 120)
+                .build();
+            let recipient = stellar_agent_test_support::SignedTestEnvelope::builder(SEED).build();
+            let name = format!("cli-testnet-write-{approval}");
+            let fixture =
+                MainnetConsentFixture::with_chain_profile(&name, Caip2::Testnet, |profile| {
+                    profile.mcp_signer_default.account = envelope.source().to_owned();
+                    // No oracle witness is due below the threshold for a
+                    // destination that names its recipient.
+                    profile.cross_check_threshold_stroops = 1_000;
+                });
+            let mut body = fixture
+                .policy_body(
+                    2,
+                    &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
+                )
+                .replace(ALLOWED_DESTINATION, recipient.destination());
+            if !approval {
+                body = body
+                    .replace("\"require_approval\"", "\"allow\"")
+                    .replace("ttl_secs = 3600", "");
+            }
+            fixture.write_signed(&body);
+            let profile = fixture.profile();
+            let chain_key = &profile.audit_log_hash_chain_key_id;
+            stellar_agent_network::keyring::rotate_keyring_secret_32(
+                &chain_key.service,
+                &chain_key.account,
+            )
+            .unwrap();
+            fixture.enroll_agent(SEED);
+            let rpc = crate::test_rpc::ClassicRpc::testnet(&[envelope.source()])
+                .serve()
+                .await;
+            let _routes =
+                set_test_routes(&[(ENDPOINT_HOST, &rpc.uri()), (ORACLE_HOST, &rpc.uri())]);
+            let profiles = mainnet_profiles_dir().unwrap();
+            let context = checked_context(
+                NetworkContext::testnet_write,
+                profile,
+                &ResolvedProfileName::from_flag(&name),
+                MainnetEndpointFlags::default(),
+            )
+            .unwrap();
+            let policy = load_mainnet_policy_engine(
+                "pay",
+                "policy.engine_unavailable",
+                &context,
+                ProfileNameSource::Flag,
+                &profiles,
+            )
+            .unwrap();
+            let ttl_ms = 300_000;
+            let (verdict, decision) = if approval {
+                (
+                    MainnetVerdict::RequireApproval { ttl_ms },
+                    Decision::RequireApproval(ApprovalRequest::new("fixture".to_owned(), 300)),
+                )
+            } else {
+                (MainnetVerdict::Allow, Decision::Allow)
+            };
+            let evaluation = MainnetEvaluation {
+                verdict,
+                decision: MainnetDecision::for_test(
+                    decision,
+                    None,
+                    policy.verified.digest(),
+                    policy.verified.sequence(),
+                    0,
+                    &name,
+                    context.chain().caip2_str(),
+                    now_ms,
+                    ttl_ms,
+                    AuthorityScope::Classic,
+                ),
+            };
+            let _presence = driver::install(driver::fixture_credential());
+            let (capture, _capture) = WarningCapture::capture(Some("stellar_agent"));
+            let submitted = authorize_and_submit(MainnetWriteRequest {
+                context: &context,
+                profiles_dir: &profiles,
+                verb: "pay",
+                tool: "stellar_pay",
+                consumer: ClassicCliConsumer::Pay,
+                unsigned_xdr: envelope.envelope_xdr(),
+                client: &context.primary_client().unwrap(),
+                probe_deadline: Duration::from_secs(2),
+                submit_timeout: Duration::from_secs(2),
+                source: envelope.source(),
+                source_flag: "--source",
+                signer: MainnetSignerChoice::Keyring,
+                policy: &policy,
+                evaluation: &evaluation,
+                effective_cap: 500,
+                witness: None,
+                ledger: OperationalReport {
+                    latest_ledger: 2000,
+                    close_time_unix: now_ms / 1000,
+                    close_lag_seconds: 0,
+                },
+                operation: &prepared_operation(&context, &name, envelope.envelope_xdr()),
+                rebuild: None,
+            })
+            .await
+            .unwrap_or_else(|refusal| {
+                panic!("approval {approval}: {refusal:?} {:?}", capture.seen())
+            });
+            assert_eq!(submitted.result.tx_hash, envelope.tx_hash_hex());
+            assert_eq!(driver::ceremonies().len(), usize::from(approval));
+            let sends = crate::test_rpc::methods(&rpc)
+                .await
+                .iter()
+                .filter(|method| *method == "sendTransaction")
+                .count();
+            assert_eq!(sends, 1);
+            let audit = std::fs::read_to_string(fixture.audit_path()).unwrap();
+            assert!(audit.contains("\"value_action_pending\""), "{audit}");
+            assert!(!audit.contains("stellar:mainnet"), "{audit}");
+        }
+    }
+
     /// Rule 6/8 CLI matrix (both builds): all four CLI value verbs refuse a
     /// `ProtectionSetting::MainnetEquivalent` testnet profile with
     /// `profile.protected_writes_unavailable` before any RPC, signing, or state effect.
@@ -1863,8 +2017,9 @@ mod tests {
         );
         assert!(!profile.audit_log_path.exists());
 
-        // Build-only skips the latch; its Noop engine still refuses.
-        let common = [
+        // Claim build-only skips the latch; its Noop engine still refuses.
+        let claim = Wrap::parse_from([
+            "claim",
             "--profile",
             name,
             "--source",
@@ -1874,47 +2029,27 @@ mod tests {
             "latch-build-only",
             "--output",
             "json",
-        ];
-        let pay = Wrap::parse_from(["pay"].into_iter().chain(common).chain([
-            dest.as_str(),
-            "1 XLM",
-            "native",
-        ]));
-        let claim = Wrap::parse_from(
-            ["claim"]
-                .into_iter()
-                .chain(common)
-                .chain([balance_id.as_str()]),
+            &balance_id,
+        ]);
+        let (code, envelope) = crate::commands::claim::tests::run_capturing(&claim.args).await;
+        assert_eq!(code, 1, "{envelope}");
+        assert_eq!(
+            envelope["error"]["code"], "policy.engine_required",
+            "{envelope}"
         );
-        let code = crate::commands::pay::run(&pay.args).await;
-        let paid = (code, crate::test_rpc::last_rendered());
-        let pay_methods = crate::test_rpc::methods(&server).await;
-        let claimed = crate::commands::claim::tests::run_capturing(&claim.args).await;
-        let claim_methods = crate::test_rpc::methods(&server)
-            .await
-            .split_off(pay_methods.len());
-        for (verb, (code, envelope), methods) in [
-            ("pay", paid, pay_methods),
-            ("claim", claimed, claim_methods),
-        ] {
-            assert_eq!(code, 1, "{verb}: {envelope}");
-            assert_eq!(
-                envelope["error"]["code"], "policy.engine_required",
-                "{verb}: {envelope}"
-            );
-            assert!(
-                envelope["error"]["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("destructive tools on a protected profile"),
-                "{verb}: {envelope}"
-            );
-            assert!(
-                methods.iter().any(|m| m == "getLedgerEntries")
-                    && !methods.iter().any(|m| m == "sendTransaction"),
-                "{verb}: {methods:?}"
-            );
-        }
+        assert!(
+            envelope["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("destructive tools on a protected profile"),
+            "{envelope}"
+        );
+        let methods = crate::test_rpc::methods(&server).await;
+        assert!(
+            methods.iter().any(|m| m == "getLedgerEntries")
+                && !methods.iter().any(|m| m == "sendTransaction"),
+            "{methods:?}"
+        );
         assert_eq!(
             crate::common::signer_ceremony::signer_resolutions_on_this_thread(),
             before_signers

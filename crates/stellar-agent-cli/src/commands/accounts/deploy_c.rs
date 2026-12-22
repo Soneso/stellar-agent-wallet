@@ -14,14 +14,10 @@
 //! Uses a Ledger hardware wallet at the specified `--account-index`. The Ledger
 //! device must have the Stellar app open.
 //!
-//! ## Mainnet rejection
+//! ## Profile refusal
 //!
-//! Deployment on mainnet is structurally refused at two layers:
-//!
-//! 1. The resolved profile's chain: a mainnet profile returns
-//!    `MainnetWriteForbidden` before any key access, RPC, or signing call.
-//! 2. Network passphrase: `submit_transaction_and_wait` will reject mainnet
-//!    passphrases at the ledger level.
+//! Deployment, including a dry run, refuses mainnet and protected testnet
+//! before network flags, key access or RPC. Submission also checks the passphrase.
 //!
 //! ## Dry-run mode (`--dry-run`)
 //!
@@ -43,7 +39,7 @@ use rand_core::{OsRng, RngCore};
 use stellar_agent_core::DEFAULT_CLASSIC_FEE_STROOPS;
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
-use stellar_agent_core::error::{InternalError, NetworkError, ValidationError, WalletError};
+use stellar_agent_core::error::{InternalError, ValidationError, WalletError};
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::NetworkContext;
 use stellar_agent_network::keyring::init_platform_keyring_store;
@@ -69,7 +65,7 @@ use crate::common::network::{
     EndpointFlags, EndpointUrlFlag, TargetNetwork, network_context_for_command,
 };
 use crate::common::profile_access::{
-    ensure_cli_write_admitted, injected_profile_load, load_profile_or_synthesize_testnet_with,
+    ensure_cli_write_supported, injected_profile_load, load_profile_or_synthesize_testnet_with,
 };
 use crate::common::render::{print_error, render_json};
 use crate::common::signer_ceremony::{record_mlock_degradation, resolve_deployer_keypair};
@@ -225,7 +221,6 @@ pub(super) struct DeployCArgs {
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
     rpc_url: Option<String>,
@@ -302,8 +297,7 @@ where
             return 1;
         }
     };
-    // Halt check: before the keyring, the deployer key and any RPC request.
-    if let Err(e) = ensure_cli_write_admitted(&profile, &resolved.name) {
+    if let Err(e) = ensure_cli_write_supported(&profile, &resolved.name) {
         print_error(&Envelope::<()>::err(&e), args.output);
         return 1;
     }
@@ -322,13 +316,6 @@ where
             return 1;
         }
     };
-    // First layer: structural mainnet rejection before any key access.
-    if context.chain_id.is_mainnet() {
-        let err = WalletError::Network(NetworkError::MainnetWriteForbidden);
-        let envelope = Envelope::<()>::err(&err);
-        print_error(&envelope, args.output);
-        return 1;
-    }
 
     // GUARD: an External-only genesis signer set (no delegated fallback) has
     // no CLI secret-env signing path for the account's first rule. Checked

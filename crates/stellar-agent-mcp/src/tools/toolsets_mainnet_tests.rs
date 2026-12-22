@@ -168,7 +168,12 @@ async fn public_refreshed_policy_and_chain_mismatch_sign_nothing() {
                         }
                         .to_owned(),
                     ),
-                    args: run.commit_args(args, &prepared),
+                    // A missing invocation proof would refuse at the resolver.
+                    args: if changed == "chain" {
+                        args
+                    } else {
+                        run.commit_args(args, &prepared)
+                    },
                 })
                 .await;
             if changed == "policy" {
@@ -179,10 +184,8 @@ async fn public_refreshed_policy_and_chain_mismatch_sign_nothing() {
                 );
             } else {
                 assert!(
-                    result
-                        .unwrap_err()
-                        .message
-                        .starts_with("chain_id mismatch:")
+                    matches!(&result, Err(error) if error.message.starts_with("chain_id mismatch:")),
+                    "toolset chain must precede invocation proof: {result:?}"
                 );
             }
             assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
@@ -3360,6 +3363,24 @@ async fn public_commit_is_unattended_or_queues_before_nonce_use() {
                 assert!(run.pending().is_empty(), "{case}: nothing is queued");
             }
         }
+        if outer == "allow" {
+            let identity = stellar_agent_core::profile::schema::signer_identity_entry_ref(
+                &run.f.server.security_profile().mcp_signer_default,
+            );
+            let entry = keyring_core::Entry::new(&identity.service, &identity.account).unwrap();
+            let enrolled = entry.get_password().unwrap();
+            entry.delete_credential().unwrap();
+            let refused = run.invoke("stellar_pay_commit", commit.clone()).await;
+            assert!(
+                refused["error"]["code"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("auth."),
+                "{refused}"
+            );
+            assert!(run.f.server.replay_window.lock().await.is_empty());
+            entry.set_password(&enrolled).unwrap();
+        }
         let result = run.invoke("stellar_pay_commit", commit.clone()).await;
         if outer == "deny" {
             assert_eq!(
@@ -3646,7 +3667,13 @@ async fn public_commit_queue_opens_the_durable_record_proof_delivery_reads() {
         let intent = run
             .f
             .server
-            .canonical_commit_target(policy, id, args["source"].as_str().unwrap(), |_| true)
+            .canonical_commit_target(
+                policy,
+                id,
+                args["source"].as_str().unwrap(),
+                |_| true,
+                |_| true,
+            )
             .unwrap_or_else(|_| panic!("the canonical record resumes"))
             .intent;
         assert_eq!(*intent.digest().as_bytes(), stored.intent_digest);
@@ -6632,13 +6659,18 @@ async fn public_toolset_memo_policy_applies_to_every_destination_and_asset() {
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_toolset_tombstone_replay_is_status_only() {
+    use super::operation_replay_tests::assert_closed_payment;
+    use serde_json::json;
     use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
     for first_toolset in [false, true] {
-        let run =
+        let mut run =
             Run::new_enforced("allow", "allow", &["propose-transaction", "sign-payment"]).await;
         run.grant(DESTINATIONS[0].0);
         let mut args = Tool::Pay.prepare_args(&run.f);
         args["destination"] = DESTINATIONS[2].0.into();
+        if first_toolset {
+            args.as_object_mut().unwrap().remove("fee");
+        }
         let prepared = run.prepare_route(&args, first_toolset).await;
         assert_eq!(prepared["ok"], true, "{prepared}");
         let commit = run.commit_args(args.clone(), &prepared);
@@ -6687,19 +6719,42 @@ async fn public_toolset_tombstone_replay_is_status_only() {
             status.view(&id).unwrap().unwrap().state.wire_name(),
             "not_sent"
         );
-        clock.set(
-            now + 3_600_000
-                + stellar_agent_network::policy_state::operations::TERMINAL_RETENTION_MS
-                + 60_000,
-        );
-        policy.set(
-            now + 3_600_000
-                + stellar_agent_network::policy_state::operations::TERMINAL_RETENTION_MS
-                + 60_000,
-        );
+        let after_retention = now
+            + 3_600_000
+            + stellar_agent_network::policy_state::operations::TERMINAL_RETENTION_MS
+            + 60_000;
+        let advance = clock.clone();
+        super::business_entry::AFTER_STATUS
+            .set(Some(Box::new(move || advance.set(after_retention))));
+        let mut changed = commit.clone();
+        changed["amount_in_stroops"] = "11".into();
+        assert_closed_payment(&run.commit_route(changed, first_toolset).await);
+        policy.set(after_retention);
         assert!(status.view(&id).unwrap().unwrap().compacted);
         let before = std::fs::read(run.f.server.window_store.path()).unwrap();
+        let other = stellar_agent_test_support::signed_envelope::account_id_for_seed([9; 32]);
+        let without_envelope = run.commit_route(args.clone(), false).await;
+        if first_toolset {
+            assert_eq!(
+                without_envelope["data"]["status"], "replayed",
+                "default fee: {without_envelope}"
+            );
+        } else {
+            assert_closed_payment(&without_envelope);
+        }
         for route in [!first_toolset, first_toolset] {
+            for (field, value) in [
+                ("amount_in_stroops", json!("11")),
+                ("destination", json!(other)),
+                ("destination", json!(DESTINATIONS[1].0)),
+                ("source", json!(other)),
+                ("asset", json!(format!("USD:{other}"))),
+                ("memo_id", json!(7)),
+            ] {
+                let mut changed = commit.clone();
+                changed[field] = value;
+                assert_closed_payment(&run.commit_route(changed, route).await);
+            }
             let result = run.commit_route(commit.clone(), route).await;
             assert_eq!(result["ok"], true, "{result}");
             assert_eq!(result["data"]["status"], "replayed", "{result}");
@@ -6715,6 +6770,22 @@ async fn public_toolset_tombstone_replay_is_status_only() {
                 std::fs::read(run.f.server.window_store.path()).unwrap(),
                 before
             );
+        }
+        if first_toolset {
+            Arc::make_mut(&mut run.f.server.profile).classic_max_fee_per_op_stroops = Some(200);
+            stellar_agent_core::profile::loader::save_to_dir(
+                "operator",
+                &run.f.server.profile,
+                run.f.server.profiles_dir.as_ref().unwrap(),
+            )
+            .unwrap();
+        } else {
+            Fixture::write_policy(&run.f.raw.replace("sequence = 7", "sequence = 8"));
+        }
+        run.restart();
+        for route in [false, true] {
+            assert_closed_payment(&run.commit_route(commit.clone(), route).await);
+            assert_closed_payment(&run.prepare_route(&args, route).await);
         }
         drop((clock, policy));
         let mut independent = Tool::Pay.prepare_args(&run.f);

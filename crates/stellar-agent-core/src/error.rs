@@ -2393,6 +2393,12 @@ pub enum ValidationError {
     )]
     OperationBusinessIdConflict,
 
+    /// A closed operation whose retained digest cannot establish a match.
+    /// MCP gives payment status guidance. Other surfaces keep the
+    /// existing conflict rendering.
+    #[error("{}", ValidationError::OperationBusinessIdConflict)]
+    CompactedOperationConflict,
+
     /// A commit repeats a business id other than the one its preparation
     /// opened.
     ///
@@ -2818,7 +2824,9 @@ impl ValidationError {
             Self::BusinessIdInvalid => "validation.business_id_invalid",
             // Operation and reset taxonomy codes on validation-class variants:
             // each names the store section that refuses the caller's request.
-            Self::OperationBusinessIdConflict => "operation.business_id_conflict",
+            Self::OperationBusinessIdConflict | Self::CompactedOperationConflict => {
+                "operation.business_id_conflict"
+            }
             Self::OperationBusinessIdMismatch => "operation.business_id_mismatch",
             Self::StatusSelectors { .. } => "validation.usage_error",
             Self::OperationUnknown => "operation.unknown",
