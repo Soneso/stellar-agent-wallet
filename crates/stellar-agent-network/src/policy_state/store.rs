@@ -9230,6 +9230,20 @@ mod tests {
             write_generation(&generation_entry_ref(profile), wire).unwrap();
         }
 
+        /// Applies `edit` to the committed file's JSON and seals the result, so a
+        /// test outside this module can present a file the writer never produces.
+        #[allow(dead_code, reason = "used by the mainnet-write tests")]
+        pub(crate) fn reseal_edited_for_test(
+            &self,
+            profile: &Profile,
+            edit: impl FnOnce(&mut serde_json::Value),
+        ) {
+            let wire = self.read_for_inspection(profile).unwrap().unwrap();
+            let mut value = serde_json::to_value(wire).unwrap();
+            edit(&mut value);
+            self.seal_unchecked_for_test(profile, &serde_json::from_value(value).unwrap());
+        }
+
         /// Writes `body` under the profile's key with `wire`'s generation, so a
         /// test can present an authentic body no serializer produces.
         pub(in crate::policy_state) fn seal_body_unchecked_for_test(

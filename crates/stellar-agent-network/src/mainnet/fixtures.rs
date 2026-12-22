@@ -454,6 +454,19 @@ pub(crate) fn hold(profile: &str, now: u64, amount: i128) -> WindowEntry {
     )
 }
 
+/// One counted call of a `rate_limit` rule at `at`.
+pub(crate) fn rate_entry(secs: u64, window: &str, max_calls: u32, at: u64) -> WindowEntry {
+    WindowEntry::new(
+        StateKey::new("operator", 1, "rate_limit", secs),
+        at,
+        1,
+        WindowLimit::Count {
+            window: window.to_owned(),
+            max_calls,
+        },
+    )
+}
+
 /// The submission intent of `envelope`, recorded against ledger 100.
 pub(crate) fn intent(envelope: &SignedTestEnvelope) -> SubmissionIntent {
     let decoded =

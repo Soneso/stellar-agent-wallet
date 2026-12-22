@@ -140,13 +140,14 @@ use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::{AuthError, FeeSource, NetworkError, ValidationError, WalletError};
 use stellar_agent_core::payment_accounts::PaymentAccount;
 use stellar_agent_core::policy::PolicyEngine;
-use stellar_agent_core::policy::v1::{AccountIdentityView, AccountReservesView};
+use stellar_agent_core::policy::v1::{AccountIdentityView, AccountReservesView, PolicyEngineV1};
 use stellar_agent_core::{DEFAULT_CLASSIC_FEE_STROOPS, StellarAmount};
 use stellar_agent_network::{MainnetEndpointFlags, NetworkContext};
 use stellar_xdr::Memo;
 
 use stellar_agent_core::profile::schema::{PolicyEngineKind, Profile};
 use stellar_agent_network::builder::{Asset, ClassicOpBuilder};
+use stellar_agent_network::counterparty::{CounterpartyCacheSnapshot, resolver_for_profile};
 use stellar_agent_network::cross_check::{
     AccountObservation, CrossCheckOutcome, CrossCheckView, DestinationObservation, MemoObservation,
     PayWitnessInputs, TrustlineObservation, obtain_classic_witness, obtain_classic_witness_bound,
@@ -1164,6 +1165,7 @@ async fn evaluate_staged_pay_policy(
         ),
         Err(err) => (Err(err), None),
     };
+    let cache = destination_cache(loaded.v1.as_deref(), profile, dest_view_holder.as_ref()).await;
     let effects = match dispatch_staged_pay_gate(
         loaded.engine.as_ref(),
         profile,
@@ -1172,7 +1174,9 @@ async fn evaluate_staged_pay_policy(
         source_adapter
             .as_ref()
             .map(|a| FloorSource::view_or(floor.as_ref(), a)),
-        dest_adapter.as_ref().map(|a| a as &dyn AccountIdentityView),
+        dest_adapter
+            .as_ref()
+            .map(|a| (a as &dyn AccountIdentityView, cache.as_ref())),
     ) {
         Ok(effects) => effects,
         Err(envelope) => {
@@ -1298,8 +1302,7 @@ async fn witness_staged_payment(
 
 /// Pure post-decode dispatch for the staged `pay` gate: no network or
 /// keyring access, so it is exercised directly by tests with a hand-built
-/// [`PolicyEngineV1`](stellar_agent_core::policy::v1::PolicyEngineV1) and a
-/// real (or absent) decode outcome.
+/// [`PolicyEngineV1`] and a real (or absent) decode outcome.
 ///
 /// `decode_result` is the `args` outcome of decoding the staged envelope via
 /// [`stellar_agent_core::envelope_decode::decode_pay_envelope`] (which decodes
@@ -1327,7 +1330,7 @@ fn dispatch_staged_pay_gate(
         stellar_agent_core::envelope_decode::EnvelopeDecodeError,
     >,
     account_view: Option<&dyn AccountReservesView>,
-    identity_view: Option<&dyn AccountIdentityView>,
+    identity: Option<(&dyn AccountIdentityView, Option<&CounterpartyCacheSnapshot>)>,
 ) -> Result<Option<stellar_agent_core::policy::v1::ValueEffects>, Envelope<()>> {
     match decode_result {
         Ok(authoritative_args) => evaluate_value_moving_policy(
@@ -1339,7 +1342,7 @@ fn dispatch_staged_pay_gate(
             &authoritative_args,
             "pay",
             account_view,
-            identity_view,
+            identity,
         ),
         Err(_decode_err) => evaluate_opaque_signing_policy(
             policy_engine,
@@ -2030,6 +2033,12 @@ async fn evaluate_pay_policy(
         .dest_account_view
         .as_ref()
         .map(stellar_agent_network::policy_view::AccountViewAdapter::new);
+    let cache = destination_cache(
+        loaded.v1.as_deref(),
+        profile,
+        built.dest_account_view.as_ref(),
+    )
+    .await;
     match evaluate_value_moving_policy(
         loaded.engine.as_ref(),
         profile,
@@ -2039,7 +2048,9 @@ async fn evaluate_pay_policy(
         &policy_args,
         "pay",
         Some(FloorSource::view_or(floor.as_ref(), &source_adapter)),
-        dest_adapter.as_ref().map(|a| a as &dyn AccountIdentityView),
+        dest_adapter
+            .as_ref()
+            .map(|a| (a as &dyn AccountIdentityView, cache.as_ref())),
     ) {
         Ok(effects) => Ok(effects),
         Err(envelope) => {
@@ -2047,6 +2058,21 @@ async fn evaluate_pay_policy(
             Err(1)
         }
     }
+}
+
+/// The live counterparty bindings a v1 policy checks the home domain of
+/// `destination` against. `None` when no check can read them or the cache
+/// cannot be listed; criteria that need them then refuse.
+async fn destination_cache(
+    engine: Option<&PolicyEngineV1>,
+    profile: &Profile,
+    destination: Option<&stellar_agent_network::AccountView>,
+) -> Option<CounterpartyCacheSnapshot> {
+    engine?;
+    destination?.home_domain.as_ref()?;
+    CounterpartyCacheSnapshot::from_resolver(&*resolver_for_profile(profile))
+        .await
+        .ok()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -5007,7 +5033,6 @@ pub(crate) mod tests {
     // exercising it once here proves both staged stages gate identically.
 
     use stellar_agent_core::policy::Decision;
-    use stellar_agent_core::policy::v1::PolicyEngineV1;
     use stellar_agent_core::policy::v1::criteria::Criterion;
     use stellar_agent_core::policy::v1::criteria::minimum_reserve::MinimumReserveCriterion;
     use stellar_agent_core::policy::v1::criteria::per_tx_cap::PerTxCapCriterion;
@@ -12418,6 +12443,140 @@ pub(crate) mod tests {
         );
     }
 
+    /// A testnet profile whose installed signed policy allows every tool under
+    /// `criterion` alone.
+    fn signed_policy_profile(name: &str, criterion: &str) -> Profile {
+        let mut profile =
+            Profile::builder_testnet_named(name, "signer", SOURCE_G, "nonce", name).build();
+        profile.policy.engine = PolicyEngineKind::V1;
+        let body = format!(
+            "version = 1\nscope = \"profile:{name}\"\n[[rules]]\nmatch = {{ tool = \"*\", chain = \"*\" }}\ncriteria = [{criterion}]\ndecision = \"allow\"\n"
+        );
+        crate::test_rpc::install_signed_policy(&profile, name, &body);
+        profile
+    }
+
+    /// The staged and the build-only gate read the cache that `counterparty
+    /// refresh` wrote. A `home_domain_resolved` rule needs an entry for the
+    /// destination's domain, a `HOME_DOMAIN` allowlist needs one that lists the
+    /// destination, and both refuse a cache directory that cannot be listed.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn pay_gates_read_the_counterparty_cache() {
+        use stellar_agent_network::counterparty::cache::DEFAULT_TTL;
+        use stellar_agent_network::{CounterpartyResolver as _, StellarTomlResolver};
+        const DOMAIN: &str = "payee.example";
+        const UNRESOLVED: Option<&str> = Some("policy.deny.home_domain_not_resolved");
+        const DENIED: Option<&str> = Some("policy.deny.counterparty_denied");
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let primary = crate::test_rpc::ClassicRpc::testnet(&[SOURCE_G])
+            .with_entry(
+                crate::test_rpc::account_key(DEST_G),
+                crate::test_rpc::account_xdr(DEST_G, 1, 0, DOMAIN),
+            )
+            .serve()
+            .await;
+        let toml = MockServer::start().await;
+        let mut args = minimal_args();
+        args.source = Some(SOURCE_G.into());
+        args.destination = DEST_G.into();
+        args.rpc_url = Some(primary.uri());
+        args.build_only = true;
+        // The refusals without an entry, with one that lists the destination,
+        // with one that names no accounts, with one that lists another account,
+        // and without a readable directory.
+        for (name, criterion, refusals) in [
+            (
+                "pay-domain-cache",
+                "{ kind = \"home_domain_resolved\" }",
+                [UNRESOLVED, None, None, None, Some("policy.engine_required")],
+            ),
+            (
+                "pay-domain-allowlist",
+                "{ kind = \"counterparty_allowlist\", kinds = [\"HOME_DOMAIN\"], allowlist = [\"payee.example\"] }",
+                [DENIED, None, DENIED, DENIED, DENIED],
+            ),
+        ] {
+            let mut profile = signed_policy_profile(name, criterion);
+            profile.rpc_url = primary.uri();
+            args.profile = Some(name.into());
+            let dir =
+                stellar_agent_core::profile::schema::default_counterparty_cache_dir(name).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            let resolver = StellarTomlResolver::with_test_base_url(
+                name,
+                profile.counterparty_cache_key_id.clone(),
+                dir.clone(),
+                DEFAULT_TTL,
+                reqwest::Client::new(),
+                toml.uri(),
+            );
+            for (state, refusal) in [
+                "no entry",
+                "listed",
+                "no accounts",
+                "unlisted",
+                "unlistable",
+            ]
+            .into_iter()
+            .zip(refusals)
+            {
+                match state {
+                    "listed" | "no accounts" | "unlisted" => {
+                        let accounts = match state {
+                            "listed" => format!("ACCOUNTS = [\"{DEST_G}\"]\n"),
+                            "unlisted" => format!("ACCOUNTS = [\"{SOURCE_G}\"]\n"),
+                            _ => String::new(),
+                        };
+                        toml.reset().await;
+                        Mock::given(method("GET"))
+                            .respond_with(
+                                ResponseTemplate::new(200)
+                                    .set_body_string(format!("VERSION = \"2.0.0\"\n{accounts}")),
+                            )
+                            .mount(&toml)
+                            .await;
+                        resolver.refresh(DOMAIN).await.unwrap();
+                    }
+                    // The enrolled cache key stays valid.
+                    "unlistable" => {
+                        std::fs::remove_dir_all(&dir).unwrap();
+                        std::fs::write(&dir, []).unwrap();
+                    }
+                    _ => {}
+                }
+                crate::common::render::take_rendered_for_test();
+                let staged = evaluate_staged_pay_policy(
+                    None,
+                    &NetworkContext::from_profile(&profile),
+                    &args,
+                    &pay_envelope_b64(10_000_000),
+                    &profile,
+                    name,
+                )
+                .await;
+                assert_eq!(staged.is_ok(), refusal.is_none(), "staged: {name}, {state}");
+                if let Some(refusal) = refusal {
+                    assert_eq!(
+                        crate::test_rpc::last_rendered()["error"]["code"],
+                        refusal,
+                        "staged: {name}, {state}"
+                    );
+                }
+                let code = run_with_dependencies(&args, |_| Ok(profile.clone()), || Ok(())).await;
+                let rendered = crate::test_rpc::last_rendered();
+                assert_eq!(
+                    (code, rendered["error"]["code"].as_str()),
+                    (i32::from(refusal.is_some()), refusal),
+                    "build-only: {name}, {state}: {rendered}"
+                );
+            }
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]
     async fn staged_pay_refreshes_loaded_engine_before_gate() {
@@ -12430,36 +12589,10 @@ pub(crate) mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let name = "pay-staged-refresh";
-        let owner = ed25519_dalek::SigningKey::from_bytes(&[0x61; 32]);
-        let owner_pk = owner.verifying_key().to_bytes();
-        let mut profile =
-            Profile::builder_testnet_named(name, "signer", SOURCE_G, "nonce", name).build();
-        profile.policy.engine = PolicyEngineKind::V1;
-        let key = &profile.policy_owner_key_id;
-        keyring_core::Entry::new(&key.service, &key.account)
-            .unwrap()
-            .set_password(
-                &stellar_agent_core::profile::owner_key::encode_owner_public_key(&owner_pk),
-            )
-            .unwrap();
-        let body = format!(
-            "version = 1\nscope = \"profile:{name}\"\n[[rules]]\nmatch = {{ tool = \"*\", chain = \"*\" }}\ncriteria = [{{ kind = \"rate_limit\", window = \"1d\", max_calls = 1 }}]\ndecision = \"allow\"\n"
+        let mut profile = signed_policy_profile(
+            name,
+            "{ kind = \"rate_limit\", window = \"1d\", max_calls = 1 }",
         );
-        let digest = stellar_agent_core::policy::v1::signature::digest(
-            &stellar_agent_core::policy::v1::canonical::canonical_bytes(&body).unwrap(),
-        );
-        let sig = stellar_agent_core::policy::v1::signature::sign(&digest, &owner);
-        let policies = stellar_agent_core::profile::schema::default_policy_dir().unwrap();
-        std::fs::create_dir_all(&policies).unwrap();
-        std::fs::write(
-            policies.join(format!("{name}.toml")),
-            format!(
-                "{body}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
-                stellar_strkey::ed25519::PublicKey(owner_pk),
-                hex::encode(sig)
-            ),
-        )
-        .unwrap();
         let pre = crate::commands::policy_engine::build_v1_policy_engine(
             "pay",
             &profile.policy.engine,

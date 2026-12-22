@@ -3058,7 +3058,7 @@ fn per_period_cap_engine(
 }
 
 #[tokio::test]
-async fn dispatch_observes_stored_endpoints_before_refresh() {
+async fn dispatch_observes_stored_endpoints_and_leaves_the_engine_image() {
     let primary = MockServer::start().await;
     let secondary = MockServer::start().await;
     for endpoint in [&primary, &secondary] {
@@ -3375,8 +3375,8 @@ async fn dispatch_stored_endpoints_environment_child() {
             .state_store()
             .query_window(&count_key, 2001 + retention)
             .unwrap(),
-        (0, 0),
-        "dispatch refreshes the shared engine's exposure image"
+        (1, 1),
+        "a dispatch leaves the engine's own image as it is"
     );
     let fresh = stellar_agent_core::policy::v1::PolicyStateStore::new();
     store

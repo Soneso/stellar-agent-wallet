@@ -77,7 +77,7 @@ CLI engine construction preserves `profile.mainnet_enablement_invalid`,
 Other build errors use `policy.engine_unavailable`, or
 `trustline.policy_engine_unavailable` for trustline. Evaluation failures use
 `policy.engine_required`; unknown decisions use `policy.unexpected_decision`.
-On mainnet, an accounting error keeps `policy.accounting_invalid` or
+An accounting error keeps `policy.accounting_invalid` or
 `policy.accounting_overflow`.
 Policy denials retain `policy.deny.*`. A balance floor denial returns
 `account.unread`, `account.stale`, or `account.floor_refused`.

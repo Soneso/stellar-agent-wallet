@@ -3144,7 +3144,7 @@ async fn split_approval_reconciles_only_one_bounded_pass() {
     let disk = PersistedWindowStore::for_profile(&h.name);
     let old = now_unix_ms().unwrap() - RECONCILE_MIN_AGE_MS - 1_000;
     let receipts = ReceiptStore::open(&h.name).unwrap();
-    for index in 0..6 {
+    let hold = |index: i64, since: u64, max_time: u64, amount, secs, window: &str| {
         let id = format!("{index:064x}");
         let reservation = SubmissionHold {
             destinations: Default::default(),
@@ -3155,27 +3155,30 @@ async fn split_approval_reconciles_only_one_bounded_pass() {
             tx_hash: id.clone(),
             source: h.source.clone(),
             sequence: 30 + index,
-            max_time: 0,
-            pending_since_ms: old,
+            max_time,
+            pending_since_ms: since,
             submission_ledger: 1000,
             submission_anchor: None,
             operator_required: false,
         };
         let entry = WindowEntry::new(
-            StateKey::new(&h.name, 0, "native", 86_400),
-            old,
-            1,
+            StateKey::new(&h.name, 1, "native", secs),
+            since,
+            amount,
             WindowLimit::Amount {
                 asset: "native".to_owned(),
-                window: "1d".to_owned(),
+                window: window.to_owned(),
                 max_stroops: 100_000_000,
             },
         );
         disk.record_pending(&h.profile, &[entry], &reservation)
             .unwrap();
         receipts
-            .try_begin(&id, &id, &h.source, reservation.sequence, 0, 1000)
+            .try_begin(&id, &id, &h.source, reservation.sequence, max_time, 1000)
             .unwrap();
+    };
+    for index in 0..6 {
+        hold(index, old, 0, 1, 86_400, "1d");
     }
     let sim = h.simulate_pay(AMOUNT).await;
     assert_eq!(sim["ok"], true, "{sim}");
@@ -3193,6 +3196,14 @@ async fn split_approval_reconciles_only_one_bounded_pass() {
     );
     // A missing transaction does not release possible spending, so every
     // untimed reservation stands.
+    assert_eq!(disk.pending_reservations(&h.profile).unwrap().len(), 6);
+
+    // A hold of half the cap was admitted under a window of one minute, which
+    // has ended. The window of one day in the policy would still count it.
+    let oldest = old - 20_000;
+    hold(6, oldest, oldest / 1000 + 60, 50_000_000, 60, "1m");
+    let sim = h.simulate_pay(AMOUNT).await;
+    assert_eq!(sim["ok"], true, "the pass expires the hold first: {sim}");
     assert_eq!(disk.pending_reservations(&h.profile).unwrap().len(), 6);
 }
 

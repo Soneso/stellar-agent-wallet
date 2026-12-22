@@ -2062,6 +2062,15 @@ pub(crate) mod tests {
                 }
             };
             moved(&fixture, true);
+            // The policy is newer than the pin: a lookup must not advance it.
+            let pin = stellar_agent_core::profile::schema::policy_pin_entry_ref(
+                &fixture.profile().policy_window_state_key_id,
+            );
+            let pin = keyring_core::Entry::new(&pin.service, &pin.account).expect("pin entry");
+            let mut older: serde_json::Value =
+                serde_json::from_str(&pin.get_password().expect("pin read")).expect("pin json");
+            older["sequence"] = 1.into();
+            pin.set_password(&older.to_string()).expect("pin write");
             let primary = fixture.primary_methods().await.len();
             let oracle = fixture.oracle_methods().await.len();
             let audit = fixture.audit_row_count();
@@ -2074,6 +2083,11 @@ pub(crate) mod tests {
             );
             let message = cli["error"]["message"].as_str().expect("message");
             assert!(message.ends_with(binding), "{message}");
+            assert_eq!(
+                pin.get_password().expect("pin read"),
+                older.to_string(),
+                "{binding}"
+            );
             let (failed, mcp) = mcp_status(&server, SEEDED_TX).await;
             assert!(failed, "{binding}: {mcp}");
             assert_eq!(

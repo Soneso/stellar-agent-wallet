@@ -1765,4 +1765,12 @@ fn classic_floor_adapters_delegate_to_one_observed_owner() {
     assert!(body.contains("read_classic_floor(ClassicFloorRequest"));
     assert!(!body.contains("floor_rule_matches("));
     assert!(!body.contains("FloorSource::read_requesting("));
+    // The criterion already refuses an unobserved source, so only the source
+    // shows that the gate keeps the second check.
+    let gate = stellar_agent_test_support::source_order::function_body(
+        "common.rs",
+        include_str!("../../src/tools/common.rs"),
+        "async fn evaluate_with_descriptor(",
+    );
+    assert!(gate.contains("refuse_uncovered_floor("));
 }

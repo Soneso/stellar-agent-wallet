@@ -655,8 +655,8 @@ fn per_period_cap_document(tools: &[&str], window: &str, cap_stroops: i128) -> P
 /// `per_period_cap` rule (100 XLM cap, 1-day window): the first commits and
 /// submits on-chain, which records the confirmed amount to the PERSISTED
 /// window-state store; the second is DENIED at the simulate step because
-/// `dispatch_gate_inner`'s window-state refresh re-hydrates that persisted
-/// total before evaluating — 60 + 60 = 120 XLM exceeds the 100 XLM cap.
+/// `dispatch_gate_inner` reads that persisted total into its private image
+/// before evaluating — 60 + 60 = 120 XLM exceeds the 100 XLM cap.
 ///
 /// This is the live-network counterpart to
 /// `pay_two_phase_per_period_cap_second_call_denied_by_persisted_window`

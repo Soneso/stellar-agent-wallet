@@ -17,7 +17,7 @@
 use super::*;
 use crate::mainnet::authority::MainnetAuthority;
 use crate::mainnet::digest::{BindingFacts, bindings_digest};
-use crate::mainnet::fixtures::{ResolverFixture, SIGNER_SEED};
+use crate::mainnet::fixtures::{ResolverFixture, SIGNER_SEED, rate_entry};
 use crate::mainnet::resolve::{
     InvalidationStage, TxSignRequest, invalidate_unconsumed, resolve_tx_sign,
 };
@@ -571,6 +571,49 @@ fn fixture_facts(f: &ResolverFixture) -> Facts {
     Facts::new(f, &destination_of(&f.envelope))
 }
 
+/// A restricted payment keeps the code of a window that cannot be loaded: an
+/// earlier build's total budget without a policy pin, and an authentic hold
+/// whose accounting horizon overflows.
+#[tokio::test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn restricted_payment_keeps_the_code_of_an_unloadable_window() {
+    for code in [
+        "policy.total_epoch_unavailable",
+        "policy.accounting_overflow",
+    ] {
+        let f = ResolverFixture::new();
+        let live = Arc::new(AtomicUsize::new(0));
+        let entry = rate_entry(86_400, "1d", 10, f.now);
+        f.window.record_and_persist(&f.profile, &[entry]).unwrap();
+        if code == "policy.total_epoch_unavailable" {
+            f.window
+                .seal_earlier_build_for_test(&f.profile, Some(6))
+                .unwrap();
+            let pin = stellar_agent_core::profile::schema::policy_pin_entry_ref(
+                &f.profile.policy_window_state_key_id,
+            );
+            keyring_core::Entry::new(&pin.service, &pin.account)
+                .unwrap()
+                .delete_credential()
+                .unwrap();
+        } else {
+            f.window.reseal_edited_for_test(&f.profile, |wire| {
+                let scope = wire["chain_scope"].clone();
+                let record = &mut wire["entries"][0]["records"][0];
+                record["chain_scope"] = scope;
+                record["status"] = "pending".into();
+                record["max_time"] = u64::MAX.into();
+            });
+        }
+        let policy = policy(&f, ALLOW, OUTER_CAP);
+        let error = restricted(&f, &policy, &policy_authority(&f), fixture_facts(&f), &live)
+            .await
+            .unwrap_err();
+        assert_eq!(stellar_agent_core::WalletError::from(error).code(), code);
+    }
+}
+
 #[tokio::test]
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
@@ -672,15 +715,7 @@ async fn unrestricted_resolution_keeps_literal_singleton_facts() {
     ))
     .await
     .unwrap();
-    let hold = WindowEntry::new(
-        StateKey::new("operator", 1, "rate_limit", 86_400),
-        f.now,
-        1,
-        WindowLimit::Count {
-            window: "1d".to_owned(),
-            max_calls: 10,
-        },
-    );
+    let hold = rate_entry(86_400, "1d", 10, f.now);
     assert_eq!(auth.entries(), &[hold.clone(), hold][..]);
     assert_eq!(auth.expires_at_ms(), f.now + 60_000);
     assert_eq!(
@@ -694,12 +729,12 @@ async fn unrestricted_resolution_keeps_literal_singleton_facts() {
     );
     let events = observed.lock().unwrap().clone();
     assert_eq!(
-        events.len(),
-        1,
-        "unrestricted resolution performs one evaluation and no private hydration"
+        events
+            .iter()
+            .map(|event| (event.0.as_str(), event.2))
+            .collect::<Vec<_>>(),
+        [("hydrate", f.now), ("stellar_pay_commit", f.now)]
     );
-    assert_eq!(events[0].0, "stellar_pay_commit");
-    assert_eq!(events[0].2, f.now);
     let requests = server.received_requests().await.unwrap();
     let reads: Vec<serde_json::Value> = requests
         .iter()

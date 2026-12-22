@@ -1,0 +1,3 @@
+- A permitted mainnet commit over MCP is no longer refused with `network.mainnet_authorization_refused` when another tool call runs at the same time.
+- `stellar-agent pay` on testnet checks home domain rules against the counterparty cache. It previously refused every payment to an account with a home domain under such a rule.
+- The commands `pay`, `claim`, `trustline`, `accounts create`, `trade` and `vault` on testnet keep the codes `policy.accounting_invalid` and `policy.accounting_overflow`. They previously answered `policy.engine_required`.
