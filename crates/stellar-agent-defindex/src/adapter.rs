@@ -50,21 +50,17 @@
 //! `DefiAdapterError::InvalidArguments`, never `.unwrap()` or panic.
 
 use std::any::Any;
-use std::time::Duration;
 
 use async_trait::async_trait;
 
 use stellar_agent_core::ContextRuleId;
-use stellar_agent_core::profile::caip2::Caip2;
-use stellar_agent_core::profile::schema::DEFAULT_SUBMIT_TIMEOUT_SECS;
-use stellar_agent_core::protocol_consts::ESTIMATED_LEDGER_CLOSE_SECONDS;
 use stellar_agent_core::rpc_budget::SequentialRpcBudget;
-use stellar_agent_defi::adapter::{DefiAdapter, DefiAdapterCtx, DefiAdapterError, DefiPreview};
+use stellar_agent_defi::adapter::{
+    DefiAdapter, DefiAdapterCtx, DefiAdapterError, DefiPreview, extract_submit_ctx,
+};
 use stellar_agent_defi::dispatch::SubmitWitness;
 use stellar_agent_defi::scval::contract_strkey_to_sc_address;
-use stellar_agent_network::signing::ledger_witness::AUTH_VALIDITY_LEDGERS;
 use stellar_agent_network::{StellarRpcClient, refuse_mainnet_write};
-use stellar_agent_smart_account::signing::ledger_witness::checked_secondary_rpc_url;
 use stellar_agent_smart_account::submit::{
     DeclaredSubInvocations, DeclaredTransfer, SubmitInvokeArgs, submit_signed_invoke,
 };
@@ -90,12 +86,6 @@ const DEFINDEX_DEPOSIT_FN: &str = "deposit";
 ///
 /// Matches the DeFindex vault contract interface.
 const DEFINDEX_WITHDRAW_FN: &str = "withdraw";
-
-/// How long the authorization of a call stays valid if every ledger takes the
-/// estimated close time. The authorization counts ledgers, so faster ledgers end
-/// it earlier. The envelope itself carries no time bound.
-const AUTHORIZATION_LIFETIME: Duration =
-    Duration::from_secs(AUTH_VALIDITY_LEDGERS as u64 * ESTIMATED_LEDGER_CLOSE_SECONDS as u64);
 
 /// Operation label for `submit_signed_invoke` observability logs.
 const DEFINDEX_SUBMIT_OP_LABEL: &str = "defindex_vault";
@@ -496,48 +486,6 @@ fn require_recorder<'a>(
     })
 }
 
-fn extract_submit_ctx<'a>(
-    ctx: &'a DefiAdapterCtx<'_>,
-) -> Result<
-    (
-        &'a (dyn stellar_agent_network::Signer + Send + Sync),
-        &'a str,
-        &'a str,
-        Duration,
-    ),
-    DefiAdapterError,
-> {
-    let signer = ctx
-        .signer
-        .ok_or_else(|| DefiAdapterError::InvalidArguments {
-            reason: "submit ctx missing signer (use DefiAdapterCtx::new_with_submit_ctx)"
-                .to_owned(),
-        })?;
-    let network_passphrase =
-        ctx.network_passphrase
-            .ok_or_else(|| DefiAdapterError::InvalidArguments {
-                reason: "submit ctx missing network_passphrase".to_owned(),
-            })?;
-    let chain_id = ctx
-        .chain_id
-        .ok_or_else(|| DefiAdapterError::InvalidArguments {
-            reason: "submit ctx missing chain_id".to_owned(),
-        })?;
-    Ok((signer, network_passphrase, chain_id, phase_timeout(ctx)))
-}
-
-/// The time each phase of a call may take: the inspection, the second read, the
-/// steps before the send, and the send with the confirmation poll.
-///
-/// It is the context's timeout, at most [`AUTHORIZATION_LIFETIME`]. Each phase
-/// counts from its own start, so the poll can wait beyond the end of the
-/// authorization.
-pub(crate) fn phase_timeout(ctx: &DefiAdapterCtx<'_>) -> Duration {
-    ctx.timeout
-        .unwrap_or(Duration::from_secs(DEFAULT_SUBMIT_TIMEOUT_SECS))
-        .min(AUTHORIZATION_LIFETIME)
-}
-
 /// Refuses an invalid source address, then a mainnet passphrase or endpoint.
 ///
 /// The function sends no request.
@@ -572,21 +520,8 @@ pub fn refuse_request(
     from_address: &str,
     ctx: &DefiAdapterCtx<'_>,
 ) -> Result<(), DefiAdapterError> {
-    refuse_target(from_address, ctx)?;
-    let passphrase = ctx.network_passphrase.unwrap_or_default();
-    let chain = ctx.chain_id.and_then(|chain_id| chain_id.parse().ok());
-    if chain.is_none() || chain != Caip2::from_passphrase(passphrase) {
-        return Err(DefiAdapterError::InvalidArguments {
-            reason: "chain_id does not belong to the network passphrase".to_owned(),
-        });
-    }
-    let secondary = checked_secondary_rpc_url(
-        ctx.primary_rpc.url(),
-        ctx.secondary_rpc.map(StellarRpcClient::url),
-        passphrase,
-    )
-    .map_err(|e| DefiAdapterError::from(&e))?;
-    refuse_mainnet_write(passphrase, secondary).map_err(|_| DefiAdapterError::MainnetWriteForbidden)
+    encode_c_strkey_address(from_address).map_err(|e| encoding_failed(&e))?;
+    stellar_agent_defi::adapter::refuse_request(ctx)
 }
 
 fn encoding_failed(error: &VaultScValError) -> DefiAdapterError {
@@ -934,6 +869,9 @@ mod tests {
     /// of a phase is capped.
     #[tokio::test]
     async fn the_timeout_bounds_the_reads_and_has_a_cap() {
+        use std::time::Duration;
+        use stellar_agent_core::profile::schema::DEFAULT_SUBMIT_TIMEOUT_SECS;
+        use stellar_agent_defi::adapter::phase_timeout;
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let rpc =
             StellarRpcClient::new(&format!("http://{}", silent.local_addr().unwrap())).unwrap();

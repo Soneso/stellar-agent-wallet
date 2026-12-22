@@ -15,7 +15,6 @@ use stellar_agent_defi::adapter::{DefiAdapterCtx, DefiAdapterError};
 use stellar_agent_network::{WasmHashFetch, fetch_contract_wasm_hash};
 
 use crate::abi::{VaultAbiError, VaultCall, WalletAssetStrategySet};
-use crate::adapter::phase_timeout;
 use crate::criteria::upgradable::{UpgradableDenialReason, UpgradableEvalExt};
 use crate::pins::{DefindexPinError, is_blend_strategy, verify_defindex_vault_wasm};
 use crate::roles::{VaultManagementMode, VaultRolesSnapshot, read_vault_roles};
@@ -23,6 +22,7 @@ use crate::storage::{
     VaultStorageFetchError, fetch_vault_instance_storage, read_vault_assets,
     read_vault_upgradable_flag,
 };
+use stellar_agent_defi::adapter::phase_timeout;
 
 /// What one inspection read from a vault that runs the pinned code.
 #[derive(Debug, Clone)]

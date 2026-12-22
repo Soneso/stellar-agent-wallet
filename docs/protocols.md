@@ -247,7 +247,7 @@ review of the rebuilt protocol.
   - Slippage must be an absolute floor (`amount_out_min`). A percent-string slippage is refused, fail-closed.
   - An on-chain `router_get_amounts_out` re-fetch runs immediately before signing; an absent quote or a quote below the absolute floor refuses the swap. This re-check is a front-run floor using the same routine the swap uses, not an independent price oracle.
   - Token inputs are SEP-41/SAC canonicalized; ambiguous inputs (bare code, non-canonicalizing code+issuer) are refused before signing.
-  - The swap deadline is a Unix timestamp that defaults to the current time plus 300 seconds when omitted. A deadline at or before the current time, or more than 3600 seconds ahead, is refused.
+  - The swap deadline is a Unix timestamp that the wallet sets 300 seconds ahead after settling open reservations and before checking the router pin when the caller omits it. A deadline at or before the current time, or more than 3600 seconds ahead, is refused.
   - The swap path is an explicit address vector; it is never auto-routed.
   - Soroswap is the only wired venue; routes through an un-allowlisted venue are refused, and the router WASM pin is verified first.
   - The Soroswap aggregator, Aquarius/Phoenix execution, classic SDEX limit orders (`CreatePassiveSellOffer`), and oracle price-deviation checks are out of scope.

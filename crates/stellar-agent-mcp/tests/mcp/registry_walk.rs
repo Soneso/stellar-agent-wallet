@@ -1249,7 +1249,8 @@ fn value_kind_classification_matches_design() {
 /// writer (the fail-closed audit pre-flight) before doing so.
 ///
 /// The acquisition is `require_value_audit_writer(` for a handler that
-/// acquires the writer itself, and `.write_audit()` for the four classic
+/// acquires the writer itself, `.submit_defi(` for swaps and vault operations,
+/// and `.write_audit()` for the four classic
 /// commit handlers, which acquire it through the server's `write_audit`:
 /// that routes a mainnet write through the anchored audit readiness and every
 /// other write through `require_value_audit_writer`, which
@@ -1282,17 +1283,17 @@ const MOVES_VALUE_COMMIT_HANDLER_SOURCES: &[(&str, &str, &str)] = &[
     (
         "stellar_dex_trade",
         include_str!("../../src/tools/dex_trade.rs"),
-        "require_value_audit_writer(",
+        ".submit_defi(",
     ),
     (
         "stellar_defindex_vault_deposit",
         include_str!("../../src/tools/vault.rs"),
-        "require_value_audit_writer(",
+        ".submit_defi(",
     ),
     (
         "stellar_defindex_vault_withdraw",
         include_str!("../../src/tools/vault.rs"),
-        "require_value_audit_writer(",
+        ".submit_defi(",
     ),
     (
         "stellar_x402_authenticated_payment",
@@ -1341,7 +1342,7 @@ const MOVES_VALUE_SIMULATE_PHASE_EXEMPT: &[&str] = &[
 ];
 
 /// Every `MovesValue`-classified tool either has its commit/submit handler
-/// source scanned for `require_value_audit_writer`
+/// source scanned for direct or shared writer acquisition
 /// ([`MOVES_VALUE_COMMIT_HANDLER_SOURCES`]) or is an explicitly documented
 /// exemption ([`MOVES_VALUE_SIMULATE_PHASE_EXEMPT`]).
 ///
@@ -1372,6 +1373,17 @@ fn every_moves_value_commit_handler_calls_require_value_audit_writer() {
         );
     }
 
+    assert_calls_in_order(
+        "submission_record.rs",
+        include_str!("../../src/tools/submission_record.rs"),
+        "pub(super) async fn submit_defi(",
+        &[
+            "require_value_audit_writer(",
+            "enrolled_keyring_signer(",
+            "build_recorder(",
+            ".submit(",
+        ],
+    );
     for (tool_name, source, acquisition) in MOVES_VALUE_COMMIT_HANDLER_SOURCES {
         assert!(
             production_half(source).contains(acquisition),

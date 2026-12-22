@@ -60,7 +60,7 @@ Before signing, each one:
    supplies the secondary endpoint. `vault` requires it and verifies the vault
    WASM hash on both endpoints before policy evaluation. `trade` verifies the
    router WASM hash inside the adapter, after policy evaluation and the signer
-   load, and cross-checks it when a secondary is configured.
+   load, and requires both endpoints for the cross-check.
 4. Evaluates the operator policy engine for the tool descriptor. A `Deny`
    refuses with `policy.deny.<code>`. A `RequireApproval` refuses with
    `policy.approval_required`. Neither the CLI nor the MCP server has an
@@ -87,7 +87,7 @@ Shared guardrails: no raw-vector or opaque-calldata signing; a venue/WASM pin is
 verified before any signing. Predicted post-op figures are display-only and
 never gate signing. `pool init` refuses mainnet and protected testnet before
 taking the lock. The DeFindex vault WASM hash is identical on testnet and mainnet; Soroswap resolves
-different pinned addresses per network. The MCP DeFi tools refuse a mainnet profile at
+different pinned addresses per network. The MCP DeFi signing tools refuse a mainnet profile at
 entry with `network.mainnet_write_forbidden`, before the policy gate and any RPC
 request. They refuse protected testnet at entry with
 `profile.protected_writes_unavailable`.
@@ -212,6 +212,8 @@ router WASM-hash pin, and an on-chain `router_get_amounts_out` slippage re-check
 immediately before signing. An absent quote or a quote below the floor refuses
 the swap. This re-check is a front-run floor using the swap's own routine, not an
 independent oracle.
+
+Swaps require standard testnet. Before the policy or any request, the wallet checks the source, amounts, path, any supplied deadline and both RPC targets. After settling open reservations, the wallet sets an omitted deadline 300 seconds ahead, before checking the router pin. The router pin, fresh quote and authorization count share one `submit_timeout_seconds` budget. The wallet bounds that budget and the submission timeout by 500 seconds and the remaining time to the swap deadline. The send and confirmation poll share a fresh budget of that same capped duration. Near the swap deadline, a sent swap can return `submission.tx_timeout` before the full profile timeout elapses. Check the transaction hash before retrying.
 
 `--amount-out-min` is an absolute minimum-output floor in base units, not a
 slippage percentage. A percent-string slippage is refused, fail-closed. Token

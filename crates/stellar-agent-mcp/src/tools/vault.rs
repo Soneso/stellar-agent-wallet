@@ -59,10 +59,11 @@ use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 
 use stellar_agent_core::observability::redact_strkey_first5_last5;
-use stellar_agent_core::policy::v1::{ValueClass, ValueEffects};
+use stellar_agent_core::policy::v1::ValueEffects;
 use stellar_agent_core::profile::caip2::validate_chain_id_matches_profile;
-use stellar_agent_defi::adapter::{DefiAdapter, DefiAdapterCtx};
-use stellar_agent_defi::dispatch::{GateOutcome, dispatch_gate};
+use stellar_agent_defi::adapter::DefiAdapterCtx;
+
+use super::submission_record::defi_rpcs;
 use stellar_agent_defindex::{
     abi::{VaultCall, VaultDepositArgs, VaultWithdrawArgs, WalletAssetStrategySet},
     adapter::{DefindexVaultAdapter, refuse_request},
@@ -70,7 +71,6 @@ use stellar_agent_defindex::{
     pins::vault_contract_pin,
     roles::VaultManagementMode,
 };
-use stellar_agent_network::{StellarRpcClient, enrolled_keyring_signer};
 
 use crate::server::WalletServer;
 use crate::tools::common::{DispatchOutcome, ToolError, business_error_result};
@@ -312,16 +312,15 @@ impl WalletServer {
         validate_chain_id_matches_profile(chain_id, self.security_profile()).map_err(|e| {
             rmcp::ErrorData::invalid_params(format!("chain_id mismatch: {e}"), None)
         })?;
-        let (primary_rpc, secondary_rpc) = vault_rpcs(&self.context.rpc_url, secondary_rpc_url)?;
+        let (primary_rpc, secondary_rpc) =
+            defi_rpcs("vault", &self.context.rpc_url, secondary_rpc_url)?;
         let vault_pin = vault_contract_pin(call.vault_address(), chain_id);
-        let ctx = DefiAdapterCtx::new_with_submit_ctx(
+        let ctx = DefiAdapterCtx::for_profile(
             &vault_pin,
             &primary_rpc,
-            None,
-            Some(self.context.network_passphrase()),
-            Some(chain_id),
             secondary_rpc.as_ref(),
-            Some(self.profile.submit_timeout()),
+            &self.context,
+            &self.profile,
         );
 
         if let Err(e) = refuse_request(call.source_address(), &ctx) {
@@ -389,22 +388,8 @@ impl WalletServer {
             "from_address": call.source_address(),
         });
         let effects = ValueEffects::new(call.value_legs(assets));
-        let dispatch_outcome = self
-            .dispatch_gate_with_value(
-                Call::TOOL,
-                &args_value,
-                chain_id,
-                ValueClass::Value(effects.clone()),
-                None,
-                None,
-            )
-            .await?;
-        if matches!(dispatch_outcome, DispatchOutcome::RequireApproval(_)) {
-            return Err(ToolError::Business(
-                crate::tools::common::single_shot_require_approval_error(),
-            ));
-        }
-        Ok((dispatch_outcome, effects))
+        self.defi_policy_gate(Call::TOOL, &args_value, chain_id, effects)
+            .await
     }
 
     /// The shared tail of both vault tools: audit pre-flight, DeFi dispatch
@@ -418,119 +403,35 @@ impl WalletServer {
         dispatch_outcome: DispatchOutcome,
         effects: ValueEffects,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // Shortens the context's lifetime to the borrows added below.
-        let mut ctx: DefiAdapterCtx<'_> = ctx;
-        // ── Audit pre-flight (fail-closed) ────────────────────────────────────
-        // Proves the profile's audit chain-root key is acquirable BEFORE the
-        // dispatch gate below is consumed, the signer is loaded, or the
-        // operation is submitted. Reused (not re-acquired) for
-        // `DefiAdapterCtx::audit_writer`.
-        let audit_profile_name = self.profile_name_for_approval();
-        let audit_writer = match crate::tools::value_audit::require_value_audit_writer(
-            &self.profile,
-            &audit_profile_name,
-            self.audit_binding,
-        ) {
-            Ok(w) => w,
-            Err(err) => return Ok(business_error_result(err.code(), err.to_string())),
-        };
-
-        // ── DeFi dispatch gate ────────────────────────────────────────────────
-        // "vault" is a live verb, for which the gate always returns Allow.
-        let Ok(GateOutcome::Allow(witness)) = dispatch_gate("vault", call.vault_address()) else {
-            return Err(rmcp::ErrorData::internal_error("vault.gate_error", None));
-        };
-
-        // ── Load signer ───────────────────────────────────────────────────────
-        let signer_handle = match enrolled_keyring_signer(
-            &self.profile_name_for_approval(),
-            &self.profile,
-            &self.profile.mcp_signer_default.account,
-            self.established_owner().as_ref(),
-        )
-        .await
-        {
-            Ok(h) => h,
-            Err(err) => {
-                if matches!(&err, stellar_agent_core::error::WalletError::Auth(_)) {
-                    return Ok(business_error_result(err.code(), err.to_string()));
-                }
-                return Ok(business_error_result(
-                    "vault.signer_load_failed",
-                    "could not load signer from keyring",
-                ));
-            }
-        };
-
-        ctx.signer = Some(&signer_handle);
-        let sequence_floor_hook = crate::sequence_floor::hook(&self.sequence_floor);
-        // Thread the shared confirmed-sequence floor so this adapter's own
-        // account fetch benefits from the same bounded catch-up poll the
-        // classic commit verbs use, and its confirmed submit advances the
-        // same floor.
-        ctx.sequence_floor = Some(&sequence_floor_hook);
-        // Thread the pre-flight-acquired audit writer into the adapter
-        // context. The attached submission recorder owns the submission's
-        // audit rows, so a confirmed submit writes no ValueActionSubmitted
-        // row; the pre-flight above is what fails closed.
-        ctx.audit_writer = Some(std::sync::Arc::clone(&audit_writer));
-
-        // Record the submission before the bytes leave: the receipt, the
-        // pending audit row and the spending-window reservation. The recorder
-        // records a reported success on the receipt and in the reservation
-        // when the policy made one, leaves them standing on every other
-        // answer, and writes no row for a reported success.
-        let now_ms = stellar_agent_core::timefmt::now_unix_ms()
-            .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?;
-        let recorder = match crate::tools::submission_record::build_recorder(
-            crate::tools::submission_record::CommitRecord {
-                policy_decision: dispatch_outcome.audit_decision(),
-                profile: &self.profile,
-                profile_name: audit_profile_name,
-                tool: Call::TOOL,
-                chain_id: chain_id.to_owned(),
-                legs: effects.legs().iter().map(Into::into).collect(),
-                engine: self.policy_engine.as_ref(),
-                registry: &self.tool_registry,
-                value_class: ValueClass::Value(effects),
-                audit: std::sync::Arc::clone(&audit_writer),
-                nonce_id: None,
-                approval_nonce: None,
-                approval_dir: None,
-                now_ms,
-                provenance: None,
-            },
-            Some(&sequence_floor_hook),
-        ) {
-            Ok(r) => r,
-            Err(err) => return Ok(business_error_result(err.code(), err.message())),
-        };
-        ctx.submission_recorder = Some(&recorder);
-
         let vault_redacted = redact_strkey_first5_last5(call.vault_address());
         let from_redacted = redact_strkey_first5_last5(call.source_address());
         let roles_summary = inspection.roles.disclosure_summary();
         let preview_summary = call.preview(chain_id, inspection).summary();
-        tracing::info!(
-            verb = "vault",
-            action = Call::ACTION,
-            vault_redacted = vault_redacted,
-            from_redacted = from_redacted,
-            management_mode = ?inspection.management_mode,
-            roles = %roles_summary,
-            upgradable = inspection.is_upgradable,
-            preview = %preview_summary,
-            request_id = witness.request_id(),
-            "DeFindex vault: ordered gate passed, submitting {} via adapter",
-            Call::ACTION
-        );
-
-        // ── Delegate to DefindexVaultAdapter::submit ──────────────────────────
-        let submit_result = DefindexVaultAdapter::new(&inspection.assets)
-            .submit(call, &ctx, witness)
-            .await;
-
-        match submit_result {
+        match self
+            .submit_defi(
+                Call::TOOL,
+                &DefindexVaultAdapter::new(&inspection.assets),
+                call,
+                ctx,
+                (dispatch_outcome, effects),
+                |request_id| {
+                    tracing::info!(
+                        verb = "vault",
+                        action = Call::ACTION,
+                        vault_redacted = vault_redacted,
+                        from_redacted = from_redacted,
+                        management_mode = ?inspection.management_mode,
+                        roles = %roles_summary,
+                        upgradable = inspection.is_upgradable,
+                        preview = %preview_summary,
+                        request_id,
+                        "DeFindex vault: ordered gate passed, submitting {} via adapter",
+                        Call::ACTION
+                    )
+                },
+            )
+            .await
+        {
             Ok(()) => {
                 let resp = json!({
                     "status": "submitted",
@@ -546,33 +447,9 @@ impl WalletServer {
                     serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".to_owned());
                 Ok(CallToolResult::success(vec![Content::text(json_str)]))
             }
-            Err(e) => Ok(crate::tools::submission_record::defi_submit_error_result(
-                &e,
-                "vault.submit_failed",
-            )),
+            Err(e) => e.into_result(),
         }
     }
-}
-
-/// Builds the primary RPC client and, when the call names one, the secondary.
-fn vault_rpcs(
-    rpc_url: &str,
-    secondary_rpc_url: Option<&str>,
-) -> Result<(StellarRpcClient, Option<StellarRpcClient>), rmcp::ErrorData> {
-    let primary_rpc = StellarRpcClient::new(rpc_url).map_err(|e| {
-        rmcp::ErrorData::internal_error(format!("vault.rpc_init_failed: {e}"), None)
-    })?;
-    let secondary_rpc = secondary_rpc_url
-        .map(|url| {
-            StellarRpcClient::new(url).map_err(|e| {
-                rmcp::ErrorData::internal_error(
-                    format!("vault.secondary_rpc_init_failed: {e}"),
-                    None,
-                )
-            })
-        })
-        .transpose()?;
-    Ok((primary_rpc, secondary_rpc))
 }
 
 /// Inspects the vault of `call`, answers a failed step in this surface's fixed
@@ -1115,7 +992,7 @@ mod secondary_rule_tests {
 }
 
 #[cfg(test)]
-mod shared_step_tests {
+pub(super) mod shared_step_tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
@@ -1135,6 +1012,7 @@ mod shared_step_tests {
     use stellar_agent_core::profile::schema::Profile;
     use stellar_agent_defindex::pins::DEFINDEX_VAULT_WASM_HASH;
     use stellar_agent_defindex::storage::build_unit_variant_scval_key;
+    use stellar_agent_network::StellarRpcClient;
     use stellar_agent_test_support::echo_id_responder::KeyedLedgerEntriesResponder;
     use stellar_agent_test_support::xdr_fixtures::{
         contract_instance_responder, defindex_vault_storage,
@@ -1363,17 +1241,17 @@ mod shared_step_tests {
 
     #[test]
     fn vault_rpcs_builds_the_primary_and_the_named_secondary() {
-        let (_, secondary) = vault_rpcs("http://127.0.0.1:1", None).unwrap();
+        let (_, secondary) = defi_rpcs("vault", "http://127.0.0.1:1", None).unwrap();
         assert!(secondary.is_none());
         let (primary, secondary) =
-            vault_rpcs("http://127.0.0.1:1", Some("http://127.0.0.1:2")).unwrap();
+            defi_rpcs("vault", "http://127.0.0.1:1", Some("http://127.0.0.1:2")).unwrap();
         assert_eq!(primary.url(), "http://127.0.0.1:1");
         assert_eq!(secondary.unwrap().url(), "http://127.0.0.1:2");
     }
 
     #[test]
     fn vault_rpcs_refuses_an_unusable_primary() {
-        let Err(error) = vault_rpcs("not a url", None) else {
+        let Err(error) = defi_rpcs("vault", "not a url", None) else {
             panic!("an unusable primary URL is refused");
         };
         assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
@@ -1386,7 +1264,7 @@ mod shared_step_tests {
 
     #[test]
     fn vault_rpcs_refuses_an_unusable_secondary() {
-        let Err(error) = vault_rpcs("http://127.0.0.1:1", Some("not a url")) else {
+        let Err(error) = defi_rpcs("vault", "http://127.0.0.1:1", Some("not a url")) else {
             panic!("an unusable secondary URL is refused");
         };
         assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
@@ -1399,7 +1277,7 @@ mod shared_step_tests {
         );
     }
 
-    struct RequireApprovalEngine;
+    pub(in crate::tools) struct RequireApprovalEngine;
 
     impl PolicyEngine for RequireApprovalEngine {
         fn evaluate(

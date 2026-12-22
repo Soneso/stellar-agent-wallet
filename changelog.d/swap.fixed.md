@@ -1,0 +1,2 @@
+- `trade` and `stellar_dex_trade` refuse protected profiles before endpoint overrides and reject invalid swap arguments or an unusable witness endpoint before policy evaluation, key access or any request.
+- Swaps apply the profile timeout to the router pin, quote and authorization count together, and to submission. Both limits respect the remaining swap lifetime and the estimated authorization lifetime. The CLI previously ignored the profile timeout.

@@ -1133,13 +1133,13 @@ moves the rule with `smart-account migrate-verifier` or removes it.
 
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
-| `chain_id` | string | yes | |
+| `chain_id` | string | yes | `stellar:testnet` on standard testnet. Protected testnet refuses with `profile.protected_writes_unavailable`. |
 | `from_address` | string | yes | Wallet smart-account address (C-strkey). |
-| `qty_in` | i128 decimal string | yes | Exact input amount, native base units (7-decimal). A raw JSON number is rejected. |
+| `qty_in` | i128 decimal string | yes | Positive input amount, native base units (7-decimal). A raw JSON number is rejected. |
 | `qty_out_min` | i128 decimal string | yes | Absolute minimum output (non-negative integer, not a percent). A raw JSON number is rejected. |
-| `path` | array (string) | yes | First element input token, last output token; each a C-strkey, `"native"`, or `"CODE:ISSUER"`. |
-| `deadline` | integer (u64) | no | Unix seconds; defaults to `now + 300s`. |
-| `secondary_rpc_url` | string | no | On standard testnet, this overrides the secondary endpoint. If omitted, the tool uses the profile endpoint. Credentials are refused. A mainnet profile refuses the call at entry with `network.mainnet_write_forbidden`. |
+| `path` | array (string) | yes | Two to five tokens. First element input token, last output token; each a C-strkey, `"native"`, or `"CODE:ISSUER"`. |
+| `deadline` | integer (u64) | no | Unix seconds, 1 to 3600 seconds ahead. The tool sets the default after settling open reservations and returns the effective value in `preview.deadline` even when omitted (default `now + 300s`). |
+| `secondary_rpc_url` | string | no | On standard testnet, this overrides the secondary endpoint. The argument or the profile must supply a secondary on another host before policy evaluation. Credentials are refused. A mainnet profile refuses the call at entry with `network.mainnet_write_forbidden`. |
 
 ### stellar_dex_quote arguments
 

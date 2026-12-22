@@ -234,7 +234,7 @@ impl stellar_agent_network::SequenceFloorHook for TrackerHook<'_> {
 
 /// Builds a [`SequenceFloorHook`](stellar_agent_network::SequenceFloorHook)
 /// borrowing `tracker`, for threading into `DefiAdapterCtx::sequence_floor`
-/// at the DeFi MCP tool call sites (`dex_trade`, `vault`).
+/// in the shared DeFi submission step.
 pub(crate) fn hook(
     tracker: &TokioMutex<SequenceFloorTracker>,
 ) -> impl stellar_agent_network::SequenceFloorHook + '_ {

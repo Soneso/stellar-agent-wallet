@@ -13,19 +13,173 @@ use rmcp::model::CallToolResult;
 use stellar_agent_core::audit_log::schema::ValueLegRecord;
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::error::{SubmissionError, WalletError};
-use stellar_agent_core::policy::v1::ValueClass;
+use stellar_agent_core::policy::v1::{ValueClass, ValueEffects};
 use stellar_agent_core::policy::{PolicyEngine, ToolDescriptor};
 use stellar_agent_core::profile::schema::Profile;
+use stellar_agent_defi::adapter::{DefiAdapter, DefiAdapterCtx};
+use stellar_agent_defi::dispatch::{GateOutcome, dispatch_gate};
 use stellar_agent_network::submission_flow::{
     self, PreparedRecorder, RecorderInputs, UnresolvedSubmission, assemble_recorder,
     checked_sizing, open_receipts,
 };
 use stellar_agent_network::{
     ApprovalTombstone, CheckedChain, CheckedWriteContext, RecorderSubmitGrant, SequenceFloorHook,
-    SubmitGrant, WalletSubmissionRecorder,
+    StellarRpcClient, SubmitGrant, WalletSubmissionRecorder, enrolled_keyring_signer,
 };
 
-use super::common::profile_bound_descriptor;
+use super::common::{DispatchOutcome, ToolError, business_error_result, profile_bound_descriptor};
+use crate::server::WalletServer;
+
+/// Builds the primary RPC client and, when the call names one, the secondary.
+pub(super) fn defi_rpcs(
+    prefix: &str,
+    rpc_url: &str,
+    secondary_rpc_url: Option<&str>,
+) -> Result<(StellarRpcClient, Option<StellarRpcClient>), rmcp::ErrorData> {
+    let primary_rpc = StellarRpcClient::new(rpc_url).map_err(|e| {
+        rmcp::ErrorData::internal_error(format!("{prefix}.rpc_init_failed: {e}"), None)
+    })?;
+    let secondary_rpc = secondary_rpc_url
+        .map(|url| {
+            StellarRpcClient::new(url).map_err(|e| {
+                rmcp::ErrorData::internal_error(
+                    format!("{prefix}.secondary_rpc_init_failed: {e}"),
+                    None,
+                )
+            })
+        })
+        .transpose()?;
+    Ok((primary_rpc, secondary_rpc))
+}
+
+impl WalletServer {
+    /// Contract wallets have no classic reserve or counterparty identity view.
+    /// Both single-shot tools refuse an approval request.
+    pub(super) async fn defi_policy_gate(
+        &self,
+        tool: &'static str,
+        args_value: &serde_json::Value,
+        chain_id: &str,
+        effects: ValueEffects,
+    ) -> Result<(DispatchOutcome, ValueEffects), ToolError> {
+        let dispatch_outcome = self
+            .dispatch_gate_with_value(
+                tool,
+                args_value,
+                chain_id,
+                ValueClass::Value(effects.clone()),
+                None,
+                None,
+            )
+            .await?;
+        if matches!(dispatch_outcome, DispatchOutcome::RequireApproval(_)) {
+            return Err(ToolError::Business(
+                crate::tools::common::single_shot_require_approval_error(),
+            ));
+        }
+        Ok((dispatch_outcome, effects))
+    }
+
+    pub(super) async fn submit_defi(
+        &self,
+        tool: &'static str,
+        adapter: &dyn DefiAdapter,
+        args: &(dyn std::any::Any + Send + Sync),
+        ctx: DefiAdapterCtx<'_>,
+        (dispatch_outcome, effects): (DispatchOutcome, ValueEffects),
+        log: impl Fn(&str),
+    ) -> Result<(), ToolError> {
+        let mut ctx: DefiAdapterCtx<'_> = ctx;
+        let verb = adapter.verb();
+        let prefix = if verb == "trade" { "dex" } else { verb };
+        let audit_profile_name = self.profile_name_for_approval();
+        let audit_writer = match crate::tools::value_audit::require_value_audit_writer(
+            &self.profile,
+            &audit_profile_name,
+            self.audit_binding,
+        ) {
+            Ok(w) => w,
+            Err(err) => {
+                return Err(ToolError::Business(business_error_result(
+                    err.code(),
+                    err.to_string(),
+                )));
+            }
+        };
+
+        let Ok(GateOutcome::Allow(witness)) = dispatch_gate(verb, &ctx.pin.contract_address) else {
+            return Err(ToolError::Protocol(rmcp::ErrorData::internal_error(
+                format!("{prefix}.gate_error"),
+                None,
+            )));
+        };
+
+        let signer_handle = match enrolled_keyring_signer(
+            &audit_profile_name,
+            &self.profile,
+            &self.profile.mcp_signer_default.account,
+            self.established_owner().as_ref(),
+        )
+        .await
+        {
+            Ok(h) => h,
+            Err(err) => {
+                if matches!(&err, stellar_agent_core::error::WalletError::Auth(_)) {
+                    return Err(ToolError::Business(business_error_result(
+                        err.code(),
+                        err.to_string(),
+                    )));
+                }
+                return Err(ToolError::Business(business_error_result(
+                    format!("{prefix}.signer_load_failed"),
+                    "could not load signer from keyring",
+                )));
+            }
+        };
+
+        ctx.signer = Some(&signer_handle);
+        let sequence_floor_hook = crate::sequence_floor::hook(&self.sequence_floor);
+        ctx.sequence_floor = Some(&sequence_floor_hook);
+        ctx.audit_writer = Some(std::sync::Arc::clone(&audit_writer));
+
+        let now_ms = stellar_agent_core::timefmt::now_unix_ms().map_err(|e| {
+            ToolError::Protocol(rmcp::ErrorData::internal_error(
+                format!("clock_error: {e}"),
+                None,
+            ))
+        })?;
+        let recorder = build_recorder(
+            CommitRecord {
+                policy_decision: dispatch_outcome.audit_decision(),
+                profile: &self.profile,
+                profile_name: audit_profile_name,
+                tool,
+                chain_id: ctx.pin.network.clone(),
+                legs: effects.legs().iter().map(Into::into).collect(),
+                engine: self.policy_engine.as_ref(),
+                registry: &self.tool_registry,
+                value_class: ValueClass::Value(effects),
+                audit: audit_writer,
+                nonce_id: None,
+                approval_nonce: None,
+                approval_dir: None,
+                now_ms,
+                provenance: None,
+            },
+            Some(&sequence_floor_hook),
+        )
+        .map_err(|err| ToolError::Business(submission_error_result(&err, "")))?;
+        ctx.submission_recorder = Some(&recorder);
+
+        log(witness.request_id());
+        adapter.submit(args, &ctx, witness).await.map_err(|e| {
+            ToolError::Business(defi_submit_error_result(
+                &e,
+                &format!("{prefix}.submit_failed"),
+            ))
+        })
+    }
+}
 
 /// The tool this server names as the way to reconcile a submission whose
 /// outcome is not known.

@@ -56,7 +56,7 @@ use std::{
 use stellar_agent_defi::acceptance_recorder::SubmissionRecordState;
 use stellar_agent_dex::{
     abi::TradeArgs,
-    adapter::validate_trade_args_pub,
+    adapter::{TradeArgError, validate_trade_args},
     pins::{
         SOROSWAP_ROUTER_ADDRESS_TESTNET, SOROSWAP_ROUTER_WASM_HASH_TESTNET,
         verify_soroswap_router_wasm,
@@ -510,16 +510,10 @@ fn acceptance_negative_amount_out_min_refused() {
         deadline: None,
     };
 
-    let result = validate_trade_args_pub(&args);
-    assert!(
-        result.is_err(),
-        "Acceptance FAIL — validate_trade_args must refuse amount_out_min=-1; got Ok"
-    );
-
-    eprintln!(
-        "Acceptance PASS — validate_trade_args refused amount_out_min=-1 with {:?}",
-        result.unwrap_err()
-    );
+    assert!(matches!(
+        validate_trade_args(&args),
+        Err(TradeArgError::Minimum)
+    ));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

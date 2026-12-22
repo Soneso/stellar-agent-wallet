@@ -216,9 +216,9 @@ enum Commands {
     ///
     /// Enforces the ordered trust gate: venue allowlist, router WASM-hash pin,
     /// on-chain slippage re-verify.  Requires absolute `amount_out_min` (not a
-    /// percent).  Signs and submits via the wallet's smart-account. Testnet
-    /// only. A mainnet profile refuses with `network.mainnet_write_forbidden`
-    /// before any key access or RPC request.
+    /// percent). Signs via the wallet's smart account on standard testnet.
+    /// Mainnet returns `network.mainnet_write_forbidden` and protected testnet
+    /// returns `profile.protected_writes_unavailable` before key access or RPC.
     Trade(commands::trade::TradeArgs),
 
     /// Create or remove a Stellar classic trustline (`ChangeTrust`).

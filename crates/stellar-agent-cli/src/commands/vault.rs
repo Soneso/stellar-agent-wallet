@@ -55,29 +55,23 @@ use clap::{Args, Subcommand};
 use serde_json::json;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::WalletError;
-use stellar_agent_core::policy::v1::{ValueClass, ValueEffects};
+use stellar_agent_core::policy::v1::ValueEffects;
 use stellar_agent_core::profile::loader as profile_loader;
 use stellar_agent_core::profile::schema::Profile;
 
-use stellar_agent_defi::adapter::{DefiAdapter, DefiAdapterCtx};
-use stellar_agent_defi::dispatch::{GateOutcome, dispatch_gate};
+use stellar_agent_defi::adapter::DefiAdapterCtx;
+
+use super::submission_record::{DefiOperation, defi_entry, defi_rpcs};
+use crate::common::network::EndpointUrlFlag;
+use crate::common::profile_access::injected_profile_load;
+use crate::common::render::render_json;
 use stellar_agent_defindex::{
     abi::{VaultCall, VaultDepositArgs, VaultWithdrawArgs},
     adapter::{DefindexVaultAdapter, refuse_request},
     inspection::{VaultInspectionError, inspect_vault},
     pins::vault_contract_pin,
 };
-use stellar_agent_network::{
-    StellarRpcClient, enrolled_keyring_signer, init_platform_keyring_store,
-};
-
-use crate::commands::policy_engine::{
-    build_v1_policy_engine, evaluate_value_moving_policy_with_value,
-};
-use crate::common::network::{EndpointFlags, EndpointUrlFlag, network_context_for_command};
-use crate::common::profile_access::{injected_profile_load, reconcile_loaded_profile};
-use crate::common::render::render_json;
-use crate::common::resolve_profile_name;
+use stellar_agent_network::init_platform_keyring_store;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Argument types
@@ -291,53 +285,14 @@ where
     LoadProfile: Fn(&str) -> Result<Profile, profile_loader::ProfileLoadError>,
     InitKeyring: Fn() -> Result<(), WalletError>,
 {
-    // ── Resolve the profile name ──────────────────────────────────────────────
-    // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
-    let resolved = resolve_profile_name(args.profile);
-    let profile_name = resolved.name.clone();
-
-    // ── Load profile ──────────────────────────────────────────────────────────
-    // Reconciliation runs here, after either the production loader or an
-    // injected test loader returns.
-    let profile = match reconcile_loaded_profile(load_profile(&profile_name), &resolved) {
-        Ok(p) => p,
-        Err(e) => {
-            render_json(&Envelope::<()>::err_raw(e.code(), e.message()));
-            return 1;
-        }
-    };
-
-    // ── Write admission ───────────────────────────────────────────────────────
-    // Standard testnet only. Before the flags, the keyring store, the signer,
-    // and any RPC request.
-    if let Err(e) =
-        crate::common::profile_access::ensure_cli_write_supported(&profile, &profile_name)
-    {
-        render_json(&Envelope::<()>::err(&e));
-        return 1;
-    }
-
-    // ── Network context ───────────────────────────────────────────────────────
-    // Built from the loaded profile before the keyring store is registered, so
-    // a refused endpoint input never initialises it.
-    let context = match network_context_for_command(
-        &profile,
-        &profile_name,
-        EndpointFlags {
-            network: None,
-            rpc_url: None,
-            secondary_rpc_url: args.secondary_rpc_url,
-        },
-    ) {
-        Ok(context) => context,
-        Err(e) => {
-            render_json(&Envelope::<()>::err(&e));
-            return 1;
-        }
-    };
-
-    let rpc_url = context.rpc_url.as_str();
-    let network_passphrase = context.network_passphrase();
+    let (profile, profile_name, context) =
+        match defi_entry(args.profile, args.secondary_rpc_url, load_profile) {
+            Ok(entry) => entry,
+            Err(e) => {
+                render_json(&e);
+                return 1;
+            }
+        };
     let chain_id = context.chain_id.caip2_str();
 
     // ── Structural validation ─────────────────────────────────────────────────
@@ -349,42 +304,22 @@ where
         return 1;
     }
 
-    // ── Build RPCs ────────────────────────────────────────────────────────────
-    let primary_rpc = match StellarRpcClient::new(rpc_url) {
-        Ok(r) => r,
+    let (primary_rpc, secondary_rpc) = match defi_rpcs(&context) {
+        Ok(pair) => pair,
         Err(e) => {
-            render_json(&Envelope::<()>::err_raw("rpc.init_failed", format!("{e}")));
+            render_json(&e);
             return 1;
         }
     };
-    let secondary_rpc: Option<StellarRpcClient> = match context
-        .secondary_rpc_url
-        .as_deref()
-        .map(StellarRpcClient::new)
-        .transpose()
-    {
-        Ok(s) => s,
-        Err(e) => {
-            render_json(&Envelope::<()>::err_raw(
-                "rpc.secondary_init_failed",
-                format!("{e}"),
-            ));
-            return 1;
-        }
-    };
-
     // ── Adapter context, for the inspection and the submission ────────────────
     let vault_pin = vault_contract_pin(call.vault_address(), chain_id);
-    let mut ctx = DefiAdapterCtx::new_with_submit_ctx(
+    let ctx = DefiAdapterCtx::for_profile(
         &vault_pin,
         &primary_rpc,
-        None,
-        Some(network_passphrase),
-        Some(chain_id),
         secondary_rpc.as_ref(),
-        Some(profile.submit_timeout()),
+        &context,
+        &profile,
     );
-
     // ── Refusals the wallet decides alone, before any request ─────────────────
     if let Err(e) = refuse_request(call.source_address(), &ctx) {
         return crate::commands::submission_record::render_defi_submit_error(
@@ -433,65 +368,27 @@ where
         }
     };
 
-    // Run the bounded reconciliation pass before the gate below counts the
-    // spending-window reservations: it expires the accounting holds past
-    // their horizon and records the outcomes it observes, while an unexpired
-    // reservation keeps its exposure.
-    let now_ms = match stellar_agent_core::timefmt::now_unix_ms() {
-        Ok(v) => v,
-        Err(e) => {
-            render_json(&Envelope::<()>::err_raw(
-                "wallet.clock_error",
-                e.to_string(),
-            ));
-            return 1;
-        }
-    };
-    crate::commands::submission_record::reconcile_open_reservations(
-        &profile,
-        &profile_name,
-        crate::common::profile_access::ProfileOrigin::Persisted,
-        &primary_rpc,
-        crate::commands::submission_record::settlement_oracle(&profile).as_ref(),
-        now_ms,
-        None,
-    )
-    .await;
-
-    // ── Operator policy evaluation (value-carrying; mirrors the MCP
-    // vault deposit and withdraw twins' `dispatch_gate_with_value`
-    // mechanism) ──────────────────────────────────────────────────────────
-    // The legs of a deposit come from the SAME inspected assets whose count matched
-    // the amounts above, and all legs from the SAME `call` the adapter submits
-    // (single-decode invariant).
-    crate::commands::submission_record::observe_intents(&profile, &profile_name).await;
-    let policy_engine =
-        match build_v1_policy_engine("vault", &profile.policy.engine, &profile, &profile_name) {
-            Ok(pe) => pe,
-            Err(msg) => {
-                render_json(&Envelope::<()>::err_raw(msg.code(), msg.to_string()));
-                return 1;
-            }
-        };
-    // The SAME effects the gate is about to size, kept for the submission
-    // record (single-derivation invariant).
     let effects = ValueEffects::new(call.value_legs(&inspection.assets));
     let policy_args = json!({
         "vault_address": call.vault_address(),
         "from_address": call.source_address(),
     });
-    if let Err(envelope) = evaluate_value_moving_policy_with_value(
-        policy_engine.as_ref(),
-        &profile,
-        Call::TOOL,
-        chain_id,
-        &policy_args,
-        ValueClass::Value(effects.clone()),
-        Call::VERB,
-    ) {
-        render_json(&envelope);
-        return 1;
-    }
+    let operation = DefiOperation {
+        profile: &profile,
+        profile_name,
+        ctx,
+        adapter: &DefindexVaultAdapter::new(&inspection.assets),
+        tool: Call::TOOL,
+        verb: Call::VERB,
+        effects,
+    };
+    let now_ms = match operation.evaluate(&policy_args).await {
+        Ok(now) => now,
+        Err(e) => {
+            render_json(&e);
+            return 1;
+        }
+    };
 
     // ── Mode-aware upgradable evaluation ──────────────────────────────────────
     if let Err(reason) = inspection.refuse_upgradable(call) {
@@ -502,83 +399,7 @@ where
         return 1;
     }
 
-    // ── DeFi dispatch gate (capability-witness seam) ──────────────────────────
-    let witness = match dispatch_gate("vault", call.vault_address()) {
-        Ok(GateOutcome::Allow(w)) => w,
-        Err(e) => {
-            render_json(&Envelope::<()>::err_raw("vault.gate_error", format!("{e}")));
-            return 1;
-        }
-    };
-
-    // ── Audit pre-flight (fail-closed) ────────────────────────────────────────
-    // Proves the profile's audit chain-root key is acquirable BEFORE the
-    // signer is loaded (below) or the operation is submitted. Reused (not
-    // re-acquired) for `DefiAdapterCtx::audit_writer`.
-    let audit_writer =
-        match crate::commands::value_audit::require_value_audit_writer(&profile, &profile_name) {
-            Ok(w) => w,
-            Err(e) => {
-                render_json(&Envelope::<()>::err(&e));
-                return 1;
-            }
-        };
-
-    // ── Load signer ───────────────────────────────────────────────────────────
-    let signer_entry_ref = &profile.mcp_signer_default;
-    let expected_g = signer_entry_ref.account.as_str();
-    let signer_handle =
-        match enrolled_keyring_signer(&profile_name, &profile, expected_g, None).await {
-            Ok(s) => s,
-            Err(e) => {
-                render_json(&Envelope::<()>::err(&e));
-                return 1;
-            }
-        };
-
-    ctx.signer = Some(&signer_handle);
-    // Thread the pre-flight-acquired audit writer into the context. With a
-    // recorder attached, the adapter emits no `ValueActionSubmitted` row on
-    // success. Failure paths emit `SaRawInvocation` when an audit writer is
-    // available. The audit pre-flight fails closed.
-    ctx.audit_writer = Some(std::sync::Arc::clone(&audit_writer));
-
-    // Record the submission before the bytes leave: the receipt, the pending
-    // audit row and the spending-window reservation. A reported success
-    // updates the receipt and keeps the exposure open through its accounting
-    // horizon or, without a time bound, until an operator clears it. The
-    // pending audit row stays open.
-    let recorder = match crate::commands::submission_record::build_recorder(
-        crate::commands::submission_record::SubmitRecord {
-            unvalued: None,
-            policy_decision: stellar_agent_core::audit_log::PolicyDecision::Allow,
-            profile: &profile,
-            profile_name: profile_name.clone(),
-            verb: Call::VERB,
-            tool: Call::TOOL,
-            chain_id,
-            effects: Some(&effects),
-            audit: Some(std::sync::Arc::clone(&audit_writer)),
-            now_ms,
-        },
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            render_json(&crate::commands::submission_record::error_envelope(
-                &e, "", "vault",
-            ));
-            return 1;
-        }
-    };
-    ctx.submission_recorder = Some(&recorder);
-
-    // ── Delegate to DefindexVaultAdapter::submit ──────────────────────────────
-    let adapter = DefindexVaultAdapter::new(&inspection.assets);
-    let submit_result = adapter
-        .submit(call as &(dyn std::any::Any + Send + Sync), &ctx, witness)
-        .await;
-
-    match submit_result {
+    match operation.submit_defi(call, now_ms).await {
         Ok(()) => {
             render_json(&Envelope::ok(json!({
                 "status": "submitted",
@@ -592,11 +413,10 @@ where
             })));
             0
         }
-        Err(e) => crate::commands::submission_record::render_defi_submit_error(
-            &e,
-            "vault",
-            "vault.submit_failed",
-        ),
+        Err(e) => {
+            render_json(&e);
+            1
+        }
     }
 }
 
@@ -605,7 +425,7 @@ impl VaultArgs {
     /// resolves it.
     ///
     /// `None` means the subcommand supplied no name, so
-    /// [`resolve_profile_name`] falls through
+    /// [`crate::common::resolve_profile_name`] falls through
     /// to `STELLAR_AGENT_PROFILE` and then `"default"`, the same fall-through the
     /// subcommand itself performs. The startup advisory consumes this so it scans
     /// the audit log of the profile the command uses.
