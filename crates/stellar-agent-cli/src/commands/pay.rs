@@ -11043,10 +11043,12 @@ pub(crate) mod tests {
 
             let fixture = Spec::new("mainnet-pay-mark-failed").build().await;
             let (capture, _guard) = WarningCapture::capture(None);
-            let failed_mark = &stellar_agent_network::submission_record::FAIL_MARK_SUBMITTED;
-            failed_mark.store(true, std::sync::atomic::Ordering::SeqCst);
-            let run = self::run(&fixture, &memo_args(&fixture)).await;
-            failed_mark.store(false, std::sync::atomic::Ordering::SeqCst);
+            let run = {
+                let _failed_mark = stellar_agent_test_support::AtomicBoolGuard::set(
+                    &stellar_agent_network::submission_record::FAIL_MARK_SUBMITTED,
+                );
+                self::run(&fixture, &memo_args(&fixture)).await
+            };
             assert_eq!(
                 run.code(),
                 "submission.record_unavailable",

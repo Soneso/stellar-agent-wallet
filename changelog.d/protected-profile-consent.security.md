@@ -1,0 +1,1 @@
+- Ordinary approval refuses once its stored profile is protected, also when the prompt or page was opened before.

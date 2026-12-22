@@ -550,6 +550,8 @@ Per kind:
 | `X402Payment` | Verifies the stored payment subject, then computes the HMAC attestation over it and persists it; returns `approval_attestation`. The subject binds the intent digest, the root invocation, and the home domain of an authenticated payment. |
 | `Consumed` | Already resolved; cannot be attested again. |
 
+`approve --id` and `approve serve` read the stored profile again before they ask for the key and before the consent row. Once it is protected, an ordinary approval refuses with `approval.presence_required`, also when its prompt or page was opened before.
+
 For every kind the consent row is written first and is fatal: when it cannot be
 written, nothing is recorded. The store entry is re-read under its lock just
 before the row. An entry another process attested, rejected, or consumed since

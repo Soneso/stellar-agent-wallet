@@ -105,6 +105,27 @@ pub use log_capture::{
     CaptureWriter, RAW_TRANSPORT_LOG_TARGET, RedactionStrictSubscriber, WarningCapture,
     inert_dispatcher, with_captured_logs,
 };
+
+/// Sets a process-global [`std::sync::atomic::AtomicBool`] hook to `true` for
+/// the guard's lifetime and clears it on drop, including on panic.
+///
+/// Callers serialize tests that share the guarded flag with `#[serial]`.
+#[must_use]
+pub struct AtomicBoolGuard(&'static std::sync::atomic::AtomicBool);
+
+impl AtomicBoolGuard {
+    /// Sets `flag` to `true` until the returned guard drops.
+    pub fn set(flag: &'static std::sync::atomic::AtomicBool) -> Self {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        Self(flag)
+    }
+}
+
+impl Drop for AtomicBoolGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 pub use secret_patterns::assert_no_secret_bytes;
 #[cfg(feature = "test-helpers")]
 pub use signed_envelope::{

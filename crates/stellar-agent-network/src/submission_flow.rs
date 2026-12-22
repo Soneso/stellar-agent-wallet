@@ -352,7 +352,7 @@ pub struct AuthorizedSubmissionRequest<'a, 'r> {
     pub oracle: Option<&'a StellarRpcClient>,
     /// The consuming verb.
     pub consumer: MainnetConsumer,
-    /// The confirmation wait timeout.
+    /// Bounds the sends, their retries and the confirmation wait.
     pub timeout: Duration,
     /// The unsigned classic transaction envelope XDR.
     pub unsigned_xdr: &'a str,

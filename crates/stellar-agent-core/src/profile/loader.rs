@@ -1615,6 +1615,26 @@ pub fn read_protections_on_disk(
     stored_requirements(name, &body)
 }
 
+/// Reads the stored [`ProtectionRequirements`] of `name` in `dir`, returning
+/// `Ok(None)` when no directory entry exists at `<dir>/<name>.toml`.
+///
+/// Every other refusal of [`read_protections_on_disk`] is returned unchanged,
+/// so a file that cannot be looked up, read, parsed, or validated fails closed.
+///
+/// # Errors
+///
+/// As for [`read_protections_on_disk`], except [`ProfileLoadError::NotFound`].
+pub fn read_stored_protections_on_disk(
+    name: &str,
+    dir: &Path,
+) -> Result<Option<ProtectionRequirements>, ProfileLoadError> {
+    match read_protections_on_disk(name, dir) {
+        Ok(requirements) => Ok(Some(requirements)),
+        Err(ProfileLoadError::NotFound) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// The stored chain and endpoints, without environment or programmatic overlays.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OnDiskRpcEndpoints {
