@@ -558,6 +558,17 @@ pub fn classic_consumer_tools(consumer: MainnetConsumer) -> Option<ClassicConsum
     })
 }
 
+/// The tool name the policy evaluates an x402 consumer's payment under, and
+/// `None` for a classic consumer.
+#[must_use]
+pub const fn x402_consumer_tool(consumer: MainnetConsumer) -> Option<&'static str> {
+    match consumer {
+        MainnetConsumer::X402Create => Some("stellar_x402_create_payment"),
+        MainnetConsumer::X402Authenticated => Some("stellar_x402_authenticated_payment"),
+        _ => None,
+    }
+}
+
 /// Checked configuration and the identity validated at the current resolver stage.
 /// Downstream consumers use this checked consumer. The source is populated only
 /// after authoritative decoding and endpoint checks.

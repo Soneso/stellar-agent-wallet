@@ -1594,10 +1594,10 @@ fn rule_create_audit_writer_routes_through_the_keyed_preflight() {
 /// which is the only place they load a signer. Inside the helper the mainnet
 /// branch refuses without the acquired audit readiness before it resolves the
 /// enrolled signer and builds the lazy seed handle, and the other branch loads
-/// the enrollment helper after it. The two mainnet x402 paths read the
-/// approval, acquire the readiness, and only then build the lazy handle
-/// through `lazy_signer_from_keyring`; the authenticated path verifies the
-/// counterparty between the two. Neither path calls `enrolled_keyring_signer`.
+/// the enrollment helper after it. The protected x402 path of both payment
+/// tools reads the approval, acquires the readiness, signs in for an
+/// authenticated payment, and only then builds the lazy handle through
+/// `lazy_signer_from_keyring`. It never calls `enrolled_keyring_signer`.
 #[test]
 fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the_signer() {
     let pay = include_str!("../../src/tools/pay.rs");
@@ -1711,43 +1711,27 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
             "enrolled_keyring_signer(",
         ],
     );
+    let x402 = include_str!("../../src/tools/x402_create_payment.rs");
+    let payment = "async fn checked_x402_payment<";
     assert_calls_in_order(
         "x402_create_payment.rs",
-        include_str!("../../src/tools/x402_create_payment.rs"),
-        "async fn protected_x402_payment<",
+        x402,
+        payment,
         &[
             "mainnet_authority(",
-            "audit_readiness(",
+            "let audit = match audit_readiness(",
+            ".x402_sign_in(",
+            "let readiness = match audit_readiness(",
             "lazy_signer_from_keyring(",
             "create_payment_with_timeout(",
         ],
     );
-    assert_calls_in_order(
-        "x402_authenticated_payment.rs",
-        include_str!("../../src/tools/x402_authenticated_payment.rs"),
-        "async fn mainnet_authenticated_payment(",
-        &[
-            "mainnet_authority(",
-            "audit_readiness(",
-            ".verify_x402_counterparty_authorized(",
-            "lazy_signer_from_keyring(",
-            "create_payment_with_timeout(",
-        ],
+    assert_not_called(
+        "x402_create_payment.rs",
+        x402,
+        payment,
+        &["enrolled_keyring_signer("],
     );
-    for (file, source, function) in [
-        (
-            "x402_create_payment.rs",
-            include_str!("../../src/tools/x402_create_payment.rs"),
-            "async fn protected_x402_payment<",
-        ),
-        (
-            "x402_authenticated_payment.rs",
-            include_str!("../../src/tools/x402_authenticated_payment.rs"),
-            "async fn mainnet_authenticated_payment(",
-        ),
-    ] {
-        assert_not_called(file, source, function, &["enrolled_keyring_signer("]);
-    }
 }
 
 /// The mainnet authority wrapper verifies a presented proof through the

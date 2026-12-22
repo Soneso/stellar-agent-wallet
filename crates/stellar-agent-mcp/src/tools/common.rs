@@ -2616,7 +2616,7 @@ pub(super) fn mainnet_signing_forbidden_result() -> rmcp::model::CallToolResult 
 /// key access, on a mainnet profile whose server holds no mainnet write
 /// context, in a build without mainnet writes, and when a test build stands
 /// a fixed session in for its identity gate. A server with the context
-/// admits it through mainnet write admission and its two calls, the
+/// admits it through protected write admission and its two calls, the
 /// approval preparation and the approved payment. The Message authorization
 /// is consumed before the SEP-10 signature. The payment intent is consumed
 /// before the signed simulation, and the submit authorization before the
@@ -11427,6 +11427,7 @@ pub(crate) mod tests {
                         payer: self.envelope.source().to_owned(),
                         pay_to: requirements.pay_to.clone(),
                         amount: requirements.amount.clone(),
+                        home_domain: None,
                     },
                     entry,
                 )
@@ -21676,6 +21677,7 @@ pub(crate) mod tests {
                         payer: f.envelope.source().to_owned(),
                         pay_to: requirements.pay_to.clone(),
                         amount: requirements.amount.clone(),
+                        home_domain: None,
                     },
                     &entry,
                 );

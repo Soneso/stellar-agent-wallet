@@ -28,6 +28,8 @@ fn floor_non_native_zero_requires_bound_provenance() {
         .to_string()
         .to_string();
     intent.asset = stellar_strkey::Contract([3; 32]).to_string().to_string();
+    // The accounting reads the digest of the payment, not the bound one.
+    intent.home_domain = Some("a.example".to_owned());
     let open = request(
         "floor-zero",
         IntentSlot::X402 {

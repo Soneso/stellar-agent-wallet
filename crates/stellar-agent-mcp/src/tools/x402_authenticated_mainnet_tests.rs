@@ -9,9 +9,7 @@
 //! producers over the same on-disk state, so each refusal of the completion
 //! runs against a receipt of a durably used record.
 //!
-//! The SEP-10 double serves a challenge for the requested account under a
-//! configurable passphrase and verifies the posted signature with its own
-//! payload hash under the mainnet passphrase before it answers a JWT.
+//! The SEP-10 double is in `super::sep10_double`.
 
 #![allow(
     clippy::unwrap_used,
@@ -20,11 +18,9 @@
     reason = "test-only fixture construction and assertions"
 )]
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use stellar_agent_core::protocol_consts::MAX_TRANSACTION_OPERATIONS;
 
-use ed25519_dalek::{Signer as _, SigningKey};
 use rmcp::model::CallToolResult;
 use sha2::Digest as _;
 use stellar_agent_core::approval::witness::ApprovalWitness;
@@ -38,13 +34,7 @@ use stellar_agent_sep10::ephemeral::{
     PreparedEphemeralAuth, complete_ephemeral_auth_authorized, corrupt_next_signature_for_test,
     prepare_ephemeral_auth, take_authorized_signings_for_test,
 };
-use stellar_xdr::{
-    BytesM, DataValue, DecoratedSignature, Hash, Limits, ManageDataOp, Memo, MuxedAccount,
-    Operation, OperationBody, Preconditions, ReadXdr as _, SequenceNumber, SignatureHint, String64,
-    StringM, TimeBounds, TimePoint, Transaction, TransactionEnvelope, TransactionExt,
-    TransactionSignaturePayload, TransactionSignaturePayloadTaggedTransaction,
-    TransactionV1Envelope, Uint256, VecM, WriteXdr as _,
-};
+use stellar_xdr::{Hash, Limits, OperationBody, ReadXdr as _, TransactionEnvelope, Uint256};
 
 use crate::server::{WalletServer, X402AuthenticatedPaymentArgs};
 use crate::tools::common::tests::mainnet::{
@@ -55,6 +45,10 @@ use crate::tools::common::tests::mainnet::{
 #[cfg(unix)]
 use crate::tools::common::tests::mainnet::{HookGuard, ReadOnlyDir};
 use crate::tools::common::{GatedApprovalKind, verify_attestation_subject_gate, x402_value_leg};
+pub(super) use crate::tools::sep10_double::HOME;
+use crate::tools::sep10_double::{
+    Sep10Double, WEB_AUTH_DOMAIN, envelope_payload_hash, server_key, strkey,
+};
 
 const TOOL: &str = "stellar_x402_authenticated_payment";
 
@@ -604,318 +598,10 @@ async fn muxed_contract_mainnet_payment_refuses_before_state() {
     assert_eq!(f.seed_reads.load(Ordering::SeqCst), 0);
     assert!(authorizations(&f).is_empty());
 }
-pub(super) const HOME: &str = "anchor.example.com";
-/// The host of the web auth endpoint the identity transport points at.
-const WEB_AUTH_DOMAIN: &str = "127.0.0.1";
 const SEP10_REFUSAL: &str = "the mainnet authorization for this SEP-10 authentication was \
                              refused; no signed challenge was submitted";
 const IDENTITY_GATE_REFUSAL: &str = "the authorization for this SEP-10 authentication was refused; \
                                      no signed challenge was submitted";
-
-// ─────────────────────────────────────────────────────────────────────────────
-// SEP-10 double
-// ─────────────────────────────────────────────────────────────────────────────
-
-fn server_key() -> SigningKey {
-    SigningKey::from_bytes(&[0x11; 32])
-}
-
-fn strkey(key: [u8; 32]) -> String {
-    stellar_strkey::ed25519::PublicKey(key)
-        .to_string()
-        .to_string()
-}
-
-/// The SHA-256 of the `TransactionSignaturePayload` XDR of `tx` under
-/// `passphrase`.
-fn transaction_payload_hash(tx: &Transaction, passphrase: &str) -> [u8; 32] {
-    let payload = TransactionSignaturePayload {
-        network_id: Hash(sha2::Sha256::digest(passphrase.as_bytes()).into()),
-        tagged_transaction: TransactionSignaturePayloadTaggedTransaction::Tx(tx.clone()),
-    };
-    sha2::Sha256::digest(payload.to_xdr(Limits::none()).unwrap()).into()
-}
-
-/// The payload hash of the V1 envelope `envelope` under `passphrase`,
-/// computed without the SEP-10 crate.
-fn envelope_payload_hash(envelope: &str, passphrase: &str) -> [u8; 32] {
-    let TransactionEnvelope::Tx(v1) =
-        TransactionEnvelope::from_xdr_base64(envelope, Limits::none()).unwrap()
-    else {
-        panic!("the challenge is a V1 envelope");
-    };
-    transaction_payload_hash(&v1.tx, passphrase)
-}
-
-/// A challenge for `client_key` under `passphrase`, signed by the server key
-/// and by `extra_signatures` further keys with other hints.
-fn challenge_xdr(client_key: [u8; 32], passphrase: &str, extra_signatures: usize) -> String {
-    use base64::Engine as _;
-    let server = server_key();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let name = |text: &str| -> String64 {
-        StringM::<64>::try_from(text.as_bytes().to_vec())
-            .unwrap()
-            .into()
-    };
-    let value = |bytes: &[u8]| DataValue(BytesM::<64>::try_from(bytes.to_vec()).unwrap());
-    let server_account = MuxedAccount::Ed25519(Uint256(server.verifying_key().to_bytes()));
-    let nonce = base64::engine::general_purpose::STANDARD.encode([0x55u8; 48]);
-    let operations: VecM<Operation, MAX_TRANSACTION_OPERATIONS> = vec![
-        Operation {
-            source_account: Some(MuxedAccount::Ed25519(Uint256(client_key))),
-            body: OperationBody::ManageData(ManageDataOp {
-                data_name: name(&format!("{HOME} auth")),
-                data_value: Some(value(nonce.as_bytes())),
-            }),
-        },
-        Operation {
-            source_account: Some(server_account.clone()),
-            body: OperationBody::ManageData(ManageDataOp {
-                data_name: name("web_auth_domain"),
-                data_value: Some(value(WEB_AUTH_DOMAIN.as_bytes())),
-            }),
-        },
-    ]
-    .try_into()
-    .unwrap();
-    let tx = Transaction {
-        source_account: server_account,
-        fee: 100,
-        seq_num: SequenceNumber(0),
-        cond: Preconditions::Time(TimeBounds {
-            min_time: TimePoint(now - 60),
-            max_time: TimePoint(now + 900),
-        }),
-        memo: Memo::None,
-        operations,
-        ext: TransactionExt::V0,
-    };
-    let hash = transaction_payload_hash(&tx, passphrase);
-    let hint = |key: &SigningKey| {
-        SignatureHint(key.verifying_key().to_bytes()[28..32].try_into().unwrap())
-    };
-    let mut signatures = vec![DecoratedSignature {
-        hint: hint(&server),
-        signature: server.sign(&hash).to_bytes().to_vec().try_into().unwrap(),
-    }];
-    for index in 0..extra_signatures {
-        let other = SigningKey::from_bytes(&[u8::try_from(index).unwrap() + 0x60; 32]);
-        signatures.push(DecoratedSignature {
-            hint: hint(&other),
-            signature: other.sign(&hash).to_bytes().to_vec().try_into().unwrap(),
-        });
-    }
-    TransactionEnvelope::Tx(TransactionV1Envelope {
-        tx,
-        signatures: signatures.try_into().unwrap(),
-    })
-    .to_xdr_base64(Limits::none())
-    .unwrap()
-}
-
-/// One challenge the double served: the account the GET named and the
-/// envelope it answered with.
-#[derive(Clone)]
-struct Served {
-    account: String,
-    envelope: String,
-}
-
-/// What the SEP-10 double answers, switched by a test, and what it saw.
-#[derive(Default)]
-struct Sep10Control {
-    /// Challenges are built under the testnet passphrase.
-    testnet: AtomicBool,
-    /// Challenges name this account instead of the requested one.
-    other_account: Mutex<Option<[u8; 32]>>,
-    /// Further decorated signatures beside the server's.
-    extra_signatures: AtomicUsize,
-    /// The POST answers 400 whatever it carries.
-    post_fails: AtomicBool,
-    /// The JWT names an account other than the served one.
-    other_sub: AtomicBool,
-    /// Every challenge served, in order.
-    served: Mutex<Vec<Served>>,
-    /// The POSTs whose client signature verified.
-    verified_posts: AtomicUsize,
-    /// Every JWT answered.
-    tokens: Mutex<Vec<String>>,
-}
-
-impl Sep10Control {
-    fn passphrase(&self) -> &'static str {
-        if self.testnet.load(Ordering::SeqCst) {
-            TESTNET_PASSPHRASE
-        } else {
-            MAINNET_PASSPHRASE
-        }
-    }
-
-    fn last_served(&self) -> Served {
-        self.served.lock().unwrap().last().cloned().unwrap()
-    }
-}
-
-struct ChallengeResponder(Arc<Sep10Control>);
-
-impl wiremock::Respond for ChallengeResponder {
-    fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
-        let account = request
-            .url
-            .query_pairs()
-            .find(|(name, _)| name == "account")
-            .map(|(_, value)| value.into_owned())
-            .unwrap();
-        let requested = stellar_strkey::ed25519::PublicKey::from_string(&account)
-            .unwrap()
-            .0;
-        let client = self.0.other_account.lock().unwrap().unwrap_or(requested);
-        let passphrase = self.0.passphrase();
-        let envelope = challenge_xdr(
-            client,
-            passphrase,
-            self.0.extra_signatures.load(Ordering::SeqCst),
-        );
-        self.0.served.lock().unwrap().push(Served {
-            account,
-            envelope: envelope.clone(),
-        });
-        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "transaction": envelope,
-            "network_passphrase": passphrase,
-        }))
-    }
-}
-
-/// Verifies the client signature of a posted challenge against the served
-/// account over the mainnet payload hash it computes itself, and answers a
-/// JWT for that account, or 400.
-struct JwtResponder(Arc<Sep10Control>);
-
-impl wiremock::Respond for JwtResponder {
-    fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
-        use base64::Engine as _;
-        if self.0.post_fails.load(Ordering::SeqCst) {
-            return wiremock::ResponseTemplate::new(400);
-        }
-        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-        let signed = body["transaction"].as_str().unwrap();
-        let served = self.0.last_served();
-        let key = stellar_strkey::ed25519::PublicKey::from_string(&served.account)
-            .unwrap()
-            .0;
-        let hash = envelope_payload_hash(signed, MAINNET_PASSPHRASE);
-        let TransactionEnvelope::Tx(v1) =
-            TransactionEnvelope::from_xdr_base64(signed, Limits::none()).unwrap()
-        else {
-            return wiremock::ResponseTemplate::new(400);
-        };
-        let verifying = ed25519_dalek::VerifyingKey::from_bytes(&key).unwrap();
-        let verified = v1.signatures.iter().any(|signature| {
-            <[u8; 64]>::try_from(signature.signature.as_slice()).is_ok_and(|bytes| {
-                verifying
-                    .verify_strict(&hash, &ed25519_dalek::Signature::from_bytes(&bytes))
-                    .is_ok()
-            })
-        });
-        if !verified {
-            return wiremock::ResponseTemplate::new(400);
-        }
-        self.0.verified_posts.fetch_add(1, Ordering::SeqCst);
-        let sub = if self.0.other_sub.load(Ordering::SeqCst) {
-            strkey([0x78; 32])
-        } else {
-            served.account
-        };
-        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
-            serde_json::json!({
-                "sub": sub,
-                "iss": format!("https://{HOME}"),
-                "iat": 0,
-                "exp": 9_999_999_999_u64,
-            })
-            .to_string(),
-        );
-        let token = format!("header.{claims}.sig");
-        self.0.tokens.lock().unwrap().push(token.clone());
-        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({ "token": token }))
-    }
-}
-
-/// A SEP-10 server for `HOME`: its stellar.toml names a web auth endpoint on
-/// `HOME`, and the identity transport sends the SEP-10 requests here.
-pub(super) struct Sep10Double {
-    server: wiremock::MockServer,
-    control: Arc<Sep10Control>,
-}
-
-impl Sep10Double {
-    async fn start() -> Self {
-        use wiremock::Mock;
-        use wiremock::matchers::{method, path};
-        let server = wiremock::MockServer::start().await;
-        let control = Arc::new(Sep10Control::default());
-        Mock::given(method("GET"))
-            .and(path("/.well-known/stellar.toml"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_string(format!(
-                    "SIGNING_KEY = \"{}\"\nWEB_AUTH_ENDPOINT = \"https://{HOME}/auth\"\n",
-                    strkey(server_key().verifying_key().to_bytes())
-                )),
-            )
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/auth"))
-            .respond_with(ChallengeResponder(Arc::clone(&control)))
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/auth"))
-            .respond_with(JwtResponder(Arc::clone(&control)))
-            .mount(&server)
-            .await;
-        Self { server, control }
-    }
-
-    fn endpoint(&self) -> String {
-        format!("{}/auth", self.server.uri())
-    }
-
-    fn http() -> reqwest::Client {
-        reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .unwrap()
-    }
-
-    /// Points the server's authorized identity gate at this double.
-    fn install(&self, server: &mut WalletServer) {
-        server.set_x402_identity_transport_for_test(
-            self.server.uri(),
-            Self::http(),
-            Some(self.endpoint()),
-        );
-    }
-
-    pub(super) async fn requests(&self) -> usize {
-        self.server.received_requests().await.unwrap().len()
-    }
-
-    pub(super) async fn posts(&self) -> usize {
-        self.server
-            .received_requests()
-            .await
-            .unwrap()
-            .iter()
-            .filter(|request| request.method == wiremock::http::Method::POST)
-            .count()
-    }
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Policy, ledger and audit helpers
@@ -1755,19 +1441,27 @@ async fn call_two_refuses_after_the_enablement_rotates() {
     assert!(authorizations(&run.f).is_empty());
 }
 
-/// Call 2 for another home domain fails the approval subject before any
-/// SEP-10 request.
+/// Call 2 for another home domain is refused before any SEP-10 request: the
+/// approved business id answers with the conflict, and under a fresh id the
+/// approval subject fails.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial]
 async fn call_two_refuses_another_home_domain() {
     let run = Run::new().await;
     let approval = run.prepare().await;
-    let result = run.pay("other.example.com", &approval).await;
-    assert_eq!(
-        result["error"]["code"], "policy.approval_required",
-        "{result}"
-    );
+    let args = || run.args("other.example.com", Some((&approval.0, &approval.1)));
+    let fresh = X402AuthenticatedPaymentArgs {
+        business_id: Some(crate::tools::common::tests::fresh_business_id()),
+        ..args()
+    };
+    for (args, code) in [
+        (args(), "operation.business_id_conflict"),
+        (fresh, "policy.approval_required"),
+    ] {
+        let result = run.call(args).await;
+        assert_eq!(result["error"]["code"], code, "{result}");
+    }
     assert_eq!(run.double.requests().await, 0);
     assert!(authorizations(&run.f).is_empty());
 }
@@ -2054,6 +1748,7 @@ impl Boundary {
                 payer: self.f.envelope.source().to_owned(),
                 pay_to: self.requirements.pay_to.clone(),
                 amount: self.requirements.amount.clone(),
+                home_domain: None,
             },
             &entry,
         );

@@ -86,7 +86,7 @@ In builds without `mainnet-write`, the four classic prepares, their commits, and
 both x402 payment tools refuse a mainnet profile at entry with
 `network.mainnet_write_forbidden`, before endpoint requests, key access, or
 state writes. Protected testnet writes currently refuse with `profile.protected_writes_unavailable`.
-Behind the write latch, only `stellar_x402_create_payment` uses the retained mainnet payment flow on protected testnet in either build. `stellar_x402_authenticated_payment` still selects its flow by chain.
+Behind the write latch, both x402 payment tools use the retained mainnet payment flow on protected testnet in either build.
 On standard testnet and on mainnet with `mainnet-write`, each classic prepare,
 each classic commit (both supplied-envelope and canonical routes), and both x402
 payment tools run the shared operational readiness check (healthy status and

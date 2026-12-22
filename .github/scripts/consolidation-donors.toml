@@ -44,6 +44,8 @@ landed = [
   "keyring-payload-signing",
   "local-consent-admission",
   "mcp-checked-admission",
+  "mcp-x402-business-entry",
+  "mcp-x402-create-execution",
   "message-authorization-receipts",
   "mpp-clock-audit-callbacks",
   "mpp-commit-authority",
@@ -90,8 +92,10 @@ landed = [
   "vault-withdrawal-composition",
   "vault-withdrawal-inspection",
   "witness-readiness-fee-caps",
+  "x402-authenticated-composition",
   "x402-authority-hooks",
   "x402-identity-gate",
+  "x402-required-identity-interface",
 ]
 
 # Changes in merge order.
@@ -167,7 +171,7 @@ change = [
   {key = "mcp-x402-business-entry", depends = ["mcp-checked-admission", "x402-authority-hooks", "operation-provenance-storage", "execution-completion-core"], change = "Generalize the MCP x402 business entry, pending approval and step implementation so retained authority works without the feature."},
   {key = "mcp-x402-create-execution", depends = ["execution-completion-core", "policy-dispatch-snapshot", "x402-authority-hooks", "mcp-checked-admission", "mcp-x402-business-entry"], change = "Share the MCP x402 create-payment execution and payee probe and run the protected path without the feature."},
   {key = "x402-identity-gate", depends = ["sep10-checked-sessions", "checked-write-context"], doctests_removed = { "stellar-agent-x402-identity" = 4 }, change = "Generalize the x402 identity gate, its inputs, session and exports over the checked SEP-10 message authorization."},
-  {key = "x402-required-identity-interface", depends = ["execution-completion-core", "policy-dispatch-snapshot", "mcp-x402-create-execution", "x402-identity-gate", "mcp-x402-business-entry"], change = "Define the required identity interface in x402, inject it from MCP and convert the MCP authenticated-payment donor; a failed gate gives no payment."},
+  {key = "x402-required-identity-interface", depends = ["execution-completion-core", "policy-dispatch-snapshot", "mcp-x402-create-execution", "x402-identity-gate", "mcp-x402-business-entry"], change = "Run both MCP x402 payments through one execution that takes the sign-in as the session only the identity gate returns; a failed gate gives no payment."},
   {key = "vault-deposit-inspection", depends = ["policy-dispatch-snapshot"], change = "Share the vault deposit inspection of pins, roles, assets and strategies, with policy before the operation guard."},
   {key = "vault-withdrawal-inspection", depends = ["vault-deposit-inspection"], change = "Share the vault withdrawal inspection and limits with the same trust and guard order."},
   {key = "vault-execution-bounds", depends = ["execution-completion-core", "vault-withdrawal-inspection"], change = "Bound vault execution by the profile timeout, shared by both surfaces; the audit pre-flight and the sequence hook stay on each surface."},
@@ -255,7 +259,7 @@ scanner = [
   {suite = "crates/stellar-agent-core/src/profile/loader.rs", reads = ["loader.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-headless-keyring/src/lib.rs", reads = ["../../stellar-agent-core/src/profile/schema.rs", "lib.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-mcp/src/tools/x402_approval_review_tests.rs", reads = ["../../../stellar-agent-cli/src/commands/approve/list.rs", "../../../stellar-agent-network/src/keyring.rs", "../../../stellar-agent-x402/src/exact.rs", "common.rs", "x402_create_payment.rs"], allowlists = {}},
-  {suite = "crates/stellar-agent-mcp/src/tools/x402_create_payment.rs", reads = ["x402_authenticated_payment.rs", "x402_create_payment.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-mcp/src/tools/x402_create_payment.rs", reads = ["x402_create_payment.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-mcp/tests/common/source_contracts.rs", reads = ["src/entry.rs", "tests/mcp/halt_integration.rs", "tests/mcp/integration.rs", "tests/mcp/profile_selection_integration.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-mcp/tests/mcp/approve_hint_source_scan.rs", reads = ["stellar-agent-mcp/src/tools/rule_create.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-mcp/tests/mcp/halt_integration.rs", reads = ["../../src/entry.rs", "../../src/transport.rs"], allowlists = {}},
@@ -580,7 +584,6 @@ spans = ["crates/stellar-agent-mcp/src/tools/x402_authenticated_payment.rs:1038-
 symbols = ["mainnet_authenticated_payment"]
 scope = ["crates/stellar-agent-mcp/src/tools/x402_authenticated_payment.rs"]
 absent = ["mainnet_authenticated_payment", "create_payment_authorized"]
-pending_expansion = "Unresolved: the local SEP-10 payment sequencing, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
 
 [[donor]]
 key = "authorized-pre-send-persistence"

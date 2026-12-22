@@ -2462,6 +2462,7 @@ pub(in crate::policy_state) mod tests {
                         payer: address(4),
                         pay_to: address(5),
                         amount: "10".into(),
+                        home_domain: None,
                     },
                 }
             } else {
@@ -2550,6 +2551,7 @@ pub(in crate::policy_state) mod tests {
                     payer: payer.to_string(),
                     pay_to: pay_to.to_string(),
                     amount: "10".to_owned(),
+                    home_domain: None,
                 },
             };
             let unenforced =

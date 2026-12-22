@@ -1289,7 +1289,7 @@ Arguments:
 
 ## x402
 
-Behind the write latch, only `stellar_x402_create_payment` uses the retained mainnet payment flow on protected testnet in either build. `stellar_x402_authenticated_payment` still selects its flow by chain.
+Behind the write latch, both x402 payment tools use the retained mainnet payment flow on protected testnet in either build.
 On mainnet, reuse the same `business_id` to resume a pending payment or retrieve its recorded outcome.
 
 Both payment tools accept G, C, M and W payees and retain mux ids throughout
@@ -1458,7 +1458,7 @@ Queueing reads no signing seed and runs no SEP-10 exchange.
 
 The approval binds the network, asset, payer, payee including its mux id, and amount.
 The authenticated tool also binds the home domain.
-On mainnet, a call that reuses a retained business id for a different payment intent answers `operation.business_id_conflict`.
+On mainnet, a call that reuses a retained business id for a different payment intent, x402 tool or home domain answers `operation.business_id_conflict`.
 On mainnet, reusing a completed payment's id and intent returns the recorded outcome before proof verification.
 A proof that fails verification because its terms changed or it expired answers `policy.approval_required` and signs nothing. Final verification follows attestation and payer-key reads,
 immediately before the signing primitive, with no intervening I/O or await.

@@ -1276,6 +1276,8 @@ impl<'a, 'h, C: CheckedChain> PaymentMode for MainnetMode<'a, 'h, C> {
         payer_strkey: &str,
         prep_deadline: Instant,
     ) -> Result<(CrossCheckOutcome, Option<u32>), X402Error> {
+        use stellar_agent_network::mainnet::resolve::x402_consumer_tool;
+
         let thresholds = stellar_agent_core::cross_check::ThresholdSet::from_profile_and_signed(
             self.proofs.context.profile(),
             self.proofs
@@ -1295,7 +1297,8 @@ impl<'a, 'h, C: CheckedChain> PaymentMode for MainnetMode<'a, 'h, C> {
                     expected_root: root_invocation,
                     payer: payer_strkey,
                 },
-                "stellar_x402_create_payment",
+                // The mint refuses a consumer that is not an x402 tool.
+                x402_consumer_tool(self.consumer).unwrap_or_default(),
             ),
         )
         .await

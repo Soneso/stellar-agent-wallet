@@ -198,6 +198,7 @@ pub(crate) fn open_record(
                         .to_string(),
                     pay_to: payee.clone(),
                     amount: amount.clone(),
+                    home_domain: None,
                 },
             },
             None,

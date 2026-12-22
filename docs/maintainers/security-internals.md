@@ -877,7 +877,7 @@ Once both endpoints report a ledger past the signature expiration ledger, recove
 
 The payment intent authorization binds the entry's nonce and signature expiration ledger beside the intent digest, in memory; the ledger record binds the intent digest. `check_preimage_against_authorization` checks the network before the address: a preimage for another network refuses with `chain_mismatch`, on mainnet a foreign or unknown network with `chain_not_mainnet`, a type 10 preimage bound to anything but the enrolled agent account with `preimage_address`, another nonce with `entry_nonce` and another expiration ledger, earlier or later, with `entry_expiration`. A type 9 preimage encodes no address; the approved invocation binds its payer. `sign_soroban_auth_entry_authorized` takes a Testnet authorization in both builds, or a Mainnet one with `mainnet-write`, by value and returns the signature with the matching `Authorization<C, SignedSorobanIntent>`, so one authorization signs one entry. A signed intent is a relinquished signing authority, the only value `consume_soroban_intent` accepts; `into_signed` makes the same transition without signing, so a signed intent alone is no proof that a signature exists.
 
-The x402 library accepts a checked testnet context in both builds. A mainnet context requires `mainnet-write`. Both MCP payment tools use these functions on mainnet. Behind the write latch, only `stellar_x402_create_payment` uses the retained mainnet payment flow on protected testnet in either build. `stellar_x402_authenticated_payment` still selects its flow by chain. Intent consumption, submission derivation and payload release each check the continued header's profile (`profile_mismatch`) and chain (`chain_not_mainnet` on mainnet, `chain_mismatch` on testnet), then that the store is the one that minted the record (`store_mismatch`), before any audit read or store transition. Intent consumption refuses an intent for another network (`intent_network_mismatch`) or consumer (`consumer_mismatch`), and its receipt keeps the entry's nonce and signature expiration ledger. The derivation requires exactly one final authorization entry (`derivation_mismatch` for any other count) equal to the expected entries, whose root is the consumed intent and whose `Address` or `AddressV2` credentials name the enrolled agent account (`preimage_address`) with the consumed nonce (`entry_nonce`) and signature expiration ledger (`entry_expiration`); source-account and delegated credentials refuse with `auth_entries_mismatch`.
+The x402 library accepts a checked testnet context in both builds. A mainnet context requires `mainnet-write`. Both MCP payment tools use these functions on mainnet. Behind the write latch, both x402 payment tools use the retained mainnet payment flow on protected testnet in either build. Intent consumption, submission derivation and payload release each check the continued header's profile (`profile_mismatch`) and chain (`chain_not_mainnet` on mainnet, `chain_mismatch` on testnet), then that the store is the one that minted the record (`store_mismatch`), before any audit read or store transition. Intent consumption refuses an intent for another network (`intent_network_mismatch`) or consumer (`consumer_mismatch`), and its receipt keeps the entry's nonce and signature expiration ledger. The derivation requires exactly one final authorization entry (`derivation_mismatch` for any other count) equal to the expected entries, whose root is the consumed intent and whose `Address` or `AddressV2` credentials name the enrolled agent account (`preimage_address`) with the consumed nonce (`entry_nonce`) and signature expiration ledger (`entry_expiration`); source-account and delegated credentials refuse with `auth_entries_mismatch`.
 
 On mainnet, the authenticated tool consumes the Message authorization before the SEP-10 signature. The payment intent is consumed before the signed simulation. The submit authorization is consumed before payload release. See [Authorization records and recovery](#authorization-records-and-recovery) for message receipt facts, ownership, and continuation.
 
@@ -2924,10 +2924,15 @@ of records already retained is separate: `tx status`,
 and tombstones on both chains, whichever producer wrote them.
 
 The record stores the intent slot: an envelope hash, a canonical intent or an
-x402 intent, each with the caller's intent digest. The store compares the slot
-kind and the digest and never computes a digest itself. Opening a known
+x402 intent, each with the caller's intent digest. Opening a known
 business id returns the record to resume, the result of an ended record, or
-`Conflict` for another slot kind or digest. A record over an envelope keeps
+`Conflict` for another operation kind, slot kind or digest. A tombstone keeps
+the slot kind and the digest. An authenticated x402 record also stores its home
+domain. The digest it is compared by, which its approval and its tombstone keep,
+is the authenticated approval subject over that domain. The slot keeps the
+payment's own digest, which the native floor accounting matches with the
+authorization. A record of the authenticated tool without a home domain answers
+a retry with `Conflict`; its status and recovery stay available. A record over an envelope keeps
 the stored envelope on retry, and another envelope for it refuses with
 `operation.business_id_conflict`.
 
@@ -3464,7 +3469,7 @@ Under a canonical preparation, `lookup_canonical` answers an envelope record of 
 The record stays an envelope record, so a rebuilt envelope with a fresh sequence refuses at its attempt with `operation.business_id_conflict`.
 The x402 parent retains its separate meaning. Malformed canonical content refuses resolution while lifecycle operations remain available.
 The CLI verbs `pay`, `claim`, `trustline` and sponsored `accounts create` create canonical slots.
-On mainnet the MCP payment, create-account, trustline and claim tools create canonical slots; a payment through a toolset also creates a canonical slot, and both x402 payment tools create `X402` slots. Behind the write latch, `stellar_x402_create_payment` also creates an `X402` slot on protected testnet. Standard testnet creates no slot.
+On mainnet the MCP payment, create-account, trustline and claim tools create canonical slots; a payment through a toolset also creates a canonical slot, and both x402 payment tools create `X402` slots. Behind the write latch, both x402 payment tools also create `X402` slots on protected testnet. Standard testnet creates no slot.
 A CLI run of a canonical record shows the stored intent at the confirmation, whose challenge is the stored envelope.
 Before the ceremony, the confirmation requires the durable record's subject to equal the stored intent digest and the entry's challenge subject to equal the stored envelope's subject.
 After confirmation, the CLI checks endpoint readiness, then rebuilds using the current source sequence, the selected fee and a fresh deadline.
@@ -3836,7 +3841,7 @@ x402 tool does not log that refusal again. A failed cleanup after a refused
 Message consumption emits `mainnet authorization cleanup failed`. It is separate
 from the primary refusal. Every other identity failure of the authenticated tool
 logs one warn-level `x402_authenticated_payment: mainnet identity gate aborted before payment`
-entry with `error_code` and `home_domain`. A failed SEP-10 exchange also logs
+entry with `error_code`. On protected testnet, the text omits `mainnet`. A failed SEP-10 exchange also logs
 `x402-identity: SEP-10 auth failed` with the web-auth authority and home domain.
 Message authorization refusals log the `path` `resolve_message_sign`,
 `consume_message_sign`, `prepare_ephemeral_auth`, or
@@ -4160,7 +4165,7 @@ Queueing reads no signing seed and runs no SEP-10 exchange.
 
 The approval binds the network, asset, payer, payee including its mux id, and amount.
 The authenticated tool also binds the home domain.
-On mainnet, a call that reuses a retained business id for a different payment intent answers `operation.business_id_conflict`.
+On mainnet, a call that reuses a retained business id for a different payment intent, x402 tool or home domain answers `operation.business_id_conflict`.
 On mainnet, reusing a completed payment's id and intent returns the recorded outcome before proof verification.
 A proof that fails verification because its terms changed or it expired answers `policy.approval_required` and signs nothing. Final verification follows attestation and payer-key reads,
 immediately before the signing primitive, with no intervening I/O or await.
@@ -4221,6 +4226,8 @@ protected-testnet write latch.
 ### Durable classic pair ownership
 
 Checked mainnet mint acquires the window lock, reads all receipt claimants and authenticated owners, and persists the final unsigned envelope identity and source/sequence ownership with the authorization. Canonical begin uses the same mint. Receipt handoff takes locks in writer, window, receipt order and preserves ownership; exact-envelope replay is classified before approval and pair conflicts without rewriting the receipt. The MCP sequence floor remains advisory.
+
+Policy-state format 23 stores the home domain of an authenticated x402 operation. A build that reads only format 22 refuses the file.
 
 Policy-state format 22 stores signed and unsigned envelope digests, the final transaction max_time, durable owners, checked pair releases and detached recovery decisions. A release binds chain, source, sequence and tagged envelope identity with checked decision provenance. Operation recovery and detached recovery share one verified release construction that preserves authenticated time bounds. Conflicting authenticated time bounds across an authorization, its consumption, and window rows block both authorization-backed and row-only detached recovery, so no release is recorded and holds remain. It emits `Unsigned` when known, emits `LegacySigned` for legacy rows without an unsigned digest or pre-v22 authorizations without `pair_owned`, and upgrades already-consumed signed-keyed `WireRecord` rows. Unsigned identities take precedence. `LegacySigned` cannot release an unsigned-bearing record. Reset and compaction preserve these obligations and evidence independently of operation tombstones. A settled native release alone does not end retention of a claimed or exposed protected or ambiguous classic authorization; retention ends only after a matching checked outcome pair release is recorded. Pruning and reset backfill verified legacy decisions first and retain any row whose backfill fails. Older versions cannot carry the new fields; missing legacy bounds imply no finite expiry.
 
