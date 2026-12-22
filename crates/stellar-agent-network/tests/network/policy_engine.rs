@@ -365,7 +365,7 @@ decision = "allow"
         if mainnet {
             assert!(matches!(
                 decision,
-                Err(stellar_agent_core::policy::PolicyError::NotImplemented)
+                Err(stellar_agent_core::policy::PolicyError::NotImplemented { .. })
             ));
         } else {
             assert_eq!(

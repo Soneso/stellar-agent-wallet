@@ -94,8 +94,6 @@ impl Caip2 {
     }
 
     /// Returns `true` when this chain ID refers to mainnet.
-    ///
-    /// Used by the `NoopPolicyEngine` to gate destructive MCP tools.
     #[must_use]
     pub fn is_mainnet(self) -> bool {
         matches!(self, Self::Mainnet)

@@ -12,7 +12,9 @@ use stellar_agent_smart_account::deployment::{DeployerKeypair, ResolvedFeePerOp}
 
 use super::common::smart_account_error;
 use crate::common::network::{EndpointFlags, TargetNetwork, network_context_for_command};
-use crate::common::profile_access::load_profile_or_synthesize_testnet;
+use crate::common::profile_access::{
+    ensure_cli_write_admitted, load_profile_or_synthesize_testnet,
+};
 use crate::common::render::{print_error, render_json};
 use crate::common::resolve_profile_name;
 use crate::common::signer_ceremony::resolve_deployer_keypair;
@@ -85,7 +87,7 @@ pub(super) async fn preflight(flags: DeployFlags<'_>) -> Result<Preflight, Refus
             code: e.code(),
             message: e.message(),
         })?;
-    stellar_agent_core::profile::halt::ensure_not_halted(&resolved.name)?;
+    ensure_cli_write_admitted(&profile, &resolved.name)?;
     let context = network_context_for_command(
         &profile,
         &resolved.name,

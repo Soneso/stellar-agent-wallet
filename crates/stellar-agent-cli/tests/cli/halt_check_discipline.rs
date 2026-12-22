@@ -141,6 +141,11 @@ fn cli_admission_delegation_checks_disk_then_loaded_protection() {
         ("commands/claim.rs", "claim_outcome_loaded"),
         ("commands/accounts/create.rs", "run_with_dependencies"),
         ("commands/trustline.rs", "run_with_dependencies"),
+        ("commands/accounts/deploy_c.rs", "run_with_dependencies"),
+        ("commands/mpp.rs", "authorize"),
+        ("commands/pool/init.rs", "execute"),
+        ("commands/smart_account/deploy.rs", "preflight"),
+        ("commands/smart_account/migrate_verifier.rs", "run"),
     ] {
         let source = std::fs::read_to_string(root.join(file)).expect("caller source");
         let lines = production_lines(&source);

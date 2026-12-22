@@ -716,7 +716,7 @@ and unreleased reservations survive.
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| `engine` | string | yes (in v2 and v3) | none | `"noop"` or `"v1"`. `noop`: testnet allow-all; mainnet non-destructive tools allowed; mainnet destructive operations refused with `policy.engine_required`; `smart-account multicall` refused on testnet with `policy.engine_required`, since mainnet refuses it earlier with `network.mainnet_write_forbidden`. `v1`: signature-verified typed-criteria engine, first-match default-deny. Newly minted profiles default to `v1`; a profile migrated from v1 is set to `noop` explicitly. |
+| `engine` | string | yes (in v2 and v3) | none | `"noop"` or `"v1"`. `noop`: a standard testnet profile allows every tool except `smart-account multicall`, which refuses with `policy.engine_required`. A protected profile, on mainnet or testnet, allows non-destructive tools and refuses destructive ones with the same code. `v1`: signature-verified typed-criteria engine, first-match default-deny. Newly minted profiles default to `v1`; a profile migrated from v1 is set to `noop` explicitly. |
 
 ## Conventions for amounts, assets, and result envelopes
 
@@ -849,7 +849,7 @@ read, parsed, or validated refuses the same actions with
 `profile.halt_unreadable`, and so does `stellar-agent profile resume <name>`:
 repair the file or remove the marker path by hand.
 
-The CLI classic writes check the loaded protections after disk halt.
+Every CLI command that signs or submits checks the loaded protections after disk halt.
 Removing or downgrading the profile file cannot weaken that loaded latch.
 Testnet pay/claim build-only skips halt and latch, but protected RPC overrides still refuse.
 `profile halt` writes the marker through a temporary file and a rename,
@@ -1082,7 +1082,7 @@ engine = "v1"
 
 After owner enrollment, a mismatched engine selection refuses through CLI and MCP.
 Complete the signed engine ceremony above before using the profile.
-Noop refuses mainnet destructive operations with `policy.engine_required`.
+Noop refuses destructive operations on every protected profile with `policy.engine_required`.
 Default builds from this repository carry `mainnet-write`. Mainnet writes also require enablement and a signed v2 policy.
 CLI value operations follow the governing decision: `allow` grants policy
 authority without a ceremony; `require_approval` requires passkey consent.

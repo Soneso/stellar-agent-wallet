@@ -800,7 +800,7 @@ Ownerless profiles keep their engine behavior; unreadable owner state refuses.
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| `engine` | string | yes (in v2 and v3) | none | `"noop"` or `"v1"`. `noop`: testnet allow-all; mainnet non-destructive tools allowed; mainnet destructive operations refused with `policy.engine_required`; `smart-account multicall` refused on testnet with `policy.engine_required`, since mainnet refuses it earlier with `network.mainnet_write_forbidden`. `v1`: signature-verified typed-criteria engine, first-match default-deny. Newly minted profiles default to `v1`; a profile migrated from v1 is set to `noop` explicitly. |
+| `engine` | string | yes (in v2 and v3) | none | `"noop"` or `"v1"`. `noop`: a standard testnet profile allows every tool except `smart-account multicall`, which refuses with `policy.engine_required`. A protected profile, on mainnet or testnet, allows non-destructive tools and refuses destructive ones with the same code. `v1`: signature-verified typed-criteria engine, first-match default-deny. Newly minted profiles default to `v1`; a profile migrated from v1 is set to `noop` explicitly. |
 
 ### `[remote_approval]` block
 
@@ -898,8 +898,8 @@ After applicable structural, build, and endpoint refusals, every action that sig
 that cannot be read refuses the same actions with `profile.halt_unreadable`.
 On a protected testnet profile (`protections = "mainnet-equivalent"`), the same
 actions refuse after the halt check with `profile.protected_writes_unavailable`.
-CLI `pay`, `claim`, `accounts create`, and `trustline` also check the loaded
-profile's protections, so deleting or downgrading its file cannot remove the latch.
+Every CLI command that signs or submits also checks the protections of the profile
+it loaded, so deleting or downgrading the file cannot remove the latch.
 Testnet `pay --build-only` and `claim --build-only` keep their halt exemption,
 but both endpoint override fields remain forbidden on protected profiles.
 `profile show` reports `halted`, `halted_at`, `halt_reason`, and the effective
@@ -1162,7 +1162,7 @@ engine = "v1"
 
 After owner enrollment, a mismatched engine selection refuses through CLI and MCP.
 Complete the signed engine ceremony above before using the profile.
-Noop refuses mainnet destructive operations with `policy.engine_required`.
+Noop refuses destructive operations on every protected profile with `policy.engine_required`.
 Default builds enable the `mainnet-write` feature. Mainnet writes also need enablement and a signed v2 body.
 CLI value operations follow the governing decision: `allow` grants policy
 authority without a ceremony; `require_approval` requires passkey consent.
@@ -1575,7 +1575,7 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 
 | Code | Meaning or remedy |
 |---|---|
-| `policy.engine_required` | Noop refuses destructive mainnet policy decisions. Surface entry checks can refuse earlier. |
+| `policy.engine_required` | Noop refuses a destructive tool on a protected profile, on mainnet or testnet. Surface entry checks can refuse earlier. |
 | `policy.engine_unavailable` | The policy engine cannot be built. Both builds refuse `test_owner_key` before pin advancement when a protected v2 policy carries either protections table. |
 | `policy.mainnet_table_on_testnet` | The policy contains `[protections]` or `[mainnet]` on a standard testnet profile. |
 | `policy.protections_chain_mismatch` | Protected testnet refuses an absent protections table or an absent `chain` key. A supplied `chain` must match the actual profile chain. Mainnet permits an absent table chain. |

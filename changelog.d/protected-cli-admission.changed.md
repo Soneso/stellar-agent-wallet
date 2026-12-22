@@ -1,0 +1,1 @@
+- `stellar_agent_core::policy::PolicyError::NotImplemented` carries the chain of the refused profile. Its text names a protected profile on testnet and is unchanged on mainnet.

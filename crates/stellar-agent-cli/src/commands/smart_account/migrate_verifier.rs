@@ -98,7 +98,9 @@ use crate::commands::smart_account::common::{
 use crate::common::network::{
     EndpointFlags, EndpointUrlFlag, TargetNetwork, network_context_for_command,
 };
-use crate::common::profile_access::load_profile_or_synthesize_testnet;
+use crate::common::profile_access::{
+    ensure_cli_write_admitted, load_profile_or_synthesize_testnet,
+};
 use crate::common::render::render_json;
 use crate::common::resolve_profile_name;
 
@@ -398,7 +400,7 @@ pub(super) async fn run(args: &MigrateVerifierArgs) -> i32 {
     // Halt check: before the signer and any submit. A dry run reads chain state
     // only and builds no signer, so it stays available while halted.
     if !args.dry_run
-        && let Err(e) = stellar_agent_core::profile::halt::ensure_not_halted(&resolved_profile.name)
+        && let Err(e) = ensure_cli_write_admitted(&profile, &resolved_profile.name)
     {
         return emit_error(&e, &request_id);
     }

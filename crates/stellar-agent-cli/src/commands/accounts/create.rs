@@ -170,7 +170,7 @@ use crate::common::business_entry::{
     mainnet_business_id, print_replay,
 };
 use crate::common::mainnet_write::{
-    MainnetWriteRequest, authorize_and_submit, mainnet_context, mainnet_profiles_dir,
+    MainnetWriteRequest, authorize_and_submit, checked_context, mainnet_profiles_dir,
     mainnet_write_build_refusal, require_v1_engine,
 };
 use crate::common::network::{
@@ -511,14 +511,12 @@ where
             return 1;
         }
     };
-    let structural_refusal = if !profile.chain_id.is_mainnet() {
-        None
-    } else if args.fund_with_friendbot {
+    let structural_refusal = if profile.chain_id.is_mainnet() && args.fund_with_friendbot {
         Some(WalletError::Network(
             NetworkError::FriendbotMainnetForbidden,
         ))
     } else {
-        mainnet_write_build_refusal()
+        mainnet_write_build_refusal(profile.chain_id)
     };
     if let Some(e) = structural_refusal {
         print_error(&Envelope::<()>::err(&e), args.output);
@@ -1491,7 +1489,8 @@ where
         Ok(signer) => signer,
         Err(e) => return fail(&Envelope::<()>::err(&e)),
     };
-    let context = match mainnet_context(
+    let context = match checked_context(
+        NetworkContext::mainnet_write,
         profile,
         resolved,
         MainnetEndpointFlags {

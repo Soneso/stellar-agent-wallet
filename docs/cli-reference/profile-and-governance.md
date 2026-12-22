@@ -1027,8 +1027,8 @@ and advances the pin only if still needed. Earlier failures prevent later
 restoration steps; a refusal before lock acquisition does not recreate the lock file.
 
 The no-op engine skips policy-file rules.
-It refuses destructive mainnet tools.
-Configure V1 for mainnet writes.
+On a protected profile, it refuses destructive tools.
+Configure V1 for writes on a protected profile.
 With an enrolled owner, it follows
 the same window-state and verified-policy loading steps.
 Without an enrolled owner, it skips window-state and verified-policy loading.

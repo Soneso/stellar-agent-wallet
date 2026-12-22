@@ -523,8 +523,8 @@ Public SEP-43 signing, generic SEP-53 signing, DeFi, and rule writes are
 excluded on mainnet. On mainnet, `stellar_toolset_invoke` admits only its exact
 `stellar_pay` and `stellar_pay_commit` actions; every other toolset action
 refuses. Wallet guards use `network.mainnet_write_forbidden`.
-MPP uses `mpp.network_forbidden`. Noop allows non-destructive mainnet tools
-and refuses destructive policy decisions with `policy.engine_required`.
+MPP uses `mpp.network_forbidden`. On every protected profile, Noop allows
+non-destructive tools and refuses destructive ones with `policy.engine_required`.
 
 In builds without `mainnet-write`, the four classic preparations refuse a mainnet
 profile at entry with `network.mainnet_write_forbidden`, before any endpoint request.
@@ -1502,7 +1502,7 @@ over TLS. Treat credentials and receipts as secrets.
 | Tool | Purpose | Gating |
 | --- | --- | --- |
 | `stellar_toolset_list` | Enumerate installed toolsets and their invocable actions. | Read-only. No `chain_id`. |
-| `stellar_toolset_invoke` | Invoke a named action of an installed toolset, routed to a registered tool through capability enforcement. | Destructive dispatcher. Enabled mainnet setup admits exact payment preparation and commit actions; outer and routed policies apply. |
+| `stellar_toolset_invoke` | Invoke a named action of an installed toolset, routed to a registered tool through capability enforcement. | Destructive dispatcher: on a protected profile, the Noop engine refuses even a read action with `policy.engine_required`. Enabled mainnet setup admits exact payment preparation and commit actions; outer and routed policies apply. |
 
 Arguments:
 

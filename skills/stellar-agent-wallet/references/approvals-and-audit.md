@@ -188,12 +188,15 @@ The policy boundary used when no full engine is configured. Behavior is fixed:
 
 | Profile | Tool | Result |
 |---|---|---|
-| testnet | any except `smart-account multicall` | Allow |
-| testnet | `smart-account multicall` | refused with `policy.engine_required` |
-| mainnet | non-destructive (`destructive_hint = false`) | Allow |
-| mainnet | destructive | refused with `policy.engine_required` |
+| standard testnet | any except `smart-account multicall` | Allow |
+| standard testnet | `smart-account multicall` | refused with `policy.engine_required` |
+| protected | non-destructive (`destructive_hint = false`) | Allow |
+| protected | destructive | refused with `policy.engine_required` |
 
-A destructive tool on a mainnet profile cannot pass the Noop engine.
+A protected profile is a mainnet profile, or a testnet profile with
+`protections = "mainnet-equivalent"`. A destructive tool on a protected profile
+cannot pass the Noop engine. `stellar_toolset_invoke` is a destructive tool, so
+this engine refuses it even when its action only reads.
 `smart-account multicall` requires the V1 engine and refuses a Noop profile
 with `policy.engine_required`. Newly minted profiles default to the V1 engine.
 

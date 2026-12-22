@@ -26,7 +26,8 @@
 //! # Invariants preserved
 //!
 //! - `PolicyEngineKind::Noop` checks enrollment and verifies the signed engine
-//!   selection when an owner exists. Genuine ownerless profiles remain permissive.
+//!   selection when an owner exists. An ownerless standard testnet profile stays
+//!   permissive; on a protected profile the no-op engine refuses destructive tools.
 //! - `PolicyEngineKind::V1` → [`load_v1_policy_engine`]: full owner-key fetch,
 //!   G-strkey decode, OS-state-dir resolve, window-state
 //!   hydration, and the verified signed-policy load with its pin comparison;
@@ -76,7 +77,9 @@ use stellar_agent_network::policy_engine::{
 use stellar_agent_network::policy_state::{
     ClassicFloorRequest, FloorSource, read_classic_floor, refuse_uncovered_floor,
 };
-use stellar_agent_network::{CounterpartyCacheSnapshot, MainnetWriteContext};
+use stellar_agent_network::{
+    CheckedChain, CheckedWriteContext, CounterpartyCacheSnapshot, MainnetWriteContext,
+};
 
 use crate::common::mainnet_confirm::{CliAuthorityRefusal, render_authority_refusal};
 
@@ -424,11 +427,12 @@ fn build_error_message(
 }
 
 /// The engine, the verified signed policy and the installation's enablement
-/// a mainnet write is evaluated and authorized under.
+/// a protected write is evaluated and authorized under.
 pub(crate) struct MainnetPolicy {
-    /// The verified signed policy, which has a `[mainnet]` table.
+    /// The verified signed policy, which has a `[protections]` or
+    /// `[mainnet]` table.
     pub(crate) verified: VerifiedPolicy,
-    /// The verified policy's `[mainnet]` table.
+    /// The verified policy's `[protections]` or `[mainnet]` table.
     pub(super) body: MainnetBody,
     /// The enablement bound to the verified policy and the explicit selection.
     pub(crate) enablement: EnablementRecord,
@@ -448,11 +452,12 @@ pub(crate) struct MainnetPolicy {
 ///   failure: `policy.engine_unavailable` for pay, claim and accounts create,
 ///   `trustline.policy_engine_unavailable` for trustline.
 /// - `network.mainnet_write_forbidden` naming the next ceremony step when the
-///   verified policy has no `[mainnet]` table or no enablement was built.
-pub(crate) fn load_mainnet_policy_engine(
+///   verified policy has no `[protections]` or `[mainnet]` table or no
+///   enablement was built.
+pub(crate) fn load_mainnet_policy_engine<C: CheckedChain>(
     verb: &'static str,
     engine_code: &'static str,
-    context: &MainnetWriteContext,
+    context: &CheckedWriteContext<C>,
     source: ProfileNameSource,
     profile_dir: &std::path::Path,
 ) -> Result<MainnetPolicy, Envelope<()>> {
@@ -482,10 +487,10 @@ pub(crate) fn load_mainnet_policy_engine(
 /// - The build errors of [`load_mainnet_policy_engine`].
 /// - `network.mainnet_write_forbidden` when the signed policy's facts differ
 ///   from the ones `enabled` verified.
-pub(super) fn reload_mainnet_policy_engine(
+pub(crate) fn reload_mainnet_policy_engine<C: CheckedChain>(
     verb: &'static str,
     engine_code: &'static str,
-    context: &MainnetWriteContext,
+    context: &CheckedWriteContext<C>,
     enabled: MainnetPolicy,
 ) -> Result<MainnetPolicy, Envelope<()>> {
     let built = build_mainnet_engine(verb, engine_code, context, None)?;
@@ -510,10 +515,10 @@ pub(super) fn reload_mainnet_policy_engine(
 /// Builds the engine of the context's stored profile, verifying the
 /// enablement when `selection` is given, and maps a build failure to the
 /// verb's envelope.
-fn build_mainnet_engine(
+fn build_mainnet_engine<C: CheckedChain>(
     verb: &'static str,
     engine_code: &'static str,
-    context: &MainnetWriteContext,
+    context: &CheckedWriteContext<C>,
     selection: Option<ProfileSelection<'_>>,
 ) -> Result<BuiltPolicyEngine, Envelope<()>> {
     let profile = context.profile();
@@ -562,8 +567,8 @@ fn build_mainnet_engine(
 /// oracle hosts the record binds.
 ///
 /// Returns `Ok(None)` when the profile holds no enablement record: the
-/// verified policy has no `[mainnet]` table, or the owner key or the signed
-/// policy does not load and the installation holds no enablement nonce.
+/// verified policy has no `[protections]` or `[mainnet]` table, or the owner
+/// key or the signed policy does not load and the installation holds no enablement nonce.
 ///
 /// # Errors
 ///
@@ -572,8 +577,8 @@ fn build_mainnet_engine(
 /// - The load's own `policy.*` code, such as
 ///   `policy.owner_signature_invalid`, when the signed policy does not load on
 ///   such an installation.
-/// - `profile.mainnet_enablement_invalid` when the policy has a `[mainnet]`
-///   table and [`verify_enablement`] refuses.
+/// - `profile.mainnet_enablement_invalid` when the policy has a `[protections]`
+///   or `[mainnet]` table and [`verify_enablement`] refuses.
 /// - `internal.unexpected_state` when the profiles directory is unavailable.
 ///
 /// [`verify_enablement`]: stellar_agent_core::mainnet::enablement::verify_enablement
@@ -640,8 +645,8 @@ pub(super) fn settlement_enablement(
     .map_err(|error| Envelope::<()>::err(&WalletError::Validation(error)))
 }
 
-/// Requires a built engine to carry a verified policy with a `[mainnet]`
-/// table and an enablement, and returns that table with the policy.
+/// Requires a built engine to carry a verified policy with a `[protections]` or
+/// `[mainnet]` table and an enablement, and returns that table with the policy.
 ///
 /// # Errors
 ///
@@ -1468,7 +1473,7 @@ mod tests {
 
     // ── Noop path ────────────────────────────────────────────────────────────
 
-    /// A Noop profile without an enrolled owner allows every testnet verb.
+    /// A Noop profile without an enrolled owner builds its engine for every verb.
     #[test]
     #[serial_test::serial]
     fn noop_engine_succeeds_for_all_verbs() {
@@ -4065,7 +4070,12 @@ decision = "allow"
                 PolicyError::AccountingOverflow,
                 "policy.accounting_overflow",
             ),
-            (PolicyError::NotImplemented, "policy.engine_required"),
+            (
+                PolicyError::NotImplemented {
+                    chain: stellar_agent_core::profile::caip2::Caip2::Mainnet,
+                },
+                "policy.engine_required",
+            ),
         ] {
             let result = evaluation_to_result(Err(error), "pay", true);
             assert_eq!(envelope_code(&result), code);
@@ -4448,7 +4458,8 @@ decision = "allow"
         let fixture = crate::common::mainnet_write_fixture::Spec::new("mainnet-policy-reload")
             .build()
             .await;
-        let context = crate::common::mainnet_write::mainnet_context(
+        let context = crate::common::mainnet_write::checked_context(
+            stellar_agent_network::NetworkContext::mainnet_write,
             &fixture.profile(),
             &stellar_agent_core::profile::name::ResolvedProfileName::from_flag(fixture.name),
             stellar_agent_network::MainnetEndpointFlags::default(),

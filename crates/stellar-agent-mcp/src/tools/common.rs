@@ -3118,7 +3118,9 @@ impl WalletServer {
                         == stellar_agent_core::profile::PolicyEngineKind::Noop
                 {
                     return Err(engine_required(
-                        &stellar_agent_core::policy::PolicyError::NotImplemented,
+                        &stellar_agent_core::policy::PolicyError::NotImplemented {
+                            chain: self.context.chain_id,
+                        },
                     ));
                 }
                 return Err(ToolError::Business(refusal));
@@ -6338,7 +6340,9 @@ pub(crate) mod tests {
                 self.observed.store(true, Ordering::Release);
                 Ok(Decision::Allow)
             } else {
-                Err(PolicyError::NotImplemented)
+                Err(PolicyError::NotImplemented {
+                    chain: stellar_agent_core::profile::caip2::Caip2::Mainnet,
+                })
             }
         }
     }
@@ -9571,7 +9575,9 @@ pub(crate) mod tests {
         // Simulate the policy engine returning Err (the current fail-closed path
         // for an unimplemented engine).  The dispatch gate must propagate it as
         // policy.engine_required.
-        let engine = MockPolicyEngine::returns(Err(PolicyError::NotImplemented));
+        let engine = MockPolicyEngine::returns(Err(PolicyError::NotImplemented {
+            chain: stellar_agent_core::profile::caip2::Caip2::Mainnet,
+        }));
         let server = make_server_with_engine(engine);
         let result = server
             .dispatch_gate("stellar_balances", &star_tool_value(), "stellar:testnet")
@@ -9676,7 +9682,9 @@ pub(crate) mod tests {
                 rule_index: Some(0),
                 reason: DenyReason::NoMatchingRule,
             },
-            MainnetRefusal::Engine(PolicyError::NotImplemented),
+            MainnetRefusal::Engine(PolicyError::NotImplemented {
+                chain: stellar_agent_core::profile::caip2::Caip2::Mainnet,
+            }),
             MainnetRefusal::Clock(WalletLifecycleError::ClockError {
                 detail: "clock unavailable".to_owned(),
                 source: None,

@@ -767,8 +767,9 @@ reconciliation.
 DeFi, public SEP-43 signing, generic SEP-53 signing, and rule writes are
 excluded on mainnet. On mainnet, `stellar_toolset_invoke` admits only its exact
 `stellar_pay` and `stellar_pay_commit` actions; every other toolset action
-refuses. See [protocol admission refusals](protocols.md) for wallet, library and MPP error codes. Noop allows non-destructive
-mainnet tools and refuses destructive policy decisions with `policy.engine_required`.
+refuses. See [protocol admission refusals](protocols.md) for wallet, library and MPP error codes. On every
+protected profile, Noop allows non-destructive tools and refuses destructive ones
+with `policy.engine_required`.
 
 The network layer does not take the profile's declared network on trust either.
 Before sending, it asks the endpoint which network it serves and which protocol
@@ -927,9 +928,10 @@ A matching live preparation already consumed returns `nonce.replayed` when its c
 Queueing retains the record's full signed lifetime and original waiting end.
 After queueing, complete approval proof can resolve the durable record after restart.
 
-The two [policy engines](./concepts.md) are Noop (testnet allow-all; mainnet
-non-destructive tools allowed, mainnet destructive refused) and V1 (signature-verified typed
-criteria, first-match default-deny).
+The two [policy engines](./concepts.md) are Noop and V1. Noop allows every tool on
+a standard testnet profile. On a protected profile, it allows non-destructive tools
+and refuses destructive ones. V1 evaluates signature-verified typed criteria,
+first-match default-deny.
 
 A tool that requires `chain_id` refuses any other chain with `invalid_params`
 before policy evaluation. `stellar_dex_quote` is the exception: it uses the
@@ -2079,7 +2081,7 @@ configured RPC sees signed authorization during mandatory re-simulation. See
 | Tool | Purpose | Gating |
 | --- | --- | --- |
 | `stellar_toolset_list` | Enumerate installed toolsets and their invocable actions. | Read-only. No `chain_id`. |
-| `stellar_toolset_invoke` | Invoke a named action of an installed toolset, routed to a registered tool through capability enforcement. | Destructive dispatcher. Enabled mainnet setup admits exact `stellar_pay` and `stellar_pay_commit` actions. The outer and routed policies apply. Optional `chain_id`, forwarded to the routed tool. |
+| `stellar_toolset_invoke` | Invoke a named action of an installed toolset, routed to a registered tool through capability enforcement. | Destructive dispatcher: on a protected profile, the Noop engine refuses even a read action with `policy.engine_required`. Enabled mainnet setup admits exact `stellar_pay` and `stellar_pay_commit` actions. The outer and routed policies apply. Optional `chain_id`, forwarded to the routed tool. |
 
 The toolsets dispatcher enforces a toolset's declared capabilities, read from its
 pin record, which is authenticated by an HMAC under an installation key in the

@@ -43,7 +43,7 @@ use crate::commands::{
     policy_engine::build_v1_policy_engine, value_audit::drain_consent_rows_before_signing,
 };
 use crate::common::profile_access::{
-    ProfileAccessError, load_profile_reconciled, profile_access_envelope,
+    ProfileAccessError, ensure_cli_write_admitted, load_profile_reconciled, profile_access_envelope,
 };
 use crate::common::resolve_profile_name;
 
@@ -257,7 +257,7 @@ async fn authorize(args: MppAuthorizeArgs) -> i32 {
 
     // Halt check, fresh and resumed authorizations alike: before the keyring
     // store, the MPP state, the approval store, and the signer.
-    if let Err(error) = stellar_agent_core::profile::halt::ensure_not_halted(&profile_name) {
+    if let Err(error) = ensure_cli_write_admitted(&profile, &profile_name) {
         print_json(&Envelope::<()>::err(&error));
         return 1;
     }

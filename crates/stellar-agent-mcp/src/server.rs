@@ -171,9 +171,9 @@ pub(crate) fn halt_check_applies(descriptor: Option<&ToolDescriptor>) -> bool {
 /// The toolset dispatcher, whose halt check is decided by the tool its
 /// `action` argument routes to.
 ///
-/// The dispatcher is destructive so that a mainnet profile on the Noop engine
+/// The dispatcher is destructive so that a protected profile on the Noop engine
 /// refuses it, yet a read-only routed action stays usable on a halted
-/// profile.
+/// profile with another engine.
 const ROUTED_HALT_CHECK_TOOL: &str = "stellar_toolset_invoke";
 
 /// The name of the tool whose descriptor decides the halt check of a call of

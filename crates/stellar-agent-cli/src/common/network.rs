@@ -174,11 +174,7 @@ pub(crate) fn mainnet_write_refusal(chain: Caip2) -> Option<WalletError> {
 /// refused before the write context is built. The check reads no file, no
 /// keyring entry and no environment variable.
 pub(crate) fn mainnet_mode_refusal(chain: Caip2, full_mode: bool) -> Option<WalletError> {
-    if chain.is_mainnet() && !full_mode {
-        Some(WalletError::Network(NetworkError::MainnetWriteForbidden))
-    } else {
-        None
-    }
+    mainnet_write_refusal(chain).filter(|_| !full_mode)
 }
 
 /// Asks the endpoint of `client` which network it serves, and requires it to

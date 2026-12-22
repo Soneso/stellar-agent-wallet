@@ -370,7 +370,8 @@ commit actions. See `references/toolsets-feature.md`.
   the operator.
 - Protected testnet V1 initialization authors an actual-chain unsigned draft.
   Enrollment, enablement and consent work in both builds; runtime writes remain latched.
-  Explicit `--engine noop` retains its no-policy behavior.
+  With `--engine noop`, such a profile has no policy and answers only
+  non-destructive tools.
 - Builds with default features carry `mainnet-write`, and `--version` reports
   the compiled state. The four classic full-mode CLI operations sign `Allow` without
   a passkey ceremony; `RequireApproval` runs one. Setup and policy minimums remain required.
@@ -379,7 +380,7 @@ commit actions. See `references/toolsets-feature.md`.
   [profiles and keys](references/profiles-and-keys.md#mainnet-policy-body) and
   [classic MCP authorization](references/mcp-tools.md#classic-mainnet-authorization).
   Mainnet reads retain selection, key-scope, and policy requirements.
-  Noop refuses destructive mainnet decisions with `policy.engine_required`.
+  Noop refuses destructive tools on every protected profile with `policy.engine_required`.
   Policy evaluation alone grants no signing authority. Signing and submission
   independently check sealed authorization. Smart-account writes, DeFi, pool
   submission, MPP, generic signing, and toolset rule creation are excluded on
