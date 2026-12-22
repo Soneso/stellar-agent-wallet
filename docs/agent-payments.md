@@ -85,11 +85,13 @@ stellar-agent mpp charge authorize --profile default --input-stdin < challenge.j
 ```
 
 If policy allows, this command prepares, atomically claims, signs, re-simulates,
-audits, and returns one credential. If the prepare policy requires consent, it
-creates pending approval and returns `mpp.approval_required`, an authorization
-ID, and an approval ID. When only the commit rule requires approval, CLI MPP
-refuses with `mpp.approval_invalid` and creates no pending approval entry.
-When the policy decision denies the charge, CLI MPP also refuses with
+audits, and returns one credential. After simulation, the CLI can query the
+profile's stored RPC endpoints and record the expiry of a smart-account
+intent even if policy refuses the charge. Before opening MPP state, the CLI checks
+the prepare rule and then the commit rule. A denial or evaluation failure
+stops preparation. If either rule requires consent and neither refuses,
+the CLI creates pending approval and returns `mpp.approval_required`,
+an authorization ID, and an approval ID. A policy denial returns
 `mpp.approval_invalid`. Its message says operator policy denied the
 authorization. A spending-window or total-budget refusal at commit keeps its
 own `policy.deny.*` or `policy.total_epoch_*` code.
@@ -223,8 +225,7 @@ thing to fix from the MPP state file, and each has its own recovery in
 Two of those are easy to confuse, and an agent should route on them
 differently. `mpp.authorization_not_found` means no authorization matches the
 identifier you supplied, including on a profile that has never prepared a
-charge, where nothing is stored yet. It is a normal answer, not a fault:
-correct the identifier or prepare a charge.
+charge. This is a normal result. Correct the identifier or prepare a charge.
 
 `mpp.state_unavailable` means the durable state, or a prerequisite of it,
 exists and cannot be used. Its causes fall into two groups with different

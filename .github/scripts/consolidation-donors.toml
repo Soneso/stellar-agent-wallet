@@ -39,6 +39,7 @@ landed = [
   "keyring-payload-signing",
   "local-consent-admission",
   "message-authorization-receipts",
+  "mpp-prepare-policy",
   "operation-provenance-storage",
   "oracle-outcome-verification",
   "passkey-chain-verification",
@@ -916,7 +917,55 @@ kind = "remove"
 spans = ["crates/stellar-agent-cli/src/commands/mpp.rs:1-1147", "crates/stellar-agent-mcp/src/tools/mpp.rs:1-835"]
 symbols = []
 scope = ["crates/stellar-agent-cli/src/commands/mpp.rs", "crates/stellar-agent-mcp/src/tools/mpp.rs"]
-pending_expansion = "Unresolved: the local clock fallback and the locally defined authorization, receipt and reconciliation audit callbacks, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+absent = ["fn now_unix", "fn unix_seconds", "AuditEntry::new_mpp_charge_authorized", "AuditEntry::new_mpp_authorization_withheld", "AuditEntry::new_mpp_receipt_observed", "AuditEntry::new_mpp_settlement_reconciled"]
+
+[[donor]]
+key = "mpp-cli-before-policy"
+summary = "The CLI checks both rules before opening state."
+owner = "mpp-prepare-policy"
+deletes = "mpp-prepare-policy"
+kind = "remove"
+spans = []
+symbols = ["persist_and_maybe_commit"]
+scope = ["crates/stellar-agent-cli/src/commands/mpp.rs"]
+absent = ["fn persist_and_maybe_commit"]
+sequences = [["MppAuthorizationStore::open_for_prepare", "evaluate_policy"]]
+
+[[donor]]
+key = "mpp-mcp-lookahead"
+summary = "MCP propagates commit refusals after either preparation outcome."
+owner = "mpp-prepare-policy"
+deletes = "mpp-prepare-policy"
+kind = "remove"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-mcp/src/tools/mpp.rs"]
+absent = ["if disposition == ApprovalDisposition::Allow"]
+sequences = [["AuthorizationRecord::new", "tracing::debug!"], ["evaluate_policy_in_snapshot", "tracing::debug!"], ["MppAuthorizationStore::open_for_prepare", "evaluate_policy_in_snapshot"]]
+
+[[donor]]
+key = "mpp-preparation-adapters"
+summary = "Both preparation adapters delegate persistence."
+owner = "mpp-prepare-policy"
+deletes = "mpp-composition"
+kind = "retain"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-cli/src/commands/mpp.rs", "crates/stellar-agent-mcp/src/tools/mpp.rs"]
+retain = ["fn prepare_and_authorize_without_state", "fn stellar_mpp_charge_prepare"]
+delegates_to = "persist_prepared_authorization"
+reason = "The CLI owns synchronous evaluation and MCP owns strict dispatch, captured arguments and nonce minting."
+
+[[donor]]
+key = "mpp-preparation-store"
+summary = "One service owns reuse and approval promotion."
+owner = "mpp-prepare-policy"
+deletes = "mpp-prepare-policy"
+kind = "remove"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-mpp/src", "crates/stellar-agent-cli/src/commands/mpp.rs", "crates/stellar-agent-mcp/src/tools/mpp.rs"]
+single = "persist_prepared_authorization"
 
 [[donor]]
 key = "smart-account-rule-creation"

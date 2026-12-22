@@ -1234,7 +1234,7 @@ When an intent is open and the stored endpoint configuration cannot load, the in
 
 Snapshots containing signed intents or intent links require version 9 or later. Total-budget intent legs require version 16 or later. Writes use at least version 18 and preserve every committed higher floor. Contract payment provenance requires version 19; explicit operation provenance requires version 20; explicit approval origin requires version 21; pair ownership and checked sequence release provenance require version 22. Records missing required intent fields refuse as unreadable. Readers that cannot account for the format refuse current and prepared snapshots.
 
-An unavailable observation leaves retained charges unchanged while the policy check continues. Read only tools and preparation requests acquire no charge closure witnesses.
+An unavailable observation leaves retained charges unchanged while the policy check continues. Read-only tools and preparation requests do not acquire charge closure witnesses. The preparation of an MPP charge does, before its policy check.
 
 Signing through a supplied secondary endpoint does not give that endpoint authority to close retained intents.
 

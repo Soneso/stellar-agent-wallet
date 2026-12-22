@@ -236,6 +236,22 @@ pub fn mpp_intent_entry(generation: &KeyringEntryRef) -> KeyringEntryRef {
     KeyringEntryRef::new(&generation.service, intent_account(&generation.account))
 }
 
+/// Checks the MPP directory and all three keyring coordinates in an isolated test home.
+#[cfg(feature = "test-helpers")]
+#[must_use]
+pub fn mpp_state_absent(root: &Path, name: &str) -> bool {
+    let key = KeyringEntryRef::default_mpp_state_key(name);
+    let generation = mpp_generation_entry(&key);
+    matches!(root.join("mpp").try_exists(), Ok(false))
+        && [&key, &generation, &mpp_intent_entry(&generation)]
+            .iter()
+            .all(|entry| {
+                keyring_core::Entry::new(&entry.service, &entry.account).is_ok_and(|entry| {
+                    matches!(entry.get_password(), Err(keyring_core::Error::NoEntry))
+                })
+            })
+}
+
 /// Generated TLS certificate and private-key paths under the data root.
 #[must_use]
 pub fn generated_tls_paths(root: &Path, name: &str) -> (PathBuf, PathBuf) {

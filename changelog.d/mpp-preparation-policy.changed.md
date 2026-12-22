@@ -1,0 +1,1 @@
+- `stellar-agent mpp charge authorize` records a pending approval and returns `mpp.approval_required` when only the commit rule requires approval. It previously refused with `mpp.approval_invalid`.

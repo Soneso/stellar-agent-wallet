@@ -31,6 +31,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use ed25519_dalek::{Signer as _, SigningKey};
 use serde_json::{Value, json};
 use serial_test::serial;
+use stellar_agent_core::profile::ownership::{mpp_state_absent, mpp_state_path};
 use stellar_agent_core::{
     approval::PendingApprovalStore,
     approval::user_id::process_uid_for_attestation,
@@ -126,19 +127,31 @@ fn simulate_response(payer: &ScAddress, request: &Request) -> ResponseTemplate {
     }))
 }
 
-/// Writes a V1 policy for [`PROFILE`] that requires approval for every tool,
-/// signed by `owner`.
-fn write_signed_policy(home: &Path, owner: &SigningKey) {
+/// Signs independent preparation and commit rules for [`PROFILE`].
+fn write_signed_policy(home: &Path, owner: &SigningKey, prepare: &str, commit: &str) {
+    let rule = |decision: &str| match decision {
+        "review" => r#"criteria = []
+decision = "require_approval"
+ttl_secs = 600
+reason = "Operator review""#
+            .to_owned(),
+        "error" => r#"criteria = [{kind = "minimum_reserve", margin_stroops = 0}]
+decision = "allow""#
+            .to_owned(),
+        _ => format!("criteria = []\ndecision = \"{decision}\""),
+    };
     let body = format!(
         r#"version = 1
 scope = "profile:{PROFILE}"
 [[rules]]
-match = {{ tool = "*", chain = "*" }}
-criteria = []
-decision = "require_approval"
-ttl_secs = 600
-reason = "Operator review"
-"#
+match = {{ tool = "stellar_mpp_charge_prepare", chain = "*" }}
+{}
+[[rules]]
+match = {{ tool = "stellar_mpp_charge_commit", chain = "*" }}
+{}
+"#,
+        rule(prepare),
+        rule(commit)
     );
     let signature = hex::encode(
         owner
@@ -219,7 +232,7 @@ async fn cli_authorize_preview_matches_the_library_preview() {
     Mock::given(method("POST"))
         .and(body_partial_json(json!({"method": "simulateTransaction"})))
         .respond_with(move |request: &Request| simulate_response(&payer_address, request))
-        .expect(2)
+        .expect(11)
         .mount(&rpc)
         .await;
 
@@ -237,7 +250,6 @@ async fn cli_authorize_preview_matches_the_library_preview() {
     .expect("keyring entry")
     .set_password(&g_strkey(&owner))
     .expect("seed the policy owner key");
-    write_signed_policy(home.path(), &owner);
 
     let input = challenge_input();
     let input_path = home.path().join("challenge.json");
@@ -247,13 +259,37 @@ async fn cli_authorize_preview_matches_the_library_preview() {
     )
     .expect("write challenge input");
 
-    let output = home
-        .command(&["mpp", "charge", "authorize", "--input-file"])
-        .arg(&input_path)
-        .args(["--profile", PROFILE])
-        .stdin(Stdio::null())
-        .output()
-        .expect("stellar-agent binary must run");
+    let authorize = || {
+        home.command(&["mpp", "charge", "authorize", "--input-file"])
+            .arg(&input_path)
+            .args(["--profile", PROFILE])
+            .stdin(Stdio::null())
+            .output()
+            .expect("stellar-agent binary must run")
+    };
+    for (prepare, commit, expected) in [
+        ("deny", "allow", "mpp.approval_invalid"),
+        ("deny", "error", "mpp.approval_invalid"),
+        ("error", "allow", "mpp.state_unavailable"),
+        ("allow", "deny", "mpp.approval_invalid"),
+        ("review", "deny", "mpp.approval_invalid"),
+        ("allow", "error", "mpp.state_unavailable"),
+        ("review", "error", "mpp.state_unavailable"),
+    ] {
+        write_signed_policy(home.path(), &owner, prepare, commit);
+        let output = authorize();
+        assert_eq!(output.status.code(), Some(1));
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            answer["error"]["code"], expected,
+            "{prepare}/{commit} {answer}"
+        );
+        assert!(answer.get("data").is_none(), "{prepare}/{commit} {answer}");
+        assert!(mpp_state_absent(home.path(), PROFILE));
+        assert!(!home.path().join("approvals").exists());
+    }
+    write_signed_policy(home.path(), &owner, "allow", "review");
+    let output = authorize();
     let stdout = String::from_utf8(output.stdout).expect("stdout must be UTF-8");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
@@ -267,6 +303,8 @@ async fn cli_authorize_preview_matches_the_library_preview() {
         envelope["error"]["code"], "mpp.approval_required",
         "stdout={stdout} stderr={stderr}"
     );
+    assert_eq!(envelope["data"]["preview"]["status"], "approval_pending");
+    assert!(envelope["data"].get("credential").is_none());
     let mut cli_preview = envelope["data"]["preview"].clone();
     let cli_approval_id = take_approval_id(&mut cli_preview);
     assert_eq!(envelope["data"]["approval_id"], cli_approval_id.as_str());
@@ -316,5 +354,35 @@ async fn cli_authorize_preview_matches_the_library_preview() {
     assert_eq!(
         cli_preview, library_preview,
         "the CLI preview must match the library preview on every field but the approval nonce"
+    );
+
+    write_signed_policy(home.path(), &owner, "review", "allow");
+    let repeated: Value = serde_json::from_slice(&authorize().stdout).unwrap();
+    assert_eq!(repeated["data"]["approval_id"], cli_approval_id);
+    write_signed_policy(home.path(), &owner, "review", "deny");
+    let state = mpp_state_path(home.path(), PROFILE);
+    let before = std::fs::read(&state).unwrap();
+    let denied: Value = serde_json::from_slice(&authorize().stdout).unwrap();
+    assert_eq!(denied["error"]["code"], "mpp.approval_invalid");
+    assert!(denied.get("data").is_none());
+    assert_eq!(std::fs::read(state).unwrap(), before);
+    write_signed_policy(home.path(), &owner, "allow", "deny");
+    let resumed = home
+        .command(&[
+            "mpp",
+            "charge",
+            "authorize",
+            "--approval-id",
+            &cli_approval_id,
+            "--profile",
+            PROFILE,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(resumed.status.code(), Some(1));
+    let denial: Value = serde_json::from_slice(&resumed.stdout).unwrap();
+    assert_eq!(
+        denial["error"]["message"],
+        "MPP authorization was denied by operator policy"
     );
 }

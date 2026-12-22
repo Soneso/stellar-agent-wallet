@@ -272,8 +272,9 @@ nonce without consuming it. On `policy.approval_required`, ask the
 operator to approve, then retry the commit with the attestation. Do not invoke
 CLI approval yourself or retry blindly.
 
-MPP prepare records a request when policy requires approval for prepare or
-`stellar_mpp_charge_commit`. Its preview returns the nonce as
+MPP prepare stops on a denial or error. Otherwise it records a request
+if approval is required for prepare or `stellar_mpp_charge_commit`.
+Its preview returns the nonce as
 `authorization.approval_id`. After the operator approves that nonce,
 `stellar_mpp_charge_commit` reads the recorded attestation, so you pass none.
 

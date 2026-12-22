@@ -56,8 +56,9 @@ fingerprint, signing, or state-machine logic in either binary.
 Prepare checks testnet before all side effects, parses and context-binds one
 sponsored Stellar charge, constructs one neutral transfer invocation, simulates
 with the all-zero transaction source, inspects exactly one payer address auth
-entry, evaluates the canonical value leg, and persists the prepared artifact.
-Only after successful simulation may first-use MPP state key material be minted.
+entry, and evaluates the canonical value leg for prepare and then commit.
+A denial or evaluation error stops preparation before the wallet opens MPP
+state or the approval store.
 
 Commit re-evaluates policy from persisted terms and verifies the dedicated MPP
 approval when present. It atomically claims `ready` before value-window
@@ -134,8 +135,8 @@ prefixed by HMAC-SHA256 over a domain and body.
 lock for a new profile. Only a proven absent key may be minted; keyring access
 errors refuse. `open_for_read` returns `Ok(None)` when the key and state file are
 provably absent and no advanced counter exists. A minted key with counter zero
-and no file is a valid empty store: policy denial after minting must leave the
-first prepare possible. Missing files with an advanced counter refuse even when
+and no file is a valid empty store. An interruption before the first write
+can leave this state. Missing files with an advanced counter refuse even when
 the state key is also missing.
 
 Every read checks non-symlink regular-file shape, size, HMAC in constant time,
@@ -314,7 +315,7 @@ commit and post-event digests.
 ```text
 prepared -> approval_pending -> ready -> authorizing -> delivery_pending -> authorized
 prepared ----------------------> ready
-ready -> approval_pending                 (prepare requires approval)
+ready -> approval_pending                 (either rule requires approval)
 authorized -> receipt_observed
 authorized|receipt_observed -> settled|failed|expired_unresolved
 prepared|approval_pending|ready -> expired_unresolved
@@ -322,11 +323,9 @@ authorizing -> refused|failed|indeterminate
 delivery_pending -> authorized_withheld
 ```
 
-MCP prepare records a pending approval when policy requires approval for either
-`stellar_mpp_charge_prepare` or `stellar_mpp_charge_commit`. CLI
-`mpp charge authorize` records one only when the prepare rule requires approval.
-When only the commit rule requires it, the CLI refuses with
-`mpp.approval_invalid` and records none. The approval's lifetime stays
+CLI and MCP preparation record a pending approval if either
+`stellar_mpp_charge_prepare` or `stellar_mpp_charge_commit` requires one
+and both checks succeed. The approval's lifetime stays
 bounded by the challenge expiry. Commit re-evaluates its own tool name against
 current state and can still deny an approved request. An exhausted cap returns
 `policy.deny.per_period_cap_exceeded`. The loaded policy document stays fixed

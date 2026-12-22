@@ -558,8 +558,9 @@ How `RequireApproval` is satisfied depends on tool shape:
   receipt uses `policy.approval_consumed`. On mainnet a repeated proof of a
   completed payment answers `policy.approval_required`; only a submission
   receipt or a proof of another operation answers `policy.approval_consumed`.
-- `stellar_mpp_charge_prepare` records a pending approval when policy requires
-  approval for prepare or `stellar_mpp_charge_commit`. The request keeps its
+- `stellar_mpp_charge_prepare` stops on a denial or policy error. Otherwise
+  it records a pending approval if its own rule or the rule for
+  `stellar_mpp_charge_commit` requires one. The request keeps its
   challenge-bounded lifetime.
 - `stellar_rule_create` records its pending rule proposal unconditionally.
 - One-shot signing verbs sign in a single call. If the policy returns
@@ -1694,7 +1695,7 @@ The intent view reports the accounting horizon, retention boundary, operation pu
 
 `accounting_horizon` is `open` for executable or unclassified authority. Otherwise it is the admitted accounting horizon in milliseconds. `retained_until_ms` is the separate inclusive retention boundary.
 
-An unavailable observation leaves retained charges unchanged while the policy check continues. Read only tools and preparation requests acquire no charge closure witnesses.
+An unavailable observation leaves retained charges unchanged while the policy check continues. Read-only tools and preparation requests do not acquire charge closure witnesses. The preparation of an MPP charge does, before its policy check.
 
 Reset refuses while an intent remains open or retained. A closed and pruned intent does not block reset.
 

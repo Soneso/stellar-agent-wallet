@@ -2614,7 +2614,7 @@ Signed intents and intent links require at least `WIRE_VERSION_INTENT` in [store
 Records missing required intent fields refuse as unreadable.
 The Versions bullet above covers reader compatibility for current and prepared snapshots.
 
-An unavailable observation leaves retained charges unchanged while the policy check continues. Read only tools and preparation requests acquire no charge closure witnesses.
+An unavailable observation leaves retained charges unchanged while the policy check continues. Read-only tools and preparation requests do not acquire charge closure witnesses. The preparation of an MPP charge does, before its policy check.
 
 Reset refuses while an intent remains open or retained. A closed and pruned intent does not block reset.
 
