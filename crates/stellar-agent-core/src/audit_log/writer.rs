@@ -1391,9 +1391,7 @@ impl AuditWriter {
     ) -> Result<Self, WriterError> {
         // Guard: Path::parent() is None only for a root or empty path; a bare
         // filename has an empty parent (Some("")) and passes this check.
-        let parent = path.parent().ok_or_else(|| WriterError::PathContract {
-            detail: "audit log path must not be a root or empty path".to_owned(),
-        })?;
+        let parent = super::outbox::effective_parent(&path)?;
         utf8_log_file_name(&path).map_err(|detail| WriterError::PathContract {
             detail: detail.to_owned(),
         })?;
@@ -7550,11 +7548,9 @@ pub(super) fn basename_lossy_path(path: &Path) -> String {
 fn detect_partial_rotation(log_path: &Path, active_file: &File) -> Result<(), WriterError> {
     use super::verify::{PartialRotationState, VerifyError};
 
-    let parent = match log_path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        // Empty parent (for example, a bare filename) or None skips the
-        // directory scan; open() only rejects None with PathContract.
-        _ => return Ok(()),
+    let parent = match super::outbox::effective_parent(log_path) {
+        Ok(p) => p,
+        Err(_) => return Ok(()),
     };
     let stem = match log_path.file_name().and_then(|s| s.to_str()) {
         Some(s) => s,

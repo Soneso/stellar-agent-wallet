@@ -12,7 +12,7 @@
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use super::outbox::{create_truncated_0600, outbox_path, sync_parent_dir};
+use super::outbox::{create_truncated_0600, effective_parent, outbox_path, sync_parent_dir};
 use super::writer::{WriterError, sidecar_path};
 
 /// Result of a carrier binding.
@@ -215,7 +215,7 @@ pub(super) fn staged_files(log: &Path) -> Result<Vec<PathBuf>, WriterError> {
         .file_name()
         .ok_or_else(|| invalid_log_path("a file name"))?
         .as_encoded_bytes();
-    let parent = log.parent().ok_or_else(|| invalid_log_path("a parent"))?;
+    let parent = effective_parent(log)?;
     let mut files = Vec::new();
     for entry in std::fs::read_dir(parent)? {
         let entry = entry?;
@@ -251,7 +251,7 @@ pub(super) fn write_stage(log: &Path, generation: u64, bytes: &[u8]) -> Result<(
     file.write_all(bytes)?;
     file.sync_all()?;
     for stage in staged_files(log)? {
-        if stage != staged {
+        if stage.file_name() != staged.file_name() {
             std::fs::remove_file(stage)?;
         }
     }

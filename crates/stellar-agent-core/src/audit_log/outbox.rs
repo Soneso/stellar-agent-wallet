@@ -2167,12 +2167,35 @@ pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
     #[cfg(any(test, feature = "test-helpers"))]
     test_seam::check_sync(path, test_seam::SyncStep::Directory)?;
     #[cfg(unix)]
-    if let Some(parent) = path.parent() {
+    if let Ok(parent) = effective_parent(path) {
         sync_directory(&File::open(parent)?, path)?;
     }
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
+}
+
+/// Returns the directory to use for directory operations on `path`.
+///
+/// A bare filename (`default.jsonl`) has an empty parent; directory
+/// operations on it resolve to the current directory (`.`). A nonempty
+/// parent is preserved unchanged. A root or empty path (no parent at all)
+/// is rejected with [`WriterError::PathContract`].
+///
+/// # Errors
+///
+/// Returns [`WriterError::PathContract`] when `path` is a root or empty path
+/// (it has no parent directory).
+pub fn effective_parent(path: &Path) -> Result<&Path, WriterError> {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => Ok(parent),
+        // Empty parent with a nonempty file name: a bare filename resolves
+        // to the current directory.
+        Some(_) if path.file_name().is_some() => Ok(Path::new(".")),
+        _ => Err(WriterError::PathContract {
+            detail: "audit log path must not be a root or empty path".to_owned(),
+        }),
+    }
 }
 
 /// Syncs `dir`, the open directory that holds `path`.

@@ -1,0 +1,1 @@
+- When `stellar-agent audit verify` or `AuditWriter::open` of `stellar-agent-core` is given a bare audit log filename such as `default.jsonl` (no parent directory component), it resolves against the current working directory instead of failing; the parent directory is synced on Unix. Thanks to @KBVKarthik.

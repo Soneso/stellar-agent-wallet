@@ -50,3 +50,54 @@ fn tampered_log_exits_1_with_chain_broken_code() -> Result<(), Box<dyn std::erro
     );
     Ok(())
 }
+
+/// A bare log filename resolves against the current (owned) working directory:
+/// `default.jsonl` and `./default.jsonl` verify identically, and a missing bare
+/// log reports `audit.log_not_found` without creating a log or a lock file.
+#[cfg(unix)]
+#[test]
+fn audit_verify_bare_filename_uses_current_directory() -> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::Value as JsonValue;
+
+    let exe = env!("CARGO_BIN_EXE_stellar-agent");
+    let dir = stellar_agent_test_support::sandbox::StateSandbox::temporary()?;
+    let home = dir.path();
+    std::fs::write(home.join("default.jsonl"), [])?;
+
+    let verify = |name: &str| -> std::process::Output {
+        stellar_agent_test_support::cli_child::cli_command(exe, home)
+            .expect("isolated executable and marked sandbox")
+            .current_dir(home)
+            .args(["audit", "verify"])
+            .arg(name)
+            .output()
+            .expect("verify child runs")
+    };
+
+    let bare = verify("default.jsonl");
+    assert_eq!(bare.status.code(), Some(0), "{bare:?}");
+    let env: JsonValue = serde_json::from_slice(&bare.stdout)?;
+    assert_eq!(env["ok"], true, "{env:?}");
+    let entries = env["data"]["entries_verified"].as_u64().unwrap();
+
+    let dot_slash = verify("./default.jsonl");
+    assert_eq!(dot_slash.status.code(), Some(0), "{dot_slash:?}");
+    let env: JsonValue = serde_json::from_slice(&dot_slash.stdout)?;
+    assert_eq!(env["ok"], true, "{env:?}");
+    assert_eq!(
+        env["data"]["entries_verified"].as_u64().unwrap(),
+        entries,
+        "{env:?}"
+    );
+
+    // A missing bare log reaches audit.log_not_found and creates nothing.
+    std::fs::remove_file(home.join("default.jsonl"))?;
+    let missing = verify("default.jsonl");
+    assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+    let env: JsonValue = serde_json::from_slice(&missing.stdout)?;
+    assert_eq!(env["error"]["code"], "audit.log_not_found", "{env:?}");
+    assert!(!home.join("default.jsonl").exists());
+    assert!(!home.join("default.jsonl.lock").exists());
+
+    Ok(())
+}

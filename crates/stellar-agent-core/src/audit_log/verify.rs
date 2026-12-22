@@ -56,6 +56,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::redact::describe_json_error;
 
+use super::outbox::effective_parent;
 use super::{
     binding::BindingHistory,
     chain::{
@@ -935,7 +936,7 @@ pub(super) fn collect_file_chain(log_path: &Path) -> Result<Vec<PathBuf>, Verify
 }
 
 fn collect_nonempty_chain(log_path: &Path) -> Result<(Vec<PathBuf>, PathBuf, &str), VerifyError> {
-    let dir = log_path.parent().ok_or_else(|| VerifyError::PathContract {
+    let dir = effective_parent(log_path).map_err(|_| VerifyError::PathContract {
         detail: "audit log path must not be a root or empty path".to_owned(),
     })?;
     let stem = utf8_log_file_name(log_path).map_err(|_| VerifyError::PathContract {
