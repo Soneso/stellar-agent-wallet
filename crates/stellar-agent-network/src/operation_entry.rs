@@ -2398,9 +2398,7 @@ fn checked_commit_target(
         {
             Ok(view)
         }
-        Some(CommitTarget::Tombstone(_)) => {
-            Err(operation_refusal(WindowStoreError::BusinessIdConflict))
-        }
+        Some(CommitTarget::Tombstone(_)) => Err(ValidationError::CompactedOperationConflict.into()),
         Some(CommitTarget::Record {
             view,
             envelope_sha256: bound,

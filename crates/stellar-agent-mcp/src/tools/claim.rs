@@ -300,7 +300,7 @@ impl WalletServer {
     /// intent before signing.
     async fn claim_canonical(
         &self,
-        guard: &crate::server::MainnetWriteGuard<'_>,
+        guard: &crate::server::ClassicWriteGuard<'_>,
         args: &StellarClaimCommitArgs,
         business_id: stellar_agent_network::policy_state::BusinessId,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
@@ -312,16 +312,22 @@ impl WalletServer {
             .source_account
             .clone()
             .unwrap_or_else(|| self.security_profile().mcp_signer_default.account.clone());
-        let entry = self.canonical_entry(guard, business_id, &source, |intent| {
-            matches!(
-                intent.payload(),
-                stellar_agent_core::approval::IntentPayload::Claim {
-                    balance_id,
-                    claimant,
-                    ..
-                } if *balance_id == id.to_hex72() && *claimant == source
-            ) && intent.base().source() == source
-        });
+        let entry = self.canonical_entry(
+            guard,
+            business_id,
+            &source,
+            |_| true,
+            |intent| {
+                matches!(
+                    intent.payload(),
+                    stellar_agent_core::approval::IntentPayload::Claim {
+                        balance_id,
+                        claimant,
+                        ..
+                    } if *balance_id == id.to_hex72() && *claimant == source
+                ) && intent.base().source() == source
+            },
+        );
         let (client, target, readiness_deadline) = match entry.await {
             Ok(entry) => entry,
             Err(answer) => return answer,
@@ -903,7 +909,7 @@ impl WalletServer {
         }
         let mainnet = if self.context.chain_id.is_mainnet() {
             let guard = match self
-                .mainnet_write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpClaim)
+                .write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpClaim)
             {
                 Ok(guard) => guard,
                 Err(result) => return Ok(result),
@@ -931,7 +937,7 @@ impl WalletServer {
             CommitRoute::Canonical(guard, business_id) => {
                 return self.claim_canonical(guard, &args, business_id).await;
             }
-            CommitRoute::Answer(result) => return Ok(result),
+            CommitRoute::Answer(error) => return error.into_result(),
             CommitRoute::Envelope {
                 envelope_xdr,
                 nonce,
@@ -1002,6 +1008,7 @@ impl WalletServer {
             stellar_agent_network::policy_state::OperationKind::Claim,
             business_id.as_ref(),
             envelope_xdr,
+            || Ok(()),
         ) {
             Ok(operation) => operation,
             Err(result) => return Ok(result),
@@ -1168,13 +1175,7 @@ impl WalletServer {
         // remain unbounded. Equality precedes the nonce binding to original bytes.
         // Canonical commits separately rebuild stored intent with fresh bounds.
         if let Err(result) = rebuild_commit(
-            crate::tools::common::ClassicCommit {
-                requirements: self.security_profile().protection_requirements(),
-                context: &self.context,
-                source: &source,
-                sequence: source_sequence,
-                fee: fee_per_op_stroops,
-            },
+            super::common::ClassicCommit::live(self, &source, source_sequence, fee_per_op_stroops),
             envelope_xdr,
             &id,
         ) {
@@ -1244,6 +1245,10 @@ impl WalletServer {
         // authorize signing. The record guards above keep the earlier reading.
         let now_ms = now_unix_ms()
             .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?;
+        let execution = match self.nonce_execution(mainnet.as_ref()) {
+            Ok(guard) => guard,
+            Err(result) => return Ok(result),
+        };
         if let Err(e) = commit_envelope_and_verify_nonce(
             &self.nonce_mint,
             &self.replay_window,
@@ -1280,7 +1285,7 @@ impl WalletServer {
         let floor_hook = crate::sequence_floor::hook(&self.sequence_floor);
         match crate::tools::submission_record::sign_and_submit_classic(
             self,
-            mainnet.as_ref(),
+            execution.as_ref(),
             authority.as_ref(),
             audit_readiness,
             stellar_agent_network::mainnet::MainnetConsumer::McpClaim,

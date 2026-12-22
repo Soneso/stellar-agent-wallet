@@ -222,16 +222,23 @@ pub fn lookup_canonical(
     let Some(found) = recorder.lookup(business_id).map_err(operation_refusal)? else {
         return Ok(ClassicEntry::Build);
     };
+    let mismatch = || {
+        if matches!(&found, LookupOutcome::Replay(view) if view.compacted) {
+            ValidationError::CompactedOperationConflict.into()
+        } else {
+            conflict()
+        }
+    };
     // A record prepared with its exact envelope keeps it: the request signs
     // that stored envelope or replays it, and the record is never rebuilt.
     if found.binding().0 == SlotKind::Envelope {
         if found.binding().1 != operation_identity(base.clone(), facts.clone())? {
-            return Err(conflict());
+            return Err(mismatch());
         }
         return classic_dispatch(found);
     }
     if found.binding().0 != SlotKind::Canonical {
-        return Err(conflict());
+        return Err(mismatch());
     }
     let slot = match &found {
         LookupOutcome::Resumable(handle) => Some(handle.intent().clone()),
@@ -276,7 +283,7 @@ pub fn lookup_canonical(
         }
     };
     if classic_intent(base, payload)?.digest().as_bytes() != &found.binding().1 {
-        return Err(conflict());
+        return Err(mismatch());
     }
     Ok(match found {
         LookupOutcome::Resumable(handle) => ClassicEntry::Resume(resumable(handle)?),

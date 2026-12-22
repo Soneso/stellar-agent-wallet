@@ -1446,7 +1446,7 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
     assert_calls_in_order(
         "canonical_commit.rs",
         include_str!("../../src/tools/canonical_commit.rs"),
-        "pub(super) async fn canonical_commit(",
+        "async fn canonical_commit_on<",
         &[
             "build_canonical_provisional(",
             "mainnet_authority(",

@@ -346,20 +346,26 @@ impl WalletServer {
     /// intent and signed.
     async fn create_account_canonical(
         &self,
-        guard: &crate::server::MainnetWriteGuard<'_>,
+        guard: &crate::server::ClassicWriteGuard<'_>,
         args: &StellarCreateAccountCommitArgs,
         business_id: stellar_agent_network::policy_state::BusinessId,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         validate_g_strkey(&args.source, "source")?;
         validate_plain_account(&args.destination, "destination")?;
-        let entry = self.canonical_entry(guard, business_id, &args.source, |intent| {
-            intent.base().source() == args.source
-                && *intent.payload()
-                    == stellar_agent_core::approval::IntentPayload::CreateAccount {
-                        destination: args.destination.clone(),
-                        starting_balance_stroops: args.starting_balance.as_stroops(),
-                    }
-        });
+        let entry = self.canonical_entry(
+            guard,
+            business_id,
+            &args.source,
+            |_| true,
+            |intent| {
+                intent.base().source() == args.source
+                    && *intent.payload()
+                        == stellar_agent_core::approval::IntentPayload::CreateAccount {
+                            destination: args.destination.clone(),
+                            starting_balance_stroops: args.starting_balance.as_stroops(),
+                        }
+            },
+        );
         let (client, target, readiness_deadline) = match entry.await {
             Ok(entry) => entry,
             Err(answer) => return answer,
@@ -989,9 +995,9 @@ impl WalletServer {
             return Ok(result);
         }
         let mainnet = if self.context.chain_id.is_mainnet() {
-            let guard = match self.mainnet_write_admission(
-                stellar_agent_network::mainnet::MainnetConsumer::McpCreateAccount,
-            ) {
+            let guard = match self
+                .write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpCreateAccount)
+            {
                 Ok(guard) => guard,
                 Err(result) => return Ok(result),
             };
@@ -1020,7 +1026,7 @@ impl WalletServer {
                     .create_account_canonical(guard, &args, business_id)
                     .await;
             }
-            CommitRoute::Answer(result) => return Ok(result),
+            CommitRoute::Answer(error) => return error.into_result(),
             CommitRoute::Envelope {
                 envelope_xdr,
                 nonce,
@@ -1086,20 +1092,29 @@ impl WalletServer {
         // ── Business id ───────────────────────────────────────────────────────
         // A mainnet call names its operation; the id is checked after the
         // argument and endpoint refusals above, so their codes stay. A
-        // retained operation answers here with its stored state, before the
-        // approval verification, the envelope rebuild and the nonce
-        // consumption. A commit retried after a lost reply thus does no new
-        // work.
+        // replay compares caller terms with the retained envelope before
+        // returning status, without an account read or nonce consumption.
         let business_id = match self.entry_business_id(&args.chain_id, args.business_id.as_deref())
         {
             Ok(id) => id,
             Err(result) => return Ok(result),
         };
+        let starting_balance = args.starting_balance.into_stellar_amount();
+        let rebuild =
+            |facts| rebuild_commit(facts, envelope_xdr, &args.destination, starting_balance);
         let admitted_operation = match self.classic_commit_lookup(
             mainnet.as_ref().map(|guard| guard.policy),
             stellar_agent_network::policy_state::OperationKind::CreateAccount,
             business_id.as_ref(),
             envelope_xdr,
+            || {
+                rebuild(super::common::ClassicCommit::replay(
+                    self,
+                    &args.source,
+                    envelope_xdr,
+                )?)
+                .map(drop)
+            },
         ) {
             Ok(operation) => operation,
             Err(result) => return Ok(result),
@@ -1250,18 +1265,12 @@ impl WalletServer {
         // Protected rebuilds validate and copy presented bounds; standard rebuilds
         // remain unbounded. Equality precedes the nonce binding to original bytes.
         // Canonical commits separately rebuild stored intent with fresh bounds.
-        if let Err(result) = rebuild_commit(
-            crate::tools::common::ClassicCommit {
-                requirements: self.security_profile().protection_requirements(),
-                context: &self.context,
-                source: &args.source,
-                sequence: source_sequence,
-                fee: fee_per_op_stroops,
-            },
-            envelope_xdr,
-            &args.destination,
-            args.starting_balance.into_stellar_amount(),
-        ) {
+        if let Err(result) = rebuild(super::common::ClassicCommit::live(
+            self,
+            &args.source,
+            source_sequence,
+            fee_per_op_stroops,
+        )) {
             return Ok(result);
         }
 
@@ -1340,6 +1349,10 @@ impl WalletServer {
         // Delegates to `commit_envelope_and_verify_nonce` in `tools/common.rs`.
         // That helper encapsulates the HMAC + spawn_blocking + replay-window
         // pattern shared by every *_commit tool.
+        let execution = match self.nonce_execution(mainnet.as_ref()) {
+            Ok(guard) => guard,
+            Err(result) => return Ok(result),
+        };
         if let Err(e) = commit_envelope_and_verify_nonce(
             &self.nonce_mint,
             &self.replay_window,
@@ -1376,7 +1389,7 @@ impl WalletServer {
         let floor_hook = crate::sequence_floor::hook(&self.sequence_floor);
         match crate::tools::submission_record::sign_and_submit_classic(
             self,
-            mainnet.as_ref(),
+            execution.as_ref(),
             authority.as_ref(),
             audit_readiness,
             stellar_agent_network::mainnet::MainnetConsumer::McpCreateAccount,

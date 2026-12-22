@@ -1158,6 +1158,32 @@ async fn a_commit_of_an_envelope_a_retained_record_does_not_bind_conflicts() {
         let committed = run.commit().await;
         assert_eq!(committed["ok"], true, "{tool:?}: {committed}");
         assert_eq!(record(&run.f, &id)["state"], "sent_outcome_unknown");
+        let other = stellar_agent_test_support::signed_envelope::account_id_for_seed([9; 32]);
+        let changes = match tool {
+            Tool::Pay => vec![
+                ("destination", json!(other)),
+                ("amount_in_stroops", json!("11")),
+                ("memo_id", json!(7)),
+            ],
+            Tool::CreateAccount => vec![
+                ("destination", json!(other)),
+                ("starting_balance", json!("2 XLM")),
+            ],
+            Tool::Trustline => vec![("from", json!(other))],
+            Tool::Claim => vec![],
+        };
+        let before = Effects::of(&run.f);
+        for (field, value) in changes {
+            let mut args = run.args.clone();
+            args[field] = value;
+            let result = run.commit_with(args).await;
+            assert_eq!(
+                result["error"]["code"], "simulation.divergence",
+                "{tool:?} {field}: {result}"
+            );
+            assert_eq!(run.control.methods(), BEFORE_LOOKUP);
+            assert_eq!(Effects::of(&run.f), before);
+        }
         assert_foreign_envelope_conflicts(&run, &format!("{tool:?}")).await;
     }
 }
@@ -1268,6 +1294,17 @@ async fn compacted_run(
     (run, clock)
 }
 
+pub(super) fn assert_closed_payment(result: &Value) {
+    assert_eq!(
+        result["error"]["code"], "operation.business_id_conflict",
+        "{result}"
+    );
+    assert_eq!(
+        result["error"]["message"],
+        "An operation with this business_id is already closed and may have paid. Its terms can no longer be compared with this call. Ask stellar_transaction_status for this business_id before using a new one."
+    );
+}
+
 /// A commit under the business id of a tombstone, with other request facts in
 /// an envelope no record binds, refuses with `operation.business_id_conflict`.
 /// The tombstone keeps only its slot kind and intent digest, and the
@@ -1289,6 +1326,9 @@ async fn a_commit_of_other_facts_under_a_tombstone_conflicts() {
             result["error"]["code"], "operation.business_id_conflict",
             "{tool:?}: {result}"
         );
+        if matches!(tool, Tool::Pay) {
+            assert_closed_payment(&result);
+        }
         assert_eq!(run.control.methods(), BEFORE_LOOKUP, "{tool:?}");
         assert_eq!(Effects::of(&run.f), before, "{tool:?}");
     }

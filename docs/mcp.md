@@ -694,7 +694,14 @@ table needs no approval credentials to start, and serves no mainnet write; see
 Freshness compares current policy and enablement facts without advancing the pin.
 Admission and each freshness check apply build and halt refusal before verification
 reads. Settlement and current-policy queries preserve their missing-evidence fallbacks.
-Pay commit still parses asset and amount before its freshness check.
+On mainnet, direct and toolset payments check freshness before parsing the asset and amount, including during preparation.
+Mainnet classic commits check the chain before lookup or endpoint requests, even if the business id is missing or invalid.
+Mainnet classic commits verify signer enrollment before spending a protocol nonce.
+Empty memo text counts as absent for the destination memo check.
+A compacted payment retains a digest of its terms.
+The original envelope can supply an explicit fee. A changed policy or fee cap can prevent a match even with the envelope.
+A compacted payment that cannot be matched returns `operation.business_id_conflict` and may already have paid.
+Check `stellar_transaction_status` with that `business_id` before using a new one.
 Both x402 mainnet entries check freshness before opening an operation; their
 later approval and authority checkpoints remain in place.
 A changed binding reports `network.mainnet_write_forbidden` with
@@ -914,10 +921,9 @@ Resolver fee failures become `network.mainnet_authorization_refused`.
 
 An endpoint refusal precedes a missing account or claim entry, a policy
 denial, an approval refusal, a rebuild divergence, the audit pre-flight, and a
-malformed nonce. It also precedes the chain, fee, asset, and amount checks that
-follow a read. Where such a check ends in an `invalid_params` protocol error,
-the endpoint refusal is an error result instead. Checks that need no request
-come first: argument and envelope decoding and the structural mainnet refusal.
+malformed nonce. It also precedes validations that depend on a read.
+Mainnet classic commits check the chain before the endpoint probe. Direct payment
+commits check the asset, amount and contract restrictions before that chain check.
 Toolset payment approval follows the composed policies and precedes nonce
 consumption. On mainnet a read-only lookup of the issued nonce supplies its
 prepared operation identity before consent is queued. This lookup is process-local.
@@ -925,7 +931,7 @@ If its clock cannot be read, it returns `wallet.clock_error` without queueing or
 The same business result answers an unreadable approval-insertion clock on any
 chain, before any approval write.
 That identity must equal the supplied operation target, even when two records store identical envelopes.
-Canonical toolset business-ID lookup follows the endpoint probe.
+Canonical toolset commits select the route before the endpoint probe and check the stored intent after it.
 A matching live preparation already consumed returns `nonce.replayed` when its canonical operation resumes, before envelope binding and queueing.
 Queueing retains the record's full signed lifetime and original waiting end.
 After queueing, complete approval proof can resolve the durable record after restart.
@@ -1199,11 +1205,8 @@ envelope. Without a valid `asset` argument it refuses with
 `validation.contract_payment_memo_unsupported` when it carries a memo, with
 the unavailable code once proven for `asset` on the server's network, and with
 `validation.contract_payment_invalid` when not proven. On mainnet,
-`stellar_pay_commit` and the toolset payment actions answer the admission and freshness refusals
-(`network.mainnet_write_forbidden`) first; the contract refusal follows them.
-In builds without `mainnet-write`, `stellar_pay` also answers
-`network.mainnet_write_forbidden` at entry on a mainnet profile, before the
-C or W contract refusal.
+direct and toolset payments check admission and freshness before contract refusals.
+Without `mainnet-write`, both steps return `network.mainnet_write_forbidden` at entry on mainnet.
 The SEP-43 transaction tools keep their own policy decision for such an
 envelope.
 
@@ -1330,7 +1333,7 @@ the call.
 The preparation looks the id up once the endpoint is known to serve the
 profile's network and before it builds anything. An unknown id builds the
 envelope and opens the operation record. A record that still waits returns
-the envelope it stores. A retained operation answers with its stored state
+the envelope it stores. A matching retained operation answers with its stored state
 and does no new work: no signature, mint, send or audit row. The same id with
 another intent refuses with `operation.business_id_conflict` and leaves the
 record unchanged. A new record past the store's bounds refuses with
@@ -1340,9 +1343,10 @@ The commit looks the id up before it verifies the approval, rebuilds the
 envelope or consumes the nonce. A commit of an envelope that the id's record
 does not bind refuses there with `operation.business_id_conflict`.
 For resumed canonical toolset payments, a matching live consumed preparation first refuses with `nonce.replayed`.
-A retried
-commit of a retained operation thus answers with its stored state. A claim names its balance id and claimant. A
-retry answers with the stored claim after the balance left the ledger or its
+A matching retry returns the stored state. For an older envelope record,
+a payment, account creation or trustline commit compares the supplied terms
+with the envelope before replay. A difference returns `simulation.divergence`.
+A claim names its balance id and claimant. A retry answers with the stored claim after the balance left the ledger or its
 predicate expired, and another balance under the id refuses as a conflict.
 
 A replay is a success result:

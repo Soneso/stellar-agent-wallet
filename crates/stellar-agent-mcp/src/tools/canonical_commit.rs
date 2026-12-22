@@ -22,7 +22,7 @@ use stellar_agent_network::fees::ClassicFeeChoice;
 use stellar_agent_network::mainnet::MainnetConsumer;
 use stellar_agent_network::policy_state::{BusinessId, FloorSource, OperationHandle};
 
-use crate::server::{MainnetWriteGuard, WalletServer};
+use crate::server::{ClassicWriteGuard, WalletServer};
 use crate::tools::common::{DispatchOutcome, SuppliedProof, ledger_err_result};
 
 /// A canonical operation a commit continues, with its validated stored intent.
@@ -128,9 +128,10 @@ impl WalletServer {
     /// lookup's.
     pub(super) async fn canonical_entry(
         &self,
-        guard: &MainnetWriteGuard<'_>,
+        guard: &ClassicWriteGuard<'_>,
         business_id: BusinessId,
         source: &str,
+        matches_compacted: impl FnOnce([u8; 32]) -> bool,
         matches: impl FnOnce(&ClassicIntent) -> bool,
     ) -> Result<
         (
@@ -149,7 +150,13 @@ impl WalletServer {
             return Err(Ok(crate::tools::common::endpoint_refusal_result(&error)));
         }
         let target = self
-            .canonical_commit_target(guard.policy, business_id, source, matches)
+            .canonical_commit_target(
+                guard.policy,
+                business_id,
+                source,
+                matches_compacted,
+                matches,
+            )
             .map_err(Ok)?;
         // Enforce primary operational readiness after replay lookup and before
         // any execution account or ancillary reads on this commit.
@@ -189,7 +196,29 @@ impl WalletServer {
     /// `simulation.divergence`.
     pub(super) async fn canonical_commit(
         &self,
-        guard: &MainnetWriteGuard<'_>,
+        guard: &ClassicWriteGuard<'_>,
+        client: &stellar_agent_network::StellarRpcClient,
+        target: &CanonicalTarget,
+        readiness_deadline: tokio::time::Instant,
+        commit: CanonicalCommit<'_>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        use crate::server::WriteContext;
+        match guard.context {
+            WriteContext::Mainnet(context) => {
+                self.canonical_commit_on(guard, context, client, target, readiness_deadline, commit)
+                    .await
+            }
+            WriteContext::Testnet(context) => {
+                self.canonical_commit_on(guard, context, client, target, readiness_deadline, commit)
+                    .await
+            }
+        }
+    }
+
+    async fn canonical_commit_on<C: stellar_agent_network::CheckedChain>(
+        &self,
+        guard: &ClassicWriteGuard<'_>,
+        context: &stellar_agent_network::CheckedWriteContext<C>,
         client: &stellar_agent_network::StellarRpcClient,
         target: &CanonicalTarget,
         readiness_deadline: tokio::time::Instant,
@@ -249,7 +278,7 @@ impl WalletServer {
             Ok(view) => view,
             Err(error) => return Ok(crate::tools::common::endpoint_refusal_result(&error)),
         };
-        let thresholds = self.mainnet_thresholds(guard.context.profile());
+        let thresholds = self.mainnet_thresholds(context.profile());
         let rebuild_request = stellar_agent_network::operation_entry::CanonicalRebuildRequest {
             policy: guard.policy,
             client,
@@ -265,7 +294,7 @@ impl WalletServer {
             authority_end_ms: u64::MAX,
         };
         let rebuilt = match stellar_agent_network::operation_entry::build_canonical_provisional(
-            guard.context,
+            context,
             &rebuild_request,
             source_view.clone(),
             report,
@@ -406,7 +435,7 @@ impl WalletServer {
             toolset.context.grant.expires_at_unix_ms()
         }));
         let rebuilt = match stellar_agent_network::operation_entry::finalize_canonical(
-            guard.context,
+            context,
             &rebuild_request,
             rebuilt,
             authority_end_ms,
@@ -472,7 +501,7 @@ impl WalletServer {
         };
         // The lease spans original-proof consumption and the complete submission.
         // Audit readiness and the final clipped rebuild precede both steps.
-        let (restriction, nonce_id) = if let Some(toolset) = commit.toolset {
+        let (execution, restriction, nonce_id) = if let Some(toolset) = commit.toolset {
             let nonce = match stellar_agent_nonce::Nonce::from_base64(toolset.nonce) {
                 Ok(nonce) => nonce,
                 Err(_) => {
@@ -483,6 +512,10 @@ impl WalletServer {
             };
             let restriction = match self.lease_toolset_grant(&toolset.context, &args) {
                 Ok(lease) => self.toolset_restriction(lease),
+                Err(result) => return Ok(result),
+            };
+            let execution = match self.nonce_execution(Some(guard)) {
+                Ok(execution) => execution,
                 Err(result) => return Ok(result),
             };
             if let Err(error) = super::common::commit_envelope_and_verify_nonce_with_candidate(
@@ -510,16 +543,20 @@ impl WalletServer {
                 prepared.consumed = true;
             }
             (
+                execution,
                 Some(restriction),
                 Some(super::common::nonce_id_prefix(&nonce)),
             )
         } else {
-            (None, None)
+            match guard.execution() {
+                Ok(guard) => (Some(guard), None, None),
+                Err(result) => return Ok(result),
+            }
         };
         let floor_hook = crate::sequence_floor::hook(&self.sequence_floor);
         let submitted = crate::tools::submission_record::sign_and_submit_classic(
             self,
-            Some(guard),
+            execution.as_ref(),
             Some(&authority),
             readiness,
             commit.consumer,

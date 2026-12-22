@@ -2959,7 +2959,7 @@ and the profile instead, under its own label. The amount and the asset its
 build reads are execution facts. The lookup runs after the argument and
 endpoint refusals and before any build, and in the CLI before the
 confirmation ceremony. A claim looks its id up before the balance read and
-the predicate check. A retained record answers with its stored state and a
+the predicate check. A matching retained record answers with its stored state and a
 waiting envelope record yields its stored envelope. On mainnet the MCP tools
 `stellar_pay`, `stellar_create_account`, `stellar_trustline` and
 `stellar_claim` look the id up by their canonical intent. A payment through a
@@ -2986,7 +2986,7 @@ the intent digest. An unknown id of the CLI verb `pay`, `claim`,
 the full intent, the policy decision and the unsigned envelope just built; a
 claim's intent takes the exact facts of the balance successfully compared with the oracle before staging.
 
-A classic commit reads its record before it verifies the approval, rebuilds
+On the envelope route a classic commit reads its record before it verifies the approval, rebuilds
 the envelope or consumes the nonce. One window read yields the record under
 the id and every record that binds the supplied envelope's hash. An id
 without a record, or an envelope that only other ids bind, refuses with
@@ -2995,13 +2995,16 @@ envelope, or none, refuses with `operation.business_id_conflict`. A tombstone
 answers only when it holds an envelope slot whose digest is the identity of the
 intent the supplied envelope decodes to. That identity is computed under the
 current policy, with the envelope's fee or the cap bound as the fee bound. Any
-other tombstone refuses with that conflict. A retained record answers there
-without a lock or a write. A record that continues runs
-the gates and is decided again under the recorder.
+other tombstone refuses with that conflict. Before returning a replay, MCP rebuilds
+payments, account creations and trustlines from caller terms using the envelope's
+sequence, fee and original bounds. An expired deadline is valid for comparison.
+A difference returns `simulation.divergence`. This read takes no lock and writes
+nothing. A continuing record runs the gates and is checked again under the recorder.
 
-A mainnet commit of those four MCP tools first reads the record under its
-id without a lock. A `Canonical` record takes the canonical route; any other
-record, an unknown id and an unreadable window keep the envelope route above
+A mainnet commit of those four MCP tools checks the chain before looking up
+the id or probing the endpoint, even for an absent or malformed id.
+It reads the record under a valid id without a lock. A `Canonical` record takes
+the canonical route. Any other record, an unknown id and an unreadable window keep the envelope route above
 when the call presents all three fields. A call that omits one answers the
 fixed argument refusal for an envelope record, and for a missing, malformed
 or unknown id or an unreadable window the id's own refusal. A present value,
@@ -3019,8 +3022,11 @@ payment's source, destination, asset, amount and memo, the account and the
 destination and starting balance, the trustline account, or the claim's
 balance and claimant. Any other refuses with
 `operation.business_id_conflict`, also against a record that already ran; a
-matching record that does no further work answers with its stored state. A
-payment also reads the destination's base account for the policy's identity
+matching record that does no further work answers with its stored state.
+After compaction the canonical payment compares the caller's terms under the current policy with the retained digest.
+It tries the current fee cap and, when available, the fee in the envelope.
+An unmatched digest can reflect a changed policy or cap. MCP warns that the operation may have paid and directs the caller to `stellar_transaction_status`.
+A payment also reads the destination's base account for the policy's identity
 criteria and the oracle witness, with the memo requirement and the source
 trustline. The route builds through `build_canonical_provisional` using its
 catch-up source view, then clips through `finalize_canonical` and obtains

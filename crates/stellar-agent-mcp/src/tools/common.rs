@@ -818,20 +818,60 @@ fn commit_classic_deadline(
 
 /// Rebuild facts retain the actual context independently of protection selection.
 pub(super) struct ClassicCommit<'a> {
-    pub(super) requirements: stellar_agent_core::profile::ProtectionRequirements,
-    pub(super) context: &'a stellar_agent_network::NetworkContext,
-    pub(super) source: &'a str,
-    pub(super) sequence: i64,
-    pub(super) fee: u32,
+    bounds: CommitBounds,
+    context: &'a stellar_agent_network::NetworkContext,
+    source: &'a str,
+    sequence: i64,
+    fee: u32,
 }
 
-impl ClassicCommit<'_> {
+enum CommitBounds {
+    Live(stellar_agent_core::profile::ProtectionRequirements),
+    Replay,
+}
+
+impl<'a> ClassicCommit<'a> {
+    pub(super) fn live(server: &'a WalletServer, source: &'a str, sequence: i64, fee: u32) -> Self {
+        Self {
+            bounds: CommitBounds::Live(server.security_profile().protection_requirements()),
+            context: &server.context,
+            source,
+            sequence,
+            fee,
+        }
+    }
+
+    pub(super) fn replay(
+        server: &'a WalletServer,
+        source: &'a str,
+        envelope: &str,
+    ) -> Result<Self, rmcp::model::CallToolResult> {
+        let facts = stellar_agent_network::operation_entry::envelope_facts(envelope)
+            .map_err(|error| ledger_err_result(&error))?;
+        Ok(Self {
+            bounds: CommitBounds::Replay,
+            context: &server.context,
+            source,
+            sequence: facts.source_sequence,
+            fee: facts.fee_per_op_stroops,
+        })
+    }
+
     /// Copies accepted bounds; standard rebuilds retain absent preconditions.
     pub(super) fn builder(
         self,
         envelope_xdr: &str,
     ) -> Result<stellar_agent_network::ClassicOpBuilder, rmcp::model::CallToolResult> {
-        let deadline = commit_classic_deadline(envelope_xdr, self.requirements)?;
+        let deadline = match self.bounds {
+            CommitBounds::Live(requirements) => {
+                commit_classic_deadline(envelope_xdr, requirements)?
+            }
+            // A historical comparison must also work after the envelope expired.
+            CommitBounds::Replay => match presented_classic_bounds(envelope_xdr)? {
+                stellar_xdr::Preconditions::Time(bounds) => Some(bounds.max_time.0),
+                _ => None,
+            },
+        };
         let mut builder = stellar_agent_network::ClassicOpBuilder::new(
             self.source,
             self.sequence,
@@ -1400,13 +1440,7 @@ pub(super) mod bounds_test_support {
         }
 
         fn facts<'a>(server: &'a WalletServer, source: &'a str) -> ClassicCommit<'a> {
-            ClassicCommit {
-                requirements: server.security_profile().protection_requirements(),
-                context: &server.context,
-                source,
-                sequence: 91,
-                fee: 137,
-            }
+            ClassicCommit::live(server, source, 91, 137)
         }
 
         fn preserves(tool: &str) {
@@ -2883,7 +2917,7 @@ impl WalletServer {
     /// outcome as a constraint, and [`Self::toolset_governing_outcome`]
     /// evaluates the same outer rule strictly in the routed frame.
     /// This gate records no spending and supplies no account views.
-    /// Its only caller passes a value on a server without a checked write context.
+    /// Its only caller passes a value on a standard profile.
     pub(super) async fn dispatch_gate_provisional(
         &self,
         tool: &'static str,
@@ -3062,6 +3096,11 @@ impl WalletServer {
         })
     }
 
+    pub(super) fn validate_call_chain(&self, chain: &str) -> Result<(), ErrorData> {
+        validate_chain_id_matches_profile(chain, self.security_profile())
+            .map_err(|error| ErrorData::invalid_params(format!("chain_id mismatch: {error}"), None))
+    }
+
     /// Checks policy inputs against the profile-bound descriptor.
     pub(super) fn checked_policy_descriptor(
         &self,
@@ -3091,13 +3130,9 @@ impl WalletServer {
         let descriptor = self.registered_descriptor(tool_name)?;
 
         // Required call chains match the profile before policy evaluation.
-        if descriptor.chain_id_required
-            && let Err(err) = validate_chain_id_matches_profile(chain_id, self.security_profile())
-        {
-            return Err(ToolError::Protocol(ErrorData::invalid_params(
-                format!("chain_id mismatch: {err}"),
-                None,
-            )));
+        if descriptor.chain_id_required {
+            self.validate_call_chain(chain_id)
+                .map_err(ToolError::Protocol)?;
         }
 
         if self.protected() {
@@ -17753,16 +17788,11 @@ pub(crate) mod tests {
             }
         }
 
-        /// The direct pay commit refuses a mismatched amount unit after
-        /// admission and before the freshness check reads the owner key. The
-        /// owner entry is removed, so a freshness check that ran first would
-        /// answer the restart refusal instead; the valid commit afterwards
-        /// shows that it does.
         #[tokio::test]
         #[serial_test::serial(keyring)]
         #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
-        async fn mainnet_pay_commit_refuses_a_mismatched_unit_before_the_freshness_check() {
+        async fn payment_freshness_precedes_amount_validation() {
             let run = ClassicRun::new(Tool::Pay).await;
             let owner = KeyringEntryRef::default_owner_key("operator");
             keyring_core::Entry::new(&owner.service, &owner.account)
@@ -17774,21 +17804,18 @@ pub(crate) mod tests {
             fields.remove("amount_in_stroops");
             fields.insert("amount".to_owned(), serde_json::json!("1 USD"));
             fields.insert("asset".to_owned(), serde_json::json!("native"));
-            let error = run.commit_raw(mismatched).await.unwrap_err();
-            assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-            assert_eq!(error.data.unwrap()["code"], "validation.amount_malformed");
-            assert_eq!(
-                error.message,
-                "validation.amount_malformed: the amount has the wrong unit; expected unit 'XLM'"
-            );
-            assert_eq!(run.seed_reads(), 0);
-            assert!(run.control.methods().is_empty());
-            assert!(run.oracle_control.methods().is_empty());
-            assert!(authorizations(&run.f).is_empty());
-
-            let result = run.commit().await;
+            run.control.clear();
+            run.oracle_control.clear();
+            let result = wire(&Tool::Pay.prepare(&run.f.server, &mismatched).await);
             assert_restart_refusal(
-                "owner entry removed",
+                "prepare",
+                &result,
+                &run.f,
+                run.control.methods().len() + run.oracle_control.methods().len(),
+            );
+            let result = run.commit_with(mismatched).await;
+            assert_restart_refusal(
+                "commit",
                 &result,
                 &run.f,
                 run.control.methods().len() + run.oracle_control.methods().len(),
@@ -19857,8 +19884,10 @@ pub(crate) mod tests {
         async fn mainnet_classic_commits_refuse_a_changed_enrollment() {
             use stellar_agent_core::profile::signer_identity::SignerIdentityRecord;
             for tool in Tool::ALL {
-                for change in ["missing", "other"] {
+                for (change, envelope) in [("missing", true), ("missing", false), ("other", false)]
+                {
                     let run = ClassicRun::new(tool).await;
+                    let run = if envelope { run.envelope_route() } else { run };
                     let identity = signer_identity_entry_ref(
                         &run.f.server.security_profile().mcp_signer_default,
                     );
@@ -19890,6 +19919,10 @@ pub(crate) mod tests {
                             .unwrap()
                             .starts_with("auth."),
                         "{tool:?} {change}: {result}"
+                    );
+                    assert!(
+                        run.f.server.replay_window.lock().await.is_empty(),
+                        "{tool:?} {change}"
                     );
                     assert!(authorizations(&run.f).is_empty(), "{tool:?} {change}");
                     assert_eq!(run.seed_reads(), 0, "{tool:?} {change}");

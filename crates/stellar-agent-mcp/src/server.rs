@@ -652,6 +652,8 @@ fn build_policy_engine(
 /// Both are `Arc`-wrapped for the `Clone` requirement on `WalletServer`.
 #[derive(Clone)]
 pub struct WalletServer {
+    #[cfg(test)]
+    behind_write_latch: bool,
     pub(crate) profile: Arc<Profile>,
     /// The audit binding check stored at startup from the profile's origin.
     ///
@@ -1007,6 +1009,8 @@ impl WalletServer {
         let counterparty_resolver = resolver_for_profile(security_profile);
 
         Ok(Self {
+            #[cfg(test)]
+            behind_write_latch: false,
             context,
             profile: Arc::new(profile),
             audit_binding: BindingCheck::Enforce,
@@ -1309,25 +1313,29 @@ impl WalletServer {
             return None;
         }
         let name = self.profile_name_for_approval();
-        halt::ensure_not_halted(&name)
+        let refusal = halt::ensure_not_halted(&name)
             .and_then(|()| {
                 stellar_agent_core::profile::protections::runtime_write_latch(
                     &name,
                     self.security_profile().protection_requirements(),
                 )
             })
-            .err()
-            .map(|error| {
-                tracing::warn!(
-                    tool = %stellar_agent_toolsets::sanitise_display(
-                        tool_name,
-                        MAX_LOGGED_TOOL_NAME_CHARS,
-                    ),
-                    code = error.code(),
-                    "stellar-agent-mcp: tool call refused"
-                );
-                crate::tools::common::business_error_result(error.code(), error.to_string())
-            })
+            .err();
+        #[cfg(test)]
+        let refusal = refusal.filter(|error| {
+            !self.behind_write_latch || error.code() != "profile.protected_writes_unavailable"
+        });
+        refusal.map(|error| {
+            tracing::warn!(
+                tool = %stellar_agent_toolsets::sanitise_display(
+                    tool_name,
+                    MAX_LOGGED_TOOL_NAME_CHARS,
+                ),
+                code = error.code(),
+                "stellar-agent-mcp: tool call refused"
+            );
+            crate::tools::common::business_error_result(error.code(), error.to_string())
+        })
     }
 
     /// Resolves the pending-approval store directory, honoring the test-only
@@ -1883,6 +1891,24 @@ pub(crate) struct MainnetWriteGuard<'a, T = stellar_agent_network::MainnetWriteC
     profiles_dir: &'a Path,
 }
 
+pub(crate) type ClassicWriteGuard<'a> = MainnetWriteGuard<'a, WriteContext>;
+
+impl<'a> ClassicWriteGuard<'a> {
+    /// Checked submission currently accepts only a mainnet context.
+    pub(crate) fn execution(&self) -> Result<MainnetWriteGuard<'a>, rmcp::model::CallToolResult> {
+        let WriteContext::Mainnet(context) = self.context else {
+            return Err(crate::tools::common::mainnet_write_forbidden_result());
+        };
+        Ok(MainnetWriteGuard {
+            context,
+            profile: self.profile,
+            policy: self.policy,
+            enablement: self.enablement,
+            profiles_dir: self.profiles_dir,
+        })
+    }
+}
+
 impl WalletServer {
     pub(crate) fn protected(&self) -> bool {
         self.security_profile()
@@ -1959,23 +1985,13 @@ impl WalletServer {
         &self,
         surface: stellar_agent_network::mainnet::MainnetConsumer,
     ) -> Result<MainnetWriteGuard<'_>, rmcp::model::CallToolResult> {
-        let guard = self.write_admission(surface)?;
-        let WriteContext::Mainnet(context) = guard.context else {
-            return Err(crate::tools::common::mainnet_write_forbidden_result());
-        };
-        Ok(MainnetWriteGuard {
-            context,
-            profile: guard.profile,
-            policy: guard.policy,
-            enablement: guard.enablement,
-            profiles_dir: guard.profiles_dir,
-        })
+        self.write_admission(surface)?.execution()
     }
 
-    fn write_admission(
+    pub(crate) fn write_admission(
         &self,
         surface: stellar_agent_network::mainnet::MainnetConsumer,
-    ) -> Result<MainnetWriteGuard<'_, WriteContext>, rmcp::model::CallToolResult> {
+    ) -> Result<ClassicWriteGuard<'_>, rmcp::model::CallToolResult> {
         use stellar_agent_network::mainnet::MainnetConsumer;
         if let Some(refusal) = self.write_entry_refusal("mainnet_write_admission", None) {
             return Err(refusal);
@@ -1999,7 +2015,7 @@ impl WalletServer {
 
     pub(crate) fn write_evidence(
         &self,
-    ) -> Result<MainnetWriteGuard<'_, WriteContext>, rmcp::model::CallToolResult> {
+    ) -> Result<ClassicWriteGuard<'_>, rmcp::model::CallToolResult> {
         use crate::tools::common::business_error_result;
         let refuse = |detail: &str| {
             business_error_result(
@@ -2141,7 +2157,7 @@ impl WalletServer {
         stellar_agent_network::keyring::enrolled_signer(
             guard.enablement.profile(),
             guard.profiles_dir,
-            &self.profile,
+            guard.profile,
             stellar_agent_network::keyring::EnrolledRole::Agent,
             &pin.0,
             &guard.policy.owner(),
@@ -3631,7 +3647,7 @@ pub(crate) mod tests {
                 assert!(error.to_string().contains("signer"), "{error}");
                 continue;
             }
-            let server = server.unwrap();
+            let mut server = server.unwrap();
             assert!(server.verified_policy.is_some());
             assert_eq!(
                 server
@@ -3655,6 +3671,48 @@ pub(crate) mod tests {
                 )
                 .unwrap();
                 assert!(!server.settlement_allowed_for(standard).unwrap());
+                server.behind_write_latch = true;
+                use crate::tools::mainnet_entry_refusal_tests::{call_direct, startup_write_cases};
+                if !count_rpc {
+                    let rpc = wiremock::MockServer::start().await;
+                    wiremock::Mock::given(wiremock::matchers::method("POST"))
+                        .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                            serde_json::json!({
+                                "passphrase": profile.network_passphrase, "protocolVersion": 30
+                            }),
+                        ))
+                        .expect(1)
+                        .mount(&rpc)
+                        .await;
+                    let mut routed = WalletServer::new_with_selection_and_routes_for_test(
+                        profile.clone(),
+                        ProfileNameSource::Flag,
+                        &profiles,
+                        &[
+                            ("rpc.example.invalid", &rpc.uri()),
+                            ("oracle.example.invalid", &rpc.uri()),
+                        ],
+                    )
+                    .unwrap();
+                    routed.behind_write_latch = true;
+                    let (_, mut pay) = startup_write_cases(chain)
+                        .into_iter()
+                        .find(|(name, _)| *name == "stellar_pay")
+                        .unwrap();
+                    pay["business_id"] = "protected-prepare".into();
+                    pay["fee"] = "invalid".into();
+                    let result = routed
+                        .call_stellar_pay(serde_json::from_value(pay).unwrap())
+                        .await;
+                    assert!(
+                        matches!(&result, Err(error) if error.message.starts_with("invalid fee:")),
+                        "protected preparation binds the fee before account reads: {result:?}"
+                    );
+                }
+                Arc::make_mut(&mut server.profile)
+                    .mcp_signer_default
+                    .account
+                    .clear();
                 let guard = server.write_evidence().unwrap();
                 server.compare_startup(&guard).unwrap();
                 server.mainnet_enrolled_signer(&guard).unwrap();
@@ -3663,7 +3721,19 @@ pub(crate) mod tests {
                     .unwrap()
                     .set_password("changed")
                     .unwrap();
-                assert!(server.compare_startup(&guard).is_err());
+                for (tool, args) in startup_write_cases(chain) {
+                    if matches!(
+                        tool,
+                        "stellar_pay" | "stellar_pay_commit" | "stellar_toolset_invoke"
+                    ) {
+                        let refusal = call_direct(&server, tool, args).await;
+                        assert_eq!(
+                            crate::tools::common::assert_business_envelope(&refusal).1,
+                            "enablement or policy changed, restart the server",
+                            "{tool}"
+                        );
+                    }
+                }
                 keyring_core::Entry::new(&nonce.service, &nonce.account)
                     .unwrap()
                     .set_password("installation-nonce")
@@ -3687,6 +3757,7 @@ pub(crate) mod tests {
                 mixed.policy = next.verified_policy.as_deref().unwrap();
                 mixed.enablement = guard.enablement;
                 assert!(server.compare_startup(&mixed).is_err());
+                server.behind_write_latch = false;
                 if count_rpc {
                     // Exercise the loaded latch alone on the transport run that counts connections.
                     std::fs::remove_file(profiles.join("operator.toml")).unwrap();

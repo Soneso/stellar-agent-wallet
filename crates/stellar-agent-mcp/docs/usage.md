@@ -267,11 +267,10 @@ invocation refuses first. Without a valid `asset` its code is
 `validation.contract_payment_invalid`. Otherwise it is
 `validation.contract_payment_memo_unsupported` when the envelope carries a
 memo, `validation.contract_payment_unavailable` once proven for `asset`, and
-`validation.contract_payment_invalid` when not proven. On mainnet the commit's
-admission and freshness refusals come first.
-In builds without `mainnet-write`, `stellar_pay` also answers
-`network.mainnet_write_forbidden` at entry on a mainnet profile, before the
-C or W contract refusal.
+`validation.contract_payment_invalid` when not proven. On mainnet both steps check admission
+and freshness before parsing the asset and amount or checking the contract.
+Without `mainnet-write`, both refuse mainnet at entry with
+`network.mainnet_write_forbidden`.
 
 **Annotations:** `readOnlyHint=false`, `destructiveHint=false`.
 
@@ -288,7 +287,13 @@ percentile, an explicit `fee` argument, or the profile's
 
 ## stellar_pay_commit
 
-Commit step: checks the retained transaction, signs via the profile keyring, and submits it. A direct Mainnet canonical commit under `business_id` needs no preparation nonce, expiry or envelope. A canonical toolset continuation rebuilds with a fresh sequence and bounded deadline at the stored prepared fee, keeping the original envelope, nonce and expiry as proof. Exact-envelope commits retain byte equality. Configured mainnet writes require a feature-enabled build and per-action authorization. Before the nonce is burned, the tool establishes which network the RPC endpoint actually serves and refuses a mismatch. The submit layer verifies every signature against that network.
+Commit step: checks the retained transaction, signs via the profile keyring, and submits it. A direct mainnet commit with a stored intent needs no preparation nonce, expiry or envelope. A canonical toolset continuation rebuilds with a fresh sequence and bounded deadline at the stored prepared fee, keeping the original envelope, nonce and expiry as proof. Exact-envelope commits retain byte equality. Configured mainnet writes require a feature-enabled build and per-action authorization. Before the nonce is burned, the tool establishes which network the RPC endpoint actually serves and refuses a mismatch. The submit layer verifies every signature against that network.
+
+Mainnet checks the chain before lookup or RPC even with a missing or invalid business id, and verifies enrollment before spending a nonce.
+Empty memo text counts as absent for SEP-29.
+After compaction the original envelope can supply an explicit fee, but a policy or cap change can still prevent a match.
+A compacted payment returning `operation.business_id_conflict` may already have paid. Check `stellar_transaction_status` with the original `business_id` before using a new one.
+A retry of an older envelope record with different payment arguments returns `simulation.divergence`.
 
 Canonical commits obtain one witness over the final rebuilt envelope. A witness or final cap, margin or grant refusal before nonce consumption leaves the original nonce usable; a later resolver or revalidation failure after consumption leaves it spent even if nothing is signed.
 

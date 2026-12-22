@@ -903,9 +903,8 @@ async fn simulate_refuses_an_endpoint_serving_another_network_before_any_read() 
     }
 }
 
-/// A mainnet simulate refuses with `network.mainnet_write_forbidden` in an
-/// `is_error` envelope. Without `mainnet-write`, entry admission sends no
-/// request. With the feature, this fixture probes the endpoint before refusing.
+/// Mainnet admission refuses this unconfigured profile before RPC in both builds.
+/// Standard testnet probes the same endpoint and refuses its mainnet identity.
 #[tokio::test]
 #[serial]
 async fn simulate_refuses_an_endpoint_reporting_mainnet() {
@@ -933,9 +932,15 @@ async fn simulate_refuses_an_endpoint_reporting_mainnet() {
         .expect("the refusal is a tool result, not a protocol error");
     let (code, _message, text) = crate::common::assert_business_envelope(&result);
     assert_eq!(code, "network.mainnet_write_forbidden", "{text}");
-    #[cfg(not(feature = "mainnet-write"))]
     assert!(crate::common::received_methods(&endpoint).await.is_empty());
-    #[cfg(feature = "mainnet-write")]
+
+    let server = WalletServer::new(testnet_profile_with_rpc(&endpoint.uri())).unwrap();
+    let result = server
+        .call_stellar_pay(simulate_args_on("stellar:testnet", None))
+        .await
+        .unwrap();
+    let (code, _, text) = crate::common::assert_business_envelope(&result);
+    assert_eq!(code, "network.mainnet_write_forbidden", "{text}");
     assert_eq!(
         crate::common::received_methods(&endpoint).await,
         ["getNetwork"],

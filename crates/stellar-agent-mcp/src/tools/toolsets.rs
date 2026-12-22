@@ -109,17 +109,17 @@ pub struct StellarToolsetInvokeArgs {
     pub args: serde_json::Value,
 }
 
-/// Resolves payment effects for an outer gate without a checked write context.
+/// Resolves payment effects for an outer gate on a standard profile.
 /// Commit effects come from the envelope; preparation uses routed arguments.
 fn toolset_payment_value(
     action: &str,
     args: &serde_json::Value,
     chain: Option<&str>,
-    has_mainnet_context: bool,
+    protected: bool,
 ) -> Option<Result<stellar_agent_core::policy::v1::ValueClass, super::common::ToolError>> {
     use stellar_agent_core::envelope_decode::decode_authoritative_args;
     use stellar_agent_core::policy::v1::value::derive_value_class;
-    if has_mainnet_context {
+    if protected {
         return None;
     }
     let object = args.as_object()?;
@@ -384,23 +384,21 @@ impl WalletServer {
         let is_signing_action = matrix::GATED_MATRIX_ENTRIES
             .iter()
             .any(|(_, tools)| tools.contains(&action.as_str()));
-        let mainnet_payment = self.context.chain_id.is_mainnet() && is_payment;
         if (is_signing_action && !is_payment || action == "stellar_rule_create")
             && let Some(refusal) =
                 self.unsupported_write_refusal(crate::tools::common::mainnet_write_forbidden_result)
         {
             return Ok(refusal);
         }
-        if mainnet_payment {
-            let guard = match self
-                .mainnet_write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay)
-            {
-                Ok(guard) => guard,
+        let protected_payment = if is_payment {
+            match self.payment_admission() {
+                Ok(guard) => guard.is_some(),
                 Err(result) => return Ok(result),
-            };
-            if let Err(result) = self.verify_mainnet_freshness(&guard) {
-                return Ok(result);
             }
+        } else {
+            false
+        };
+        if protected_payment {
             let chain = args
                 .chain_id
                 .as_deref()
@@ -411,13 +409,7 @@ impl WalletServer {
                         .and_then(serde_json::Value::as_str)
                 })
                 .unwrap_or("");
-            stellar_agent_core::profile::caip2::validate_chain_id_matches_profile(
-                chain,
-                self.security_profile(),
-            )
-            .map_err(|error| {
-                rmcp::ErrorData::invalid_params(format!("chain_id mismatch: {error}"), None)
-            })?;
+            self.validate_call_chain(chain)?;
         }
         // A contract payment refuses before the outer gate, the first-invoke
         // grant, and every approval or nonce.
@@ -426,7 +418,7 @@ impl WalletServer {
         {
             return Ok(refusal);
         }
-        let outer = if mainnet_payment {
+        let outer = if protected_payment {
             None
         } else {
             match self
@@ -629,7 +621,7 @@ impl WalletServer {
     /// over its raw toolset and action names.
     ///
     /// Payment effects come from the envelope or the routed arguments, and
-    /// only without a checked write context. In that case the early gate evaluates
+    /// only on a standard profile. In that case the early gate evaluates
     /// provisionally, deferring `minimum_reserve` and `balance_floor`; the
     /// routed stage then evaluates the same outer rule strictly over the
     /// authoritative payment facts and the same raw names, and keeps this
@@ -645,7 +637,7 @@ impl WalletServer {
             "toolset": toolset,
             "action": action,
         });
-        match toolset_payment_value(action, args, chain_id, self.write_context.is_some()) {
+        match toolset_payment_value(action, args, chain_id, self.protected()) {
             Some(Ok(value)) => {
                 self.dispatch_gate_provisional("stellar_toolset_invoke", &args_value, "", value)
                     .await
@@ -2761,7 +2753,7 @@ impl WalletServer {
     }
 
     /// Builds the toolset context of a payment commit for `invoke` from the
-    /// gated resolver's `resolved` outcome. Without a checked write context it runs
+    /// gated resolver's `resolved` outcome. On a standard profile it runs
     /// the invocation's early outer gate and carries its outcome; the commit
     /// then evaluates the outer rule strictly in its routed frame and keeps
     /// the carried outcome as a constraint.
@@ -2784,7 +2776,7 @@ impl WalletServer {
                 ),
             ));
         };
-        let outer = if self.write_context.is_some() {
+        let outer = if self.protected() {
             None
         } else {
             Some(

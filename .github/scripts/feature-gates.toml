@@ -17,7 +17,7 @@ crate = [
   {name = "stellar-agent-dex", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-headless-keyring", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-loopback-http", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
-  {name = "stellar-agent-mcp", positive = 91, negative = 11, mixed = 0, cfg_attr = 1, cfg_macro = 3, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-mcp", positive = 90, negative = 10, mixed = 0, cfg_attr = 1, cfg_macro = 3, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-mcp-macros", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-mpp", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-network", positive = 85, negative = 5, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
@@ -387,6 +387,7 @@ ungated = [
   {crate = "stellar-agent-x402-identity", identity = "stellar-agent-x402-identity:src/lib::use gate::resolve_and_verify_counterparty_authorized_at", change = "x402-identity-gate"},
   {crate = "stellar-agent-x402-identity", identity = "stellar-agent-x402-identity:src/lib::use gate::{ MainnetCounterpartySession, MainnetIdentityInputs, resolve_and_verify_counterparty_authorized, }", change = "x402-identity-gate"},
   {crate = "stellar-agent-cli", identity = "stellar-agent-cli:src/common/mainnet_write::fn mainnet_write_build_refusal", change = "cli-build-refusal-routing"},
+  {crate = "stellar-agent-mcp", identity = "stellar-agent-mcp:tests/mcp/pay_integration::fn simulate_refuses_an_endpoint_reporting_mainnet", change = "mcp-classic-prepare-dispatch"},
 ]
 moved = [
   {crate = "stellar-agent-x402", from = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign", to = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign_and_timeout", change = "x402-authority-hooks"},

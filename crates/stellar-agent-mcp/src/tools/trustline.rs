@@ -466,7 +466,7 @@ impl WalletServer {
     /// again, then the envelope is rebuilt from the stored intent and signed.
     async fn trustline_canonical(
         &self,
-        guard: &crate::server::MainnetWriteGuard<'_>,
+        guard: &crate::server::ClassicWriteGuard<'_>,
         args: &StellarTrustlineCommitArgs,
         business_id: stellar_agent_network::policy_state::BusinessId,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
@@ -475,8 +475,12 @@ impl WalletServer {
         // refuses as a conflict, waiting or retained. The matching intent's
         // issuer and code are kept for the clawback gate.
         let mut asset = (String::new(), String::new());
-        let entry = self.canonical_entry(guard, business_id, &args.from, |intent| {
-            match intent.payload() {
+        let entry = self.canonical_entry(
+            guard,
+            business_id,
+            &args.from,
+            |_| true,
+            |intent| match intent.payload() {
                 stellar_agent_core::approval::IntentPayload::Trustline { issuer, code, .. }
                     if intent.base().source() == args.from =>
                 {
@@ -484,8 +488,8 @@ impl WalletServer {
                     true
                 }
                 _ => false,
-            }
-        });
+            },
+        );
         let (client, target, readiness_deadline) = match entry.await {
             Ok(entry) => entry,
             Err(answer) => return answer,
@@ -1282,9 +1286,9 @@ impl WalletServer {
             return Ok(result);
         }
         let mainnet = if self.context.chain_id.is_mainnet() {
-            let guard = match self.mainnet_write_admission(
-                stellar_agent_network::mainnet::MainnetConsumer::McpTrustline,
-            ) {
+            let guard = match self
+                .write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpTrustline)
+            {
                 Ok(guard) => guard,
                 Err(result) => return Ok(result),
             };
@@ -1311,7 +1315,7 @@ impl WalletServer {
             CommitRoute::Canonical(guard, business_id) => {
                 return self.trustline_canonical(guard, &args, business_id).await;
             }
-            CommitRoute::Answer(result) => return Ok(result),
+            CommitRoute::Answer(error) => return error.into_result(),
             CommitRoute::Envelope {
                 envelope_xdr,
                 nonce,
@@ -1403,20 +1407,31 @@ impl WalletServer {
         // ── Business id ───────────────────────────────────────────────────────
         // A mainnet call names its operation; the id is checked after the
         // argument and endpoint refusals above, so their codes stay. A
-        // retained operation answers here with its stored state, before the
-        // approval verification, the envelope rebuild and the nonce
-        // consumption. A commit retried after a lost reply thus does no new
-        // work.
+        // replay compares caller terms with the retained envelope before
+        // returning status, without an account read or nonce consumption.
         let business_id = match self.entry_business_id(&args.chain_id, args.business_id.as_deref())
         {
             Ok(id) => id,
             Err(result) => return Ok(result),
+        };
+        let rebuild = |facts| {
+            let asset = Asset::from_code_and_issuer(&auth_asset_code, &auth_asset_issuer)
+                .map_err(commit_path_error_result)?;
+            rebuild_commit(facts, envelope_xdr, &asset, auth_limit_stroops)
         };
         let admitted_operation = match self.classic_commit_lookup(
             mainnet.as_ref().map(|guard| guard.policy),
             stellar_agent_network::policy_state::OperationKind::Trustline,
             business_id.as_ref(),
             envelope_xdr,
+            || {
+                rebuild(super::common::ClassicCommit::replay(
+                    self,
+                    &args.from,
+                    envelope_xdr,
+                )?)
+                .map(drop)
+            },
         ) {
             Ok(operation) => operation,
             Err(result) => return Ok(result),
@@ -1555,26 +1570,15 @@ impl WalletServer {
         };
 
         // ── Re-build envelope (divergence check) ──────────────────────────────
-        let asset = match Asset::from_code_and_issuer(&auth_asset_code, &auth_asset_issuer) {
-            Ok(a) => a,
-            Err(err) => return Ok(commit_path_error_result(err)),
-        };
-
         // Protected rebuilds validate and copy presented bounds; standard rebuilds
         // remain unbounded. Equality precedes the nonce binding to original bytes.
         // Canonical commits separately rebuild stored intent with fresh bounds.
-        if let Err(result) = rebuild_commit(
-            crate::tools::common::ClassicCommit {
-                requirements: self.security_profile().protection_requirements(),
-                context: &self.context,
-                source: &args.from,
-                sequence: source_sequence,
-                fee: fee_per_op_stroops,
-            },
-            envelope_xdr,
-            &asset,
-            auth_limit_stroops,
-        ) {
+        if let Err(result) = rebuild(super::common::ClassicCommit::live(
+            self,
+            &args.from,
+            source_sequence,
+            fee_per_op_stroops,
+        )) {
             return Ok(result);
         }
 
@@ -1626,6 +1630,10 @@ impl WalletServer {
             .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?;
 
         use crate::tools::common::commit_envelope_and_verify_nonce;
+        let execution = match self.nonce_execution(mainnet.as_ref()) {
+            Ok(guard) => guard,
+            Err(result) => return Ok(result),
+        };
         if let Err(e) = commit_envelope_and_verify_nonce(
             &self.nonce_mint,
             &self.replay_window,
@@ -1672,7 +1680,7 @@ impl WalletServer {
         let floor_hook = crate::sequence_floor::hook(&self.sequence_floor);
         match crate::tools::submission_record::sign_and_submit_classic(
             self,
-            mainnet.as_ref(),
+            execution.as_ref(),
             authority.as_ref(),
             audit_readiness,
             stellar_agent_network::mainnet::MainnetConsumer::McpTrustline,

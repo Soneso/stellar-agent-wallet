@@ -4753,6 +4753,7 @@ mod durable_gate {
                 OperationKind::Pay,
                 Some(&BusinessId::parse(run.args["business_id"].as_str().unwrap()).unwrap()),
                 xdr,
+                || panic!("a continuing operation must not rebuild for replay"),
             );
             assert_eq!(found.ok(), Some(Some(view.operation_id)));
         }

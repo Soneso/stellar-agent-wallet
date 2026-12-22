@@ -218,6 +218,24 @@ fn sign_failure_stage(
     }
 }
 
+impl crate::server::WalletServer {
+    /// Refuse a missing enrollment before spending the protocol nonce.
+    /// Submission rechecks after the replay wait and late endpoint probe
+    /// so a revocation during either wait still blocks signing.
+    pub(super) fn nonce_execution<'a>(
+        &self,
+        guard: Option<&crate::server::ClassicWriteGuard<'a>>,
+    ) -> Result<Option<crate::server::MainnetWriteGuard<'a>>, CallToolResult> {
+        guard
+            .map(|guard| {
+                self.mainnet_enrolled_signer(guard)
+                    .map_err(|error| submission_error_result(&error, ""))?;
+                guard.execution()
+            })
+            .transpose()
+    }
+}
+
 /// Signs and submits the approved bytes under the same client and consumer.
 ///
 /// Under a mainnet guard with an operation record, the record's next attempt is

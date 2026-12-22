@@ -444,7 +444,14 @@ table needs no approval credentials to start, and serves no mainnet write; see
 Freshness compares current policy and enablement facts without advancing the pin.
 Admission and freshness recheck build and halt before verification reads.
 Settlement and current-policy queries retain their missing-evidence fallbacks.
-Pay commit parses asset and amount before freshness.
+On mainnet, direct and toolset payments check freshness before parsing the asset and amount, including during preparation.
+Mainnet classic commits check the chain before lookup or endpoint requests, even if the business id is missing or invalid.
+Mainnet classic commits verify signer enrollment before spending a protocol nonce.
+Empty memo text counts as absent for the destination memo check.
+A compacted payment retains a digest of its terms.
+The original envelope can supply an explicit fee. A changed policy or fee cap can prevent a match even with the envelope.
+A compacted payment that cannot be matched returns `operation.business_id_conflict` and may already have paid.
+Check `stellar_transaction_status` with that `business_id` before using a new one.
 Both x402 mainnet entries check freshness before opening an operation and keep
 their later approval and authority checkpoints.
 A changed binding reports `network.mainnet_write_forbidden` with
@@ -619,8 +626,8 @@ and must match the loaded profile. The x402 requirement `network` spells mainnet
 
 A mismatch is refused before policy evaluation. On testnet and in builds with
 `mainnet-write`, classic simulate tools check the endpoint and read accounts
-before checking `chain_id`. Commit tools do those reads after entry admission.
-An endpoint refusal precedes the `chain_id` check on these paths. The x402 payment tools
+before checking `chain_id`. An endpoint refusal takes precedence there.
+On mainnet classic commits check `chain_id` before the endpoint probe. The x402 payment tools
 validate their payment requirements first, so invalid requirements answer
 their own `x402.*` code before the `chain_id` check.
 
@@ -654,8 +661,8 @@ requests, key access, or state writes.
 
 | Tool | Purpose | Gating |
 | --- | --- | --- |
-| `stellar_pay` | Build a Payment envelope, run the SEP-29 memo-required check, mint a single-use nonce. | No signing; no submission. Mints the nonce the commit step consumes. An approval block includes `profile` and `chain_id`. A C contract or W muxed contract destination refuses with `validation.contract_payment_unavailable`, or `validation.contract_payment_memo_unsupported` with any memo argument, before any request, approval or nonce. |
-| `stellar_pay_commit` | Re-check the envelope, verify the nonce, sign from the keyring, submit. | Signs and submits. Two-phase; approval spine. On mainnet entry and admission precede asset/amount parsing, then freshness runs; then a contract transfer envelope refuses, then a C or W destination. The destination codes match `stellar_pay`. The envelope refuses with `validation.contract_payment_invalid` without a valid `asset`. Otherwise it refuses with `validation.contract_payment_memo_unsupported` for an envelope memo, `validation.contract_payment_unavailable` once proven, and `validation.contract_payment_invalid` when not proven. Both refuse before any decode, request or nonce use. |
+| `stellar_pay` | Build a Payment envelope, run the SEP-29 memo-required check, mint a single-use nonce. | No signing; no submission. Mints the nonce the commit step consumes. An approval block includes `profile` and `chain_id`. Mainnet checks admission and freshness first. A C contract or W muxed contract destination refuses with `validation.contract_payment_unavailable`, or `validation.contract_payment_memo_unsupported` with any memo argument, before any request, approval or nonce. |
+| `stellar_pay_commit` | Re-check the envelope, verify the nonce, sign from the keyring, submit. | Signs and submits. Two-phase; approval spine. On mainnet admission and freshness precede asset and amount parsing. Contract transfer envelopes refuse before C or W destinations. The destination codes match `stellar_pay`. The envelope refuses with `validation.contract_payment_invalid` without a valid `asset`. Otherwise it refuses with `validation.contract_payment_memo_unsupported` for an envelope memo, `validation.contract_payment_unavailable` once proven, and `validation.contract_payment_invalid` when not proven. Both refuse before any decode, request or nonce use. |
 | `stellar_create_account` | Build the CreateAccount envelope, mint a single-use nonce. | No signing; no submission. Mints the nonce the commit step consumes. An approval block includes `profile` and `chain_id`. |
 | `stellar_create_account_commit` | Re-check the envelope, verify the nonce, sign, submit. | Signs and submits. Two-phase; approval spine. |
 | `stellar_balances` | Fetch native XLM balance and optional trustline balances. | Read-only. |
@@ -670,7 +677,7 @@ On `stellar:mainnet` every value tool requires `business_id`: the four classic
 prepare tools, their commits, and both x402 payment tools. The id names one
 value operation and has 1 to 64 printable ASCII characters without a space.
 A missing id returns `validation.business_id_required` and a malformed one
-`validation.business_id_invalid`. A retry under a retained id answers with the
+`validation.business_id_invalid`. A matching retry under a retained id answers with the
 stored operation and does no new work. Its `data` holds `status: "replayed"`,
 `business_id`, `operation` (`id`, `state`, `tx_hash`, `ledger`, `error_code`)
 and `next` (`none`, `wait`, `approve` or `retry`). An eligible waiting record
@@ -682,7 +689,9 @@ If its linked approval is gone, it returns
 `approval.not_found` and asks to prepare again under a new `business_id`.
 Another intent under the same id returns
 `operation.business_id_conflict`, and so does a commit of an envelope the id's
-record does not bind.
+record does not bind. For older envelope records, a payment, account creation or
+trustline commit with changed arguments and the original envelope returns
+`simulation.divergence` instead of replaying the operation.
 For resumed canonical toolset payments, a matching live consumed preparation first refuses with `nonce.replayed`.
 A commit under another id than its preparation's
 returns `operation.business_id_mismatch`. A sent attempt reads
