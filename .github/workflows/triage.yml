@@ -9,7 +9,8 @@ name: Triage
 # a maintainer comment on an issue removes `waiting on maintainer`.
 # A maintainer review reaches the sweep through the `Triage review` workflow.
 # The sweep lives in `triage-sweep.yml`, which also runs on a schedule and on
-# `workflow_dispatch`. Bots, claim comments, and other activity change nothing.
+# `workflow_dispatch`. Bots, a non-maintainer's claim comments, and other
+# activity change nothing.
 # An issue or pull request loses both waiting labels when a person closes it;
 # a close by the stale workflow starts no run and keeps them.
 # Later activity on a closed item changes nothing.
@@ -68,18 +69,19 @@ jobs:
             exit 1
           fi
 
-          # The take workflow handles claims. jq reads the body from the environment
-          # and exits 0 only when it holds "take this" in any ASCII letter case.
-          if [[ "$EVENT" == issue_comment:created ]] &&
-            jq -en 'env.COMMENT_BODY | ascii_downcase | contains("take this")' >/dev/null; then
-            echo "no change on #$NUMBER: claim comment"
-            exit 0
-          fi
-
           maintainer=false
           case "$ASSOCIATION" in
             OWNER | MEMBER | COLLABORATOR) maintainer=true ;;
           esac
+
+          # The take workflow handles a non-maintainer's claim. jq reads the body
+          # from the environment and exits 0 only when it holds "take this" in any
+          # ASCII letter case.
+          if [[ "$EVENT" == issue_comment:created && "$maintainer" == false ]] &&
+            jq -en 'env.COMMENT_BODY | ascii_downcase | contains("take this")' >/dev/null; then
+            echo "no change on #$NUMBER: claim comment"
+            exit 0
+          fi
 
           if ! issue=$(gh api "repos/$GH_REPO/issues/$NUMBER"); then
             echo '::error::Cannot read labels.' >&2

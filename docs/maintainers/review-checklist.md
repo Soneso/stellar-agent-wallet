@@ -147,7 +147,7 @@ The greeting points contributors to the next step; API failures prevent the comm
 Issue events use the default branch's workflow; `pull_request_target` uses the pull request's base branch.
 
 `triage.yml` updates waiting labels after issue events, pull request events, and comments.
-It excludes bots and claim comments; existing labels need no repeated write.
+It excludes bots and non-maintainers' claim comments; existing labels need no repeated write.
 Contributor activity marks `waiting on maintainer`; a maintainer's pull request comment marks `waiting on author`.
 A maintainer's issue comment removes `waiting on maintainer`.
 A human close removes both waiting labels; the stale workflow's close starts no triage run.
