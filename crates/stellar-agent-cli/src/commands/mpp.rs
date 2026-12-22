@@ -14,7 +14,9 @@ use sha2::{Digest as _, Sha256};
 use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_core::{
     approval::{store::PendingApprovalStore, user_id::process_uid_for_attestation},
-    audit_log::{AuditEntry, NewToolInvocation, PolicyDecision, ValueLegRecord},
+    audit_log::{
+        AuditEntry, NewToolInvocation, PolicyDecision, ValueLegRecord, verify::read_bounded,
+    },
     envelope::Envelope,
     error::WalletError,
     observability::RedactedStrkey,
@@ -46,12 +48,12 @@ use crate::common::profile_access::{
 };
 use crate::common::resolve_profile_name;
 
-const MAX_INPUT_BYTES: usize = 128 * 1024;
-const MAX_REASON_BYTES: usize = 4 * 1024;
+const MAX_INPUT_BYTES: u64 = 128 * 1024;
+const MAX_REASON_BYTES: u64 = 4 * 1024;
 /// Upper bound on the settlement reference input: a Stellar transaction hash
 /// is 64 hex characters, and the bound leaves room for the surrounding
 /// whitespace the command trims.
-const MAX_REFERENCE_BYTES: usize = 128;
+const MAX_REFERENCE_BYTES: u64 = 128;
 
 /// MPP command group.
 #[derive(Debug, Args)]
@@ -261,15 +263,13 @@ async fn authorize(args: MppAuthorizeArgs) -> i32 {
         return 1;
     }
 
+    let now_ms = match stellar_agent_network::clock::now_ms() {
+        Ok(now) => now,
+        Err(error) => return render_wallet_error(&error),
+    };
     if init_platform_keyring_store().is_err() {
         return render_error(&MppError::state_unavailable());
     }
-    let now_ms = match stellar_agent_core::timefmt::now_unix_ms() {
-        Ok(now) => now,
-        Err(_) => return render_error(&MppError::state_unavailable()),
-    };
-    // `u64::MAX / 1_000` is below `i64::MAX`, so the conversion is exact.
-    let now_unix = (now_ms / 1_000).cast_signed();
     if let Some(approval_id) = args.approval_id.as_deref() {
         let state = match MppAuthorizationStore::open_for_read(
             &profile_name,
@@ -286,10 +286,10 @@ async fn authorize(args: MppAuthorizeArgs) -> i32 {
             Ok(record) => record,
             Err(error) => return render_error(&error),
         };
-        return commit_cli(&context, &profile_name, &profile, &state, &record, now_unix).await;
+        return commit_cli(&context, &profile_name, &profile, &state, &record, now_ms).await;
     }
     // First-use key material is created only after validation, successful simulation, and the prepare and commit rules.
-    prepare_and_authorize_without_state(&context, &args, &profile_name, &profile, now_unix).await
+    prepare_and_authorize_without_state(&context, &args, &profile_name, &profile, now_ms).await
 }
 
 async fn prepare_and_authorize_without_state(
@@ -297,8 +297,10 @@ async fn prepare_and_authorize_without_state(
     args: &MppAuthorizeArgs,
     profile_name: &str,
     profile: &Profile,
-    now_unix: i64,
+    now_ms: u64,
 ) -> i32 {
+    // `u64::MAX / 1_000` is below `i64::MAX`, so the conversion is exact.
+    let now_unix = (now_ms / 1_000).cast_signed();
     let input = match read_authorize_input(args) {
         Ok(input) => input,
         Err(error) => return render_error(&error),
@@ -334,6 +336,7 @@ async fn prepare_and_authorize_without_state(
         profile,
         &["stellar_mpp_charge_prepare", "stellar_mpp_charge_commit"],
         &mpp_value_effects(prepared.selected()),
+        now_ms,
     ) {
         Ok(disposition) => disposition,
         Err(error) => return render_error(&error),
@@ -390,7 +393,7 @@ async fn prepare_and_authorize_without_state(
         Ok(record) => record,
         Err(error) => return render_error(&error),
     };
-    commit_cli(context, profile_name, profile, &state, &record, now_unix).await
+    commit_cli(context, profile_name, profile, &state, &record, now_ms).await
 }
 
 async fn commit_cli(
@@ -399,8 +402,9 @@ async fn commit_cli(
     profile: &Profile,
     state: &MppAuthorizationStore,
     record: &stellar_agent_mpp::AuthorizationRecord,
-    now_unix: i64,
+    now_ms: u64,
 ) -> i32 {
+    let now_unix = (now_ms / 1_000).cast_signed();
     crate::commands::submission_record::observe_intents(profile, profile_name).await;
     let engine =
         match build_v1_policy_engine("mpp charge", &profile.policy.engine, profile, profile_name) {
@@ -417,6 +421,7 @@ async fn commit_cli(
         profile,
         &["stellar_mpp_charge_commit"],
         &mpp_value_effects(prepared.selected()),
+        now_ms,
     ) {
         Ok(disposition) => disposition,
         Err(error) => return render_error(&error),
@@ -587,6 +592,10 @@ fn status(args: &MppStatusArgs) -> i32 {
         Ok(profile) => profile,
         Err(error) => return render_profile_error(&error),
     };
+    let now_ms = match stellar_agent_network::clock::now_ms() {
+        Ok(now) => now,
+        Err(error) => return render_wallet_error(&error),
+    };
     if init_platform_keyring_store().is_err() {
         return render_error(&MppError::state_unavailable());
     }
@@ -601,7 +610,8 @@ fn status(args: &MppStatusArgs) -> i32 {
         Ok(None) => return render_error(&absent_state_lookup_error(&args.authorization_id)),
         Err(error) => return render_error(&error),
     };
-    match authorization_status(&state, &args.authorization_id, now_unix()) {
+    let now_unix = (now_ms / 1_000).cast_signed();
+    match authorization_status(&state, &args.authorization_id, now_unix) {
         Ok(view) => {
             print_success(view);
             0
@@ -616,6 +626,10 @@ fn record_receipt(args: &MppReceiptArgs) -> i32 {
     let (profile, _context) = match load_testnet_profile(&resolved) {
         Ok(profile) => profile,
         Err(error) => return render_profile_error(&error),
+    };
+    let now_ms = match stellar_agent_network::clock::now_ms() {
+        Ok(now) => now,
+        Err(error) => return render_wallet_error(&error),
     };
     if init_platform_keyring_store().is_err() {
         return render_error(&MppError::state_unavailable());
@@ -649,8 +663,8 @@ fn record_receipt(args: &MppReceiptArgs) -> i32 {
         Ok(None) => return render_error(&absent_state_lookup_error(&args.authorization_id)),
         Err(error) => return render_error(&error),
     };
-    let now = now_unix();
-    let record = match state.record_receipt(&args.authorization_id, &receipt, now) {
+    let now_unix = (now_ms / 1_000).cast_signed();
+    let record = match state.record_receipt(&args.authorization_id, &receipt, now_unix) {
         Ok(record) => record,
         Err(error) => return render_error(&error),
     };
@@ -690,6 +704,10 @@ async fn reconcile(args: MppReconcileArgs) -> i32 {
         Err(error) => return render_profile_error(&error),
     };
 
+    let now_ms = match stellar_agent_network::clock::now_ms() {
+        Ok(now) => now,
+        Err(error) => return render_wallet_error(&error),
+    };
     if init_platform_keyring_store().is_err() {
         return render_error(&MppError::state_unavailable());
     }
@@ -713,8 +731,9 @@ async fn reconcile(args: MppReconcileArgs) -> i32 {
         Ok(rpc) => rpc,
         Err(error) => return render_error(&error),
     };
+    let now_unix = (now_ms / 1_000).cast_signed();
     let result =
-        match reconcile_transaction(&state, &args.authorization_id, &reference, now_unix(), &rpc)
+        match reconcile_transaction(&state, &args.authorization_id, &reference, now_unix, &rpc)
             .await
         {
             Ok(result) => result,
@@ -746,6 +765,10 @@ fn prune(args: &MppPruneArgs) -> i32 {
             Err(error) => return render_profile_error(&error),
         };
 
+    let now_ms = match stellar_agent_network::clock::now_ms() {
+        Ok(now) => now,
+        Err(error) => return render_wallet_error(&error),
+    };
     let reason = match read_selected_input(args.reason_file.as_deref(), MAX_REASON_BYTES) {
         Ok(reason) if !reason.is_empty() => reason,
         _ => return render_error(&MppError::state_unavailable()),
@@ -783,7 +806,7 @@ fn prune(args: &MppPruneArgs) -> i32 {
     // anything to prune. A profile with no MPP state prunes nothing, which is
     // the same result as pruning a store holding no removable record.
     let pruned = match state {
-        Some(state) => match state.prune(now_unix()) {
+        Some(state) => match state.prune((now_ms / 1_000).cast_signed()) {
             Ok(pruned) => pruned,
             Err(error) => return render_error(&error),
         },
@@ -803,9 +826,8 @@ fn evaluate_policy(
     profile: &Profile,
     tool_names: &[&'static str],
     effects: &stellar_agent_core::policy::v1::ValueEffects,
+    now_ms: u64,
 ) -> Result<ApprovalDisposition, MppError> {
-    let now_ms =
-        stellar_agent_core::policy::policy_now_ms().map_err(|_| MppError::state_unavailable())?;
     let mut disposition = ApprovalDisposition::Allow;
     for &tool_name in tool_names {
         let descriptor = policy_descriptor(context, tool_name);
@@ -918,40 +940,35 @@ fn read_authorize_input(args: &MppAuthorizeArgs) -> Result<ChallengeInput, MppEr
 ///
 /// Each input's required argument group admits exactly one of its stdin flag
 /// and its file flag, so an absent file means the stdin flag was given.
-fn read_selected_input(file: Option<&Path>, limit: usize) -> Result<Vec<u8>, MppError> {
+fn read_selected_input(file: Option<&Path>, limit: u64) -> Result<Vec<u8>, MppError> {
     match file {
         Some(path) => read_regular_file(path, limit),
-        None => read_bounded(io::stdin().lock(), limit),
+        None => read_input(io::stdin().lock(), limit),
     }
 }
 
-fn read_regular_file(path: &Path, limit: usize) -> Result<Vec<u8>, MppError> {
+fn read_regular_file(path: &Path, limit: u64) -> Result<Vec<u8>, MppError> {
     let metadata = fs::symlink_metadata(path).map_err(|_| MppError::state_unavailable())?;
-    if metadata.file_type().is_symlink()
-        || !metadata.is_file()
-        || usize::try_from(metadata.len()).unwrap_or(usize::MAX) > limit
-    {
+    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > limit {
         return Err(MppError::state_unavailable());
     }
-    read_bounded(
+    read_input(
         fs::File::open(path).map_err(|_| MppError::state_unavailable())?,
         limit,
     )
 }
 
-fn read_bounded(reader: impl Read, limit: usize) -> Result<Vec<u8>, MppError> {
-    let mut bytes = Vec::new();
-    reader
-        .take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|_| MppError::state_unavailable())?;
-    if bytes.len() > limit {
-        return Err(MppError::new(
-            MppErrorCode::InputTooLarge,
-            "MPP input exceeds the size limit",
-        ));
-    }
-    Ok(bytes)
+/// Names the MPP refusals of [`read_bounded`]: a longer stream is
+/// `mpp.input_too_large`, and a read error is `mpp.state_unavailable`.
+fn read_input(reader: impl Read, limit: u64) -> Result<Vec<u8>, MppError> {
+    read_bounded(reader, limit)
+        .map_err(|_| MppError::state_unavailable())?
+        .ok_or_else(|| {
+            MppError::new(
+                MppErrorCode::InputTooLarge,
+                "MPP input exceeds the size limit",
+            )
+        })
 }
 
 fn print_success(value: impl Serialize) {
@@ -1014,7 +1031,7 @@ fn load_mpp_attestation_key(
     Ok(key)
 }
 
-/// Renders policy and audit refusals with their wallet code and diagnostic.
+/// Renders policy, audit, and clock refusals with their wallet code and diagnostic.
 fn render_wallet_error(error: &WalletError) -> i32 {
     print_json(&crate::commands::submission_record::error_envelope(
         error,
@@ -1022,15 +1039,6 @@ fn render_wallet_error(error: &WalletError) -> i32 {
         "mpp charge authorize",
     ));
     1
-}
-
-/// The current Unix time in seconds, or `i64::MAX` when the clock is
-/// unreadable.
-pub(super) fn now_unix() -> i64 {
-    // `u64::MAX / 1_000` is below `i64::MAX`, so the conversion is exact.
-    stellar_agent_core::timefmt::now_unix_ms()
-        .map(|ms| (ms / 1_000).cast_signed())
-        .unwrap_or(i64::MAX)
 }
 
 const fn receipt_error() -> MppError {
@@ -1153,16 +1161,10 @@ pub(in crate::commands) mod tests {
             crate::common::network::TESTNET_RPC_URL.to_owned(),
         );
         RENDERED.with(|rows| rows.borrow_mut().clear());
-        let now = stellar_agent_core::timefmt::now_unix_ms().expect("clock") / 1000;
+        let now_ms = stellar_agent_network::clock::now_ms().expect("clock");
         assert_eq!(
-            prepare_and_authorize_without_state(
-                &context,
-                &args,
-                "operator",
-                &profile,
-                i64::try_from(now).expect("time")
-            )
-            .await,
+            prepare_and_authorize_without_state(&context, &args, "operator", &profile, now_ms)
+                .await,
             1
         );
         RENDERED.with(|rows| {
@@ -1465,6 +1467,10 @@ pub(in crate::commands) mod tests {
             read_regular_file(&path, 1).expect_err("oversize").code(),
             "mpp.state_unavailable"
         );
+        assert_eq!(
+            read_input(&b"{}"[..], 1).expect_err("long stream").code(),
+            "mpp.input_too_large"
+        );
     }
 
     #[cfg(unix)]
@@ -1477,7 +1483,10 @@ pub(in crate::commands) mod tests {
         let link = directory.path().join("link.json");
         fs::write(&target, b"{}").expect("write fixture");
         symlink(&target, &link).expect("symlink");
-        assert!(read_regular_file(&link, 2).is_err());
+        assert_eq!(
+            read_regular_file(&link, 2).expect_err("link").code(),
+            "mpp.state_unavailable"
+        );
     }
 
     // ── Sponsored commit: withheld stages and the queued consent row ─────────
@@ -1598,7 +1607,7 @@ pub(in crate::commands) mod tests {
         });
         let encoded = URL_SAFE_NO_PAD
             .encode(stellar_agent_mpp::json::canonical_json(&request).expect("canonical request"));
-        let expires_unix = u64::try_from(now_unix() + 300).expect("positive clock");
+        let expires_unix = stellar_agent_network::clock::now_ms().expect("clock") / 1_000 + 300;
         let expires = stellar_agent_core::timefmt::format_rfc3339_utc(
             std::time::UNIX_EPOCH + std::time::Duration::from_secs(expires_unix),
         );
@@ -1621,7 +1630,12 @@ pub(in crate::commands) mod tests {
     }
 
     /// A testnet profile for `name` with an audit key and its log in `dir`.
-    fn stage_profile(name: &str, payer: &str, dir: &Path, rpc_url: &str) -> Profile {
+    pub(in crate::commands) fn stage_profile(
+        name: &str,
+        payer: &str,
+        dir: &Path,
+        rpc_url: &str,
+    ) -> Profile {
         let mut profile =
             Profile::builder_testnet_named(name, SIGNER_SERVICE, payer, "n-svc", "n-acct")
                 .with_noop_engine()
@@ -1647,7 +1661,7 @@ pub(in crate::commands) mod tests {
         MppAuthorizationStore,
         stellar_agent_mpp::AuthorizationRecord,
     ) {
-        let now = now_unix();
+        let now = (stellar_agent_network::clock::now_ms().expect("clock") / 1_000).cast_signed();
         let selected = select_and_validate(&sponsored_challenge(round), now).expect("challenge");
         let rpc = StellarSponsoredRpc::new(&profile.rpc_url).expect("RPC");
         let prepared = prepare_sponsored(
@@ -1682,6 +1696,37 @@ pub(in crate::commands) mod tests {
         .expect("persist");
         let record = state.load(&preview.authorization_id).expect("record");
         (state, record)
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn prune_writes_nothing_when_the_clock_cannot_be_read() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("home");
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        stellar_agent_test_support::keyring_mock::install().expect("mock keyring");
+        let name = "prune-clock";
+        let payer = g_strkey([0x6a; 32]);
+        let profile = stage_profile(name, &payer, home.path(), "http://127.0.0.1:1");
+        stellar_agent_core::profile::loader::save(name, &profile).expect("save profile");
+        let reason_file = home.path().join("reason.txt");
+        fs::write(&reason_file, b"housekeeping").expect("reason");
+        let args = MppPruneArgs {
+            profile: name.to_owned(),
+            reason_stdin: false,
+            reason_file: Some(reason_file),
+        };
+        RENDERED.with(|rows| rows.borrow_mut().clear());
+        let clock = stellar_agent_network::clock::set_clock_error_for_test();
+        assert_eq!(prune(&args), 1);
+        RENDERED.with(|rows| {
+            assert_eq!(rows.borrow()[0]["error"]["code"], "wallet.clock_error");
+        });
+        assert!(log_rows(&profile).is_empty());
+        assert!(!home.path().join("mpp").exists());
+        drop(clock);
+        assert_eq!(prune(&args), 0, "only the clock stopped the command");
+        assert!(!log_rows(&profile).is_empty());
     }
 
     fn log_rows(profile: &Profile) -> Vec<serde_json::Value> {
@@ -1772,7 +1817,7 @@ pub(in crate::commands) mod tests {
         let name = "gc-mpp";
         let case = stage_case(name, [0x69; 32], false, |_, _| {}).await;
         stellar_agent_core::profile::loader::save(name, &case.profile).expect("save GC profile");
-        let now = now_unix();
+        let now = (stellar_agent_network::clock::now_ms().expect("clock") / 1_000).cast_signed();
         let selected = select_and_validate(&sponsored_challenge(1), now).expect("GC challenge");
         let rpc = StellarSponsoredRpc::new(&case.profile.rpc_url).expect("GC RPC");
         let prepared = prepare_sponsored(
@@ -1850,7 +1895,7 @@ pub(in crate::commands) mod tests {
             &case.profile,
             &state,
             &record,
-            now_unix(),
+            stellar_agent_network::clock::now_ms().expect("clock"),
         )
         .await;
         assert_eq!(code, 1);
@@ -1875,7 +1920,7 @@ pub(in crate::commands) mod tests {
             &case.profile,
             &state,
             &record,
-            now_unix(),
+            stellar_agent_network::clock::now_ms().expect("clock"),
         )
         .await;
         assert_eq!(code, 1);
@@ -1901,7 +1946,7 @@ pub(in crate::commands) mod tests {
             &other,
             &state,
             &record,
-            now_unix(),
+            stellar_agent_network::clock::now_ms().expect("clock"),
         )
         .await;
         assert_eq!(code, 1);
@@ -1963,7 +2008,7 @@ pub(in crate::commands) mod tests {
             &case.profile,
             &state,
             &record,
-            now_unix(),
+            stellar_agent_network::clock::now_ms().expect("clock"),
         )
         .await;
         drop(guard);
@@ -2054,7 +2099,15 @@ pub(in crate::commands) mod tests {
         drop(approvals);
 
         let context = testnet_context(&case.profile).ok().expect("context");
-        let code = commit_cli(&context, NAME, &case.profile, &state, &record, now_unix()).await;
+        let code = commit_cli(
+            &context,
+            NAME,
+            &case.profile,
+            &state,
+            &record,
+            stellar_agent_network::clock::now_ms().expect("clock"),
+        )
+        .await;
         assert_eq!(code, 0, "the commit succeeds");
         assert_eq!(
             *seen.lock().expect("seen"),
@@ -2096,7 +2149,7 @@ pub(in crate::commands) mod tests {
                         &case.profile,
                         authorization,
                         record,
-                        now_unix(),
+                        stellar_agent_network::clock::now_ms().expect("clock"),
                     )
                     .await
                 } else {
@@ -2106,7 +2159,7 @@ pub(in crate::commands) mod tests {
                         &args,
                         name,
                         &case.profile,
-                        now_unix(),
+                        stellar_agent_network::clock::now_ms().expect("clock"),
                     )
                     .await
                 };

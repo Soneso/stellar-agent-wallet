@@ -401,7 +401,7 @@ impl AuthorizationRecord {
             ));
         }
         self.status = next;
-        self.updated_at = now_unix;
+        self.updated_at = self.updated_at.max(now_unix);
         Ok(())
     }
 

@@ -575,22 +575,21 @@ impl MppAuthorizationStore {
             carried_generation: carried.as_ref().map(|wire| wire.generation),
             stale_carry,
         };
-        audit(&outcome)?;
         // A record the reset cannot carry belongs to a challenge prepared
         // before the reset. Admission holds that challenge's own expiry within
         // the lifetime cap of its prepare, so this horizon covers every lost
         // record, and a challenge with a later expiry is a different one.
-        let lost_marker_horizon = now_unix.saturating_add(MAX_CHALLENGE_LIFETIME_SECS);
+        let lost_marker_horizon = now_unix
+            .checked_add(MAX_CHALLENGE_LIFETIME_SECS)
+            .ok_or_else(MppError::state_unavailable)?;
+        audit(&outcome)?;
         if let Some(mut wire) = carried {
             if outcome.stale_carry.is_some() {
                 wire.pruned_through = wire.pruned_through.max(lost_marker_horizon);
             }
             for record in &mut wire.records {
                 if is_unclaimed(record) {
-                    record.transition(
-                        AuthorizationStatus::ExpiredUnresolved,
-                        now_unix.max(record.updated_at()),
-                    )?;
+                    record.transition(AuthorizationStatus::ExpiredUnresolved, now_unix)?;
                 }
             }
             wire.version = STORE_VERSION;
@@ -828,9 +827,11 @@ impl MppAuthorizationStore {
         now_unix: i64,
     ) -> Result<AuthorizationRecord, MppError> {
         self.update_record(authorization_id, MppError::state_unavailable, |record| {
-            if record.expires_at().saturating_sub(now_unix)
-                < crate::limits::MIN_CHALLENGE_LIFETIME_SECS
-            {
+            let remaining = record
+                .expires_at()
+                .checked_sub(now_unix)
+                .ok_or_else(MppError::state_unavailable)?;
+            if remaining < crate::limits::MIN_CHALLENGE_LIFETIME_SECS {
                 return Err(MppError::new(
                     MppErrorCode::ChallengeExpired,
                     "challenge is expired or too close to expiry",
@@ -1046,6 +1047,9 @@ impl MppAuthorizationStore {
     ///
     /// Fails closed on lock, integrity, or write errors.
     pub fn prune(&self, now_unix: i64) -> Result<usize, MppError> {
+        let retained_from = now_unix
+            .checked_sub(TERMINAL_RETENTION_SECS)
+            .ok_or_else(MppError::state_unavailable)?;
         self.mutate(|wire| {
             for record in &mut wire.records {
                 if record.is_expired_unresolved(now_unix) {
@@ -1056,7 +1060,7 @@ impl MppAuthorizationStore {
             wire.records.retain(|record| {
                 let keep = record.status() == AuthorizationStatus::Indeterminate
                     || !record.status().is_terminal()
-                    || record.expires_at().saturating_add(TERMINAL_RETENTION_SECS) >= now_unix;
+                    || record.expires_at() >= retained_from;
                 if !keep {
                     wire.pruned_through = wire.pruned_through.max(record.expires_at());
                 }
@@ -3419,6 +3423,13 @@ pub(crate) mod tests {
 
         assert_eq!(
             store
+                .prune(i64::MIN)
+                .expect_err("the retention start is out of range")
+                .code(),
+            STATE_CODE
+        );
+        assert_eq!(
+            store
                 .prune(now + MAX_CHALLENGE_LIFETIME_SECS + 1)
                 .expect("retain marker"),
             0
@@ -3610,8 +3621,15 @@ pub(crate) mod tests {
 
         let failed = insert_ready("failed").await;
         store
-            .claim_ready(&failed, now + 2)
+            .claim_ready(&failed, now - 1)
             .expect("claim failed path");
+        assert_eq!(
+            store
+                .load(&failed)
+                .expect("reopen after clock rollback")
+                .updated_at(),
+            now + 1
+        );
         store
             .mark_failed(&failed, now + 3)
             .expect("pre-sign failure");
@@ -3664,6 +3682,17 @@ pub(crate) mod tests {
                 .expect_err("too close to expiry")
                 .code(),
             "mpp.challenge_expired"
+        );
+        assert_eq!(
+            store
+                .claim_ready(&expiring, i64::MIN)
+                .expect_err("the remaining time is out of range")
+                .code(),
+            STATE_CODE
+        );
+        assert_eq!(
+            store.load(&expiring).expect("unchanged store").status(),
+            AuthorizationStatus::Ready
         );
     }
     #[test]

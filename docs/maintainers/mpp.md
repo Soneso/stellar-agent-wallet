@@ -359,7 +359,10 @@ refusal writes no window usage: the authorization becomes `refused`, and its
 withheld row records `policy_refusal` with the budget unconsumed. When the
 refusal itself cannot be persisted, the authorization stays `authorizing`, the
 withheld row records `policy_refusal_persist_failed` with the budget
-unconsumed, and the persistence error is returned.
+unconsumed, and the refusal is returned. Every failure after the claim reports
+one withheld charge. It carries the record its terminal transition returns, or
+the record in hand when that transition fails. The failed transition is logged
+with its stage and code, and the first error stays the answer.
 `BeforeSignError` distinguishes these outcomes at the accounting callback.
 
 A failure inside the sponsored commit records the side of the signed

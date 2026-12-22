@@ -381,7 +381,8 @@ pub(crate) async fn commit_sponsored_staged(
     let remaining = prepared
         .selected
         .effective_expires_at()
-        .saturating_sub(now_unix);
+        .checked_sub(now_unix)
+        .ok_or_else(|| (MppError::state_unavailable(), PreSigning))?;
     if remaining < MIN_CHALLENGE_LIFETIME_SECS {
         return Err((
             MppError::new(
@@ -399,7 +400,8 @@ pub(crate) async fn commit_sponsored_staged(
     if signer_key.to_string().as_str() != prepared.payer {
         return Err((MppError::signing_failed(), PreSigning));
     }
-    let expiration_ledger = compute_expiration_ledger(prepared.latest_ledger, remaining);
+    let expiration_ledger =
+        compute_expiration_ledger(prepared.latest_ledger, remaining).map_err(at(PreSigning))?;
     let nonce = match &mut prepared.auth_entry.credentials {
         SorobanCredentials::Address(credentials) => {
             credentials.signature_expiration_ledger = expiration_ledger;
@@ -785,10 +787,16 @@ fn recipient_sc_address(value: &str) -> Result<ScAddress, MppError> {
 // only wallet-imposed bound once the server rebuilds the outer transaction.
 // The minimum of one ledger keeps a usable window; the 30-second minimum
 // challenge lifetime guarantees at least six nominal ledgers remain.
-fn compute_expiration_ledger(latest_ledger: u32, remaining_seconds: i64) -> u32 {
-    let seconds = u64::try_from(remaining_seconds).unwrap_or(0);
+//
+// The endpoint supplies `latest_ledger`, so a sum past the ledger range
+// refuses rather than signing an entry that never expires.
+fn compute_expiration_ledger(latest_ledger: u32, remaining_seconds: i64) -> Result<u32, MppError> {
+    let seconds = u64::try_from(remaining_seconds).map_err(|_error| simulation_error())?;
     let ledgers = (seconds / u64::from(ESTIMATED_LEDGER_CLOSE_SECONDS)).max(1);
-    latest_ledger.saturating_add(u32::try_from(ledgers).unwrap_or(u32::MAX))
+    u32::try_from(ledgers)
+        .ok()
+        .and_then(|ledgers| latest_ledger.checked_add(ledgers))
+        .ok_or_else(simulation_error)
 }
 
 fn require_testnet(passphrase: &str) -> Result<(), MppError> {
@@ -1066,11 +1074,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn expiration_floors_to_the_challenge_window_and_saturates() {
-        assert_eq!(compute_expiration_ledger(100, 1), 101);
-        assert_eq!(compute_expiration_ledger(100, 6), 101);
-        assert_eq!(compute_expiration_ledger(100, 300), 160);
-        assert_eq!(compute_expiration_ledger(u32::MAX - 1, 300), u32::MAX);
+    fn expiration_floors_to_the_challenge_window_and_refuses_an_overflow() {
+        for (seconds, ledger) in [(1, 101), (6, 101), (300, 160)] {
+            assert_eq!(
+                compute_expiration_ledger(100, seconds).expect("ledger in range"),
+                ledger
+            );
+        }
+        for (latest_ledger, seconds) in [(u32::MAX - 1, 300), (100, i64::MAX), (100, -1)] {
+            assert_eq!(
+                compute_expiration_ledger(latest_ledger, seconds)
+                    .expect_err("no bounded expiry")
+                    .code(),
+                "mpp.simulation_failed"
+            );
+        }
     }
 
     #[test]

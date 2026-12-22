@@ -230,7 +230,7 @@ charge. This is a normal result. Correct the identifier or prepare a charge.
 `mpp.state_unavailable` means the durable state, or a prerequisite of it,
 exists and cannot be used. Its causes fall into two groups with different
 remedies. Store causes (an unreadable or unverifiable store, an unreadable
-state key over an existing store, an unusable clock, a capacity ceiling) are
+state key over an existing store, a capacity ceiling) are
 operator problems. Retrying will not clear them. The exception is a
 concurrent update, whose message says the state changed during the update and
 asks for a retry; retry the call. Call causes (a malformed
@@ -238,6 +238,10 @@ identifier, an input file that is not a bounded regular file) mean the call
 was wrong: correct it and retry. A malformed identifier answers this way on
 every store state, including a profile with no MPP state, so the answer never
 reveals whether a profile has one.
+
+`wallet.clock_error` means the host clock cannot be read. Every MPP command and
+tool reads it once, before it opens the store, and the refusal changes no MPP
+state. Correct the host clock and retry.
 
 Verified version 1 MPP history, which carries no generation, is adopted once on
 open, with an audit row naming the profile and generation. An invalid file or a

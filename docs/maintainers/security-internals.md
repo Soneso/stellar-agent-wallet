@@ -2791,7 +2791,10 @@ refuses with `policy.approval_required`.
 `submission.record_unavailable` retains its own meaning. Existing ownership of
 signed bytes refuses with `submission.tx_already_submitted`.
 Authorization operations share `stellar_agent_network::clock::now_ms`. Clock failure reports
-`wallet.clock_error`. A witness bound to another envelope or intent reports
+`wallet.clock_error`. Every MPP command and tool, `profile reset-mpp-state`
+included, reads that clock once before its first effect. Every MPP check of the
+call uses that time; the MCP dispatch gate and the window store read their own.
+A witness bound to another envelope or intent reports
 `network.witness_unavailable` with `WitnessUnavailableReason::EnvelopeMismatch { part }`.
 The message contains "cross-check refused: the transaction's {part} does not
 match the observations the witness compares".
