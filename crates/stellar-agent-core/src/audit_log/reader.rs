@@ -1026,7 +1026,10 @@ fn scan_files_newest_first(log_path: &Path) -> Result<Vec<PathBuf>, AuditLogInte
             .map_err(AuditLogIntegrityError::Io)?;
         #[cfg(not(any(test, feature = "test-helpers")))]
         let entries = std::fs::read_dir(dir).map_err(AuditLogIntegrityError::Io)?;
-        collect_rotated_siblings_for_reader(entries.map(|entry| entry.map(|e| e.path())), stem)?
+        collect_rotated_siblings_for_reader(
+            entries.map(|entry| entry.map(|e| log_path.with_file_name(e.file_name()))),
+            stem,
+        )?
     } else {
         Vec::new()
     };

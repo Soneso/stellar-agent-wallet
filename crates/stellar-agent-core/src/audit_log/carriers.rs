@@ -207,13 +207,19 @@ fn entry_exists(path: &Path) -> io::Result<bool> {
 ///
 /// # Errors
 ///
-/// [`WriterError::Io`] when the directory cannot be read, or of kind
-/// `InvalidInput` when `log` has no file name or parent directory.
+/// [`WriterError::PathContract`] for a root or empty path. [`WriterError::Io`]
+/// if the directory cannot be read, or with kind `InvalidInput` if the stage
+/// prefix has no file name.
 pub(super) fn staged_files(log: &Path) -> Result<Vec<PathBuf>, WriterError> {
     let prefix_path = sidecar_path(log, ".outbox.g");
     let prefix = prefix_path
         .file_name()
-        .ok_or_else(|| invalid_log_path("a file name"))?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the audit log path has no file name",
+            )
+        })?
         .as_encoded_bytes();
     let parent = effective_parent(log)?;
     let mut files = Vec::new();
@@ -228,7 +234,7 @@ pub(super) fn staged_files(log: &Path) -> Result<Vec<PathBuf>, WriterError> {
         if generation.is_some_and(|generation| {
             generation_path(log, generation).file_name() == Some(name.as_os_str())
         }) {
-            files.push(entry.path());
+            files.push(log.with_file_name(&name));
         }
     }
     Ok(files)
@@ -251,7 +257,7 @@ pub(super) fn write_stage(log: &Path, generation: u64, bytes: &[u8]) -> Result<(
     file.write_all(bytes)?;
     file.sync_all()?;
     for stage in staged_files(log)? {
-        if stage.file_name() != staged.file_name() {
+        if stage != staged {
             std::fs::remove_file(stage)?;
         }
     }
@@ -289,15 +295,6 @@ pub(super) fn finish(
     std::fs::rename(generation_path(log, generation), &outbox)?;
     sync_parent_dir(log)?;
     Ok(())
-}
-
-/// The `InvalidInput` error for a log path the binding cannot place files
-/// beside.
-fn invalid_log_path(missing: &str) -> WriterError {
-    WriterError::Io(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        format!("the audit log path has no {missing}"),
-    ))
 }
 
 /// Test-only switch that makes the exclusive rename read as unsupported on

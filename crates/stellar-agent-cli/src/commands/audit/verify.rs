@@ -621,10 +621,8 @@ fn load_audit_hmac_key(
 fn check_parent_owner(path: &std::path::Path) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt as _;
 
-    let parent = match effective_parent(path) {
-        Ok(parent) => parent,
-        Err(_) => return Err("audit log path must not be a root or empty path".to_owned()),
-    };
+    let parent = effective_parent(path)
+        .map_err(|_| "audit log path must not be a root or empty path".to_owned())?;
 
     let meta = std::fs::metadata(parent)
         .map_err(|e| format!("audit.io_error: cannot read parent directory metadata: {e}"))?;

@@ -923,10 +923,9 @@ struct VerifySingleFileContext<'a> {
 ///
 /// # Errors
 ///
-/// Returns [`VerifyError::PathContract`] when `log_path.parent()` is `None`,
-/// which holds for a root or empty path; a bare filename has an empty parent
-/// (`Some("")`) and passes this check. Also returns [`VerifyError::PathContract`]
-/// when `log_path` has no UTF-8 file name. The wire code `audit.path_contract`
+/// Returns [`VerifyError::PathContract`] for a root, an empty path or a path
+/// without a UTF-8 file name. A bare filename resolves to the current directory.
+/// The wire code `audit.path_contract`
 /// separates structural path rejection from ambient filesystem failures in
 /// `audit.io_error`.
 pub(super) fn collect_file_chain(log_path: &Path) -> Result<Vec<PathBuf>, VerifyError> {
@@ -946,7 +945,7 @@ fn collect_nonempty_chain(log_path: &Path) -> Result<(Vec<PathBuf>, PathBuf, &st
     let rotated = if dir.exists() {
         let entries = fs::read_dir(dir)
             .map_err(VerifyError::Io)?
-            .map(|entry| entry.map(|e| e.path()));
+            .map(|entry| entry.map(|e| log_path.with_file_name(e.file_name())));
         collect_rotated_siblings_for_verify(entries, stem)?
     } else {
         Vec::new()

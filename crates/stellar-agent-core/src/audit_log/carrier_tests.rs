@@ -2918,145 +2918,157 @@ fn v2_owner_transports_preserve_the_evidence_root() {
     assert_eq!(writer.outbox_evidence().unwrap().unwrap(), evidence);
 }
 
-/// A bare log filename resolves against the current directory: opening,
-/// appending, reopening and sidecar creation work there; staged generations
-/// still refuse ordinary acquisition; a planted orphan sidecar keeps the
-/// partial-rotation refusal. The child process runs in its own temporary
-/// working directory so the parent process never changes its own cwd.
-#[cfg(unix)]
+fn run_bare_filename_worker(worker: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(format!("audit_log::writer::carrier_tests::{worker}"))
+        .env("BARE_FILENAME_TEST", "1")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{output:?}"
+    );
+}
+
 #[test]
 fn bare_filename_lifecycle_and_neighbors() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "audit_log::writer::carrier_tests::bare_filename_lifecycle_worker",
-        ])
-        .env("BARE_LIFECYCLE_TEST", "1")
-        .current_dir(dir.path())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap()
-        .wait_with_output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "bare lifecycle child failed: {output:?}"
-    );
+    run_bare_filename_worker("bare_filename_lifecycle_worker");
 }
 
-/// Child of [`bare_filename_lifecycle_and_neighbors`]. Runs only when the
-/// `BARE_LIFECYCLE_TEST` environment variable is set; otherwise returns at
-/// once.
-#[cfg(unix)]
 #[test]
 fn bare_filename_lifecycle_worker() {
-    if std::env::var("BARE_LIFECYCLE_TEST").is_err() {
-        return;
+    use crate::audit_log::{
+        reader::collect_files_newest_first,
+        verify::{PartialRotationState, VerifyError, verify_log},
     };
-    let path = std::path::PathBuf::from("default.jsonl");
 
-    // Opening, appending to and reopening a bare log works in the cwd.
-    {
-        let mut writer = crate::audit_log::writer::AuditWriter::open(path.clone(), None).unwrap();
-        writer.write_entry(row("one")).unwrap();
+    if std::env::var_os("BARE_FILENAME_TEST").is_none() {
+        return;
     }
-    {
-        let writer = crate::audit_log::writer::AuditWriter::open(path.clone(), None).unwrap();
-        drop(writer);
+    let path = PathBuf::from("lifecycle.jsonl");
+    let store = Arc::new(InMemoryTipAnchorStore::new());
+    let key = Some(&[0x42; 32]);
+    for id in ["one", "two"] {
+        let mut writer = AuditWriter::open(path.clone(), Some(access(&store))).unwrap();
+        writer.write_entry(row(id)).unwrap();
+    }
+    assert!(hmac_sidecar_path(&path).is_file());
+    assert!(lock_sidecar_path(&path).is_file());
+    assert!(verify_log(&path, key).unwrap().hmac_verified);
+
+    let log = Path::new("default.jsonl");
+    let archives = rotate_a_tagged_log_twice(log);
+    assert!(archives[0] > archives[1]);
+    fs::write("unrelated.jsonl", []).unwrap();
+    assert!(lock_sidecar_path(log).is_file());
+    let counts = [log, Path::new("./default.jsonl")].map(|path| {
+        let report = verify_log(path, key).unwrap();
+        let files = collect_files_newest_first(path).unwrap();
+        let mut expected = vec![path.to_path_buf()];
+        expected.extend(
+            archives
+                .iter()
+                .map(|archive| path.with_file_name(archive.file_name().unwrap())),
+        );
+        assert_eq!(files, expected);
+        assert!(
+            report
+                .per_file
+                .iter()
+                .rev()
+                .map(|file| &file.path)
+                .eq(&expected)
+        );
+        (report.entries_verified, report.files_walked)
+    });
+    assert_eq!(counts[0], counts[1]);
+    assert!(counts[0].0 > 0);
+    assert_eq!(counts[0].1, 3);
+
+    let staged = Path::new("staged.jsonl");
+    fs::write(carriers::generation_path(staged, 2), b"stage").unwrap();
+    let orphan = Path::new("orphan.jsonl");
+    let archive = sidecar_path(orphan, ".20260101T000000000");
+    let sidecar = hmac_sidecar_path(&archive);
+    fs::write(&sidecar, b"hmac-tag\n").unwrap();
+    for dir in [Path::new(""), Path::new(".")] {
+        assert!(matches!(
+            AuditWriter::open(dir.join(staged), None),
+            Err(WriterError::CarrierBindingIncomplete)
+        ));
+        assert!(matches!(
+            AuditWriter::open(dir.join(orphan), None),
+            Err(WriterError::IntegrityViolation(
+                VerifyError::PartialRotation {
+                    state: PartialRotationState::OrphanSidecar { sidecar_path, expected_log_path },
+                    ..
+                }
+            )) if sidecar_path == dir.join(&sidecar) && expected_log_path == dir.join(&archive)
+        ));
     }
 
-    // A planted orphan rotated sidecar keeps the partial-rotation refusal.
-    let ts = "20260101T000000000";
-    std::fs::write(format!("default.jsonl.{ts}.root_hmac"), b"hmac-tag\n").unwrap();
-    let err = crate::audit_log::writer::AuditWriter::open(path.clone(), None).unwrap_err();
-    assert!(
-        matches!(
-            err,
-            crate::audit_log::writer::WriterError::IntegrityViolation(_)
-        ),
-        "orphan sidecar must refuse open: {err:?}"
-    );
-    // Remove the orphan sidecar so the staged-generation check is not masked
-    // by the partial-rotation refusal.
-    std::fs::remove_file(format!("default.jsonl.{ts}.root_hmac")).unwrap();
-
-    // A staged generation refuses ordinary acquisition.
-    crate::audit_log::carriers::write_stage(&path, 2, b"stage-two").unwrap();
-    let err = crate::audit_log::writer::AuditWriter::open(path.clone(), None).unwrap_err();
-    assert!(
-        matches!(
-            err,
-            crate::audit_log::writer::WriterError::CarrierBindingIncomplete
-        ),
-        "staged generation must refuse ordinary open: {err:?}"
-    );
+    let entries = || {
+        fs::read_dir(".")
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = entries();
+    let no_parent = "audit log path must not be a root or empty path";
+    let no_name = "audit log path has no UTF-8 file name";
+    for (invalid, expected) in [
+        ("", no_parent),
+        ("/", no_parent),
+        (".", no_name),
+        ("..", no_name),
+    ] {
+        assert!(
+            matches!(
+                AuditWriter::open(invalid.into(), None),
+                Err(WriterError::PathContract { detail }) if detail == expected
+            ),
+            "{invalid:?}"
+        );
+        assert_eq!(entries(), before);
+    }
 }
 
-/// A staged generation written to a bare log is discovered from the cwd, only
-/// other stages are removed, and the `.outbox.gz` / `.outbox.g1.saved`
-/// neighbours are kept while the directory is synced. The child process runs
-/// in its own temporary working directory.
-#[cfg(unix)]
 #[test]
 fn bare_filename_stage_keeps_requested_generation() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "audit_log::writer::carrier_tests::bare_filename_stage_worker",
-        ])
-        .env("BARE_STAGE_TEST", "1")
-        .current_dir(dir.path())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap()
-        .wait_with_output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "bare stage child failed: {output:?}"
-    );
+    run_bare_filename_worker("bare_filename_stage_worker");
 }
 
-/// Child of [`bare_filename_stage_keeps_requested_generation`]. Runs only when
-/// the `BARE_STAGE_TEST` environment variable is set; otherwise returns at
-/// once.
-#[cfg(unix)]
 #[test]
 fn bare_filename_stage_worker() {
-    if std::env::var("BARE_STAGE_TEST").is_err() {
+    if std::env::var_os("BARE_FILENAME_TEST").is_none() {
         return;
-    };
-    let path = std::path::PathBuf::from("default.jsonl");
-
-    crate::audit_log::carriers::write_stage(&path, 2, b"stage-two").unwrap();
-    let stages = crate::audit_log::carriers::staged_files(&path).unwrap();
-    assert_eq!(stages.len(), 1);
+    }
+    let path = PathBuf::from("default.jsonl");
+    let first = carriers::generation_path(&path, 1);
+    let second = carriers::generation_path(&path, 2);
+    let archive = sidecar_path(&path, ".outbox.gz");
+    let saved = sidecar_path(&first, ".saved");
+    fs::write(&first, b"old").unwrap();
+    fs::write(&archive, b"archive").unwrap();
+    fs::write(&saved, b"saved").unwrap();
+    test_seam::record_syncs(&path);
+    carriers::write_stage(&path, 2, b"initial").unwrap();
+    carriers::write_stage(&path, 2, b"new").unwrap();
     assert_eq!(
-        stages[0].file_name().unwrap().to_string_lossy(),
-        "default.jsonl.outbox.g2"
+        carriers::staged_files(&path).unwrap(),
+        std::slice::from_ref(&second)
     );
-
-    // Neighbours are kept.
-    std::fs::write("default.jsonl.outbox.gz", b"archive").unwrap();
-    std::fs::write("default.jsonl.outbox.g1.saved", b"saved").unwrap();
-
-    crate::audit_log::carriers::write_stage(&path, 3, b"stage-three").unwrap();
-    let stages = crate::audit_log::carriers::staged_files(&path).unwrap();
-    assert_eq!(stages.len(), 1);
+    assert_eq!(fs::read(second).unwrap(), b"new");
+    assert!(!first.exists());
+    assert_eq!(fs::read(archive).unwrap(), b"archive");
+    assert_eq!(fs::read(saved).unwrap(), b"saved");
+    #[cfg(unix)]
     assert_eq!(
-        stages[0].file_name().unwrap().to_string_lossy(),
-        "default.jsonl.outbox.g3"
-    );
-    assert_eq!(
-        std::fs::read_to_string("default.jsonl.outbox.gz").unwrap(),
-        "archive"
-    );
-    assert_eq!(
-        std::fs::read_to_string("default.jsonl.outbox.g1.saved").unwrap(),
-        "saved"
+        test_seam::take_syncs(&path),
+        [test_seam::SyncStep::Directory; 2]
     );
 }
