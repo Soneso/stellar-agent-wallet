@@ -35,15 +35,12 @@ use stellar_agent_core::envelope::{Envelope, OutputFormat};
 ///
 /// Never panics.
 pub(crate) fn render_json<T: serde::Serialize>(envelope: &Envelope<T>) {
-    #[cfg(all(test, feature = "mainnet-write"))]
-    BEFORE_RENDER.with(|hook| {
-        if let Some(hook) = hook.borrow_mut().take() {
-            hook();
-        }
-    });
     #[cfg(test)]
-    if let Ok(json) = envelope.to_json_compact() {
-        RENDERED.with(|rendered| rendered.borrow_mut().push(json));
+    {
+        run_before_render();
+        if let Ok(json) = envelope.to_json_compact() {
+            RENDERED.with(|rendered| rendered.borrow_mut().push(json));
+        }
     }
     if let Err(e) = render_json_to(&mut std::io::stdout().lock(), envelope) {
         exit_on_output_failure(&e);
@@ -63,6 +60,34 @@ thread_local! {
 #[cfg(all(test, feature = "mainnet-write"))]
 pub(crate) fn before_render_for_test(hook: impl FnOnce() + 'static) {
     BEFORE_RENDER.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn run_before_render() {
+    #[cfg(feature = "mainnet-write")]
+    BEFORE_RENDER.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
+/// Commands with injected writers reach the same interruption point
+/// on their first write as commands that call `render_json`.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ResponseCapture(pub(crate) Vec<u8>);
+
+#[cfg(test)]
+impl Write for ResponseCapture {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        run_before_render();
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
 }
 
 /// Drains and returns the envelopes [`render_json`] printed on the calling

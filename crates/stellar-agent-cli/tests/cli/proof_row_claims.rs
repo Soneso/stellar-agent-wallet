@@ -27,14 +27,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 use serial_test::serial;
-use sha2::{Digest as _, Sha256};
 use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore, SubmissionReceipt};
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_mcp::server::{StellarTransactionStatusArgs, WalletServer};
 use stellar_agent_test_support::StellarAgentHomeGuard;
 use stellar_agent_test_support::keyring_mock::DefaultStoreGuard;
 use stellar_agent_test_support::signed_envelope::{
-    TESTNET_PASSPHRASE, get_network_result, send_transaction_hash_hex, transaction_hash_hex,
+    TESTNET_PASSPHRASE, envelope_hash, get_network_result, send_transaction_hash_hex,
+    transaction_hash_hex,
 };
 use stellar_agent_test_support::xdr_fixtures::{
     account_entry_xdr, account_ledger_key_xdr, data_ledger_key_xdr, trustline_ledger_key_xdr,
@@ -171,8 +171,10 @@ const OUTCOME_ROWS: &[Row] = &[
     Row::CliAccountsCreate,
 ];
 
-/// The rows of the pending `status.transaction_reconciles` cell.
+/// The rows of the `status.transaction_reconciles` cell.
 const RECONCILE_ROWS: &[Row] = &[
+    Row::McpPayCommit,
+    Row::CliPay,
     Row::McpCreateAccountCommit,
     Row::McpClaimCommit,
     Row::McpTrustlineCommit,
@@ -720,12 +722,6 @@ fn sent_envelope(requests: &[Value]) -> &str {
         .unwrap()
 }
 
-/// The hash that names an envelope in receipts and audit rows: SHA-256 over
-/// its base64 text.
-fn envelope_hash(envelope_xdr: &str) -> String {
-    stellar_agent_core::hex::encode(&Sha256::digest(envelope_xdr.as_bytes()))
-}
-
 /// The methods of `requests`, in order, each ledger read with the entries it
 /// asks for. Consecutive `getTransaction` polls count once, and so do
 /// consecutive `getLedgers` reads.
@@ -773,12 +769,16 @@ fn request_log(requests: &[Value]) -> Vec<String> {
     log
 }
 
-fn receipt(home: &RowHome, envelope_xdr: &str) -> SubmissionReceipt {
-    ReceiptStore::open_at(&home.home.path().join("receipts"), &home.name)
+fn receipt(home: &RowHome, tx_hash: &str, digest: &str) -> SubmissionReceipt {
+    let receipts = ReceiptStore::open_at(&home.home.path().join("receipts"), &home.name)
         .unwrap()
-        .get(&envelope_hash(envelope_xdr))
-        .unwrap()
-        .unwrap()
+        .all()
+        .unwrap();
+    assert_eq!(receipts.len(), 1);
+    let receipt = receipts.into_iter().next().unwrap();
+    assert_eq!(receipt.tx_hash, tx_hash);
+    assert_eq!(receipt.envelope_hash, digest);
+    receipt
 }
 
 /// Sends one classic row's call through the home's endpoint and returns its
@@ -1095,8 +1095,8 @@ async fn legacy_adapters_preserve_surface_contracts() {
         log.extend(request_log(&requests[split..]));
         assert_eq!(log, expected.requests, "{row:?}");
 
-        let receipt = receipt(&home, envelope_xdr);
-        assert_eq!(receipt.tx_hash, hash);
+        let digest = envelope_hash(envelope_xdr);
+        let receipt = receipt(&home, &hash, &digest);
         assert_eq!(receipt.source, signer().public());
         assert!(receipt.submitted);
         assert_eq!(home.value_rows(), ["value_action_pending"], "{row:?}");
@@ -1113,11 +1113,7 @@ async fn legacy_adapters_preserve_surface_contracts() {
             format!("{}...{}", &hash[..8], &hash[56..]),
             "{row:?}"
         );
-        assert_eq!(
-            audit["envelope_hash"],
-            envelope_hash(envelope_xdr),
-            "{row:?}"
-        );
+        assert_eq!(audit["envelope_hash"], digest, "{row:?}");
         assert_eq!(
             audit["nonce_id"],
             json!(prepared.as_ref().map(|(_, nonce)| &nonce[..8])),
@@ -1272,7 +1268,8 @@ fn seed_expired_hold(home: &RowHome, index: usize) -> (String, String) {
 /// hash, through the row's own surface, reports both; once the endpoint
 /// reports the transaction applied, the status records the success on the
 /// receipt and keeps the hold, which a reported success does not release.
-/// In a second home, a sent receipt and its hold whose time bound and window
+/// The payment wire guards already prove release. For each other row,
+/// in a second home, a sent receipt and its hold whose time bound and window
 /// have passed are seeded as the wire guard's released case seeds them, and
 /// the endpoint never finds the transaction. The status through the row's
 /// surface releases the hold: the record carries
@@ -1287,26 +1284,33 @@ async fn every_sent_row_reconciles_its_receipt_and_hold() {
         let rpc = ledger.serve().await;
         let home = RowHome::provision(&row.profile("reconcile"), &rpc.uri());
         let sent = send_classic(&home, row).await;
-        let (tx_hash, envelope_hash) = match timeout_hashes(row, &sent) {
+        let (tx_hash, digest) = match timeout_hashes(row, &sent) {
             Ok(hashes) => hashes,
             Err(failure) => {
                 failures.push(failure);
                 continue;
             }
         };
+        let requests = rpc_requests(&rpc).await;
+        let envelope = sent_envelope(&requests);
+        assert_eq!(tx_hash, transaction_hash_hex(envelope, TESTNET_PASSPHRASE));
+        assert_eq!(digest, envelope_hash(envelope));
         let sends = ledger.sends();
 
         let before = status_view(&home, row, &tx_hash).await;
-        if let Err(failure) = reconciled(&before, "pending", &envelope_hash) {
+        if let Err(failure) = reconciled(&before, "pending", &digest) {
             failures.push(format!("{} before the report: {failure}", row.id()));
         }
         ledger.confirm();
         let after = status_view(&home, row, &tx_hash).await;
-        if after["data"]["chain_status"] != "SUCCESS" {
+        if after["data"]["chain_status"] != "SUCCESS" || after["data"]["ledger"] != 1005 {
             failures.push(format!("{}: no applied report: {after}", row.id()));
         }
-        if let Err(failure) = reconciled(&after, "success", &envelope_hash) {
+        if let Err(failure) = reconciled(&after, "success", &digest) {
             failures.push(format!("{} after the report: {failure}", row.id()));
+        }
+        if let Err(failure) = recorded(&home, Outcome::Applied, envelope) {
+            failures.push(format!("{}: {failure}", row.id()));
         }
         if ledger.sends() != sends {
             failures.push(format!("{}: a status call sent", row.id()));
@@ -1314,6 +1318,9 @@ async fn every_sent_row_reconciles_its_receipt_and_hold() {
     }
 
     for (index, &row) in RECONCILE_ROWS.iter().enumerate() {
+        if matches!(row, Row::CliPay | Row::McpPayCommit) {
+            continue;
+        }
         let ledger = ClassicRows::new(Answer::Missing);
         let rpc = ledger.serve().await;
         let home = RowHome::provision(&row.profile("release"), &rpc.uri());
@@ -1461,15 +1468,15 @@ fn recorded(home: &RowHome, outcome: Outcome, sent: &str) -> Result<(), String> 
         Outcome::Paid | Outcome::Withheld => panic!("{outcome:?} sends no transaction"),
     };
     let hash = transaction_hash_hex(sent, TESTNET_PASSPHRASE);
-    let receipt = receipt(home, sent);
+    let digest = envelope_hash(sent);
+    let receipt = receipt(home, &hash, &digest);
     let _in_process = home.enter();
     let held = holds(&home.home, &home.name);
     let statuses = hold_statuses(&home.name);
     if receipt.status == status
         && receipt.ledger == ledger
         && receipt.submitted
-        && receipt.tx_hash == hash
-        && matches!(held.as_slice(), [hold] if hold.id == envelope_hash(sent)
+        && matches!(held.as_slice(), [hold] if hold.id == digest
             && hold.tx_hash == hash
             && hold.source == signer().public()
             && hold.sequence == 101)

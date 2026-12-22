@@ -1847,19 +1847,15 @@ tests = [
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_authority_tests::every_value_verb_refuses_without_the_signed_policy_or_enablement", builds = "feature-on" },
 ]
 
-# Cells: status.transaction_reconciles. The pay cells' status tests seed the
-# receipt and the native hold of a sent payment. The cell of the other rows
-# names proof_row_claims::every_sent_row_reconciles_its_receipt_and_hold. For
-# each row it shows that the status, through the row's own surface, reports
-# that row's sent receipt beside its hold and records a reported success
-# while keeping the hold. The release half seeds the same expired native
-# hold for every row and selects only the status surface, so it shows the
-# release on each surface, not the release of a row's own send.
+# Cells: status.transaction_reconciles. Each row sends and checks its own
+# receipt and hold through status before and after confirmation. The payment
+# wire guards and the other rows seed expired holds to check release.
 
 [[cell]]
 claim = "status.transaction_reconciles"
 rows = ["mcp.pay_commit"]
 tests = [
+  { package = "stellar-agent-cli", target = "test:cli", name = "proof_row_claims::every_sent_row_reconciles_its_receipt_and_hold" },
   { package = "stellar-agent-mcp", target = "test:mcp", name = "transaction_status_wire_guard::reconciliation_releases_the_hold" },
   { package = "stellar-agent-mcp", target = "test:mcp", name = "transaction_status_wire_guard::settled_receipt_and_open_reservation" },
 ]
@@ -1868,6 +1864,7 @@ tests = [
 claim = "status.transaction_reconciles"
 rows = ["cli.pay"]
 tests = [
+  { package = "stellar-agent-cli", target = "test:cli", name = "proof_row_claims::every_sent_row_reconciles_its_receipt_and_hold" },
   { package = "stellar-agent-cli", target = "test:cli", name = "tx_status_wire_guard::reconciliation_releases_the_hold" },
   { package = "stellar-agent-cli", target = "test:cli", name = "tx_status_wire_guard::settled_receipt_and_open_reservation" },
   { package = "stellar-agent-cli", target = "test:cli", name = "tx_receipt_clear_integration::tx_status_completes_owed_approval_consumption_once" },
@@ -1921,12 +1918,20 @@ tests = [
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::proof_row_status_tests::every_cli_row_reports_its_approval_without_consuming_it", builds = "feature-on" },
 ]
 
-# Cells: status.retry_returns_stored. Each test retries every kind its
-# surface admits under a retained business id.
+# Cells: status.retry_returns_stored. Classic rows also check recovery
+# after a lost CLI response or an interrupted MCP commit.
 
 [[cell]]
 claim = "status.retry_returns_stored"
-rows = ["mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit", "mcp.x402_create_payment", "mcp.x402_authenticated_payment"]
+rows = ["mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit"]
+tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::canonical_commit_tests::mcp_exposed_sending_crash_recovers_after_restart_without_second_signer", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::operation_replay_tests::retried_business_id_returns_the_stored_operation_for_every_kind", builds = "feature-on" },
+]
+
+[[cell]]
+claim = "status.retry_returns_stored"
+rows = ["mcp.x402_create_payment", "mcp.x402_authenticated_payment"]
 tests = [
   { package = "stellar-agent-mcp", target = "lib", name = "tools::operation_replay_tests::retried_business_id_returns_the_stored_operation_for_every_kind", builds = "feature-on" },
 ]
@@ -1935,6 +1940,7 @@ tests = [
 claim = "status.retry_returns_stored"
 rows = ["cli.claim", "cli.trustline", "cli.accounts_create"]
 tests = [
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::operation_replay_tests::payment_process_lost_response_replays_without_effects", builds = "feature-on" },
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::operation_replay_tests::every_value_verb_replays_its_business_id", builds = "feature-on" },
 ]
 
@@ -1942,6 +1948,8 @@ tests = [
 claim = "status.retry_returns_stored"
 rows = ["mcp.pay_commit"]
 tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::canonical_commit_tests::mcp_exposed_sending_crash_recovers_after_restart_without_second_signer", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::operation_replay_tests::retried_business_id_returns_the_stored_operation_for_every_kind", builds = "feature-on" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::common::tests::mainnet::payment_process_recovery_and_replay", builds = "feature-on" },
 ]
 
@@ -1949,6 +1957,7 @@ tests = [
 claim = "status.retry_returns_stored"
 rows = ["cli.pay"]
 tests = [
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::operation_replay_tests::every_value_verb_replays_its_business_id", builds = "feature-on" },
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::operation_replay_tests::payment_process_lost_response_replays_without_effects", builds = "feature-on" },
 ]
 
