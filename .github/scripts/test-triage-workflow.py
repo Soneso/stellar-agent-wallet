@@ -290,19 +290,23 @@ for event, pr in (("pull_request_target:closed", True), ("issues:closed", False)
     CASES.append(Case(f"reopened before the run: {event}", event=event, pr=pr,
                       labels=("bug", MAINTAINER, AUTHOR), want_labels=("bug", MAINTAINER, AUTHOR),
                       want_out=f"no change on #{NUMBER}: reopened\n"))
-for association in ("NONE", "MEMBER"):
-    for pr in (False, True):
-        CASES.append(Case(f"claim comment {association} pr={pr}", event="issue_comment:created",
-                          association=association, pr=pr, body="Please\nTAKE THIS one.\nThanks!",
-                          labels=(MAINTAINER, AUTHOR), want_labels=(MAINTAINER, AUTHOR),
-                          want_calls=[], want_out=f"no change on #{NUMBER}: claim comment\n"))
+CLAIM = "Please\nTAKE THIS one.\nThanks!"
+for pr, labels, edits in (
+    (False, (MAINTAINER, AUTHOR), [("remove", MAINTAINER)]),
+    (True, (MAINTAINER,), [("add", AUTHOR), ("remove", MAINTAINER)]),
+):
+    CASES.append(Case(f"claim comment NONE pr={pr}", event="issue_comment:created", pr=pr, body=CLAIM,
+                      labels=labels, want_labels=labels,
+                      want_calls=[], want_out=f"no change on #{NUMBER}: claim comment\n"))
+    CASES.append(change(f"claim comment MEMBER pr={pr}", "issue_comment:created", labels, (AUTHOR,), edits,
+                        pr=pr, association="MEMBER", body=CLAIM))
 CASES += [
     change("shell payload stays data", "issue_comment:created", (), (MAINTAINER,), [("add", MAINTAINER)],
            body='$(touch PWNED) `touch PWNED`; "\\\n${{ github.token }}',
            association='$(touch PWNED)'),
     change("empty comment body", "issue_comment:created", (), (MAINTAINER,), [("add", MAINTAINER)], body=""),
-    Case("claim text on another event", body="take this", event="pull_request_target:opened",
-         pr=True, association="MEMBER"),
+    change("claim text on another event", "pull_request_target:opened", ("bug", AUTHOR), ("bug", MAINTAINER),
+           [("add", MAINTAINER), ("remove", AUTHOR)], body="take this", pr=True),
     Case("label read fails", fail=(f"GET {ENDPOINT}",), want_rc=1, want_out="",
          want_error="::error::Cannot read labels."),
     Case("label read malformed", malformed=(f"GET {ENDPOINT}",), want_rc=1, want_out="",
@@ -710,7 +714,14 @@ def mutation_controls(root):
         ("rule 6 remove idempotence", TRIAGE_WORKFLOW, " && jq -e --arg label \"$remove\" 'index($label) != null' <<<\"$labels\" >/dev/null",
          "", 1, ["external pull request: labels already match", "maintainer issue comment with absent label"]),
         ("claim skip", TRIAGE_WORKFLOW, "            echo \"no change on #$NUMBER: claim comment\"\n            exit 0\n",
-         "            :\n", 1, ["claim comment NONE pr=False", "claim comment MEMBER pr=True"]),
+         "            :\n", 1, ["claim comment NONE pr=False", "claim comment NONE pr=True"]),
+        ("claim skip for maintainers", TRIAGE_WORKFLOW,
+         '          if [[ "$EVENT" == issue_comment:created && "$maintainer" == false ]] &&\n',
+         '          if [[ "$EVENT" == issue_comment:created ]] &&\n', 1,
+         ["claim comment MEMBER pr=False", "claim comment MEMBER pr=True"]),
+        ("claim skip on other events", TRIAGE_WORKFLOW,
+         '          if [[ "$EVENT" == issue_comment:created && "$maintainer" == false ]] &&\n',
+         '          if [[ "$maintainer" == false ]] &&\n', 1, ["claim text on another event"]),
         ("bot filter", TRIAGE_WORKFLOW, "      ((github.event.comment.user.type || github.event.pull_request.user.type\n"
          "      || github.event.issue.user.type) != 'Bot')",
          "      'true'", 1, [STRUCTURE]),
