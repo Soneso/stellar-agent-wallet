@@ -1266,7 +1266,8 @@ after the reset, which covers every charge whose record the reset could not
 keep. A challenge with a later expiry is a new one. A payee's five-minute
 challenge therefore prepares from about one minute after the reset. A
 keyring access error, a file read error, or a state path that is not a regular
-file refuses the reset before its audit row and changes nothing.
+file refuses the reset before its audit row and changes nothing. A host clock
+that cannot be read refuses with `wallet.clock_error` before the keyring opens.
 
 Reset requires a usable audit log and writes `mpp_state_reset` with the
 profile, discarded generation, carried generation, stale flag, and reason before

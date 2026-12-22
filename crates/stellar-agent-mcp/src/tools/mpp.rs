@@ -22,7 +22,8 @@ use stellar_agent_mpp::{
     MppErrorCode, ReceiptInput, StellarReconciliationRpc, StellarSponsoredRpc,
     authorization_status, commit_authorization, mpp_value_effects, parse_receipt,
     persist_prepared_authorization, prepare_sponsored, reconcile_transaction, select_and_validate,
-    service::accounting_error, verify_pending_approval,
+    service::{accounting_error, unix_secs_to_ms},
+    verify_pending_approval,
 };
 use stellar_agent_network::keyring::lazy_signer_from_keyring;
 use stellar_agent_nonce::Nonce;
@@ -32,7 +33,8 @@ use crate::{
     tools::{
         common::{
             DEFAULT_NONCE_TTL_MS, DispatchOutcome, business_error_result,
-            commit_envelope_and_verify_nonce, load_attestation_key, policy_denial_error_result,
+            commit_envelope_and_verify_nonce, ledger_err_result, load_attestation_key,
+            policy_denial_error_result,
         },
         value_audit::emit_value_audit_row_strict,
     },
@@ -106,9 +108,12 @@ impl WalletServer {
         if let Err(result) = self.mpp_preflight_profile(&args.profile) {
             return Ok(result);
         }
-        let now_ms = stellar_agent_core::timefmt::now_unix_ms()
-            .map_err(|_| rmcp::ErrorData::internal_error("clock unavailable", None))?;
-        let now_unix = unix_seconds(now_ms);
+        let now_ms = match stellar_agent_network::clock::now_ms() {
+            Ok(now) => now,
+            Err(error) => return Ok(ledger_err_result(&error)),
+        };
+        // `u64::MAX / 1_000` is below `i64::MAX`, so the conversion is exact.
+        let now_unix = (now_ms / 1_000).cast_signed();
         let selected = match select_and_validate(&args.challenge, now_unix) {
             Ok(selected) => selected,
             Err(error) => return Ok(mpp_error_result(&error)),
@@ -220,12 +225,13 @@ impl WalletServer {
             Ok(preview) => preview,
             Err(error) => return Ok(mpp_error_result(&error)),
         };
-        let challenge_expiry_ms = u64::try_from(preview.expires_at_unix)
-            .unwrap_or(0)
-            .saturating_mul(1_000);
-        let nonce_expiry = now_ms
-            .saturating_add(DEFAULT_NONCE_TTL_MS)
-            .min(challenge_expiry_ms);
+        let nonce_expiry = match (
+            now_ms.checked_add(DEFAULT_NONCE_TTL_MS),
+            unix_secs_to_ms(preview.expires_at_unix),
+        ) {
+            (Some(nonce_end), Ok(challenge_end)) => nonce_end.min(challenge_end),
+            _ => return Ok(mpp_state_error()),
+        };
         let nonce = match self.nonce_mint.mint(
             self.tool_catalogue.as_ref(),
             preview.authorization_id.as_bytes(),
@@ -273,9 +279,11 @@ impl WalletServer {
                 ));
             }
         };
-        let now_ms = stellar_agent_core::timefmt::now_unix_ms()
-            .map_err(|_| rmcp::ErrorData::internal_error("clock unavailable", None))?;
-        let now_unix = unix_seconds(now_ms);
+        let now_ms = match stellar_agent_network::clock::now_ms() {
+            Ok(now) => now,
+            Err(error) => return Ok(ledger_err_result(&error)),
+        };
+        let now_unix = (now_ms / 1_000).cast_signed();
         if let Err(error) = commit_envelope_and_verify_nonce(
             &self.nonce_mint,
             &self.replay_window,
@@ -530,6 +538,11 @@ impl WalletServer {
         if let Err(result) = self.mpp_testnet_only() {
             return Ok(result);
         }
+        let now_ms = match stellar_agent_network::clock::now_ms() {
+            Ok(now) => now,
+            Err(error) => return Ok(ledger_err_result(&error)),
+        };
+        let now_unix = (now_ms / 1_000).cast_signed();
         let receipt = match parse_receipt(&args.receipt) {
             Ok(receipt) => receipt,
             Err(error) => return Ok(mpp_error_result(&error)),
@@ -544,10 +557,7 @@ impl WalletServer {
             Ok(None) => return Ok(mpp_absent_state_lookup_error(&args.authorization_id)),
             Err(error) => return Ok(mpp_error_result(&error)),
         };
-        let now = stellar_agent_core::timefmt::now_unix_ms()
-            .map(unix_seconds)
-            .map_err(|_| rmcp::ErrorData::internal_error("clock unavailable", None))?;
-        let record = match state.record_receipt(&args.authorization_id, &receipt, now) {
+        let record = match state.record_receipt(&args.authorization_id, &receipt, now_unix) {
             Ok(record) => record,
             Err(error) => return Ok(mpp_error_result(&error)),
         };
@@ -595,6 +605,11 @@ impl WalletServer {
         if let Err(result) = self.mpp_testnet_only() {
             return Ok(result);
         }
+        let now_ms = match stellar_agent_network::clock::now_ms() {
+            Ok(now) => now,
+            Err(error) => return Ok(ledger_err_result(&error)),
+        };
+        let now_unix = (now_ms / 1_000).cast_signed();
         let profile_name = self.profile_name_for_approval();
         let state = match MppAuthorizationStore::open_for_read(
             &profile_name,
@@ -609,14 +624,11 @@ impl WalletServer {
             Ok(rpc) => rpc,
             Err(error) => return Ok(mpp_error_result(&error)),
         };
-        let now = stellar_agent_core::timefmt::now_unix_ms()
-            .map(unix_seconds)
-            .map_err(|_| rmcp::ErrorData::internal_error("clock unavailable", None))?;
         let result = match reconcile_transaction(
             &state,
             &args.authorization_id,
             &args.transaction_hash,
-            now,
+            now_unix,
             &rpc,
         )
         .await
@@ -658,6 +670,11 @@ impl WalletServer {
         if let Err(result) = self.mpp_testnet_only() {
             return Ok(result);
         }
+        let now_ms = match stellar_agent_network::clock::now_ms() {
+            Ok(now) => now,
+            Err(error) => return Ok(ledger_err_result(&error)),
+        };
+        let now_unix = (now_ms / 1_000).cast_signed();
         let profile_name = self.profile_name_for_approval();
         let state = match MppAuthorizationStore::open_for_read(
             &profile_name,
@@ -668,9 +685,6 @@ impl WalletServer {
             Ok(None) => return Ok(mpp_absent_state_lookup_error(&args.authorization_id)),
             Err(error) => return Ok(mpp_error_result(&error)),
         };
-        let now_unix = stellar_agent_core::timefmt::now_unix_ms()
-            .map(unix_seconds)
-            .map_err(|_| rmcp::ErrorData::internal_error("clock unavailable", None))?;
         match authorization_status(&state, &args.authorization_id, now_unix) {
             Ok(status) => Ok(success(status)),
             Err(error) => Ok(mpp_error_result(&error)),
@@ -777,11 +791,6 @@ fn mpp_signing_error() -> CallToolResult {
     mpp_error_result(&MppError::signing_failed())
 }
 
-/// Whole Unix seconds of a millisecond clock reading, saturating at `i64::MAX`.
-fn unix_seconds(ms: u64) -> i64 {
-    i64::try_from(ms / 1_000).unwrap_or(i64::MAX)
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -798,6 +807,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn muxed_contract_challenge_refuses_before_state() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("home");
@@ -853,6 +863,19 @@ mod tests {
             .build(),
         )
         .expect("server");
+        let clock = stellar_agent_network::clock::set_clock_error_for_test();
+        let result = server
+            .stellar_mpp_charge_prepare(Parameters(MppPrepareArgs {
+                profile: server.profile_name_for_approval(),
+                challenge: ordinary,
+            }))
+            .await
+            .expect("business error");
+        drop(clock);
+        assert_eq!(
+            crate::tools::common::assert_business_envelope(&result).0,
+            "wallet.clock_error"
+        );
         let result = server
             .stellar_mpp_charge_prepare(Parameters(MppPrepareArgs {
                 profile: server.profile_name_for_approval(),
@@ -971,6 +994,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn every_mpp_tool_refuses_mainnet_before_state_or_keyring_access() {
         #[allow(clippy::unwrap_used, reason = "fixture sandbox setup must succeed")]
@@ -1118,6 +1142,7 @@ mod tests {
     /// the two surfaces answer this case identically by construction.
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn every_id_lookup_reports_not_found_on_a_profile_with_no_mpp_state() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");
@@ -1194,6 +1219,7 @@ mod tests {
     /// see.
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn an_unknown_id_on_a_minted_empty_store_reports_not_found() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");
@@ -1266,6 +1292,7 @@ mod tests {
     /// under an existing store cannot be answered as "nothing was ever here".
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn a_state_file_without_its_key_still_refuses() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");

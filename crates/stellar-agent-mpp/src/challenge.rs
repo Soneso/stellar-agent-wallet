@@ -668,7 +668,10 @@ fn challenge_expiry(object: &Map<String, Value>, now_unix: i64) -> Result<i64, M
             "challenge expires more than six minutes ahead",
         ));
     }
-    if expiry.saturating_sub(now_unix) < MIN_CHALLENGE_LIFETIME_SECS {
+    let remaining = expiry
+        .checked_sub(now_unix)
+        .ok_or_else(MppError::state_unavailable)?;
+    if remaining < MIN_CHALLENGE_LIFETIME_SECS {
         return Err(MppError::new(
             MppErrorCode::ChallengeExpired,
             "challenge is expired or too close to expiry",
@@ -1145,6 +1148,16 @@ mod tests {
         assert!(
             select_and_validate(&mcp_input(vec![mcp_challenge(request())], None), i64::MAX)
                 .is_err()
+        );
+        let before_epoch = Value::String("1960-01-01T00:00:00Z".to_owned());
+        assert_eq!(
+            select_and_validate(
+                &challenge_with_expiry(before_epoch),
+                i64::MAX - MAX_CHALLENGE_LIFETIME_SECS
+            )
+            .expect_err("the remaining time is out of range")
+            .code(),
+            "mpp.state_unavailable"
         );
     }
 

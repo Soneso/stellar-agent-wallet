@@ -1,0 +1,2 @@
+- A refused MPP commit returns the reason of the refusal when saving that refusal also fails. It previously returned the storage error.
+- Every MPP commit that fails after it claims its authorization reports the withheld credential to the audit log once, also when the state store cannot be read or written. That case previously left no `mpp_authorization_withheld` row.

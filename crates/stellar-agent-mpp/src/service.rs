@@ -91,7 +91,8 @@ pub struct AuthorizedCharge<'a> {
 
 /// Non-secret context for a best-effort withheld-authorization audit event.
 pub struct WithheldCharge<'a> {
-    /// Durable record after the safest available terminal transition.
+    /// Durable record after the safest available terminal transition, or the
+    /// last record the commit held when that transition fails.
     pub record: &'a AuthorizationRecord,
     /// Closed, wallet-owned failure stage label.
     ///
@@ -195,8 +196,16 @@ pub fn persist_prepared_authorization(
     preview(&persisted)
 }
 
-fn unix_secs_to_ms(now_unix: i64) -> u64 {
-    u64::try_from(now_unix).unwrap_or(0).saturating_mul(1_000)
+/// Converts Unix seconds to milliseconds.
+///
+/// # Errors
+///
+/// Returns `mpp.state_unavailable` for a negative time or an overflow.
+pub fn unix_secs_to_ms(unix_secs: i64) -> Result<u64, MppError> {
+    u64::try_from(unix_secs)
+        .ok()
+        .and_then(|secs| secs.checked_mul(1_000))
+        .ok_or_else(MppError::state_unavailable)
 }
 
 fn insert_pending_approval(
@@ -220,8 +229,9 @@ fn insert_pending_approval(
         now_unix,
     )?;
     let approval_nonce = pending.approval_nonce.clone();
+    let created_at_unix_ms = pending.created_at_unix_ms;
     store
-        .insert(pending, unix_secs_to_ms(now_unix))
+        .insert(pending, created_at_unix_ms)
         .map_err(|_error| MppError::state_unavailable())?;
     Ok(approval_nonce)
 }
@@ -249,11 +259,8 @@ fn new_pending_approval(
     let chain_id =
         Caip2::from_passphrase(network_passphrase).ok_or_else(MppError::state_unavailable)?;
     let (transport, authority, target) = context_terms(prepared.selected().context());
-    let challenge_expiry = u64::try_from(prepared.selected().effective_expires_at())
-        .map_err(|_error| MppError::state_unavailable())?;
-    let now_ms = u64::try_from(now_unix)
-        .map_err(|_error| MppError::state_unavailable())?
-        .saturating_mul(1_000);
+    // The entry takes the expiry in seconds and compares it in milliseconds.
+    let challenge_expiry = unix_secs_to_ms(prepared.selected().effective_expires_at())? / 1_000;
     let mut entry = PendingApproval::new_mpp_charge_pending_at(
         *record.fingerprint(),
         *prepared.artifact_hash(),
@@ -270,7 +277,7 @@ fn new_pending_approval(
         prepared.simulated_fee_stroops(),
         process_uid.to_owned(),
         stellar_agent_core::approval::store::MPP_APPROVAL_MAX_TTL_MS,
-        now_ms,
+        unix_secs_to_ms(now_unix)?,
     )
     .map_err(|_error| MppError::state_unavailable())?;
     if let ApprovalKind::MppChargeSimulated {
@@ -394,12 +401,15 @@ pub fn accounting_error(
 ///
 /// `before_sign` must re-evaluate policy and durably record window usage for
 /// the supplied exact `ValueEffects`. `before_delivery` is the mandatory audit
-/// gate; its failure withholds the already-built credential.
+/// gate; its failure withholds the already-built credential. `on_withheld`
+/// runs exactly once for every failure after the claim.
 ///
 /// # Errors
 ///
 /// Fails closed on missing/invalid approval, replay, policy/accounting gate,
-/// signing/re-simulation, state persistence, or delivery-audit failure.
+/// signing/re-simulation, state persistence, or delivery-audit failure. The
+/// error is the one that stopped the commit: a transition that fails while
+/// that outcome is saved is logged and does not replace it.
 #[allow(
     clippy::too_many_arguments,
     reason = "security gates are explicit injected boundaries"
@@ -427,7 +437,7 @@ where
     BeforeDelivery: FnOnce(&AuthorizedCharge<'_>) -> Result<(), MppError>,
     OnWithheld: FnMut(&WithheldCharge<'_>),
 {
-    let _ready = verify_pending_approval(
+    let ready = verify_pending_approval(
         state_store,
         approval_store,
         approval_key,
@@ -436,37 +446,33 @@ where
         now_unix,
     )?;
 
+    let prepared = ready.prepared_charge()?;
+    let payer = prepared.payer().to_owned();
     let mut record = state_store.claim_ready(authorization_id, now_unix)?;
-    let prepared = record.prepared_charge()?;
     let effects = crate::mpp_value_effects(prepared.selected());
     if let Err(error) = before_sign(&record, &prepared, &effects) {
         return match error {
             BeforeSignError::PolicyRefused(error) => {
-                let refused = match state_store.mark_refused(authorization_id, now_unix) {
-                    Ok(refused) => refused,
-                    Err(persistence_error) => {
-                        on_withheld(&WithheldCharge {
-                            record: &record,
-                            failure_stage: "policy_refusal_persist_failed",
-                            key_access_began: false,
-                            policy_budget_consumed: false,
-                        });
-                        return Err(persistence_error);
-                    }
+                let refused = state_store.mark_refused(authorization_id, now_unix);
+                let failure_stage = if refused.is_ok() {
+                    "policy_refusal"
+                } else {
+                    "policy_refusal_persist_failed"
                 };
-                on_withheld(&WithheldCharge {
-                    record: &refused,
-                    failure_stage: "policy_refusal",
-                    key_access_began: false,
-                    policy_budget_consumed: false,
-                });
+                notify_withheld(
+                    &record,
+                    refused,
+                    failure_stage,
+                    false,
+                    false,
+                    &mut on_withheld,
+                );
                 Err(error)
             }
             BeforeSignError::Accounting(error) => {
                 notify_withheld(
-                    state_store,
-                    authorization_id,
-                    now_unix,
+                    &record,
+                    state_store.mark_indeterminate(authorization_id, now_unix),
                     "policy_accounting",
                     false,
                     true,
@@ -476,18 +482,20 @@ where
             }
         };
     }
-    if let Err(error) = state_store.mark_policy_accounted(authorization_id) {
-        notify_withheld(
-            state_store,
-            authorization_id,
-            now_unix,
-            "policy_state",
-            false,
-            true,
-            &mut on_withheld,
-        );
-        return Err(error);
-    }
+    record = match state_store.mark_policy_accounted(authorization_id) {
+        Ok(record) => record,
+        Err(error) => {
+            notify_withheld(
+                &record,
+                state_store.mark_indeterminate(authorization_id, now_unix),
+                "policy_state",
+                false,
+                true,
+                &mut on_withheld,
+            );
+            return Err(error);
+        }
+    };
 
     // The withheld row names the side of the signed re-simulation send the
     // error came from. `pre_signing` is before the sign call, `signing` from
@@ -504,9 +512,8 @@ where
         Ok(credential) => credential,
         Err((error, stage)) => {
             notify_withheld(
-                state_store,
-                authorization_id,
-                now_unix,
+                &record,
+                state_store.mark_indeterminate(authorization_id, now_unix),
                 stage.label(),
                 stage.key_access_began(),
                 true,
@@ -519,9 +526,8 @@ where
         Ok(bytes) => bytes,
         Err(_error) => {
             notify_withheld(
-                state_store,
-                authorization_id,
-                now_unix,
+                &record,
+                state_store.mark_indeterminate(authorization_id, now_unix),
                 "credential_encoding",
                 true,
                 true,
@@ -536,9 +542,8 @@ where
         Ok(record) => record,
         Err(error) => {
             notify_withheld(
-                state_store,
-                authorization_id,
-                now_unix,
+                &record,
+                state_store.mark_indeterminate(authorization_id, now_unix),
                 "delivery_state",
                 true,
                 true,
@@ -550,39 +555,38 @@ where
 
     if let Err(error) = before_delivery(&AuthorizedCharge {
         record: &record,
-        payer: record.prepared_charge()?.payer(),
+        payer: &payer,
         value_effects: &effects,
     }) {
-        let _ = state_store.mark_authorized_withheld(authorization_id, now_unix);
-        if let Ok(withheld) = state_store.load(authorization_id) {
-            on_withheld(&WithheldCharge {
-                record: &withheld,
-                failure_stage: "authorization_audit",
-                key_access_began: true,
-                policy_budget_consumed: true,
-            });
-        }
+        notify_withheld(
+            &record,
+            state_store.mark_authorized_withheld(authorization_id, now_unix),
+            "authorization_audit",
+            true,
+            true,
+            &mut on_withheld,
+        );
         return Err(error);
     }
     if let Err(error) = state_store.mark_authorized(authorization_id, now_unix) {
-        let _ = state_store.mark_authorized_withheld(authorization_id, now_unix);
-        if let Ok(withheld) = state_store.load(authorization_id) {
-            on_withheld(&WithheldCharge {
-                record: &withheld,
-                failure_stage: "final_state",
-                key_access_began: true,
-                policy_budget_consumed: true,
-            });
-        }
+        notify_withheld(
+            &record,
+            state_store.mark_authorized_withheld(authorization_id, now_unix),
+            "final_state",
+            true,
+            true,
+            &mut on_withheld,
+        );
         return Err(error);
     }
     Ok(credential)
 }
 
+/// Reports a withheld charge once, with the record its terminal `transition`
+/// returned. A failed transition is logged, and `held` is reported instead.
 fn notify_withheld<OnWithheld>(
-    state_store: &MppAuthorizationStore,
-    authorization_id: &str,
-    now_unix: i64,
+    held: &AuthorizationRecord,
+    transition: Result<AuthorizationRecord, MppError>,
     failure_stage: &'static str,
     key_access_began: bool,
     policy_budget_consumed: bool,
@@ -590,15 +594,21 @@ fn notify_withheld<OnWithheld>(
 ) where
     OnWithheld: FnMut(&WithheldCharge<'_>),
 {
-    let _ = state_store.mark_indeterminate(authorization_id, now_unix);
-    if let Ok(record) = state_store.load(authorization_id) {
-        on_withheld(&WithheldCharge {
-            record: &record,
-            failure_stage,
-            key_access_began,
-            policy_budget_consumed,
-        });
-    }
+    let saved = transition
+        .inspect_err(|error| {
+            tracing::warn!(
+                failure_stage,
+                code = error.code(),
+                "mpp: the state of a withheld authorization was not saved"
+            );
+        })
+        .ok();
+    on_withheld(&WithheldCharge {
+        record: saved.as_ref().unwrap_or(held),
+        failure_stage,
+        key_access_began,
+        policy_budget_consumed,
+    });
 }
 
 /// Verifies a required dedicated approval and moves the authorization to
@@ -630,7 +640,7 @@ pub fn verify_pending_approval(
     let key = approval_key.ok_or_else(MppError::approval_invalid)?;
     let prepared = record.prepared_charge()?;
     require_displayed_context(approvals, nonce, &prepared)?;
-    let now_ms = unix_secs_to_ms(now_unix);
+    let now_ms = unix_secs_to_ms(now_unix)?;
     if !approvals.verify_mpp_charge_attestation(
         key,
         binding,
@@ -892,6 +902,16 @@ mod tests {
                 )
                 .expect_err("pending verification must refuse another profile");
                 assert_eq!(error.code(), "mpp.approval_invalid");
+                let error = verify_pending_approval(
+                    &state,
+                    Some(&approvals),
+                    Some(&key),
+                    &binding,
+                    &preview.authorization_id,
+                    i64::MAX,
+                )
+                .expect_err("a time past the millisecond range must refuse");
+                assert_eq!(error.code(), "mpp.state_unavailable");
                 let verified = verify_pending_approval(
                     &state,
                     Some(&approvals),
@@ -1536,75 +1556,108 @@ mod tests {
     #[serial_test::serial]
     async fn policy_refusal_persistence_failure_still_emits_one_withheld_row() {
         stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
-        let directory = TempDir::new().expect("tempdir");
-        let state = store(&directory);
-        let (prepared, signer, rpc) = prepared_fixture(NOW).await;
-        let preview = persist_prepared_authorization(
-            "refusal-persistence",
-            TESTNET_PASSPHRASE,
-            &prepared,
-            ApprovalDisposition::Allow,
-            "424242",
-            NOW,
-            &state,
-            None,
-        )
-        .expect("persist");
-        let mut held_lock = None;
-        let mut rows = Vec::new();
-        let mut delivered = false;
-        let error = commit_authorization(
-            &state,
-            None,
-            None,
-            &stellar_agent_core::approval::AttestationBinding::new("default", "stellar:testnet"),
-            &preview.authorization_id,
-            NOW + 1,
-            TESTNET_PASSPHRASE,
-            &signer,
-            &rpc,
-            |_record, _prepared, _effects| {
+        for (stage, code, signed) in [
+            (
+                "policy_refusal_persist_failed",
+                "mpp.approval_invalid",
+                false,
+            ),
+            ("policy_accounting", "mpp.signing_failed", false),
+            ("authorization_audit", "mpp.signing_failed", true),
+            ("final_state", "mpp.state_unavailable", true),
+        ] {
+            let directory = TempDir::new().expect("tempdir");
+            let state = store(&directory);
+            let (prepared, signer, rpc) = prepared_fixture(NOW).await;
+            let preview = persist_prepared_authorization(
+                "refusal-persistence",
+                TESTNET_PASSPHRASE,
+                &prepared,
+                ApprovalDisposition::Allow,
+                "424242",
+                NOW,
+                &state,
+                None,
+            )
+            .expect("persist");
+            let held_lock = std::cell::RefCell::new(None);
+            let hold_lock = || {
                 let lock = std::fs::OpenOptions::new()
                     .write(true)
                     .open(directory.path().join("mpp.state.lock"))
                     .expect("existing state lock");
-                lock.try_lock()
-                    .expect("hold lock during refusal persistence");
-                held_lock = Some(lock);
-                Err(BeforeSignError::PolicyRefused(MppError::approval_invalid()))
-            },
-            |_authorized| {
-                delivered = true;
-                Ok(())
-            },
-            |withheld| {
-                assert_eq!(withheld.record.authorization_id(), preview.authorization_id);
-                let row = stellar_agent_core::audit_log::AuditEntry::new_mpp_authorization_withheld(
-                    "id",
-                    "fingerprint",
-                    withheld.failure_stage,
-                    withheld.key_access_began,
-                    withheld.policy_budget_consumed,
-                    "request",
-                );
-                rows.push(serde_json::to_value(row).expect("audit row"));
-            },
-        )
-        .await
-        .expect_err("persistence must refuse");
-        assert_eq!(error.code(), "mpp.state_unavailable");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["kind"], "mpp_authorization_withheld");
-        assert_eq!(rows[0]["failure_stage"], "policy_refusal_persist_failed");
-        assert_eq!(rows[0]["policy_budget_consumed"], false);
-        assert_eq!(rows[0]["key_access_began"], false);
-        assert!(!delivered);
-        assert_eq!(rpc.call_count(), 1, "only preparation can use RPC");
-        drop(held_lock);
-        let record = state.load(&preview.authorization_id).expect("record");
-        assert_eq!(record.status(), AuthorizationStatus::Authorizing);
-        assert!(!record.policy_accounted());
-        assert!(!record.credential_constructed());
+                lock.try_lock().expect("hold lock during persistence");
+                *held_lock.borrow_mut() = Some(lock);
+            };
+            let mut rows = Vec::new();
+            let (logs, capture) = stellar_agent_test_support::log_capture::WarningCapture::capture(
+                Some("stellar_agent_mpp"),
+            );
+            let error = commit_authorization(
+                &state,
+                None,
+                None,
+                &stellar_agent_core::approval::AttestationBinding::new(
+                    "default",
+                    "stellar:testnet",
+                ),
+                &preview.authorization_id,
+                NOW + 1,
+                TESTNET_PASSPHRASE,
+                &signer,
+                &rpc,
+                |_record, _prepared, _effects| {
+                    let error = match stage {
+                        "policy_refusal_persist_failed" => {
+                            BeforeSignError::PolicyRefused(MppError::approval_invalid())
+                        }
+                        "policy_accounting" => {
+                            BeforeSignError::Accounting(MppError::signing_failed())
+                        }
+                        _ => return Ok(()),
+                    };
+                    hold_lock();
+                    Err(error)
+                },
+                |_authorized| {
+                    hold_lock();
+                    if stage == "final_state" {
+                        Ok(())
+                    } else {
+                        Err(MppError::signing_failed())
+                    }
+                },
+                |withheld| {
+                    assert_eq!(withheld.record.authorization_id(), preview.authorization_id);
+                    rows.push((
+                        withheld.failure_stage,
+                        withheld.key_access_began,
+                        withheld.policy_budget_consumed,
+                    ));
+                },
+            )
+            .await
+            .expect_err("the commit must fail");
+            drop(capture);
+            assert_eq!(error.code(), code, "{stage}: the first error is returned");
+            let budget_consumed = stage != "policy_refusal_persist_failed";
+            assert_eq!(rows, vec![(stage, signed, budget_consumed)]);
+            let logged = logs.seen();
+            assert_eq!(logged.len(), 1, "{stage}: {logged:?}");
+            assert_eq!(logged[0]["failure_stage"], format!("{stage:?}"));
+            assert_eq!(logged[0]["code"], "\"mpp.state_unavailable\"");
+            assert_eq!(rpc.call_count(), if signed { 2 } else { 1 }, "{stage}");
+            drop(held_lock);
+            let record = state.load(&preview.authorization_id).expect("record");
+            let claimed = if signed {
+                AuthorizationStatus::DeliveryPending
+            } else {
+                AuthorizationStatus::Authorizing
+            };
+            assert_eq!(record.status(), claimed, "{stage}");
+            assert_eq!(record.policy_accounted(), signed, "{stage}");
+            assert_eq!(record.credential_constructed(), signed, "{stage}");
+        }
     }
 
     /// A signer whose public key is the payer's and whose every signing call

@@ -53,6 +53,13 @@ pub(super) fn run(args: &ResetMppStateArgs) -> i32 {
             return 1;
         }
     };
+    let now_ms = match stellar_agent_network::clock::now_ms() {
+        Ok(now) => now,
+        Err(error) => {
+            render::render_json(&Envelope::err(&error));
+            return 1;
+        }
+    };
     if let Err(error) = stellar_agent_network::keyring::init_platform_keyring_store() {
         render::render_json(&Envelope::err(&error));
         return 1;
@@ -62,7 +69,7 @@ pub(super) fn run(args: &ResetMppStateArgs) -> i32 {
         &profile,
         stellar_agent_core::audit_log::BindingCheck::Enforce,
         &args.reason,
-        crate::commands::mpp::now_unix(),
+        (now_ms / 1_000).cast_signed(),
     ) {
         Ok(outcome) => {
             render::render_json(&Envelope::ok(serde_json::json!({
@@ -92,4 +99,49 @@ fn stale_carry_warning(outcome: &MppStateReset) -> Option<String> {
         "carried MPP snapshot generation {} is older than committed generation {}; records written after it are lost",
         stale.carried_generation, stale.committed_generation
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::expect_used,
+        reason = "test fixtures use expect for concise setup"
+    )]
+
+    use super::*;
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn reset_writes_nothing_when_the_clock_cannot_be_read() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("home");
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        stellar_agent_test_support::keyring_mock::install().expect("mock keyring");
+        let name = "reset-clock";
+        let profile = crate::commands::mpp::tests::stage_profile(
+            name,
+            "account",
+            home.path(),
+            "http://127.0.0.1:1",
+        );
+        stellar_agent_core::profile::loader::save(name, &profile).expect("save profile");
+        let args = ResetMppStateArgs {
+            name: Some(name.to_owned()),
+            profile: None,
+            reason: "recovery".to_owned(),
+            acknowledge: true,
+        };
+        render::take_rendered_for_test();
+        let clock = stellar_agent_network::clock::set_clock_error_for_test();
+        assert_eq!(run(&args), 1);
+        assert_eq!(
+            render::take_rendered_for_test()[0]["error"]["code"],
+            "wallet.clock_error"
+        );
+        assert!(!profile.audit_log_path.exists());
+        assert!(!home.path().join("mpp").exists());
+        drop(clock);
+        assert_eq!(run(&args), 0, "only the clock stopped the command");
+        assert!(profile.audit_log_path.exists());
+    }
 }

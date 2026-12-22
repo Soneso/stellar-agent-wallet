@@ -885,6 +885,11 @@ async fn reset_discards_a_file_that_does_not_authenticate() {
     let mut tampered = fx.snapshot.clone();
     tampered[HMAC_TAG_BYTES] ^= 1;
     fs::write(&fx.path, tampered).expect("tamper");
+    let refused = fx
+        .reset_on_clock(i64::MAX)
+        .expect_err("the replay horizon is out of range");
+    assert_eq!(refused.code(), "mpp.state_unavailable");
+    assert!(fx.rows("mpp_state_reset").is_empty());
     let outcome = fx.reset().expect("reset");
     assert_eq!(outcome.discarded_generation, Some(1));
     assert_eq!(outcome.carried_records, 0);

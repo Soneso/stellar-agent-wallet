@@ -1,0 +1,4 @@
+- MPP commands and tools, and `profile reset-mpp-state`, refuse with `wallet.clock_error` before they open any state when the host clock cannot be read. They previously continued with a made-up time, or answered `mpp.state_unavailable` or an internal error.
+- An MPP command or tool reads the clock once, and every MPP check of that call uses the same time.
+- MPP refuses a time or a ledger number outside its range. It previously replaced one with zero or the largest value, so an endpoint that reported a ledger near the end of the range got a signed authorization with no practical expiry.
+- A system clock that steps back between two steps of an MPP charge no longer leaves an MPP state that cannot be opened.
