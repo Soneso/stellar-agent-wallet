@@ -49,7 +49,7 @@ use crate::submit::{
     DeclaredSubInvocations, MulticallCheck, ResolvedFeePerOp, SubmitInvokeArgs, refuse_mainnet_sa,
     submit_signed_invoke,
 };
-use crate::verifiers::{atomic_write_0600, create_dir_0700};
+use crate::verifiers::save_merged_toml_section;
 
 // ── WASM provenance constants ─────────────────────────────────────────────────
 
@@ -744,48 +744,20 @@ impl MulticallRegistry {
 
     /// Persists the registry to disk atomically.
     ///
-    /// Writes to a sibling temp file in the same directory, then renames into
-    /// place (intra-filesystem rename is atomic on POSIX). The parent directory
-    /// is created with mode `0700`; the file is written with mode `0600` on POSIX.
-    ///
-    /// The file format merges with any existing `[multicall.*]` sections; existing
-    /// non-multicall sections (e.g. `[networks.*]` from `VerifierRegistry`) are
-    /// preserved when the TOML file is round-tripped.
+    /// Replaces only `[multicall]` with the same preservation and permission
+    /// guarantees as [`VerifierRegistry::persist`](crate::verifiers::VerifierRegistry::persist).
     ///
     /// # Errors
     ///
-    /// - `SaError::NetworksTomlIo`: any I/O failure.
+    /// Returns [`SaError::NetworksTomlParse`] for invalid UTF-8 or TOML and
+    /// [`SaError::NetworksTomlIo`] for read, serialization or write failures.
     pub fn save(&self) -> Result<(), SaError> {
-        let path = &self.config_path;
-
-        // Ensure parent directory exists with restricted permissions.
-        let parent = path.parent().ok_or_else(|| SaError::NetworksTomlIo {
-            source: std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "registry path has no parent directory",
-            ),
-        })?;
-
-        create_dir_0700(parent).map_err(|e| SaError::NetworksTomlIo { source: e })?;
-
-        // Build the multicall section of the TOML file.
-        let mut multicall_map = std::collections::HashMap::new();
+        let mut multicall_map = std::collections::BTreeMap::new();
         for entry in &self.entries {
             let safename = network_safename_from_passphrase(&entry.network_passphrase);
             multicall_map.insert(safename, RawMulticallEntry::from(entry));
         }
-        let file = MulticallRegistryFile {
-            multicall: multicall_map,
-        };
-
-        let toml_str = toml::to_string_pretty(&file).map_err(|e| SaError::NetworksTomlIo {
-            source: std::io::Error::other(e.to_string()),
-        })?;
-
-        atomic_write_0600(parent, path, toml_str.as_bytes())
-            .map_err(|e| SaError::NetworksTomlIo { source: e })?;
-
-        Ok(())
+        save_merged_toml_section(&self.config_path, "multicall", &multicall_map)
     }
 
     /// Returns the config path this registry was loaded from (or will save to).
@@ -5536,5 +5508,58 @@ wasm_sha256 = "{drifted_sha}"
             deny_reason_wire_code(&DenyReason::AssetNotAllowlisted),
             "asset_not_allowlisted"
         );
+    }
+
+    /// `MulticallRegistry::save` keeps the `[networks.*]` tables written by
+    /// `VerifierRegistry` when it writes its own `[multicall.*]` table to the
+    /// same `networks.toml`.
+    #[test]
+    fn save_keeps_verifier_tables() {
+        use crate::ed25519_verifier::ED25519_VERIFIER_WASM_SHA256;
+        use crate::verifiers::{
+            VerifierRegistry,
+            tests::{append_foreign_table, assert_saved_layout},
+        };
+        use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
+        use stellar_agent_test_support::verifier_registry::fresh_verifier_registry_tempdir;
+
+        let (_dir, path) = fresh_verifier_registry_tempdir("save_keeps_verifier_tables");
+        let passphrase = TESTNET_PASSPHRASE;
+        let address = ROUTER_UNDER_TEST;
+
+        let mut verifier_reg = VerifierRegistry::open_at(path.clone()).expect("open");
+        verifier_reg
+            .record_ed25519_verifier(
+                passphrase,
+                address.to_owned(),
+                ED25519_VERIFIER_WASM_SHA256.to_owned(),
+            )
+            .expect("record");
+        verifier_reg.persist().expect("persist");
+
+        let mut reg = MulticallRegistry::load(&path).expect("load");
+        reg.register(MulticallRegistryEntry {
+            network_passphrase: passphrase.to_owned(),
+            address: address.to_owned(),
+            wasm_sha256: MULTICALL_WASM_SHA256.to_owned(),
+        })
+        .expect("register");
+        let before = append_foreign_table(&path);
+        reg.save().expect("save");
+
+        let safename = network_safename_from_passphrase(passphrase);
+        assert_saved_layout(&path, &before, &format!("[multicall.{safename}]"));
+        let verifier_reg2 = VerifierRegistry::open_at(path.clone()).expect("re-open");
+        let entry = verifier_reg2
+            .ed25519_verifier_for(passphrase)
+            .expect("verifier table must survive multicall save");
+        assert_eq!(entry.address, address);
+        assert_eq!(entry.wasm_sha256, ED25519_VERIFIER_WASM_SHA256);
+
+        let reg2 = MulticallRegistry::load(&path).expect("re-load");
+        assert_eq!(reg2.entries.len(), 1);
+        assert_eq!(reg2.entries[0].network_passphrase, passphrase);
+        assert_eq!(reg2.entries[0].address, address);
+        assert_eq!(reg2.entries[0].wasm_sha256, MULTICALL_WASM_SHA256);
     }
 }
