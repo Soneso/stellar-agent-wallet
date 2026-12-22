@@ -15,8 +15,7 @@ decisions without creating pending approval. The CLI returns
 `policy.approval_required`; the MCP policy gate returns
 `policy.approval_required_unsupported`.
 Channel-pool initialization is CLI-only operator setup and bypasses wallet
-policy. It retains the halt check, the protected-testnet write latch, and the
-mainnet refusal. See
+policy. See
 [signing coverage](cli-reference.md#signing-and-approval-coverage).
 
 ## Conventions
@@ -86,8 +85,8 @@ values.
 
 Shared guardrails: no raw-vector or opaque-calldata signing; a venue/WASM pin is
 verified before any signing. Predicted post-op figures are display-only and
-never gate signing. `pool init` refuses a mainnet profile as step 2 does. The
-DeFindex vault WASM hash is identical on testnet and mainnet; Soroswap resolves
+never gate signing. `pool init` refuses mainnet and protected testnet before
+taking the lock. The DeFindex vault WASM hash is identical on testnet and mainnet; Soroswap resolves
 different pinned addresses per network. The MCP DeFi tools refuse a mainnet profile at
 entry with `network.mainnet_write_forbidden`, before the policy gate and any RPC
 request.
@@ -275,8 +274,11 @@ no cap. The result has no `cross_check` field.
 channel must sign the sandwich envelope, and `N+1` signatures must fit the
 20-signature cap. A size outside the range is rejected before any network call.
 
-`pool init` keeps an advisory lock file `profiles/<name>.pool-init.lock`. A
-second run while the lock is held refuses with `submission.record_unavailable`.
+After checking size, `pool init` refuses halted profiles, mainnet and protected
+testnet before taking the advisory lock at `profiles/<name>.pool-init.lock`.
+If the lock is busy, an otherwise eligible run returns `submission.record_unavailable`.
+The command reloads and checks the profile under the lock in case it changed.
+The lock file stays on disk.
 
 Size and existing-pool refusals use `internal.unexpected_state`, with the pool
 reason (such as `pool.size_out_of_range:` or `pool.already_initialised:`) in

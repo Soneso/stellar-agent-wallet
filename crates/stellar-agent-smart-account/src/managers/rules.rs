@@ -786,7 +786,8 @@ impl ContextRuleManager {
     }
 
     /// Runs the local checks that precede audit-row context in rule mutations
-    /// ([`Self::install_rule`], [`Self::add_policy`], [`Self::remove_policy`]):
+    /// ([`Self::install_rule`], [`Self::delete_rule`], [`Self::add_policy`],
+    /// [`Self::remove_policy`]):
     /// mainnet refusal, smart-account strkey encoding, and `auth_rule_ids`
     /// count bounds.
     fn preflight_mutation_header(
@@ -1368,8 +1369,8 @@ impl ContextRuleManager {
     /// surfaces only success/failure here.
     ///
     /// Audit emission: the metadata-update operation produces a `SaRawInvocation`
-    /// row with `wire_code = "sa.ok"` on success. Failure paths emit a single
-    /// `SaRawInvocation` with the typed-error wire code per [`Self::install_rule`].
+    /// row with `wire_code = "sa.ok"` on success. A mainnet refusal emits no row.
+    /// Other failures emit one `SaRawInvocation` with the error code.
     ///
     /// # Errors
     ///
@@ -1388,6 +1389,7 @@ impl ContextRuleManager {
         audit_writer: Option<&mut AuditWriter>,
         request_id: String,
     ) -> Result<(), SaError> {
+        refuse_mainnet_sa(&self.network_passphrase, &self.primary_rpc_url)?;
         let new_name_audit = name.clone();
         let outcome = self
             .update_name_inner(
@@ -1466,6 +1468,8 @@ impl ContextRuleManager {
     /// The check uses `latestLedger` from the existing
     /// `simulate_transaction` response (no extra round-trip).
     ///
+    /// A mainnet refusal emits no audit row. Other failures emit one `SaRawInvocation`.
+    ///
     /// # Errors
     ///
     /// Same variant set as [`Self::install_rule`], plus:
@@ -1485,6 +1489,7 @@ impl ContextRuleManager {
         audit_writer: Option<&mut AuditWriter>,
         request_id: String,
     ) -> Result<(), SaError> {
+        refuse_mainnet_sa(&self.network_passphrase, &self.primary_rpc_url)?;
         let outcome = self
             .update_valid_until_inner(
                 smart_account.clone(),
@@ -1566,6 +1571,7 @@ impl ContextRuleManager {
     /// Removes a context rule from the smart-account contract via OZ
     /// `remove_context_rule`. On success emits both a `SaContextRuleDeleted`
     /// row and a `SaRawInvocation` row (`sa.ok`).
+    /// Header refusals, including mainnet, precede audit emission.
     ///
     /// # Errors
     ///
@@ -1587,16 +1593,11 @@ impl ContextRuleManager {
         mut audit_writer: Option<&mut AuditWriter>,
         request_id: String,
     ) -> Result<(), SaError> {
-        let smart_account_strkey = scaddress_to_strkey(&smart_account)?;
-        let smart_account_redacted = redact_strkey_first5_last5(&smart_account_strkey);
-        let auth_rule_ids_count: u32 =
-            auth_rule_ids
-                .len()
-                .try_into()
-                .map_err(|_| SaError::AuthEntryConstructionFailed {
-                    stage: "auth_payload",
-                    redacted_reason: "auth_rule_ids count exceeds u32".to_owned(),
-                })?;
+        let MutationLocalHeader {
+            smart_account_redacted,
+            auth_rule_ids_count,
+            ..
+        } = self.preflight_mutation_header(&smart_account, &auth_rule_ids)?;
 
         let outcome = self
             .delete_rule_inner(
@@ -11755,6 +11756,40 @@ mod tests {
             .map(drop);
 
         assert_refused_before_key_and_request(result, &signer, &server).await;
+
+        let audit = dir.path().join("audit.jsonl");
+        let before = std::fs::read(&audit).unwrap();
+        let ids = vec![ContextRuleId::new(0)];
+        for result in [
+            manager
+                .update_name(
+                    mainnet_target(),
+                    0,
+                    "daily".into(),
+                    ids.clone(),
+                    &signer,
+                    None,
+                    "name".into(),
+                )
+                .await,
+            manager
+                .update_valid_until(
+                    mainnet_target(),
+                    0,
+                    None,
+                    ids.clone(),
+                    &signer,
+                    None,
+                    "expiry".into(),
+                )
+                .await,
+            manager
+                .delete_rule(mainnet_target(), 0, ids, &signer, None, "delete".into())
+                .await,
+        ] {
+            assert_refused_before_key_and_request(result, &signer, &server).await;
+        }
+        assert_eq!(std::fs::read(audit).unwrap(), before);
     }
 
     struct LocalPreflightFixture {

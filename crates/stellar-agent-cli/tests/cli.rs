@@ -1,5 +1,12 @@
 //! Offline integration tests for the Stellar agent CLI.
 
+#[allow(
+    dead_code,
+    reason = "Process capture also serves unit tests in the CLI binary."
+)]
+#[path = "../src/common/test_support.rs"]
+mod support;
+
 #[path = "../src/common/approval_fixture.rs"]
 mod approval_fixture;
 #[cfg(all(unix, feature = "test-helpers"))]

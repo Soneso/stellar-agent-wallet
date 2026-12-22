@@ -1,0 +1,1 @@
+- `stellar_agent_core::profile::protections::refuse_unsupported_write` checks whether a profile supports a write route limited to standard testnet.

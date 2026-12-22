@@ -2561,8 +2561,8 @@ pub(super) fn single_shot_require_approval_error() -> rmcp::model::CallToolResul
 /// submit-layer mainnet refusal. This result is the documented business-error
 /// envelope (`ok:false`, `is_error = true`) carrying the canonical
 /// `network.mainnet_write_forbidden` wire code, so it correlates with the CLI
-/// and submit-layer guards. A protected testnet profile gets another result:
-/// the transaction and auth-entry tools refuse it at entry with
+/// and submit-layer guards. All four SEP-43 signing tools refuse a protected
+/// testnet profile at entry with
 /// `profile.protected_writes_unavailable`.
 ///
 /// # Security
@@ -2613,15 +2613,10 @@ pub(super) fn x402_mainnet_signing_forbidden_result() -> rmcp::model::CallToolRe
 /// Returns the structural mainnet-signing refusal for the SEP-53 message-signing
 /// tool.
 ///
-/// `stellar_sep53_sign_message` returns a signature the caller can use
-/// externally; on a mainnet profile it MUST refuse structurally, before any key
-/// access, so no signature is produced. SEP-53 defines a signing payload, not a
-/// wallet error wire object, so the refusal surfaces through the documented
-/// business-error envelope (`is_error = true`) with the canonical
-/// `network.mainnet_write_forbidden` code, correlating with the CLI, submit-layer,
-/// and SEP-43/x402 signing guards; the
-/// [`stellar_agent_sep53::Sep53Error::MainnetSigningForbidden`] Display (which
-/// also embeds that canonical code) is the `error.message`.
+/// Protected profiles refuse before key access. On mainnet the envelope
+/// carries `network.mainnet_write_forbidden` and the message from
+/// [`stellar_agent_sep53::Sep53Error::MainnetSigningForbidden`].
+/// Protected testnet uses `profile.protected_writes_unavailable`.
 pub(super) fn sep53_mainnet_signing_forbidden_result() -> rmcp::model::CallToolResult {
     let err = stellar_agent_sep53::Sep53Error::MainnetSigningForbidden {
         detail: stellar_agent_core::error::MAINNET_SIGNING_REFUSAL_DETAIL.to_owned(),
@@ -2632,11 +2627,12 @@ pub(super) fn sep53_mainnet_signing_forbidden_result() -> rmcp::model::CallToolR
     )
 }
 
-/// Returns the structural mainnet-write refusal for the tools that load a
-/// ledger signing key to sign and submit.
+/// Returns the structural mainnet-write refusal for tools that perform
+/// or propose ledger writes.
 ///
-/// The DeFi, commit, and rule-commit tools and the toolset signing route
-/// return it first on a mainnet context, before the policy gate, any key
+/// DeFi trades, vault deposits and withdrawals, rule proposal and commit,
+/// and non-payment signing actions in toolsets return it on mainnet
+/// before the policy gate, any key
 /// access, and any RPC request. The DeFi submit-error renderer
 /// `defi_submit_error_result` returns it for
 /// `DefiAdapterError::MainnetWriteForbidden`. It is the business-error envelope

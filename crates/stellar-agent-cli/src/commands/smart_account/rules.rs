@@ -51,10 +51,9 @@
 //! simulation uses a sentinel source and fetches no account. Its Wasm-hash
 //! reads (`getLedgerEntries`) take no source account.
 //!
-//! # Mainnet write defense
+//! # Protected profiles
 //!
-//! Write subcommands structurally refuse mainnet
-//! (`network.mainnet_write_forbidden`) before any RPC or signing call.
+//! Write subcommands refuse mainnet and protected testnet before RPC or signing.
 //! Read subcommands accept mainnet: they load no signing key, sign nothing,
 //! and write nothing on chain. `verify-pins` keeps its local audit rows, so a
 //! persisted profile needs its audit key as for any audited verb.
@@ -201,14 +200,12 @@ struct CommonRulesWriteArgs {
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
     rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
     secondary_rpc_url: Option<String>,
@@ -1564,10 +1561,9 @@ enum PolicyKind {
 /// The per-rule policy cap (`OZ_MAX_POLICIES = 5`) is enforced BEFORE the
 /// simulate cycle via a `get_context_rule` pre-fetch (shared by both modes).
 ///
-/// # Mainnet write defense
+/// # Protected profiles
 ///
-/// Structurally refuses mainnet (`network.mainnet_write_forbidden`) before
-/// any RPC or signing call.
+/// Refuses mainnet and protected testnet before RPC or signing.
 #[non_exhaustive]
 #[derive(Debug, Args)]
 struct AddPolicyArgs {
@@ -1694,14 +1690,12 @@ struct AddPolicyArgs {
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
     rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
     secondary_rpc_url: Option<String>,
@@ -2248,9 +2242,9 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
 ///
 /// Removes a policy from an existing context rule by its on-chain `policy_id`.
 ///
-/// # Mainnet write defense
+/// # Protected profiles
 ///
-/// Structurally refuses mainnet before any RPC or signing call.
+/// Refuses mainnet and protected testnet before RPC or signing.
 #[non_exhaustive]
 #[derive(Debug, Args)]
 struct RemovePolicyArgs {
@@ -2287,14 +2281,12 @@ struct RemovePolicyArgs {
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
     rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
     secondary_rpc_url: Option<String>,
@@ -2580,9 +2572,9 @@ async fn get_spending_limit_run(args: &GetSpendingLimitArgs) -> i32 {
 /// NOT reset the rolling spend history (OZ `set_spending_limit` mutates only
 /// the limit; the period is immutable post-install).
 ///
-/// # Mainnet write defense
+/// # Protected profiles
 ///
-/// Structurally refuses mainnet before any RPC or signing call.
+/// Refuses mainnet and protected testnet before RPC or signing.
 #[non_exhaustive]
 #[derive(Debug, Args)]
 struct SetSpendingLimitArgs {
@@ -2620,14 +2612,12 @@ struct SetSpendingLimitArgs {
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
     rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
     secondary_rpc_url: Option<String>,

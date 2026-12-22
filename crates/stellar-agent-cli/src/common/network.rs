@@ -5,15 +5,15 @@
 //!
 //! # Two-layer mainnet defence
 //!
-//! Structural refusals inspect the context's chain before signer access and
-//! any RPC request. They cover account deployment, smart-account deployment,
-//! the signer writes, rules writes, execute, migration submit, timelock
-//! writes, and multicall. They also cover `vault deposit`, `vault withdraw`,
-//! `trade`, and `pool init`. Each answers `network.mainnet_write_forbidden`
-//! with exit code 1. `pay` and `claim` refuse their staged modes the same
-//! way. Their full mode, sponsored `accounts create` and `trustline` refuse
-//! with that code in a build without mainnet writes, before endpoint flags
-//! and write halt admission. Network context construction follows the build check.
+//! Account deployment, smart-account writes and pool initialization refuse
+//! protected profiles before checking flags. Mainnet returns
+//! `network.mainnet_write_forbidden` and protected testnet returns
+//! `profile.protected_writes_unavailable`. Trade and vault writes refuse
+//! mainnet after building the network context. These refusals exit
+//! with code 1. Staged `pay` and `claim` refuse mainnet before endpoint flags.
+//! In a build without mainnet writes, full `pay` and `claim`, sponsored
+//! `accounts create` and `trustline` also refuse mainnet before endpoint
+//! flags and write halt admission.
 //! The submit layer also checks the endpoint and passphrase.
 //! `rules verify-pins`, `signers list`, and `signers refresh` have no
 //! structural refusal: they load no signing key, sign nothing, and write
@@ -153,11 +153,7 @@ pub(crate) fn network_context_for_command(
 /// The structural mainnet-write refusal for `chain`: `Some` on mainnet, `None`
 /// otherwise.
 ///
-/// The smart-account write verbs (through their shared write entry),
-/// `vault`, `trade`, and `pool init` call this once their network context is
-/// built. The call precedes their keyring
-/// initialiser or signer resolution, so a mainnet profile is refused before
-/// signer access and any RPC request.
+/// Trade and vault writes check the context before signer access or RPC.
 pub(crate) fn mainnet_write_refusal(chain: Caip2) -> Option<WalletError> {
     if chain.is_mainnet() {
         Some(WalletError::Network(NetworkError::MainnetWriteForbidden))

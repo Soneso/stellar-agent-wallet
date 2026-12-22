@@ -57,8 +57,9 @@ ceremony that an unattended agent process cannot perform.
 ## Setting up the delegation
 
 The walkthrough below scopes an agent to `transfer` calls on one SEP-41
-token contract, under a spending cap. Every write verb here is
-testnet-only and structurally refuses `mainnet`; see
+token contract, under a spending cap. Every write verb here refuses
+mainnet and testnet with mainnet protections, including `--dry-run` for
+deployments. See
 [CLI reference: smart-account](cli-reference/smart-account.md) for the full
 flag reference.
 

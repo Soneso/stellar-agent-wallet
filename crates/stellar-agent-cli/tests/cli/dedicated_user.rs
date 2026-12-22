@@ -19,12 +19,7 @@ use stellar_agent_core::approval::{
 };
 use stellar_agent_core::profile::schema::{mainnet_enablement_entry_ref, policy_pin_entry_ref};
 
-#[allow(
-    dead_code,
-    reason = "Process capture also serves unit tests in the CLI binary."
-)]
-#[path = "../../src/common/test_support.rs"]
-mod support;
+use crate::support;
 
 const NAME: &str = "main";
 const PROTECTION_KEY: [u8; 32] = [9; 32];

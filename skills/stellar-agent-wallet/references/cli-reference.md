@@ -55,8 +55,8 @@ allows the action.
 Passkey registration creates a pending ceremony entry too.
 Every transaction-signing or submitting verb retains the halt check and the
 protected-testnet write latch (`profile.protected_writes_unavailable`).
-Smart-account governance, deployment, and `pool init` also keep the mainnet
-refusal.
+Smart-account writes and `pool init` refuse mainnet and protected testnet
+independently of the latch. This includes deployment with `--dry-run`.
 Reads, key, policy, and approval ceremonies, and CLI state recording and
 reconciliation stay usable while halted or on a protected testnet profile.
 
@@ -235,8 +235,11 @@ DeFi, and pool submission are excluded on mainnet. `smart-account rules verify-p
 `signers list`, and `signers refresh` retain local audit writes without signing.
 A persisted profile therefore needs its audit key initialized.
 Friendbot reports `network.friendbot_mainnet_forbidden`; MPP reports
-`mpp.network_forbidden`. `--network mainnet` on a testnet profile reports
-`profile.network_flag_mismatch` before write admission.
+`mpp.network_forbidden`. On standard testnet, a conflicting `--network mainnet` flag
+reports `profile.network_flag_mismatch` when the command checks network flags.
+Smart-account writes and `accounts deploy-c` check halt and profile support first.
+They refuse mainnet with `network.mainnet_write_forbidden` and protected testnet
+with `profile.protected_writes_unavailable`, even with conflicting flags.
 
 The wallet's own signing paths sign mainnet payloads only under mainnet
 authorization. The library signers enforce it too: every `Signer`, the public
@@ -333,7 +336,7 @@ no envelope hash.
 
 ### `accounts deploy-c [flags]`
 
-Deploys a new OpenZeppelin smart-account (C-account) contract via `CreateContractV2`; the genesis signer is installed through the contract `__constructor`. Signs source-account credentials with the deployer key (except `--dry-run`, which derives the C-strkey deterministically with no signing or RPC). `mainnet` parses but is structurally refused for writes.
+Deploys a new OpenZeppelin smart-account (C-account) contract via `CreateContractV2`; the genesis signer is installed through the contract `__constructor`. Signs source-account credentials with the deployer key (except `--dry-run`, which derives the C-strkey deterministically with no signing or RPC). Deployment refuses mainnet and protected testnet, including `--dry-run`.
 
 Argument groups: deployer (exactly one) `--deployer-secret-env` xor `--sign-with-ledger`; salt (at most one) `--salt-hex` xor `--salt-random` (random when neither given); genesis signer source (exactly one) `--initial-signer` xor `--signer-webauthn` xor `--signer-ed25519` xor `--signer-external` (with `--signer-key-data`). `__constructor` takes a single-element signer vec, so exactly one genesis signer is ever installed.
 
@@ -674,9 +677,11 @@ stellar-agent counterparty refresh circle.com --profile default
 
 ## smart-account
 
-Invoke as `stellar-agent smart-account <verb>` or via the shorter `sa` alias. Administration of an on-chain OpenZeppelin smart-account: context rules, signer sets and thresholds, policy contracts, supporting infrastructure (verifier registry, multicall router registry, upgrade timelock), and multicall submission. Context-rule-authorized operations sign the smart-account auth digest, binding the authorizing rule ids. Timelock writes use direct G-key Soroban authorization. Signing verbs take a signer source (exactly one of `--signer-secret-env <VAR>` or `--sign-with-ledger`, plus `--account-index <INDEX>`, default `0`). Most on-chain signing verbs structurally refuse `mainnet`. `--output` is available on `rules`, `execute`, `list-rules`, `list-verifiers`, `list-intents`, `deploy-webauthn-verifier`, `deploy-ed25519-verifier`, `deploy-spending-limit-policy`, and `deploy-policy` (`json` default, `table` where offered). The `signers`, `timelock`, `migrate-verifier`, `multicall`, `register-multicall`, and `unregister-multicall` verbs do not accept it.
+Invoke as `stellar-agent smart-account <verb>` or via the shorter `sa` alias. Administration of an on-chain OpenZeppelin smart-account: context rules, signer sets and thresholds, policy contracts, supporting infrastructure (verifier registry, multicall router registry, upgrade timelock), and multicall submission. Context-rule-authorized operations sign the smart-account auth digest, binding the authorizing rule ids. Timelock writes use direct G-key Soroban authorization. Signing verbs take a signer source (exactly one of `--signer-secret-env <VAR>` or `--sign-with-ledger`, plus `--account-index <INDEX>`, default `0`). `--output` is available on `rules`, `execute`, `list-rules`, `list-verifiers`, `list-intents`, `deploy-webauthn-verifier`, `deploy-ed25519-verifier`, `deploy-spending-limit-policy`, and `deploy-policy` (`json` default, `table` where offered). The `signers`, `timelock`, `migrate-verifier`, `multicall`, `register-multicall`, and `unregister-multicall` verbs do not accept it.
 
-Every verb's exact flags, the mainnet-refusal matrix, signer-kind discriminators, WASM-hash pinning and override flags, and worked examples live in [`smart-accounts.md`](smart-accounts.md). Per-verb index:
+Smart-account transactions refuse mainnet and protected testnet. This includes `--dry-run` for all four deploy verbs.
+
+Every verb's exact flags, the network restrictions, signer-kind discriminators, WASM-hash pinning and override flags, and worked examples live in [`smart-accounts.md`](smart-accounts.md). Per-verb index:
 
 | Verb | Purpose |
 |---|---|
@@ -701,15 +706,15 @@ Every verb's exact flags, the mainnet-refusal matrix, signer-kind discriminators
 | `signers batch-add` | Add multiple signers in one transaction (cap 15). A rule without a simple-threshold policy accepts a batch. Pin-record update and override flags as `signers add` |
 | `execute` | Submit one `CallContract` invocation authorized by a rule and signed by an External-Ed25519 rule signer (the delegation verb); `--auth-rule-id` has NO default; no MCP equivalent. Refuses before signing with `sa.signer_set_missing_baseline` when a rule has no signer-set baseline, and `sa.audit_log` on an audit-log integrity error. It refuses with `sa.verifier_hash_drift` / `sa.policy_hash_drift` when a rule's verifier or policy differs from its pin, and `sa.pin_check_unavailable` when the drift check cannot run. `sa.pinned_policy_absent` refuses a rule whose record holds policy pins while the rule has no policy on chain. `sa.pinned_verifier_absent` refuses a rule holding an `External` signer while its record pins no verifier. `sa.verifier_wasm_revoked` / `sa.verifier_wasm_retired` refuses a rule whose pin record pins a verifier hash the allowlist marks revoked or retired. `sa.signer_set_diverged` refuses a rule whose signers differ from its baseline |
 | `multicall` | Submit an atomic bundle of 1 to 50 invocations through the registered router; requires `--secondary-rpc-url` (flag or profile, else `smart_account.ledger_witness_unavailable`). Requires `policy.engine = "v1"`: the bundle is evaluated as `wallet_multicall` against the profile's signed policy, a Noop profile refuses with `policy.engine_required`, and a policy that cannot load refuses with `policy.engine_unavailable`. A policy refusal or a refused pre-submission check of a `--rule-id` other than `0` is `sa.multicall_failed` at phase `policy_gate` |
-| `deploy-webauthn-verifier` | Deploy the OZ WebAuthn-verifier WASM; idempotent; testnet only |
-| `deploy-ed25519-verifier` | Deploy the OZ Ed25519-verifier WASM (backs `--signer-ed25519`); testnet only |
-| `deploy-spending-limit-policy` | Deploy the OZ spending-limit-policy WASM (per-network singleton); testnet only |
-| `deploy-policy` | Deploy any of the three OZ policy contracts via one `--kind`; recommended; testnet only |
-| `migrate-verifier` | Move all External signers from one verifier to another across rules; mainnet submit refused, mainnet dry-run allowed. Each remove/add pair runs under the rule's lock against its version-2 state and records `SaSignerRemovedV2`, `SaContextRulePinsUpdatedV2` (pinned rule, names the destination's full hash), `SaSignerAddedV2`, `SaVerifierMigrated`; checks each migrating rule's policies before signing. A failure after a removal was sent returns `pending_add` and prints the `signers add` (or refresh then add) that completes the pair |
+| `deploy-webauthn-verifier` | Deploy the OZ WebAuthn-verifier WASM; idempotent |
+| `deploy-ed25519-verifier` | Deploy the OZ Ed25519-verifier WASM (backs `--signer-ed25519`) |
+| `deploy-spending-limit-policy` | Deploy the OZ spending-limit-policy WASM (per-network singleton) |
+| `deploy-policy` | Deploy any of the three OZ policy contracts via one `--kind`; recommended |
+| `migrate-verifier` | Move all External signers from one verifier to another across rules; mainnet and protected testnet allow only the read-only `--dry-run`. Each remove/add pair runs under the rule's lock against its version-2 state and records `SaSignerRemovedV2`, `SaContextRulePinsUpdatedV2` (pinned rule, names the destination's full hash), `SaSignerAddedV2`, `SaVerifierMigrated`; checks each migrating rule's policies before signing. A failure after a removal was sent returns `pending_add` and prints the `signers add` (or refresh then add) that completes the pair |
 | `list-verifiers` | Enumerate the compile-time verifier allowlist and audit-status taxonomy (read-only, no network) |
 | `list-intents` | List the profile's signed smart-account intents from the verified window state (read-only, mainnet OK, writes nothing) |
 | `register-multicall` / `unregister-multicall` | Edit the local multicall-router registry |
-| `timelock schedule` / `cancel` / `execute` / `list-pending` | OpenZeppelin upgrade-timelock lifecycle; write verbs refuse `mainnet`, `list-pending` is read-only |
+| `timelock schedule` / `cancel` / `execute` / `list-pending` | OpenZeppelin upgrade-timelock lifecycle; write verbs refuse mainnet and protected testnet, `list-pending` is read-only |
 
 Flags for every verb: see [`smart-accounts.md`](smart-accounts.md).
 

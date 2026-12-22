@@ -3,9 +3,8 @@
 //! Every handler runs the same entry order. It resolves the profile name and
 //! loads the profile once
 //! ([`load_profile_or_synthesize_testnet`](crate::common::profile_access::load_profile_or_synthesize_testnet)).
-//! It builds the network context from the loaded profile and the flags. The
-//! write verbs then apply
-//! the structural mainnet refusal. Last, the handler opens the audit writer
+//! Write verbs refuse protected profiles before building the network
+//! context from the loaded profile and flags. The handler opens the audit writer
 //! ([`open_audit_writer`]) and, on a signing verb, resolves the signer
 //! ([`resolve_signer`]).
 //!
@@ -353,7 +352,7 @@ impl CommonHandlerContext {
     ///
     /// Returns a wallet error when audit-log opening fails, the endpoints
     /// cannot witness a ledger, or signer resolution, smart-account parsing or
-    /// path setup fails. A mainnet context keeps the refusal its verb raises.
+    /// path setup fails.
     async fn new(
         args: &impl CommonArgsView,
         resolved: ResolvedProfileName,
@@ -364,9 +363,7 @@ impl CommonHandlerContext {
     ) -> Result<Self, WalletError> {
         let profile_name = resolved.name.clone();
         let (audit_writer, audit_log_path) = open_audit_writer(&profile, origin, &profile_name)?;
-        if !context.chain_id.is_mainnet() {
-            signing_secondary_rpc_url(context).map_err(|e| wrap_sa_error(&e))?;
-        }
+        signing_secondary_rpc_url(context).map_err(|e| wrap_sa_error(&e))?;
         let (signer, mlock_degradation) = resolve_signer(
             args.signer_source(),
             &profile,
@@ -763,9 +760,8 @@ pub(super) struct WriteEntry {
     pub(super) context: NetworkContext,
 }
 
-/// Runs the entry of a smart-account write verb in order: profile load, write
-/// admission, network context, and the structural mainnet refusal, all before the
-/// keyring, the signer, and any RPC request.
+/// Loads the profile and checks write admission and support before
+/// applying endpoint flags, accessing keys or sending any request.
 ///
 /// # Errors
 ///
@@ -778,12 +774,9 @@ pub(super) fn write_entry(
     let (profile, origin) =
         crate::common::profile_access::load_profile_or_synthesize_testnet(&resolved)
             .map_err(|error| map_access_error(&error))?;
-    crate::common::profile_access::ensure_cli_write_admitted(&profile, &resolved.name)?;
+    crate::common::profile_access::ensure_cli_write_supported(&profile, &resolved.name)?;
     let context =
         crate::common::network::network_context_for_command(&profile, &resolved.name, flags)?;
-    if let Some(refusal) = crate::common::network::mainnet_write_refusal(context.chain_id) {
-        return Err(refusal);
-    }
     Ok(WriteEntry {
         resolved,
         profile,
@@ -941,9 +934,7 @@ pub(super) fn submission_admission(
     context: &NetworkContext,
 ) -> Result<Arc<stellar_agent_network::NoValueAdmission>, WalletError> {
     open_audit_writer(profile, origin, profile_name)?;
-    if !context.chain_id.is_mainnet() {
-        signing_secondary_rpc_url(context).map_err(|error| wrap_sa_error(&error))?;
-    }
+    signing_secondary_rpc_url(context).map_err(|error| wrap_sa_error(&error))?;
     let now_ms = stellar_agent_core::timefmt::now_unix_ms().map_err(|_| {
         WalletError::Submission(
             stellar_agent_core::SubmissionError::IntentRecordUnavailable {

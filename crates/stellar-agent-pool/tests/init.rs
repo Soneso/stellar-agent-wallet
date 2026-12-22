@@ -56,34 +56,49 @@ static CHANNEL_KEY_2: LazyLock<String> = LazyLock::new(|| account_id_for_seed(CH
 // Validation errors — no RPC needed
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// N=0 is rejected with `SizeOutOfRange` before any RPC call.
+/// The mainnet check precedes the channel count check.
 #[tokio::test]
 async fn init_pool_n0_returns_size_out_of_range() {
-    // Use a dummy URL: init_pool must return before touching the network.
-    let client = StellarRpcClient::new("http://127.0.0.1:1").expect("URL parses");
-    let funder_key = SoftwareSigningKey::new_from_bytes(FUNDER_SEED);
+    for (url, network_passphrase, mainnet) in [
+        ("http://127.0.0.1:1", TESTNET_PASSPHRASE, false),
+        ("http://127.0.0.1:1/pubnet", TESTNET_PASSPHRASE, true),
+        (
+            "http://127.0.0.1:1",
+            stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
+            true,
+        ),
+    ] {
+        let client = StellarRpcClient::new(url).expect("URL parses");
+        let funder_key = SoftwareSigningKey::new_from_bytes(FUNDER_SEED);
 
-    let recording = crate::common::RecorderFixture::new();
+        let recording = crate::common::RecorderFixture::new();
 
-    let params = InitParams {
-        attempt: 0,
-        timeout: TEST_SUBMIT_TIMEOUT,
+        let params = InitParams {
+            attempt: 0,
+            timeout: TEST_SUBMIT_TIMEOUT,
 
-        recorder: &recording.recorder(),
-        funder_strkey: FUNDER_KEY.as_str(),
-        funder_sequence: 100,
-        funder_signer: &funder_key as &dyn Signer,
-        channel_signers: vec![],
-        channel_strkeys: vec![],
-        channel_indices: vec![],
-        network_passphrase: TESTNET_PASSPHRASE,
-        fee_per_op: FEE_PER_OP,
-    };
+            recorder: &recording.recorder(),
+            funder_strkey: FUNDER_KEY.as_str(),
+            funder_sequence: 100,
+            funder_signer: &funder_key as &dyn Signer,
+            channel_signers: vec![],
+            channel_strkeys: vec![],
+            channel_indices: vec![],
+            network_passphrase,
+            fee_per_op: FEE_PER_OP,
+        };
 
-    match init_pool(&client, params).await {
-        Err(PoolError::SizeOutOfRange) => {}
-        Err(e) => panic!("expected SizeOutOfRange, got Err: {e}"),
-        Ok(_) => panic!("expected SizeOutOfRange, got Ok"),
+        let result = init_pool(&client, params).await;
+        if mainnet {
+            assert!(matches!(
+                result,
+                Err(PoolError::Wallet(stellar_agent_core::WalletError::Network(
+                    stellar_agent_core::error::NetworkError::MainnetWriteForbidden
+                )))
+            ));
+        } else {
+            assert!(matches!(result, Err(PoolError::SizeOutOfRange)));
+        }
     }
 }
 

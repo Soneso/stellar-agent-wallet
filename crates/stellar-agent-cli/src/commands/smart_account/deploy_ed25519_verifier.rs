@@ -17,11 +17,10 @@
 //! Uses a Ledger hardware wallet at the specified `--account-index`. The Ledger
 //! device must have the Stellar app open.
 //!
-//! # Mainnet rejection
+//! # Protected profiles
 //!
-//! Deployment on mainnet is structurally refused at the CLI layer before any RPC
-//! or signing call. A mainnet profile returns `MainnetWriteForbidden` as soon
-//! as its network context is built.
+//! Deployment refuses mainnet and protected testnet before building the
+//! network context, including on a dry run.
 //!
 //! # Dry-run mode (`--dry-run`)
 //!
@@ -101,7 +100,6 @@ pub(super) struct DeployEd25519VerifierArgs {
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
     rpc_url: Option<String>,

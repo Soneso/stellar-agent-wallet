@@ -30,10 +30,10 @@ for build configuration, admitted operations, and exclusions. Per tool on
   a mainnet profile at entry with `network.mainnet_write_forbidden`, before
   endpoint requests, key access, or state writes.
 - On mainnet, `stellar_toolset_invoke` admits only its exact `stellar_pay` and
-  `stellar_pay_commit` actions, after the same setup. Its rule-creation
-  signing action refuses at entry with `network.mainnet_write_forbidden`.
-  Every other action first meets the dispatcher's own policy gate, and an
-  action that gate admits then refuses with the same code.
+  `stellar_pay_commit` actions, after the same setup. Both rule creation
+  actions and all other non-payment signing actions refuse with
+  `network.mainnet_write_forbidden` before the dispatcher's policy gate.
+  Remaining actions reach that gate and refuse even if the gate allows them.
   A mainnet rule that names `stellar_toolset_invoke` must meet the payment minimums.
   That outer rule composes with the routed payment policy.
 
@@ -971,23 +971,21 @@ submission, which can still fail `SpendingLimitExceeded`.
 
 | Tool | Purpose | Gating |
 | --- | --- | --- |
-| `stellar_rule_create` | Testnet-only. Resolve and simulate an `add_context_rule` installation you are proposing (signers, policies, context, name, expiry, `auth_rule_ids`), and park it as a pending approval. A delegated signer is a G-strkey account or a C-strkey contract address. Install and simulation refuse an invalid simple-threshold parameter with `sa.simple_threshold_install_refused`. A duplicate policy address or two simple-threshold policies refuse with `sa.deployment_failed` at phase `build`. `stellar_rule_create` refuses empty `external` key data, duplicate signers, and malformed passkey metadata as invalid parameters before audit and the policy gate. These input validation answers for `stellar_rule_create` apply to a direct call on a server that is not mainnet and not halted and whose profile is not protected. On the toolset route and on a halted or protected profile, an earlier refusal can answer first. Passkey metadata needs an unpadded base64url key of 65 bytes starting with `0x04` and a credential id of 1 to 191 bytes. The rebuilt commit definition is checked before attestation and spending; a malformed definition refuses with `simulation.divergence: snapshot reconstruction failed` and leaves the approval unspent. | No signing; no submission. Always mints an `approval_nonce`. Response includes top-level `profile` and `chain_id`. |
-| `stellar_rule_create_commit` | Testnet-only. Recompute the digest from the stored snapshot, then verify the operator's attestation over the resolved definition through a dedicated gate. Operator attestation is always required, regardless of the policy verdict. Drains the audit outbox, loads the signer, builds the manager, and runs the local install checks before spending, without taking a rule lock (leaving the approval unspent on refusal). It then spends the approval before rule locks, deadline-bounded baseline reads, signing, and RPC calls start, so any post-spend outcome (including a `rule_lock` timeout, `baseline_read` deadline, signer failure, or RPC failure) leaves the approval spent. While the nonce marker is held, a direct retry returns `policy.approval_consumed`. See [stellar_rule_create_commit arguments](#stellar_rule_create_commit-arguments) for the refusals. | Signs and submits. Two-phase verb; approval spine. ALWAYS requires operator attestation, regardless of any policy verdict. |
+| `stellar_rule_create` | Standard testnet only. Resolve and simulate an `add_context_rule` installation you are proposing (signers, policies, context, name, expiry, `auth_rule_ids`), and park it as a pending approval. A delegated signer is a G-strkey account or a C-strkey contract address. Install and simulation refuse an invalid simple-threshold parameter with `sa.simple_threshold_install_refused`. A duplicate policy address or two simple-threshold policies refuse with `sa.deployment_failed` at phase `build`. `stellar_rule_create` refuses empty `external` key data, duplicate signers, and malformed passkey metadata as invalid parameters before audit and the policy gate. These input validation answers for `stellar_rule_create` apply to a direct call on a server that is not mainnet and not halted and whose profile is not protected. On the toolset route and on a halted or protected profile, an earlier refusal can answer first. Passkey metadata needs an unpadded base64url key of 65 bytes starting with `0x04` and a credential id of 1 to 191 bytes. The rebuilt commit definition is checked before attestation and spending; a malformed definition refuses with `simulation.divergence: snapshot reconstruction failed` and leaves the approval unspent. | No signing; no submission. Always mints an `approval_nonce`. Response includes top-level `profile` and `chain_id`. |
+| `stellar_rule_create_commit` | Standard testnet only. Recompute the digest from the stored snapshot, then verify the operator's attestation over the resolved definition through a dedicated gate. Operator attestation is always required, regardless of the policy verdict. Drains the audit outbox, loads the signer, builds the manager, and runs the local install checks before spending, without taking a rule lock (leaving the approval unspent on refusal). It then spends the approval before rule locks, deadline-bounded baseline reads, signing, and RPC calls start, so any post-spend outcome (including a `rule_lock` timeout, `baseline_read` deadline, signer failure, or RPC failure) leaves the approval spent. While the nonce marker is held, a direct retry returns `policy.approval_consumed`. See [stellar_rule_create_commit arguments](#stellar_rule_create_commit-arguments) for the refusals. | Signs and submits. Two-phase verb; approval spine. ALWAYS requires operator attestation, regardless of any policy verdict. |
 
 You never hold rule-write authority. `stellar_rule_create` resolves and
 simulates; commit installs only with the operator's attestation over the exact
 definition. Approval surfaces (CLI, loopback inbox, or remote inbox) render
 every signer, every policy, the context, and a callout for `Default`
 (account-wide authority). A policy engine `Allow` verdict cannot skip
-attestation. This pair operates only on testnet.
+attestation. This pair requires standard testnet.
 
-On a direct call with an unhalted mainnet server,
-both tools return `network.mainnet_write_forbidden` in the business error
-envelope before parsing or other effects. On a direct call with a non-mainnet,
-unhalted server and an unprotected profile, a `chain_id=stellar:mainnet`
-argument returns JSON-RPC error -32602. On the toolset route and on a halted
-or protected profile, an earlier refusal can answer first. The toolset proposal
-route on an unhalted mainnet server can answer `policy.deny.no_matching_rule` first.
+On an unhalted mainnet server, both tools return `network.mainnet_write_forbidden`
+before parsing or other effects. Protected testnet returns
+`profile.protected_writes_unavailable`. Both toolset actions refuse before
+the outer policy gate and approval lookup. On unhalted standard testnet,
+a direct call with `chain_id=stellar:mainnet` returns JSON-RPC error -32602.
 Without a durable nonce marker, a live consumed rule proposal returns
 `policy.approval_consumed` at direct commit; a consumed entry from another
 operation returns `policy.approval_required`. The toolset resolver keeps its
@@ -1148,10 +1146,10 @@ decimal strings, not JSON numbers.
 | `stellar_sep43_get_network` | Return the active network name and passphrase. | Read-only. |
 | `stellar_sep43_sign_transaction` | Sign a `TransactionEnvelope` XDR; return `signedTxXdr` and `signerAddress`. | Signs; no submit. Each payment decided by its payment tool's rule and charged at signing. Another source's operations count only when its signer set lists the wallet key. Audit pre-flight + `opaque_payload_signed` row with the allowed legs. Approval: first call returns `approval`; the attested repeat signs and spends it. |
 | `stellar_sep43_sign_auth_entry` | Sign the base64 `HashIdPreimage` of a Soroban authorization entry (envelope type 9, or type 10 bound to the signing key's account); return the raw signature as `signedAuthEntry` and `signerAddress`. | Signs; no submit. Decides each token transfer the signer's account authorizes under the `stellar_pay_commit` rule and charges it before signing. Audit pre-flight + `opaque_payload_signed` row with the allowed legs. Approval requirements refuse with `policy.approval_required_unsupported`. |
-| `stellar_sep43_sign_message` | Sign an arbitrary UTF-8 message via `SHA-256("Stellar Signed Message:\n" + message)` then ed25519; return `signedMessage` (base64) and `signerAddress`. | Signs; does not submit. Refuses an overlaid or out-of-scope signer. Requires the audit chain key (refuses `audit.chain_key_unavailable` before signing) and records an `opaque_payload_signed` audit row. |
+| `stellar_sep43_sign_message` | Sign an arbitrary UTF-8 message via `SHA-256("Stellar Signed Message:\n" + message)` then ed25519; return `signedMessage` (base64) and `signerAddress`. | Signs without submitting. Refuses an overlaid or out-of-scope signer. Requires the audit chain key (refuses `audit.chain_key_unavailable` before signing) and records an `opaque_payload_signed` audit row. |
 | `stellar_sep43_sign_and_submit_transaction` | Sign a `TransactionEnvelope` XDR, submit, poll until confirmed; return `signedTxXdr`, `txHash`, `status`. | Signs and submits; policy gate. Each payment decided by its payment tool's rule and charged before signing; another source's operations count only when its signer set lists the wallet key; the pending row carries the allowed legs. Approval: first call returns `approval`; the attested repeat submits and spends it. |
 
-The transaction and auth-entry tools refuse a mainnet profile with
+All four SEP-43 signing tools refuse a mainnet profile with
 `network.mainnet_write_forbidden` and a protected testnet profile with
 `profile.protected_writes_unavailable` before anything else.
 
@@ -1208,12 +1206,13 @@ refusals before loading the signer:
 | Code | Meaning |
 | --- | --- |
 | `network.mainnet_write_forbidden` | The selected profile is mainnet. |
+| `profile.protected_writes_unavailable` | The selected testnet profile uses mainnet protections. |
 | `profile.non_overlayable_field` | Message signing requires `mcp_signer_default` from the profile file. Unset `STELLAR_AGENT_MCP_SIGNER_DEFAULT`. |
 | `profile.key_scope_conflict` | The signer entry or its enrolled-identity entry is out of scope, shared with a sibling, or collides with another entry of this profile, or the signer account is the signer account of a profile with mainnet protections in the same data root (`mainnet_signer_identity`). |
 | `profile.key_scope_conflict` | A sibling, selected document, or profiles directory cannot be read for the scope check, or a sibling declares an invalid `protections` value. |
 | `audit.chain_key_unavailable` | The audit writer cannot be acquired before signing. The error identifies the recovery. |
 
-After the mainnet refusal, the tool's own rule decides the call; a policy
+After the protected-profile check, the tool's own rule decides the call; a policy
 denial or an approval requirement refuses before the checks below it in the
 table.
 
@@ -1228,7 +1227,7 @@ the signature. A post-signature append failure warns and preserves the result.
 | --- | --- | --- |
 | `stellar_sep47_discover` | Read the `contractmetav0` `sep` meta entry of a contract and return the SEPs it claims. | Read-only. |
 | `stellar_sep48_preview_invocation` | Fetch the on-chain contract spec and render typed argument names and JSON values for an `InvokeHostFunction`, from a transaction XDR or a contract id plus function name. | Read-only. |
-| `stellar_sep53_sign_message` | Sign a prefixed message: `SHA-256('Stellar Signed Message:\n' + message)` then ed25519; return base64 signature and signer public key. Uses the same digest and signature bytes as SEP-43 `signMessage`. | Signs; does not submit. Refuses an overlaid or out-of-scope signer. Requires the audit chain key (refuses `audit.chain_key_unavailable` before signing) and records an `opaque_payload_signed` audit row. |
+| `stellar_sep53_sign_message` | Sign a prefixed message: `SHA-256('Stellar Signed Message:\n' + message)` then ed25519; return base64 signature and signer public key. Uses the same digest and signature bytes as SEP-43 `signMessage`. | Signs without submitting. Refuses mainnet and protected testnet before key access. Refuses an overlaid or out-of-scope signer. Requires the audit chain key (refuses `audit.chain_key_unavailable` before signing) and records an `opaque_payload_signed` audit row. |
 | `stellar_sep53_verify_message` | Verify a SEP-53 base64 signature against a G-strkey public key and message. | Read-only; no keyring. |
 
 Arguments:

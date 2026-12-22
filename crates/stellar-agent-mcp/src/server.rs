@@ -1274,6 +1274,26 @@ impl WalletServer {
         self.halt_refusal_for_tool(checked)
     }
 
+    /// Reads the security profile directly so the refusal holds even when
+    /// a caller bypasses the transport's write latch. Each tool keeps its
+    /// own mainnet message.
+    pub(crate) fn unsupported_write_refusal(
+        &self,
+        mainnet: impl FnOnce() -> rmcp::model::CallToolResult,
+    ) -> Option<rmcp::model::CallToolResult> {
+        let requirements = self.security_profile().protection_requirements();
+        let error = stellar_agent_core::profile::protections::refuse_unsupported_write(
+            &self.profile_name_for_approval(),
+            requirements,
+        )
+        .err()?;
+        Some(if requirements.chain().is_mainnet() {
+            mainnet()
+        } else {
+            crate::tools::common::business_error_result(error.code(), error.to_string())
+        })
+    }
+
     /// Returns the halt or write-latch refusal for a call of `tool_name`, or
     /// `None` when the call may proceed.
     ///
@@ -1596,7 +1616,7 @@ impl ServerHandler for WalletServer {
              stellar_sep43_sign_message (SEP-43 signMessage: signs the SEP-53 \
              digest SHA-256('Stellar Signed Message:\\n' + message) with \
              ed25519, returns signedMessage (base64) + signerAddress, NOT \
-             destructive); \
+             destructive; a mainnet or protected testnet profile refuses at entry); \
              stellar_sep43_sign_and_submit_transaction (SEP-43 signAndSubmit / \
              WC v2 stellar_signAndSubmitXDR: signs and submits a \
              TransactionEnvelope XDR, returns signedTxXdr + txHash + status, \
@@ -1619,7 +1639,8 @@ impl ServerHandler for WalletServer {
              the contractmetav0 sep meta entry and return the list of SEPs the \
              contract claims to implement, returns supported_seps:[...], \
              read_only=true); \
-             stellar_sep53_sign_message (SEP-53 prefixed message signing: \
+             stellar_sep53_sign_message (refuses mainnet and protected testnet; \
+             SEP-53 prefixed message signing: \
              SHA-256('Stellar Signed Message:\\n' + message) → ed25519, accepts \
              utf8 or base64 message_encoding, returns signature (base64) + \
              signer_public_key, read_only=false, not destructive); \
@@ -1702,14 +1723,16 @@ impl ServerHandler for WalletServer {
              snapshot (spending_limit, period_ledgers, in_window_spent, \
              remaining_budget, as_of_ledger); in_window_spent/remaining_budget are \
              exact only as of as_of_ledger, read_only=true); \
-             stellar_rule_create (propose step, testnet-only: resolve signers \
+             stellar_rule_create (propose step, refuses mainnet and protected testnet: \
+             resolve signers \
              (delegated, raw external, or webauthn passkey by credential name — \
              resolved to bytes at propose time), policies (raw or typed \
              spending-limit), context, name, expiry, and auth_rule_ids; simulate \
              the add_context_rule installation, mint a domain-separated proposal \
              digest, and park the full resolved definition as a pending \
              approval, returns approval_nonce+expires_at_unix_ms+summary); \
-             stellar_rule_create_commit (commit step, testnet-only: ALWAYS \
+             stellar_rule_create_commit (commit step, refuses mainnet and protected testnet: \
+             ALWAYS \
              requires operator attestation regardless of the policy verdict — \
              the agent never holds rule-write authority; verify the operator's \
              attestation over the resolved definition via a dedicated gate, \

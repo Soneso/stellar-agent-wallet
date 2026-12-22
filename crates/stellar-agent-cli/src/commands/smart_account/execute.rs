@@ -60,10 +60,9 @@
 //! through an independently authorized rule. A rule without a pin record has
 //! no code check.
 //!
-//! # Mainnet defence
+//! # Profile refusal
 //!
-//! Structurally refused (`network.mainnet_write_forbidden`) before any RPC
-//! call or key-material access.
+//! Mainnet and protected testnet refuse before flag validation, RPC or key access.
 //!
 //! # Wire codes rendered
 //!
@@ -105,7 +104,7 @@ use stellar_agent_core::audit_log::entry::AuditEntry;
 use stellar_agent_core::audit_log::schema::SaInvocationResult;
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
-use stellar_agent_core::error::{AuthError, NetworkError, ValidationError, WalletError};
+use stellar_agent_core::error::{AuthError, ValidationError, WalletError};
 use stellar_agent_core::observability::{RedactedStrkey, redact_strkey_first5_last5};
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
 use stellar_agent_network::NetworkContext;
@@ -123,16 +122,13 @@ use tracing::info;
 use uuid::Uuid;
 
 use crate::commands::smart_account::common::{
-    SignerSourceFlags, construct_signers_manager_from_fields, map_access_error, open_audit_writer,
+    SignerSourceFlags, WriteEntry, construct_signers_manager_from_fields, open_audit_writer,
     open_verifier_registry, parse_contract_flag, signing_secondary_rpc_url, wrap_sa_error,
+    write_entry,
 };
 use crate::commands::value_audit::write_row_logged;
-use crate::common::network::{
-    EndpointFlags, EndpointUrlFlag, TargetNetwork, network_context_for_command,
-};
-use crate::common::profile_access::load_profile_or_synthesize_testnet;
+use crate::common::network::{EndpointFlags, EndpointUrlFlag, TargetNetwork};
 use crate::common::render::{print_table_error, render_json, sanitize_for_table};
-use crate::common::resolve_profile_name;
 use crate::common::signer_ceremony::{
     SignerCeremonyOutcome, record_mlock_degradation, require_enrolled_signer,
 };
@@ -223,7 +219,6 @@ pub(super) struct ExecuteArgs {
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     /// Only both endpoints stored in the profile authorize retained charge closure.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
@@ -231,7 +226,6 @@ pub(super) struct ExecuteArgs {
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     /// Only both endpoints stored in the profile authorize retained charge closure.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
@@ -295,8 +289,6 @@ struct ExecutePlan {
 ///
 /// # Errors
 ///
-/// - [`NetworkError::MainnetWriteForbidden`]: a mainnet context is
-///   structurally refused (smart-account write convention).
 /// - [`ValidationError::AddressInvalid`] — empty or non-symbol `--function`,
 ///   malformed C-strkeys, an unresolvable verifier (no `--verifier` and no
 ///   registry entry for the target network), or too many `--arg` values.
@@ -307,13 +299,6 @@ fn validate_execute_inputs(
     args: &ExecuteArgs,
     context: &NetworkContext,
 ) -> Result<ExecutePlan, WalletError> {
-    // ── Mainnet structural refusal — before any RPC or key access ──────────
-    if context.chain_id.is_mainnet() {
-        return Err(WalletError::Network(NetworkError::MainnetWriteForbidden));
-    }
-
-    // ── Client-side refusals before any I/O ────────────────────────────────
-
     if args.function.trim().is_empty() {
         return Err(WalletError::Validation(ValidationError::address_check(
             "--function must not be empty",
@@ -413,40 +398,24 @@ fn validate_execute_inputs(
 /// Never panics.
 pub(super) async fn run(args: &ExecuteArgs) -> i32 {
     let request_id = Uuid::new_v4().to_string();
-    let resolved_profile = resolve_profile_name(args.profile.as_deref());
-    let (profile, origin) = match load_profile_or_synthesize_testnet(&resolved_profile) {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            let e = map_access_error(&error);
-            return emit_error(&e, args.output, &request_id);
-        }
-    };
-    // Write admission: before the policy engine, the keyring, the signer and any RPC request.
-    if let Err(e) =
-        crate::common::profile_access::ensure_cli_write_admitted(&profile, &resolved_profile.name)
-    {
-        return emit_error(&e, args.output, &request_id);
-    }
-    let context = match network_context_for_command(
-        &profile,
-        &resolved_profile.name,
+    let WriteEntry {
+        resolved,
+        profile,
+        origin,
+        context,
+    } = match write_entry(
+        args.profile.as_deref(),
         EndpointFlags {
             network: args.network,
             rpc_url: args.rpc_url.as_deref(),
             secondary_rpc_url: args.secondary_rpc_url.as_deref(),
         },
     ) {
-        Ok(context) => context,
-        Err(e) => {
-            return emit_error(&e, args.output, &request_id);
-        }
+        Ok(entry) => entry,
+        Err(e) => return emit_error(&e, args.output, &request_id),
     };
     let account_redacted = redact_strkey_first5_last5(&args.account);
 
-    // Client-side validation: mainnet refusal, function/arg well-formedness,
-    // and fail-closed verifier resolution — all before any key material or
-    // RPC access. Extracted so tests assert the typed refusal, not an exit
-    // code.
     let plan = match validate_execute_inputs(args, &context) {
         Ok(p) => p,
         Err(e) => return emit_error(&e, args.output, &request_id),
@@ -458,19 +427,18 @@ pub(super) async fn run(args: &ExecuteArgs) -> i32 {
         arg_count,
     } = plan;
     let network_passphrase = context.network_passphrase();
-    let profile_name = resolved_profile.name.clone();
+    let profile_name = resolved.name;
 
     // ── Audit pre-flight: prove the writer is acquirable BEFORE any signing ──
     // key is touched or anything is submitted. A persisted profile whose
     // audit chain key is unminted refuses here (audit.chain_key_unavailable);
     // the SAME writer is reused for every post-confirm row below.
-    let (audit_writer, audit_log_path) =
-        match open_audit_writer(&profile, origin, &resolved_profile.name) {
-            Ok((writer, path)) => (writer, path),
-            Err(e) => {
-                return emit_error(&e, args.output, &request_id);
-            }
-        };
+    let (audit_writer, audit_log_path) = match open_audit_writer(&profile, origin, &profile_name) {
+        Ok((writer, path)) => (writer, path),
+        Err(e) => {
+            return emit_error(&e, args.output, &request_id);
+        }
+    };
     // The signature rests on a second endpoint's ledger observation; a command
     // without one refuses before any key access.
     if let Err(e) = signing_secondary_rpc_url(&context) {
@@ -512,7 +480,7 @@ pub(super) async fn run(args: &ExecuteArgs) -> i32 {
         match super::common::resolve_signer_for_role(
             &args.signer_source,
             &profile,
-            &resolved_profile.name,
+            &profile_name,
             "smart-account-write",
             stellar_agent_network::keyring::EnrolledRole::FeePayer,
         )
@@ -1360,9 +1328,6 @@ mod tests {
     }
 
     /// A mainnet profile exits 1 before any request reaches its endpoint.
-    /// The binary tests in `tests/cli/profile_env_var_resolution.rs` pin the
-    /// refusal's wire code; `validate_inputs_mainnet_yields_mainnet_write_forbidden`
-    /// pins the refusal inside `validate_execute_inputs`.
     #[tokio::test]
     #[serial_test::serial]
     async fn mainnet_profile_reaches_no_endpoint() {
@@ -1452,16 +1417,6 @@ mod tests {
     // The run()-level tests above prove the exit code end to end; these pin
     // the SPECIFIC typed refusal so deleting a guard cannot pass unnoticed
     // behind an unrelated exit-1 path.
-
-    /// Mainnet is the FIRST structural refusal, with its exact wire code.
-    #[test]
-    fn validate_inputs_mainnet_yields_mainnet_write_forbidden() {
-        let mut args = minimal_args();
-        args.network = Some(TargetNetwork::Mainnet);
-        let err =
-            validate_execute_inputs(&args, &flag_context(&args)).expect_err("mainnet must refuse");
-        assert_eq!(err.code(), "network.mainnet_write_forbidden");
-    }
 
     /// An empty `--function` yields the validation wire code and names the
     /// flag in the message.

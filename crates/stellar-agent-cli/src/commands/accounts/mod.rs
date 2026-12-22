@@ -54,9 +54,8 @@ enum AccountsSubcommand {
     /// - `--deployer-secret-env <VAR>` — deployer S-strkey from environment variable.
     /// - `--sign-with-ledger` — Ledger hardware wallet.
     ///
-    /// Use `--dry-run` to derive the C-strkey without network access.
-    ///
-    /// Testnet only (mainnet structurally refused).
+    /// Deployment refuses mainnet and protected testnet, including `--dry-run`.
+    /// On standard testnet, `--dry-run` derives the C-strkey without network access.
     DeployC(Box<deploy_c::DeployCArgs>),
 }
 

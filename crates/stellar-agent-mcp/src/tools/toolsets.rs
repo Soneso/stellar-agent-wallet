@@ -321,13 +321,16 @@ impl WalletServer {
     ///
     /// # Errors
     ///
-    /// - `profile.halted` or `profile.halt_unreadable`: the action names a tool
-    ///   that is not read-only and the profile is halted, after the two payment
-    ///   actions' applicable build refusal and before dispatch effects.
-    /// - `network.mainnet_write_forbidden`: mainnet payment setup is incomplete,
-    ///   or a mainnet action has no admitted route. Rule creation stays excluded.
-    /// - `policy.engine_required` and the other dispatch-gate refusals: a non-signing
-    ///   action on a protected profile, refused by the dispatcher's policy gate.
+    /// - `profile.halted` or `profile.halt_unreadable` for a write after
+    ///   any applicable payment build check.
+    /// - `profile.protected_writes_unavailable` for protected testnet writes.
+    /// - `network.mainnet_write_forbidden` for incomplete mainnet payment
+    ///   setup, rule proposal or any non-payment signing action on mainnet.
+    ///   These refusals precede the policy gate.
+    /// - `policy.engine_required` and other dispatch-gate refusals for
+    ///   remaining actions, including reads.
+    /// - After the gate passes, a mainnet action without an admitted route,
+    ///   including a read, returns `network.mainnet_write_forbidden`.
     /// - `toolset.pin_unverifiable`: the install record does not verify under
     ///   the installation's pin key, or no pin key exists.
     /// - `toolset.not_installed`: toolset is not installed.
@@ -382,8 +385,11 @@ impl WalletServer {
             .iter()
             .any(|(_, tools)| tools.contains(&action.as_str()));
         let mainnet_payment = self.context.chain_id.is_mainnet() && is_payment;
-        if self.context.chain_id.is_mainnet() && is_signing_action && !is_payment {
-            return Ok(crate::tools::common::mainnet_write_forbidden_result());
+        if (is_signing_action && !is_payment || action == "stellar_rule_create")
+            && let Some(refusal) =
+                self.unsupported_write_refusal(crate::tools::common::mainnet_write_forbidden_result)
+        {
+            return Ok(refusal);
         }
         if mainnet_payment {
             let guard = match self

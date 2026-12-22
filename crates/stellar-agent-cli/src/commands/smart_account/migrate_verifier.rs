@@ -27,13 +27,10 @@
 //! | `--secondary-rpc-url` | no | Secondary RPC for two-RPC consultation. |
 //! | `--timeout-seconds` | no | Submission timeout (default 60). |
 //!
-//! # Mainnet refusal
+//! # Profile refusal
 //!
-//! Dry-run mode allows mainnet (read-only).  On-chain submit structurally
-//! refuses mainnet before any signing, key access, or RPC call, with the same
-//! wire code as every other write surface:
-//! `WalletError::Network(NetworkError::MainnetWriteForbidden)`
-//! (`network.mainnet_write_forbidden`).
+//! Dry runs load no signer and remain available on halted and protected profiles.
+//! Submission refuses protected profiles before network flags or key access.
 //!
 //! # Pre-flight gates (fail-CLOSED)
 //!
@@ -49,7 +46,8 @@
 //! - `sa.contract_instance_unsupported`: `SaError::ContractInstanceUnsupported`
 //! - `sa.threshold_read_failed`: `SaError::ThresholdReadFailed`
 //! - `sa.deployment_failed`: `SaError::DeploymentFailed`
-//! - `network.mainnet_write_forbidden`: structural mainnet-submit refusal
+//! - `network.mainnet_write_forbidden` on mainnet submit
+//! - `profile.protected_writes_unavailable` on protected testnet submit
 //! - `sa.verifier_migration_failed`: [`SaError::VerifierMigrationFailed`]
 //! - `sa.verifier_wasm_revoked`: [`SaError::VerifierWasmRevoked`]
 //! - `sa.verifier_wasm_retired`: [`SaError::VerifierWasmRetired`]
@@ -76,9 +74,8 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use stellar_agent_core::audit_log::WasmHashPin;
 use stellar_agent_core::envelope::Envelope;
-use stellar_agent_core::error::{NetworkError, ValidationError, WalletError};
+use stellar_agent_core::error::{ValidationError, WalletError};
 use stellar_agent_core::observability::redact_strkey_first5_last5;
-use stellar_agent_core::profile::caip2::Caip2;
 use stellar_agent_network::NetworkContext;
 use stellar_agent_smart_account::DEFAULT_TIMEOUT_SECONDS;
 use stellar_agent_smart_account::error::SaError;
@@ -99,7 +96,7 @@ use crate::common::network::{
     EndpointFlags, EndpointUrlFlag, TargetNetwork, network_context_for_command,
 };
 use crate::common::profile_access::{
-    ensure_cli_write_admitted, load_profile_or_synthesize_testnet,
+    ensure_cli_write_supported, load_profile_or_synthesize_testnet,
 };
 use crate::common::render::render_json;
 use crate::common::resolve_profile_name;
@@ -121,8 +118,7 @@ use crate::common::resolve_profile_name;
         [ { --signer-secret-env <VAR> | --sign-with-ledger } ]",
     after_help = "SUBMIT PATH: Without --dry-run, provide exactly one of --signer-secret-env \
         or --sign-with-ledger. \
-        Mainnet submit is structurally refused (network.mainnet_write_forbidden); \
-        mainnet --dry-run is allowed (read-only). \
+        Mainnet and protected testnet allow only the read-only --dry-run. \
         Without --dry-run, transactions are submitted in pairs (remove_signer + add_signer \
         per affected External signer per context rule). \
 \n\
@@ -191,8 +187,7 @@ pub(super) struct MigrateVerifierArgs {
     ///
     /// When set, the command performs all pre-flight checks (hash lookup,
     /// audit status, mutability) and returns the plan JSON envelope without
-    /// signing or submitting any transactions.  Mainnet is allowed in dry-run
-    /// mode (read-only RPC calls only).
+    /// signing or submitting any transactions.
     #[arg(long)]
     dry_run: bool,
 }
@@ -397,10 +392,8 @@ pub(super) async fn run(args: &MigrateVerifierArgs) -> i32 {
             return emit_error(&e, &request_id);
         }
     };
-    // Halt check: before the signer and any submit. A dry run reads chain state
-    // only and builds no signer, so it stays available while halted.
     if !args.dry_run
-        && let Err(e) = ensure_cli_write_admitted(&profile, &resolved_profile.name)
+        && let Err(e) = ensure_cli_write_supported(&profile, &resolved_profile.name)
     {
         return emit_error(&e, &request_id);
     }
@@ -418,13 +411,6 @@ pub(super) async fn run(args: &MigrateVerifierArgs) -> i32 {
             return emit_error(&e, &request_id);
         }
     };
-
-    // The context has passed the flag rules. Submit refuses mainnet before
-    // signer access or RPC. Dry-run on mainnet stays allowed
-    // (read-only).
-    if let Some(err) = mainnet_submit_refusal(context.chain_id, args.dry_run) {
-        return emit_error(&err, &request_id);
-    }
 
     // Parse the `--from` hex hash.
     let from_hash = match parse_from_hash(&args.from) {
@@ -610,19 +596,6 @@ pub(super) async fn run(args: &MigrateVerifierArgs) -> i32 {
 // ─────────────────────────────────────────────────────────────────────────────
 // Private helpers
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Structural mainnet-submit refusal, evaluated in [`run`] after the profile
-/// load, the halt check, and the network context, before any argument parse.
-///
-/// Dry-run on mainnet is allowed (read-only).  On-chain submit refuses mainnet
-/// before any signing, key access, or RPC call: the network submit layer
-/// forbids mainnet writes, so the command surface refuses up front with the
-/// same wire code as every other write surface
-/// (`network.mainnet_write_forbidden`).
-fn mainnet_submit_refusal(network: Caip2, dry_run: bool) -> Option<WalletError> {
-    (network.is_mainnet() && !dry_run)
-        .then_some(WalletError::Network(NetworkError::MainnetWriteForbidden))
-}
 
 /// The refusal of a `--from` value that is not a 64-hex-character hash. It
 /// names the argument and the expected form, never the value; the detail of
@@ -1619,31 +1592,6 @@ mod tests {
             timeout_seconds: 1,
             dry_run: false,
         }
-    }
-
-    /// Mainnet submit is the FIRST structural refusal, with its exact wire code.
-    #[test]
-    #[allow(
-        clippy::expect_used,
-        reason = "test-only; expect on expected-Some is the assertion"
-    )]
-    fn mainnet_submit_refused_with_mainnet_write_forbidden() {
-        let err = mainnet_submit_refusal(TargetNetwork::Mainnet.caip2(), false)
-            .expect("mainnet submit must refuse");
-        assert_eq!(err.code(), "network.mainnet_write_forbidden");
-    }
-
-    /// Mainnet dry-run and testnet submit are not structurally refused.
-    #[test]
-    fn mainnet_dry_run_and_testnet_submit_pass_the_structural_gate() {
-        assert!(
-            mainnet_submit_refusal(TargetNetwork::Mainnet.caip2(), true).is_none(),
-            "mainnet dry-run must stay available (read-only)"
-        );
-        assert!(
-            mainnet_submit_refusal(TargetNetwork::Testnet.caip2(), false).is_none(),
-            "testnet submit must pass the structural gate"
-        );
     }
 
     /// Test-only env guard; mirrors `policy_engine`'s `TestEnvVarGuard`.

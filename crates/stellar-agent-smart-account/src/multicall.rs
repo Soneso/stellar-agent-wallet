@@ -1426,17 +1426,15 @@ fn invalid_call_refusal(idx: usize, check: InvalidCall, error: SaError) -> (&'st
 ///    `SaMulticallInnerExecuted` rows. On failure, emit `SaMulticallBundleDenied`
 ///    with the appropriate `refusal_phase`. A chain disagreement returns before any audit row.
 ///
-/// A mainnet `network_passphrase` or a mainnet-pattern `primary_rpc_url` is
-/// refused by `submit_signed_invoke` with [`SaError::MainnetWriteForbidden`]
-/// before any signing call and any request. The bundle validation, the policy
-/// gate, and the registry lookup run first.
+/// A mainnet passphrase or recognized mainnet endpoint refuses before
+/// bundle validation, policy evaluation or any audit row.
 ///
 /// # Errors
 ///
 /// - `SaError::MainnetWriteForbidden`: the bundle was declared for mainnet,
 ///   aimed at a mainnet-pattern endpoint, or sent to an endpoint that reports
-///   the mainnet passphrase. No transaction was sent. It is returned unwrapped
-///   after a denied row at phase `policy_gate`.
+///   the mainnet passphrase. Only a refusal discovered during submission
+///   emits a denied row at phase `policy_gate`.
 /// - `SaError::MulticallFailed { phase: "build", .. }`: bundle shape invalid.
 /// - `SaError::MulticallFailed { phase: "policy_gate", .. }`: chain disagreement or policy denial.
 ///   A chain disagreement returns before processing or emitting any audit row.
@@ -1457,6 +1455,7 @@ pub async fn submit_multicall_bundle(
     args: MulticallSubmitArgs<'_>,
     registry: &MulticallRegistry,
 ) -> Result<MulticallResult, SaError> {
+    refuse_mainnet_sa(args.network_passphrase, args.primary_rpc_url)?;
     // Policy and accounting use the profile chain. Audit rows and submission
     // identity use the call chain. Both identifiers must agree before processing begins.
     if args.chain_id != args.profile.chain_id.caip2_str() {
@@ -1564,15 +1563,12 @@ pub async fn submit_multicall_bundle(
 
     // The ledger witness and the trust anchor need a second endpoint. A
     // configuration that cannot supply one refuses here, before the policy
-    // gate spends anything on a bundle that cannot be signed. A mainnet write
-    // keeps its own refusal, which the submit path raises first.
-    if refuse_mainnet_sa(args.network_passphrase, args.primary_rpc_url).is_ok()
-        && let Err(refusal) = checked_secondary_rpc_url(
-            args.primary_rpc_url,
-            Some(args.secondary_rpc_url),
-            args.network_passphrase,
-        )
-    {
+    // gate spends anything on a bundle that cannot be signed.
+    if let Err(refusal) = checked_secondary_rpc_url(
+        args.primary_rpc_url,
+        Some(args.secondary_rpc_url),
+        args.network_passphrase,
+    ) {
         let _ = emit_denied(
             &args.audit_writer,
             None,

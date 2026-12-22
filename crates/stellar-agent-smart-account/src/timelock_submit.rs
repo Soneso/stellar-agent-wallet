@@ -97,7 +97,7 @@ use crate::signing::ledger_witness::{
 };
 use crate::submit::{
     DeclaredSubInvocations, attribute_signed_tree_refusal, check_declared_sub_invocations,
-    check_simulated_root, map_sent_by_error, refuse_mainnet_sa, simulate_within_budget,
+    check_simulated_root, map_sent_by_error, simulate_within_budget,
 };
 use stellar_agent_network::{
     AuthSubject, IntentSubject, SignedIntentPlan, SignerDescriptor, SigningAdmission,
@@ -257,9 +257,10 @@ fn validate_timelock_auth_entries(
 /// unexposed admission. Later failures retain its charge, including a failed
 /// signer call. A no-value admission keeps its count charge without binding.
 ///
+/// Callers refuse mainnet before invoking this function.
+///
 /// # Errors
 ///
-/// - [`SaError::MainnetWriteForbidden`] refuses mainnet before key access or RPC.
 /// - [`SaError::LedgerWitnessUnavailable`] refuses missing or stale observations
 ///   and an elapsed deadline before signing.
 /// - [`SaError::LedgerWitnessMismatch`] refuses inconsistent ledger observations.
@@ -284,7 +285,6 @@ fn validate_timelock_auth_entries(
 pub(crate) async fn submit_timelock_invoke_described(
     args: TimelockSubmitArgs<'_>,
 ) -> Result<TimelockSubmitResult, TimelockSubmitFailure> {
-    refuse_mainnet_sa(args.network_passphrase, args.primary_rpc_url)?;
     let host_function = HostFunction::InvokeContract(args.invocation.clone());
     crate::submit::check_invoke_address_forms(&host_function)?;
 
@@ -1143,39 +1143,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn mainnet_timelock_with_muxed_contract_refuses_mainnet_first() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let (dir, admission) = no_value_fixture();
-        let signer = stellar_agent_network::signing::test_doubles::CountingSigner::new([5; 32]);
-        let endpoint = format!("http://{}:9", std::net::Ipv4Addr::LOCALHOST);
-        let before = std::fs::read_dir(dir.path()).unwrap().count();
-        let error = submit_timelock_invoke_with_g_key_auth(TimelockSubmitArgs {
-            schedule_identity: None,
-            invocation: InvokeContractArgs {
-                contract_address: stellar_agent_test_support::xdr_fixtures::muxed_contract_address(
-                ),
-                ..Default::default()
-            },
-            signer: &signer,
-            primary_rpc_url: &endpoint,
-            secondary_rpc_url: &endpoint,
-            network_passphrase: stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
-            timeout: std::time::Duration::from_secs(1),
-            op_label: "schedule",
-            admission: stellar_agent_network::SigningAdmission::NoValue(&admission),
-        })
-        .await
-        .unwrap_err();
-        assert_eq!(error.wire_code(), "network.mainnet_write_forbidden");
-        assert_eq!(signer.sign_calls(), 0);
-        assert_eq!(signer.key_accesses(), 0);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), before);
-    }
-
     /// Verifies that `TimelockSubmitArgs` with a non-`InvokeContract` host function
     /// returns `AuthEntryConstructionFailed` before any network I/O.
     ///
@@ -1220,14 +1187,13 @@ mod tests {
         assert!(matches!(hf, HostFunction::InvokeContract(_)));
     }
 
-    // ── Mainnet refusal before the signer and the endpoint ──────────────────
-
-    /// Runs the submit for `network_passphrase` against a mock endpoint that
-    /// answers nothing, with a counting signer. Returns the result, the
-    /// signer's key accesses and the requests the endpoint received.
-    async fn submit_on(
-        network_passphrase: &str,
-    ) -> (Result<TimelockSubmitResult, SaError>, usize, usize) {
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_testnet_submit_reaches_the_signer_and_the_endpoint() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let network_passphrase = stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
         let (_dir, admission) = no_value_fixture();
         let server = wiremock::MockServer::start().await;
         let signer = stellar_agent_network::signing::test_doubles::CountingSigner::new([0x51; 32]);
@@ -1248,17 +1214,7 @@ mod tests {
         })
         .await;
         let requests = server.received_requests().await.unwrap().len();
-        (result, signer.key_accesses(), requests)
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_testnet_submit_reaches_the_signer_and_the_endpoint() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let (result, key_accesses, requests) =
-            submit_on(stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE).await;
+        let key_accesses = signer.key_accesses();
 
         assert!(
             matches!(result, Err(SaError::AuthEntryConstructionFailed { .. })),
@@ -1266,23 +1222,6 @@ mod tests {
         );
         assert_eq!(key_accesses, 1, "the signer's public key is read");
         assert!(requests > 0, "the endpoint is asked for the source account");
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_mainnet_submit_is_refused_before_the_signer_and_the_endpoint() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let (result, key_accesses, requests) =
-            submit_on(stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE).await;
-
-        assert!(
-            matches!(result, Err(SaError::MainnetWriteForbidden)),
-            "{result:?}"
-        );
-        assert_eq!(key_accesses, 0);
-        assert_eq!(requests, 0);
     }
 
     // ── The signed invocation is the timelock call itself ────────────────────

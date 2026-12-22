@@ -46,7 +46,7 @@ use stellar_xdr::{
 };
 use zeroize::Zeroizing;
 
-use crate::client::{ChallengeRequest, Sep45Client, refuse_mainnet};
+use crate::client::{ChallengeRequest, Sep45Client};
 use crate::entries::{AuthorizationEntries, auth_payload_hash};
 use crate::error::Sep45Error;
 use crate::session::Sep45Session;
@@ -83,8 +83,6 @@ use crate::session::Sep45Session;
 ///
 /// # Steps
 ///
-/// 0. Refuse a client on the mainnet passphrase, before any key is generated
-///    and before any request.
 /// 1. Generate fresh `SigningKey` via `OsRng` (CSPRNG; per-request unique).
 /// 2. Fetch + validate the challenge (steps 1-12 SEP-45 validation; server
 ///    signature verified against `expected_server_signing_key`; step 13 deferred
@@ -98,8 +96,6 @@ use crate::session::Sep45Session;
 ///
 /// # Errors
 ///
-/// - [`Sep45Error::MainnetSigningForbidden`] if `client` is on the mainnet
-///   passphrase.
 /// - Any [`Sep45Error`] from [`Sep45Client::fetch_challenge`] on challenge
 ///   fetch/validation failure.
 /// - [`Sep45Error::InvalidSignatureExpirationLedger`] if
@@ -153,7 +149,6 @@ pub async fn auth_with_ephemeral_key(
     client: &Sep45Client,
     request: ChallengeRequest<'_>,
 ) -> Result<Sep45Session, Sep45Error> {
-    refuse_mainnet(client.network_passphrase())?;
     let contract_id = request.contract_id;
     let web_auth_endpoint = request.web_auth_endpoint;
 
@@ -443,8 +438,6 @@ pub fn signing_key_from_seed(seed: &Zeroizing<[u8; 32]>) -> SigningKey {
 ///
 /// # Errors
 ///
-/// - [`Sep45Error::MainnetSigningForbidden`] if `client` is on the mainnet
-///   passphrase; no signer key is used.
 /// - [`Sep45Error::InvalidSignatureExpirationLedger`] if
 ///   `signature_expiration_ledger` is 0.
 /// - [`Sep45Error::XdrDecodeError`] if XDR encode of the auth preimage or the
@@ -489,7 +482,6 @@ pub fn sign_authorization_entries(
     client: &Sep45Client,
     signature_expiration_ledger: u32,
 ) -> Result<String, Sep45Error> {
-    refuse_mainnet(client.network_passphrase())?;
     if signature_expiration_ledger == 0 {
         return Err(Sep45Error::InvalidSignatureExpirationLedger {
             detail: "signature_expiration_ledger must be non-zero; caller must supply current_ledger + margin".to_owned(),
@@ -565,9 +557,7 @@ pub fn sign_authorization_entries(
 ///
 /// # Errors
 ///
-/// - [`Sep45Error::MainnetSigningForbidden`] if `client` is on the mainnet
-///   passphrase; `signing_key` is not used.
-/// - The other [`Sep45Error`] variants of `sign_client_entry`.
+/// Returns the signing errors of `sign_client_entry`.
 ///
 /// # Panics
 ///
@@ -579,7 +569,6 @@ pub fn sign_challenge_for_test(
     client: &Sep45Client,
     signature_expiration_ledger: u32,
 ) -> Result<String, Sep45Error> {
-    refuse_mainnet(client.network_passphrase())?;
     sign_client_entry(challenge, signing_key, client, signature_expiration_ledger)
 }
 
@@ -1410,9 +1399,6 @@ mod tests {
         );
     }
 
-    // ── mainnet refusals ──────────────────────────────────────────────────────
-
-    const MAINNET: &str = "Public Global Stellar Network ; September 2015";
     const TESTNET: &str = "Test SDF Network ; September 2015";
 
     /// A minimal challenge whose only entry is the client's, with address
@@ -1484,28 +1470,6 @@ mod tests {
         )
     }
 
-    fn is_mainnet_refusal(result: &Result<String, crate::Sep45Error>) -> bool {
-        matches!(
-            result,
-            Err(crate::Sep45Error::MainnetSigningForbidden { detail })
-                if detail.contains("network.mainnet_write_forbidden")
-        )
-    }
-
-    #[test]
-    fn sign_authorization_entries_refuses_a_mainnet_client() {
-        reset_access_counts();
-        let client = crate::client::Sep45Client::new_for_unit_test(MAINNET).unwrap();
-        let result = sign_authorization_entries(
-            &client_only_challenge(),
-            &[SigningKey::from_bytes(&[0xDE; 32])],
-            &client,
-            7_777_777,
-        );
-        assert!(is_mainnet_refusal(&result), "got: {result:?}");
-        assert_eq!(access_counts(), (0, 0, 0));
-    }
-
     #[test]
     fn sign_authorization_entries_signs_on_testnet() {
         reset_access_counts();
@@ -1518,20 +1482,6 @@ mod tests {
         )
         .expect("testnet signs");
         assert_eq!(access_counts(), (0, 1, 1));
-    }
-
-    #[test]
-    fn sign_challenge_for_test_refuses_a_mainnet_client() {
-        reset_access_counts();
-        let client = crate::client::Sep45Client::new_for_unit_test(MAINNET).unwrap();
-        let result = super::sign_challenge_for_test(
-            &client_only_challenge(),
-            &SigningKey::from_bytes(&[0xDE; 32]),
-            &client,
-            7_777_777,
-        );
-        assert!(is_mainnet_refusal(&result), "got: {result:?}");
-        assert_eq!(access_counts(), (0, 0, 0));
     }
 
     #[test]
@@ -1562,30 +1512,6 @@ mod tests {
         }
     }
 
-    /// A mainnet client is refused before the ephemeral key exists and
-    /// before any request.
-    #[tokio::test]
-    async fn auth_with_ephemeral_key_refuses_a_mainnet_client_before_any_request() {
-        reset_access_counts();
-        let server = wiremock::MockServer::start().await;
-        let endpoint = format!("{}/auth", server.uri());
-        let client = crate::client::Sep45Client::new_for_unit_test(MAINNET).unwrap();
-
-        let result = super::auth_with_ephemeral_key(&client, request(&endpoint)).await;
-
-        assert!(
-            matches!(
-                result,
-                Err(crate::Sep45Error::MainnetSigningForbidden { .. })
-            ),
-            "got: {result:?}"
-        );
-        assert!(server.received_requests().await.unwrap().is_empty());
-        assert_eq!(access_counts(), (0, 0, 0));
-    }
-
-    /// The same request on testnet reaches the endpoint, so the refusal above
-    /// is the network's.
     #[tokio::test]
     async fn auth_with_ephemeral_key_requests_the_challenge_on_testnet() {
         reset_access_counts();

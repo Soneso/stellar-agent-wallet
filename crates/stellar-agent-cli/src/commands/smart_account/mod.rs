@@ -160,7 +160,7 @@ enum SmartAccountSubcommand {
     /// - `smart-account signers set-weighted-threshold`: changes a weighted threshold.
     /// - `smart-account signers set-signer-weight`: changes one signer's weight.
     ///
-    /// The signing subcommands structurally refuse mainnet and sign only
+    /// Signing subcommands refuse mainnet and protected testnet. They sign only
     /// through `Signer::sign_auth_digest`. `list` and `refresh` load no
     /// signer, sign nothing, and accept mainnet.
     Signers(Box<signers::SignersArgs>),
@@ -173,7 +173,8 @@ enum SmartAccountSubcommand {
     /// - `--deployer-secret-env <VAR>` — read deployer S-strkey from an env var.
     /// - `--sign-with-ledger` — use a connected Ledger hardware wallet.
     ///
-    /// Mainnet is structurally refused. Use `--dry-run` to derive the
+    /// Deployment refuses mainnet and protected testnet, including `--dry-run`.
+    /// On standard testnet, use `--dry-run` to derive the
     /// deterministic verifier address without any network access.
     ///
     /// The verifier SHA-256 is re-verified at runtime before any submission.
@@ -191,7 +192,8 @@ enum SmartAccountSubcommand {
     /// - `--deployer-secret-env <VAR>` — read deployer S-strkey from an env var.
     /// - `--sign-with-ledger` — use a connected Ledger hardware wallet.
     ///
-    /// Mainnet is structurally refused. Use `--dry-run` to derive the
+    /// Deployment refuses mainnet and protected testnet, including `--dry-run`.
+    /// On standard testnet, use `--dry-run` to derive the
     /// deterministic verifier address without any network access.
     ///
     /// The verifier SHA-256 is re-verified at runtime before any submission.
@@ -213,7 +215,8 @@ enum SmartAccountSubcommand {
     /// - `--deployer-secret-env <VAR>` — read deployer S-strkey from an env var.
     /// - `--sign-with-ledger` — use a connected Ledger hardware wallet.
     ///
-    /// Mainnet is structurally refused. Use `--dry-run` to derive the
+    /// Deployment refuses mainnet and protected testnet, including `--dry-run`.
+    /// On standard testnet, use `--dry-run` to derive the
     /// deterministic policy address without any network access.
     ///
     /// The policy SHA-256 is re-verified at runtime before any submission.
@@ -235,7 +238,8 @@ enum SmartAccountSubcommand {
     /// - `--deployer-secret-env <VAR>` — read deployer S-strkey from an env var.
     /// - `--sign-with-ledger` — use a connected Ledger hardware wallet.
     ///
-    /// Mainnet is structurally refused. Use `--dry-run` to derive the
+    /// Deployment refuses mainnet and protected testnet, including `--dry-run`.
+    /// On standard testnet, use `--dry-run` to derive the
     /// deterministic policy address without any network access.
     ///
     /// `--kind spending-limit` and `smart-account deploy-spending-limit-policy`
@@ -260,8 +264,7 @@ enum SmartAccountSubcommand {
     /// 2. Destination audit status MUST be `Audited`, `Provisional`, or `Unaudited`.
     /// 3. Destination contract MUST be immutable (no admin/owner key).
     ///
-    /// Mainnet submit is structurally refused (`network.mainnet_write_forbidden`);
-    /// mainnet dry-run is allowed (read-only).
+    /// Mainnet and protected testnet allow only the read-only `--dry-run`.
     #[command(name = "migrate-verifier")]
     MigrateVerifier(Box<migrate_verifier::MigrateVerifierArgs>),
 
@@ -340,7 +343,7 @@ enum SmartAccountSubcommand {
     /// `--auth-rule-id` has NO default and is required — the delegation use
     /// case always names a non-zero `CallContract` rule.
     ///
-    /// Mainnet is structurally refused. Empty function name, malformed
+    /// Execution refuses mainnet and protected testnet. Empty function name, malformed
     /// `--arg` XDR, and an unresolvable Ed25519 verifier all refuse
     /// client-side before any RPC call or key-material access.
     ///

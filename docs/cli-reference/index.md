@@ -54,7 +54,7 @@ The selected name must also be the name the profile file carries. Every command 
 ### Network
 
 Transaction commands read the chain from the resolved profile. An unnamed, missing profile uses the zero-config testnet profile.
-`--network <NETWORK>` optionally asserts `testnet` or `mainnet`, case-insensitive. A value differing from the profile refuses with `profile.network_flag_mismatch`. For `pay`, `claim` and `accounts create`, mode and build refusals precede network and endpoint flags, which precede the write halt check. Mainnet Friendbot refusal also precedes these flags. `trustline` checks the build before halt and has no endpoint flags.
+`--network <NETWORK>` optionally asserts `testnet` or `mainnet`, case-insensitive. A mismatch returns `profile.network_flag_mismatch` if the command reaches this check. Smart-account writes and `accounts deploy-c` check halt and profile support before network and RPC flags. For `pay`, `claim` and `accounts create`, mode and build refusals precede network and endpoint flags, which precede the write halt check. Mainnet Friendbot refusal also precedes these flags. `trustline` checks the build before halt and has no endpoint flags.
 
 `balances` keeps its endpoint-based selection, standalone `friendbot` keeps its testnet-class network selector, and `profile init --network` selects the chain for a new file.
 `trustline` reads its chain from the profile.
@@ -233,8 +233,11 @@ DeFi, and pool submission remain excluded. `smart-account rules verify-pins`,
 `signers list`, and `signers refresh` retain local audit writes without signing.
 A persisted profile therefore needs its audit key initialized.
 Friendbot reports `network.friendbot_mainnet_forbidden`; MPP reports
-`mpp.network_forbidden`. `--network mainnet` on a testnet profile reports
-`profile.network_flag_mismatch` before write admission.
+`mpp.network_forbidden`. On standard testnet, a conflicting `--network mainnet` flag
+reports `profile.network_flag_mismatch` when the command checks network flags.
+Smart-account writes and `accounts deploy-c` check halt and profile support first.
+They refuse mainnet with `network.mainnet_write_forbidden` and protected testnet
+with `profile.protected_writes_unavailable`, even with conflicting flags.
 
 The wallet's own signing paths sign mainnet payloads only under mainnet
 authorization. The library signers enforce it too: every `Signer`, the public

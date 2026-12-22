@@ -13,7 +13,7 @@ Environment variables and programmatic overlays do not change which endpoints au
 
 The `smart-account` command group, alias `sa`, governs an on-chain OpenZeppelin smart-account: its context rules, its signer sets and thresholds, and the policy contracts attached to each rule. It manages the supporting infrastructure: the verifier registry, the multicall router registry, and the upgrade timelock. It also submits multicall bundles through the registered router.
 
-The following commands refuse a mainnet profile with `network.mainnet_write_forbidden` before any RPC call or signer access:
+The following commands check for a halt, then refuse protected profiles before checking network or RPC flags, contacting an endpoint or accessing a signer. Mainnet returns `network.mainnet_write_forbidden`. Testnet with `protections = "mainnet-equivalent"` returns `profile.protected_writes_unavailable`. Deployment dry runs follow the same checks.
 
 - Rule writes, policy writes, and the signer verbs that sign: `add`, `remove`, `set-threshold`, `set-weighted-threshold`, `set-signer-weight`, and `batch-add`.
 - `execute`, `multicall`, and `migrate-verifier` submit mode.
@@ -642,8 +642,7 @@ This is the delegation surface: an agent holding only its own ed25519 seed
 submits a call through its scoped rule.
 See [Agent delegation](../agent-delegation.md) for the full walkthrough.
 Signs and submits.
-Testnet only; structurally refuses `mainnet` before any RPC call or key-material
-access.
+The command refuses mainnet and protected testnet before any RPC call or key access.
 
 Before signing, `execute` sizes the call as an unvalued contract call. A value rule matching `stellar_smart_account_execute` without `allow_opaque_signing` refuses it with `policy.deny.unsizable_value_effect`.
 
@@ -698,7 +697,7 @@ No MCP tool exposes this verb; see [MCP: why there is no agent-facing execute to
 
 ## `smart-account multicall`
 
-Submits an atomic multicall bundle (1 to 50 invocations) through the registered multicall router contract for the target network. Signs and submits. The router address is resolved from the local registry (`<canonical_data_root>/networks.toml`). On a mainnet profile the command refuses with `network.mainnet_write_forbidden` before any registry, writer, or signer access. A signer source is required.
+Submits an atomic multicall bundle (1 to 50 invocations) through the registered multicall router contract for the target network. Signs and submits. The router address is resolved from the local registry (`<canonical_data_root>/networks.toml`). Mainnet and protected testnet refuse before any registry, writer or signer access. A signer source is required.
 
 Spending capacity is charged before smart-account authorization signing. A failed re-simulation keeps that charge, and the final transaction reuses it without charging the bundle twice.
 
@@ -766,7 +765,7 @@ Flags:
 - `--profile <NAME>`: see [Profile](index.md#profile).
 - `--account-index <INDEX>`: Ledger BIP-44 index. Default `0`.
 - `--network <NETWORK>`: optional assertion that must match the profile chain.
-- `--rpc-url <URL>`: optional standard-testnet override; absent uses the profile endpoint. Protected profiles refuse the flag.
+- `--rpc-url <URL>`: optional standard-testnet override; absent uses the profile endpoint.
 - `--fee <STROOPS|auto[:pNN]>` (optional): selects the base fee per operation; [Shared flags](stellar-ops.md#shared-flags) lists accepted integers and percentiles.
   Without this flag, the base is 100 stroops, regardless of the profile fee.
   Simulation adds the Soroban resource fee to that base.
@@ -834,7 +833,7 @@ stellar-agent smart-account deploy-policy \
 
 ### `smart-account migrate-verifier`
 
-Builds and optionally executes a plan that moves all `External` signers from one verifier to another across every context rule on a smart-account. Dry-run is read-only and renders the plan as JSON; without `--dry-run` it signs and submits `remove_signer` / `add_signer` pairs. Mainnet dry-run is allowed (read-only); mainnet submit is structurally refused (`network.mainnet_write_forbidden`).
+Builds and optionally executes a plan that moves all `External` signers from one verifier to another across every context rule on a smart-account. Dry-run is read-only and renders the plan as JSON; without `--dry-run` it signs and submits `remove_signer` / `add_signer` pairs. On mainnet and protected testnet, only the read-only dry run is available. It loads no signer and also works while halted.
 
 Pre-flight gates (fail-closed): the destination verifier hash must be in the allowlist, its audit status must be `Audited`, `Provisional`, or `Unaudited`, and the destination contract must be immutable.
 
@@ -993,7 +992,7 @@ stellar-agent smart-account unregister-multicall --network testnet
 
 ### `smart-account timelock`: OpenZeppelin upgrade timelock
 
-Schedule, cancel, execute, and list pending operations on an OpenZeppelin timelock contract. The signer must hold the PROPOSER role for `schedule` and the CANCELLER role for `cancel`; `execute` needs no role. All four share `--timelock <C_STRKEY>` (required), `--rpc-url`, `--secondary-rpc-url`, `--network`, and `--profile`; the write verbs add the signer-source group. The write verbs (`schedule`, `cancel`, `execute`) structurally refuse `mainnet`; `list-pending` is read-only and accepts `mainnet`.
+Schedule, cancel, execute, and list pending operations on an OpenZeppelin timelock contract. The signer must hold the PROPOSER role for `schedule` and the CANCELLER role for `cancel`; `execute` needs no role. All four share `--timelock <C_STRKEY>` (required), `--rpc-url`, `--secondary-rpc-url`, `--network`, and `--profile`; the write verbs add the signer-source group. On mainnet and protected testnet, `schedule`, `cancel` and `execute` refuse. The read-only `list-pending` remains available.
 
 Without `--secondary-rpc-url`, the profile secondary applies. A configured protected-profile secondary requires its provider attestation and a host distinct from the primary. If neither source supplies a secondary, `list-pending` reads through the primary alone.
 

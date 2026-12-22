@@ -953,7 +953,7 @@ Admitted usage is durable before the signer loads and is never refunded.
 is the one sequence of the two transaction tools and the auth-entry tool. An
 explicit mode selects sign, submit or auth entry. It runs:
 
-1. `sep43_entry_refusal`: every protected profile, read from
+1. `unsupported_write_refusal`: every protected profile, read from
    `security_profile()` and not from the transport's write latch. Mainnet
    refuses with `network.mainnet_write_forbidden`, protected testnet with
    `profile.protected_writes_unavailable`.
@@ -1231,6 +1231,17 @@ server's security checks read, so a protected testnet profile keeps refusing
 even if the file changes on disk. CLI `ensure_cli_write_admitted` checks disk
 halt first and then the loaded protections, for every CLI verb that signs or submits.
 Missing or downgraded files therefore cannot weaken either loaded snapshot.
+
+Independently of the latch, `refuse_unsupported_write` returns
+`network.mainnet_write_forbidden` on mainnet and
+`profile.protected_writes_unavailable` on protected testnet.
+For smart-account writes, `accounts deploy-c` and `pool init`, the CLI calls
+`ensure_cli_write_supported`. It runs `ensure_cli_write_admitted` first, then
+checks route support before network flags or signer access.
+Pool initialization checks before the lifecycle lock and
+again on the profile reloaded under it. MCP checks the server's security profile
+before dispatch or approval lookup for SEP-43 transaction and authorization-entry
+signing, SEP-43 and SEP-53 message signing, and rule creation.
 
 ### Audit rows
 
@@ -2407,7 +2418,7 @@ Their routed handler evaluates the outer `stellar_toolset_invoke` rule in its ow
 A floor on either selected rule supplies one observed source view to both evaluations.
 The resolver binds both first matching rules to that observation and enforces their greatest minimum under the mint lock.
 It composes that decision with the routed decision.
-Other mainnet toolset signing actions refuse with `network.mainnet_write_forbidden` before the outer gate.
+`stellar_rule_create` and all non-payment signing actions on mainnet refuse with `network.mainnet_write_forbidden` before the outer gate.
 Every other mainnet toolset action meets the outer gate first and then refuses with the gate's code or `network.mainnet_write_forbidden`.
 
 `total_budget` entries carry the policy digest as their epoch, use the key

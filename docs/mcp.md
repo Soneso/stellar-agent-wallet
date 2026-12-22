@@ -547,8 +547,10 @@ for build configuration, admitted operations, and exclusions. Per tool on
   submit.
 - Every tool named above refuses at handler entry with
   `network.mainnet_write_forbidden` in every build, except both x402 payment
-  tools and the four classic commits. The `stellar_rule_create_commit` action
-  of `stellar_toolset_invoke` refuses at handler entry with the same code.
+  tools and the four classic commits. Both rule creation actions refuse mainnet
+  before the toolset policy gate. On protected testnet, rule proposal and commit,
+  all four SEP-43 signing tools and SEP-53 message signing return
+  `profile.protected_writes_unavailable`.
   Default builds enable the `mainnet-write` feature. These builds admit the four classic commits and both x402
   payment tools after setup. With the feature off, these tools refuse mainnet
   at entry with the same code.
@@ -1031,15 +1033,13 @@ How a `RequireApproval` verdict is satisfied depends on the tool shape:
   surface renders the full resolved rule: context, every signer, every policy,
   and the override flags. This includes CLI `approve` and both approval inboxes.
   Operator consent binds to the resolved rule that the wallet installs, not to
-  a name or a hash. On a direct call with an unhalted mainnet server,
-  both tools return `network.mainnet_write_forbidden`
-  in the business error envelope before parsing or other effects.
-  On a direct call with a non-mainnet, unhalted server and an unprotected
-  profile, both refuse `chain_id=stellar:mainnet` with JSON-RPC error -32602,
-  whose message starts with the code. On the toolset route and on a halted
-  or protected profile, an earlier refusal can answer first. The toolset
-  proposal route on an unhalted mainnet server can answer `policy.deny.no_matching_rule`
-  first. Without a nonce marker, only a live
+  a name or a hash. On an unhalted mainnet server, proposal and commit
+  return `network.mainnet_write_forbidden` before parsing or other effects.
+  Protected testnet returns `profile.protected_writes_unavailable`.
+  Both toolset actions refuse before the outer policy gate and approval lookup.
+  On unhalted standard testnet, a direct call with `chain_id=stellar:mainnet`
+  returns JSON-RPC error -32602 with a message starting with
+  `network.mainnet_write_forbidden`. Without a nonce marker, only a live
   consumed rule proposal returns `policy.approval_consumed`; a consumed
   payment or other kind returns `policy.approval_required` at direct commit.
   The toolset resolver retains its earlier wrong-kind invalid-parameter error.
@@ -1516,6 +1516,8 @@ Credentialed input URLs are refused. On a mainnet profile the three tools refuse
 
 ### SEP-43 (wallet interface)
 
+All four signing tools require standard testnet. The two read-only tools remain available on protected profiles.
+
 | Tool | Purpose | Gating |
 | --- | --- | --- |
 | `stellar_sep43_get_address` | Return the active wallet address. | Read-only. |
@@ -1532,8 +1534,8 @@ is carried inside `data` on success. Protocol failures carry a `sep43.*` wire
 code derived from the SEP-43 error taxonomy (e.g.
 `sep43.wallet_unlock_failed`, `sep43.invalid_network_passphrase`); the
 structural mainnet refusal shares the canonical `network.mainnet_write_forbidden`
-code used by wallet entry guards, and the transaction and auth-entry tools
-refuse a protected testnet profile with
+code used by wallet entry guards, and all four SEP-43 signing tools
+refuse a protected testnet profile at entry with
 `profile.protected_writes_unavailable`. Ordinary library signing uses
 `sep43.mainnet_signing_forbidden` on mainnet, and its transaction and
 auth-entry methods use `sep43.protected_signing_forbidden` on a protected

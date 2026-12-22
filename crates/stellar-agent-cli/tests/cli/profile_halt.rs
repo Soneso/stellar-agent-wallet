@@ -974,6 +974,42 @@ fn halted_message(halted_at: &str, reason: &str) -> String {
 
 #[test]
 #[serial]
+fn unsupported_writes_refuse_mainnet_before_flags_or_effects() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let counter = ConnectionCounter::start().unwrap();
+    super::profile_env_var_resolution::write_mainnet_profile(
+        home.path(),
+        PROFILE,
+        &counter.https_uri(),
+    );
+    let before = crate::support::tree(home.path());
+    let mut checked = 0;
+    for (name, args) in checked_site_invocations(&counter.https_uri()) {
+        let mut args: Vec<_> = args.iter().map(String::as_str).collect();
+        match args.as_slice() {
+            ["smart-account", ..] | ["accounts", "deploy-c", ..] => {
+                args.extend(["--network", "testnet"])
+            }
+            ["pool", "init", ..] => {}
+            _ => continue,
+        }
+        let run = run_in(home.path(), &args);
+        assert_eq!(run.code, 1, "{name}: {}", run.describe());
+        assert_eq!(
+            run.error_code(),
+            Some("network.mainnet_write_forbidden"),
+            "{name}: {}",
+            run.describe()
+        );
+        assert_eq!(counter.accepted().unwrap(), 0, "{name}");
+        assert_eq!(crate::support::tree(home.path()), before, "{name}");
+        checked += 1;
+    }
+    assert_eq!(checked, 25);
+}
+
+#[test]
+#[serial]
 fn every_check_site_refuses_while_halted_and_proceeds_after_resume() {
     let f = Fixture::new();
     let halt = f.run(&[
@@ -1236,7 +1272,7 @@ fn an_operator_ceremony_and_read_only_verbs_work_while_halted() {
         "an unsigned build is not refused: {}",
         build_only.describe()
     );
-    let dry_run = f.run(&[
+    let migration = [
         "smart-account",
         "migrate-verifier",
         "--profile",
@@ -1248,7 +1284,8 @@ fn an_operator_ceremony_and_read_only_verbs_work_while_halted() {
         "--to",
         CONTRACT,
         "--dry-run",
-    ]);
+    ];
+    let dry_run = f.run(&migration);
     assert_ne!(
         dry_run.error_code(),
         Some("profile.halted"),
@@ -1258,6 +1295,20 @@ fn an_operator_ceremony_and_read_only_verbs_work_while_halted() {
     assert!(
         f.marker().is_file(),
         "the read-only verbs leave the marker in place"
+    );
+
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    super::profile_env_var_resolution::write_mainnet_profile(
+        home.path(),
+        PROFILE,
+        &f.counter.https_uri(),
+    );
+    let before = f.counter.accepted().unwrap();
+    let dry_run = run_in(home.path(), &migration);
+    assert!(
+        f.counter.accepted().unwrap() > before,
+        "{}",
+        dry_run.describe()
     );
 }
 

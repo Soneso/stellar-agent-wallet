@@ -11,7 +11,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{ValidationError, WalletError};
+use crate::error::{NetworkError, ValidationError, WalletError};
 use crate::profile::caip2::Caip2;
 
 /// Schema version for standard testnet profiles and mainnet profiles.
@@ -183,6 +183,29 @@ impl ProtectionRequirements {
     }
 }
 
+/// Refuses a write route that has no support for protected profiles.
+///
+/// # Errors
+///
+/// Returns [`NetworkError::MainnetWriteForbidden`] on mainnet and
+/// [`ValidationError::ProtectedWritesUnavailable`] on protected testnet.
+pub fn refuse_unsupported_write(
+    profile: &str,
+    requirements: ProtectionRequirements,
+) -> Result<(), WalletError> {
+    if requirements.chain().is_mainnet() {
+        return Err(WalletError::Network(NetworkError::MainnetWriteForbidden));
+    }
+    if requirements.is_protected() {
+        return Err(WalletError::Validation(
+            ValidationError::ProtectedWritesUnavailable {
+                profile: profile.to_owned(),
+            },
+        ));
+    }
+    Ok(())
+}
+
 /// Refuses actions that sign or submit on a protected testnet profile.
 ///
 /// Mainnet profiles and standard testnet profiles pass. This function is the
@@ -251,6 +274,16 @@ mod tests {
             assert_eq!(req.chain(), chain);
             assert_eq!(req.is_protected(), expected_protected);
             assert_eq!(req.setting(), expected_setting);
+            let write = refuse_unsupported_write("p", req);
+            match chain {
+                Caip2::Mainnet => assert!(matches!(
+                    write,
+                    Err(WalletError::Network(NetworkError::MainnetWriteForbidden))
+                )),
+                Caip2::Testnet if expected_protected => assert!(matches!(write,
+                    Err(WalletError::Validation(ValidationError::ProtectedWritesUnavailable { profile })) if profile == "p")),
+                Caip2::Testnet => write.unwrap(),
+            }
         }
 
         let err = ProtectionRequirements::derive(Caip2::Mainnet, Some(ProtectionSetting::Standard))

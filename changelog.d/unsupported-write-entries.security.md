@@ -1,0 +1,2 @@
+- SEP-43 and SEP-53 message signing and both rule creation tools refuse protected profiles at entry. Toolsets refuse rule creation and non-payment signing actions before policy evaluation or approval lookup.
+- `pool init` refuses protected profiles before taking the lock and checks again under it. Pool initialization and pooled submission reject mainnet passphrases and recognized mainnet URLs before signing.
