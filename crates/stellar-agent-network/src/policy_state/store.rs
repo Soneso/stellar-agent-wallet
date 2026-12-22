@@ -5346,7 +5346,8 @@ impl PersistedWindowStore {
     /// Writes `tag || body` to the store path via temp-file (`0o600` on Unix) +
     /// `sync_data` + rename, followed by a parent-directory fsync on Unix
     /// (`#[cfg(unix)]`), matching the `write_sidecar_atomic` pattern in
-    /// [`stellar_agent_core::audit_log`].
+    /// [`stellar_agent_core::audit_log`]. A file or link at the temporary path
+    /// is removed first, so a descriptor opened on it never reads the state.
     fn write_atomic_raw(
         &self,
         tag: &[u8; HMAC_TAG_LEN],
@@ -5361,6 +5362,11 @@ impl PersistedWindowStore {
             .unwrap_or("policy.window")
             .to_owned();
         tmp.set_file_name(format!("{name}.tmp"));
+        match fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(WindowStoreError::Io { kind: e.kind() }),
+        }
         {
             let mut f = stellar_agent_core::audit_log::outbox::create_truncated_0600(&tmp)
                 .map_err(|e| WindowStoreError::Io { kind: e.kind() })?;
@@ -12767,8 +12773,8 @@ mod tests {
     // ── atomic-write crash-surface ───────────────────────────────────────
 
     /// A leftover `.tmp` file from a crashed prior write does not block the
-    /// next successful write (the next write creates+truncates its own temp
-    /// file and renames over the leftover).
+    /// next successful write (the next write removes the leftover, creates its
+    /// own temp file and renames it over the store path).
     #[test]
     #[serial]
     fn leftover_temp_file_does_not_block_next_write() {
@@ -14546,6 +14552,67 @@ mod tests {
             mode, 0o600,
             "the window file must be readable and writable by its owner alone; got {mode:o}"
         );
+    }
+
+    /// A state write publishes a new file with mode `0600` whether the
+    /// temporary path is absent, a readable file or a link to one. The state
+    /// reaches neither an open descriptor of that file nor the link's target.
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn preexisting_readable_temporary_file_never_publishes_readable_state() {
+        use std::io::Read as _;
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().unwrap();
+        let dir = TempDir::new().unwrap();
+        let profile = test_profile(dir.path(), "default");
+        let path = dir.path().join("default.window");
+        let tmp = dir.path().join("default.window.tmp");
+        let store = PersistedWindowStore::at_path(path.clone());
+        let k = key("default", "native", 86_400);
+        let now = now_ms().unwrap();
+
+        let target = dir.path().join("target");
+
+        for (leftover, link, expected_sum) in [(false, false, 1), (true, false, 2), (true, true, 3)]
+        {
+            let mut opened = None;
+            if leftover {
+                let readable = if link { &target } else { &tmp };
+                fs::write(readable, b"leftover").unwrap();
+                fs::set_permissions(readable, fs::Permissions::from_mode(0o644)).unwrap();
+                if link {
+                    symlink(&target, &tmp).unwrap();
+                }
+                opened = Some(fs::File::open(&tmp).unwrap());
+            } else {
+                assert!(!tmp.exists());
+            }
+            store
+                .record_and_persist(&profile, &[entry(k.clone(), now, 1)])
+                .unwrap();
+
+            if link {
+                assert_eq!(fs::read(&target).unwrap(), b"leftover");
+                let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o644, "link target; got {mode:o}");
+            }
+            if let Some(mut opened) = opened {
+                let mut bytes = Vec::new();
+                opened.read_to_end(&mut bytes).unwrap();
+                assert_eq!(bytes, b"leftover", "link: {link}");
+            }
+            assert!(fs::symlink_metadata(&path).unwrap().is_file());
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "leftover: {leftover}; got {mode:o}");
+            let memory = PolicyStateStore::new();
+            store.load_into("default", &profile, &memory).unwrap();
+            assert_eq!(memory.query_window(&k, now).unwrap().0, expected_sum);
+        }
     }
 
     // ── owner key refusals ───────────────────────────────────────────────

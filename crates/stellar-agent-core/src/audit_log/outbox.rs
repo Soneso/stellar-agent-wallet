@@ -3995,9 +3995,13 @@ fn replacement_path(outbox: &Path) -> PathBuf {
 
 /// Creates or opens `path` for writing, truncated, with mode `0600` on Unix.
 ///
+/// The creation mode does not apply to an existing file, so the mode is also
+/// set on the open file before the caller can write to it.
+///
 /// # Errors
 ///
-/// Returns an error if the file cannot be opened or truncated.
+/// Returns an error if the file cannot be opened or truncated, or its mode
+/// cannot be set.
 pub fn create_truncated_0600(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.create(true).write(true).truncate(true);
@@ -4006,7 +4010,15 @@ pub fn create_truncated_0600(path: &Path) -> io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(crate::file_lock::OWNER_READ_WRITE_MODE);
     }
-    options.open(path)
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(fs::Permissions::from_mode(
+            crate::file_lock::OWNER_READ_WRITE_MODE,
+        ))?;
+    }
+    Ok(file)
 }
 
 /// The class of a parse failure, from a closed set that carries none of the
@@ -6187,6 +6199,23 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_truncated_0600_empties_and_restricts_an_existing_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("existing");
+        fs::write(&path, b"content").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        drop(create_truncated_0600(&path).unwrap());
+
+        let metadata = fs::metadata(&path).unwrap();
+        assert_eq!(metadata.len(), 0);
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
     }
 
     #[test]
