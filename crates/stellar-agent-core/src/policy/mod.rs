@@ -923,7 +923,7 @@ pub enum DenyReason {
     /// Code and wire code: `account.unread`.
     AccountUnread,
     /// The accounting window does not cover the account observation yet,
-    /// because the window's native coverage is younger than 300 seconds.
+    /// only because the window's native coverage is younger than 300 seconds.
     ///
     /// Code, wire code and serialized form are those of
     /// [`Self::AccountUnread`]. [`Self::retry_hint`] tells the client to

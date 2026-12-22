@@ -360,7 +360,8 @@ So does the balance read of a complete payment, claim, trustline or account crea
 Builds without a signature, sign-only and submit-only runs, and status queries do not establish it.
 Establishing coverage sets the earliest admissible close time for later balance observations to at least 300 seconds after the store's current clock reading.
 The first payment of a new profile can therefore refuse; the message then says that it can be repeated after 300 seconds.
-The repeated payment can still refuse because of a higher retained minimum, a missing amount or too little balance.
+It says so only when no higher retained minimum and no missing amount refuses too.
+The repeated payment can still refuse because of too little balance or a change of the store in between.
 Coverage belongs to one profile and does not know what another profile of the same account signs.
 A transaction signed before the marker by a host whose clock later moves
 backward lies outside that guarantee.

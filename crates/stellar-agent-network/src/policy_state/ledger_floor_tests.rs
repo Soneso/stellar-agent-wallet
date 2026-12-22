@@ -1232,6 +1232,20 @@ fn marker_establishment_matrix() {
             (wire.native_coverage, Some(floor)),
             "{case}: a later write keeps the marker and its floor"
         );
+        let marker_floor = established + ESTABLISHMENT_ALLOWANCE_MS;
+        for (bound, ledger, close) in [
+            ("a higher close-time bound", None, marker_floor + 1),
+            ("an unmet ledger bound", Some(101), marker_floor),
+        ] {
+            let mut wire = l.wire();
+            wire.admissible_floor_ledger = ledger;
+            wire.admissible_floor_close_time_ms = Some(close);
+            seal_floor(&l, wire);
+            assert!(
+                floor_unread(floor_sum(&l, Some(seen_at_close(marker_floor - 1)))),
+                "{case}: {bound} still refuses after the wait"
+            );
+        }
     }
 }
 

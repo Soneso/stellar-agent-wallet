@@ -60,34 +60,47 @@ pub(super) fn add_count(count: u32, additional: u32) -> Result<u32, WindowStoreE
         .ok_or(WindowStoreError::AccountingOverflow)
 }
 
-/// Counts retained native obligations at the balance read's observation.
-/// Release evidence is applied before requiring amounts. Neither a used
-/// disposition nor a later reconciliation observation releases this balance.
-/// A file without the native coverage marker, or an observation below an
-/// admissible floor, may miss an obligation and refuses. The refusal says to
-/// repeat the operation while the marker is younger than its allowance.
+/// The retained native exposure a balance floor counts at the balance read's
+/// observation. A file without the native coverage marker, or an observation
+/// below an admissible floor, may miss an obligation and refuses. The refusal
+/// says to repeat the operation only when the close-time floor that the marker
+/// set is all that refuses.
 pub(super) fn floor_reserved(
     wire: &super::store::WireFile,
     observation: &operations::WindowObservation,
 ) -> Result<u64, WindowStoreError> {
     let marker = wire.native_coverage.ok_or_else(unread)?;
-    if wire
+    let ledger_met = wire
         .admissible_floor_ledger
-        .is_some_and(|floor| observation.ledger < floor)
-        || wire
-            .admissible_floor_close_time_ms
-            .is_some_and(|floor| observation.close_time_floor_ms < floor)
-    {
-        let allowed_from = marker
-            .since_ms
-            .saturating_add(super::store::ESTABLISHMENT_ALLOWANCE_MS);
-        if observation.close_time_floor_ms < allowed_from {
-            return Err(WindowStoreError::PolicyDenied {
+        .is_none_or(|floor| observation.ledger >= floor);
+    let unmet_close_time = wire
+        .admissible_floor_close_time_ms
+        .filter(|floor| observation.close_time_floor_ms < *floor);
+    let marker_floor = marker
+        .since_ms
+        .saturating_add(super::store::ESTABLISHMENT_ALLOWANCE_MS);
+    match (
+        ledger_met,
+        unmet_close_time,
+        retained_native(wire, observation),
+    ) {
+        (true, None, reserved) => reserved,
+        (true, Some(floor), Ok(_)) if floor == marker_floor => {
+            Err(WindowStoreError::PolicyDenied {
                 reason: Box::new(DenyReason::AccountCoveragePending),
-            });
+            })
         }
-        return Err(unread());
+        _ => Err(unread()),
     }
+}
+
+/// Counts retained native obligations at the balance read's observation.
+/// Release evidence is applied before requiring amounts. Neither a used
+/// disposition nor a later reconciliation observation releases this balance.
+fn retained_native(
+    wire: &super::store::WireFile,
+    observation: &operations::WindowObservation,
+) -> Result<u64, WindowStoreError> {
     let mut sum = 0_i128;
     for auth in &wire.authorizations {
         if !native_counts(auth, Some(observation)) {
