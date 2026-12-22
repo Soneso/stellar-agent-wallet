@@ -1,0 +1,1 @@
+- On Unix, each write creates the headless key store with owner-only permissions (0600). The next write also makes an existing store private.

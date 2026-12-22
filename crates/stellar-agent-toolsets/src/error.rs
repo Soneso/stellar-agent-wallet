@@ -200,6 +200,13 @@ pub enum ToolsetFormatError {
         /// Description of the malformation.
         detail: String,
     },
+
+    /// A top-level text field has a structured YAML value.
+    #[error("TOOLSET.md '{key}' must be text, not a list or a mapping")]
+    FieldMustBeText {
+        /// The recognized field name.
+        key: &'static str,
+    },
 }
 
 #[cfg(test)]
@@ -219,7 +226,7 @@ mod tests {
     /// unit test in `parse` or `capability` that exercises the new variant.
     #[test]
     fn variant_count_parity() {
-        // 24 variants. Count the arms in the match below.
+        // 25 variants. Count the arms in the match below.
         fn count_variants(e: &ToolsetFormatError) -> u32 {
             match e {
                 ToolsetFormatError::Io { .. } => 1,
@@ -246,6 +253,7 @@ mod tests {
                 ToolsetFormatError::UnknownCapability => 22,
                 ToolsetFormatError::BareSignTransactionForbidden => 23,
                 ToolsetFormatError::CapabilityManifestMalformed { .. } => 24,
+                ToolsetFormatError::FieldMustBeText { .. } => 25,
             }
         }
 
@@ -281,6 +289,7 @@ mod tests {
             ToolsetFormatError::CapabilityManifestMalformed {
                 detail: String::new(),
             },
+            ToolsetFormatError::FieldMustBeText { key: "name" },
         ];
 
         let max = variants.iter().map(count_variants).max().unwrap_or(0);
@@ -289,10 +298,10 @@ mod tests {
         // to `variants`) is caught even if the match numbering looks correct.
         assert_eq!(
             variants.len(),
-            24,
+            25,
             "constructor array length changed; add the new variant to `variants`"
         );
-        assert_eq!(max, 24, "variant count changed; update parity test + doc");
+        assert_eq!(max, 25, "variant count changed; update parity test + doc");
     }
 
     /// The BareSignTransactionForbidden Display message must describe the refusal

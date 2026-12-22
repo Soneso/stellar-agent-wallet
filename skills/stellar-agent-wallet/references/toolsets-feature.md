@@ -61,7 +61,7 @@ Frontmatter fields read by the parser:
 | `description` | Required. Non-empty after trim; <= 1024 Unicode scalar values. |
 | `license` | Optional. SPDX identifier or reference to a bundled license file. |
 | `compatibility` | Optional. <= 500 Unicode scalar values. |
-| `allowed-tools` | Optional. Whitespace-tokenized list of tool names; an intersective narrowing list. |
+| `allowed-tools` | Optional. Use text with tool names separated by spaces. Installation refuses a YAML list or mapping. A key without a value does not narrow the tools granted by capabilities. |
 | `metadata` | Optional string->string map. May carry `stellar-agent-capabilities`. |
 
 The capability manifest is the space-separated value of
