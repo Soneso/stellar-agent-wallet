@@ -30,7 +30,7 @@ or transaction-write authority.
 | SEP | Spec version | Capability | Tool(s) | Read-only |
 |---|---|---|---|---|
 | SEP-7 | 0007 | Parse `web+stellar:` URI into a preview; optional fresh-`stellar.toml` origin-signature verify | `stellar_sep7_parse_uri` | yes |
-| SEP-10 | 3.4.1 | Client Web Auth (fetch, 13-point validate, submit) → JWT; ephemeral-key flow; authorized mainnet completion for bound x402 identity authentication | used by the x402 identity gate | n/a |
+| SEP-10 | 3.4.1 | Client Web Auth (fetch, 13-point validate, submit) → JWT; ephemeral-key flow; authorized completion with a message-use receipt, used on Mainnet by the x402 identity gate | used by the x402 identity gate | n/a |
 | SEP-6 | 0006 | Discovery only, `GET /info` capability set | `stellar_sep6_deposit_info` | yes |
 | SEP-24 | 0024 | Interactive deposit/withdraw URL via `POST .../interactive`; returned for browser hand-off | `stellar_sep24_interactive_url` | no (uses JWT) |
 | SEP-29 | 0029 | Refuse a memo-less payment to a G account whose `config.memo_required` entry is `1` | `stellar_pay`, `stellar_pay_commit`, CLI `pay` | n/a |
@@ -72,7 +72,7 @@ Ordinary ephemeral authentication refuses a mainnet passphrase before key genera
 - The ordinary identity gate refuses mainnet with `identity.mainnet_signing_forbidden` before it fetches `stellar.toml`.
 - `identity.mainnet_authorization_refused` reports that the bound identity authentication refused before submitting a signed challenge.
 - In the authorized flow, the challenge must name the ephemeral account before message authorization and again before signing.
-- The authorized flow exists only in builds with the `mainnet-write` feature.
+- Authorized SEP-10 completion works on Testnet in both builds. On Mainnet it requires `mainnet-write`, as does the authorized x402 identity gate, which runs only there.
 
 ## SEP-6 and SEP-24: anchor deposit/withdraw
 
@@ -141,7 +141,8 @@ SEP-43 wire codes (`error.code` under the standard envelope, from `Sep43Error::w
 | `sep43.horizon_error`, `sep43.rpc_error` | External service error |
 | `sep43.invalid_xdr`, `sep43.invalid_address`, `sep43.invalid_network_passphrase`, `sep43.missing_address`, `sep43.malformed_auth_entry`, `sep43.invalid_message` | Client-invalid request |
 | `sep43.user_rejected` | User rejected |
-| `sep43.mainnet_signing_forbidden`, `sep43.mainnet_authorization_refused` | Library mainnet signing paths refused |
+| `sep43.mainnet_signing_forbidden` | Ordinary library signing path refused mainnet |
+| `sep43.mainnet_authorization_refused` | Authorized library signing path refused a checked Testnet or Mainnet authorization |
 
 The transaction and auth-entry tools refuse XDR containing a muxed contract
 address (W) with `sep43.invalid_xdr` before key access or storing a request.

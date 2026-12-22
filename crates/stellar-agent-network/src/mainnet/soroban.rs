@@ -146,8 +146,8 @@ pub(crate) fn chain_network_id(chain: Caip2) -> [u8; 32] {
 /// Requires `address` to be the account of the signer key `signer`; any other
 /// account, a contract or a muxed account refuses with `PreimageAddress`.
 ///
-/// The one address comparison of a type 10 preimage, the mainnet signing
-/// payload and the final entry's credentials.
+/// The one address comparison of a type 10 preimage, the checked-chain
+/// signing payload and the final entry's credentials.
 pub(crate) fn check_signer_address(
     address: &ScAddress,
     signer: &[u8; 32],

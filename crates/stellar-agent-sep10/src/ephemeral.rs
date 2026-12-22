@@ -16,19 +16,17 @@
 //! 6. The `SigningKey` drops at end of function scope and is zeroed automatically
 //!    via `ed25519_dalek::SigningKey`'s `ZeroizeOnDrop` impl (dalek 3.0.0).
 //!
-//! A mainnet challenge is signed only in two steps.
-//! [`prepare_ephemeral_auth`] generates the key and fetches and validates the
-//! challenge into a sealed [`PreparedEphemeralAuth`], whose message facts the
-//! caller authorizes and consumes. `complete_ephemeral_auth_authorized` then
-//! checks the challenge against the consumed authorization's receipt, signs
-//! once, verifies the signature and submits it. The completion exists only in
-//! builds with the `mainnet-write` feature.
+//! Checked authentication on Testnet and Mainnet has two steps.
+//! [`prepare_ephemeral_auth`] generates the key and seals the validated
+//! challenge in a [`PreparedEphemeralAuth`]. The caller obtains and consumes
+//! a message authorization for its facts. [`complete_ephemeral_auth_authorized`]
+//! checks the receipt, signs once, verifies the signature and submits it.
 //!
 //! # Memory discipline
 //!
 //! The ephemeral key lifetime is bounded to one authentication: the stack
 //! frame of [`auth_with_ephemeral_key`], or the [`PreparedEphemeralAuth`]
-//! value that `complete_ephemeral_auth_authorized` consumes. The key is
+//! value that [`complete_ephemeral_auth_authorized`] consumes. The key is
 //! throwaway one-shot and is zeroed automatically on drop via
 //! `ZeroizeOnDrop`. No mlock is required for a per-request throwaway key.
 
@@ -42,15 +40,14 @@ use ed25519_dalek::{Signer, SigningKey};
 use rand_core::OsRng;
 use stellar_agent_core::error::{MAINNET_SIGNING_REFUSAL_DETAIL, NetworkError, WalletError};
 use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
-#[cfg(all(feature = "mainnet-write", any(test, feature = "test-helpers")))]
+use stellar_agent_network::CheckedChain;
+#[cfg(any(test, feature = "test-helpers"))]
 use stellar_agent_network::mainnet::AuthorizationId;
 use stellar_agent_network::mainnet::MessageDomain;
-#[cfg(feature = "mainnet-write")]
 use stellar_agent_network::mainnet::message::{
     ChallengeFacts, MessageUseReceipt, check_challenge_against_receipt,
 };
 use stellar_agent_network::mainnet::message::{MessageFacts, check_client_account};
-#[cfg(feature = "mainnet-write")]
 use stellar_agent_network::mainnet::{
     MainnetAuthorizationError, MainnetConsumer, MainnetPrecondition,
 };
@@ -99,7 +96,7 @@ fn mainnet_signing_forbidden() -> Sep10Error {
     }
 }
 
-/// Maps a reported mainnet authorization error to its SEP-10 error.
+/// Maps a reported authorization error to its SEP-10 error.
 ///
 /// `network.mainnet_write_forbidden` stays the signing refusal; every other
 /// error is the generic authorization refusal, which names no precondition.
@@ -131,10 +128,9 @@ fn authorization_error(error: &WalletError) -> Sep10Error {
 /// Pass `None` to derive it from the host of `web_auth_endpoint` with
 /// [`web_auth_domain_for_endpoint`].
 ///
-/// A client on the mainnet passphrase is refused before a key is generated
-/// and before any request: a mainnet challenge is signed only through
-/// [`prepare_ephemeral_auth`] and `complete_ephemeral_auth_authorized`, which
-/// exists only in builds with the `mainnet-write` feature.
+/// This entry refuses the mainnet passphrase before key generation or any
+/// request. Mainnet requires [`prepare_ephemeral_auth`] followed by
+/// [`complete_ephemeral_auth_authorized`].
 ///
 /// # Steps
 ///
@@ -230,13 +226,10 @@ pub async fn auth_with_ephemeral_key(
 /// A fetched and validated challenge with the ephemeral key that will sign
 /// it, before any signature.
 ///
-/// Produced only by [`prepare_ephemeral_auth`] and consumed by
-/// `complete_ephemeral_auth_authorized`, which exists only in builds with the
-/// `mainnet-write` feature, so one ephemeral key signs at most one challenge.
-/// It is neither `Clone` nor serializable. In those builds the network the
-/// challenge was validated under is sealed inside: no getter exposes it and
-/// no caller can replace it, so the completion compares it with its own
-/// client's network.
+/// [`prepare_ephemeral_auth`] seals the validated network and endpoint here.
+/// [`complete_ephemeral_auth_authorized`] consumes this value and checks the
+/// sealed network against the receipt and the completing client's network.
+/// The value is neither `Clone` nor serializable, so the key signs at most once.
 pub struct PreparedEphemeralAuth {
     /// The one-shot key, zeroed on drop.
     key: SigningKey,
@@ -252,7 +245,6 @@ pub struct PreparedEphemeralAuth {
     /// passphrase it was validated under.
     content_digest: [u8; 32],
     /// SHA-256 of the passphrase the challenge was validated under.
-    #[cfg(feature = "mainnet-write")]
     validated_network_id: [u8; 32],
 }
 
@@ -283,7 +275,7 @@ impl PreparedEphemeralAuth {
         }
     }
 
-    /// The message facts a mainnet authorization of this challenge binds.
+    /// The message facts an authorization of this challenge binds.
     #[must_use]
     pub fn message_facts(&self) -> MessageFacts {
         MessageFacts {
@@ -315,12 +307,10 @@ enum ClientAccount {
 /// one the challenge answer had to name and under which the server signature
 /// was verified, so it is the validated network the prepared value seals.
 ///
-/// The prepare step signs nothing and refuses no network.
-/// `complete_ephemeral_auth_authorized`, which exists only in builds with the
-/// `mainnet-write` feature, signs the prepared challenge once a mainnet
-/// authorization of [`PreparedEphemeralAuth::message_facts`] has been
-/// consumed. `web_auth_domain` is typically
-/// [`web_auth_domain_for_endpoint`] of the endpoint.
+/// The caller must match the host of `web_auth_endpoint` to `web_auth_domain`
+/// using [`web_auth_domain_for_endpoint`]. The receipt binds the domain but
+/// omits the endpoint where [`complete_ephemeral_auth_authorized`] submits
+/// the signed challenge.
 ///
 /// # Errors
 ///
@@ -389,7 +379,6 @@ async fn prepare_body(
         web_auth_endpoint: web_auth_endpoint.to_owned(),
         home_domain: home_domain.to_owned(),
         content_digest,
-        #[cfg(feature = "mainnet-write")]
         validated_network_id: crate::challenge::network_id(client.network_passphrase()),
     })
 }
@@ -416,8 +405,12 @@ async fn complete_ephemeral_auth(
 // The authorized completion
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Signs a prepared mainnet challenge under a consumed message authorization
-/// and submits it.
+/// Signs and submits a prepared challenge under a consumed Testnet or
+/// Mainnet message authorization.
+///
+/// The caller must match the endpoint host to the web auth domain when
+/// calling [`prepare_ephemeral_auth`]. The receipt binds the domain, and
+/// the signed challenge goes to the endpoint sealed during preparation.
 ///
 /// `receipt` is the proof that the authorization of
 /// [`PreparedEphemeralAuth::message_facts`] was durably consumed, so the
@@ -429,9 +422,9 @@ async fn complete_ephemeral_auth(
 /// 3. Assemble the message facts and the challenge facts: the sealed
 ///    validated network and this client's network.
 /// 4. Check the challenge against the receipt with
-///    [`check_challenge_against_receipt`]: both networks mainnet, the
-///    consumer, the authorization lifetime, the content digest, the key, the
-///    domains and server key, and the client account.
+///    [`check_challenge_against_receipt`]. Both networks must match the
+///    receipt's chain. The check also covers the consumer, authorization
+///    lifetime, digest, key, domains, server key and client account.
 /// 5. Sign the recomputed hash once and attach the signature.
 /// 6. Verify the attached signature under the ephemeral public key.
 /// 7. Submit the signed challenge and require the session `sub` to be the
@@ -439,10 +432,6 @@ async fn complete_ephemeral_auth(
 ///
 /// A refusal of steps 1, 4 and 6 logs its precondition under this path and
 /// returns [`Sep10Error::MainnetAuthorizationRefused`], which names none.
-///
-/// The Message authorization is consumed before the SEP-10 signature.
-///
-/// Exists only in builds with the `mainnet-write` feature.
 ///
 /// # Errors
 ///
@@ -456,12 +445,11 @@ async fn complete_ephemeral_auth(
 ///   twenty signatures.
 /// - The HTTP, JWT and [`Sep10Error::SessionAccountMismatch`] errors of the
 ///   submission.
-#[cfg(feature = "mainnet-write")]
-pub async fn complete_ephemeral_auth_authorized(
+pub async fn complete_ephemeral_auth_authorized<C: CheckedChain>(
     client: &Sep10Client,
     prepared: PreparedEphemeralAuth,
     consumer: MainnetConsumer,
-    receipt: &MessageUseReceipt,
+    receipt: &MessageUseReceipt<C>,
 ) -> Result<Sep10Session, Sep10Error> {
     const PATH: &str = "complete_ephemeral_auth_authorized";
     let refuse = |error: MainnetAuthorizationError| authorization_error(&error.report(PATH));
@@ -510,7 +498,6 @@ pub async fn complete_ephemeral_auth_authorized(
 }
 
 /// Whether `signature` is a valid ed25519 signature of `payload` under `key`.
-#[cfg(feature = "mainnet-write")]
 fn signature_verifies(key: &[u8; 32], payload: &[u8; 32], signature: &[u8; 64]) -> bool {
     ed25519_dalek::VerifyingKey::from_bytes(key).is_ok_and(|key| {
         key.verify_strict(payload, &ed25519_dalek::Signature::from_bytes(signature))
@@ -564,7 +551,7 @@ async fn submit_and_check_session(
 // Signing observation hooks
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[cfg(all(feature = "mainnet-write", any(test, feature = "test-helpers")))]
+#[cfg(any(test, feature = "test-helpers"))]
 thread_local! {
     /// The receipt ids the authorized completion signed under on this
     /// thread, each recorded immediately before its signature.
@@ -580,7 +567,7 @@ thread_local! {
 ///
 /// Each id is recorded immediately before the signature, after every check
 /// of the challenge against its receipt passed.
-#[cfg(all(feature = "mainnet-write", any(test, feature = "test-helpers")))]
+#[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)]
 pub fn take_authorized_signings_for_test() -> Vec<AuthorizationId> {
     AUTHORIZED_SIGNINGS.with(std::cell::RefCell::take)
@@ -588,20 +575,20 @@ pub fn take_authorized_signings_for_test() -> Vec<AuthorizationId> {
 
 /// Makes the next authorized signature on this thread fail its verification,
 /// so the completion refuses after signing and before the submission.
-#[cfg(all(feature = "mainnet-write", any(test, feature = "test-helpers")))]
+#[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)]
 pub fn corrupt_next_signature_for_test() {
     CORRUPT_NEXT_SIGNATURE.with(|flag| flag.set(true));
 }
 
 /// Reads and clears the corruption flag.
-#[cfg(all(feature = "mainnet-write", any(test, feature = "test-helpers")))]
+#[cfg(any(test, feature = "test-helpers"))]
 fn take_corruption_request() -> bool {
     CORRUPT_NEXT_SIGNATURE.with(|flag| flag.replace(false))
 }
 
 /// `signature` with bit 0 of byte 0 flipped when a corruption was requested.
-#[cfg(all(feature = "mainnet-write", any(test, feature = "test-helpers")))]
+#[cfg(any(test, feature = "test-helpers"))]
 fn corrupt_if_requested(mut signature: [u8; 64]) -> [u8; 64] {
     if take_corruption_request() {
         signature[0] ^= 1;
@@ -795,8 +782,15 @@ mod tests {
         reason = "test-only; panics acceptable in unit tests"
     )]
 
+    use super::{
+        MainnetConsumer, Sep10Client, complete_ephemeral_auth_authorized,
+        take_authorized_signings_for_test,
+    };
     use ed25519_dalek::SigningKey;
     use stellar_agent_core::protocol_consts::MAX_TRANSACTION_OPERATIONS;
+    use stellar_agent_network::signing::test_support::{
+        TESTNET_HOME_DOMAIN as PREPARE_HOME_DOMAIN, TestnetSorobanFixture, native_testnet_sac,
+    };
 
     // ── Wiremock full-flow tests ──────────────────────────────────────────────
 
@@ -1080,7 +1074,6 @@ mod tests {
 
     const MAINNET: &str = "Public Global Stellar Network ; September 2015";
     const TESTNET: &str = "Test SDF Network ; September 2015";
-    const PREPARE_HOME_DOMAIN: &str = "anchor.example.com";
     const PREPARE_WEB_AUTH_DOMAIN: &str = "auth.anchor.example.com";
 
     fn generated_keys() -> usize {
@@ -1330,6 +1323,152 @@ mod tests {
         fn endpoint(&self) -> String {
             format!("{}/auth", self.server.uri())
         }
+
+        async fn prepare(
+            &self,
+            client: &Sep10Client,
+        ) -> Result<super::PreparedEphemeralAuth, super::Sep10Error> {
+            super::prepare_ephemeral_auth(
+                client,
+                &self.endpoint(),
+                PREPARE_HOME_DOMAIN,
+                &strkey(server_key().verifying_key().to_bytes()),
+                PREPARE_WEB_AUTH_DOMAIN,
+            )
+            .await
+        }
+    }
+
+    async fn testnet_completion(label: &str) -> (TestnetSorobanFixture, Sep10Client) {
+        let fixture = TestnetSorobanFixture::new(
+            label,
+            MainnetConsumer::X402Authenticated,
+            false,
+            native_testnet_sac(),
+            -7,
+        )
+        .await;
+        (fixture, Sep10Client::new_for_unit_test(TESTNET).unwrap())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    async fn testnet_receipt_authenticates_the_served_account() {
+        let (fixture, client) = testnet_completion("sep10-session").await;
+        let double = Sep10Double::start(TESTNET, None, 1, 1).await;
+        let prepared = double.prepare(&client).await.unwrap();
+        let receipt = fixture.produce_message_receipt(&prepared.message_facts());
+        let signed = signatures();
+        let session = complete_ephemeral_auth_authorized(
+            &client,
+            prepared,
+            MainnetConsumer::X402Authenticated,
+            &receipt,
+        )
+        .await
+        .unwrap();
+        assert_eq!(signatures(), signed + 1);
+        assert_eq!(take_authorized_signings_for_test(), [receipt.id()]);
+        assert_eq!(session.account_id(), double.served.lock().unwrap().account);
+        double.server.verify().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    async fn testnet_receipt_refuses_before_signing() {
+        use Case::{
+            ClockError, CompletedOnMainnet, Expired, OtherConsumer, OtherPreparation,
+            PreparedOnMainnet,
+        };
+        use stellar_agent_network::clock::set_clock_error_for_test;
+
+        #[derive(Debug)]
+        enum Case {
+            OtherPreparation,
+            PreparedOnMainnet,
+            CompletedOnMainnet,
+            OtherConsumer,
+            Expired,
+            ClockError,
+        }
+
+        let (fixture, client) = testnet_completion("sep10-refusal").await;
+        let mainnet = Sep10Client::new_for_unit_test(MAINNET).unwrap();
+        for case in [
+            OtherPreparation,
+            PreparedOnMainnet,
+            CompletedOnMainnet,
+            OtherConsumer,
+            Expired,
+            ClockError,
+        ] {
+            fixture.clock.set(fixture.now);
+            let (preparing, passphrase, completing, gets) = match case {
+                PreparedOnMainnet => (&mainnet, MAINNET, &client, 1),
+                CompletedOnMainnet => (&client, TESTNET, &mainnet, 1),
+                OtherPreparation => (&client, TESTNET, &client, 2),
+                _ => (&client, TESTNET, &client, 1),
+            };
+            let double = Sep10Double::start(passphrase, None, gets, 0).await;
+            let prepared = double.prepare(preparing).await.unwrap();
+            let mut facts = prepared.message_facts();
+            let mut consumer = MainnetConsumer::X402Authenticated;
+            match case {
+                OtherPreparation => facts = double.prepare(&client).await.unwrap().message_facts(),
+                PreparedOnMainnet | CompletedOnMainnet => {
+                    // Match the completing client's digest to isolate the network mismatch.
+                    facts.content_digest = independent_payload_hash(
+                        &double.served.lock().unwrap().envelope,
+                        completing.network_passphrase(),
+                    );
+                }
+                OtherConsumer => consumer = MainnetConsumer::X402Create,
+                Expired | ClockError => {}
+            }
+            let receipt = fixture.produce_message_receipt(&facts);
+            if matches!(case, Expired) {
+                fixture.clock.set(fixture.now + 600_000);
+            }
+            let _guard = matches!(case, ClockError).then(set_clock_error_for_test);
+            let signed = signatures();
+            let error =
+                complete_ephemeral_auth_authorized(completing, prepared, consumer, &receipt)
+                    .await
+                    .unwrap_err();
+            assert_eq!(
+                error.wire_code(),
+                "sep10.mainnet_authorization_refused",
+                "{case:?}"
+            );
+            assert_eq!(signatures(), signed, "{case:?}");
+            assert!(take_authorized_signings_for_test().is_empty(), "{case:?}");
+            double.server.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    async fn testnet_receipt_refuses_a_corrupted_signature_before_submission() {
+        let (fixture, client) = testnet_completion("sep10-corrupt").await;
+        let double = Sep10Double::start(TESTNET, None, 1, 0).await;
+        let prepared = double.prepare(&client).await.unwrap();
+        let receipt = fixture.produce_message_receipt(&prepared.message_facts());
+        let signed = signatures();
+        super::corrupt_next_signature_for_test();
+        let error = complete_ephemeral_auth_authorized(
+            &client,
+            prepared,
+            MainnetConsumer::X402Authenticated,
+            &receipt,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.wire_code(), "sep10.mainnet_authorization_refused");
+        assert_eq!(signatures(), signed + 1);
+        double.server.verify().await;
     }
 
     /// The existing entry refuses a mainnet client before it generates a key
@@ -1396,15 +1535,7 @@ mod tests {
             let client = crate::client::Sep10Client::new_for_unit_test(passphrase).unwrap();
             let signed = signatures();
             let generated = generated_keys();
-            let prepared = super::prepare_ephemeral_auth(
-                &client,
-                &double.endpoint(),
-                PREPARE_HOME_DOMAIN,
-                &strkey(server_key().verifying_key().to_bytes()),
-                PREPARE_WEB_AUTH_DOMAIN,
-            )
-            .await
-            .unwrap();
+            let prepared = double.prepare(&client).await.unwrap();
             assert_eq!(generated_keys(), generated + 1, "{passphrase}");
             assert_eq!(signatures(), signed, "{passphrase}");
             let (account, envelope) = {
@@ -1438,22 +1569,13 @@ mod tests {
 
     /// The prepare step seals the network the challenge was validated under:
     /// the SHA-256 of the client's passphrase.
-    #[cfg(feature = "mainnet-write")]
     #[tokio::test]
     async fn prepare_seals_the_validated_network() {
         use sha2::{Digest, Sha256};
         for passphrase in [MAINNET, TESTNET] {
             let double = Sep10Double::start(passphrase, None, 1, 0).await;
             let client = crate::client::Sep10Client::new_for_unit_test(passphrase).unwrap();
-            let prepared = super::prepare_ephemeral_auth(
-                &client,
-                &double.endpoint(),
-                PREPARE_HOME_DOMAIN,
-                &strkey(server_key().verifying_key().to_bytes()),
-                PREPARE_WEB_AUTH_DOMAIN,
-            )
-            .await
-            .unwrap();
+            let prepared = double.prepare(&client).await.unwrap();
             let expected: [u8; 32] = Sha256::digest(passphrase.as_bytes()).into();
             assert_eq!(prepared.validated_network_id, expected, "{passphrase}");
             double.server.verify().await;
@@ -1467,15 +1589,7 @@ mod tests {
         let double = Sep10Double::start(MAINNET, Some([0x44; 32]), 1, 0).await;
         let client = crate::client::Sep10Client::new_for_unit_test(MAINNET).unwrap();
         let signed = signatures();
-        let err = super::prepare_ephemeral_auth(
-            &client,
-            &double.endpoint(),
-            PREPARE_HOME_DOMAIN,
-            &strkey(server_key().verifying_key().to_bytes()),
-            PREPARE_WEB_AUTH_DOMAIN,
-        )
-        .await
-        .unwrap_err();
+        let err = double.prepare(&client).await.unwrap_err();
         assert!(
             matches!(err, crate::error::Sep10Error::MainnetAuthorizationRefused),
             "{err:?}"
@@ -1563,15 +1677,7 @@ mod tests {
     async fn the_prepared_value_prints_no_key_and_no_envelope() {
         let double = Sep10Double::start(TESTNET, None, 1, 0).await;
         let client = crate::client::Sep10Client::new_for_unit_test(TESTNET).unwrap();
-        let prepared = super::prepare_ephemeral_auth(
-            &client,
-            &double.endpoint(),
-            PREPARE_HOME_DOMAIN,
-            &strkey(server_key().verifying_key().to_bytes()),
-            PREPARE_WEB_AUTH_DOMAIN,
-        )
-        .await
-        .unwrap();
+        let prepared = double.prepare(&client).await.unwrap();
         let debug = format!("{prepared:?}");
         let served = double.served.lock().unwrap();
         assert!(debug.contains(&served.account), "{debug}");
@@ -1594,7 +1700,6 @@ mod tests {
 
     /// The verification helper accepts the signature of the payload under
     /// the key and refuses one flipped bit.
-    #[cfg(feature = "mainnet-write")]
     #[test]
     fn the_signature_verification_refuses_a_flipped_bit() {
         use ed25519_dalek::Signer as _;
@@ -1609,7 +1714,6 @@ mod tests {
 
     /// The corruption flag is consumed by the first read, and the signing
     /// observation starts empty.
-    #[cfg(feature = "mainnet-write")]
     #[test]
     fn the_test_hooks_hold_one_request_and_start_empty() {
         assert!(super::take_authorized_signings_for_test().is_empty());
@@ -1659,7 +1763,6 @@ mod tests {
 
     /// The content digest is the payload hash under the given passphrase,
     /// and the attached signature is a signature of it by the key.
-    #[cfg(feature = "mainnet-write")]
     #[test]
     fn the_signed_hash_is_the_content_digest() {
         use stellar_xdr::{Limits, ReadXdr, TransactionEnvelope};

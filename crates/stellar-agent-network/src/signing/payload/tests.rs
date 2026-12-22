@@ -19,6 +19,9 @@ use stellar_xdr::{
 };
 
 use super::*;
+use crate::signing::test_support::{
+    TESTNET_EXPIRATION_LEDGER, TESTNET_SIGNER_SEED, account_of, network_id,
+};
 use crate::submit::bytes_to_hex;
 
 /// The SEP-23 hash of [`kat_tx_envelope`] under the testnet passphrase,
@@ -47,14 +50,10 @@ const SDK_PREIMAGE_V1_JSON: &str =
 const SDK_PREIMAGE_V2_JSON: &str =
     include_str!("../../../../../interop/stellar-sdk-v17/fixtures/preimage-v2.json");
 
-const TESTNET_SIGNER_SEED: [u8; 32] = [0x2a; 32];
 const TESTNET_OTHER_SEED: [u8; 32] = [0x3b; 32];
-const TESTNET_EPHEMERAL: [u8; 32] = [0x7e; 32];
-const TESTNET_HOME_DOMAIN: &str = "merchant.example.com";
 const TESTNET_TOKEN: [u8; 32] = [3; 32];
 const TESTNET_FIXED_NOW: u64 = 1_800_000_000_000;
 const TESTNET_NONCE: i64 = -7;
-const TESTNET_EXPIRATION_LEDGER: u32 = 1_060;
 
 fn kat_inner() -> TransactionV1Envelope {
     TransactionV1Envelope {
@@ -104,10 +103,6 @@ fn tx_v0_envelope() -> TransactionEnvelope {
         },
         signatures: VecM::default(),
     })
-}
-
-fn network_id(passphrase: &str) -> [u8; 32] {
-    Sha256::digest(passphrase.as_bytes()).into()
 }
 
 fn invocation(function: &str) -> SorobanAuthorizedInvocation {
@@ -174,12 +169,6 @@ fn the_transaction_constructors_refuse_mainnet_and_tx_v0() {
     assert_codec_failed(
         &TxSigningPayload::for_envelope(&tx_v0_envelope(), TESTNET_PASSPHRASE).unwrap_err(),
     );
-}
-
-fn account_of(key: [u8; 32]) -> ScAddress {
-    ScAddress::Account(stellar_xdr::AccountId(
-        stellar_xdr::PublicKey::PublicKeyTypeEd25519(Uint256(key)),
-    ))
 }
 
 /// A Soroban payload is refused for a mainnet preimage of either type and
@@ -260,19 +249,11 @@ fn the_message_payload_is_the_sep53_digest() {
 mod checked_testnet {
     use std::time::Duration;
 
-    use base64::Engine as _;
     use stellar_agent_core::approval::mainnet_fixtures::{
-        ALLOWED_DESTINATION, ENABLEMENT_NONCE, MainnetConsentFixture, set_fixture_oracle,
-    };
-    use stellar_agent_core::approval::subject::{
-        approval_subject_x402, approval_subject_x402_authenticated, soroban_intent_digest,
-    };
-    use stellar_agent_core::approval::witness::{
-        ApprovalExpectation, ApprovalWitness, ApprovedKind, verify_approval,
+        ALLOWED_DESTINATION, MainnetConsentFixture,
     };
     use stellar_agent_core::approval::{
-        ClassicIntent, IntentAsset, IntentBase, IntentPayload, MemoFact, PendingApproval,
-        process_uid_for_attestation,
+        ClassicIntent, IntentAsset, IntentBase, IntentPayload, MemoFact,
     };
     use stellar_agent_core::asset_id::CanonicalAsset;
     use stellar_agent_core::cross_check::{CrossCheckValue, ThresholdSet};
@@ -280,20 +261,11 @@ mod checked_testnet {
     use stellar_agent_core::mainnet::decision::{
         EvaluationScope, MainnetDecision, MainnetEvaluationRequest, evaluate_mainnet,
     };
-    use stellar_agent_core::mainnet::enablement::{EnablementRecord, verify_enablement};
+    use stellar_agent_core::mainnet::enablement::EnablementRecord;
     use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
-    use stellar_agent_core::policy::v1::{ActionKind, ValueClass, ValueLeg};
-    use stellar_agent_core::policy::{McpToolRegistration, ToolDescriptor, ToolValueKind};
-    use stellar_agent_core::profile::ProtectionSetting;
-    use stellar_agent_core::profile::name::{ProfileNameSource, ResolvedProfileName};
-    use stellar_agent_core::profile::schema::{Profile, signer_identity_entry_ref};
-    use stellar_agent_core::profile::signer_identity::SignerIdentityRecord;
-    use stellar_agent_test_support::EchoIdResponder;
-    use stellar_agent_test_support::signed_envelope::{
-        SignedTestEnvelope, get_network_result, public_key_for_seed,
-    };
+    use stellar_agent_test_support::signed_envelope::{SignedTestEnvelope, public_key_for_seed};
     use stellar_agent_test_support::webauthn::fixture_authenticator;
-    use stellar_xdr::{Int128Parts, ReadXdr as _, ScVal, TransactionEnvelope};
+    use stellar_xdr::{ReadXdr as _, TransactionEnvelope};
 
     use super::*;
     use crate::clock::TestClockGuard;
@@ -301,168 +273,27 @@ mod checked_testnet {
         AccountObservation, ClassicInputs, DestinationObservation, MemoObservation,
         PayWitnessInputs, obtain_classic_witness_bound,
     };
-    use crate::keyring::{EnrolledRole, EnrolledSigner, enrolled_signer};
-    use crate::mainnet::audit_readiness::AuditReadiness;
+    use crate::keyring::EnrolledSigner;
     use crate::mainnet::authority::MainnetAuthority;
-    use crate::mainnet::authorization::{SorobanIntent as IntentUse, Transaction as TxUse};
-    use crate::mainnet::message::{MessageFacts, MessageUseReceipt};
-    use crate::mainnet::resolve::{
-        MessageSignRequest, SorobanIntent as ResolveSorobanIntent, SorobanIntentRequest,
-        TxSignRequest, consume_message_sign, resolve_canonical_tx_sign, resolve_message_sign,
-        resolve_soroban_intent, resolve_tx_sign,
-    };
-    use crate::mainnet::{AuthorizationId, MainnetConsumer, MessageDomain};
+    use crate::mainnet::authorization::Transaction as TxUse;
+    use crate::mainnet::resolve::{TxSignRequest, resolve_canonical_tx_sign, resolve_tx_sign};
+    use crate::mainnet::{AuthorizationId, MainnetConsumer};
     use crate::operation_entry::{begin_canonical_attempt, next_attempt_link};
     use crate::policy_state::{
-        ApprovalRecorder, BusinessId, ConsentPayload, ConsentRow, IntentSlot, OpenOutcome,
-        OpenRequest, OperationAudit, OperationKind, OperationLink, OperationRecorder,
-        OperationTool, PendingApprovalFacts, PersistedWindowStore,
+        BusinessId, IntentSlot, OpenOutcome, OpenRequest, OperationKind, OperationLink,
+        OperationRecorder, OperationTool, PersistedWindowStore,
     };
-    use crate::{
-        CheckedWriteContext, MainnetEndpointFlags, NetworkContext, StellarRpcClient, Testnet,
+    use crate::signing::test_support::{
+        NoopAudit, checked_context, enroll_agent, mock_testnet_server, protect_testnet_profile,
+        testnet_descriptor, verify_fixture_enablement,
     };
-
-    pub(super) struct NoopAudit;
-
-    impl OperationAudit for NoopAudit {
-        fn append(&mut self, _: stellar_agent_core::audit_log::AuditEntry) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    pub(super) fn signer_pubkey() -> [u8; 32] {
-        public_key_for_seed(TESTNET_SIGNER_SEED)
-    }
+    pub(super) use crate::signing::test_support::{
+        TestnetSorobanFixture, audit_proof, native_testnet_sac,
+    };
+    use crate::{CheckedWriteContext, StellarRpcClient, Testnet};
 
     pub(super) fn other_pubkey() -> [u8; 32] {
         public_key_for_seed(TESTNET_OTHER_SEED)
-    }
-
-    fn protect_testnet_profile(name: &str, p: &mut Profile) {
-        let audit_path = p.audit_log_path.clone();
-        *p = Profile::builder_testnet_named(
-            name,
-            &format!("stellar-agent-signer-{name}"),
-            &stellar_strkey::ed25519::PublicKey(signer_pubkey()).to_string(),
-            "nonce",
-            "default",
-        )
-        .protections(ProtectionSetting::MainnetEquivalent)
-        .rpc_url("https://rpc.example.invalid")
-        .build();
-        p.audit_log_path = audit_path;
-        set_fixture_oracle(p);
-    }
-
-    fn checked_context(f: &MainnetConsentFixture) -> CheckedWriteContext<Testnet> {
-        NetworkContext::testnet_write(
-            f.profile(),
-            &ResolvedProfileName::from_flag(f.name()),
-            &f.home().join("profiles"),
-            MainnetEndpointFlags::default(),
-        )
-        .unwrap()
-    }
-
-    fn verify_fixture_enablement(
-        f: &MainnetConsentFixture,
-        policy: &VerifiedPolicy,
-    ) -> EnablementRecord {
-        verify_enablement(
-            policy,
-            f.name(),
-            ProfileNameSource::Flag,
-            f.profile(),
-            &f.home().join("profiles"),
-            &|_| Ok(ENABLEMENT_NONCE.into()),
-        )
-        .unwrap()
-    }
-
-    fn enroll_agent(f: &MainnetConsentFixture) -> EnrolledSigner {
-        let owner = ed25519_dalek::SigningKey::from_bytes(&[11; 32]);
-        let entry = signer_identity_entry_ref(&f.profile().mcp_signer_default);
-        let record =
-            SignerIdentityRecord::signed_for_test(signer_pubkey(), f.name(), f.profile(), &owner);
-        crate::keyring::write_keyring_string(&entry, &record.render().unwrap()).unwrap();
-        enrolled_signer(
-            f.name(),
-            &f.home().join("profiles"),
-            f.profile(),
-            EnrolledRole::Agent,
-            &signer_pubkey(),
-            &owner.verifying_key().to_bytes(),
-        )
-        .unwrap()
-    }
-
-    pub(super) fn audit_proof(f: &MainnetConsentFixture) -> AuditReadiness {
-        crate::keyring::load_or_mint_secret_32(&f.profile().audit_log_hash_chain_key_id).unwrap();
-        crate::mainnet::audit_readiness::audit_readiness(f.profile(), f.name()).unwrap()
-    }
-
-    async fn mock_testnet_server(source: &SignedTestEnvelope) -> wiremock::MockServer {
-        use wiremock::matchers::{body_partial_json, method};
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(method("POST"))
-            .and(body_partial_json(
-                serde_json::json!({"method": "getNetwork"}),
-            ))
-            .respond_with(EchoIdResponder::new(get_network_result(TESTNET_PASSPHRASE)))
-            .mount(&server)
-            .await;
-        wiremock::Mock::given(method("POST"))
-            .and(body_partial_json(
-                serde_json::json!({"method": "getLedgerEntries"}),
-            ))
-            .respond_with(EchoIdResponder::new(source.ledger_entries_result()))
-            .mount(&server)
-            .await;
-        server
-    }
-
-    fn testnet_descriptor(name: &'static str) -> ToolDescriptor {
-        let mut tool = ToolDescriptor::from_registration(&McpToolRegistration {
-            name,
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: ToolValueKind::MovesValue,
-        });
-        tool.chain_id = Caip2::Testnet.caip2_str().to_owned();
-        tool
-    }
-
-    pub(super) fn native_testnet_sac() -> [u8; 32] {
-        let id = CanonicalAsset::Native
-            .sac_contract_id(TESTNET_PASSPHRASE)
-            .unwrap();
-        stellar_strkey::Contract::from_string(&id).unwrap().0
-    }
-
-    pub(super) fn transfer_invocation(
-        contract: [u8; 32],
-        from: ScAddress,
-        to: ScAddress,
-        amount_lo: u64,
-    ) -> SorobanAuthorizedInvocation {
-        SorobanAuthorizedInvocation {
-            function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
-                contract_address: ScAddress::Contract(ContractId(Hash(contract))),
-                function_name: "transfer".try_into().unwrap(),
-                args: vec![
-                    ScVal::Address(from),
-                    ScVal::Address(to),
-                    ScVal::I128(Int128Parts {
-                        hi: 0,
-                        lo: amount_lo,
-                    }),
-                ]
-                .try_into()
-                .unwrap(),
-            }),
-            sub_invocations: VecM::default(),
-        }
     }
 
     /// A genuine checked protected-Testnet classic payment fixture pinned at
@@ -685,327 +516,7 @@ mod checked_testnet {
         }
     }
 
-    /// Protected-testnet Soroban intent fixture for both consumers, approval
-    /// and policy authorities, and native SAC or non-native token contracts.
-    /// Authenticated cases mint and consume a real message authorization.
-    pub(super) struct TestnetSorobanFixture {
-        pub(super) f: MainnetConsentFixture,
-        pub(super) _server: wiremock::MockServer,
-        pub(super) context: CheckedWriteContext<Testnet>,
-        pub(super) client: StellarRpcClient,
-        pub(super) policy: VerifiedPolicy,
-        pub(super) enablement: EnablementRecord,
-        pub(super) agent: EnrolledSigner,
-        pub(super) store: PersistedWindowStore,
-        pub(super) root: SorobanAuthorizedInvocation,
-        pub(super) consumer: MainnetConsumer,
-        pub(super) use_approval: bool,
-        pub(super) proof: ApprovalWitness,
-        pub(super) decision: MainnetDecision,
-        pub(super) link: OperationLink,
-        pub(super) receipt: Option<MessageUseReceipt<Testnet>>,
-        pub(super) nonce: i64,
-        pub(super) expiration_ledger: u32,
-        pub(super) clock: TestClockGuard,
-        pub(super) now: u64,
-    }
-
     impl TestnetSorobanFixture {
-        pub(super) async fn new(
-            label: &str,
-            consumer: MainnetConsumer,
-            use_approval: bool,
-            contract: [u8; 32],
-            nonce: i64,
-        ) -> Self {
-            let authenticated = consumer == MainnetConsumer::X402Authenticated;
-            let tool = if authenticated {
-                "stellar_x402_authenticated_payment"
-            } else {
-                "stellar_x402_create_payment"
-            };
-            let f = MainnetConsentFixture::with_profile(label, |p| {
-                protect_testnet_profile(label, p);
-            });
-            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
-            let source = SignedTestEnvelope::builder(TESTNET_SIGNER_SEED)
-                .network_passphrase(TESTNET_PASSPHRASE)
-                .time_bounds(0, now / 1000 + 100)
-                .amount_stroops(10)
-                .sequence(2)
-                .unsigned()
-                .build();
-            let mut raw = f
-                .policy_body(2, &[&fixture_authenticator()])
-                .replace(ALLOWED_DESTINATION, source.destination())
-                .replace("stellar_pay", tool);
-            if contract != native_testnet_sac() {
-                let token = stellar_strkey::Contract(contract).to_string().to_string();
-                raw = raw.replace("\"native\"", &format!("\"{token}\"")).replace(
-                    "native = \"10000000000\"",
-                    &format!("\"{token}\" = \"10000000000\""),
-                );
-            }
-            if !use_approval {
-                let approving = "decision = \"require_approval\"\nallow_opaque_signing = false\nttl_secs = 3600";
-                raw = raw.replacen(
-                    approving,
-                    "decision = \"allow\"\nallow_opaque_signing = false",
-                    1,
-                );
-            }
-            f.write_signed(&raw);
-            let policy = f.current_policy();
-            let enablement = verify_fixture_enablement(&f, &policy);
-            let server = mock_testnet_server(&source).await;
-            let context = checked_context(&f)
-                .with_test_transport_routes(&[("rpc.example.invalid", &server.uri())]);
-            let client = context.primary_client().unwrap();
-            let agent = enroll_agent(&f);
-            let key = &f.profile().policy_window_state_key_id;
-            crate::keyring::rotate_keyring_secret_32(&key.service, &key.account).unwrap();
-            let store = PersistedWindowStore::at_path(f.home().join("soroban-payload-window"));
-            let dest_pk = stellar_strkey::ed25519::PublicKey::from_string(source.destination())
-                .unwrap()
-                .0;
-            let root = transfer_invocation(
-                contract,
-                account_of(agent.public_key()),
-                account_of(dest_pk),
-                10,
-            );
-            let net_id = network_id(TESTNET_PASSPHRASE);
-            let home_domain = authenticated.then_some(TESTNET_HOME_DOMAIN);
-            let entry = PendingApproval::new_x402_pending(
-                &net_id,
-                &root,
-                home_domain.map(str::to_owned),
-                process_uid_for_attestation().unwrap(),
-                600_000,
-            )
-            .unwrap();
-            let (inbox, blob) = f.consent(&entry);
-            let blob = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(blob.unwrap())
-                .unwrap()
-                .try_into()
-                .unwrap();
-            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
-            let digest = soroban_intent_digest(&net_id, &root).unwrap();
-            let proof = verify_approval(
-                &inbox,
-                f.profile(),
-                f.name(),
-                &entry.approval_nonce,
-                &blob,
-                &ApprovalExpectation {
-                    kind: ApprovedKind::X402Payment,
-                    subject: home_domain.map_or_else(
-                        || approval_subject_x402(&digest),
-                        |domain| approval_subject_x402_authenticated(&digest, domain),
-                    ),
-                },
-                &policy,
-                now,
-            )
-            .unwrap();
-            let clock = crate::clock::set_now_ms_for_test(now);
-            let recorded_entry = inbox.get(&entry.approval_nonce).unwrap();
-            let ttl = proof.expires_at_ms() - proof.created_at_ms();
-            let OpenOutcome::New(handle) =
-                OperationRecorder::new(&store, f.profile(), &mut NoopAudit, "open")
-                    .open(&OpenRequest {
-                        business_id: Some(BusinessId::parse(proof.nonce()).unwrap()),
-                        tool: OperationTool::CliPay,
-                        kind: OperationKind::Pay,
-                        intent: crate::operation_entry::envelope_slot(&[1; 32], "", 0),
-                        envelope_xdr: None,
-                        prepared_decision: None,
-                        rule_ttl_ms: Some(ttl),
-                    })
-                    .unwrap()
-            else {
-                panic!("expected new approval operation")
-            };
-            let mut rows = NoopAudit;
-            let mut recorder = ApprovalRecorder::new(&store, f.profile(), &mut rows, "approval");
-            let view = recorder
-                .open_pending(
-                    handle.id(),
-                    &PendingApprovalFacts {
-                        nonce: proof.nonce().into(),
-                        kind: proof.kind(),
-                        subject_kind: proof.subject_kind(),
-                        subject: proof.subject(),
-                        intent_digest: [1; 32],
-                        created_at_ms: proof.created_at_ms(),
-                        waiting_expires_at_ms: proof.expires_at_ms(),
-                        rule_ttl_ms: ttl,
-                    },
-                    stellar_agent_core::audit_log::PolicyDecision::RequireApproval,
-                )
-                .unwrap();
-            let consent_blob = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(recorded_entry.attestation_blob_b64.as_ref().unwrap())
-                .unwrap()
-                .try_into()
-                .unwrap();
-            recorder
-                .record_consent(
-                    view.record.id,
-                    &proof,
-                    &ConsentPayload::new(
-                        consent_blob,
-                        recorded_entry.mainnet_presence.clone().unwrap(),
-                        recorded_entry.process_uid.clone(),
-                        ConsentRow::Written,
-                    ),
-                )
-                .unwrap();
-            let link = OperationLink {
-                operation_id: handle.id(),
-                attempt_index: 1,
-            };
-            let asset = stellar_strkey::Contract(contract).to_string().to_string();
-            let decision = evaluate_mainnet(
-                &policy,
-                if authenticated {
-                    EvaluationScope::X402Authenticated {
-                        home_domain: TESTNET_HOME_DOMAIN.to_owned(),
-                        tool: tool.to_owned(),
-                    }
-                } else {
-                    EvaluationScope::Classic
-                },
-                now,
-                MainnetEvaluationRequest {
-                    chain_id: Caip2::Testnet.caip2_str(),
-                    tool: &testnet_descriptor(tool),
-                    args: &serde_json::json!({"chain_id": Caip2::Testnet.caip2_str()}),
-                    profile: context.profile(),
-                    value: Some(ValueClass::single(ValueLeg {
-                        kind: ActionKind::X402Payment,
-                        amount: Some(10),
-                        asset: Some(asset),
-                        destination: Some(source.destination().to_owned()),
-                    })),
-                    account_view: None,
-                    identity_view: None,
-                    counterparty_cache: None,
-                    sep10_sessions: None,
-                    sep45_sessions: None,
-                },
-            )
-            .unwrap();
-            let mut fixture = Self {
-                f,
-                _server: server,
-                context,
-                client,
-                policy,
-                enablement,
-                agent,
-                store,
-                root,
-                consumer,
-                use_approval,
-                proof,
-                decision,
-                link,
-                receipt: None,
-                nonce,
-                expiration_ledger: TESTNET_EXPIRATION_LEDGER,
-                clock,
-                now,
-            };
-            if authenticated {
-                fixture.receipt = Some(fixture.produce_message_receipt());
-            }
-            fixture
-        }
-
-        pub(super) fn authority(&self) -> MainnetAuthority<'_> {
-            let witness = self.use_approval.then_some(&self.proof);
-            MainnetAuthority::from_decision(&self.decision, witness).unwrap()
-        }
-
-        pub(super) fn intent(&self) -> ResolveSorobanIntent<'_> {
-            ResolveSorobanIntent {
-                consumer: self.consumer,
-                root_invocation: &self.root,
-                network_id: network_id(TESTNET_PASSPHRASE),
-            }
-        }
-
-        pub(super) fn message_facts(&self) -> MessageFacts {
-            MessageFacts {
-                domain: MessageDomain {
-                    home_domain: TESTNET_HOME_DOMAIN.to_owned(),
-                    web_auth_domain: "auth.anchor.example.com".to_owned(),
-                    server_key: [0x5e; 32],
-                },
-                content_digest: [1; 32],
-                ephemeral_public_key: TESTNET_EPHEMERAL,
-            }
-        }
-
-        /// Mints and consumes a real testnet message authorization to produce a
-        /// `MessageUseReceipt<Testnet>`.
-        pub(super) fn produce_message_receipt(&self) -> MessageUseReceipt<Testnet> {
-            let intent = self.intent();
-            let facts = self.message_facts();
-            let authority = self.authority();
-            let auth = resolve_message_sign(MessageSignRequest {
-                approval_operation: self.use_approval.then_some(self.link.operation_id),
-                context: &self.context,
-                consumer: MainnetConsumer::X402Authenticated,
-                intent: &intent,
-                message: &facts,
-                policy: &self.policy,
-                enablement: &self.enablement,
-                authority: &authority,
-                audit: audit_proof(&self.f),
-                store: &self.store,
-            })
-            .unwrap();
-            consume_message_sign(&self.context, auth, &self.store).unwrap()
-        }
-
-        pub(super) async fn resolve_intent(&self) -> Authorization<Testnet, IntentUse> {
-            let intent = self.intent();
-            let authority = self.authority();
-            resolve_soroban_intent(SorobanIntentRequest {
-                context: &self.context,
-                intent: &intent,
-                nonce: self.nonce,
-                signature_expiration_ledger: self.expiration_ledger,
-                client: &self.client,
-                probe_deadline: Duration::from_secs(5),
-                witness: None,
-                signer: &self.agent,
-                policy: &self.policy,
-                enablement: &self.enablement,
-                authority: &authority,
-                audit: audit_proof(&self.f),
-                store: &self.store,
-                authenticated: self.receipt.as_ref(),
-                operation: self.use_approval.then_some(self.link),
-            })
-            .await
-            .unwrap()
-        }
-
-        pub(super) fn preimage(&self, version: AuthCredentialsVersion) -> HashIdPreimage {
-            build_auth_preimage(
-                version,
-                network_id(TESTNET_PASSPHRASE),
-                self.nonce,
-                self.expiration_ledger,
-                &account_of(self.agent.public_key()),
-                self.root.clone(),
-            )
-        }
-
         pub(super) fn invalidate_unused(&self, id: AuthorizationId) {
             crate::mainnet::resolve::invalidate_unconsumed(
                 &self.store,
@@ -1429,7 +940,7 @@ async fn checked_testnet_signing_claims_and_checks_intervals() {
             .unwrap();
             let (capture, _guard) =
                 stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent_network"));
-            let result = wrapper.sign_authorized(&signer).await;
+            let result = wrapper.sign(&signer).await;
             if expire_before_signing {
                 assert!(matches!(
                     result,

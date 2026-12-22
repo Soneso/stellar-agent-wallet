@@ -270,18 +270,20 @@ pub enum Sep43Error {
         detail: String,
     },
 
-    /// A mainnet signing request does not match the authorization it was
+    /// An authorized signing request does not match the authorization it was
     /// presented under.
     ///
-    /// Returned by the authorized signing sibling when a check of the
-    /// authorization fails, the request is not for mainnet, or the signer's
-    /// signature does not verify. The message names no precondition; the
+    /// Returned by the authorized signing sibling when a check of the checked
+    /// Testnet or Mainnet authorization fails, the preimage network does not
+    /// match the authorization's checked chain, or the signer's signature does
+    /// not verify. A type 10 preimage bound to another address returns
+    /// [`Self::InvalidAddress`] instead. The message names no precondition; the
     /// signing path logs it. The wire code is `sep43.mainnet_authorization_refused`.
     /// The message contains `network.mainnet_authorization_refused`, the canonical
     /// code shared with the network signing and submit gates.
     ///
     /// Maps to SEP-43 error code `-3`.
-    #[error("mainnet signing authorization refused (network.mainnet_authorization_refused)")]
+    #[error("signing authorization refused (network.mainnet_authorization_refused)")]
     MainnetAuthorizationRefused,
 
     // ── Code -4: user rejected ────────────────────────────────────────────────
@@ -726,7 +728,7 @@ mod tests {
     fn mainnet_authorization_refused_display_is_fixed() {
         assert_eq!(
             Sep43Error::MainnetAuthorizationRefused.to_string(),
-            "mainnet signing authorization refused (network.mainnet_authorization_refused)"
+            "signing authorization refused (network.mainnet_authorization_refused)"
         );
     }
 

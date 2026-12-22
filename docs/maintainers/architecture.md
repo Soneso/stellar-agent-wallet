@@ -99,7 +99,7 @@ See [Getting started](../getting-started.md) for installation and [Building](bui
 | `stellar-agent-headless-keyring` | Explicitly selected file-backed credential store with sidecar locks. Uses XChaCha20-Poly1305 with an operator-supplied key or Windows DPAPI. Configuration failures refuse access. |
 | `stellar-agent-pool` | SEP-5-derived channel-account pool with in-pool sequence management for concurrent submission without `tx_bad_seq`. |
 | `stellar-agent-sep7` | Inbound `web+stellar:` URI parse and anti-phishing origin-domain signature verification; never signs, submits, or auto-POSTs. |
-| `stellar-agent-sep10` | SEP-10 web-auth client: challenge parse and validation, JWT session, HTTP challenge fetch and submit, ephemeral-key flow, and the authorized mainnet completion that takes a message-use receipt. |
+| `stellar-agent-sep10` | SEP-10 web-auth client: challenge parse and validation, JWT session, HTTP challenge fetch and submit, ephemeral-key flow, and authorized completion with a message-use receipt, for Testnet in both builds and for Mainnet with `mainnet-write`. |
 | `stellar-agent-sep43` | SEP-43 `ModuleInterface` dispatch substrate (`get_address`, `sign_transaction`, `sign_auth_entry`, `sign_message`, `get_network`). |
 | `stellar-agent-sep45` | SEP-45 contract-account web-auth: challenge validation, JWT session, ephemeral and persistent auth-entry signing. |
 | `stellar-agent-sep48` | SEP-48 contract-interface typed-arg preview and SEP-47 contract-interface discovery; non-authoritative display only. |

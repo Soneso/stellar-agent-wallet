@@ -80,14 +80,150 @@
 //!
 //! # Feature `mainnet-write`
 //!
-//! `signing::sign_soroban_auth_entry_authorized`, the mainnet `signAuthEntry`
-//! signing under a Soroban intent authorization, exists only in builds with
-//! the `mainnet-write` feature, which also enables it in
-//! `stellar-agent-core` and `stellar-agent-network`.
-#![cfg_attr(
-    not(feature = "mainnet-write"),
-    doc = "```compile_fail\nuse stellar_agent_sep43::signing::sign_soroban_auth_entry_authorized;\n```"
-)]
+//! The `mainnet-write` feature forwards to `stellar-agent-core` and
+//! `stellar-agent-network`. `signing::sign_soroban_auth_entry_authorized` and
+//! `signing::sign_soroban_auth_entry_authorized_admitted` compile in both
+//! builds for any checked chain (`Testnet` or `Mainnet`); without
+//! `mainnet-write`, no `Mainnet` authorization can be constructed.
+//!
+//! A relinquished signing authority cannot be passed for another signature:
+//!
+//! ```compile_fail,E0308
+//! use stellar_agent_network::Testnet;
+//! use stellar_agent_network::mainnet::MainnetConsumer;
+//! use stellar_agent_network::mainnet::authorization::{Authorization, SignedSorobanIntent};
+//! use stellar_agent_network::signing::Signer;
+//! use stellar_agent_sep43::signing::sign_soroban_auth_entry_authorized;
+//!
+//! async fn signed_use(
+//!     signer: &(dyn Signer + Send + Sync),
+//!     key: &stellar_strkey::ed25519::PublicKey,
+//!     authorization: Authorization<Testnet, SignedSorobanIntent>,
+//! ) {
+//!     let _ = sign_soroban_auth_entry_authorized(
+//!         "",
+//!         signer,
+//!         key,
+//!         "Test SDF Network ; September 2015",
+//!         None,
+//!         MainnetConsumer::X402Create,
+//!         authorization,
+//!     )
+//!     .await;
+//! }
+//! ```
+//!
+//! One authorization cannot be moved into a second signing call:
+//!
+//! ```compile_fail,E0382
+//! use stellar_agent_network::Testnet;
+//! use stellar_agent_network::mainnet::MainnetConsumer;
+//! use stellar_agent_network::mainnet::authorization::{Authorization, SorobanIntent};
+//! use stellar_agent_network::signing::Signer;
+//! use stellar_agent_sep43::signing::sign_soroban_auth_entry_authorized;
+//!
+//! async fn second_use(
+//!     signer: &(dyn Signer + Send + Sync),
+//!     key: &stellar_strkey::ed25519::PublicKey,
+//!     authorization: Authorization<Testnet, SorobanIntent>,
+//! ) {
+//!     let _ = sign_soroban_auth_entry_authorized(
+//!         "",
+//!         signer,
+//!         key,
+//!         "Test SDF Network ; September 2015",
+//!         None,
+//!         MainnetConsumer::X402Create,
+//!         authorization,
+//!     )
+//!     .await;
+//!     let _ = sign_soroban_auth_entry_authorized(
+//!         "",
+//!         signer,
+//!         key,
+//!         "Test SDF Network ; September 2015",
+//!         None,
+//!         MainnetConsumer::X402Create,
+//!         authorization,
+//!     )
+//!     .await;
+//! }
+//! ```
+//!
+//! A Testnet signing result cannot satisfy a Mainnet signed intent type:
+//!
+//! ```compile_fail,E0308
+//! use stellar_agent_network::Testnet;
+//! use stellar_agent_network::mainnet::MainnetConsumer;
+//! use stellar_agent_network::mainnet::authorization::{
+//!     Authorization, MainnetSignedSorobanIntent, SorobanIntent,
+//! };
+//! use stellar_agent_network::signing::Signer;
+//! use stellar_agent_sep43::Sep43Error;
+//! use stellar_agent_sep43::signing::sign_soroban_auth_entry_authorized;
+//!
+//! async fn wrong_chain_result(
+//!     signer: &(dyn Signer + Send + Sync),
+//!     key: &stellar_strkey::ed25519::PublicKey,
+//!     authorization: Authorization<Testnet, SorobanIntent>,
+//! ) -> Result<(String, MainnetSignedSorobanIntent), Sep43Error> {
+//!     sign_soroban_auth_entry_authorized(
+//!         "",
+//!         signer,
+//!         key,
+//!         "Test SDF Network ; September 2015",
+//!         None,
+//!         MainnetConsumer::X402Create,
+//!         authorization,
+//!     )
+//!     .await
+//! }
+//! ```
+//!
+//! Checked Testnet and Mainnet authorizations return the signed authorization
+//! of their own chain:
+//!
+//! ```
+//! use stellar_agent_network::Testnet;
+//! use stellar_agent_network::mainnet::MainnetConsumer;
+//! use stellar_agent_network::mainnet::authorization::{
+//!     Authorization, MainnetSignedSorobanIntent, MainnetSorobanIntentAuthorization,
+//!     SignedSorobanIntent, SorobanIntent,
+//! };
+//! use stellar_agent_network::signing::Signer;
+//! use stellar_agent_sep43::Sep43Error;
+//! use stellar_agent_sep43::signing::sign_soroban_auth_entry_authorized;
+//!
+//! async fn _sign_both(
+//!     signer: &(dyn Signer + Send + Sync),
+//!     key: &stellar_strkey::ed25519::PublicKey,
+//!     testnet: Authorization<Testnet, SorobanIntent>,
+//!     mainnet: MainnetSorobanIntentAuthorization,
+//! ) {
+//!     let _: Result<(String, Authorization<Testnet, SignedSorobanIntent>), Sep43Error> =
+//!         sign_soroban_auth_entry_authorized(
+//!             "",
+//!             signer,
+//!             key,
+//!             "Test SDF Network ; September 2015",
+//!             None,
+//!             MainnetConsumer::X402Create,
+//!             testnet,
+//!         )
+//!         .await;
+//!     let _: Result<(String, MainnetSignedSorobanIntent), Sep43Error> =
+//!         sign_soroban_auth_entry_authorized(
+//!             "",
+//!             signer,
+//!             key,
+//!             "Public Global Stellar Network ; September 2015",
+//!             None,
+//!             MainnetConsumer::X402Create,
+//!             mainnet,
+//!         )
+//!         .await;
+//! }
+//! ```
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 #![deny(clippy::missing_errors_doc)]

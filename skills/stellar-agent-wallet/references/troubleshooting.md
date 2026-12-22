@@ -248,9 +248,10 @@ The x402 payment tools report these mainnet refusals:
 
 - The SEP-10 and identity libraries refuse mainnet in their ordinary entries
   with `sep10.mainnet_signing_forbidden` and `identity.mainnet_signing_forbidden`.
-  The authorized completion, which exists only in builds with the
-  `mainnet-write` feature, refuses with `sep10.mainnet_authorization_refused`
-  or `identity.mainnet_authorization_refused`. The MCP tool maps these signing
+  In the authorized identity authentication, which exists only in builds with
+  the `mainnet-write` feature, the SEP-10 completion refuses with
+  `sep10.mainnet_authorization_refused`, which the identity gate reports
+  as `identity.mainnet_authorization_refused`. The MCP tool maps these signing
   and authorization refusals to `network.mainnet_write_forbidden` and
   `network.mainnet_authorization_refused`, respectively.
 - For the plain tool, authorization refusals use
@@ -379,7 +380,7 @@ Setup and policy cannot admit excluded signing surfaces.
 | `wallet.process_hardening_failed` | On Linux the CLI could not mark its process non-dumpable; the command did not run. The message names the `errno`. |
 | `wallet.runtime_unavailable` | The CLI could not start its async runtime; the command did not run. |
 | `sep43.mainnet_signing_forbidden` | An ordinary SEP-43 library signing path refuses mainnet. |
-| `sep43.mainnet_authorization_refused` | The authorized SEP-43 primitive refuses its bound authority. Public SEP-43 tools are excluded on mainnet. |
+| `sep43.mainnet_authorization_refused` | The authorized SEP-43 primitive refuses its bound checked Testnet or Mainnet authority. Public SEP-43 tools are excluded on mainnet, and protected testnet writes remain unavailable. |
 | `sep45.mainnet_signing_forbidden` | SEP-45 refuses mainnet signing in either build. |
 | `sa.quorum.mainnet_write_forbidden` | Smart-account quorum writes refuse mainnet. |
 | `sa.credentials.mainnet_write_forbidden` | CLI smart-account credentials refuse mainnet writes. |

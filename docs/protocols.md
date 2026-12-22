@@ -44,7 +44,7 @@ The scope table defines mainnet admission for each build configuration. Public S
   - `prepare_ephemeral_auth` generates the ephemeral key, fetches and validates the challenge, and seals its digest and validated network before authorization. It does not sign the challenge.
   - `web_auth_domain_for_endpoint` derives the web-auth domain from the endpoint's host.
   - In the authorized flow, the challenge must name the ephemeral account before message authorization and again before signing.
-  - `complete_ephemeral_auth_authorized` consumes the prepared challenge and checks it against the message-use receipt before signing and submitting it. It exists only in builds with the `mainnet-write` feature.
+  - `complete_ephemeral_auth_authorized` consumes the prepared challenge and checks it against the message-use receipt before signing and submitting it. It accepts a Testnet receipt in both builds. A Mainnet receipt and the authorized x402 identity gate require `mainnet-write`.
   - `sep10.mainnet_authorization_refused` reports that the authorized SEP-10 completion refused before submitting a signed challenge.
 
 ### SEP-24 and SEP-6: anchor deposit/withdraw
@@ -266,7 +266,7 @@ review of the rebuilt protocol.
 | Protocol | What is supported | Surface |
 |---|---|---|
 | SEP-7 | Parse inbound `web+stellar:` URI into a preview; optional fresh-`stellar.toml` origin-signature verify; never signs or submits | MCP |
-| SEP-10 | Client Web Auth (fetch, 13-point validate, submit) with an ephemeral key; authorized mainnet completion for bound x402 identity authentication | (used by the x402 identity gate; anchor tools take a caller-supplied JWT) |
+| SEP-10 | Client Web Auth (fetch, 13-point validate, submit) with an ephemeral key; authorized completion with a message-use receipt, used on Mainnet by the x402 identity gate | (used by the x402 identity gate; anchor tools take a caller-supplied JWT) |
 | SEP-6 | Discovery only, `GET /info` capability set | MCP |
 | SEP-24 | Interactive deposit/withdraw URL via `POST .../interactive`; returned to operator, never followed | MCP |
 | SEP-29 | Refuse a memo-less payment to a G account whose `config.memo_required` entry is `1` (on-chain entry only) | CLI, MCP |
