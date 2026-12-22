@@ -364,7 +364,8 @@ fn find_closing_fence(s: &str) -> Option<usize> {
 /// - [`ToolsetFormatError::FrontmatterTooDeep`]: nesting depth > `MAX_DEPTH`.
 /// - [`ToolsetFormatError::YamlAnchorsForbidden`]: alias or anchored node event.
 /// - [`ToolsetFormatError::DuplicateKey`]: a key appears twice in any mapping.
-/// - [`ToolsetFormatError::MalformedFrontmatter`]: syntactically invalid YAML.
+/// - [`ToolsetFormatError::MalformedFrontmatter`]: invalid YAML, a structured top-level key or multiple documents.
+/// - [`ToolsetFormatError::FieldMustBeText`]: a list or mapping in a text field.
 fn parse_frontmatter(yaml_str: &str) -> Result<Frontmatter, ToolsetFormatError> {
     let mut receiver = FrontmatterReceiver::new();
     let mut parser = Parser::new_from_str(yaml_str);
@@ -509,7 +510,13 @@ impl FrontmatterReceiver {
 
         // ── State machine ─────────────────────────────────────────────────────
         match &self.state {
-            ReceiverState::Done => {}
+            ReceiverState::Done => {
+                if ev == Event::DocumentStart {
+                    self.set_error(ToolsetFormatError::MalformedFrontmatter {
+                        detail: "frontmatter must contain a single YAML document".to_owned(),
+                    });
+                }
+            }
 
             // ── SkippingUnknown ───────────────────────────────────────────────
             //
@@ -605,24 +612,27 @@ impl FrontmatterReceiver {
                         self.state = ReceiverState::MetadataMapping { current_key: None };
                     }
 
-                    // A non-metadata mapping or sequence value for any other top-
-                    // level key.  Tolerated as an unknown forward-compat structured
-                    // value per the agentskills format spec's forward-compat intent.
-                    //
-                    // We transition to `SkippingUnknown` so that:
-                    //   (a) inner scalar events are NOT inserted into
-                    //       `top_level_seen_keys` (false DuplicateKey prevention);
-                    //   (b) inner MappingEnd/SequenceEnd events do NOT prematurely
-                    //       terminate the top-level mapping (silent key-drop prevention).
-                    //
-                    // `return_depth` is the depth before this start event (the
-                    // global pre-dispatch block already incremented `self.depth`
-                    // for it).  When the matching end event brings `self.depth`
-                    // back to that value, we resume `TopLevelMapping`.
-                    (_, Event::MappingStart(_, _) | Event::SequenceStart(_, _)) => {
-                        self.state = ReceiverState::SkippingUnknown {
-                            return_depth: self.depth - 1,
-                        };
+                    (None, Event::MappingStart(_, _) | Event::SequenceStart(_, _)) => {
+                        self.set_error(ToolsetFormatError::MalformedFrontmatter {
+                            detail: "top-level keys must be text".to_owned(),
+                        });
+                    }
+
+                    (Some(key), Event::MappingStart(_, _) | Event::SequenceStart(_, _)) => {
+                        let fields = [
+                            "name",
+                            "description",
+                            "license",
+                            "compatibility",
+                            "allowed-tools",
+                        ];
+                        if let Some(key) = fields.into_iter().find(|&field| field == key) {
+                            self.set_error(ToolsetFormatError::FieldMustBeText { key });
+                        } else {
+                            self.state = ReceiverState::SkippingUnknown {
+                                return_depth: self.depth - 1,
+                            };
+                        }
                     }
 
                     _ => {

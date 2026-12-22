@@ -435,23 +435,20 @@ fn write_wire_file(path: &Path, file: &WireFile) -> KcResult<()> {
         serde_json::to_vec_pretty(file).map_err(|e| KcError::PlatformFailure(Box::new(e)))?;
 
     let tmp = sidecar_path(path, "tmp");
+    match fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(KcError::PlatformFailure(Box::new(e))),
+    }
     {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
         #[cfg(unix)]
-        let mut f = {
+        {
             use std::os::unix::fs::OpenOptionsExt as _;
-            OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(STORE_FILE_MODE)
-                .open(&tmp)
-                .map_err(|e| KcError::PlatformFailure(Box::new(e)))?
-        };
-        #[cfg(not(unix))]
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
+            options.mode(STORE_FILE_MODE);
+        }
+        let mut f = options
             .open(&tmp)
             .map_err(|e| KcError::PlatformFailure(Box::new(e)))?;
         f.write_all(&body)
@@ -943,12 +940,29 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().expect("tmp dir");
         let path = dir.path().join("profile.keyring");
-        env_key_store(path.clone())
+        let tmp = sidecar_path(&path, "tmp");
+        let entry = env_key_store(path.clone())
             .build("svc", "acct", None)
-            .expect("build")
-            .set_password("value")
-            .expect("set");
+            .expect("build");
+
+        let planted = fs::File::create(&tmp).unwrap();
+        planted
+            .set_permissions(fs::Permissions::from_mode(0o666))
+            .unwrap();
+        entry.set_password("value").expect("set");
+        assert_eq!(planted.metadata().unwrap().len(), 0);
         let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "store file must be owner-read-write only");
+
+        let target = dir.path().join("target");
+        fs::write(&target, b"unchanged").unwrap();
+        std::os::unix::fs::symlink(&target, &tmp).unwrap();
+        entry.set_password("replacement").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"unchanged");
+
+        let before = fs::read(&path).unwrap();
+        fs::create_dir(&tmp).unwrap();
+        assert!(entry.set_password("refused").is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
     }
 }
