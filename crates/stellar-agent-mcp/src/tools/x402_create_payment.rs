@@ -1028,7 +1028,9 @@ impl WalletServer {
             let decision = release_decision(failure);
             steps.withheld();
             if let Some(stage) = decision.cleanup {
-                crate::tools::submission_record::cleanup_authorization(store, context, id, stage);
+                let _ = stellar_agent_network::mainnet::resolve::invalidate_unconsumed(
+                    store, context, id, stage,
+                );
             }
             audit.record_withheld(decision.withheld);
             decision.withheld_at

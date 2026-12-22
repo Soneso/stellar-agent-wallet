@@ -31,16 +31,19 @@ pub(crate) struct TxArgs {
 enum TxSubcommand {
     /// Reconcile one submitted transaction against the chain.
     ///
-    /// Asks the endpoint what became of `<HASH>` and records a reported
-    /// success on the receipt, unless the receipt of an untimed hold already
-    /// records another outcome. A reported success writes no submitted
-    /// row. A reported failure preserves the existing receipt status, and so
-    /// does a missing transaction while the endpoint retains the submission's
-    /// ledger. Beyond that retention, a missing transaction marks a pending or
-    /// ambiguous receipt ambiguous. No reported answer releases the
-    /// spending-window reservation. The reservation ends with the outcome
-    /// unknown once its accounting horizon has passed, which owes one
-    /// `submission_accounting_expired` audit event.
+    /// Asks the endpoint what became of `<HASH>`. For an ordinary testnet
+    /// exposure it records a reported success on the receipt, unless the
+    /// receipt of an untimed hold already records another outcome. The
+    /// remaining reporting-only rules in this paragraph apply to ordinary
+    /// testnet; mainnet and protected testnet targets follow the recovery rule
+    /// below. A reported success writes no submitted row. A reported failure
+    /// preserves the existing receipt status, and so does a missing transaction
+    /// while the endpoint retains the submission's ledger. Beyond that
+    /// retention, a missing transaction marks a pending or ambiguous receipt
+    /// ambiguous. No reported answer releases the spending-window reservation.
+    /// The reservation ends with the outcome unknown once its accounting
+    /// horizon has passed, which owes one `submission_accounting_expired` audit
+    /// event.
     ///
     /// For a managed mainnet or protected testnet attempt, `recovery` reports the typed recovery
     /// result, retry class, earliest retry time and next action. The

@@ -204,7 +204,7 @@ Commit step: verifies the nonce, re-builds the envelope for divergence check, si
 
 **Annotations:** `readOnlyHint=false`, `destructiveHint=true`.
 
-**Submission record:** Before the transaction is sent, the wallet records it as submitted with an unknown outcome: a submission receipt, a spending-window reservation under a policy with a stateful criterion, and a `value_action_pending` audit row. On testnet, success is recorded as a report and an endpoint answer alone releases no reservation. On mainnet, a primary-only success answer is an observation: the receipt stays `pending` without a final ledger and the operation stays `sent_outcome_unknown` until checked recovery establishes the outcome, and an unresolved source and sequence refuses before signing with `submission.tx_already_submitted` carrying only the blocking owner's `error.details.tx_hash`. A submission that ends without a confirmed outcome keeps the record and returns `submission.tx_timeout`. On that code the outcome is unknown: pass `error.details.tx_hash` to `stellar_transaction_status`, and never resubmit. See "Unresolved submissions" below.
+**Submission record:** Before the transaction is sent, the wallet records it as submitted with an unknown outcome: a submission receipt, a spending-window reservation under a policy with a stateful criterion, and a `value_action_pending` audit row. On standard testnet, success is recorded as a report and an endpoint answer alone releases no reservation. On mainnet, a primary-only success answer is an observation: the receipt stays `pending` without a final ledger and the operation stays `sent_outcome_unknown` until checked recovery establishes the outcome, and an unresolved source and sequence refuses before signing with `submission.tx_already_submitted` carrying only the blocking owner's `error.details.tx_hash`. A submission that ends without a confirmed outcome keeps the record and returns `submission.tx_timeout`. On that code the outcome is unknown: pass `error.details.tx_hash` to `stellar_transaction_status`, and never resubmit. See "Unresolved submissions" below.
 
 **Fee cap:** Before signing, the presented envelope's per-operation fee is
 checked against the effective signed/profile `classic_max_fee_per_op_stroops`. A fee above the
@@ -303,7 +303,7 @@ Canonical commits obtain one witness over the final rebuilt envelope. A witness 
 
 **Annotations:** `readOnlyHint=false`, `destructiveHint=true`.
 
-**Submission record:** Before the transaction is sent, the wallet records it as submitted with an unknown outcome: a submission receipt, a spending-window reservation under a policy with a stateful criterion, and a `value_action_pending` audit row. On testnet, success is recorded as a report and an endpoint answer alone releases no reservation. On mainnet, a primary-only success answer is an observation: the receipt stays `pending` without a final ledger and the operation stays `sent_outcome_unknown` until checked recovery establishes the outcome, and an unresolved source and sequence refuses before signing with `submission.tx_already_submitted` carrying only the blocking owner's `error.details.tx_hash`. A submission that ends without a confirmed outcome keeps the record and returns `submission.tx_timeout`. On that code the outcome is unknown: pass `error.details.tx_hash` to `stellar_transaction_status`, and never resubmit. See "Unresolved submissions" below.
+**Submission record:** Before the transaction is sent, the wallet records it as submitted with an unknown outcome: a submission receipt, a spending-window reservation under a policy with a stateful criterion, and a `value_action_pending` audit row. On standard testnet, success is recorded as a report and an endpoint answer alone releases no reservation. On mainnet, a primary-only success answer is an observation: the receipt stays `pending` without a final ledger and the operation stays `sent_outcome_unknown` until checked recovery establishes the outcome, and an unresolved source and sequence refuses before signing with `submission.tx_already_submitted` carrying only the blocking owner's `error.details.tx_hash`. A submission that ends without a confirmed outcome keeps the record and returns `submission.tx_timeout`. On that code the outcome is unknown: pass `error.details.tx_hash` to `stellar_transaction_status`, and never resubmit. See "Unresolved submissions" below.
 
 **Destination read:** Only an absent destination account counts as absent; any
 other failed destination read refuses with the read's own code.
@@ -552,7 +552,7 @@ holds the profile's audit writer, the call still answers. It logs the refusal,
 and the event stays owed until a later call delivers it.
 
 Automatic reconciliation applies the same checks when the receipts file is
-absent. A testnet success report or an accounting expiry restores the receipt's
+absent. A standard testnet success report or an accounting expiry restores the receipt's
 transaction identity from its authenticated reservation.
 An approval nonce is held durably in its submission receipt before sending. If
 the approval-store consumption write fails, the commit gate still reports

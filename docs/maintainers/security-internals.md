@@ -267,7 +267,7 @@ settlement lookup reads that row for the original submission too, unless the
 original's outcome row is newer. An exposed refusal leaves the pending row open.
 
 Legacy reservation reconstruction needs a retained pending reservation and one of two
-paths. A testnet success report restores the receipt through `finalize_receipt` before
+paths. A standard testnet success report restores the receipt through `finalize_receipt` before
 the window records the answer. A committed accounting expiry rebuilds it
 through `project_accounting_expiry`. An operator clear after an acknowledged
 `NOT_FOUND` beyond retention restores the transaction identity too. Without a retained
@@ -3766,7 +3766,7 @@ reset unchanged. Status uses authenticated inspection and writes nothing.
 
 ### Operator authorization logs
 
-Each reported authorization refusal emits one warn-level entry with `path`,
+Each reported primary authorization refusal emits one warn-level entry with `path`,
 `precondition`, and message `mainnet authorization refused`. `precondition`
 uses stable snake-case labels from `MainnetPrecondition`. The labels identify
 failed checks, not separate public wire codes. The public code remains
@@ -3788,8 +3788,8 @@ UnknownAuthorization likewise skips cleanup; cleanup-eligible errors can add a
 separate cleanup-failure warning. A reused approval
 nonce logs `approval_nonce_reused`. A failed invalidation after a payment or
 release refusal logs `authorization cleanup refused; primary failure retained`
-with the invalidation stage, a `settled` flag, and the error code. The tool
-still returns its primary refusal.
+with the path, the precondition, the invalidation stage, a `settled` flag, and
+the error code. The tool still returns its primary refusal.
 
 `STELLAR_AGENT_LOG` takes precedence over `RUST_LOG`. The default level is
 `info`, and output goes to stderr. Report refusal to the operator without

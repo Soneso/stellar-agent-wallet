@@ -533,7 +533,7 @@ pub(super) async fn check_x402_entry_ready(
         .map_err(|error| endpoint_refusal_result(&error))
 }
 
-fn envelope_error_result(
+pub(super) fn envelope_error_result(
     envelope: &stellar_agent_core::Envelope<()>,
 ) -> rmcp::model::CallToolResult {
     let json = envelope
@@ -12676,7 +12676,10 @@ pub(crate) mod tests {
             // The run opts out of every kind: the gate attests the legacy way.
             let run = ClassicRun::new(Tool::Pay).await;
             let (args, entry) = run.recorded_approval(3_600_000);
-            let operation = Some(run.operation_of(args["business_id"].as_str().unwrap()));
+            let operation = Some(
+                run.operation_view(args["business_id"].as_str().unwrap())
+                    .operation_id,
+            );
             let blob = args["approval_attestation"].as_str().unwrap();
             let f = &run.f;
             let outcome = f
@@ -12784,7 +12787,7 @@ pub(crate) mod tests {
                 let f = &run.f;
                 let xdr = run.args["envelope_xdr"].as_str().unwrap();
                 let business_id = run.bind_new_business_id();
-                let operation = Some(run.operation_of(&business_id));
+                let operation = Some(run.operation_view(&business_id).operation_id);
                 let entry = approval_for(Tool::Pay, f, xdr, 3_600_000);
                 run.record_pending(&business_id, &entry);
                 let mut blob = match change {
@@ -12995,7 +12998,7 @@ pub(crate) mod tests {
             )
         }
 
-        fn receipts() -> Vec<stellar_agent_core::profile::receipt::SubmissionReceipt> {
+        pub(crate) fn receipts() -> Vec<stellar_agent_core::profile::receipt::SubmissionReceipt> {
             stellar_agent_core::profile::receipt::ReceiptStore::open("operator")
                 .unwrap()
                 .all()
@@ -14784,7 +14787,7 @@ pub(crate) mod tests {
             /// The operation the run's business id names, which its commit
             /// admits before the approval gate.
             pub(crate) fn operation_id(&self) -> stellar_agent_network::policy_state::OperationId {
-                self.operation_of(self.args["business_id"].as_str().unwrap())
+                view(self).operation_id
             }
 
             /// Opens the durable record of the run's approval for the run's
@@ -14809,11 +14812,11 @@ pub(crate) mod tests {
                 self.f.attest(entry)
             }
 
-            /// The operation `business_id` names.
-            pub(crate) fn operation_of(
+            /// The view of the operation `business_id` names.
+            pub(crate) fn operation_view(
                 &self,
                 business_id: &str,
-            ) -> stellar_agent_network::policy_state::OperationId {
+            ) -> stellar_agent_network::policy_state::OperationView {
                 use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
                 OperationStatus::new(
                     &self.f.server.window_store,
@@ -14822,7 +14825,6 @@ pub(crate) mod tests {
                 .view(&BusinessId::parse(business_id).unwrap())
                 .unwrap()
                 .unwrap()
-                .operation_id
             }
 
             /// A new approval of the run's envelope whose lifetime is
@@ -15847,32 +15849,24 @@ pub(crate) mod tests {
             assert_no_pre_send_entry(run);
         }
 
-        /// The authorization cleanup warnings `capture` saw.
-        fn cleanup_warnings(
-            capture: &stellar_agent_test_support::WarningCapture,
-        ) -> Vec<std::collections::BTreeMap<String, String>> {
-            capture
-                .seen()
-                .into_iter()
-                .filter(|fields| {
-                    fields
-                        .get("message")
-                        .is_some_and(|message| message.contains("authorization cleanup refused"))
-                })
-                .collect()
+        /// The view of the operation the run's business id names.
+        pub(crate) fn view(run: &ClassicRun) -> stellar_agent_network::policy_state::OperationView {
+            run.operation_view(run.args["business_id"].as_str().unwrap())
         }
 
-        /// Asserts that the one authorization cleanup `capture` saw ran at
-        /// `stage` and found the record settled: the invalidation of a
-        /// claimed record refuses `NotOpen`.
-        pub(crate) fn assert_cleanup_found_the_claim(
-            capture: &stellar_agent_test_support::WarningCapture,
-            stage: &str,
-        ) {
-            let cleanup = cleanup_warnings(capture);
-            assert_eq!(cleanup.len(), 1, "{cleanup:?}");
-            assert_eq!(cleanup[0]["settled"], "true", "{cleanup:?}");
-            assert_eq!(cleanup[0]["stage"], stage, "{cleanup:?}");
+        /// Asserts that the run's operation ended as never sent with `code`.
+        fn assert_not_sent(run: &ClassicRun, code: &str) {
+            let view = view(run);
+            assert_eq!(
+                view.state,
+                stellar_agent_network::policy_state::OperationState::NotSent,
+                "{view:?}"
+            );
+            assert_eq!(
+                view.result.as_ref().and_then(|r| r.error_code.as_deref()),
+                Some(code),
+                "{view:?}"
+            );
         }
 
         /// Asserts that `sent` carries exactly the approved transaction of
@@ -19854,7 +19848,8 @@ pub(crate) mod tests {
                 );
                 let code = result["error"]["code"].as_str().unwrap().to_owned();
                 assert_claimed(&run, &result, &code, &holds);
-                assert_cleanup_found_the_claim(&capture, "SignerUnavailable");
+                capture.assert_cleanup_warning("not_open", "SignerUnavailable");
+                assert_not_sent(&run, &code);
                 assert_eq!(run.seed_reads(), 1, "{tool:?}");
                 assert!(
                     !is_consumed(&stored_approval(&run.f, &run.entry.approval_nonce).unwrap()),
@@ -19878,7 +19873,7 @@ pub(crate) mod tests {
                 let result = run.commit().await;
                 drop(armed);
                 assert_claimed(&run, &result, "submission.record_unavailable", &holds);
-                assert_cleanup_found_the_claim(&capture, "PreSendRefused");
+                capture.assert_cleanup_warning("not_open", "PreSendRefused");
                 assert_eq!(run.seed_reads(), 1, "{tool:?}");
             }
         }
@@ -19935,6 +19930,7 @@ pub(crate) mod tests {
                 );
                 assert_no_pre_send_entry(&run);
                 assert_eq!(run.control.count("sendTransaction"), 0, "{tool:?}");
+                assert_not_sent(&run, "network.mainnet_authorization_refused");
             }
         }
 
@@ -19953,7 +19949,7 @@ pub(crate) mod tests {
                 let holds = HoldsAtSigning::install(&run.f);
                 let result = run.commit().await;
                 assert_claimed(&run, &result, "network.endpoint_network_mismatch", &holds);
-                assert_cleanup_found_the_claim(&capture, "SubmitGateRefused");
+                capture.assert_cleanup_warning("not_open", "SubmitGateRefused");
             }
         }
 
@@ -19970,6 +19966,17 @@ pub(crate) mod tests {
                 assert_eq!(
                     result["error"]["code"], "submission.tx_timeout",
                     "{tool:?}: a refusal no independent answer confirms: {result}"
+                );
+                let details = &result["error"]["details"];
+                assert_eq!(
+                    details["envelope_hash"],
+                    stellar_agent_network::envelope_hash_hex(&run.control.sent()[0]),
+                    "{tool:?}"
+                );
+                assert_eq!(details["recovery"]["result"], "NeedsEvidence", "{tool:?}");
+                assert!(
+                    details["recovery"]["earliest_retry_ms"].is_u64(),
+                    "{tool:?}: {details}"
                 );
                 assert_eq!(run.control.count("sendTransaction"), 1, "{tool:?}");
                 let records = authorizations(&run.f);
@@ -20051,18 +20058,11 @@ pub(crate) mod tests {
                     result["error"]["code"], "submission.record_unavailable",
                     "{tool:?}: {result}"
                 );
-                let cleanup: Vec<_> = capture
-                    .seen()
-                    .into_iter()
-                    .filter(|fields| {
-                        fields.get("message").is_some_and(|message| {
-                            message.contains("authorization cleanup refused")
-                        })
-                    })
-                    .collect();
-                assert_eq!(cleanup.len(), 1, "{tool:?}: {cleanup:?}");
-                assert_eq!(cleanup[0]["settled"], "true", "{tool:?}");
-                assert_eq!(cleanup[0]["stage"], "PreSendRefused", "{tool:?}");
+                assert!(
+                    result["error"].get("details").is_none(),
+                    "{tool:?}: nothing was sent: {result}"
+                );
+                capture.assert_cleanup_warning("not_open", "PreSendRefused");
                 let records = authorizations(&run.f);
                 assert_eq!(records.len(), 1, "{tool:?}");
                 assert_eq!(records[0]["state"], "used", "{tool:?}");
@@ -20172,10 +20172,7 @@ pub(crate) mod tests {
                     result["error"]["code"], "network.endpoint_network_mismatch",
                     "{tool:?}: {result}"
                 );
-                let cleanup = cleanup_warnings(&capture);
-                assert_eq!(cleanup.len(), 1, "{tool:?}: {cleanup:?}");
-                assert_eq!(cleanup[0]["settled"], "false", "{tool:?}");
-                assert_eq!(cleanup[0]["stage"], "SubmitGateRefused", "{tool:?}");
+                capture.assert_cleanup_warning("store_unavailable", "SubmitGateRefused");
                 let records = authorizations(&run.f);
                 assert_eq!(records.len(), 1, "{tool:?}");
                 assert_eq!(records[0]["state"], "claimed", "{tool:?}");
@@ -21164,7 +21161,7 @@ pub(crate) mod tests {
             assert!(records[0]["claimed_ms"].is_u64());
             assert!(records[0]["invalidation"].is_null());
             assert!(!ledger_state(&run.f)["holds"].as_array().unwrap().is_empty());
-            assert_cleanup_found_the_claim(&capture, "SignerUnavailable");
+            capture.assert_cleanup_warning("not_open", "SignerUnavailable");
             assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 1);
             assert_eq!(run.simulations(), 1, "no signed simulation");
         }
@@ -21311,7 +21308,7 @@ pub(crate) mod tests {
             assert!(records[0]["claimed_ms"].is_u64());
             assert!(records[0]["invalidation"].is_null());
             assert!(!ledger_state(&run.f)["holds"].as_array().unwrap().is_empty());
-            assert_cleanup_found_the_claim(&capture, "IntentPreTransmitRefused");
+            capture.assert_cleanup_warning("not_open", "IntentPreTransmitRefused");
             assert_eq!(run.simulations(), 1, "no signed simulation");
         }
 
@@ -21914,7 +21911,7 @@ pub(crate) mod tests {
             assert!(state["authorizations"][0]["claimed_ms"].is_u64());
             assert!(state["authorizations"][0]["invalidation"].is_null());
             assert!(!state["holds"].as_array().unwrap().is_empty());
-            assert_cleanup_found_the_claim(&capture, "IntentPreTransmitRefused");
+            capture.assert_cleanup_warning("not_open", "IntentPreTransmitRefused");
             assert_eq!(f.seed_reads.load(Ordering::SeqCst), 1);
             assert_eq!(control.count("simulateTransaction"), 1);
         }
@@ -22371,7 +22368,9 @@ pub(crate) mod tests {
             // of every kind: the gate attests the legacy way.
             let run = ClassicRun::new(Tool::Pay).await;
             let (args, entry) = run.recorded_approval(3_600_000);
-            let operation = run.operation_of(args["business_id"].as_str().unwrap());
+            let operation = run
+                .operation_view(args["business_id"].as_str().unwrap())
+                .operation_id;
             let xdr = args["envelope_xdr"].as_str().unwrap();
             let f = &run.f;
             let control = &run.control;

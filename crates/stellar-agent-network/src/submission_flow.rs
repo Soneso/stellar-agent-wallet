@@ -1,4 +1,5 @@
-//! The submission flow after the policy gate shared by the CLI and MCP server.
+//! The submission flow after the policy gate shared by the CLI and MCP server,
+//! including [`sign_and_submit_authorized`].
 //! Each binary renders the results in its own wire form.
 
 pub(crate) mod recovery;
@@ -12,11 +13,13 @@ use selection::{Subject, settlement_selection};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use stellar_agent_core::audit_log::schema::ValueLegRecord;
 use stellar_agent_core::audit_log::{AuditWriter, PolicyDecision};
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{NetworkError, SubmissionError, WalletError};
+use stellar_agent_core::mainnet::decision::MainnetProvenance;
 use stellar_agent_core::policy::v1::{CheckedSizing, SizingOutcome};
 use stellar_agent_core::profile::receipt::{
     ReceiptStatus, ReceiptStore, ReceiptStoreError, ReleaseEvidence, SubmissionReceipt,
@@ -24,16 +27,24 @@ use stellar_agent_core::profile::receipt::{
 use stellar_agent_core::profile::schema::{Profile, StateDirError};
 use stellar_agent_core::wallet::WalletLifecycleError;
 
+use crate::cross_check::CrossCheckWitness;
+use crate::mainnet::MainnetConsumer;
+use crate::mainnet::authorization::{Authorization, MainnetTxSignAuthorization, Transaction};
 use crate::mainnet::consumed::AuthorizationConsumed;
+use crate::mainnet::resolve::{InvalidationStage, invalidate_unconsumed};
 use crate::policy_state::{
     CommittedBatch, DeliveryReport, OperationRecorder, PersistedWindowStore, RECONCILE_BUDGET,
-    ReconcileReport, SubmissionHold, WindowStoreError, drain_accounting_obligations,
+    ReconcileReport, SubmissionHold, SubmissionObservation, WindowStoreError,
+    drain_accounting_obligations,
 };
+use crate::signing::envelope_signing::attach_signature_authorized;
 use crate::submission_record::repair_approval_consumption;
 use crate::{
-    IntentBinding, IntentProof, NetworkContext, OperationAttempt, SignedIntentPlan,
-    StellarRpcClient, SubmissionIntent, SubmissionOutcome, SubmissionRecorder,
-    WalletSubmissionRecorder, envelope_hash_hex,
+    ApprovalTombstone, AuditWriterHandle, CheckedChain, IntentBinding, IntentProof,
+    MainnetSubmitGrant, MainnetWriteContext, NetworkContext, OperationAttempt, SequenceFloorHook,
+    SignedIntentPlan, Signer, StellarRpcClient, SubmissionIntent, SubmissionOutcome,
+    SubmissionRecorder, SubmissionResult, SubmissionSignerKind, WalletSubmissionRecorder,
+    envelope_hash_hex, submit_authorized_transaction_and_wait,
 };
 
 /// Opens the submission receipt store for a profile.
@@ -91,7 +102,7 @@ pub struct RecorderInputs<'a> {
     pub now_ms: u64,
     /// The mainnet policy provenance the pending row records, when the
     /// submission proceeds under a mainnet decision.
-    pub provenance: Option<stellar_agent_core::mainnet::decision::MainnetProvenance>,
+    pub provenance: Option<MainnetProvenance>,
     /// The operation attempt the submission sends, opened before the
     /// signature; `None` for a submission without an operation record.
     pub operation: Option<OperationAttempt>,
@@ -127,25 +138,130 @@ pub fn assemble_recorder(
         uuid::Uuid::new_v4().to_string(),
         inputs.now_ms,
     );
-    let recorder = match inputs.provenance {
-        Some(provenance) => recorder.with_provenance(provenance),
-        None => recorder,
-    }
-    .with_operation(inputs.operation)
-    .with_pre_exposure_ledger(inputs.pre_exposure_ledger)
-    .with_observation(inputs.observation);
+    let recorder = attach_submission(
+        recorder,
+        inputs.provenance,
+        inputs.operation,
+        SubmissionObservation {
+            pre_exposure_ledger: inputs.pre_exposure_ledger,
+            observation: inputs.observation,
+        },
+    );
     match sizing {
         Some(sizing) => recorder.with_signing_sizing(sizing),
         None => recorder,
     }
 }
 
-/// The recorder of a mainnet write, marking entry into the authorized pre-send hook.
+/// Attaches the policy provenance, operation attempt and ledger observation
+/// that a sized and an authorized recorder both carry.
+fn attach_submission(
+    recorder: WalletSubmissionRecorder<'_>,
+    provenance: Option<MainnetProvenance>,
+    operation: Option<OperationAttempt>,
+    observation: SubmissionObservation,
+) -> WalletSubmissionRecorder<'_> {
+    match provenance {
+        Some(provenance) => recorder.with_provenance(provenance),
+        None => recorder,
+    }
+    .with_operation(operation)
+    .with_pre_exposure_ledger(observation.pre_exposure_ledger)
+    .with_observation(observation.observation)
+}
+
+/// The recorder inputs of a checked submission, prepared before its
+/// authorization is minted.
+///
+/// Preparation holds every step that can fail. Binding to the minted
+/// authorization cannot fail.
+pub struct PreparedRecorder<'a> {
+    /// The profile of the checked context that mints the authorization.
+    pub profile: &'a Profile,
+    /// The profile's store name.
+    pub profile_name: String,
+    /// The registered tool name in audit rows.
+    pub tool: &'static str,
+    /// The CAIP-2 chain identifier.
+    pub chain_id: String,
+    /// The decision admitting the submission.
+    pub policy_decision: PolicyDecision,
+    /// The sized value legs in audit form.
+    pub legs: Vec<ValueLegRecord>,
+    /// The provenance of the governing decision, which the pending row records.
+    pub provenance: Option<MainnetProvenance>,
+    /// The commit nonce prefix for audit rows.
+    pub nonce_id: Option<String>,
+    /// The caller's Unix clock in milliseconds.
+    pub now_ms: u64,
+    /// The profile's open receipt store.
+    pub receipts: ReceiptStore,
+    /// The profile's spending-window store.
+    pub window: PersistedWindowStore,
+    /// The writer of the recorder's rows and the operation attempt's rows.
+    pub audit: AuditWriterHandle,
+    /// The request ID of those rows.
+    pub request_id: String,
+    /// The completed oracle comparison.
+    pub witness: Option<&'a CrossCheckWitness>,
+    /// The approval entry the submission spends.
+    pub tombstone: Option<ApprovalTombstone>,
+    /// The process-local confirmed-sequence floor.
+    pub sequence_floor: Option<&'a dyn SequenceFloorHook>,
+    /// Whether a toolset restriction leases the grant, so the approval
+    /// consumption waits until the lease drops.
+    pub deferred_approval: bool,
+}
+
+impl<'a> PreparedRecorder<'a> {
+    /// Binds the prepared facts to the minted `authorization`, whose window
+    /// entries the recorder takes, and to the attempt and ledger observation
+    /// that exist only after the mint.
+    ///
+    /// The prepared profile must be the one the authorization was minted
+    /// under, which [`sign_and_submit_authorized`] checks: without an
+    /// operation, the consumption does not compare the protection settings.
+    #[must_use]
+    pub fn bind_authorized<C: CheckedChain>(
+        self,
+        authorization: &Authorization<C, Transaction>,
+        operation: Option<OperationAttempt>,
+        observation: SubmissionObservation,
+    ) -> StageMarkedRecorder<'a> {
+        let recorder = WalletSubmissionRecorder::new_authorized(
+            self.profile,
+            self.profile_name,
+            self.tool,
+            Some(self.chain_id),
+            self.policy_decision,
+            self.legs,
+            authorization,
+            self.receipts,
+            self.window,
+            Some(self.audit),
+            self.nonce_id,
+            self.request_id,
+            self.now_ms,
+        )
+        .with_witness(self.witness)
+        .with_approval(self.tombstone)
+        .with_sequence_floor(self.sequence_floor)
+        .with_deferred_approval(self.deferred_approval);
+        StageMarkedRecorder::new(attach_submission(
+            recorder,
+            self.provenance,
+            operation,
+            observation,
+        ))
+    }
+}
+
+/// The recorder of a checked write, marking entry into the authorized pre-send hook.
 ///
 /// The mark separates the two refusals of the submit that share a code: a
 /// refusal of the submit gate before the hook, and a refusal inside it.
 pub struct StageMarkedRecorder<'a> {
-    inner: WalletSubmissionRecorder<'a>,
+    pub(crate) inner: WalletSubmissionRecorder<'a>,
     pre_send_entered: AtomicBool,
 }
 
@@ -223,6 +339,143 @@ impl SubmissionRecorder for StageMarkedRecorder<'_> {
 
     async fn outcome(&self, intent: &SubmissionIntent, outcome: &SubmissionOutcome) {
         self.inner.outcome(intent, outcome).await;
+    }
+}
+
+/// Inputs for [`sign_and_submit_authorized`].
+pub struct AuthorizedSubmissionRequest<'a, 'r> {
+    /// The checked mainnet write context.
+    pub context: &'a MainnetWriteContext,
+    /// The primary RPC client bound to the authorization.
+    pub client: &'a StellarRpcClient,
+    /// The optional bound oracle client for failure verification.
+    pub oracle: Option<&'a StellarRpcClient>,
+    /// The consuming verb.
+    pub consumer: MainnetConsumer,
+    /// The confirmation wait timeout.
+    pub timeout: Duration,
+    /// The unsigned classic transaction envelope XDR.
+    pub unsigned_xdr: &'a str,
+    /// The signer that produces the transaction signature.
+    pub signer: &'a dyn Signer,
+    /// The signer kind recorded on submission.
+    pub signer_kind: SubmissionSignerKind,
+    /// The recorder bound to the authorization, marked on authorized pre-send
+    /// entry. Its window store invalidates an open authorization.
+    pub recorder: &'a StageMarkedRecorder<'r>,
+    /// The verb or tool that resolves an unknown outcome, which
+    /// [`submission_error_envelope`] names.
+    pub reconcile_with: &'a str,
+}
+
+impl std::fmt::Debug for AuthorizedSubmissionRequest<'_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthorizedSubmissionRequest")
+            .field("consumer", &self.consumer)
+            .field("timeout", &self.timeout)
+            .field("signer_kind", &self.signer_kind)
+            .field("recorder", &self.recorder)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The refusal or failure of [`sign_and_submit_authorized`].
+#[derive(Debug)]
+pub struct AuthorizedSubmissionError {
+    /// The original error.
+    pub error: WalletError,
+    /// The envelope [`submission_error_envelope`] renders from the error and
+    /// any signed transaction.
+    pub envelope: Envelope<()>,
+    /// Whether the transaction was signed; `false` means that the signature
+    /// was withheld.
+    pub signed: bool,
+}
+
+/// Signs `request.unsigned_xdr` under `authorization`, submits it through
+/// `request.recorder`, and cleans up after any refusal.
+///
+/// The recorder and the context must belong to `authorization`. Facts of
+/// another submission refuse first: nothing is signed or invalidated, and no
+/// attempt ends.
+///
+/// Before the authorized pre-send hook, a refusal first invalidates the open
+/// authorization and then ends the operation attempt as `NotSent`; a failed
+/// invalidation never skips the end. Inside the hook the recorder ends the
+/// attempt itself, and the invalidation follows.
+///
+/// Neither observes the ledger before signing, renders a surface error, nor
+/// completes an owed approval.
+///
+/// Compiled in every build; without mainnet writes no authorization value
+/// exists, so the function cannot be called.
+///
+/// # Errors
+///
+/// [`AuthorizedSubmissionError`]. The signed envelope leaves only with a
+/// success, because the spend of a failed call can be released.
+pub async fn sign_and_submit_authorized(
+    request: AuthorizedSubmissionRequest<'_, '_>,
+    authorization: MainnetTxSignAuthorization,
+    sign_stage: impl FnOnce(&WalletError) -> InvalidationStage,
+) -> Result<(String, SubmissionResult), Box<AuthorizedSubmissionError>> {
+    let failed = |error: WalletError, signed_xdr: Option<&str>| {
+        Box::new(AuthorizedSubmissionError {
+            envelope: submission_error_envelope(
+                &error,
+                signed_xdr.unwrap_or_default(),
+                request.reconcile_with,
+            ),
+            signed: signed_xdr.is_some(),
+            error,
+        })
+    };
+    let recorder = &request.recorder.inner;
+    authorization
+        .check_submission(recorder, request.context)
+        .map_err(|error| failed(error.report("sign_and_submit_authorized"), None))?;
+    let id = authorization.id();
+    let signed_xdr = match attach_signature_authorized(
+        request.unsigned_xdr,
+        request.signer,
+        request.context.network_passphrase(),
+        request.consumer,
+        &authorization,
+    )
+    .await
+    {
+        Ok(signed) => signed,
+        Err(error) => {
+            let _ =
+                invalidate_unconsumed(&recorder.window, request.context, id, sign_stage(&error));
+            request.recorder.end_refused_attempt(error.code());
+            return Err(failed(error, None));
+        }
+    };
+    match submit_authorized_transaction_and_wait(
+        request.client,
+        request.oracle,
+        &signed_xdr,
+        request.timeout,
+        request.context.network_passphrase(),
+        Some(request.signer_kind),
+        request.recorder,
+        request.consumer,
+        MainnetSubmitGrant::Tx(authorization),
+    )
+    .await
+    {
+        Ok(result) => Ok((signed_xdr, result)),
+        Err(error) => {
+            let stage = if request.recorder.pre_send_entered() {
+                InvalidationStage::PreSendRefused
+            } else {
+                InvalidationStage::SubmitGateRefused
+            };
+            let _ = invalidate_unconsumed(&recorder.window, request.context, id, stage);
+            request.recorder.end_refused_attempt(error.code());
+            Err(failed(error, Some(&signed_xdr)))
+        }
     }
 }
 
@@ -351,6 +604,69 @@ pub fn submission_error_envelope(
     match submission_details(err, signed_xdr, reconcile_with) {
         Some(details) => Envelope::err_with_details(err, details),
         None => Envelope::err(err),
+    }
+}
+
+/// The wire code a submission that was never sent reports. A pre-send
+/// refusal, so it carries no `details`.
+const RECORD_UNAVAILABLE_CODE: &str = "submission.record_unavailable";
+
+/// An unresolved submission reported by a surface that holds the typed DeFi
+/// or smart-account error rather than a [`WalletError`].
+///
+/// The submit layer's refusal reaches those surfaces through typed
+/// `SubmissionUnresolved` errors, which carry the wire code and the
+/// identifiers. Flattening them to a generic failure would leave the caller
+/// with a redacted message and no hash to reconcile.
+pub struct UnresolvedSubmission<'a> {
+    /// The stable `submission.*` code for the condition.
+    pub wire_code: &'static str,
+    /// The redacted operator-facing message.
+    pub message: &'a str,
+    /// The transaction to reconcile, in full.
+    pub tx_hash: Option<&'a str>,
+    /// The submission record's identity, when the surface holds it.
+    pub envelope_hash: Option<&'a str>,
+    /// The submission timeout in seconds, on the one condition that has one.
+    pub timeout_seconds: Option<u64>,
+}
+
+impl UnresolvedSubmission<'_> {
+    /// The `details` object the recovery protocol reads, or `None`.
+    ///
+    /// Only the three codes that describe a transaction whose outcome is
+    /// unknown carry one. `submission.record_unavailable` is a pre-send
+    /// refusal: nothing was sent, there is no transaction to reconcile, and an
+    /// `outcome: "unknown"` on it would say the opposite of what happened.
+    fn details(&self, reconcile_with: &str) -> Option<serde_json::Value> {
+        if self.wire_code == RECORD_UNAVAILABLE_CODE {
+            return None;
+        }
+        let mut details = serde_json::Map::new();
+        if let Some(tx_hash) = self.tx_hash {
+            details.insert("tx_hash".to_owned(), tx_hash.into());
+        }
+        if let Some(envelope_hash) = self.envelope_hash {
+            details.insert("envelope_hash".to_owned(), envelope_hash.into());
+        }
+        if let Some(seconds) = self.timeout_seconds {
+            details.insert("timeout_seconds".to_owned(), seconds.into());
+        }
+        details.insert("outcome".to_owned(), "unknown".into());
+        details.insert("reconcile_with".to_owned(), reconcile_with.into());
+        Some(serde_json::Value::Object(details))
+    }
+
+    /// The envelope this submission is reported in. `reconcile_with` names
+    /// the tool or verb that resolves the outcome.
+    #[must_use]
+    pub fn envelope(&self, reconcile_with: &str) -> Envelope<()> {
+        match self.details(reconcile_with) {
+            Some(details) => {
+                Envelope::err_raw_with_details(self.wire_code, self.message.to_owned(), details)
+            }
+            None => Envelope::err_raw(self.wire_code, self.message.to_owned()),
+        }
     }
 }
 

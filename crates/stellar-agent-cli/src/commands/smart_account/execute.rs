@@ -876,7 +876,9 @@ fn emit_error_sa(err: &SaError, output: OutputFormat, request_id: &str) -> i32 {
     // transaction to reconcile, so the operator reads the same vocabulary a
     // classic verb gives them.
     if let Some(unresolved) = crate::commands::submission_record::unresolved_from_sa(err) {
-        crate::common::render::render_json(&unresolved.envelope());
+        crate::common::render::render_json(
+            &unresolved.envelope(crate::commands::submission_record::RECONCILE_VERB),
+        );
         return 1;
     }
     emit_error(&wrap_sa_error(err), output, request_id)

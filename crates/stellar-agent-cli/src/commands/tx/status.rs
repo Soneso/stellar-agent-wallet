@@ -8,9 +8,10 @@
 //! also leaves a spending-window reservation when the policy produced window
 //! entries for the submission. Those hold the operator's caps and the
 //! wallet's duplicate check. This verb asks the endpoint what became of the
-//! transaction. It records a reported success on the receipt and classifies
-//! a missing transaction against the endpoint's retention. Accounting expiry
-//! ends the reservation independently of any answer.
+//! transaction. For an ordinary testnet exposure it records a reported
+//! success on the receipt and classifies a missing transaction against the
+//! endpoint's retention. Accounting expiry ends the reservation independently
+//! of any answer.
 //!
 //! It is also the answer to `submission.tx_timeout`: rebuilding and
 //! re-submitting the same intent is never the answer, because the sequence the

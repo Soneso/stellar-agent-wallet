@@ -156,13 +156,15 @@ See the [payment flow](../architecture.md#one-agent-payment-end-to-end) for the 
 It shares receipt claiming, pending append, accounting completion, submitted marking and refusal dispatch.
 Named accounting actions preserve reservation ownership and checked grant consumption.
 Only the authorized adapter returns a consumption proof, after completion.
+Both surfaces prepare one `PreparedRecorder` before the mint. Its `bind_authorized` attaches the minted window entries, the operation attempt and the ledger observation, and cannot fail.
+Both surfaces sign and submit through `sign_and_submit_authorized`. It first refuses a recorder or context of another authorization, without signing or cleanup. Before the pre-send hook, a refusal invalidates the authorization and then ends the attempt; inside the hook the recorder ends the attempt, and the invalidation follows.
 The forwarding recorders preserve exposed outcome translation and the authorized entry mark.
 
 Receipt, audit and ledger writes commit separately. Refusal prevents this call's send and triggers stage-specific cleanup or exposure retention. Cleanup is best effort; failures are logged.
 Early unexposed refusals attempt to end the attached operation without removing older records.
 A repeated scope refusal after exposure retains charges and attempts unknown-outcome and approval recording.
 Proof that this authorized attempt never sent permits releasing its authorization-derived records, even if the recorder has no local entries.
-Mainnet receipt claiming nests writer, window and receipt locks. Operation-backed consumption holds writer before window through exposure audit.
+Mainnet and protected testnet receipt claiming nests writer, window and receipt locks. Operation-backed consumption holds writer before window through exposure audit.
 The guards end before cleanup, completion or asynchronous work.
 
 ### Account views

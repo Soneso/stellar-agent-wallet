@@ -707,7 +707,7 @@ pub(super) fn emit_sa_error(e: &SaError) -> i32 {
     // transaction to reconcile, so the operator reads the same vocabulary a
     // classic verb gives them.
     if let Some(unresolved) = crate::commands::submission_record::unresolved_from_sa(e) {
-        render_json(&unresolved.envelope());
+        render_json(&unresolved.envelope(crate::commands::submission_record::RECONCILE_VERB));
         return 1;
     }
     let wallet_err = build_sa_error_envelope(e);

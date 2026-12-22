@@ -48,9 +48,9 @@ use stellar_xdr::{
 
 use crate::server::{WalletServer, X402AuthenticatedPaymentArgs};
 use crate::tools::common::tests::mainnet::{
-    Fixture, RpcControl, assert_cleanup_found_the_claim, assert_names_the_transmitted_ledger,
-    authorizations, ledger, mount_rpc, observe, put, refusals, require_approval_rules,
-    routed_fixture_with, stored_approval, wire, x402_authorized_rows,
+    Fixture, RpcControl, assert_names_the_transmitted_ledger, authorizations, ledger, mount_rpc,
+    observe, put, refusals, require_approval_rules, routed_fixture_with, stored_approval, wire,
+    x402_authorized_rows,
 };
 #[cfg(unix)]
 use crate::tools::common::tests::mainnet::{HookGuard, ReadOnlyDir};
@@ -1933,7 +1933,7 @@ async fn an_unavailable_anchor_at_the_transmit_gate_withholds_the_payment() {
             .any(|hold| hold["authorization_id"] == intents[0]["id"]),
         "{state}"
     );
-    assert_cleanup_found_the_claim(&capture, "IntentPreTransmitRefused");
+    capture.assert_cleanup_warning("not_open", "IntentPreTransmitRefused");
     assert!(records(&run.f, "x402_submit").is_empty());
     assert_eq!(run.simulations(), 1, "no signed simulation");
     assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 1);

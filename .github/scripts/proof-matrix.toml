@@ -409,6 +409,11 @@
 # stellar-agent-network / lib / mainnet::authorization::tests::typed_header::authorization_testnet_accessors_share_header
 # stellar-agent-network / lib / submission_flow::tests::flow_batches_keep_retained_expiry_edges
 # stellar-agent-network / test:network / idempotent_submit_receipt_reconcile::reconcile_receipt_missing_entry_returns_pending
+# Library protected-Testnet recorder evidence, both builds:
+# stellar-agent-network / lib / submission_record::tests::primary_success_keeps_a_protected_testnet_receipt_pending
+# stellar-agent-network / lib / submission_record::tests::a_protected_testnet_pair_is_held_until_its_sequence_is_released
+# stellar-agent-network / lib / submission_record::tests::a_protected_testnet_claim_needs_its_writer_and_stores_the_observation
+# stellar-agent-network / lib / submission_record::tests::binding_a_prepared_recorder_carries_every_fact
 # stellar-agent-network / test:network / window_reconcile::success_report_keeps_the_reservation_and_finalizes_the_receipt
 # Recovery targets recovery_transition_one and recovery_outcomes run in both builds.
 # The primary SUCCESS hash check remains open. Under a standard profile the CLI

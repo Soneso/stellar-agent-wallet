@@ -1150,56 +1150,82 @@ async fn legacy_pay_commit_clock_failure_is_business_wallet_clock_error() {
 async fn public_live_legacy_toolset_record_keeps_envelope_commit() {
     use stellar_agent_network::policy_state::{BusinessId, OperationStatus, SlotKind};
     use stellar_xdr::{Limits, ReadXdr, TransactionEnvelope};
-    let mut run = Run::with_recording(
-        "allow",
-        "require_approval",
-        &["propose-transaction", "sign-payment"],
-        |raw| raw,
-        true,
-    )
-    .await;
-    run.grant(DESTINATIONS[0].0);
-    let (args, prepared) = retained_envelope_payment(&run, None).await;
-    let id = BusinessId::parse(args["business_id"].as_str().unwrap()).unwrap();
-    let entry = run
-        .pending()
-        .into_iter()
-        .find(|e| e.approval_nonce == prepared["data"]["approval"]["approval_nonce"])
-        .unwrap();
-    assert_eq!(
-        entry.subject_kind,
-        stellar_agent_core::approval::subject::SubjectKind::EnvelopeText
-    );
-    let mut commit = run.commit_args(args, &prepared);
-    run.restart();
-    commit["approval_nonce"] = entry.approval_nonce.clone().into();
-    commit["approval_attestation"] = run.f.attest(&entry).into();
-    let result = run.commit_route(commit, true).await;
-    assert_eq!(result["ok"], true, "{result}");
-    let sent = run.control.sent();
-    assert_eq!(sent.len(), 1);
-    let TransactionEnvelope::Tx(sent) =
-        TransactionEnvelope::from_xdr_base64(&sent[0], Limits::none()).unwrap()
-    else {
-        panic!("classic")
-    };
-    let TransactionEnvelope::Tx(original) = TransactionEnvelope::from_xdr_base64(
-        prepared["data"]["envelope_xdr"].as_str().unwrap(),
-        Limits::none(),
-    )
-    .unwrap() else {
-        panic!("classic")
-    };
-    assert_eq!(sent.tx, original.tx);
-    assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile())
-            .view(&id)
-            .unwrap()
-            .unwrap()
-            .slot_kind,
-        SlotKind::Envelope
-    );
+    for send_rejected in [false, true] {
+        let mut run = Run::with_recording(
+            "allow",
+            "require_approval",
+            &["propose-transaction", "sign-payment"],
+            |raw| raw,
+            true,
+        )
+        .await;
+        run.grant(DESTINATIONS[0].0);
+        let (args, prepared) = retained_envelope_payment(&run, None).await;
+        let id = BusinessId::parse(args["business_id"].as_str().unwrap()).unwrap();
+        let entry = run
+            .pending()
+            .into_iter()
+            .find(|e| e.approval_nonce == prepared["data"]["approval"]["approval_nonce"])
+            .unwrap();
+        assert_eq!(
+            entry.subject_kind,
+            stellar_agent_core::approval::subject::SubjectKind::EnvelopeText
+        );
+        let mut commit = run.commit_args(args, &prepared);
+        run.restart();
+        if send_rejected {
+            run.control.send_rejected.store(true, Ordering::SeqCst);
+        }
+        commit["approval_nonce"] = entry.approval_nonce.clone().into();
+        commit["approval_attestation"] = run.f.attest(&entry).into();
+        let result = run.commit_route(commit, true).await;
+        if send_rejected {
+            assert_eq!(result["ok"], false, "{result}");
+            assert_eq!(
+                result["error"]["code"], "submission.tx_timeout",
+                "rejected send must keep timeout error: {result}"
+            );
+            assert!(
+                super::common::tests::mainnet::is_consumed(
+                    &super::common::tests::mainnet::stored_approval(&run.f, &entry.approval_nonce)
+                        .unwrap(),
+                ),
+                "owed approval must complete after a failed restricted send"
+            );
+            let receipts = super::common::tests::mainnet::receipts();
+            assert_eq!(receipts.len(), 1);
+            assert!(
+                receipts[0].approval_consumed,
+                "receipt must record completed owed approval after a failed restricted send"
+            );
+        } else {
+            assert_eq!(result["ok"], true, "{result}");
+        }
+        let sent = run.control.sent();
+        assert_eq!(sent.len(), 1);
+        let TransactionEnvelope::Tx(sent) =
+            TransactionEnvelope::from_xdr_base64(&sent[0], Limits::none()).unwrap()
+        else {
+            panic!("classic")
+        };
+        let TransactionEnvelope::Tx(original) = TransactionEnvelope::from_xdr_base64(
+            prepared["data"]["envelope_xdr"].as_str().unwrap(),
+            Limits::none(),
+        )
+        .unwrap() else {
+            panic!("classic")
+        };
+        assert_eq!(sent.tx, original.tx);
+        assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile())
+                .view(&id)
+                .unwrap()
+                .unwrap()
+                .slot_kind,
+            SlotKind::Envelope
+        );
+    }
 }
 
 #[tokio::test]

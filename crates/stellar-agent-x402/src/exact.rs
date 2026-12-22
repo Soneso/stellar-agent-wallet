@@ -780,25 +780,12 @@ struct OpenAuthorization<'a> {
 #[cfg(feature = "mainnet-write")]
 impl Drop for OpenAuthorization<'_> {
     fn drop(&mut self) {
-        if let Some(stage) = invalidation_stage(self.point)
-            && let Err(error) = stellar_agent_network::mainnet::resolve::invalidate_unconsumed(
+        if let Some(stage) = invalidation_stage(self.point) {
+            let _ = stellar_agent_network::mainnet::resolve::invalidate_unconsumed(
                 self.store,
                 self.context,
                 self.id,
                 stage,
-            )
-        {
-            let settled = matches!(
-                &error,
-                stellar_agent_network::mainnet::MainnetAuthorizationError::Refused(
-                    stellar_agent_network::mainnet::MainnetPrecondition::NotOpen
-                )
-            );
-            tracing::warn!(
-                ?stage,
-                settled,
-                code = stellar_agent_core::WalletError::from(error).code(),
-                "authorization cleanup refused; primary failure retained"
             );
         }
     }

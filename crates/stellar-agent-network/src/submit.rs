@@ -3124,9 +3124,8 @@ mod tests {
     #[serial_test::serial(keyring, mainnet_clock)]
     #[serial_test::serial]
     fn submission_entry_futures_box_the_workflow() {
-        use crate::mainnet::authorization::{
-            TxSignInner,
-            tests::typed_header::{assemble, inputs},
+        use crate::mainnet::authorization::tests::typed_header::{
+            inputs, transaction_authorization,
         };
 
         const MAX_OVERHEAD: usize = 1_024;
@@ -3166,14 +3165,9 @@ mod tests {
             );
             drop(sent_by_fut);
 
-            let grant = SubmitGrant::Tx(Authorization::<Testnet, TransactionUse> {
-                header: assemble(context, store, request, minted, audit, present).unwrap(),
-                payload: TxSignInner {
-                    entries: request.holds.clone(),
-                    binding: request.binding.clone(),
-                    _restriction: None,
-                },
-            });
+            let grant = SubmitGrant::Tx(transaction_authorization(
+                context, store, request, minted, audit, present,
+            ));
             let grant_size = std::mem::size_of_val(&grant);
             let authorized_bound = grant_size + MAX_OVERHEAD;
             let authorized_fut = authorized_submission(

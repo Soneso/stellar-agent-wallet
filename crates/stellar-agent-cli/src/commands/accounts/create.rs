@@ -4036,13 +4036,11 @@ pub(crate) mod tests {
         use serde_json::Value;
         use stellar_agent_test_support::WarningCapture;
 
-        use crate::common::mainnet_write::{
-            invalidations_on_this_thread, submission_kinds_on_this_thread,
-        };
+        use crate::common::mainnet_write::submission_kinds_on_this_thread;
         use crate::common::mainnet_write_fixture::{
             AGENT_SEED, AGENT_VAR, CLOCK_LEAD_MS, DESTINATION, ISSUER, MainnetFixture, NEW_ACCOUNT,
-            Spec, balance_floor, create_rule, install_ledger_double, minimum_reserve,
-            open_authorizations_of, refusal_warnings,
+            Spec, assert_no_invalidation, balance_floor, create_rule, install_ledger_double,
+            minimum_reserve, open_authorizations_of, refusal_warnings,
         };
         use crate::common::signer_ceremony::signer_resolutions_on_this_thread;
         use crate::test_rpc::{ClassicRpc, last_rendered};
@@ -4257,7 +4255,7 @@ pub(crate) mod tests {
                         "{}",
                         result.envelope
                     );
-                    assert!(records(&fixture).is_empty());
+                    assert!(fixture.authorization_records().is_empty());
                     assert!(fixture.sent_envelopes().await.is_empty());
                     assert!(fixture.audit_rows("approval_attested").is_empty());
                     assert_eq!(signer_resolutions_on_this_thread(), before);
@@ -4279,16 +4277,6 @@ pub(crate) mod tests {
             stellar_agent_core::timefmt::now_unix_ms().unwrap()
         }
 
-        fn records(fixture: &MainnetFixture) -> Vec<Value> {
-            if !fixture.window_path().exists() {
-                return Vec::new();
-            }
-            fixture.window_body()["authorizations"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-        }
-
         async fn assert_refused_before_confirmation(
             fixture: &MainnetFixture,
             run: &Run,
@@ -4296,7 +4284,10 @@ pub(crate) mod tests {
         ) {
             assert_eq!(run.code, 1, "{}", run.envelope);
             assert_eq!(run.code(), code, "{}", run.envelope);
-            assert!(records(fixture).is_empty(), "no authorization record");
+            assert!(
+                fixture.authorization_records().is_empty(),
+                "no authorization record"
+            );
             assert!(
                 fixture.pending_entries().is_empty(),
                 "no confirmation entry"
@@ -4559,6 +4550,7 @@ pub(crate) mod tests {
 
             let built_at_ms = stellar_agent_network::clock::now_ms().unwrap() + CLOCK_LEAD_MS;
             let _clock = stellar_agent_network::clock::set_now_ms_for_test(built_at_ms);
+            let (capture, _guard) = WarningCapture::capture(None);
             let run = run(&fixture, &mainnet_args(&fixture)).await;
 
             assert_eq!(run.code, 0, "{}", run.envelope);
@@ -4581,7 +4573,7 @@ pub(crate) mod tests {
                 ["getLatestLedger", "getLedgers"]
             );
             assert!(fixture.open_authorizations(now()).is_empty());
-            assert!(invalidations_on_this_thread().is_empty());
+            assert_no_invalidation(&fixture, &capture);
             crate::common::mainnet_authority_tests::assert_consumption_owed(&fixture);
         }
 
@@ -4614,7 +4606,7 @@ pub(crate) mod tests {
             let sent = fixture.sent_envelopes().await;
             assert_eq!(sent.len(), 1, "signed once");
             crate::common::mainnet_write_fixture::assert_deadline_bound(&sent[0], confirmed_at_ms);
-            assert!(invalidations_on_this_thread().is_empty());
+            assert_no_invalidation(&fixture, &capture);
             assert!(calls.lock().unwrap().contains(&"sign_tx_payload"));
             assert_eq!(signer_resolutions_on_this_thread(), resolutions + 1);
         }

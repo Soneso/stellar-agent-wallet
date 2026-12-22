@@ -1,0 +1,1 @@
+- A protected testnet submission keeps its receipt pending when only the primary endpoint reports success, and its receipt claim uses the checked source-and-sequence rules.

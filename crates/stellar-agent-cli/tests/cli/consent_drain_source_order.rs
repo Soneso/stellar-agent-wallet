@@ -386,7 +386,7 @@ fn the_mainnet_signer_is_built_between_the_mint_and_the_attach() {
             "async fn authorize_and_submit_inner(",
             mint,
             "mainnet_signer(",
-            "attach_signature_authorized(",
+            "sign_and_submit_authorized(",
         );
     }
 }

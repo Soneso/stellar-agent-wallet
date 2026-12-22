@@ -1172,6 +1172,9 @@ impl InvalidationStage {
 /// Invalidates an open authorization before its signing claim and releases its holds.
 /// A claimed authorization keeps them, and the call refuses with `NotOpen`.
 ///
+/// Logs any refusal once at `warn` with the path, precondition, stage, whether
+/// the record was already settled (`NotOpen`), and the wire code.
+///
 /// # Errors
 /// Returns `NotOpen` for a claimed or settled record, or the store's refusal.
 pub fn invalidate_unconsumed<C: CheckedChain>(
@@ -1180,10 +1183,27 @@ pub fn invalidate_unconsumed<C: CheckedChain>(
     id: AuthorizationId,
     stage: InvalidationStage,
 ) -> Result<(), MainnetAuthorizationError> {
-    report(
-        "invalidate_unconsumed",
-        invalidate(store, context, id, stage),
-    )
+    let result = invalidate(store, context, id, stage);
+    if let Err(error) = &result {
+        let precondition = match error {
+            MainnetAuthorizationError::Refused(precondition) => Some(precondition.label()),
+            _ => None,
+        };
+        let settled = matches!(
+            error,
+            MainnetAuthorizationError::Refused(super::MainnetPrecondition::NotOpen)
+        );
+        let code = stellar_agent_core::error::WalletError::from(error.clone()).code();
+        tracing::warn!(
+            path = "invalidate_unconsumed",
+            precondition,
+            ?stage,
+            settled,
+            code,
+            "authorization cleanup refused; primary failure retained"
+        );
+    }
+    result
 }
 
 /// The invalidation [`invalidate_unconsumed`] reports: `NotOpen` for a
