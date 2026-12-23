@@ -296,7 +296,8 @@ finally:
                 exited_before_teardown = process.poll() is not None
                 if not exited_before_teardown:
                     process.terminate()
-                result = process.wait(timeout=120)
+                # The worker waits for a payment that may have been sent.
+                result = process.wait(timeout=900 if process is worker else 120)
                 if process is not worker:
                     if exited_before_teardown:
                         # A service that exited before teardown began is a primary failure.
@@ -517,6 +518,8 @@ browser_prebuilt() {
     run_harness "$STELLAR_AGENT_ACCEPTANCE_BUNDLE/browser-origin" protected_testnet_browser_origin_delivers_consent --exact --test-threads=1 --nocapture > "$BROWSER_ATTEMPT_LOG" 2>&1 || status=$?
     run_aux cat "$BROWSER_ATTEMPT_LOG"
     LAST_SECONDS=$((SECONDS - start))
+    # A payment that was sent and not proven must not be repeated.
+    if [ "$status" -ne 0 ] && run_aux grep -q ' field=payment_sent ' "$BROWSER_ATTEMPT_LOG"; then return 3; fi
     assess_attempt "$BROWSER_ATTEMPT_LOG" "$status" "$1" "$3" || assessed=$?
     if [ "$assessed" -ne 0 ]; then return "$assessed"; fi
     if [ "$LAST_SKIPS" -ne 0 ] || ! run_aux grep -q '"evidence":"protected-testnet-browser-origin-delivered"' "$BROWSER_ATTEMPT_LOG"; then

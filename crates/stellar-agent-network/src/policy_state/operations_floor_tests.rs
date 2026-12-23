@@ -13,7 +13,7 @@ fn observed_floor_sum(fx: &Fx) -> Result<u64, WindowStoreError> {
         ledger: 100,
         close_time_floor_ms: T0 - 5_000,
         observed_at_ms: T0,
-    }))
+    }), None)
 }
 
 #[test]

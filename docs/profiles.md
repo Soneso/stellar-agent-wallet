@@ -421,7 +421,7 @@ The owner key must differ from the signer key.
 | `submit_timeout_seconds` | integer | no | `60` | How long the wallet waits for classic send and confirmation polling, and for x402 signed re-simulation. CLI `pay`, `claim`, sponsored `accounts create`, and `trustline` use it without `--timeout-seconds`. Vault and swap commands and their MCP tools apply it per phase, capped at 500 seconds. Swaps also cap the read and submission budgets at the time left to the swap deadline. Endpoint identity, readiness, and x402 preparation checks use the fixed 30-second pre-send budget instead. The submit layer's identity probe and signer-set read share a separate 30-second budget. On mainnet, an earlier signed send-by deadline ends submission or x402 re-simulation first with `network.mainnet_authorization_refused`. |
 
 CLI `pay` and `claim` check the cap in the full pipeline, `--build-only`,
-`--sign-only`, and `--submit-only`. On a protected profile, `pay` checks it only
+`--sign-only`, and `--submit-only`. On protected profiles, both check it only
 in the full pipeline. MCP pay, create-account, trustline, and
 claim check it in both prepare and commit. CLI sponsored `accounts create`,
 `trustline`, and every sending `pool init` path also check the cap.
@@ -898,14 +898,14 @@ After applicable structural, build, and endpoint refusals, every action that sig
 `profile.halted`, and so does every MCP tool that is not read-only. A marker
 that cannot be read refuses the same actions with `profile.halt_unreadable`.
 On a protected testnet profile (`protections = "mainnet-equivalent"`), the same
-actions, except the staged `pay` modes, refuse after the halt check with
+actions, except the staged `pay` and `claim` modes, refuse after the halt check with
 `profile.protected_writes_unavailable`.
 Every CLI command that signs or submits also checks the protections of the profile
 it loaded, so deleting or downgrading the file cannot remove the latch.
-A protected profile refuses `pay --build-only`, `--sign-only` and `--submit-only`
+For `pay` and `claim`, protected profiles refuse `--build-only`, `--sign-only` and `--submit-only`
 before the endpoint and halt checks: mainnet with `network.mainnet_write_forbidden`,
 protected testnet with `profile.protected_writes_unavailable`. Standard testnet
-`pay --build-only` and testnet `claim --build-only` keep their halt exemption,
+`pay --build-only` and `claim --build-only` keep their halt exemption,
 but both endpoint override fields remain forbidden on protected profiles.
 `profile show` reports `halted`, `halted_at`, `halt_reason`, and the effective
 `protections` level. See
@@ -1352,7 +1352,9 @@ decides `allow`, and sets `allow_opaque_signing = false`.
   sign-only, and submit-only pay routes.
   The generated preset's rules match the profile's actual chain.
   A matched floor refuses `account.unread` before comparing the balance
-  while the window store lacks the native coverage marker.
+  while the window store lacks the native coverage marker. A complete payment
+  sets the marker at that refusal and can be repeated after 300 seconds; it can
+  still refuse for [another reason](concepts.md#balance-floor-coverage).
 - Each payment rule's `counterparty_allowlist` selects `G_ACCOUNT` and
   `C_ACCOUNT` with `allowlist = []`. G, M, C, and W recipients share that one
   list, and no listed recipient is paid until one is added. A G address

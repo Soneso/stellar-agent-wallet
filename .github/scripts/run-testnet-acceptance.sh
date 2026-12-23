@@ -68,6 +68,7 @@
 # launches headless Chromium with a fresh CDP virtual authenticator on Linux
 # using certutil (libnss3-tools), the operator-configured origin and per-run TLS
 # material; it requires platform storage and fails when prerequisites are absent.
+# It makes one payment between two accounts that Friendbot funds.
 #
 # Every suite that signs a smart-account authorization needs
 # secondary.url from the inline TOML in STELLAR_AGENT_ACCEPTANCE_PROVIDERS,
@@ -848,7 +849,8 @@ main() {
     attempts=1
     suite_seconds=$LAST_SECONDS
     # A vacuous pass (2) and a compile, unknown-target, or unknown-feature
-    # error (3) are deterministic; retrying cannot change them. A test
+    # error (3) are deterministic; retrying cannot change them. A payment that
+    # was sent and not proven (3) must not be repeated. A test
     # failure (1) is retried once after a cooldown.
     if [ "$rc" -eq 1 ]; then
       echo "suite $suite failed; retrying once after ${RETRY_COOLDOWN}s cooldown"
@@ -884,7 +886,7 @@ ${BROWSER_RETRY_COOLDOWN}s cooldown"
       elif [ "$attempts" -eq 1 ] && [ "$rc" -eq 2 ]; then
         notes="vacuous: zero tests executed"
       elif [ "$attempts" -eq 1 ] && [ "$rc" -eq 3 ]; then
-        notes="build or target error"
+        notes="build or target error, or a sent payment not proven"
       fi
       if [ -n "$ATTEMPT_STATUSES" ]; then
         notes="${notes:+$notes, }$ATTEMPT_STATUSES"

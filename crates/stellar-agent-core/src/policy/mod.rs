@@ -922,6 +922,14 @@ pub enum DenyReason {
     ///
     /// Code and wire code: `account.unread`.
     AccountUnread,
+    /// The accounting window does not cover the account observation yet,
+    /// only because the window's native coverage is younger than 300 seconds.
+    ///
+    /// Code, wire code and serialized form are those of
+    /// [`Self::AccountUnread`]. [`Self::retry_hint`] tells the client to
+    /// repeat the operation.
+    #[serde(rename = "AccountUnread")]
+    AccountCoveragePending,
     /// The account observation is older than the floor admits.
     ///
     /// Code and wire code: `account.stale`.
@@ -1034,7 +1042,7 @@ impl DenyReason {
             }
             Self::MemoBindingMismatch { .. } => "memo_binding_mismatch",
             Self::AccountFloorRefused { .. } => "account.floor_refused",
-            Self::AccountUnread => "account.unread",
+            Self::AccountUnread | Self::AccountCoveragePending => "account.unread",
             Self::AccountStale { .. } => "account.stale",
         }
     }
@@ -1104,8 +1112,18 @@ impl DenyReason {
             }
             Self::MemoBindingMismatch { .. } => "policy.deny.memo_binding_mismatch",
             Self::AccountFloorRefused { .. } => "account.floor_refused",
-            Self::AccountUnread => "account.unread",
+            Self::AccountUnread | Self::AccountCoveragePending => "account.unread",
             Self::AccountStale { .. } => "account.stale",
+        }
+    }
+
+    /// The end of a refusal message that says when to repeat the operation,
+    /// or an empty string for a refusal that time alone does not end.
+    #[must_use]
+    pub fn retry_hint(&self) -> &'static str {
+        match self {
+            Self::AccountCoveragePending => "; the operation can be repeated after 300 seconds",
+            _ => "",
         }
     }
 }
@@ -2750,12 +2768,13 @@ mod tests {
                 balance_after_stroops: 0,
             },
             DenyReason::AccountUnread,
+            DenyReason::AccountCoveragePending,
             DenyReason::AccountStale { age_ms: 120_001 },
         ];
 
         assert_eq!(
             all.len() + account.len(),
-            27,
+            28,
             "the inventory must name every DenyReason variant"
         );
         for reason in &all {

@@ -22,6 +22,7 @@
 
 use stellar_agent_core::error::{ValidationError, WalletError};
 use stellar_agent_network::StellarRpcClient;
+use stellar_agent_network::account::extract_trustline_liabilities;
 use stellar_xdr::{
     ClaimableBalanceEntry, ClaimableBalanceId, Hash, TrustLineAsset, TrustLineEntry,
 };
@@ -67,6 +68,8 @@ pub struct TrustlineState {
     /// The trustline's current balance, in stroops. Meaningless when
     /// `exists` is `false`.
     pub balance: i64,
+    /// Capacity reserved for outstanding buy offers, in stroops.
+    pub buying_liabilities: i64,
 }
 
 impl TrustlineState {
@@ -76,6 +79,7 @@ impl TrustlineState {
         authorized: false,
         limit: 0,
         balance: 0,
+        buying_liabilities: 0,
     };
 }
 
@@ -128,7 +132,33 @@ impl TrustlineState {
             authorized: entry.flags & AUTHORIZED_FLAG != 0,
             limit: entry.limit,
             balance: entry.balance,
+            buying_liabilities: extract_trustline_liabilities(entry).0,
         }
+    }
+}
+
+/// Checks the preview in refusal order, retaining the issued trustline for the witness.
+/// The caller must probe `client` first and build `preview` for the same `source`.
+///
+/// # Errors
+/// Returns the first claimant, predicate, RPC or trustline refusal.
+pub async fn guard_claim(
+    client: &StellarRpcClient,
+    source: &str,
+    preview: &crate::preview::ClaimPreview,
+) -> Result<Option<TrustLineEntry>, ClaimError> {
+    use crate::preview::{check_trustline, require_claimant, require_predicate_satisfied};
+    require_claimant(preview)?;
+    require_predicate_satisfied(preview)?;
+    if let (Some(code), Some(issuer)) = (
+        preview.asset_code.as_deref(),
+        preview.asset_issuer.as_deref(),
+    ) {
+        let (state, entry) = fetch_trustline_state(client, source, code, issuer).await?;
+        check_trustline(&state, Some(code), Some(issuer), preview.amount_stroops)?;
+        Ok(entry)
+    } else {
+        Ok(None)
     }
 }
 

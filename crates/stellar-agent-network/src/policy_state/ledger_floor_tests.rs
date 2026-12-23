@@ -24,7 +24,7 @@ fn floor_sum(
     seen: Option<super::super::operations::WindowObservation>,
 ) -> Result<u64, WindowStoreError> {
     super::super::operations::OperationStatus::new(&l.store, &l.profile)
-        .floor_reserved_stroops(seen)
+        .floor_reserved_stroops(seen, None)
 }
 
 fn floor_unread<T>(result: Result<T, WindowStoreError>) -> bool {
@@ -1115,20 +1115,33 @@ fn removal_of_unreleased_row_clears_marker() {
 #[test]
 #[serial]
 fn marker_establishment_matrix() {
-    use super::super::store::ESTABLISHMENT_ALLOWANCE_MS;
+    use super::super::store::{ESTABLISHMENT_ALLOWANCE_MS, WireBucket, WireRecord};
+    use stellar_agent_core::policy::DenyReason;
+    use stellar_agent_test_support::window_file::body_without_coverage;
     let later = T0 + 1_000;
     let above = later + ESTABLISHMENT_ALLOWANCE_MS + 600_000;
-    for case in [
-        "fresh",
-        "v16 upgrade",
-        "v17 upgrade",
-        "v17 upgrade above the floor",
-        "reset",
+    for (case, floor_read) in [
+        ("fresh", false),
+        ("v16 upgrade", false),
+        ("v17 upgrade", false),
+        ("v17 upgrade above the floor", false),
+        ("reset", false),
+        ("fresh", true),
+        ("v16 upgrade", true),
+        ("v17 upgrade", true),
+        ("v17 upgrade above the floor", true),
     ] {
+        let write = |l: &Ledger| {
+            if floor_read {
+                l.store.ensure_native_coverage(&l.profile).map(|_| ())
+            } else {
+                l.store.record_and_persist(&l.profile, &[]).map(|_| ())
+            }
+        };
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         let l = Ledger::new();
-        l.store.record_and_persist(&l.profile, &[]).unwrap();
+        write(&l).unwrap();
         let established = if case == "fresh" {
             T0
         } else {
@@ -1140,12 +1153,31 @@ fn marker_establishment_matrix() {
             wire.native_coverage = None;
             wire.admissible_floor_close_time_ms =
                 (case == "v17 upgrade above the floor").then_some(above);
+            // A recording write drops a debit past the retention.
+            wire.entries.push(WireBucket {
+                scope_specificity: 1,
+                bucket: "native".to_owned(),
+                window_secs: 86_400,
+                records: vec![WireRecord {
+                    ts_ms: T0 - RETENTION_MS,
+                    amount: 1,
+                    ..WireRecord::confirmed_defaults()
+                }],
+            });
             seal_floor(&l, wire);
             l.clock.set(later);
+            let before = std::fs::read(l.store.path()).unwrap();
             if case == "reset" {
                 l.reset(later).unwrap();
             } else {
-                l.store.record_and_persist(&l.profile, &[]).unwrap();
+                write(&l).unwrap();
+            }
+            if floor_read {
+                assert_eq!(
+                    body_without_coverage(&std::fs::read(l.store.path()).unwrap()),
+                    body_without_coverage(&before),
+                    "{case}: a floor read changes nothing but the marker"
+                );
             }
             later
         };
@@ -1168,9 +1200,24 @@ fn marker_establishment_matrix() {
             Some(floor),
             "{case}: the establishing write raises the floor and never lowers it"
         );
+        let refusal = if floor > established + ESTABLISHMENT_ALLOWANCE_MS {
+            DenyReason::AccountUnread
+        } else {
+            assert_eq!(
+                DenyReason::AccountCoveragePending.retry_hint(),
+                format!(
+                    "; the operation can be repeated after {} seconds",
+                    ESTABLISHMENT_ALLOWANCE_MS / 1_000
+                )
+            );
+            DenyReason::AccountCoveragePending
+        };
         assert!(
-            floor_unread(floor_sum(&l, Some(seen_at_close(floor - 1)))),
-            "{case}: an observation below the establishment floor refuses"
+            matches!(
+                floor_sum(&l, Some(seen_at_close(floor - 1))),
+                Err(WindowStoreError::PolicyDenied { reason }) if *reason == refusal
+            ),
+            "{case}: an observation below the establishment floor refuses {refusal:?}"
         );
         assert_eq!(
             floor_sum(&l, Some(seen_at_close(floor))).unwrap(),
@@ -1178,13 +1225,27 @@ fn marker_establishment_matrix() {
             "{case}: an observation at the establishment floor counts"
         );
         l.clock.set(later + 60_000);
-        l.store.record_and_persist(&l.profile, &[]).unwrap();
+        write(&l).unwrap();
         let again = l.wire();
         assert_eq!(
             (again.native_coverage, again.admissible_floor_close_time_ms),
             (wire.native_coverage, Some(floor)),
             "{case}: a later write keeps the marker and its floor"
         );
+        let marker_floor = established + ESTABLISHMENT_ALLOWANCE_MS;
+        for (bound, ledger, close) in [
+            ("a higher close-time bound", None, marker_floor + 1),
+            ("an unmet ledger bound", Some(101), marker_floor),
+        ] {
+            let mut wire = l.wire();
+            wire.admissible_floor_ledger = ledger;
+            wire.admissible_floor_close_time_ms = Some(close);
+            seal_floor(&l, wire);
+            assert!(
+                floor_unread(floor_sum(&l, Some(seen_at_close(marker_floor - 1)))),
+                "{case}: {bound} still refuses after the wait"
+            );
+        }
     }
 }
 

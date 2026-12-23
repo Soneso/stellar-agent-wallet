@@ -1049,6 +1049,11 @@ CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
                           {'name': 'Run the test-support Friendbot unit tests',
                            'run': 'cargo test -p stellar-agent-test-support --no-default-features --features '
                                   'testnet-helpers --lib'},
+                          {'name': 'Run the protected testnet unlock tests',
+                           'run': 'cargo test -p stellar-agent-core -p stellar-agent-cli --no-default-features '
+                                  '--features stellar-agent-cli/testnet-acceptance --lib --bin stellar-agent '
+                                  '--test browser_origin -- the_latch_refuses_protected_testnet '
+                                  'unlocked_protected_testnet payment_child_meets_the_latch'},
                           {'name': 'Check the production test-helper boundary',
                            'run': 'python3 .github/scripts/check-production-surface.py'},
                           {'name': 'Check each test-support feature set',

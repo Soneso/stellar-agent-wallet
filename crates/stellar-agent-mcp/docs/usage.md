@@ -239,7 +239,7 @@ reason, or `not_required` with reason `below_threshold`.
 
 ## stellar_pay
 
-Simulate step: builds a Payment transaction envelope for a native XLM or non-native asset payment, runs SEP-29 memo-required enforcement against the destination account, and mints a single-use nonce. Pass `envelope_xdr`, `nonce`, and `expires_at_unix_ms` unmodified to `stellar_pay_commit`.
+A simulation checks SEP-29, builds or reuses a Payment envelope for XLM or an issued asset and mints a single-use nonce. Pass `envelope_xdr`, `nonce`, and `expires_at_unix_ms` unmodified to `stellar_pay_commit`.
 
 **Arguments:**
 - `chain_id` (string, required): CAIP-2 chain identifier.
@@ -254,9 +254,9 @@ Simulate step: builds a Payment transaction envelope for a native XLM or non-nat
 - `memo_hash_hex` (string, optional): 32-byte hash memo as 64 hex chars. Mutually exclusive.
 - `memo_return_hex` (string, optional): 32-byte return memo as 64 hex chars. Mutually exclusive.
 - `fee` (string, optional): Classic fee per operation: `<stroops>`, `auto`, or `auto:pNN`.
-- `business_id` (string, required on `stellar:mainnet`): 1 to 64 printable ASCII characters without a space, naming this value operation. A mainnet retry with the same id returns the stored operation. On another chain a supplied id is validated and echoed.
+- `business_id` (string, required on `stellar:mainnet`): 1 to 64 printable ASCII characters without a space, naming this value operation. A matching mainnet retry returns status or resumes with the stored fee for cap, policy and balance checks. The current bid supplies the selection label. Standard testnet validates and echoes a supplied id.
 
-**Returns:** `{envelope_xdr, nonce, expires_at_unix_ms, simulation, operational}`.
+A simulation returns `{envelope_xdr, nonce, expires_at_unix_ms, simulation, operational}`. A replay returns the stored operation and its status.
 
 A C contract or W muxed contract `destination` refuses with `validation.contract_payment_unavailable`
 ("Contract payments are not available on this payment surface."), or with
@@ -282,7 +282,7 @@ Without `mainnet-write`, both refuse mainnet at entry with
 `classic_max_fee_per_op_stroops`. A fee above the cap returns
 `fees.percentile_exceeds_cap`; the message names an auto-selected fee and its
 percentile, an explicit `fee` argument, the profile's
-`classic_fee_per_op_stroops`, or the built-in default. A mainnet action without an effective cap returns
+`classic_fee_per_op_stroops`, the built-in default, or the retained envelope. A mainnet action without an effective cap returns
 `validation.mainnet_fee_cap_required`.
 
 ## stellar_pay_commit

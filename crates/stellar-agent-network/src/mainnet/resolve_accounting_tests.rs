@@ -906,6 +906,7 @@ async fn shadowed_later_rule_floor_is_neither_read_nor_checked() {
         source: &source,
         trustline_assets: &[],
         deadline: crate::operational::readiness_deadline(),
+        write_admitted: true,
     })
     .await;
     assert!(

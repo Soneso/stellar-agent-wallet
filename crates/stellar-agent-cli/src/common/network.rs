@@ -9,7 +9,7 @@
 //! writes refuse protected profiles before checking flags. Mainnet returns
 //! `network.mainnet_write_forbidden` and protected testnet returns
 //! `profile.protected_writes_unavailable`. These refusals exit with code 1.
-//! Staged `pay` and `claim` refuse mainnet before endpoint flags.
+//! Staged `pay` and `claim` refuse protected profiles before endpoint flags.
 //! In a build without mainnet writes, full `pay` and `claim`, sponsored
 //! `accounts create` and `trustline` also refuse mainnet before endpoint
 //! flags and write halt admission.
@@ -190,15 +190,20 @@ pub(crate) fn mainnet_write_refusal(chain: Caip2) -> Option<WalletError> {
     }
 }
 
-/// The refusal of a staged mode on `chain`: `Some` on mainnet unless
-/// `full_mode`, `None` otherwise.
-///
-/// A mainnet write runs build, confirmation, signing and submission in one
-/// invocation, so `--build-only`, `--sign-only` and `--submit-only` are
-/// refused before the write context is built. The check reads no file, no
-/// keyring entry and no environment variable.
-pub(crate) fn mainnet_mode_refusal(chain: Caip2, full_mode: bool) -> Option<WalletError> {
-    mainnet_write_refusal(chain).filter(|_| !full_mode)
+/// Protected writes require one invocation, even when the profile is halted.
+pub(crate) fn staged_mode_refusal(
+    profile: &stellar_agent_core::profile::Profile,
+    name: &str,
+    full: bool,
+) -> Option<WalletError> {
+    if full {
+        return None;
+    }
+    stellar_agent_core::profile::protections::refuse_unsupported_write(
+        name,
+        profile.protection_requirements(),
+    )
+    .err()
 }
 
 /// Asks the endpoint of `client` which network it serves, and requires it to
@@ -209,8 +214,8 @@ pub(crate) fn mainnet_mode_refusal(chain: Caip2, full_mode: bool) -> Option<Wall
 /// this check on that client before the first such read, so an endpoint
 /// serving another network never supplies a value the verb signs. The submit
 /// layer checks the sending client again before the send. Each check gets its
-/// own budget, `timeout` from the moment it starts. The value verbs `pay`,
-/// `claim`, `accounts create` and `trustline` pass
+/// own budget, `timeout` from the moment it starts. The verbs
+/// `accounts create` and `trustline` pass
 /// [`PRE_SEND_BUDGET`](stellar_agent_network::PRE_SEND_BUDGET), so their
 /// `--timeout-seconds` bounds only the send and the confirmation poll; `pool
 /// init` passes its own flag.

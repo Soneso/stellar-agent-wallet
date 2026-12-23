@@ -681,7 +681,11 @@ A missing id returns `validation.business_id_required` and a malformed one
 stored operation and does no new work. Its `data` holds `status: "replayed"`,
 `business_id`, `operation` (`id`, `state`, `tx_hash`, `ledger`, `error_code`)
 and `next` (`none`, `wait`, `approve` or `retry`). An eligible waiting record
-returns its stored envelope.
+returns its stored envelope. On a retry, `stellar_pay` checks the stored fee against
+the current cap and uses that fee for policy and balance checks. A fresh bid
+still supplies the selection label and can fail during selection.
+If the stored fee exceeds the cap, let the record's window end, then prepare
+under a new `business_id` with a fee within the cap.
 A preparation retried before its retained approval interval starts leaves the inbox unchanged.
 `stellar_create_account`, `stellar_claim`, `stellar_trustline`, and both x402 tools return `approval.expired`.
 `stellar_pay` returns `policy.approval_required`.
@@ -724,7 +728,7 @@ and value for a destination and its muxed addresses. Preparation evaluates the
 parsed memo field; commit evaluates the memo encoded in the envelope. A missing
 or different memo refuses `policy.deny.memo_binding_mismatch`.
 
-Returns `{ envelope_xdr, nonce, expires_at_unix_ms, simulation, operational }`.
+A simulation returns `{ envelope_xdr, nonce, expires_at_unix_ms, simulation, operational }`. A replay returns status as described under [Business ids](#business-ids).
 `operational` is `{ latest_ledger, close_time_unix, close_lag_seconds }`, the
 endpoint ledger the shared readiness check observed before the account read.
 Commits also enforce the same readiness check after entry/lookup and immediately
@@ -880,7 +884,8 @@ membership (`claim.not_claimant`), predicate satisfaction
 (`claim.trustline_missing` / `claim.trustline_not_authorized` /
 `claim.trustline_limit`), and native-XLM fee affordability
 (`ledger.insufficient_balance`: claiming credits the account, so only the fee
-is checked, never the claimed amount).
+is checked, never the claimed amount). The trustline must have room for the
+claim after subtracting its balance and buying liabilities from its limit.
 
 ### stellar_claim_commit arguments
 

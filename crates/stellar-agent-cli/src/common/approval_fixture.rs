@@ -397,3 +397,23 @@ pub(crate) fn seed_foreign_evidence(
     )
     .unwrap();
 }
+
+/// Restore a keyed active log between independent mutations without rotating it.
+#[allow(
+    dead_code,
+    reason = "only binary unit tests restore audit snapshots, cli.rs also includes this module"
+)]
+pub(crate) fn audit_restore<'a>(
+    path: &'a std::path::Path,
+    anchors: &'a dyn stellar_agent_core::audit_log::TipAnchorStore,
+) -> impl Fn() + 'a {
+    let root = stellar_agent_core::audit_log::writer::sidecar_path(path, ".root_hmac");
+    let log = std::fs::read(path).unwrap();
+    let tag = std::fs::read(&root).unwrap();
+    let tip = anchors.load_anchor().unwrap().unwrap();
+    move || {
+        std::fs::write(path, &log).unwrap();
+        std::fs::write(&root, &tag).unwrap();
+        anchors.store_anchor(&tip).unwrap();
+    }
+}

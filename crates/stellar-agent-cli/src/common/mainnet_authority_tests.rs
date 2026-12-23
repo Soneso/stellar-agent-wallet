@@ -1025,7 +1025,7 @@ async fn cli_policy_refusals_render_once_at_the_boundary() {
             .unwrap();
             let args = Value::Object(match verb {
                 Verb::Pay => pay_policy_args(10_000_000, "native", DESTINATION),
-                Verb::Claim => claim_policy_args("00000000"),
+                Verb::Claim => claim_policy_args(&stellar_xdr::ClaimableBalanceId::default()),
                 Verb::Create => create_policy_args(20_000_000, NEW_ACCOUNT),
                 Verb::Trustline => trustline_policy_args(&fixture.agent.g, TRUSTLINE_ASSET),
             });
@@ -1102,7 +1102,6 @@ async fn cli_policy_refusals_render_once_at_the_boundary() {
     assert!(body.contains("AuthorityRefusal::Internal(error)"));
     for source in [
         include_str!("../commands/pay.rs"),
-        include_str!("../commands/claim.rs"),
         include_str!("../commands/trustline.rs"),
         include_str!("../commands/accounts/create.rs"),
     ] {
@@ -2143,6 +2142,27 @@ fn assert_one_revocation_row(context: &str, fixture: &MainnetFixture, nonce: &st
         nonce.starts_with(rows[0]["nonce_prefix"].as_str().unwrap()),
         "{context}: {rows:?}"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn pay_with_expired_consent_withholds_the_signature() {
+    let mut fixture = Verb::Pay.spec("expired-pay").build().await;
+    let id = "expired-consent";
+    let nonce = consent_without_commit(Verb::Pay, &mut fixture, id).await;
+    let consent = durable_record(&fixture, &nonce).consent.unwrap();
+    let _clock = stellar_agent_network::clock::set_now_ms_for_test(consent.execution_expires_at_ms);
+    let before = signer_resolutions_on_this_thread();
+    let (exit, result) = Verb::Pay.run_as(&fixture, Some(id)).await;
+    assert_eq!(exit, 1, "{result}");
+    assert_eq!(signer_resolutions_on_this_thread(), before);
+    assert!(fixture.sent_envelopes().await.is_empty());
+    assert!(!crate::test_rpc::sent(&fixture.oracle).await);
+    assert_eq!(fixture.pending_reservations(), 0);
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["data"]["status"], "replayed");
+    assert_eq!(result["data"]["operation"]["state"], "expired", "{result}");
 }
 
 /// On every mainnet value verb, a revoked approval refuses the commit, and

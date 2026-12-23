@@ -840,6 +840,7 @@ pub(super) async fn classic_floor_source(
             tool_name,
             source,
             trustline_assets: &[],
+            write_admitted: true,
         },
     )
     .await
@@ -873,6 +874,7 @@ pub(super) async fn mainnet_floor_source_requesting(
             tool_name,
             source,
             trustline_assets,
+            write_admitted: true,
         },
     )
     .await
@@ -1009,14 +1011,17 @@ pub(crate) fn create_policy_args(
     ])
 }
 
-/// Builds the `stellar_claim` policy args.
-///
-/// `derive_value_class` ignores the args for `stellar_claim` (a claim is always
-/// a non-debit `Claim` leg); the balance id is carried for audit parity with
-/// the MCP twin. Shared by the verb call site and its parity tests.
+/// Both policy names and the strkey describe the validated entry.
 #[must_use]
-pub(crate) fn claim_policy_args(balance_id: &str) -> serde_json::Map<String, serde_json::Value> {
-    args_object([("balance_id", balance_id.into())])
+pub(crate) fn claim_policy_args(
+    id: &stellar_xdr::ClaimableBalanceId,
+) -> serde_json::Map<String, serde_json::Value> {
+    let (hex, strkey) = stellar_agent_core::envelope_decode::claimable_balance_ids(id);
+    args_object([
+        ("balance_id", hex.clone().into()),
+        ("balance_id_hex72", hex.into()),
+        ("balance_id_strkey", strkey.into()),
+    ])
 }
 
 /// Builds the `stellar_trustline` / `stellar_trustline_commit` policy args.
@@ -1613,7 +1618,7 @@ mod tests {
     // `build_v1_policy_engine`'s keyring/file-backed loader. The `policy_args`
     // literals below MUST stay byte-for-byte in sync with the shapes built by
     // `stellar_agent_network::policy_view::pay_policy_args`,
-    // `crate::commands::claim::evaluate_claim_policy`, and
+    // `claim_policy_args`, and
     // `crate::commands::accounts::create::evaluate_create_policy` — that
     // identity is exactly what proves the CLI verb gates like its MCP twin.
 
@@ -2041,9 +2046,17 @@ decision = "allow"
         // is equally not-applicable for the same reason.
         let engine = per_tx_cap_engine("stellar_claim", 1_000_000_000);
         let profile = parity_profile();
-        // Mirrors `crate::commands::claim::evaluate_claim_policy`'s policy_args
-        // shape.
-        let policy_args = serde_json::Value::Object(claim_policy_args(&"0".repeat(72)));
+        let policy_args = serde_json::Value::Object(claim_policy_args(
+            &stellar_xdr::ClaimableBalanceId::default(),
+        ));
+        assert_eq!(policy_args["balance_id"], "0".repeat(72));
+        assert_eq!(policy_args["balance_id_hex72"], policy_args["balance_id"]);
+        assert_eq!(
+            policy_args["balance_id_strkey"],
+            stellar_strkey::ClaimableBalance::V0([0; 32])
+                .to_string()
+                .as_str()
+        );
         let result = evaluate_value_moving_policy(
             &engine,
             &profile,
@@ -2135,7 +2148,9 @@ decision = "allow"
         };
         let engine = PolicyEngineV1::new(doc, "alice".to_owned());
         let profile = parity_profile();
-        let policy_args = serde_json::Value::Object(claim_policy_args(&"0".repeat(72)));
+        let policy_args = serde_json::Value::Object(claim_policy_args(
+            &stellar_xdr::ClaimableBalanceId::default(),
+        ));
         let result = evaluate_value_moving_policy(
             &engine,
             &profile,
@@ -2367,7 +2382,10 @@ decision = "allow"
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let engine = minimum_reserve_engine("stellar_claim", 0);
         let profile = parity_profile();
-        let policy_args = with_total_fee(claim_policy_args(&"0".repeat(72)), 0);
+        let policy_args = with_total_fee(
+            claim_policy_args(&stellar_xdr::ClaimableBalanceId::default()),
+            0,
+        );
         let source_view = parity_account_view(0, 0, None);
         let source_adapter = AccountViewAdapter::new(&source_view);
         let result = evaluate_value_moving_policy(
@@ -2710,7 +2728,9 @@ decision = "allow"
             (
                 "stellar_claim",
                 "claim",
-                serde_json::Value::Object(claim_policy_args(&"0".repeat(72))),
+                serde_json::Value::Object(claim_policy_args(
+                    &stellar_xdr::ClaimableBalanceId::default(),
+                )),
             ),
             (
                 "stellar_trustline",
@@ -3872,7 +3892,9 @@ decision = "allow"
             "stellar_claim",
             ToolValueKind::MovesValue,
             "stellar:testnet",
-            &serde_json::Value::Object(claim_policy_args("00000000")),
+            &serde_json::Value::Object(claim_policy_args(
+                &stellar_xdr::ClaimableBalanceId::default(),
+            )),
             None,
             None,
         );
@@ -3906,7 +3928,9 @@ decision = "allow"
             "stellar_claim",
             ToolValueKind::MovesValue,
             "stellar:mainnet",
-            &serde_json::Value::Object(claim_policy_args("00000000")),
+            &serde_json::Value::Object(claim_policy_args(
+                &stellar_xdr::ClaimableBalanceId::default(),
+            )),
             None,
             None,
         ) else {
@@ -4410,6 +4434,7 @@ decision = "allow"
                 tool_name: "stellar_pay",
                 source: SOURCE,
                 trustline_assets: &f.assets(),
+                write_admitted: false,
             },
         )
         .await
@@ -4438,13 +4463,13 @@ decision = "allow"
             let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
                 std::time::Duration::from_millis(if case == "deadline" { 100 } else { 5000 }),
             );
-            for tool_name in [
-                "stellar_pay",
-                "stellar_pay_commit",
-                "stellar_claim",
-                "stellar_claim_commit",
-                "stellar_create_account",
-                "stellar_trustline",
+            for (tool_name, write_admitted) in [
+                ("stellar_pay_commit", false),
+                ("stellar_claim_commit", false),
+                ("stellar_pay", true),
+                ("stellar_claim", true),
+                ("stellar_create_account", true),
+                ("stellar_trustline", true),
             ] {
                 let result = classic_floor_source_requesting(
                     Some(&f.engine),
@@ -4456,6 +4481,7 @@ decision = "allow"
                         tool_name,
                         source: SOURCE,
                         trustline_assets: &f.assets(),
+                        write_admitted,
                     },
                 )
                 .await;
@@ -4464,13 +4490,21 @@ decision = "allow"
                 } else {
                     let error = result.expect_err("a failed floor read must stop the delegate");
                     assert_eq!(error.code(), expected, "{case} {tool_name}");
-                    assert_eq!(
-                        floor_error_envelope(&error, "floor-test")
-                            .error
-                            .unwrap()
-                            .code,
-                        expected
-                    );
+                    let rendered = floor_error_envelope(&error, "floor-test").error.unwrap();
+                    assert_eq!(rendered.code, expected);
+                    if case == "missing-coverage" {
+                        assert_eq!(f.window_exists(), write_admitted, "{tool_name}");
+                        assert_eq!(
+                            rendered.message,
+                            if write_admitted {
+                                "floor-test operation denied by operator policy; \
+                                 the operation can be repeated after 300 seconds"
+                            } else {
+                                "floor-test operation denied by operator policy"
+                            },
+                            "{tool_name}"
+                        );
+                    }
                 }
             }
         }

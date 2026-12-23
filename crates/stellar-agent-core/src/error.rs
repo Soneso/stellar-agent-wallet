@@ -268,14 +268,19 @@ pub enum WalletError {
     ///
     /// # Display
     ///
-    /// The `Display` text carries the wire code and nothing else. The
+    /// The `Display` text carries the wire code and
+    /// [`crate::policy::DenyReason::retry_hint`], and nothing else. The
     /// structured reason is rendered by each surface, which applies its own
     /// redaction before the payload crosses that surface's boundary: a
     /// `DenyReason` may carry account identifiers, and a `Display` that
     /// serialised them would place them in every log line and every generic
     /// error renderer unredacted. A surface that knows which verb it is
     /// reporting for names it, the way the policy gate's own refusal does.
-    #[error("this operation was denied by operator policy ({})", reason.wire_code())]
+    #[error(
+        "this operation was denied by operator policy ({}){}",
+        reason.wire_code(),
+        reason.retry_hint()
+    )]
     PolicyDenied {
         /// The typed denial, as the governing criterion produced it.
         reason: Box<crate::policy::DenyReason>,

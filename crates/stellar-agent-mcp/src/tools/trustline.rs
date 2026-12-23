@@ -479,6 +479,7 @@ impl WalletServer {
             guard,
             business_id,
             &args.from,
+            stellar_agent_network::policy_state::OperationKind::Trustline,
             |_| true,
             |intent| match intent.payload() {
                 stellar_agent_core::approval::IntentPayload::Trustline { issuer, code, .. }

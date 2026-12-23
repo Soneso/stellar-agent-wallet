@@ -729,7 +729,7 @@ Run `cargo fmt --all` to format Rust sources.
 
 ```bash
 # operator-enroll-browser-acceptance covers browser acceptance tests of the approval pages.
-FEATURES_EXCEPT_MAINNET_WRITE=deploy-cli,operator-enroll-browser-acceptance,live-platform-keyring,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-helpers,testnet-integration,verifier-registry,wiremock-helpers
+FEATURES_EXCEPT_MAINNET_WRITE=deploy-cli,operator-enroll-browser-acceptance,live-platform-keyring,protected-testnet-writes,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-helpers,testnet-integration,verifier-registry,wiremock-helpers
 cargo clippy --workspace --all-targets --no-default-features --features "$FEATURES_EXCEPT_MAINNET_WRITE" -- -D warnings
 cargo clippy --workspace --all-targets --features "mainnet-write,$FEATURES_EXCEPT_MAINNET_WRITE" -- -D warnings
 ```
@@ -763,7 +763,7 @@ The `test` and `feature-on-test` jobs each partition the workspace into three
 nextest shards, with matrix fail-fast disabled. The offline shards disable
 default features; the feature-on shards enable `mainnet-write`.
 `test-extra` runs offline doctests, the feature-off proof matrix, Friendbot
-unit tests, the production test-helper boundary proof, and the
+unit tests, the protected testnet unlock tests, the production test-helper boundary proof, and the
 test-support feature sets. `feature-on-test-extra` runs feature-on doctests,
 the isolated network check, and the feature-on proof matrix.
 Each proof matrix requires nonempty row, claim, and cell arrays and at least
@@ -1089,6 +1089,10 @@ declared on individual crates (and on `stellar-agent-test-support`), are:
   counterparty fetch address check) and the
   `accounts create --fund-with-friendbot` hook in `stellar-agent-cli` (active
   only with `STELLAR_AGENT_TEST_FRIENDBOT_LOOPBACK=1`).
+- `protected-testnet-writes`: opens the runtime write latch of
+  `stellar-agent-core` for protected testnet profiles (active only with
+  `STELLAR_AGENT_TEST_PROTECTED_WRITES=1`). Only the `testnet-acceptance`
+  feature of `stellar-agent-cli` enables it.
 - `testnet-helpers`: keypair generation, Friendbot HTTP, and live-network client
   helpers in `stellar-agent-test-support`. Pulled in transitively by the
   `testnet-acceptance` feature of the crates that submit on-chain.
@@ -1557,7 +1561,12 @@ Each child uses a marked `StateSandbox` through `cli_child::cli_command`.
 A first failed attempt keeps the suite and share failed. Ordinary test
 failures get one diagnostic retry after 60 seconds; browser suites can get
 a third attempt after 90 seconds. A build error, zero-test pass, or record setup
-failure gets no retry.
+failure gets no retry. A browser attempt gets none either when its log holds
+`field=payment_sent`: the `pay` child left a submitted receipt, its end is
+unconfirmed, or a payment, settlement or replay check failed.
+An attempt that ends without that
+report, or that fails in a later stage after a proven payment, is retried and
+pays again.
 Each attempt retains `<suite>.attempt-<n>.log` and
 `<suite>.attempt-<n>.status` under the repository's `target/tmp/testnet-attempts/`.
 Output streams live to the job log. A `.metrics` sidecar retains elapsed seconds
@@ -1785,7 +1794,7 @@ The harness drives three distinct public surfaces without CLI TTY automation:
 - **Short-lived readiness child**: immediately before every consent child
   starts (local inbox and one-shot, signed inbox and one-shot, fresh one-shot
   ceremonies after UV-off cancellation, queued recovery, reject/cancel, `--yes` refusal,
-  assertion reuse, and both initial and restarted stale-listener children), the
+  assertion reuse, the first `pay` child, and both initial and restarted stale-listener children), the
   worker re-executes the single live test binary with an internal readiness
   marker, verifies current audit and endpoint readiness and exits so the parent
   retains no process-cached audit writer lock.
@@ -1800,6 +1809,39 @@ The harness drives three distinct public surfaces without CLI TTY automation:
   a one-shot ceremony with UV off completes that command with
   `approval.presence_canceled` so it cannot yield consent, after which a fresh
   readiness-checked one-shot ceremony completes UV-on approval.
+- **One real payment**: Friendbot funds the attempt's signer and owner accounts,
+  and the harness waits until the primary and the oracle endpoint show both.
+  The signed policy lists the owner account as recipient and asks approval for
+  the amount. The configuration must therefore select `XLM`; `USDC` refuses.
+  The harness first waits until the policy's balance floor accepts a balance
+  read, which takes 300 seconds from the first window write. One limit of 360
+  seconds bounds the reads and pauses. Only `account.unread` repeats the read;
+  any other error ends the wait with its code.
+  A `pay` child waits for consent, is interrupted and must leave no signature.
+  An `approve --id` child then delivers the consent through the browser, and a
+  second `pay` child with the same business id signs and sends once. Only the
+  four `pay` children receive `STELLAR_AGENT_TEST_PROTECTED_WRITES=1`. The harness
+  reads the receipt, approval record, spending window and audit rows. It compares
+  them with the transaction that both endpoints report. Both endpoints must agree
+  on the balances before the payment. After it, the signer must have lost the amount
+  and the charged fee on each endpoint, and the owner must have gained the amount.
+  The charged fee must not exceed the fee of the envelope. The evidence names the
+  transaction hash and ledger. A cancelled attempt starts no second `pay`. Once
+  that child runs, neither a cancellation nor its time limit ends it, because its
+  payment may have left. The limit exceeds the sum of the waits inside `pay`, and
+  an attempt whose child outlives it fails. When a `pay` child refuses, the
+  report names codes that appear as string literals in `code()` or `wire_code()`
+  match arms in core's `error.rs` and `policy/mod.rs` or the CLI's
+  `common/profile_access.rs`. Other codes report `unlisted_code`. Output without a
+  refusal envelope reports `exited_before_ready` before the consent URL, and
+  `ceremony_failed` or `unexpected_exit` after it.
+- **Settlement and replay** use the same accounts. After the deadline and
+  recovery margin, the driver repeats `tx status` while the outcome is unknown.
+  Settlement must close the hold and record success for the proven hash. A retry under the same business id must exit zero. A changed
+  amount must produce `operation.business_id_conflict`. Both calls must preserve
+  the window and approval inbox bytes, receipt, anchored audit tip, source
+  sequence and balances at both endpoints. Separate offline runs stall the
+  RPC answer and lose the CLI output.
 
 Delivery checks distinguish queued CLI persistence (`audit.outbox_queued`) from
 verified delivered consent. Direct delivery confirms the reopened durable record
@@ -1872,8 +1914,8 @@ The offline `browser_origin` target tests
 orchestration, route/TLS validation, seeding, redaction and cleanup without
 Chromium or a native keyring. Neither offline checks nor runner-local
 virtual-authenticator evidence establishes public reachability, physical
-authenticator guarantees, payment execution or runtime activation; protected
-runtime writes remain latched.
+authenticator guarantees or runtime activation. Protected
+runtime writes remain latched in every other process and build.
 
 #### CAP-85 external-reference suites
 

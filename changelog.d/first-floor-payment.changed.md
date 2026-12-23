@@ -1,0 +1,1 @@
+- Breaking: in `stellar-agent-network`, `ClassicFloorRequest` and `FloorRequest` have a new field `write_admitted`, and `FloorSource::read` takes it as a parameter. Pass `true` only for an operation that passed the halt check and may write: the read then establishes missing native coverage. Pass `false` for every other read.

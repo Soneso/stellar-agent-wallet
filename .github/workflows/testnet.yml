@@ -6,7 +6,8 @@ name: Testnet acceptance
 # credentialed job using a prebuilt executable. Protected provisioning and
 # protected browser-origin acceptance each have a separate prebuilt platform
 # session that proves current installation readiness and browser-origin consent
-# delivery with a virtual authenticator. This does NOT run per
+# delivery with a virtual authenticator. The browser session then makes one
+# payment from its protected testnet profile. This does NOT run per
 # push: a full leg takes hours of live round-trips and hammering Friendbot on
 # every commit would rate-limit itself into flakiness. It runs on manual
 # dispatch (pre-release validation, or after changing any *_testnet_acceptance

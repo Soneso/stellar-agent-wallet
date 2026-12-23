@@ -145,12 +145,13 @@ use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::{AuthError, ValidationError, WalletError};
 use stellar_agent_core::policy::PolicyEngine;
 use stellar_agent_core::policy::v1::{AccountIdentityView, AccountReservesView};
-use stellar_agent_network::payment::{Mode, Payment, PaymentError, PaymentResult, PaymentSession};
+use stellar_agent_network::payment::{
+    Mode, Payment, PaymentError, PaymentResult, PaymentSession, Request,
+};
 use stellar_agent_network::{
     CheckedChain, MainnetEndpointFlags, NetworkContext, RecorderSubmitGrant, SubmitGrant,
 };
 
-use stellar_agent_core::profile::protections::refuse_unsupported_write;
 use stellar_agent_core::profile::schema::Profile;
 
 use stellar_agent_network::counterparty::CounterpartyCacheSnapshot;
@@ -267,8 +268,34 @@ struct PayResult {
     business_id: Option<String>,
 }
 
+pub(super) struct PaymentFlags<'a> {
+    pub source: Option<&'a str>,
+    pub sign_with_ledger: bool,
+    pub secret_env: Option<&'a str>,
+    pub account_index: u32,
+    pub network: Option<TargetNetwork>,
+    pub rpc_url: bool,
+    pub timeout_seconds: Option<u64>,
+    pub use_oz_relayer: bool,
+}
+
 impl PayArgs {
-    fn session<'a>(
+    fn flags(&self) -> PaymentFlags<'_> {
+        PaymentFlags {
+            source: self.source.as_deref(),
+            sign_with_ledger: self.sign_with_ledger,
+            secret_env: self.secret_env.as_deref(),
+            account_index: self.account_index,
+            network: self.network,
+            rpc_url: self.rpc_url.is_some(),
+            timeout_seconds: self.timeout_seconds,
+            use_oz_relayer: self.use_oz_relayer,
+        }
+    }
+}
+
+impl PaymentFlags<'_> {
+    pub(super) fn session<'a>(
         &self,
         context: &'a NetworkContext,
         profile: &'a Profile,
@@ -283,18 +310,16 @@ impl PayArgs {
             timeout: submit_timeout(self.timeout_seconds, profile),
         }
     }
+}
 
+impl PayArgs {
     fn payment(&self) -> Payment<'_> {
         Payment {
-            mode: if self.build_only {
-                Mode::Build
-            } else if let Some(xdr) = &self.sign_only {
-                Mode::Sign(xdr)
-            } else if let Some(xdr) = &self.submit_only {
-                Mode::Submit(xdr)
-            } else {
-                Mode::Full
-            },
+            mode: Mode::from_flags(
+                self.build_only,
+                self.sign_only.as_deref(),
+                self.submit_only.as_deref(),
+            ),
             business_id: self.business_id.as_deref(),
             source: self.source.as_deref(),
             destination: &self.destination,
@@ -526,11 +551,7 @@ where
     InitKeyring: Fn() -> Result<(), WalletError>,
 {
     let full_mode = !args.build_only && args.sign_only.is_none() && args.submit_only.is_none();
-    // A protected write runs build, confirmation, signing and submission in
-    // one invocation, so no stage of it runs alone.
-    let staged = (!full_mode)
-        .then(|| refuse_unsupported_write(&resolved.name, profile.protection_requirements()).err())
-        .flatten();
+    let staged = crate::common::network::staged_mode_refusal(profile, &resolved.name, full_mode);
     if let Some(e) = staged.or_else(|| mainnet_write_build_refusal(profile.chain_id)) {
         print_error(&Envelope::<()>::err(&e), args.output);
         return 1;
@@ -579,47 +600,17 @@ pub(crate) async fn run_admitted(
         "pay: profile resolved"
     );
 
-    if !profile.protection_requirements().is_protected()
-        && let Err(e) = check_relayer_opt_in(args)
-    {
-        print_error(&Envelope::err(&e), args.output);
-        return 1;
-    }
     let payment = args.payment();
-    let name = &resolved.name;
-    let result = args
-        .session(context, profile, name, origin)
-        .run(
-            &payment,
-            || init_keyring_for_origin(resolved, origin, &init_keyring),
-            || load_policy_engine("pay", &profile.policy.engine, profile, name),
-            dispatch_pay_gate,
-            async || payment_signer(args, profile, name).await,
-            async || {
-                if profile.chain_id.is_mainnet() {
-                    run_checked(
-                        args,
-                        &payment,
-                        resolved,
-                        profile,
-                        &init_keyring,
-                        NetworkContext::mainnet_write,
-                    )
-                    .await
-                } else {
-                    run_checked(
-                        args,
-                        &payment,
-                        resolved,
-                        profile,
-                        &init_keyring,
-                        NetworkContext::testnet_write,
-                    )
-                    .await
-                }
-            },
-        )
-        .await;
+    let result = run_payment(
+        &args.flags(),
+        Request::Pay(&payment),
+        resolved,
+        profile,
+        origin,
+        context,
+        init_keyring,
+    )
+    .await;
     match result {
         Ok(ControlFlow::Break(view)) => print_replay(&view, args.output),
         Ok(ControlFlow::Continue(result)) => {
@@ -630,7 +621,7 @@ pub(crate) async fn run_admitted(
             0
         }
         Err(error) => {
-            print_error(&payment_error(error), args.output);
+            print_error(&payment_error(error, "pay"), args.output);
             1
         }
     }
@@ -643,13 +634,7 @@ impl PayArgs {
             envelope_xdr: payment.envelope_xdr,
             tx_hash: payment.submitted.as_ref().map(|s| s.tx_hash.clone()),
             ledger: payment.submitted.map(|s| s.ledger),
-            stage: match mode {
-                Mode::Build => "build",
-                Mode::Sign(_) => "sign",
-                Mode::Submit(_) => "submit",
-                Mode::Full => "build+sign+submit",
-            }
-            .to_owned(),
+            stage: mode.stage().to_owned(),
             selected_fee_per_op_stroops: payment.fee.as_ref().map(|f| f.per_op_stroops),
             selected_fee_percentile: payment.fee.map(|f| f.selected_fee_percentile),
             cross_check: payment.cross_check.as_ref().map(CrossCheckOutcome::view),
@@ -658,20 +643,70 @@ impl PayArgs {
     }
 }
 
-fn payment_error(error: PaymentError) -> Envelope<()> {
+pub(super) async fn run_payment(
+    args: &PaymentFlags<'_>,
+    request: Request<'_>,
+    resolved: &ResolvedProfileName,
+    profile: &Profile,
+    origin: ProfileOrigin,
+    context: &NetworkContext,
+    init_keyring: impl Fn() -> Result<(), WalletError>,
+) -> Result<ControlFlow<OperationView, PaymentResult>, PaymentError> {
+    if !profile.protection_requirements().is_protected() {
+        check_relayer_opt_in(args.use_oz_relayer)?;
+    }
+    let name = &resolved.name;
+    let verb = request.verb();
+    Box::pin(
+        // Keep the ordinary and staged paths out of protected command futures.
+        args.session(context, profile, name, origin).run(
+            request,
+            || init_keyring_for_origin(resolved, origin, &init_keyring),
+            || load_policy_engine(verb, &profile.policy.engine, profile, name),
+            dispatch_pay_gate,
+            async || payment_signer(args, profile, name, request.signer_purpose()).await,
+            async || {
+                if profile.chain_id.is_mainnet() {
+                    run_checked(
+                        args,
+                        request,
+                        resolved,
+                        profile,
+                        &init_keyring,
+                        NetworkContext::mainnet_write,
+                    )
+                    .await
+                } else {
+                    run_checked(
+                        args,
+                        request,
+                        resolved,
+                        profile,
+                        &init_keyring,
+                        NetworkContext::testnet_write,
+                    )
+                    .await
+                }
+            },
+        ),
+    )
+    .await
+}
+
+pub(super) fn payment_error(error: PaymentError, verb: &str) -> Envelope<()> {
     match error {
         PaymentError::Refusal(reply) => reply,
-        PaymentError::Wallet(e) => floor_error_envelope(&e, "pay"),
+        PaymentError::Wallet(e) => floor_error_envelope(&e, verb),
         PaymentError::Submission(e, xdr) => {
-            crate::commands::submission_record::error_envelope(&e, &xdr, "pay")
+            crate::commands::submission_record::error_envelope(&e, &xdr, verb)
         }
     }
 }
 
-fn dispatch_pay_gate(
+pub(super) fn dispatch_pay_gate(
     policy_engine: &dyn PolicyEngine,
     profile: &Profile,
-    tool: &'static str,
+    (tool, verb): (&'static str, &'static str),
     decode_result: Result<
         serde_json::Value,
         stellar_agent_core::envelope_decode::EnvelopeDecodeError,
@@ -687,7 +722,7 @@ fn dispatch_pay_gate(
             stellar_agent_core::policy::ToolValueKind::MovesValue,
             profile.chain_id.caip2_str(),
             &authoritative_args,
-            "pay",
+            verb,
             account_view,
             identity,
         ),
@@ -697,59 +732,57 @@ fn dispatch_pay_gate(
             tool,
             profile.chain_id.caip2_str(),
             stellar_agent_core::policy::v1::OpaqueReason::RawTransactionSignature,
-            "pay",
+            verb,
         )
         .map(|()| None),
     }
 }
 
-async fn payment_signer(
-    args: &PayArgs,
+pub(super) async fn payment_signer(
+    args: &PaymentFlags<'_>,
     profile: &Profile,
     profile_name: &str,
+    purpose: &'static str,
 ) -> Result<(Box<dyn Signer + Send + Sync>, SubmissionSignerKind), WalletError> {
-    let source = args.source.as_deref().ok_or_else(|| {
+    let source = args.source.ok_or_else(|| {
         WalletError::Validation(stellar_agent_core::error::ValidationError::address_check(
             "--source is required for signing",
         ))
     })?;
 
-    let signer: Box<dyn Signer + Send + Sync> =
-        match (args.sign_with_ledger, args.secret_env.as_deref()) {
-            (true, _) => {
-                let identity = runtime_signer_preflight(
-                    profile_name,
-                    profile,
-                    stellar_agent_network::keyring::EnrolledRole::Agent,
-                    Some((source, "--source")),
-                )?;
-                ledger_signer_after_preflight(&identity, args.account_index, source, "--source")
-                    .await?
-            }
-            (false, Some(var_name)) => {
-                let identity = runtime_env_signer_preflight(profile)?;
-                let SignerCeremonyOutcome { signer, .. } =
-                    software_signer_after_preflight(&identity, var_name, "pay-commit").await?;
-                let derived = signer.public_key().await?.to_string().to_string();
-                if derived != source {
-                    return Err(AuthError::SignerKeyMismatch {
-                        what: "--source",
-                        expected: source.to_owned(),
-                        got: derived,
-                    }
-                    .into());
-                }
-                Box::new(signer)
-            }
-            (false, None) => {
-                return Err(ValidationError::SignerSourceRequired {
-                    detail:
-                        "no signer flag specified; pass --secret-env <VAR> or --sign-with-ledger"
-                            .to_owned(),
+    let signer: Box<dyn Signer + Send + Sync> = match (args.sign_with_ledger, args.secret_env) {
+        (true, _) => {
+            let identity = runtime_signer_preflight(
+                profile_name,
+                profile,
+                stellar_agent_network::keyring::EnrolledRole::Agent,
+                Some((source, "--source")),
+            )?;
+            ledger_signer_after_preflight(&identity, args.account_index, source, "--source").await?
+        }
+        (false, Some(var_name)) => {
+            let identity = runtime_env_signer_preflight(profile)?;
+            let SignerCeremonyOutcome { signer, .. } =
+                software_signer_after_preflight(&identity, var_name, purpose).await?;
+            let derived = signer.public_key().await?.to_string().to_string();
+            if derived != source {
+                return Err(AuthError::SignerKeyMismatch {
+                    what: "--source",
+                    expected: source.to_owned(),
+                    got: derived,
                 }
                 .into());
             }
-        };
+            Box::new(signer)
+        }
+        (false, None) => {
+            return Err(ValidationError::SignerSourceRequired {
+                detail: "no signer flag specified; pass --secret-env <VAR> or --sign-with-ledger"
+                    .to_owned(),
+            }
+            .into());
+        }
+    };
     require_enrolled_signer(profile_name, profile, signer.as_ref()).await?;
     Ok((
         signer,
@@ -781,8 +814,8 @@ async fn payment_signer(
 ///
 /// Returns `Err(WalletError::Validation(ValidationError::RelayerNotImplemented))`
 /// when `args.use_oz_relayer` is `true`.
-fn check_relayer_opt_in(args: &PayArgs) -> Result<(), WalletError> {
-    if args.use_oz_relayer {
+fn check_relayer_opt_in(use_oz_relayer: bool) -> Result<(), WalletError> {
+    if use_oz_relayer {
         #[allow(
             clippy::print_stderr,
             reason = "AGPL-3.0 disclosure for the relayer opt-in"
@@ -895,12 +928,12 @@ fn print_error(envelope: &Envelope<()>, format: OutputFormat) {
     }
 }
 
-/// The caller must enforce the halt marker (except ordinary build-only),
+/// The caller must enforce the halt marker,
 /// the protected testnet write latch, the mainnet refusal in builds without
 /// `mainnet-write` and endpoint flag validation before dispatch.
 async fn run_checked<C: CheckedChain>(
-    args: &PayArgs,
-    payment: &Payment<'_>,
+    args: &PaymentFlags<'_>,
+    payment: Request<'_>,
     resolved: &ResolvedProfileName,
     profile: &Profile,
     init_keyring: impl Fn() -> Result<(), WalletError>,
@@ -912,7 +945,7 @@ where
     let signer = MainnetSignerChoice::from_flags(
         args.sign_with_ledger,
         args.account_index,
-        args.secret_env.as_deref(),
+        args.secret_env,
     )?;
     let context = checked_context(
         select,
@@ -920,21 +953,30 @@ where
         resolved,
         MainnetEndpointFlags {
             network: args.network.map(TargetNetwork::caip2),
-            rpc_url: args.rpc_url.is_some(),
+            rpc_url: args.rpc_url,
             secondary_rpc_url: false,
         },
     )?;
     let profile = context.profile();
-    check_relayer_opt_in(args)?;
-    require_v1_engine("pay", &context)?;
+    check_relayer_opt_in(args.use_oz_relayer)?;
+    let verb = payment.verb();
+    let tool = payment.tool();
+    let claim = matches!(payment, Request::Claim(_));
+    require_v1_engine(verb, &context)?;
+    if claim {
+        init_keyring()?;
+    }
     let profiles_dir = mainnet_profiles_dir()?;
-    payment
-        .checked(
+    Box::pin(
+        // Keep the shared checked workflow out of each command future.
+        payment.checked(
             &context,
             || {
-                init_keyring()?;
+                if !claim {
+                    init_keyring()?;
+                }
                 Ok(load_mainnet_policy_engine(
-                    "pay",
+                    verb,
                     "policy.engine_unavailable",
                     &context,
                     resolved.source,
@@ -942,13 +984,13 @@ where
                 )?)
             },
             |enabled| {
-                reload_mainnet_policy_engine("pay", "policy.engine_unavailable", &context, enabled)
+                reload_mainnet_policy_engine(verb, "policy.engine_unavailable", &context, enabled)
             },
             |verified, facts, reserves, identity| {
                 evaluate_mainnet_policy(
                     verified,
                     profile,
-                    "stellar_pay",
+                    tool,
                     stellar_agent_core::policy::ToolValueKind::MovesValue,
                     context.chain().caip2_str(),
                     facts,
@@ -956,16 +998,20 @@ where
                     identity,
                 )
                 .map_err(|refusal| {
-                    crate::common::mainnet_confirm::render_authority_refusal("pay", refusal)
+                    crate::common::mainnet_confirm::render_authority_refusal(verb, refusal)
                 })
             },
             async |prepared| {
                 let submitted = authorize_and_submit(MainnetWriteRequest {
                     context: &context,
                     profiles_dir: &profiles_dir,
-                    verb: "pay",
-                    tool: "stellar_pay",
-                    consumer: crate::common::mainnet_confirm::ClassicCliConsumer::Pay,
+                    verb,
+                    tool,
+                    consumer: if claim {
+                        crate::common::mainnet_confirm::ClassicCliConsumer::Claim
+                    } else {
+                        crate::common::mainnet_confirm::ClassicCliConsumer::Pay
+                    },
                     unsigned_xdr: prepared.signing.stored(),
                     client: prepared.client,
                     probe_deadline: stellar_agent_network::PRE_SEND_BUDGET,
@@ -992,8 +1038,9 @@ where
                     submitted: Some(submitted.result),
                 })
             },
-        )
-        .await
+        ),
+    )
+    .await
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1090,13 +1137,516 @@ pub(crate) mod tests {
                     "{state} stage {stage}: {result}"
                 );
                 assert_eq!(init.get(), 0);
-                for path in ["policies", "approvals", "operations", "headless-keyring"] {
+                for path in [
+                    "policies",
+                    "policy",
+                    "approvals",
+                    "operations",
+                    "headless-keyring",
+                ] {
                     assert!(
                         !home.path().join(path).exists(),
                         "entry must create no {path}"
                     );
                 }
             }
+        }
+    }
+
+    /// A protected testnet profile pays once, in both builds: latched without
+    /// the acceptance variable, refused without consent, and sent once after a
+    /// separate `approve`. Every changed fact fails the proof.
+    #[cfg(feature = "testnet-acceptance")]
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn unlocked_protected_testnet_pays_once_after_a_separate_consent() {
+        use crate::common::mainnet_presence::driver;
+        use crate::common::mainnet_write::set_test_routes;
+        use crate::common::payment_proof::{
+            Accounts, ExpectedPayment, failed_field, funded_accounts, parked_payment,
+            prove_payment, read_accounts,
+        };
+        use crate::test_rpc::{
+            ACCOUNT_BALANCE_STROOPS, ACCOUNT_SEQUENCE, ClassicRpc, last_rendered, methods,
+        };
+        use serde_json::{Value, json};
+        use std::sync::{Arc, Mutex};
+        use stellar_agent_core::approval::mainnet_fixtures::{
+            ALLOWED_DESTINATION, ENDPOINT_HOST, MainnetConsentFixture, ORACLE_HOST,
+        };
+        use stellar_agent_core::approval::{IntentAsset, IntentPayload, MemoFact};
+        use stellar_agent_core::audit_log::entry::NewToolInvocation;
+        use stellar_agent_core::audit_log::rotation::test_seam::set_rotation_threshold;
+        use stellar_agent_core::audit_log::test_helpers::verified_audit_entries_from_path;
+        use stellar_agent_core::audit_log::{AuditEntry, EventKind, PolicyDecision};
+        use stellar_agent_core::error::ApprovalFailure;
+        use stellar_agent_core::profile::caip2::Caip2;
+        use stellar_agent_core::profile::receipt::ReceiptStore;
+        use stellar_agent_network::operation_entry::{IntentBaseFacts, classic_intent};
+        use stellar_agent_network::{ClassicFeeChoice, StellarRpcClient};
+        use stellar_agent_test_support::xdr_fixtures::{
+            account_entry_xdr_with_seq, account_ledger_key_xdr,
+        };
+        const SEED: [u8; 32] = [8; 32];
+        const BUSINESS_ID: &str = "protected-testnet-payment";
+        const AMOUNT: i64 = 17;
+        // Below the 100 stroops of the envelope, as a ledger may charge.
+        const FEE_CHARGED: i64 = 60;
+
+        let identities = stellar_agent_test_support::SignedTestEnvelope::builder(SEED).build();
+        let (source, destination) = (identities.source(), identities.destination());
+        let name = "cli-testnet-pay";
+        let fixture = MainnetConsentFixture::with_chain_profile(name, Caip2::Testnet, |profile| {
+            profile.mcp_signer_default.account = source.to_owned();
+        });
+        let authenticator = stellar_agent_test_support::webauthn::fixture_authenticator();
+        fixture.write_signed(
+            &fixture
+                .policy_body(2, &[&authenticator])
+                .replace(ALLOWED_DESTINATION, destination),
+        );
+        let profile = fixture.profile();
+        let chain_key = &profile.audit_log_hash_chain_key_id;
+        stellar_agent_network::keyring::rotate_keyring_secret_32(
+            &chain_key.service,
+            &chain_key.account,
+        )
+        .unwrap();
+        fixture.enroll_agent(SEED);
+
+        // Both endpoints report one chain: the sent envelope lands at once.
+        let sent = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let endpoint = |status: &'static str,
+                        landed_in: u32,
+                        sequences: i64,
+                        fee: i64,
+                        reported: Option<Value>| {
+            let sent = Arc::clone(&sent);
+            let paid = [
+                (
+                    source,
+                    ACCOUNT_BALANCE_STROOPS - AMOUNT - FEE_CHARGED,
+                    sequences,
+                ),
+                (destination, ACCOUNT_BALANCE_STROOPS + AMOUNT, 0),
+            ]
+            .map(|(account, balance, sequences)| {
+                let sequence = ACCOUNT_SEQUENCE + sequences;
+                (
+                    account_ledger_key_xdr(account),
+                    account_entry_xdr_with_seq(account, balance, 0, sequence),
+                )
+            });
+            let result = stellar_xdr::TransactionResult {
+                fee_charged: fee,
+                result: stellar_xdr::TransactionResultResult::TxSuccess(Default::default()),
+                ext: stellar_xdr::TransactionResultExt::V0,
+            }
+            .to_xdr_base64(stellar_xdr::Limits::none())
+            .unwrap();
+            ClassicRpc::testnet(&[source, destination]).with_script(move |method, _, body| {
+                let mut sent = sent.lock().unwrap();
+                match method {
+                    "sendTransaction" => {
+                        sent.push(body["params"]["transaction"].clone());
+                        None
+                    }
+                    "getTransaction" => sent.first().map(|envelope| {
+                        json!({
+                            "status": status,
+                            "txHash": body["params"]["hash"],
+                            "ledger": landed_in,
+                            "createdAt": "1700000000",
+                            "envelopeXdr": reported.as_ref().unwrap_or(envelope),
+                            "resultXdr": result,
+                            "latestLedger": landed_in + 1,
+                            "oldestLedger": 1
+                        })
+                    }),
+                    "getLedgerEntries" if !sent.is_empty() => paid
+                        .iter()
+                        .find(|(key, _)| body["params"]["keys"] == json!([key]))
+                        .map(|(key, entry)| {
+                            json!({
+                                "entries": [{
+                                    "key": key,
+                                    "xdr": entry,
+                                    "lastModifiedLedgerSeq": landed_in
+                                }],
+                                "latestLedger": landed_in + 1
+                            })
+                        }),
+                    _ => None,
+                }
+            })
+        };
+        let primary = endpoint("SUCCESS", 1005, 1, FEE_CHARGED, None)
+            .serve()
+            .await;
+        let oracle = endpoint("SUCCESS", 1005, 1, FEE_CHARGED, None)
+            .serve()
+            .await;
+        let _routes = set_test_routes(&[
+            (ENDPOINT_HOST, &primary.uri()),
+            (ORACLE_HOST, &oracle.uri()),
+        ]);
+        let [primary_client, oracle_client] =
+            [&primary, &oracle].map(|server| StellarRpcClient::new(&server.uri()).unwrap());
+
+        let mut args = minimal_args();
+        args.profile = Some(name.to_owned());
+        args.business_id = Some(BUSINESS_ID.to_owned());
+        args.source = Some(source.to_owned());
+        args.destination = destination.to_owned();
+        args.amount = "0.0000017 XLM".to_owned();
+        args.network = None;
+        args.rpc_url = None;
+        let pay = async || {
+            crate::common::render::take_rendered_for_test();
+            let code = run_with_dependencies(&args, |_| Ok(profile.clone()), || Ok(())).await;
+            (code, last_rendered())
+        };
+        let expected = ExpectedPayment {
+            business_id: BUSINESS_ID,
+            source,
+            destination,
+            amount_stroops: AMOUNT,
+        };
+        let source_key = account_ledger_key_xdr(source);
+        let source_entry =
+            account_entry_xdr_with_seq(source, ACCOUNT_BALANCE_STROOPS + 1, 0, ACCOUNT_SEQUENCE);
+        // An endpoint one read behind the funding is polled, not refused.
+        let behind = ClassicRpc::testnet(&[source, destination])
+            .with_script(|method, index, _| {
+                (method == "getLedgerEntries" && index == 0)
+                    .then(|| json!({ "entries": [], "latestLedger": 1000 }))
+            })
+            .serve()
+            .await;
+        let behind_client = StellarRpcClient::new(&behind.uri()).unwrap();
+        let before = funded_accounts([&behind_client, &primary_client], &expected)
+            .await
+            .unwrap();
+        assert_eq!(before.source_stroops, ACCOUNT_BALANCE_STROOPS);
+        let differing = ClassicRpc::testnet(&[source, destination])
+            .with_script(move |_, _, body| {
+                (body["params"]["keys"] == json!([source_key])).then(|| {
+                    json!({
+                        "entries": [{
+                            "key": source_key,
+                            "xdr": source_entry,
+                            "lastModifiedLedgerSeq": 1000
+                        }],
+                        "latestLedger": 1000
+                    })
+                })
+            })
+            .serve()
+            .await;
+        let differing_client = StellarRpcClient::new(&differing.uri()).unwrap();
+        assert_eq!(
+            funded_accounts([&primary_client, &differing_client], &expected)
+                .await
+                .unwrap_err(),
+            "endpoints_disagree"
+        );
+
+        let (code, latched) = pay().await;
+        assert_eq!(code, 1);
+        assert_eq!(
+            latched["error"]["code"], "profile.protected_writes_unavailable",
+            "{latched}"
+        );
+        assert_eq!(
+            parked_payment(name, profile, &expected).unwrap_err(),
+            "operation_missing"
+        );
+
+        let _unlock = stellar_agent_test_support::env_guard::ScopedEnvVar::new(
+            "STELLAR_AGENT_TEST_PROTECTED_WRITES",
+            Some(std::ffi::OsStr::new("1")),
+        );
+        let canceled = driver::install(Box::new(|_| {
+            Err(WalletError::Approval(ApprovalFailure::PresenceCanceled))
+        }));
+        let (code, refused) = pay().await;
+        assert_eq!(code, 1);
+        assert_eq!(
+            refused["error"]["code"], "approval.presence_canceled",
+            "{refused}"
+        );
+        drop(canceled);
+        let parked = parked_payment(name, profile, &expected).unwrap();
+        let intent = classic_intent(
+            IntentBaseFacts::new(
+                profile,
+                source,
+                &fixture.current_policy(),
+                ClassicFeeChoice::ProfileDefault,
+                MemoFact::None,
+            ),
+            IntentPayload::Pay {
+                destination: destination.to_owned(),
+                asset: IntentAsset::Native,
+                amount_stroops: AMOUNT,
+            },
+        )
+        .unwrap();
+        assert_eq!(parked.subject, *intent.digest().as_bytes());
+        assert_eq!(
+            read_accounts(&primary_client, &expected).await.unwrap(),
+            before
+        );
+        assert!(sent.lock().unwrap().is_empty());
+        assert_eq!(failed_field(name), "payment");
+
+        let _presence = driver::install(driver::fixture_credential());
+        let approved = crate::commands::approve::run::run(crate::commands::approve::run::RunArgs {
+            id: Some(parked.nonce.clone()),
+            profile: Some(name.to_owned()),
+            yes: false,
+            open_by_operator: false,
+        })
+        .await;
+        assert_eq!(approved, 0, "{:?}", last_rendered());
+        assert_eq!(
+            parked_payment(name, profile, &expected).unwrap_err(),
+            "approval_not_waiting"
+        );
+        let (code, paid) = pay().await;
+        assert_eq!(code, 0, "{paid}");
+        assert_eq!(
+            driver::ceremonies().len(),
+            1,
+            "the payment asks no second time"
+        );
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert!(
+            !methods(&oracle)
+                .await
+                .contains(&"sendTransaction".to_owned())
+        );
+
+        assert_eq!(failed_field(name), "payment_sent");
+        let endpoints = [&primary_client, &oracle_client];
+        // The proof opens the log as another process does after this one ends.
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(name);
+        let nonce = parked.nonce.as_str();
+        let (proven, after, max_time) =
+            prove_payment(name, profile, endpoints, &expected, nonce, before)
+                .await
+                .unwrap();
+        assert_eq!(paid["data"]["tx_hash"], proven.tx_hash);
+        assert_eq!(proven.ledger, 1005);
+        assert_eq!(
+            crate::common::payment_proof::settled_payment(name, profile, BUSINESS_ID, &proven)
+                .unwrap_err(),
+            "operation_unsettled"
+        );
+        assert_eq!(
+            prove_payment(name, profile, endpoints, &expected, "another", before)
+                .await
+                .unwrap_err(),
+            "approval_replaced"
+        );
+
+        for (changed, before, category) in [
+            (
+                ExpectedPayment {
+                    amount_stroops: AMOUNT + 1,
+                    ..expected
+                },
+                before,
+                "audit_row_mismatch",
+            ),
+            (
+                ExpectedPayment {
+                    destination: source,
+                    ..expected
+                },
+                before,
+                "audit_row_mismatch",
+            ),
+            (
+                ExpectedPayment {
+                    source: destination,
+                    ..expected
+                },
+                before,
+                "receipt_mismatch",
+            ),
+            (
+                expected,
+                Accounts {
+                    source_sequence: before.source_sequence - 1,
+                    ..before
+                },
+                "receipt_mismatch",
+            ),
+            (
+                expected,
+                Accounts {
+                    source_stroops: before.source_stroops + 1,
+                    ..before
+                },
+                "source_balance_mismatch",
+            ),
+            (
+                expected,
+                Accounts {
+                    destination_stroops: before.destination_stroops + 1,
+                    ..before
+                },
+                "destination_balance_mismatch",
+            ),
+        ] {
+            assert_eq!(
+                prove_payment(name, profile, endpoints, &changed, nonce, before)
+                    .await
+                    .unwrap_err(),
+                category
+            );
+        }
+        use stellar_xdr::{Limits, Preconditions, TransactionEnvelope};
+        let original = sent.lock().unwrap()[0].clone();
+        let TransactionEnvelope::Tx(mut tx) =
+            crate::test_rpc::bounds::decode(original.as_str().unwrap())
+        else {
+            panic!("expected a classic payment");
+        };
+        let mut later = tx.clone();
+        let Preconditions::Time(bounds) = &mut later.tx.cond else {
+            panic!("expected a bounded payment");
+        };
+        bounds.max_time.0 += 1;
+        tx.signatures = Default::default();
+        let [later, unsigned] = [later, tx].map(|tx| {
+            json!(
+                TransactionEnvelope::Tx(tx)
+                    .to_xdr_base64(Limits::none())
+                    .unwrap()
+            )
+        });
+        let mismatch = "chain_transaction_mismatch";
+        for (status, landed_in, sequences, fee, reported, category) in [
+            ("FAILED", 1005, 1, FEE_CHARGED, None, mismatch),
+            ("SUCCESS", 0, 1, FEE_CHARGED, None, mismatch),
+            ("SUCCESS", 1005, 0, FEE_CHARGED, None, "sequence_mismatch"),
+            ("SUCCESS", 1005, 1, 100, None, "source_balance_mismatch"),
+            ("SUCCESS", 1005, 1, 101, None, "chain_fee_invalid"),
+            ("SUCCESS", 1005, 1, -1, None, "chain_fee_invalid"),
+            ("SUCCESS", 1006, 1, FEE_CHARGED, None, "endpoints_disagree"),
+            ("SUCCESS", 1005, 1, FEE_CHARGED, Some(later), mismatch),
+            ("SUCCESS", 1005, 1, FEE_CHARGED, Some(unsigned), mismatch),
+        ] {
+            let server = endpoint(status, landed_in, sequences, fee, reported)
+                .serve()
+                .await;
+            let client = StellarRpcClient::new(&server.uri()).unwrap();
+            let endpoints = [&primary_client, &client];
+            assert_eq!(
+                prove_payment(name, profile, endpoints, &expected, nonce, before)
+                    .await
+                    .unwrap_err(),
+                category
+            );
+        }
+
+        let store = ReceiptStore::open(name).unwrap();
+        let receipt = store.all().unwrap().pop().unwrap();
+        assert_eq!(
+            crate::common::payment_proof::verify_envelope(
+                original.as_str().unwrap(),
+                &receipt.envelope_hash,
+                max_time + 1,
+            ),
+            Err(mismatch)
+        );
+        let receipts = store.file_path().unwrap();
+        let stored = std::fs::read_to_string(&receipts).unwrap();
+        let hash = proven.tx_hash.as_str();
+        for (field, value, category) in [
+            ("status", json!({ "state": "success" }), "receipt_mismatch"),
+            ("submitted", json!(false), "receipt_mismatch"),
+            ("max_time", json!(max_time + 1), "reservation_mismatch"),
+            (
+                "tx_hash",
+                json!(hash.to_uppercase()),
+                "receipt_hash_invalid",
+            ),
+        ] {
+            let mut changed: Value = serde_json::from_str(&stored).unwrap();
+            for receipt in changed.as_object_mut().unwrap().values_mut() {
+                receipt[field] = value.clone();
+            }
+            std::fs::write(&receipts, changed.to_string()).unwrap();
+            assert_eq!(
+                prove_payment(name, profile, endpoints, &expected, nonce, before)
+                    .await
+                    .unwrap_err(),
+                category,
+                "{field}"
+            );
+        }
+        std::fs::write(&receipts, &stored).unwrap();
+
+        // A rotation archives the payment's row, which still counts.
+        let row = verified_audit_entries_from_path(&profile.audit_log_path)
+            .into_iter()
+            .find(|entry| matches!(entry.event_kind, EventKind::ValueActionPending { .. }))
+            .unwrap();
+        let rotate = set_rotation_threshold(&profile.audit_log_path, 1);
+        crate::common::approval_fixture::seed_writer(profile, name)
+            .unwrap()
+            .write_entry(AuditEntry::new_tool_invocation(NewToolInvocation::new(
+                "stellar_pay_commit",
+                profile.chain_id.caip2_str(),
+                vec![],
+                PolicyDecision::Allow,
+                "req-filler",
+            )))
+            .unwrap();
+        drop(rotate);
+        assert_eq!(
+            prove_payment(name, profile, endpoints, &expected, nonce, before)
+                .await
+                .unwrap(),
+            (proven, after, max_time)
+        );
+
+        // The walk stops at the first mismatch. Start each append from the same valid chain.
+        let anchors = stellar_agent_network::keyring::KeyringTipAnchorStore::shared(
+            chain_key,
+            &profile.audit_log_path,
+        );
+        let restore = crate::common::approval_fixture::audit_restore(
+            &profile.audit_log_path,
+            anchors.as_ref(),
+        );
+        let changes: [fn(&mut AuditEntry); 3] = [
+            |row| row.tool = "stellar_claim".to_owned(),
+            |row| row.policy_decision = PolicyDecision::Allow,
+            |row| {
+                if let EventKind::ValueActionPending { witness, .. } = &mut row.event_kind {
+                    *witness = None;
+                }
+            },
+        ];
+        for change in changes {
+            restore();
+            let mut changed = row.clone();
+            change(&mut changed);
+            crate::common::approval_fixture::seed_writer(profile, name)
+                .unwrap()
+                .write_entry(changed)
+                .unwrap();
+            assert_eq!(
+                prove_payment(name, profile, endpoints, &expected, nonce, before)
+                    .await
+                    .unwrap_err(),
+                "audit_row_mismatch"
+            );
         }
     }
 
@@ -1255,8 +1805,8 @@ pub(crate) mod tests {
         for mode in [Mode::Build, Mode::Sign("invalid"), Mode::Submit("invalid")] {
             payment.mode = mode;
             let error = run_checked(
-                &args,
-                &payment,
+                &args.flags(),
+                stellar_agent_network::payment::Request::Pay(&payment),
                 &resolved,
                 profile,
                 || panic!("a staged mode reached policy load"),
@@ -1266,7 +1816,7 @@ pub(crate) mod tests {
             .err()
             .unwrap();
             assert_eq!(
-                payment_error(error).error.unwrap().code,
+                payment_error(error, "pay").error.unwrap().code,
                 "profile.protected_writes_unavailable"
             );
         }
@@ -2475,7 +3025,9 @@ pub(crate) mod tests {
                     args.sign_with_ledger = hardware;
                     args.secret_env = variable.map(str::to_owned);
                     args.source = Some(source.into());
-                    payment_signer(&args, profile, "enrolled").await.map(|_| ())
+                    payment_signer(&args.flags(), profile, "enrolled", "pay-commit")
+                        .await
+                        .map(|_| ())
                 })
             },
             true,
@@ -2755,7 +3307,7 @@ pub(crate) mod tests {
     fn check_relayer_opt_in_returns_relayer_not_implemented_when_set() {
         let mut args = minimal_args();
         args.use_oz_relayer = true;
-        let result = check_relayer_opt_in(&args);
+        let result = check_relayer_opt_in(args.use_oz_relayer);
         assert!(
             result.is_err(),
             "must return Err when use_oz_relayer is true"
@@ -2780,7 +3332,7 @@ pub(crate) mod tests {
     fn check_relayer_opt_in_returns_ok_when_not_set() {
         let args = minimal_args();
         assert!(
-            check_relayer_opt_in(&args).is_ok(),
+            check_relayer_opt_in(args.use_oz_relayer).is_ok(),
             "must return Ok when use_oz_relayer is false"
         );
     }
@@ -3346,7 +3898,7 @@ pub(crate) mod tests {
                 dispatch_pay_gate(
                     &engine,
                     &staged_test_profile(),
-                    "stellar_pay_commit",
+                    ("stellar_pay_commit", "pay"),
                     decoded,
                     None,
                     None
@@ -3390,7 +3942,7 @@ pub(crate) mod tests {
         let result = dispatch_pay_gate(
             &engine,
             &profile,
-            "stellar_pay_commit",
+            ("stellar_pay_commit", "pay"),
             decode_result,
             None,
             None,
@@ -3424,7 +3976,7 @@ pub(crate) mod tests {
         let result = dispatch_pay_gate(
             &engine,
             &profile,
-            "stellar_pay_commit",
+            ("stellar_pay_commit", "pay"),
             decode_result,
             None,
             None,
@@ -3458,7 +4010,7 @@ pub(crate) mod tests {
         let result = dispatch_pay_gate(
             &engine,
             &profile,
-            "stellar_pay_commit",
+            ("stellar_pay_commit", "pay"),
             decode_result,
             Some(&account_view),
             None,
@@ -3489,7 +4041,7 @@ pub(crate) mod tests {
         let result = dispatch_pay_gate(
             &engine,
             &profile,
-            "stellar_pay_commit",
+            ("stellar_pay_commit", "pay"),
             decode_result,
             Some(&account_view),
             None,
@@ -3525,7 +4077,7 @@ pub(crate) mod tests {
         let result = dispatch_pay_gate(
             &engine,
             &profile,
-            "stellar_pay_commit",
+            ("stellar_pay_commit", "pay"),
             decode_result,
             None,
             None,
@@ -3559,7 +4111,7 @@ pub(crate) mod tests {
         let result = dispatch_pay_gate(
             &engine,
             &profile,
-            "stellar_pay_commit",
+            ("stellar_pay_commit", "pay"),
             decode_result,
             None,
             None,
@@ -3596,7 +4148,7 @@ pub(crate) mod tests {
         let result = dispatch_pay_gate(
             &engine,
             &profile,
-            "stellar_pay_commit",
+            ("stellar_pay_commit", "pay"),
             decode_result,
             None,
             None,
@@ -3614,7 +4166,7 @@ pub(crate) mod tests {
         let result = dispatch_pay_gate(
             &engine,
             &profile,
-            "stellar_pay_commit",
+            ("stellar_pay_commit", "pay"),
             decode_result,
             None,
             None,
@@ -3667,7 +4219,8 @@ pub(crate) mod tests {
             .await
             .expect("build against mock");
         let result = async {
-            let (signer, _) = payment_signer(&args, &profile, "enrolled").await?;
+            let (signer, _) =
+                payment_signer(&args.flags(), &profile, "enrolled", "pay-commit").await?;
             stellar_agent_network::signing::envelope_signing::attach_signature(
                 &built.envelope_xdr,
                 signer.as_ref(),
@@ -3745,7 +4298,8 @@ pub(crate) mod tests {
             .expect("build against mock");
         args.source = Some(DEST_G.into());
         let result = async {
-            let (signer, _) = payment_signer(&args, &profile, "enrolled").await?;
+            let (signer, _) =
+                payment_signer(&args.flags(), &profile, "enrolled", "pay-commit").await?;
             stellar_agent_network::signing::envelope_signing::attach_signature(
                 &built.envelope_xdr,
                 signer.as_ref(),
@@ -3994,13 +4548,20 @@ pub(crate) mod tests {
         let result = async {
             let loaded = load_policy_engine("pay", &profile.policy.engine, profile, name)
                 .map_err(Envelope::from)?;
-            args.session(context, profile, name, ProfileOrigin::Persisted)
-                .supplied(&loaded, None, xdr, dispatch_pay_gate)
+            args.flags()
+                .session(context, profile, name, ProfileOrigin::Persisted)
+                .supplied(
+                    &loaded,
+                    None,
+                    xdr,
+                    stellar_agent_network::payment::Request::Pay(&args.payment()),
+                    dispatch_pay_gate,
+                )
                 .await
         }
         .await;
         result.map(|_| ()).map_err(|error| {
-            print_error(&payment_error(error), args.output);
+            print_error(&payment_error(error, "pay"), args.output);
             1
         })
     }
@@ -4533,7 +5094,6 @@ pub(crate) mod tests {
         #[tokio::test]
         #[serial_test::serial]
         async fn changed_policy_before_record_refuses_full_and_submit_without_reserving() {
-            use stellar_agent_test_support::keyring_mock::{ReadHook, install_with_read_hooks};
             let _isolation = zero_config();
             let (_ledger, calls) = counted_ledger();
             let source = enrolled_test_g();
@@ -4564,30 +5124,7 @@ pub(crate) mod tests {
                 );
                 let context = NetworkContext::from_profile(&profile);
                 if changed {
-                    // Audit acquisition falls between the decision and record on both paths.
-                    let (path, _) = crate::test_rpc::install_signed_policy(
-                        &profile,
-                        name,
-                        &body.replace("sequence = 1", "sequence = 2"),
-                    );
-                    let replacement = path.with_extension("next");
-                    std::fs::rename(&path, &replacement).unwrap();
-                    let key = &profile.audit_log_hash_chain_key_id;
-                    install_with_read_hooks(vec![ReadHook::new(
-                        &key.service,
-                        &key.account,
-                        Arc::new(move || {
-                            if replacement.exists() {
-                                std::fs::rename(&replacement, &path).unwrap();
-                            }
-                        }),
-                    )])
-                    .unwrap();
-                    stellar_agent_network::keyring::rotate_keyring_secret_32(
-                        &key.service,
-                        &key.account,
-                    )
-                    .unwrap();
+                    crate::test_rpc::replace_policy_on_audit(&profile, name, &body);
                 }
                 crate::test_rpc::install_signed_policy(&profile, name, &body);
                 if changed {
@@ -4627,17 +5164,20 @@ pub(crate) mod tests {
                     );
                 } else {
                     let result = args
+                        .flags()
                         .session(&context, &profile, name, ProfileOrigin::Persisted)
                         .run(
-                            &args.payment(),
+                            stellar_agent_network::payment::Request::Pay(&args.payment()),
                             || Ok(()),
                             || load_policy_engine("pay", &profile.policy.engine, &profile, name),
                             dispatch_pay_gate,
-                            async || payment_signer(&args, &profile, name).await,
+                            async || {
+                                payment_signer(&args.flags(), &profile, name, "pay-commit").await
+                            },
                             async || panic!("standard testnet requested checked execution"),
                         )
                         .await
-                        .map_err(payment_error)
+                        .map_err(|error| payment_error(error, "pay"))
                         .unwrap()
                         .continue_value()
                         .unwrap();
@@ -6172,6 +6712,16 @@ pub(crate) mod tests {
         }
     }
 
+    /// Replaces the receipt directory with a file, so no receipt store opens.
+    pub(crate) fn break_receipt_store() {
+        let receipts = stellar_agent_core::profile::receipt::default_receipts_dir().unwrap();
+        if receipts.exists() {
+            std::fs::remove_dir_all(&receipts).unwrap();
+        }
+        std::fs::create_dir_all(receipts.parent().unwrap()).unwrap();
+        std::fs::write(&receipts, b"not a directory").unwrap();
+    }
+
     /// The mainnet pipeline over the fixture's stored profile, ceremony and
     /// routed endpoints.
     #[cfg(feature = "mainnet-write")]
@@ -7485,6 +8035,34 @@ pub(crate) mod tests {
             crate::common::mainnet_authority_tests::assert_consumption_owed(&fixture);
         }
 
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn pay_requires_an_independent_answer_before_signing() {
+            use crate::common::mainnet_write_fixture::{ORACLE_HOST, PRIMARY_HOST};
+            let fixture = Spec::new("pay-offline-oracle").build().await;
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let _routes = crate::common::mainnet_write::set_test_routes(&[
+                (PRIMARY_HOST, &fixture.primary.uri()),
+                (
+                    ORACLE_HOST,
+                    &format!("http://{}", socket.local_addr().unwrap()),
+                ),
+            ]);
+            let before = signer_resolutions_on_this_thread();
+            let result = run(&fixture, &mainnet_args(&fixture)).await;
+            assert_eq!(result.code, 1, "{}", result.envelope);
+            assert_eq!(
+                result.code(),
+                "network.witness_unavailable",
+                "{}",
+                result.envelope
+            );
+            assert_eq!(signer_resolutions_on_this_thread(), before);
+            assert!(fixture.sent_envelopes().await.is_empty());
+            assert!(!crate::test_rpc::sent(&fixture.oracle).await);
+        }
+
         /// An enabled profile whose oracle was removed after enablement
         /// refuses a payment below the witness threshold at the write
         /// context with `profile.mainnet_oracle_required`: no keyring
@@ -8209,16 +8787,6 @@ pub(crate) mod tests {
             assert!(fixture.oracle_methods().await.is_empty());
             assert!(fixture.pending_entries().is_empty());
             assert!(fixture.authorization_records().is_empty());
-        }
-
-        /// Replaces the receipt directory with a file, so no receipt store opens.
-        fn break_receipt_store() {
-            let receipts = stellar_agent_core::profile::receipt::default_receipts_dir().unwrap();
-            if receipts.exists() {
-                std::fs::remove_dir_all(&receipts).unwrap();
-            }
-            std::fs::create_dir_all(receipts.parent().unwrap()).unwrap();
-            std::fs::write(&receipts, b"not a directory").unwrap();
         }
 
         /// Under an `Allow` rule, after the decision and before the mint: a
@@ -9785,7 +10353,7 @@ pub(crate) mod tests {
             assert_eq!(code, 1, "{raw}");
             assert_eq!(
                 crate::test_rpc::normalize_request_id(&raw),
-                r#"{"ok":false,"error":{"code":"account.unread","message":"pay operation denied by operator policy"},"request_id":"REQUEST_ID"}"#
+                r#"{"ok":false,"error":{"code":"account.unread","message":"pay operation denied by operator policy; the operation can be repeated after 300 seconds"},"request_id":"REQUEST_ID"}"#
             );
             assert_eq!(
                 stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(),

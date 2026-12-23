@@ -1168,7 +1168,8 @@ impl WalletServer {
     /// The call's whole answer as a tool result. It is the replay of a
     /// retained operation or `operation.business_id_mismatch` for an id other
     /// than the preparation's. It is `operation.business_id_conflict` for an id
-    /// bound to another intent.
+    /// bound to another intent. A failed caller comparison in `check_replay`
+    /// returns `simulation.divergence`.
     pub(super) fn classic_commit_lookup(
         &self,
         policy: Option<&VerifiedPolicy>,
@@ -1363,6 +1364,7 @@ impl WalletServer {
         policy: &VerifiedPolicy,
         business_id: BusinessId,
         source: &str,
+        kind: stellar_agent_network::policy_state::OperationKind,
         matches_compacted: impl FnOnce([u8; 32]) -> bool,
         matches: impl FnOnce(&stellar_agent_core::approval::ClassicIntent) -> bool,
     ) -> Result<crate::tools::canonical_commit::CanonicalTarget, CallToolResult> {
@@ -1380,7 +1382,10 @@ impl WalletServer {
             if matches_compacted(view.intent_digest) {
                 replay_result(view)
             } else {
-                classic_refusal(&ValidationError::CompactedOperationConflict.into(), true)
+                classic_refusal(
+                    &ValidationError::CompactedOperationConflict.into(),
+                    kind == OperationKind::Pay,
+                )
             }
         };
         if let Some(view) = tombstone {

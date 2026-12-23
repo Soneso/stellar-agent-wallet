@@ -356,6 +356,7 @@ impl WalletServer {
             guard,
             business_id,
             &args.source,
+            stellar_agent_network::policy_state::OperationKind::CreateAccount,
             |_| true,
             |intent| {
                 intent.base().source() == args.source

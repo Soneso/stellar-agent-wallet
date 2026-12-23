@@ -6,6 +6,7 @@ use super::{
         self, ConsentSurface, ConsentTarget, QueuedRecovery, VerifiedConsent,
         credential_fingerprint,
     },
+    payment_proof::{ExpectedPayment, ProvenPayment},
     platform::{self, Adapter, AttemptFailure, ChildContext, EntryFailure, Inputs, OwnedEntries},
     providers::{self, ClientFactory, Environment, Manifest, Refusal},
 };
@@ -3234,6 +3235,23 @@ pub(crate) trait BrowserSessionDriver {
         env: &'a dyn Environment,
     ) -> Pin<Box<dyn Future<Output = Result<AssertionReuseReport, Refusal>> + 'a>>;
 
+    /// Makes the one real payment: refused without consent, then signed once
+    /// after a delivered consent and proven from the stores and both endpoints.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_payment<'a>(
+        &'a self,
+        profile_name: &'a str,
+        profile: &'a Profile,
+        payment: ExpectedPayment<'a>,
+        route: &'a Route,
+        credential_id: &'a str,
+        pending_path: &'a Path,
+        adapter: &'a dyn Adapter,
+        context: &'a ChildContext<'a>,
+        readiness: &'a dyn ReadinessRunner,
+        env: &'a dyn Environment,
+    ) -> Pin<Box<dyn Future<Output = Result<ProvenPayment, Refusal>> + 'a>>;
+
     /// Seeds a pending Payment subject for this attempt (caller-nonce driver never calls this).
     fn seed_payment<'a>(
         &'a self,
@@ -3335,6 +3353,7 @@ pub(crate) async fn supply_browser_credential(
         .parse()
         .map_err(|_| refused("policy", "parse_failed"))?;
     inputs.configure_policy(&mut body)?;
+    let body = inputs.configure_payment(&body, secrets.owner_public())?;
     stellar_agent_core::policy::v1::verified::validate_provisioning_body(&body, profile)
         .map_err(|_| refused("policy", "provisioning_invalid"))?;
     std::fs::write(&policy_path, body.to_string())
@@ -3429,6 +3448,7 @@ pub(crate) struct BrowserEvidence {
     pub(crate) credential_fingerprint: String,
     pub(crate) audit_path_digest: String,
     pub(crate) audit_anchored_count: u64,
+    pub(crate) payment: ProvenPayment,
     pub(crate) stages: serde_json::Value,
     pub(crate) cleanup: String,
 }
@@ -3453,6 +3473,7 @@ impl BrowserEvidence {
             "queued_delivery_recovery",
             "reject_and_cancel",
             "assertion_reuse",
+            "payment",
             "stale_listener",
             "post_change_readiness",
         ];
@@ -3469,6 +3490,8 @@ impl BrowserEvidence {
             || self.cleanup != "passed"
             || self.credential_fingerprint.len() != 64
             || self.audit_path_digest.len() != 64
+            || !stellar_agent_core::hex::is_lower_hex(&self.payment.tx_hash, 64)
+            || self.payment.ledger == 0
         {
             return Err(refused("evidence", "incomplete_or_invalid"));
         }
@@ -3936,6 +3959,27 @@ pub(crate) async fn run_attempt(
             .await?;
         reuse_report.validate()?;
 
+        // Stage 9: one real payment, before the stale-listener stage signs the policy again.
+        let payment = driver
+            .verify_payment(
+                &signed_name,
+                &signed_profile,
+                ExpectedPayment {
+                    business_id: "acceptance-payment",
+                    source: secrets.signer_public(),
+                    destination: secrets.owner_public(),
+                    amount_stroops: inputs.payment_stroops()?,
+                },
+                route,
+                &signed_cred_id,
+                &signed_pending_path,
+                adapter,
+                &context,
+                readiness,
+                env,
+            )
+            .await?;
+
         let stale_report = driver
             .verify_stale_listener(
                 &signed_name,
@@ -3980,6 +4024,7 @@ pub(crate) async fn run_attempt(
             credential_fingerprint: credential_fingerprint(&signed_cred_id),
             audit_path_digest: final_ready.audit_path_digest,
             audit_anchored_count: final_ready.audit_anchored_count,
+            payment,
             stages: serde_json::json!({
                 "prerequisites": "passed",
                 "local_control": "passed",
@@ -3997,6 +4042,7 @@ pub(crate) async fn run_attempt(
                 "queued_delivery_recovery": "passed",
                 "reject_and_cancel": "passed",
                 "assertion_reuse": "passed",
+                "payment": "passed",
                 "stale_listener": "passed",
                 "post_change_readiness": final_ready.readiness,
             }),
@@ -4192,17 +4238,7 @@ where
             let mut failure = std::fs::read(attempt_root.paths().home().join("failure.json"))
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<EntryFailure>(&bytes).ok())
-                .filter(|failure| {
-                    [&failure.role, &failure.field, &failure.category]
-                        .into_iter()
-                        .all(|value| {
-                            !value.is_empty()
-                                && value.len() <= MAX_DIAGNOSTIC_CODE_BYTES
-                                && value
-                                    .bytes()
-                                    .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
-                        })
-                })
+                .filter(EntryFailure::valid)
                 .unwrap_or_else(|| error.into());
             failure.cleanup_failed |= cleanup_failed;
             failure

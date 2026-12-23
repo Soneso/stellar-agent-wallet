@@ -1243,10 +1243,19 @@ even if the file changes on disk. CLI `ensure_cli_write_admitted` checks disk
 halt first and then the loaded protections, for every CLI verb that signs or submits.
 Missing or downgraded files therefore cannot weaken either loaded snapshot.
 
+The core feature `protected-testnet-writes` and the variable
+`STELLAR_AGENT_TEST_PROTECTED_WRITES=1` together open the latch for protected
+testnet. Mainnet and every other check stay unchanged. Only the
+`testnet-acceptance` feature of the CLI enables the core feature, and
+`check-feature-discipline.py` refuses a release or publish command that carries it.
+Without the feature, no code reads the variable. With both, only `pay` takes the
+checked route. The other classic verbs and the
+MCP server would write without an approval.
+
 Independently of the latch, `refuse_unsupported_write` returns
 `network.mainnet_write_forbidden` on mainnet and
 `profile.protected_writes_unavailable` on protected testnet.
-The staged modes of `pay` call it at their entry, before the endpoint flags and the halt check.
+The staged modes of `pay` and `claim` call it at their entry, before the endpoint flags and the halt check.
 For smart-account writes, `accounts deploy-c` and `pool init`, the CLI calls
 `ensure_cli_write_supported`. It runs `ensure_cli_write_admitted` first, then
 checks route support before network flags or signer access.
@@ -2058,7 +2067,7 @@ Reconciliation of an ordinary testnet reservation reads the primary alone. The l
 The covered stages check the per-operation fee against
 `classic_max_fee_per_op_stroops` before obtaining a witness.
 CLI `pay` and `claim` check the cap in the full pipeline, `--build-only`,
-`--sign-only`, and `--submit-only`. On a protected profile, `pay` checks it only
+`--sign-only`, and `--submit-only`. On protected profiles, both check it only
 in the full pipeline. MCP pay, create-account, trustline, and
 claim check it in both prepare and commit. CLI sponsored `accounts create`,
 `trustline`, and every sending `pool init` path also check the cap.
@@ -3306,7 +3315,15 @@ other removed row had no native effect, proved release, or raised a floor.
 A removal of an unreleased value-holding or
 fee-holding row clears the marker. A write that finds no marker, including
 the first write of a fresh file, the first write after an upgrade and a
-reset successor, establishes one. It raises the close-time floor to at least
+reset successor, establishes one. A payment writes the window only after its
+floor read, so `FloorSource::read` makes that write for a caller that passed its
+halt check and may write (`write_admitted`). `ensure_native_coverage` takes the
+window lock, returns the verified file when the marker is present, and otherwise
+commits an unchanged successor through `commit_generation`. The projection uses
+that verified image and refuses while the observed ledger lies below the marker's
+close-time floor. Build-only, sign-only and submit-only runs do not establish
+the marker. The marker covers one profile's file and does not know what another profile
+of the same account signs. The establishing write raises the close-time floor to at least
 300,000 ms past the store clock, the longest on-chain validity a mainnet
 signing path allows: 120 s for a classic envelope and 60 ledgers for an x402
 intent. That floor bounds an obligation an earlier history signed before the
@@ -3906,8 +3923,8 @@ Each evaluation must select its first matching rule, finish all required checks,
 A single-policy evaluation accepts no restriction facts, even when no floor applies.
 The proof retains the restriction's scope, digest and original expiry.
 Before minting, admission rechecks the bindings, expiry and observation age against authenticated state while holding the exclusive lock for that state keyring entry.
-An operation takes its audit-writer lock first; the floor check adds no lock or RPC request.
-Approval cannot bypass it; refusal writes no successor state or operation audit entry.
+An operation takes its audit-writer lock first; the floor check of the locked mint adds no lock or RPC request.
+Approval cannot bypass it; a refusal of the locked mint writes no successor state or operation audit entry.
 
 [Coverage requirements](../concepts.md#balance-floor-coverage) govern which balance observations can support a floor.
 The reservation calculation counts each value or fee authorization once across policy epochs and applies release evidence before requiring amounts.

@@ -48,6 +48,14 @@
 # browser_policy_expiry_stops_later_stages
 # browser_driver_and_prebuilt_target_are_mandatory
 # browser_attempt_evidence_and_cleanup_are_owned
+# payment_policy_asks_approval_of_the_least_amount
+# payment_child_meets_the_latch_of_its_build
+# The acceptance payment on protected testnet, in both builds with testnet-acceptance:
+# stellar-agent-cli / bin:stellar-agent /
+# commands::pay::tests::unlocked_protected_testnet_pays_once_after_a_separate_consent
+# The CLI mainnet-write tests use loopback for consent expiry and witness refusal.
+# common::mainnet_authority_tests::pay_with_expired_consent_withholds_the_signature
+# commands::pay::tests::mainnet_full::pay_requires_an_independent_answer_before_signing
 # stellar-agent-approval-remote / lib /
 # test_helpers::tests::peer_tls_observation_checks_the_served_leaf
 # test_helpers::tests::controlled_tls_pages_stop_with_the_attempt

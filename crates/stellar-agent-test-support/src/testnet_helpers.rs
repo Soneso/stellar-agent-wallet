@@ -1356,7 +1356,8 @@ async fn fund_with_friendbot(
             "{label}: Friendbot request failed ({e}); polling visibility before one re-request"
         );
     }
-    if wait_for_account_visible(&client, account_id).await {
+    let visible = || async { client.get_account(account_id).await.is_ok() };
+    if poll_until_visible(visible).await {
         return Ok(());
     }
 
@@ -1366,7 +1367,7 @@ async fn fund_with_friendbot(
     if let Err(e) = request_friendbot_funding(friendbot_url, account_id, label).await {
         eprintln!("{label}: Friendbot re-request failed ({e}); final visibility poll decides");
     }
-    if wait_for_account_visible(&client, account_id).await {
+    if poll_until_visible(visible).await {
         return Ok(());
     }
 
@@ -1404,14 +1405,19 @@ async fn request_friendbot_funding(
         })
 }
 
-/// Polls `account_id`'s presence on `client`, bounded by
-/// [`FRIENDBOT_CONFIRM_POLLS`] / [`FRIENDBOT_CONFIRM_POLL_INTERVAL`].
-async fn wait_for_account_visible(client: &stellar_rpc_client::Client, account_id: &str) -> bool {
+/// Polls `visible` until it reports a funded account: 30 polls with pauses of
+/// 500 milliseconds, about 15 seconds, plus the time `visible` itself takes.
+/// Returns whether it did.
+pub async fn poll_until_visible<F, Fut>(visible: F) -> bool
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = bool>,
+{
     for attempt in 0..FRIENDBOT_CONFIRM_POLLS {
         if attempt > 0 {
             tokio::time::sleep(FRIENDBOT_CONFIRM_POLL_INTERVAL).await;
         }
-        if client.get_account(account_id).await.is_ok() {
+        if visible().await {
             return true;
         }
     }

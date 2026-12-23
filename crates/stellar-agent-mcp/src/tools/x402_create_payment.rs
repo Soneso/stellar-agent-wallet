@@ -1906,11 +1906,12 @@ pub(super) fn protected_x402_error<C: CheckedChain>(
         stellar_agent_network::mainnet::MainnetAuthorizationError::PolicyDenied(reason),
     ) = error
     {
-        let redacted = crate::tools::common::redact_deny_reason(reason);
-        let detail = serde_json::to_string(&redacted).unwrap_or_else(|_| reason.code().to_owned());
         return payment_error_result(
             reason.wire_code(),
-            format!("payment withheld {withheld}: policy denied this operation: {detail}"),
+            format!(
+                "payment withheld {withheld}: {}",
+                crate::tools::common::policy_denial_message(reason)
+            ),
             transmitted,
         );
     }

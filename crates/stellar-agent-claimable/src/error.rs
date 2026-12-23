@@ -100,7 +100,7 @@ pub enum ClaimError {
         issuer: String,
         /// The amount that would be claimed, in stroops.
         amount_stroops: i64,
-        /// The remaining headroom (`limit - balance`) on the trustline, in
+        /// The remaining headroom (`limit - balance - buying liabilities`) on the trustline, in
         /// stroops. May be negative if the existing balance already exceeds
         /// the limit (should not occur on a valid trustline, but reported
         /// as-is for diagnostics).

@@ -56,16 +56,9 @@ pub(crate) fn handed_pin(env: &(impl Environment + ?Sized)) -> Result<Option<[u8
     let value = env
         .get(PIN_SLOT)
         .map_err(|_| refused("approval_pin", "invalid"))?;
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return Err(refused("approval_pin", "invalid"));
-    }
-    let mut pin = [0; 32];
-    hex::decode_to_slice(value, &mut pin).map_err(|_| refused("approval_pin", "invalid"))?;
-    Ok(Some(pin))
+    stellar_agent_core::hex::decode_lower_hex32(&value)
+        .map(Some)
+        .map_err(|_| refused("approval_pin", "invalid"))
 }
 
 /// The host of an approval origin, the name a generated leaf carries.

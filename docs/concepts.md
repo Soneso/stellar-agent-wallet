@@ -355,7 +355,14 @@ A passing floor needs authenticated coverage: the store accounts for every unrel
 The observed balance's ledger number and close time must reach the store's retained minimums; otherwise the check refuses with `account.unread`.
 Retention and reset preserve unreleased obligations.
 Reset releases expired authorizations that were never claimed for signing or exposed, then removes eligible records while preserving coverage.
+The first write of the store establishes coverage.
+So does the balance read of a complete payment, claim, trustline or account creation, of an MCP preparation or commit, and of authorized signing, when a floor matches; that operation then refuses with `account.unread`.
+Builds without a signature, sign-only and submit-only runs, and status queries do not establish it.
 Establishing coverage sets the earliest admissible close time for later balance observations to at least 300 seconds after the store's current clock reading.
+The first payment of a new profile can therefore refuse; the message then says that it can be repeated after 300 seconds.
+It says so only when no higher retained minimum and no missing amount refuses too.
+The repeated payment can still refuse because of too little balance or a change of the store in between.
+Coverage belongs to one profile and does not know what another profile of the same account signs.
 A transaction signed before the marker by a host whose clock later moves
 backward lies outside that guarantee.
 An unreleased legacy claim whose amounts cannot be established continues to
@@ -482,7 +489,7 @@ Only cancellation with the original unexposed proof releases a signed intent's c
 The classic envelopes the wallet builds on standard testnet carry no time bound. Their window charges count until an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`; `total_budget` stays charged after that clear.
 Requirements-aware classic preparation gives protected testnet a zero minimum time and a deadline 120 seconds after the common clock's whole Unix seconds.
 Protection preserves the actual testnet passphrase. Stored envelopes and explicitly presented deadlines keep their bounds.
-Protected-testnet runtime writes remain latched, and staged `pay` modes, `--build-only` included, refuse at their entry. The unsigned `claim --build-only` path remains available with its prerequisite checks.
+Protected-testnet runtime writes remain latched, and staged `pay` and `claim` modes, `--build-only` included, refuse at their entry.
 Classic mainnet envelopes carry a deadline of at most 120 seconds, which bounds their horizon.
 The authorization lifetime bounds when the wallet sends.
 The envelope's on-chain deadline bounds when the chain can apply it.
@@ -735,8 +742,8 @@ After applicable structural, build, and CLI endpoint refusals, both refuse with 
 resume command. A marker that exists but cannot be read refuses with
 `profile.halt_unreadable`: the stop fails closed. On a protected testnet profile
 (`protections = "mainnet-equivalent"`), the same check sites, except those of the
-staged `pay` modes, refuse after the halt check with
-`profile.protected_writes_unavailable`. The staged `pay` modes
+staged `pay` and `claim` modes, refuse after the halt check with
+`profile.protected_writes_unavailable`. The staged `pay` and `claim` modes
 refuse with that code before the endpoint flags and the halt check.
 
 The halt stops new signatures, not the ones the wallet already handed out. A

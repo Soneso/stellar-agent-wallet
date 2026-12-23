@@ -161,12 +161,16 @@ async fn payment_process_lost_response_replays_without_effects() {
             &source,
             entries.clone(),
         );
-        if std::env::var("CLI_PAYMENT_MODE").unwrap() == "lost" {
+        let mode = std::env::var("CLI_PAYMENT_MODE").unwrap();
+        if mode == "lost" || mode == "stall" {
+            let exit = mode == "lost";
             let snapshot = root.join("keys.json");
             crate::common::render::before_render_for_test(move || {
                 assert_eq!(signer_resolutions_on_this_thread(), 1);
                 save_process_keyring(&snapshot, &changes);
-                std::process::exit(81);
+                if exit {
+                    std::process::exit(81);
+                }
             });
         }
         let rendered = |code| {
@@ -186,17 +190,26 @@ async fn payment_process_lost_response_replays_without_effects() {
             }
             _ => unreachable!(),
         };
-        assert_eq!(code, 1, "retained unknown outcome asks the caller to wait");
+        if mode == "stall" {
+            assert_eq!(code, 1, "{result}");
+            assert_eq!(result["error"]["code"], "submission.tx_timeout", "{result}");
+            return;
+        }
+        let settled = mode == "settled";
+        assert_eq!(code, i32::from(!settled), "{result}");
+        assert_eq!(result["data"]["status"], "replayed");
+
         assert_eq!(signer_resolutions_on_this_thread(), 0);
         assert_eq!(entries.load(Ordering::SeqCst), 0);
-        std::fs::write(
-            root.join("retry.json"),
-            serde_json::to_vec(&result).unwrap(),
-        )
-        .unwrap();
+        let reply = root.join("retry.json");
+        assert!(!reply.exists(), "stale retry.json");
+        std::fs::write(reply, serde_json::to_vec(&result).unwrap()).unwrap();
         return;
     }
-    for verb in Verb::ALL {
+    for (verb, stall) in Verb::ALL
+        .into_iter()
+        .flat_map(|verb| [(verb, false), (verb, true)])
+    {
         let name = verb.name(Row::Process);
         let missing = json!({"status":"NOT_FOUND", "latestLedger":1002, "oldestLedger":1});
         let answers = Arc::new(std::sync::Mutex::new([
@@ -204,6 +217,10 @@ async fn payment_process_lost_response_replays_without_effects() {
             Some(missing),
         ]));
         let endpoint = |role| scripted(verb.ledger(), &answers, role);
+        let primary = endpoint(0);
+        if stall {
+            primary.stall_after("sendTransaction", 0, std::time::Duration::from_secs(60));
+        }
         let fixture = Spec::new(name)
             .rules(vec![
                 pay_rule("require_approval", ""),
@@ -214,7 +231,7 @@ async fn payment_process_lost_response_replays_without_effects() {
             ])
             .record_process_keys()
             .submit_timeout_seconds(1)
-            .primary(endpoint(0))
+            .primary(primary)
             .oracle(endpoint(1))
             .build()
             .await;
@@ -232,20 +249,34 @@ async fn payment_process_lost_response_replays_without_effects() {
                 .env("CLI_PAYMENT_PROCESS_ROOT", &root)
                 .env("CLI_PAYMENT_PRIMARY", fixture.primary.uri())
                 .env("CLI_PAYMENT_ORACLE", fixture.oracle.uri())
-                .env("CLI_PAYMENT_TIME", now.to_string())
+                .env("CLI_PAYMENT_TIME", stellar_agent_network::clock::now_ms().unwrap().to_string())
                 .env("CLI_PAYMENT_MODE", mode);
             tokio::task::spawn_blocking(move || cmd.output().unwrap())
         };
-        let lost = run_child("lost").await.unwrap();
+        let lost = run_child(if stall { "stall" } else { "lost" })
+            .await
+            .unwrap();
         assert_eq!(
             lost.status.code(),
-            Some(81),
-            "child exits before rendering: {} {}",
+            Some(if stall { 0 } else { 81 }),
+            "first child: {} {}",
             String::from_utf8_lossy(&lost.stdout),
             String::from_utf8_lossy(&lost.stderr)
         );
-        assert!(!String::from_utf8_lossy(&lost.stdout).contains("\"ok\":true"));
-        restore_process_keyring(&root.join("keys.json"));
+        if !stall {
+            assert!(!String::from_utf8_lossy(&lost.stdout).contains("\"ok\":true"));
+        }
+        let requests = fixture.primary_methods().await;
+        let send = requests
+            .iter()
+            .position(|method| method == "sendTransaction")
+            .unwrap();
+        assert_eq!(
+            requests[send + 1..].iter().any(|m| m == "getTransaction"),
+            !stall,
+            "{requests:?}"
+        );
+        let changes = restore_process_keyring(&root.join("keys.json"));
         let sent = fixture.sent_envelopes().await;
         assert_eq!(sent.len(), 1, "{verb:?}");
         let hash = transaction_hash_hex(&sent[0], MAINNET_PASSPHRASE);
@@ -268,22 +299,29 @@ async fn payment_process_lost_response_replays_without_effects() {
         let state = std::fs::read(fixture.window_path()).unwrap();
         let approvals = std::fs::read(fixture.approval_store_path()).unwrap();
         let audit = std::fs::read(&profile.audit_log_path).unwrap();
-        let retried = run_child("retry").await.unwrap();
-        assert!(
-            retried.status.success(),
-            "{} {}",
-            String::from_utf8_lossy(&retried.stdout),
-            String::from_utf8_lossy(&retried.stderr)
-        );
-        let result: Value =
-            serde_json::from_slice(&std::fs::read(root.join("retry.json")).unwrap()).unwrap();
-        assert_eq!(result["ok"], true, "{result}");
-        assert_eq!(result["data"]["status"], "replayed");
+        let replay = async |mode: &str| {
+            let path = root.join("retry.json");
+            if path.exists() {
+                std::fs::remove_file(&path).unwrap();
+            }
+            let child = run_child(mode).await.unwrap();
+            assert!(
+                child.status.success(),
+                "{} {}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+            let result: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(result["ok"], true, "{result}");
+            assert_eq!(result["data"]["business_id"], ID);
+            assert_eq!(result["data"]["operation"]["id"], stored["id"]);
+            assert_eq!(result["data"]["operation"]["tx_hash"], hash);
+            result
+        };
+        let result = replay("retry").await;
+        assert_eq!(result["data"]["operation"]["ledger"], Value::Null);
         assert_eq!(result["data"]["next"], "wait");
-        assert_eq!(result["data"]["business_id"], ID);
-        assert_eq!(result["data"]["operation"]["id"], stored["id"]);
         assert_eq!(result["data"]["operation"]["state"], "sent_outcome_unknown");
-        assert_eq!(result["data"]["operation"]["tx_hash"], hash);
         assert_eq!(fixture.sent_envelopes().await, sent);
         assert!(!crate::test_rpc::sent(&fixture.oracle).await, "{verb:?}");
         assert_eq!(std::fs::read(fixture.window_path()).unwrap(), state);
@@ -292,14 +330,32 @@ async fn payment_process_lost_response_replays_without_effects() {
             approvals
         );
         assert_eq!(receipts.all().unwrap(), before_receipts);
-        assert_eq!(std::fs::read(profile.audit_log_path).unwrap(), audit);
+        assert_eq!(std::fs::read(&profile.audit_log_path).unwrap(), audit);
         if verb == Verb::Pay {
             assert_eq!(
                 result["data"]["destination"], DEST,
                 "retained replay carries the literal stored destination"
             );
         }
-        clock.hand.set((max_time + 6) * 1000);
+        use stellar_agent_core::audit_log::{
+            BindingCheck, TipAnchor, rotation::resign_chain_root_sidecars,
+            test_helpers::append_forged_entry,
+        };
+        let (key, anchors) = stellar_agent_network::keyring::keyed_audit_access(
+            &profile,
+            name,
+            BindingCheck::CheckOnly,
+        )
+        .unwrap()
+        .into_parts();
+        let restore_pending = crate::common::approval_fixture::audit_restore(
+            &profile.audit_log_path,
+            anchors.as_ref(),
+        );
+        let pending_tip = anchors.load_anchor().unwrap().unwrap();
+        clock.hand.set(
+            (max_time + stellar_agent_network::policy_state::RECOVERY_EXPIRY_MARGIN_SECS) * 1000,
+        );
         *answers.lock().unwrap() =
             [2001, 2002].map(|latest| Some(success(&hash, &sent[0], max_time - 5, latest)));
         let resolutions = signer_resolutions_on_this_thread();
@@ -313,6 +369,91 @@ async fn payment_process_lost_response_replays_without_effects() {
         let settled = &receipts[0];
         assert_eq!(settled.ledger, Some(1005));
         assert_eq!(settled.status, ReceiptStatus::Success);
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(name);
+        let check = |ledger| {
+            crate::common::payment_proof::settled_payment(
+                name,
+                &profile,
+                ID,
+                &crate::common::payment_proof::ProvenPayment {
+                    tx_hash: hash.clone(),
+                    ledger,
+                },
+            )
+        };
+        let settled_tip = anchors.load_anchor().unwrap().unwrap();
+        anchors.store_anchor(&pending_tip).unwrap();
+        assert_eq!(check(1005).unwrap_err(), "anchor_mismatch");
+        assert_eq!(anchors.load_anchor().unwrap(), Some(pending_tip));
+        anchors.store_anchor(&settled_tip).unwrap();
+        let snapshot = {
+            assert_eq!(check(1006).unwrap_err(), "operation_unsettled");
+            check(1005).unwrap()
+        };
+        save_process_keyring(&root.join("keys.json"), &changes);
+        let result = replay("settled").await;
+        assert_eq!(result["data"]["operation"]["state"], "succeeded");
+        assert_eq!(result["data"]["operation"]["ledger"], 1005);
+
+        assert_eq!(check(1005).unwrap(), snapshot);
+        if verb == Verb::Pay && stall {
+            use stellar_agent_core::audit_log::{
+                EventKind, test_helpers::verified_audit_entries_from_path,
+            };
+            let restore_settled = crate::common::approval_fixture::audit_restore(
+                &profile.audit_log_path,
+                anchors.as_ref(),
+            );
+            let row = verified_audit_entries_from_path(&profile.audit_log_path)
+                .into_iter()
+                .find(|row| {
+                    matches!(&row.event_kind, EventKind::OperationTransition { step, .. } if step == "succeeded")
+                })
+                .unwrap();
+            restore_pending();
+            assert_eq!(check(1005).unwrap_err(), "transition_count_invalid");
+            for (attempt, prior) in [(2, "sent_outcome_unknown"), (1, "awaiting_approval")] {
+                restore_pending();
+                let mut changed = row.clone();
+                if let EventKind::OperationTransition {
+                    attempt_index,
+                    from_state,
+                    ..
+                } = &mut changed.event_kind
+                {
+                    *attempt_index = Some(attempt);
+                    *from_state = Some(prior.to_owned());
+                }
+                crate::common::approval_fixture::seed_writer(&profile, name)
+                    .unwrap()
+                    .write_entry(changed)
+                    .unwrap();
+                assert_eq!(check(1005).unwrap_err(), "transition_mismatch");
+            }
+
+            // A keyed root and a matching tip can predate mandatory entry tags.
+            let path = &profile.audit_log_path;
+            std::fs::write(path, []).unwrap();
+            let tip = append_forged_entry(path, row, |_| None);
+            resign_chain_root_sidecars(path, &key).unwrap();
+            anchors
+                .store_anchor(&TipAnchor::new(1, tip, path.metadata().unwrap().len()))
+                .unwrap();
+            assert_eq!(check(1005).unwrap_err(), "audit_unverified");
+            restore_settled();
+
+            let inbox = fixture.approval_store_path();
+            let original = std::fs::read(&inbox).unwrap();
+            std::fs::write(&inbox, [original.as_slice(), b"\n"].concat()).unwrap();
+            assert_ne!(check(1005).unwrap(), snapshot, "changed inbox");
+            std::fs::write(inbox, original).unwrap();
+
+            // Advance the authenticated generation without changing the operation.
+            stellar_agent_network::policy_state::PersistedWindowStore::for_profile(name)
+                .record_and_persist(&profile, &[])
+                .unwrap();
+            assert_ne!(check(1005).unwrap(), snapshot, "changed window");
+        }
         assert_eq!(fixture.pending_reservations(), 0);
         assert_eq!(signer_resolutions_on_this_thread(), resolutions);
         assert_eq!(fixture.sent_envelopes().await, sent);

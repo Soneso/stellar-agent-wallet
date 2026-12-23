@@ -1,0 +1,1 @@
+- The core crate exports `hex::decode_lower_hex32`, which decodes exactly 32 bytes from lowercase hexadecimal and refuses uppercase digits.

@@ -390,7 +390,7 @@ fn enumerate_deny_reason_for_test(v: &DenyReason) -> &'static str {
         }
         DenyReason::MemoBindingMismatch { .. } => "memo_binding_mismatch",
         DenyReason::AccountFloorRefused { .. } => "account.floor_refused",
-        DenyReason::AccountUnread => "account.unread",
+        DenyReason::AccountUnread | DenyReason::AccountCoveragePending => "account.unread",
         DenyReason::AccountStale { .. } => "account.stale",
     }
 }

@@ -1793,8 +1793,18 @@ async fn public_toolset_preparation_retains_approved_intent_across_routes() {
         .await;
         run.grant(DESTINATIONS[0].0);
         let args = Tool::Pay.prepare_args(&run.f);
+        let reads = [
+            "getNetwork",
+            "getHealth",
+            "getLedgers",
+            "getLedgerEntries",
+            "getLedgerEntries",
+            "getLedgerEntries",
+        ];
         let prepared = run.prepare_route(&args, toolset_first).await;
         assert_eq!(prepared["ok"], true, "{prepared}");
+        assert_eq!(run.control.methods(), reads);
+        run.control.clear();
         let status =
             OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile());
         let id = BusinessId::parse(args["business_id"].as_str().unwrap()).unwrap();
@@ -1805,6 +1815,12 @@ async fn public_toolset_preparation_retains_approved_intent_across_routes() {
             "toolset first {toolset_first}"
         );
         let resumed = run.prepare_route(&args, !toolset_first).await;
+        assert_eq!(run.control.methods(), reads);
+        assert_eq!(
+            resumed["data"]["envelope_xdr"],
+            prepared["data"]["envelope_xdr"]
+        );
+        assert_ne!(resumed["data"]["nonce"], prepared["data"]["nonce"]);
         assert_eq!(resumed["ok"], true, "{resumed}");
         assert_eq!(
             status.view(&id).unwrap().unwrap().operation_id,
@@ -3671,6 +3687,7 @@ async fn public_commit_queue_opens_the_durable_record_proof_delivery_reads() {
                 policy,
                 id,
                 args["source"].as_str().unwrap(),
+                stellar_agent_network::policy_state::OperationKind::Pay,
                 |_| true,
                 |_| true,
             )
@@ -6731,6 +6748,25 @@ async fn public_toolset_tombstone_replay_is_status_only() {
         assert_closed_payment(&run.commit_route(changed, first_toolset).await);
         policy.set(after_retention);
         assert!(status.view(&id).unwrap().unwrap().compacted);
+        // Tombstones retain no operation kind. The route supplies the conflict wording.
+        let Err(conflict) = run.f.server.canonical_commit_target(
+            run.f.server.current_mainnet_policy().unwrap(),
+            id.clone(),
+            args["source"].as_str().unwrap(),
+            stellar_agent_network::policy_state::OperationKind::Claim,
+            |_| false,
+            |_| unreachable!(),
+        ) else {
+            panic!("compacted mismatch resumed")
+        };
+        let conflict = wire(&conflict);
+        assert_eq!(conflict["error"]["code"], "operation.business_id_conflict");
+        assert!(
+            !conflict["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("may have paid")
+        );
         let before = std::fs::read(run.f.server.window_store.path()).unwrap();
         let other = stellar_agent_test_support::signed_envelope::account_id_for_seed([9; 32]);
         let without_envelope = run.commit_route(args.clone(), false).await;

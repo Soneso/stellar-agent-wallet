@@ -194,7 +194,7 @@ def session_contract_cases(root_only=False):
                 if failure == 'symlink-tmp': (selected_root / 'tmp').symlink_to(base, target_is_directory=True)
                 marker = variant + '-prerequisites-validated'
                 worker_slot = 'ACCEPTANCE_' + variant.upper() + '_WORKER'
-                events, owners, callbacks = [], [], []
+                events, owners, callbacks, worker_waits = [], [], [], []
                 real_touch = Path.touch
                 def touch(path, *args, **kwargs):
                     if failure == 'cancel-marker' and path.name == 'session-cleanup-failed':
@@ -257,6 +257,7 @@ def session_contract_cases(root_only=False):
                         if self.role == 'daemon' and failure in ('wait', 'kill'):
                             raise subprocess.TimeoutExpired('fixture', timeout)
                         if self.role == 'worker':
+                            worker_waits.append(timeout)
                             self.returncode = 7
                             if failure in ('cancel', 'cancel-marker'): callbacks[0](None, None)
                             if failure == 'worker-cleanup': (home / 'failure.json').write_text('{"cleanup_failed":true}')
@@ -274,6 +275,8 @@ def session_contract_cases(root_only=False):
                 else:
                     assert status == (3 if failure == 'cancel-marker' else 1 if failure == 'cancel' else 7), (variant, failure, status)
                     assert events == ['validation', 'bus', 'daemon', 'worker']
+                    # The payment_limit of the acceptance harness.
+                    assert min(worker_waits) > 658, 'the session ends a worker that waits for its payment'
                     assert owners and not owners[0]._finalizer.alive, 'implicit session finalizer remains armed'
                     assert Path(owners[0].name).exists() == (failure not in ('none', 'cancel')), (variant, failure)
                     assert (selected_root / 'session-cleanup-failed').exists() == (failure not in ('none', 'cancel', 'cancel-marker'))
@@ -1732,8 +1735,9 @@ if mode == 'retry2' and attempt >= 2: mode = 'pass'
 if mode == 'retry3' and attempt >= 3: mode = 'pass'
 if mode == 'pass': print('{"evidence":"protected-testnet-browser-origin-delivered"}')
 if mode == 'skip': print('SKIP unavailable')
-passed = 0 if mode in ('zero', 'retry2', 'retry3', 'fail') else 1
-failed = 1 if mode in ('retry2', 'retry3', 'fail') else 0
+if mode == 'sent': print('test t ... browser prerequisite failed: role=platform field=payment_sent code=chain_unreported cleanup_failed=false')
+passed = 0 if mode in ('zero', 'retry2', 'retry3', 'fail', 'sent') else 1
+failed = 1 if mode in ('retry2', 'retry3', 'fail', 'sent') else 0
 print(f'test result: ok. {passed} passed; {failed} failed; 0 ignored; 0 measured;')
 sys.exit(failed)
 """.replace("FIXTURE_PATH", repr(str(fixture_path))))
@@ -1754,6 +1758,7 @@ sys.exit(failed)
                     ('missing-evidence', 1, 3, ['11', '22']),
                     ('skip', 1, 3, ['11', '22']),
                     ('fail', 1, 3, ['11', '22']),
+                    ('sent', 3, 1, []),
                     ('retry2', 1, 2, ['11']),
                     ('retry3', 1, 3, ['11', '22']),
                 ]:

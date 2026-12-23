@@ -248,7 +248,7 @@ fn window_hint(window: &ClaimabilityWindow) -> String {
 /// - [`ClaimError::TrustlineMissing`] when `state.exists` is `false`.
 /// - [`ClaimError::TrustlineNotAuthorized`] when the trustline exists but
 ///   `state.authorized` is `false`.
-/// - [`ClaimError::TrustlineLimit`] when `state.limit - state.balance <
+/// - [`ClaimError::TrustlineLimit`] when `state.limit - state.balance - state.buying_liabilities <
 ///   amount_stroops`.
 pub fn check_trustline(
     state: &TrustlineState,
@@ -273,7 +273,10 @@ pub fn check_trustline(
             issuer: issuer.to_owned(),
         });
     }
-    let headroom = state.limit.saturating_sub(state.balance);
+    let headroom = state
+        .limit
+        .saturating_sub(state.balance)
+        .saturating_sub(state.buying_liabilities);
     if headroom < amount_stroops {
         return Err(ClaimError::TrustlineLimit {
             code: code.to_owned(),
@@ -613,6 +616,7 @@ mod tests {
     #[test]
     fn check_trustline_native_short_circuits_ok() {
         let state = TrustlineState {
+            buying_liabilities: 0,
             exists: false,
             authorized: false,
             limit: 0,
@@ -624,6 +628,7 @@ mod tests {
     #[test]
     fn check_trustline_missing_errs() {
         let state = TrustlineState {
+            buying_liabilities: 0,
             exists: false,
             authorized: false,
             limit: 0,
@@ -637,6 +642,7 @@ mod tests {
     #[test]
     fn check_trustline_not_authorized_errs() {
         let state = TrustlineState {
+            buying_liabilities: 0,
             exists: true,
             authorized: false,
             limit: 1_000,
@@ -650,6 +656,7 @@ mod tests {
     #[test]
     fn check_trustline_limit_exceeded_errs() {
         let state = TrustlineState {
+            buying_liabilities: 0,
             exists: true,
             authorized: true,
             limit: 1_000,
@@ -664,6 +671,7 @@ mod tests {
     #[test]
     fn check_trustline_within_headroom_ok() {
         let state = TrustlineState {
+            buying_liabilities: 0,
             exists: true,
             authorized: true,
             limit: 1_000,
@@ -676,6 +684,7 @@ mod tests {
     #[test]
     fn check_trustline_exact_headroom_boundary_ok() {
         let state = TrustlineState {
+            buying_liabilities: 0,
             exists: true,
             authorized: true,
             limit: 1_000,

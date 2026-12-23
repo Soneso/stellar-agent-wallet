@@ -1196,6 +1196,7 @@ async fn resolver_observed_floor_precedes_permitting_decisions() {
         &store,
         f.profile(),
         tokio::time::Instant::now() + Duration::from_secs(1),
+        false,
     )
     .await
     .unwrap();

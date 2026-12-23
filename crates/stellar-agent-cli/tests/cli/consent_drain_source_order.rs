@@ -220,11 +220,6 @@ const MAINNET_VERBS: &[(&str, &str, &str)] = &[
         "async fn checked<",
     ),
     (
-        "commands/claim.rs",
-        include_str!("../../src/commands/claim.rs"),
-        MAINNET_PIPELINE,
-    ),
-    (
         "commands/trustline.rs",
         include_str!("../../src/commands/trustline.rs"),
         MAINNET_PIPELINE,
@@ -412,17 +407,10 @@ fn each_mainnet_pipeline_reconciles_after_its_probe_and_before_its_policy() {
         ],
     );
     for (file, source, pipeline) in MAINNET_VERBS {
-        // `pay` performs its client creation and endpoint probe in
-        // `checked_client`; verify that helper carries the underlying probe.
-        // `claim` probes with `check_claim_endpoint` in the pipeline itself.
         let after = match *file {
-            "commands/claim.rs" => "check_claim_endpoint(",
             "payment.rs" => {
-                assert!(
-                    item(file, source, "async fn checked_client(").contains(".probe_endpoint("),
-                    "{file}: checked_client must probe the endpoint"
-                );
-                "checked_client("
+                assert!(item(file, source, "async fn probe(").contains(".probe_endpoint("));
+                "probe("
             }
             _ => "check_endpoint_identity(",
         };
@@ -461,12 +449,7 @@ fn each_mainnet_pipeline_verifies_its_enablement_before_any_client() {
                         "{local} belongs in run_checked"
                     );
                 }
-                assert!(
-                    item(file, source, "async fn checked_client(")
-                        .contains("context.primary_client()"),
-                    "{file}: checked_client must build the primary client"
-                );
-                "checked_client("
+                "network.primary_client()"
             }
             _ => "context.primary_client()",
         };
@@ -475,7 +458,7 @@ fn each_mainnet_pipeline_verifies_its_enablement_before_any_client() {
             source,
             pipeline,
             if *file == "payment.rs" {
-                "self.contract_destination_refusal("
+                "context.network_context()"
             } else {
                 "mainnet_profiles_dir()"
             },

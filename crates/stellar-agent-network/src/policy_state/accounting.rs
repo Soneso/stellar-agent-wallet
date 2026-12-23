@@ -60,25 +60,47 @@ pub(super) fn add_count(count: u32, additional: u32) -> Result<u32, WindowStoreE
         .ok_or(WindowStoreError::AccountingOverflow)
 }
 
-/// Counts retained native obligations at the balance read's observation.
-/// Release evidence is applied before requiring amounts. Neither a used
-/// disposition nor a later reconciliation observation releases this balance.
-/// A file without the native coverage marker, or an observation below an
-/// admissible floor, may miss an obligation and refuses.
+/// The retained native exposure a balance floor counts at the balance read's
+/// observation. A file without the native coverage marker, or an observation
+/// below an admissible floor, may miss an obligation and refuses. The refusal
+/// says to repeat the operation only when the close-time floor that the marker
+/// set is all that refuses.
 pub(super) fn floor_reserved(
     wire: &super::store::WireFile,
     observation: &operations::WindowObservation,
 ) -> Result<u64, WindowStoreError> {
-    if wire.native_coverage.is_none()
-        || wire
-            .admissible_floor_ledger
-            .is_some_and(|floor| observation.ledger < floor)
-        || wire
-            .admissible_floor_close_time_ms
-            .is_some_and(|floor| observation.close_time_floor_ms < floor)
-    {
-        return Err(unread());
+    let marker = wire.native_coverage.ok_or_else(unread)?;
+    let ledger_met = wire
+        .admissible_floor_ledger
+        .is_none_or(|floor| observation.ledger >= floor);
+    let unmet_close_time = wire
+        .admissible_floor_close_time_ms
+        .filter(|floor| observation.close_time_floor_ms < *floor);
+    let marker_floor = marker
+        .since_ms
+        .saturating_add(super::store::ESTABLISHMENT_ALLOWANCE_MS);
+    match (
+        ledger_met,
+        unmet_close_time,
+        retained_native(wire, observation),
+    ) {
+        (true, None, reserved) => reserved,
+        (true, Some(floor), Ok(_)) if floor == marker_floor => {
+            Err(WindowStoreError::PolicyDenied {
+                reason: Box::new(DenyReason::AccountCoveragePending),
+            })
+        }
+        _ => Err(unread()),
     }
+}
+
+/// Counts retained native obligations at the balance read's observation.
+/// Release evidence is applied before requiring amounts. Neither a used
+/// disposition nor a later reconciliation observation releases this balance.
+fn retained_native(
+    wire: &super::store::WireFile,
+    observation: &operations::WindowObservation,
+) -> Result<u64, WindowStoreError> {
     let mut sum = 0_i128;
     for auth in &wire.authorizations {
         if !native_counts(auth, Some(observation)) {
@@ -586,6 +608,8 @@ pub struct FloorRequest<'a> {
     pub source: &'a str,
     /// Additional trustlines to observe in the same read.
     pub trustline_assets: &'a [crate::Asset],
+    /// Whether the caller may write, as [`FloorSource::read`] states.
+    pub write_admitted: bool,
 }
 
 /// Reads the composed balance floor for an active V1 policy.
@@ -614,6 +638,7 @@ pub async fn read_floor_source(
         engine,
         tools: &[tool],
         deadline: crate::operational::readiness_deadline(),
+        write_admitted: request.write_admitted,
     })
     .await
     .map_err(WalletError::from)
@@ -637,6 +662,8 @@ pub struct ClassicFloorRequest<'a> {
     pub trustline_assets: &'a [crate::Asset],
     /// The shared readiness and account-read deadline.
     pub deadline: tokio::time::Instant,
+    /// Whether the caller may write, as [`FloorSource::read`] states.
+    pub write_admitted: bool,
 }
 
 /// Reads one observed source and its retained native exposure when a tool needs a floor.
@@ -664,6 +691,7 @@ pub async fn read_classic_floor(
         request.store,
         request.profile,
         request.deadline,
+        request.write_admitted,
     )
     .await
     .map(Some)
@@ -701,6 +729,13 @@ impl FloorSource {
     /// it, and projects the verified window of `profile` at that read's
     /// observation. Every request ends by `deadline`.
     ///
+    /// `write_admitted` says that the caller passed its halt check and may
+    /// write. A window without the native coverage marker then gets it here,
+    /// and refuses balance reads whose ledger closes less than 300 seconds
+    /// after that write. Later reads can still refuse for a higher retained
+    /// bound or a missing amount. Other callers only read, and a window
+    /// without the marker refuses.
+    ///
     /// # Errors
     ///
     /// [`FloorSourceError::Read`] with the readiness, deadline and account
@@ -714,8 +749,18 @@ impl FloorSource {
         store: &super::PersistedWindowStore,
         profile: &Profile,
         deadline: tokio::time::Instant,
+        write_admitted: bool,
     ) -> Result<Self, FloorSourceError> {
-        Self::read_requesting(client, account_id, &[], store, profile, deadline).await
+        Self::read_requesting(
+            client,
+            account_id,
+            &[],
+            store,
+            profile,
+            deadline,
+            write_admitted,
+        )
+        .await
     }
 
     /// [`FloorSource::read`] whose account read also requests the trustlines
@@ -731,6 +776,7 @@ impl FloorSource {
         store: &super::PersistedWindowStore,
         profile: &Profile,
         deadline: tokio::time::Instant,
+        write_admitted: bool,
     ) -> Result<Self, FloorSourceError> {
         let report = crate::operational::operational_check_single(client, deadline)
             .await
@@ -753,8 +799,12 @@ impl FloorSource {
                 close_time_floor_ms: seen.close_time_floor_ms,
                 observed_at_ms: seen.observed_at_ms,
             });
+        let verified = write_admitted
+            .then(|| store.ensure_native_coverage(profile))
+            .transpose()
+            .map_err(FloorSourceError::Store)?;
         let reserved_stroops = operations::OperationStatus::new(store, profile)
-            .floor_reserved_stroops(observation)
+            .floor_reserved_stroops(observation, verified)
             .map_err(FloorSourceError::Store)?;
         Ok(Self {
             observed,
@@ -1119,6 +1169,7 @@ mod floor_source_tests {
                     source: "unread-source",
                     trustline_assets: &[],
                     deadline: tokio::time::Instant::now() - std::time::Duration::from_secs(1),
+                    write_admitted: true,
                 })
                 .await;
                 if minimum.is_some() && !tools.is_empty() {
@@ -1197,11 +1248,14 @@ mod floor_source_tests {
         clock.set(now);
         assert_eq!(
             operations::OperationStatus::new(&store, &profile)
-                .floor_reserved_stroops(Some(operations::WindowObservation {
-                    ledger: 2000,
-                    close_time_floor_ms: now / 1000 * 1000,
-                    observed_at_ms: now,
-                }))
+                .floor_reserved_stroops(
+                    Some(operations::WindowObservation {
+                        ledger: 2000,
+                        close_time_floor_ms: now / 1000 * 1000,
+                        observed_at_ms: now,
+                    }),
+                    None
+                )
                 .unwrap(),
             3_000_000,
             "expired exposure without release evidence remains reserved"
@@ -1269,6 +1323,7 @@ mod floor_source_tests {
             source: SOURCE,
             trustline_assets: &assets,
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            write_admitted: false,
         })
         .await
         .unwrap()

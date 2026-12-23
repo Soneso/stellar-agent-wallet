@@ -136,7 +136,16 @@ pub fn decode_hex32(hex: &str) -> Result<[u8; 32], HexDecodeError> {
 /// # Errors
 ///
 /// Returns the wrong input length or the first invalid byte's offset.
-pub(crate) fn decode_lower_hex32(hex: &str) -> Result<[u8; 32], HexDecodeError> {
+///
+/// # Examples
+///
+/// ```
+/// use stellar_agent_core::hex::decode_lower_hex32;
+///
+/// assert_eq!(decode_lower_hex32(&"ab".repeat(32)).unwrap(), [0xab; 32]);
+/// assert!(decode_lower_hex32(&"AB".repeat(32)).is_err());
+/// ```
+pub fn decode_lower_hex32(hex: &str) -> Result<[u8; 32], HexDecodeError> {
     decode_hex32_with(hex, |b| {
         char_to_nibble(b).filter(|_| !b.is_ascii_uppercase())
     })

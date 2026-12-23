@@ -2270,6 +2270,7 @@ mod enabled {
             engine: &engine,
             tools: &floor_tools,
             deadline: crate::operational::readiness_deadline(),
+            write_admitted: true,
         })
         .await
         .map_err(floor_refusal)?;
@@ -2626,6 +2627,7 @@ mod enabled {
                         req.store,
                         req.context.profile(),
                         crate::operational::readiness_deadline(),
+                        true,
                     )
                     .await
                     .map_err(floor_refusal)?,
@@ -5693,7 +5695,7 @@ mod tests {
     async fn intent_accounting_overflow_keeps_its_code() {
         let f = sac_fixture(Some(1));
         cover(&f);
-        let server = floor_server(&f).await;
+        let server = floor_server(&f, 0).await;
         let context = f.context_with_routes(&[("rpc.example.invalid", &server.uri())]);
         f.window
             .mint_authorization(
@@ -9995,9 +9997,9 @@ mod tests {
     }
 
     /// The fixture's endpoint, healthy at the ledger of its account answer
-    /// and closed now. Each account read ends one second after the
-    /// fixture's instant.
-    async fn floor_server(f: &ResolverFixture) -> wiremock::MockServer {
+    /// and closed `after_secs` past the host's time at the fixture's start.
+    /// Each account read ends one second after the fixture's instant.
+    async fn floor_server(f: &ResolverFixture, after_secs: u64) -> wiremock::MockServer {
         use stellar_agent_test_support::EchoIdResponder;
         use wiremock::matchers::{body_partial_json, method};
         let server = f.server().await;
@@ -10012,7 +10014,7 @@ mod tests {
             .with_priority(1)
             .mount(&server)
             .await;
-        let close = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000;
+        let close = f.now / 1_000 + 300 + after_secs;
         for (rpc, result) in [
             (
                 "getHealth",
@@ -10040,46 +10042,75 @@ mod tests {
         server
     }
 
-    /// A matched floor on a window without the native coverage marker
-    /// refuses `account.unread` under either authority, funded or breached,
-    /// and mints nothing. On a covered window the funded payment mints, and
-    /// its authorization records the checked floor's amounts.
+    /// A matched floor on a missing window, or on one without the native
+    /// coverage marker, refuses `account.unread` under either authority, funded
+    /// or breached, and changes nothing but the marker its read writes. The
+    /// funded payment mints once the endpoint closes a ledger 300 s after that
+    /// write.
     #[tokio::test]
     #[serial_test::serial]
     async fn public_floor_admits_only_covered_history() {
-        for min in [FIXTURE_BALANCE_STROOPS, 1] {
+        use stellar_agent_test_support::window_file::body_without_coverage;
+        for (min, earlier_build) in [(FIXTURE_BALANCE_STROOPS, true), (1, true), (1, false)] {
             let f = floor_fixture(min);
             // The approval's durable record is written first: its commit
             // marks native coverage, which the earlier build's image below
             // does not carry.
-            let approval = f.approval(&f.envelope, f.now, 600_000);
-            // An existing image that an earlier build wrote, without the
-            // native coverage marker.
-            f.clock.set(f.now - 5_000);
-            f.window.record_and_persist(&f.profile, &[]).unwrap();
-            f.window.write_earlier_build_for_test(&f.profile).unwrap();
-            f.clock.set(f.now);
-            assert!(f.wire()["native_coverage"].is_null(), "an unmarked image");
-            let server = floor_server(&f).await;
+            let approval = earlier_build.then(|| f.approval(&f.envelope, f.now, 600_000));
+            if earlier_build {
+                // An existing image that an earlier build wrote, without the
+                // native coverage marker.
+                f.clock.set(f.now - 5_000);
+                f.window.record_and_persist(&f.profile, &[]).unwrap();
+                f.window.write_earlier_build_for_test(&f.profile).unwrap();
+                f.clock.set(f.now);
+                assert!(f.wire()["native_coverage"].is_null(), "an unmarked image");
+            }
+            assert_eq!(f.window.path().exists(), earlier_build);
+            let server = floor_server(&f, 0).await;
             let context = f.context_with_routes(&[("rpc.example.invalid", &server.uri())]);
             let client = context.primary_client().unwrap();
-            let before = f.wire();
-            for authority in [
-                f.approval_authority(&approval),
-                policy_authority(&f, AuthorityScope::Classic, f.now, 600_000),
-            ] {
+            let body = || body_without_coverage(&std::fs::read(f.window.path()).unwrap());
+            // Like every first write over an earlier build's file, this one
+            // retires the total budget of the pinned policy.
+            let expected = earlier_build.then(|| {
+                let mut expected = body();
+                expected["retired_total_epoch"] =
+                    stellar_agent_core::hex::encode(&f.policy.digest()).into();
+                expected
+            });
+            let approved = approval
+                .as_ref()
+                .map(|approval| f.approval_authority(approval));
+            let policy = policy_authority(&f, AuthorityScope::Classic, f.now, 600_000);
+            for authority in approved.into_iter().chain([policy]) {
                 let result = resolve_tx_sign(request(&f, &context, &client, &authority)).await;
                 assert_eq!(
                     result.unwrap_err(),
-                    MainnetAuthorizationError::PolicyDenied(Box::new(DenyReason::AccountUnread)),
+                    MainnetAuthorizationError::PolicyDenied(Box::new(
+                        DenyReason::AccountCoveragePending
+                    )),
                     "an uncovered window proves no complete native exposure ({min})"
                 );
             }
-            assert_eq!(f.wire(), before, "nothing is minted");
+            assert_eq!(
+                f.wire()["native_coverage"]["since_ms"],
+                f.now + 1_000,
+                "the first refused read marks the window"
+            );
+            let mut marked = body();
+            let expected = expected.unwrap_or_else(|| {
+                marked["chain_scope"].take();
+                serde_json::json!({"chain_scope": null, "entries": []})
+            });
+            assert_eq!(marked, expected, "nothing else changes");
             if min != 1 {
                 continue;
             }
-            cover(&f);
+            f.clock.set(f.now);
+            let later = floor_server(&f, 2).await;
+            let context = f.context_with_routes(&[("rpc.example.invalid", &later.uri())]);
+            let client = context.primary_client().unwrap();
             let policy = policy_authority(&f, AuthorityScope::Classic, f.now, 600_000);
             let minted = resolve_tx_sign(request(&f, &context, &client, &policy)).await;
             assert!(
@@ -10088,12 +10119,14 @@ mod tests {
             );
             let auths = f.wire()["authorizations"].as_array().unwrap().clone();
             assert_eq!(auths.len(), 1, "one authorization: {auths:?}");
-            let methods = received_methods(&server).await;
-            assert_eq!(
-                methods.iter().filter(|m| *m == "getHealth").count(),
-                3,
-                "each resolution checks readiness for its observed read: {methods:?}"
-            );
+            for (server, resolutions) in [(server, 1 + usize::from(earlier_build)), (later, 1)] {
+                let methods = received_methods(&server).await;
+                assert_eq!(
+                    methods.iter().filter(|m| *m == "getHealth").count(),
+                    resolutions,
+                    "each resolution checks readiness for its observed read: {methods:?}"
+                );
+            }
         }
     }
 
@@ -10254,7 +10287,7 @@ mod tests {
         for (floor, refused) in [(min, true), (1, false)] {
             let f = sac_fixture(Some(floor));
             cover(&f);
-            let server = floor_server(&f).await;
+            let server = floor_server(&f, 0).await;
             let context = f.context_with_routes(&[("rpc.example.invalid", &server.uri())]);
             let root = transfer_root(&f, &native_sac(), 10);
             if !refused {
@@ -10318,7 +10351,7 @@ mod tests {
         drop(probe);
         let f = floor_fixture(FIXTURE_BALANCE_STROOPS - spent - 25);
         cover(&f);
-        let server = floor_server(&f).await;
+        let server = floor_server(&f, 0).await;
         let context = f.context_with_routes(&[("rpc.example.invalid", &server.uri())]);
         let client = context.primary_client().unwrap();
         let policy = policy_authority(&f, AuthorityScope::Classic, f.now, 600_000);
@@ -10343,7 +10376,7 @@ mod tests {
         let min = FIXTURE_BALANCE_STROOPS - 10 - 25;
         let f = sac_fixture(Some(min));
         cover(&f);
-        let server = floor_server(&f).await;
+        let server = floor_server(&f, 0).await;
         let context = f.context_with_routes(&[("rpc.example.invalid", &server.uri())]);
         let (window, profile) = (f.window.clone(), f.profile.clone());
         let competing = retained_mint(&f, "competing-intent-writer", 40, 10);
@@ -10371,7 +10404,7 @@ mod tests {
     async fn resolver_floor_counts_observed_exposure() {
         let f = floor_fixture(FIXTURE_BALANCE_STROOPS);
         cover(&f);
-        let server = floor_server(&f).await;
+        let server = floor_server(&f, 0).await;
         let context = f.context_with_routes(&[("rpc.example.invalid", &server.uri())]);
         let client = context.primary_client().unwrap();
         let envelope = changed_envelope(&f, |tx| tx.tx.fee = 157);

@@ -32,7 +32,7 @@ pub(crate) use stellar_agent_network::submission_flow::StageMarkedRecorder;
 use super::policy_engine::{build_v1_policy_engine, evaluate_value_moving_policy_with_value};
 use crate::common::profile_access::ProfileOrigin;
 pub(super) use stellar_agent_network::submission_flow::{
-    SubmitRecord, observe_and_refresh_intents, observe_intents, settlement_oracle_in,
+    SubmitRecord, observe_intents, settlement_oracle_in,
 };
 pub(crate) use stellar_agent_network::submission_flow::{
     accounting_audit_writer, reconcile_open_reservations,
@@ -332,7 +332,10 @@ pub(crate) fn policy_denial_envelope(err: &WalletError, verb: &str) -> Option<En
         stellar_agent_core::policy::DenyReason::EvaluationError { detail } => {
             format!("{verb} operation denied by operator policy: {detail}")
         }
-        _ => format!("{verb} operation denied by operator policy"),
+        reason => format!(
+            "{verb} operation denied by operator policy{}",
+            reason.retry_hint()
+        ),
     };
     let envelope = Envelope::<()>::err_raw(reason.wire_code(), message);
     Some(envelope.after_signed_request(err.signed_request()))
@@ -2416,9 +2419,13 @@ pub(crate) mod intent_gate_fixture {
             if after {
                 state.after_retention();
             }
-            observe_and_refresh_intents(&profile, name, engine.as_ref())
-                .await
-                .unwrap();
+            stellar_agent_network::submission_flow::observe_and_refresh_intents(
+                &profile,
+                name,
+                engine.as_ref(),
+            )
+            .await
+            .unwrap();
             let now = if after { 604802001 } else { 2000 };
             let expected = if after { (0, 0) } else { (1, 1) };
             assert_eq!(memory.query_window(&state.key, now).unwrap(), expected);

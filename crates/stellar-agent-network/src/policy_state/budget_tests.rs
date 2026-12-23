@@ -258,7 +258,7 @@ pub(crate) mod budget {
                 status.native_reserved_stroops(observation).unwrap(),
                 diagnostic
             );
-            assert!(matches!(status.floor_reserved_stroops(observation),
+            assert!(matches!(status.floor_reserved_stroops(observation, None),
                 Err(WindowStoreError::PolicyDenied { reason })
                     if matches!(*reason, stellar_agent_core::policy::DenyReason::AccountUnread)));
             // Release only the unknown legacy obligation to compare a passing
@@ -269,7 +269,7 @@ pub(crate) mod budget {
                 .unwrap()
                 .native_release = release(ReleaseClass::ProvedUnspent, ReleaseBound::Always);
             seal(&fx, wire);
-            let floor = status.floor_reserved_stroops(observation);
+            let floor = status.floor_reserved_stroops(observation, None);
             if floors.0.is_some_and(|floor| ledger < floor)
                 || floors.1.is_some_and(|floor| close_time_floor_ms < floor)
             {
@@ -294,7 +294,7 @@ pub(crate) mod budget {
             101 + 404 + 505 + 606
         );
         assert!(
-            matches!(status.floor_reserved_stroops(None), Err(WindowStoreError::PolicyDenied { reason })
+            matches!(status.floor_reserved_stroops(None, None), Err(WindowStoreError::PolicyDenied { reason })
             if matches!(*reason, stellar_agent_core::policy::DenyReason::AccountUnread))
         );
 
@@ -334,7 +334,7 @@ pub(crate) mod budget {
             101 + 606
         );
         assert_eq!(
-            status.floor_reserved_stroops(equal_observation).unwrap(),
+            status.floor_reserved_stroops(equal_observation, None).unwrap(),
             101 + 606
         );
 

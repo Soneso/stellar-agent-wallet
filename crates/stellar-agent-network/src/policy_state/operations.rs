@@ -7918,6 +7918,9 @@ impl<'a> OperationStatus<'a> {
     /// observation at or past both admissible floors, as
     /// [`super::refuse_uncovered_floor`] requires of a passing floor.
     ///
+    /// `verified` is the window a caller already read under its lock; without
+    /// one, this reads the file.
+    ///
     /// # Errors
     ///
     /// `account.unread` for a missing observation, a missing file or marker,
@@ -7927,12 +7930,19 @@ impl<'a> OperationStatus<'a> {
     pub(super) fn floor_reserved_stroops(
         &self,
         observation: Option<WindowObservation>,
+        verified: Option<WireFile>,
     ) -> Result<u64, WindowStoreError> {
         let unread = || WindowStoreError::PolicyDenied {
             reason: Box::new(stellar_agent_core::policy::DenyReason::AccountUnread),
         };
         let observation = observation.ok_or_else(unread)?;
-        let wire = self.read()?.ok_or_else(unread)?;
+        let wire = match verified {
+            Some(mut wire) => {
+                super::store::prune_lifecycle(&mut wire, now_ms()?);
+                wire
+            }
+            None => self.read()?.ok_or_else(unread)?,
+        };
         super::accounting::floor_reserved(&wire, &observation)
     }
 }

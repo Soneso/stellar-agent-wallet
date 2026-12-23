@@ -201,6 +201,12 @@ impl Fixture {
         [stellar_agent_network::Asset::parse(&format!("USDC:{OTHER}")).unwrap()]
     }
 
+    pub fn window_exists(&self) -> bool {
+        stellar_agent_network::policy_state::PersistedWindowStore::for_profile("floor-read")
+            .path()
+            .exists()
+    }
+
     pub async fn assert_source(&self, floor: &FloorSource) {
         assert_eq!(floor.balance_stroops().unwrap(), 40_000_000);
         assert_eq!(floor.reserves_stroops(5_000_000), 10_000_000);
