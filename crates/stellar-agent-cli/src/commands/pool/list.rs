@@ -30,7 +30,7 @@ pub(super) struct PoolListArgs {
     /// Profile name.
     ///
     /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
-    /// A mainnet profile must be named with this flag.
+    /// A profile with mainnet protections must be named with this flag.
     #[arg(long, value_name = "NAME")]
     pub(super) profile: Option<String>,
 

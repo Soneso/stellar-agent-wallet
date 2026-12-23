@@ -20,37 +20,16 @@ use serde_json::{Value, json};
 use stellar_agent_core::approval::subject::SubjectKind;
 use stellar_agent_core::approval::{IntentAsset, IntentPayload};
 use stellar_agent_network::policy_state::{
-    ApprovalState, ApprovalStatus, BusinessId, LookupOutcome, OperationState, OperationStatus,
-    SlotKind,
+    ApprovalState, ApprovalStatus, BusinessId, OperationState, OperationStatus, SlotKind,
 };
 
 use super::common::tests::mainnet::{
-    ClassicRun, Fixture, Tool, WallClockGuard, authorizations, fixture_entries, install_wall_clock,
-    view, wire,
+    ClassicRun, Fixture, Tool, authorizations, fixture_entries, view, wire,
 };
-
-/// The validated stored intent of the run's operation.
-fn stored_intent(run: &ClassicRun) -> stellar_agent_core::approval::ClassicIntent {
-    let server = &run.f.server;
-    let id = BusinessId::parse(run.args["business_id"].as_str().unwrap()).unwrap();
-    let Some(LookupOutcome::Resumable(handle)) = server
-        .operation_step(|recorder| {
-            recorder
-                .lookup(&id)
-                .map_err(stellar_agent_network::operation_entry::operation_refusal)
-        })
-        .unwrap()
-    else {
-        panic!("the run's operation is resumable")
-    };
-    stellar_agent_network::operation_entry::preparation_intent(
-        &handle,
-        server.security_profile(),
-        server.current_protected_policy().unwrap(),
-    )
-    .unwrap()
-    .expect("a canonical slot validates")
-}
+use super::common::tests::{
+    WallClockGuard, assert_approval_binds_intent, install_wall_clock, sent_deadline,
+    sent_transaction, stored_intent,
+};
 
 /// The lasting payload `tool`'s fixture arguments name.
 fn expected_payload(tool: Tool, f: &Fixture) -> IntentPayload {
@@ -1195,16 +1174,10 @@ async fn mcp_four_classics_prepare_canonical_records() {
             "{tool:?}"
         );
         let operation = view(&run);
-        assert_eq!(operation.slot_kind, SlotKind::Canonical, "{tool:?}");
-        let intent = stored_intent(&run);
+        let intent = stored_intent(&run.f.server, &run.args);
         assert_eq!(
             *intent.payload(),
             expected_payload(tool, &run.f),
-            "{tool:?}"
-        );
-        assert_eq!(
-            operation.intent_digest,
-            *intent.digest().as_bytes(),
             "{tool:?}"
         );
         let record =
@@ -1213,10 +1186,14 @@ async fn mcp_four_classics_prepare_canonical_records() {
                 .unwrap()
                 .expect("an approval requirement opens the record")
                 .record;
-        assert_eq!(record.subject_kind, SubjectKind::IntentDigest, "{tool:?}");
-        assert_eq!(record.subject, *intent.digest().as_bytes(), "{tool:?}");
-        assert_eq!(record.kind, intent.approved_kind(), "{tool:?}");
-        assert_eq!(record.nonce, run.entry.approval_nonce, "{tool:?}");
+        assert_approval_binds_intent(
+            &operation,
+            &intent,
+            &record,
+            tool.approved_kind(),
+            &run.entry.approval_nonce,
+            &format!("{tool:?}"),
+        );
 
         let mut retry = tool.prepare_args(&run.f);
         retry["business_id"] = run.args["business_id"].clone();
@@ -1252,15 +1229,6 @@ async fn mcp_four_classics_prepare_canonical_records() {
             .is_none(),
             "{tool:?}: Allow opens no approval record"
         );
-    }
-}
-
-/// The transaction of the signed envelope `xdr`.
-fn sent_transaction(xdr: &str) -> stellar_xdr::Transaction {
-    use stellar_xdr::{Limits, ReadXdr as _, TransactionEnvelope};
-    match TransactionEnvelope::from_xdr_base64(xdr, Limits::none()).unwrap() {
-        TransactionEnvelope::Tx(envelope) => envelope.tx,
-        _ => panic!("a classic envelope"),
     }
 }
 
@@ -1308,7 +1276,7 @@ async fn a_canonical_claim_commit_pays_the_prepared_fee() {
     let server = &run.f.server;
     let selected = sent_transaction(run.args["envelope_xdr"].as_str().unwrap()).fee;
     assert_ne!(selected, 200, "the preparation selects another fee");
-    let prepared = stored_intent(&run);
+    let prepared = stored_intent(&run.f.server, &run.args);
     let intent = stellar_agent_network::operation_entry::classic_intent(
         IntentBaseFacts::new(
             server.security_profile(),
@@ -1373,7 +1341,7 @@ fn seeded_creation(run: &ClassicRun, id: &BusinessId, bound: u32, starting_balan
     use stellar_agent_network::operation_entry::{IntentBaseFacts, Preparation};
     use stellar_agent_network::policy_state::{OperationKind, OperationTool};
     let server = &run.f.server;
-    let prepared = stored_intent(run);
+    let prepared = stored_intent(&run.f.server, &run.args);
     let intent = stellar_agent_network::operation_entry::classic_intent(
         IntentBaseFacts::new(
             server.security_profile(),
@@ -1590,7 +1558,7 @@ async fn a_late_canonical_commit_takes_a_fresh_sequence_and_deadline() {
             let prepared_end = bounds.max_time.0;
             let intent_operations = sent_transaction(
                 &stellar_agent_network::operation_entry::intent_envelope(
-                    &stored_intent(&run),
+                    &stored_intent(&run.f.server, &run.args),
                     run.f.server.context.network_passphrase(),
                     1,
                     100,
@@ -1961,14 +1929,6 @@ async fn a_commit_before_the_first_deadline_sends_nothing() {
             assert_eq!(view(&run).attempts, 1, "{context}");
             drop(clock);
         }
-    }
-}
-
-/// The deadline of the signed envelope `xdr`, in Unix seconds.
-fn sent_deadline(xdr: &str) -> u64 {
-    match sent_transaction(xdr).cond {
-        stellar_xdr::Preconditions::Time(bounds) => bounds.max_time.0,
-        _ => panic!("the sent envelope carries time bounds"),
     }
 }
 
@@ -2849,7 +2809,7 @@ async fn pay_destination_spellings_are_distinct_intents() {
         let destination = run.args["destination"].as_str().unwrap().to_owned();
         let operation = view(&run);
         assert_eq!(operation.slot_kind, SlotKind::Canonical, "{destination}");
-        let intent = stored_intent(&run);
+        let intent = stored_intent(&run.f.server, &run.args);
         let IntentPayload::Pay {
             destination: stored,
             ..
@@ -3609,7 +3569,7 @@ async fn canonical_commit_under_a_stale_policy_digest_reads_nothing() {
     use stellar_agent_network::policy_state::{IntentSlot, OpenRequest};
     for tool in Tool::ALL {
         let run = ClassicRun::new(tool).await;
-        let stored = stored_intent(&run);
+        let stored = stored_intent(&run.f.server, &run.args);
         let base = stored.base();
         let stale = ClassicIntent::new(
             IntentBase::new(

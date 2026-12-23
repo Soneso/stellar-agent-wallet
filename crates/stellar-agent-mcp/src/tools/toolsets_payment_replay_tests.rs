@@ -39,7 +39,7 @@ async fn consumed_preparation_binding_cases(cases: &[&'static str]) {
     use stellar_agent_network::policy_state::{BusinessId, OperationKind, OperationTool};
     let now = 1_800_000_000_500;
     let _network = stellar_agent_network::clock::set_now_ms_for_test(now);
-    let _wall = super::super::common::tests::mainnet::install_wall_clock(Arc::new(
+    let _wall = super::super::common::tests::install_wall_clock(Arc::new(
         stellar_agent_core::timefmt::MockClock::new(move || Ok(now)),
     ));
     let _policy =
@@ -178,7 +178,7 @@ async fn consumed_preparation_binding_cases(cases: &[&'static str]) {
                 _ => {}
             }
         }
-        let _wall = super::super::common::tests::mainnet::install_wall_clock(Arc::new(
+        let _wall = super::super::common::tests::install_wall_clock(Arc::new(
             stellar_agent_core::timefmt::MockClock::new(move || match case {
                 "expired" => Ok(expires),
                 "clock" => Err(

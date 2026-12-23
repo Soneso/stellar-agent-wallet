@@ -867,7 +867,7 @@ async fn message_consume_checks_identity_before_audit_and_cleanup() {
             };
             assert_eq!(warnings.len(), expected_warnings, "{case}: {warnings:?}");
             for (field, value) in [
-                ("message", "mainnet authorization refused"),
+                ("message", "protected authorization refused"),
                 ("path", "consume_message_sign"),
                 ("precondition", expected.label()),
             ] {
@@ -875,7 +875,7 @@ async fn message_consume_checks_identity_before_audit_and_cleanup() {
             }
             if case == "audit-lag-cleanup-fail" {
                 for (field, value) in [
-                    ("message", "mainnet authorization cleanup failed"),
+                    ("message", "protected authorization cleanup failed"),
                     ("path", "consume_message_sign"),
                     ("precondition", P::StoreUnavailable.label()),
                 ] {

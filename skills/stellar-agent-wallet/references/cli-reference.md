@@ -215,7 +215,7 @@ context has no admitted path, or the mainnet policy has no protections table.
 policy, enablement, or profile context, or one of them changed since the start.
 The message names the prerequisite. Resolver refusal uses
 `network.protected_authorization_refused`. Its core message is
-`the mainnet write was refused before submission; nothing was sent`.
+`the protected write was refused before submission; nothing was sent`.
 
 `network.protected_keyring_backend_unsupported` means
 `STELLAR_AGENT_KEYRING_BACKEND` is set to any value. `profile enable-mainnet`
@@ -1164,7 +1164,7 @@ On protected V1 profiles, `profile init` writes an actual-chain draft from a spe
 `--check` adds `spending_summary` for the installed signed policy, marked
 `verified` when the verified load passed and `unavailable` otherwise.
 A v1 policy refuses with `profile.enable_protections_precondition` and
-`sign a v2 policy before enabling mainnet`; an unsigned policy refuses with
+`sign a v2 policy before enabling the protections`; an unsigned policy refuses with
 `policy.policy_file_parse_failed`. Neither writes a nonce, pin, or audit row.
 An existing pin stays in place, including during nonce rotation.
 The ceremony records `mainnet_enablement_minted` through the

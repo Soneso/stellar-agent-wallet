@@ -1,6 +1,6 @@
 ---
 name: stellar-agent-wallet
-description: Operate the Stellar Agent Wallet through MCP tools for agent payments, account creation, trustlines, and claims with two-phase operator approval. Use the CLI for reads, setup, and operator ceremonies; CLI signing exceptions have separate policy and on-chain checks. Use when an agent needs Stellar account state, XLM or asset payments, smart-account governance, DeFi, SEP, x402, or sponsored MPP charges. Covers signed policy limits, shell access and approval authority, chain_id, the JSON result envelope, and configured mainnet authorization. The audit log records submissions, signed authorizations, approvals, and explicit key-management and lifecycle events. Standard testnet approval is available through the operator's CLI, local inbox, or remote approver; mainnet consent requires an owner-pinned passkey through the local browser or signed-origin HTTPS listener.
+description: Operate the Stellar Agent Wallet through MCP tools for agent payments, account creation, trustlines, and claims with two-phase operator approval. Use the CLI for reads, setup, and operator ceremonies; CLI signing exceptions have separate policy and on-chain checks. Use when an agent needs Stellar account state, XLM or asset payments, smart-account governance, DeFi, SEP, x402, or sponsored MPP charges. Covers signed policy limits, shell access and approval authority, chain_id, the JSON result envelope, and checked authorization. The audit log records submissions, signed authorizations, approvals, and explicit key-management and lifecycle events. Standard testnet approval is available through the operator's CLI, local inbox, or remote approver; consent with mainnet protections requires an owner-pinned passkey through the local browser or signed-origin HTTPS listener.
 license: Apache-2.0
 compatibility: Requires the stellar-agent executable, which also runs the stellar-agent-mcp server (v0.2.0-alpha.2 public alpha; install from crates.io with a pinned version, for example cargo binstall --locked --disable-strategies quick-install,compile stellar-agent-cli@0.2.0-alpha.2, or build from source). Targets Stellar testnet (default) and mainnet.
 metadata:
@@ -46,7 +46,7 @@ authority under the agent key's on-chain rules. Other CLI signing paths have
 separate checks; see
 [CLI signing coverage](references/cli-reference.md#signing-and-approval-coverage).
 Owner key re-enrollment needs no previous seed while the installation holds no
-policy pin or mainnet enablement nonce. Replacing an owner protected by these
+policy pin or enablement nonce. Replacing an owner protected by these
 continuity records requires a rotation statement signed by the pinned owner.
 The profile's `policy_owner_key_id` field is unsigned. The profile's
 `[policy] engine` must match the engine the owner-signed policy selects.

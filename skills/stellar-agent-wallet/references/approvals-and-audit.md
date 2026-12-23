@@ -1011,9 +1011,9 @@ and shared cleanup can commit legitimate expiry maintenance. Failed cleanup
 keeps the primary refusal and an open record's original expiry. Message consumption
 also refuses an approval revoked after minting under the store lock.
 Each reported primary authorization refusal emits one warn-level
-`mainnet authorization refused` entry with `path` and `precondition`. The MCP
+`protected authorization refused` entry with `path` and `precondition`. The MCP
 identity mapper does not log that refusal again. A failed cleanup after a
-refused Message consumption emits `mainnet authorization cleanup failed`. It is
+refused Message consumption emits `protected authorization cleanup failed`. It is
 separate from the primary refusal.
 
 On a protected profile, the tool consumes any pending approval after it consumes the release authorization.

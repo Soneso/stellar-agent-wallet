@@ -68,8 +68,9 @@ Before a protected commit or settlement, it checks the policy and enablement aga
 Changing the stored RPC or oracle host makes that check fail with
 `network.protected_write_refused`.
 Without the required startup evidence, the server skips protected settlement.
-For a wallet-owned mainnet transaction, status returns the verified result
-or `UNKNOWN`. Only an unrecorded hash uses the primary endpoint directly.
+A wallet-owned mainnet or protected testnet transaction stays `UNKNOWN` without a
+checked decision. An ordinary testnet transaction, recorded or not, and an
+unrecorded hash use the primary status answer.
 
 After `profile enable-mainnet` or `profile sign-policy`, restart the MCP server.
 Freshness compares current policy and enablement facts without advancing the pin.
@@ -124,14 +125,14 @@ sealed authority independently. Durable consumption precedes sending.
 Checked Mainnet and protected-Testnet library submission share one workflow.
 In library submission on either chain, a primary failure counts only when the oracle at the signed oracle host confirms it; every negative outcome retains exposure.
 Classic MCP authorization refusal renders
-`the mainnet write was refused before submission; nothing was sent`.
+`the protected write was refused before submission; nothing was sent`.
 Classic MCP uses this message at both signing and submission boundaries.
 A signer may run before its result is rejected. An envelope may already carry
 a signature.
 
 Report authorization refusal to the operator. Fresh preparation and fresh
 approval are required for a retry; do not switch networks. The operator reads
-`path` and `precondition` in the warn-level `mainnet authorization refused` log.
+`path` and `precondition` in the warn-level `protected authorization refused` log.
 A submission timeout has an unknown outcome and requires transaction reconciliation.
 
 ## stellar_balances

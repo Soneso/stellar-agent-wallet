@@ -7,7 +7,7 @@
 //! [`PendingOperatorEnrollment::confirm`] compares it, once, with the code of
 //! the staged credential; only the [`ConfirmedOperatorEnrollment`] it returns
 //! can persist an operator credential (a [`RemoteOperatorEnrollment`]
-//! ceremony) or export a mainnet approval credential (a
+//! ceremony) or export an approval credential (a
 //! [`PresenceApprovalEnrollment`] ceremony). The ceremony's
 //! [`EnrollmentKind`] is part of the type, so each confirmed enrollment
 //! offers only the step of its own purpose.
@@ -20,7 +20,7 @@
 //! shown as four groups of four separated by `-`. The domain is
 //! `stellar-agent-operator-enrollment-confirmation:v1` for an operator
 //! credential and `stellar-agent-mainnet-approval-enrollment-confirmation:v1`
-//! for a mainnet approval credential, so a code of one purpose never
+//! for an approval credential, so a code of one purpose never
 //! confirms the other. The page computes it from the credential its own
 //! ceremony created, so a code typed at the terminal matches only when the
 //! staged credential is that one. [`ConfirmationCode`] computes and compares
@@ -47,7 +47,7 @@ use super::registration::{CHALLENGE_BYTES, REGISTRATION_RP_ID, VerifiedOperatorR
 /// Domain separator of an operator credential's confirmation code.
 pub(super) const OPERATOR_CODE_DOMAIN: &[u8] = b"stellar-agent-operator-enrollment-confirmation:v1";
 
-/// Domain separator of a mainnet approval credential's confirmation code.
+/// Domain separator of an approval credential's confirmation code.
 pub(super) const PRESENCE_APPROVAL_CODE_DOMAIN: &[u8] =
     b"stellar-agent-mainnet-approval-enrollment-confirmation:v1";
 
@@ -251,7 +251,7 @@ impl<K: EnrollmentKind> std::fmt::Debug for PendingOperatorEnrollment<K> {
 /// }
 /// ```
 ///
-/// A mainnet approval ceremony's confirmation offers no `persist`:
+/// An approval credential ceremony's confirmation offers no `persist`:
 ///
 /// ```compile_fail
 /// use stellar_agent_approval_ui::operator_enroll::{
@@ -272,8 +272,8 @@ pub struct ConfirmedOperatorEnrollment<K: EnrollmentKind> {
 }
 
 impl ConfirmedOperatorEnrollment<PresenceApprovalEnrollment> {
-    /// The mainnet approval credential of the ceremony, for the owner to add
-    /// to `mainnet.approval_credentials` and sign. Nothing is written.
+    /// The approval credential of the ceremony, for the owner to add to the
+    /// policy's `approval_credentials` and sign. Nothing is written.
     ///
     /// # Errors
     ///
@@ -347,8 +347,8 @@ pub enum OperatorEnrollmentConfirmationError {
 /// refused.
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresenceCredentialExportError {
-    /// The verified registration has no mainnet policy form.
-    #[error("The enrolled credential is not a valid mainnet approval credential.")]
+    /// The verified registration has no policy form.
+    #[error("The enrolled credential is not a valid approval credential.")]
     CredentialInvalid,
 }
 
@@ -414,8 +414,8 @@ mod tests {
         );
     }
 
-    /// The mainnet approval vectors the browser test in
-    /// `app_shared.test.mjs` shares: the same inputs under the mainnet
+    /// The approval credential vectors the browser test in
+    /// `app_shared.test.mjs` shares: the same inputs under the approval
     /// domain give other codes than the operator domain.
     #[test]
     fn presence_confirmation_code_vectors_match_browser() {
@@ -536,7 +536,7 @@ mod tests {
     }
 
     /// A code of one purpose never confirms a ceremony of the other; a
-    /// confirmed mainnet approval credential is exported and the store stays
+    /// confirmed approval credential is exported and the store stays
     /// empty. Only an operator ceremony's confirmation offers `persist`, and
     /// only an approval ceremony's offers the export.
     #[test]

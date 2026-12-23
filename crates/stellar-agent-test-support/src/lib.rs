@@ -13,7 +13,9 @@
 //! - `xdr_fixtures`, [`testnet_strkeys`], `verifier_registry`,
 //!   `echo_id_responder` — Stellar XDR / strkey fixtures and HTTP/contract
 //!   test doubles for consumer crates' tests.
-//! - `rpc_request_count` counts a mock server's requests for one RPC method.
+//! - `rpc_request_count` counts a mock server's requests for one RPC method,
+//!   `rpc_requests` returns all of them, and `sent_envelopes` the envelopes
+//!   among them.
 //! - `second_loopback_host` names a loopback mock server under a second
 //!   host, reached through a forwarder on both loopback families, for the
 //!   secondary endpoint of a smart-account signing path.
@@ -103,7 +105,9 @@ pub use connection_counter::ConnectionCounter;
 #[cfg(feature = "test-helpers")]
 pub use echo_id_responder::SubmissionEchoResponder;
 #[cfg(feature = "wiremock-helpers")]
-pub use echo_id_responder::{EchoIdResponder, KeyedLedgerEntriesResponder, rpc_request_count};
+pub use echo_id_responder::{
+    EchoIdResponder, KeyedLedgerEntriesResponder, rpc_request_count, rpc_requests, sent_envelopes,
+};
 pub use env_guard::{ProfileEnvVarGuard, StellarAgentHomeGuard};
 pub use log_capture::{
     CaptureWriter, RAW_TRANSPORT_LOG_TARGET, RedactionStrictSubscriber, WarningCapture,

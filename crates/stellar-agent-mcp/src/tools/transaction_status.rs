@@ -119,9 +119,11 @@ impl WalletServer {
         name = "stellar_transaction_status",
         description = "Reconcile one submitted transaction against the chain and update the \
                        wallet's record of it. Pass the tx_hash from a submission.tx_timeout \
-                       response. Every wallet-owned mainnet transaction stays UNKNOWN without \
-                       a checked decision, including without enablement or an operation record. \
-                       Only a genuinely unrecorded hash uses the primary status answer. Claims \
+                       response. Every wallet-owned mainnet or protected testnet transaction \
+                       stays UNKNOWN without a checked decision, including without \
+                       enablement or an operation record. \
+                       An ordinary testnet transaction, recorded or not, and an unrecorded hash \
+                       use the primary status answer. Claims \
                        without a receipt and cleared exposures use the same checked recovery; \
                        operator clear never proves sequence release or permits business-ID retry. \
                        Endpoint success, failure, and absence are reports. Possible \

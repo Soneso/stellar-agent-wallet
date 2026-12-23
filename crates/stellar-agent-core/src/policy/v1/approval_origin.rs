@@ -42,8 +42,8 @@ pub const REQUIREMENT_PIN_WITHOUT_ORIGIN: &str = "approval.cert_pin_without_orig
 pub const REQUIREMENT_ORIGIN_WITHOUT_PIN: &str = "approval.origin_without_cert_pin";
 
 /// The parse details, fixed so an error never reflects policy content.
-const DETAIL_ORIGIN: &str = "mainnet.approval_origin must be a canonical HTTPS DNS origin";
-const DETAIL_PIN: &str = "mainnet.approval_cert_spki_sha256 must be 64 lowercase hex characters";
+const DETAIL_ORIGIN: &str = "approval_origin must be a canonical HTTPS DNS origin";
+const DETAIL_PIN: &str = "approval_cert_spki_sha256 must be 64 lowercase hex characters";
 
 /// A canonical HTTPS approval origin whose RP ID is its entire DNS host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,8 +183,8 @@ pub fn validate_bootstrap(
     super::schema::reject_unknown_keys(
         table,
         super::schema::PROTECTIONS_KEYS,
-        Some("mainnet"),
-        "the mainnet table",
+        None,
+        "the table of the mainnet protections",
     )?;
     let (origin, pin) = parse_fields(table)?;
     validate_pair(origin.is_some(), pin.is_some())?;

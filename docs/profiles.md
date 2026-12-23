@@ -568,7 +568,7 @@ actual keys (see [Migration and key rotation](#migration-and-key-rotation)).
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| `oracle_provider_url` | URL | for mainnet enablement and mainnet writes | unset | Oracle witness endpoint, with its `providers.oracle` record. Mainnet reads run without it; see below. |
+| `oracle_provider_url` | URL | for enablement and protected writes | unset | Oracle witness endpoint, with its `providers.oracle` record. Mainnet reads run without it; see below. |
 | `mcp_disabled` | bool | no | `false` | When `true`, the `stellar-agent-mcp` server refuses to start with error `mcp.disabled_per_profile`. |
 | `audit_log_path` | string (path) | no | OS-conventional | Path to the per-profile audit log. |
 | `secondary_rpc_url` | string (URL) | no | unset | Secondary endpoint for cross-RPC checks. Every signing `smart-account` verb on testnet, `rules create`, `rules delete`, `rules set-name`, and `multicall` included, requires an effective secondary on a host other than the primary's. It comes from this field or `--secondary-rpc-url`; without one the verb refuses with `smart_account.ledger_witness_unavailable` before the signer loads. `profile init` writes none. Follows the endpoint rule in [Loader source order](#loader-source-order). Mainnet and protected testnet profiles refuse overlays of this field; protected profiles read it from the file only and require `providers.secondary`, its independence assertion, a host distinct from the primary, and a `[providers.primary]` record. Debug output is redacted. `providers.secondary` can name a keyring credential; the smart-account and DeFi commands that read this endpoint send none. |
@@ -603,12 +603,12 @@ and every status target that has a transaction hash with
 optional, and a required witness without one warns.
 
 On mainnet the owner-signed policy binds the oracle host. `profile
-enable-mainnet` stages the host of `oracle_provider_url` as
-`[mainnet].oracle_host`, and enablement refuses a stored or merged
-`oracle_provider_url` on another host. A mainnet signature accepts a witness
-only from the signed `oracle_host`, never from the host the profile names
-alone. Of the witness inputs, the owner signs the oracle host and the
-`[mainnet.cross_check_thresholds]`. For an asset the signed table names, a
+enable-mainnet` stages the host of `oracle_provider_url` as `oracle_host` in the
+`[protections]` or legacy `[mainnet]` table, and enablement refuses a stored or
+merged `oracle_provider_url` on another host. A mainnet signature accepts a
+witness only from the signed `oracle_host`, never from the host the profile
+names alone. Of the witness inputs, the owner signs the oracle host and the
+`[protections.cross_check_thresholds]`. For an asset the signed table names, a
 profile threshold can only lower the amount that requires a witness. For an
 asset the signed table does not name, XLM and its SAC use at most 1000 XLM, and
 every other asset has no threshold and refuses. The scheme, path, and credentials of
@@ -1220,8 +1220,8 @@ refuse with `sign_policy.policy_body_invalid`.
 
 The first enablement requires a signed v2 policy and pins its sequence, digest,
 and owner before storing the nonce. A v1 or unsigned policy is refused and
-nothing is written. Prepare this policy without `[mainnet]`, sign it, run
-`bind-signer` with the owner's seed, run `enable-mainnet`, then complete and
+nothing is written. Prepare this policy without `[protections]` or `[mainnet]`,
+sign it, run `bind-signer` with the owner's seed, run `enable-mainnet`, then complete and
 sign the bound policy. The completed policy
 lists at least one [approval credential](#approval-credentials).
 An installation with a stored enablement nonce refuses an absent pin with
@@ -1243,9 +1243,12 @@ requirement holds in either build for every policy with a `[protections]` or
 Version 2 policies accept this signed table under the name `[protections]` or
 under the name `[mainnet]`. Both names select the same signed table and produce
 identical canonical bytes, so one owner signature verifies either spelling of
-the same content. A file containing both tables refuses. Diagnostics and tools
-name the table `[mainnet]`. The policy file's `[protections]` table is distinct
-from the profile file's top-level `protections` key.
+the same content. A file containing both tables refuses. A refusal names a
+known key of this table without the table, and for an unknown key it lists the
+accepted ones. `profile enable-mainnet` adds the table as `[mainnet]` when the
+file has neither. The policy file's
+`[protections]` table is distinct from the profile file's top-level
+`protections` key.
 
 The profile file and policy file are separate documents. This policy example
 contains complete payment rules for CLI and MCP. Replace the destination with
@@ -1259,7 +1262,7 @@ version = 2
 scope = "profile:operator"
 sequence = 1
 
-[mainnet]
+[protections]
 endpoint_host = "rpc.example.invalid"
 oracle_host = "oracle.example.invalid"
 profile = "operator"
@@ -1269,7 +1272,7 @@ authorization_ttl_seconds = 60
 approval_credentials = [
     { credential_id_b64url = "WlpaWlpaWlpaWlpaWlpaWg", public_key_sec1_b64url = "BEYtuhrk_BqWi02s8gzdbb4frjSqlxUUpj00BcPRz9ODtYu7CMEzg0KMWFPHHEyFHhNLBWgh5Gj-Cpd6v0MT3eE" },
 ]
-[mainnet.cross_check_thresholds]
+[protections.cross_check_thresholds]
 native = "10000000000"
 "USD:GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF" = "100"
 
@@ -1308,17 +1311,17 @@ reason = "review"
 | Root `contract_transfer_max_fee_stroops` | Optional signed total transaction fee cap in policy versions 1 and 2, from 0 through 4294967295. Zero permits no positive fee. It is not required for G/M payments. The SEP-43 transaction tools apply it to the full fee of a transaction with a resource fee. Standard testnet uses 1,000,000 stroops when it is absent. Protected profiles require owner-verified signed consent. |
 | Sequence allocation | Signing assigns `max(pin, body) + 1` and advances an existing pin to the signed body under the policy-state lock. Without a pin, the first CLI value verb or MCP server start on the body establishes it; `profile enable-mainnet --check` does not. |
 | Pin comparison | A pin refuses v1 or a lower sequence. Equal sequence with another digest or owner is a fork. |
-| `[mainnet].chain` | Optional on mainnet, where an absent key or `"stellar:mainnet"` passes and any other value refuses with `policy.protections_chain_mismatch`. Protected testnet refuses an absent protections table or an absent `chain` key. A supplied `chain` must match the actual profile chain. Mainnet permits an absent table chain. Part of the signed canonical bytes when present. |
-| `[mainnet].profile` | Dedicated profile name. |
-| `[mainnet].endpoint_host` | Ceremony-normalized endpoint host. This policy field remains named `endpoint_host`. |
-| `[mainnet].oracle_host` | Required. Ceremony-normalized host of `oracle_provider_url`: lowercase, with a nondefault port. The only host whose cross-check witness a mainnet signature accepts. |
-| `[mainnet].installation_nonce_sha256` | Installation nonce digest as 64 lowercase hexadecimal characters. |
-| `[mainnet].classic_max_fee_per_op_stroops` | Required signed `u32` classic per-operation cap. |
-| `[mainnet].authorization_ttl_seconds` | Optional lifetime from 1 through 120 seconds, distinct from approval lifetime. |
-| `[mainnet].approval_credentials` | Required. 1 to 16 inline tables with exactly `credential_id_b64url` and `public_key_sec1_b64url`, placed in `[mainnet]` before any `[mainnet.*]` subtable. Both values are canonical unpadded base64url: an ID of 16 to 64 bytes and a 65-byte uncompressed SEC1 P-256 point. IDs are unique. The example entry is a placeholder; use the entry `approve credential enroll` prints. |
-| `[mainnet].approval_origin` | Optional canonical `https://<host>[:<port>]` origin. The RP ID is the entire host, excluding the port. |
-| `[mainnet].approval_cert_spki_sha256` | Optional SHA-256 of the served leaf certificate SPKI DER, encoded as 64 lowercase hexadecimal characters. |
-| `[mainnet.cross_check_thresholds]` | Optional signed thresholds, each a positive TOML integer or a positive decimal string within the i128 range, such as `native = "10000000000"`. On mainnet an asset other than XLM and its SAC without an entry here has no threshold and refuses, and XLM without one uses at most 1000 XLM; profile thresholds only lower these values. |
+| `[protections].chain` | Optional on mainnet, where an absent key or `"stellar:mainnet"` passes and any other value refuses with `policy.protections_chain_mismatch`. Protected testnet refuses an absent protections table or an absent `chain` key. A supplied `chain` must match the actual profile chain. Mainnet permits an absent table chain. Part of the signed canonical bytes when present. |
+| `[protections].profile` | Dedicated profile name. |
+| `[protections].endpoint_host` | Ceremony-normalized endpoint host. This policy field remains named `endpoint_host`. |
+| `[protections].oracle_host` | Required. Ceremony-normalized host of `oracle_provider_url`: lowercase, with a nondefault port. The only host whose cross-check witness a mainnet signature accepts. |
+| `[protections].installation_nonce_sha256` | Installation nonce digest as 64 lowercase hexadecimal characters. |
+| `[protections].classic_max_fee_per_op_stroops` | Required signed `u32` classic per-operation cap. |
+| `[protections].authorization_ttl_seconds` | Optional lifetime from 1 through 120 seconds, distinct from approval lifetime. |
+| `[protections].approval_credentials`, or legacy `[mainnet].approval_credentials` | Required. 1 to 16 inline tables with exactly `credential_id_b64url` and `public_key_sec1_b64url`, placed in that table before any of its subtables. Both values are canonical unpadded base64url: an ID of 16 to 64 bytes and a 65-byte uncompressed SEC1 P-256 point. IDs are unique. The example entry is a placeholder; use the entry `approve credential enroll` prints. |
+| `[protections].approval_origin` | Optional canonical `https://<host>[:<port>]` origin. The RP ID is the entire host, excluding the port. |
+| `[protections].approval_cert_spki_sha256` | Optional SHA-256 of the served leaf certificate SPKI DER, encoded as 64 lowercase hexadecimal characters. |
+| `[protections.cross_check_thresholds]` | Optional signed thresholds, each a positive TOML integer or a positive decimal string within the i128 range, such as `native = "10000000000"`. On mainnet an asset other than XLM and its SAC without an entry here has no threshold and refuses, and XLM without one uses at most 1000 XLM; profile thresholds only lower these values. |
 | Signature coverage | V2 signs sequence and the `[protections]` or `[mainnet]` table, canonicalized under `[mainnet]` with `chain` first when present. Match and criterion keys are sorted canonically. Approval credentials are signed sorted by raw credential ID, so reordering entries or their keys keeps the signed bytes. |
 
 #### Generated policy body

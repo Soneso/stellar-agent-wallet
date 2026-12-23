@@ -1,4 +1,4 @@
-//! The `mainnet.approval_credentials` array of a signed mainnet policy.
+//! The `approval_credentials` array of a signed policy's protections table.
 //!
 //! ```toml
 //! approval_credentials = [
@@ -29,16 +29,15 @@ const APPROVAL_CREDENTIAL_KEYS: &[&str] = &["credential_id_b64url", "public_key_
 const REQUIREMENT: &str = "approval_credentials";
 
 /// The parse details, fixed so an error never reflects policy content.
-const DETAIL_SHAPE: &str = "mainnet.approval_credentials must be an array of 1 to 16 inline tables";
-const DETAIL_UNKNOWN_FIELD: &str = "mainnet.approval_credentials contains an unknown field";
-const DETAIL_DUPLICATE_ID: &str = "mainnet.approval_credentials contains a duplicate credential id";
-const DETAIL_INVALID_ID: &str = "mainnet.approval_credentials contains an invalid credential id";
-const DETAIL_INVALID_KEY: &str =
-    "mainnet.approval_credentials contains an invalid P-256 public key";
+const DETAIL_SHAPE: &str = "approval_credentials must be an array of 1 to 16 inline tables";
+const DETAIL_UNKNOWN_FIELD: &str = "approval_credentials contains an unknown field";
+const DETAIL_DUPLICATE_ID: &str = "approval_credentials contains a duplicate credential id";
+const DETAIL_INVALID_ID: &str = "approval_credentials contains an invalid credential id";
+const DETAIL_INVALID_KEY: &str = "approval_credentials contains an invalid P-256 public key";
 
 /// The minimum report's detail for an absent or empty array.
 pub(super) const DETAIL_MISSING: &str =
-    "mainnet.approval_credentials must contain at least one approval credential";
+    "approval_credentials must contain at least one approval credential";
 
 fn parse_error(detail: &str) -> PolicyError {
     PolicyError::PolicyFileParseFailed {
@@ -91,7 +90,7 @@ pub(super) fn reject_unknown_fields(item: Option<&Item>) -> Result<(), PolicyErr
     Ok(())
 }
 
-/// Parses `mainnet.approval_credentials` into credentials sorted by their
+/// Parses `approval_credentials` into credentials sorted by their
 /// raw IDs.
 ///
 /// # Errors

@@ -90,7 +90,7 @@
 //! → session-cookie exchange described above, mirroring
 //! [`crate::start_serve`]'s auth boundary.
 //!
-//! # Mainnet approval credentials
+//! # Approval credentials
 //!
 //! [`start_presence_approval_enroll`] runs the same ceremony for an approval
 //! credential of the owner-signed policy
@@ -102,7 +102,7 @@
 //! reads nor writes any credential store: the confirmed credential is only
 //! exported, through
 //! [`ConfirmedOperatorEnrollment::into_presence_policy_credential`], for the
-//! owner to add to `mainnet.approval_credentials` and sign. Enrollment alone
+//! owner to add to the policy's `approval_credentials` and sign. Enrollment alone
 //! grants no approval authority.
 //!
 //! # What registration verification claims
@@ -180,7 +180,7 @@ pub enum EnrollmentPurpose {
     /// An operator credential of the remote-approval surface, persisted to
     /// the profile's operator credential store.
     RemoteOperator,
-    /// An approval credential of the owner-signed mainnet policy, exported
+    /// An approval credential of the owner-signed policy, exported
     /// for the owner and never persisted by the ceremony.
     PresenceApproval,
 }
@@ -558,7 +558,7 @@ fn expected_origin(local_addr: SocketAddr) -> String {
 // Signed-origin ceremony
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The mainnet approval ceremony for one signed HTTPS origin, without a
+/// The approval credential ceremony for one signed HTTPS origin, without a
 /// socket.
 ///
 /// Returns the ceremony's router and its handle. The router carries tracing,

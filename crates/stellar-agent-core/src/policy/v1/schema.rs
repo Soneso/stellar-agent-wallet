@@ -206,11 +206,11 @@ fn criterion_keys(kind: &str) -> Option<&'static [&'static str]> {
 /// loader's location form and the keys that container accepts, for example
 /// `rule[0].match: unknown key; match accepts tool, chain`. The other
 /// locations are `rule[1]`, `rule[2].criteria[0]`,
-/// `rule[2].criteria[0].unlisted`, `rule[2].criteria[0].bindings[1]`, `mainnet`,
-/// `mainnet.cross_check_thresholds`, `signature`, `owner_rotation`, and no
-/// location for a top-level key. Unknown keys in `approval_credentials`
-/// entries report the fixed detail
-/// `mainnet.approval_credentials contains an unknown field`. The rejected key
+/// `rule[2].criteria[0].unlisted`, `rule[2].criteria[0].bindings[1]`,
+/// `cross_check_thresholds`, `signature`, `owner_rotation`, and no location
+/// for a top-level key or a key of the protections table. Unknown keys in
+/// `approval_credentials` entries report the fixed detail
+/// `approval_credentials contains an unknown field`. The rejected key
 /// is never part of the detail.
 ///
 /// [`crate::policy::v1::loader::load_signed_policy`] runs this check before it
@@ -268,8 +268,8 @@ pub fn validate_policy_keys(doc: &DocumentMut) -> Result<(), PolicyError> {
         reject_unknown_keys(
             mainnet,
             PROTECTIONS_KEYS,
-            Some("mainnet"),
-            "the mainnet table",
+            None,
+            "the table of the mainnet protections",
         )?;
         super::approval_credentials::reject_unknown_fields(mainnet.get("approval_credentials"))?;
         if let Some(thresholds) = mainnet
@@ -281,7 +281,7 @@ pub fn validate_policy_keys(doc: &DocumentMut) -> Result<(), PolicyError> {
                     && crate::asset_id::CanonicalAsset::parse_threshold_key(key).is_err()
                 {
                     return Err(PolicyError::PolicyFileParseFailed {
-                        detail: "mainnet.cross_check_thresholds: unknown key; the thresholds \
+                        detail: "cross_check_thresholds: unknown key; the thresholds \
                                  table accepts native and asset identities"
                             .to_owned(),
                     });
@@ -568,7 +568,7 @@ decision = "allow"
         )
         .unwrap();
         let expected_table_detail = format!(
-            "mainnet: unknown key; the mainnet table accepts {}",
+            "unknown key; the table of the mainnet protections accepts {}",
             PROTECTIONS_KEYS.join(", ")
         );
         let err = validate_policy_keys(&unknown_in_table).unwrap_err();

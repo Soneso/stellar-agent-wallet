@@ -440,8 +440,9 @@ Before a protected commit or settlement, it checks the policy and enablement aga
 Changing the stored RPC or oracle host makes that check fail with
 `network.protected_write_refused`.
 Without the required startup evidence, the server skips protected settlement.
-For a wallet-owned mainnet transaction, status returns the verified result
-or `UNKNOWN`. Only an unrecorded hash uses the primary endpoint directly.
+A wallet-owned mainnet or protected testnet transaction stays `UNKNOWN` without a
+checked decision. An ordinary testnet transaction, recorded or not, and an
+unrecorded hash use the primary status answer.
 
 After `profile enable-mainnet` or `profile sign-policy`, restart the MCP server.
 Startup refuses a protected policy whose `[protections]` or `[mainnet]` table lists no approval
@@ -527,14 +528,14 @@ Ordinary submission refuses the declared mainnet passphrase or known mainnet
 host before RPC. Authorized entry points check sealed authority independently.
 Durable consumption precedes sending.
 Classic MCP authorization refusal renders
-`the mainnet write was refused before submission; nothing was sent`.
+`the protected write was refused before submission; nothing was sent`.
 Classic MCP uses this message at both signing and submission boundaries.
 A signer may run before its result is rejected. An envelope may already carry
 a signature.
 
 Report authorization refusal to the operator. Fresh preparation and fresh
 approval are required for a retry; do not switch networks. The operator reads
-`path` and `precondition` in the warn-level `mainnet authorization refused` log.
+`path` and `precondition` in the warn-level `protected authorization refused` log.
 A submission timeout has an unknown outcome and requires transaction
 reconciliation.
 
@@ -680,7 +681,7 @@ requests, key access, or state writes.
 | `stellar_create_account_commit` | Re-check the envelope, verify the nonce, sign, submit. | Signs and submits. Two-phase; approval spine. |
 | `stellar_balances` | Fetch native XLM balance and optional trustline balances. | Read-only. |
 | `stellar_friendbot` | Fund a testnet account via Friendbot. | Mutating, testnet-only; gated. |
-| `stellar_transaction_status` | Check one submitted transaction against the chain. On standard testnet the server records a reported success for an ordinary transaction using its receipt or reservation. Returns `record` (with `release_code`, `settlement_evidence: "unavailable"` and an optional `settlement_decision_id`) and `reservation`. `record` is display data and authenticates no settlement. On a mainnet profile an authenticated classic attempt reports cached recovery evidence or `UNKNOWN` and sends no additional transaction lookup. Every wallet-owned mainnet transaction without a checked decision reports `UNKNOWN`, including orphan receipts and claims without receipts. On mainnet only an unrecorded hash uses the primary status lookup. Protected testnet settlement and paired recovery require a currently protected profile and fresh write evidence. The legacy reconciliation pass keeps unexpired mainnet reservations pending without a chain request. On mainnet it reconciles only with the startup mainnet write context, verified policy, enablement record, and explicit profiles directory. The operation also requires build support and successful halt and freshness checks. Without the startup prerequisites it uses checked stored evidence, or `UNKNOWN` for a wallet-owned mainnet subject; only an unrecorded hash uses the primary lookup. | Reads the chain, writes the wallet's record; moves no value and never sends. The way out of `submission.tx_timeout`. |
+| `stellar_transaction_status` | Check one submitted transaction against the chain. On standard testnet the server records a reported success for an ordinary transaction using its receipt or reservation. Returns `record` (with `release_code`, `settlement_evidence: "unavailable"` and an optional `settlement_decision_id`) and `reservation`. `record` is display data and authenticates no settlement. On a mainnet profile an authenticated classic attempt reports cached recovery evidence or `UNKNOWN` and sends no additional transaction lookup. Every wallet-owned mainnet or protected testnet transaction without a checked decision reports `UNKNOWN`, including orphan receipts and claims without receipts. On mainnet only an unrecorded hash uses the primary status lookup. Protected testnet settlement and paired recovery require a currently protected profile and fresh write evidence. The legacy reconciliation pass keeps unexpired mainnet reservations pending without a chain request. On mainnet it reconciles only with the startup mainnet write context, verified policy, enablement record, and explicit profiles directory. The operation also requires build support and successful halt and freshness checks. Without the startup prerequisites it uses checked stored evidence, or `UNKNOWN` for a wallet-owned mainnet subject; only an unrecorded hash uses the primary lookup. | Reads the chain, writes the wallet's record; moves no value and never sends. The way out of `submission.tx_timeout`. |
 
 `stellar_transaction_status` refuses with `submission.record_unavailable` when the spending-window file cannot be read.
 

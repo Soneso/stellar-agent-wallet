@@ -153,7 +153,7 @@ impl DispatchOutcome {
         }
     }
 
-    /// Lowers the governing lifetime of the carried mainnet decision to at
+    /// Lowers the governing lifetime of the carried protected decision to at
     /// most `ttl_ms`.
     fn bound_governing_ttl(&mut self, ttl_ms: u64) {
         let decision = match self {
@@ -253,7 +253,7 @@ impl GateEvaluation {
         }
     }
 
-    /// The gate evaluation of a mainnet decision; the effects move out of
+    /// The gate evaluation of a protected decision; the effects move out of
     /// the decision into the evaluation.
     fn protected(mut decision: ProtectedDecision) -> Self {
         Self {
@@ -264,7 +264,7 @@ impl GateEvaluation {
         }
     }
 
-    /// The gate evaluation of a mainnet denial.
+    /// The gate evaluation of a protected denial.
     fn denied(reason: DenyReason) -> Self {
         Self {
             decision: Decision::Deny(reason),
@@ -2940,7 +2940,7 @@ impl WalletServer {
     /// pass runs accounting expiry for each selected reservation before that
     /// reservation's endpoint reads.
     ///
-    /// On a mainnet profile the gate calls the pass only when
+    /// On a protected profile the gate calls the pass only when
     /// [`WalletServer::settlement_allowed`] holds, so its clients are the
     /// startup snapshot's, whose hosts the enablement binds.
     /// The recovery stage checks primary and oracle evidence for authenticated classic attempts through the committed recovery driver.
@@ -3639,7 +3639,7 @@ impl WalletServer {
     /// Shared gate core. `value` is `Some` for the value-carrying path
     /// ([`Self::dispatch_gate_with_value`]) and `None` for the args-derived path
     /// ([`Self::dispatch_gate`] / [`Self::dispatch_gate_with_views`]). `scope`
-    /// is the scope a mainnet evaluation covers.
+    /// is the scope a protected evaluation covers.
     ///
     /// The evaluation reads one instant, sampled through [`policy_now_ms`]
     /// right before it; a clock that cannot be read refuses with
@@ -4309,7 +4309,7 @@ pub(super) async fn protected_authority<'w>(
     };
     let Some(decision) = outcome.protected_decision() else {
         return Err(AuthorityRefusal::Internal(AuthorityError::Internal {
-            detail: "an admitted mainnet call carries no mainnet decision".to_owned(),
+            detail: "an admitted protected call carries no protected decision".to_owned(),
         }));
     };
     if proof.is_absent() {
@@ -4359,15 +4359,15 @@ pub(super) fn authority_refusal_result(
         }
         AuthorityRefusal::Gate(result) => result,
         AuthorityRefusal::Refusal(error) => {
-            tracing::debug!(error = ?error, "mainnet authority refused");
+            tracing::debug!(error = ?error, "protected authority refused");
             ledger_err_result(&WalletError::Internal(
                 stellar_agent_core::error::InternalError::UnexpectedState {
-                    detail: "unexpected mainnet evaluation refusal".to_owned(),
+                    detail: "unexpected protected evaluation refusal".to_owned(),
                 },
             ))
         }
         AuthorityRefusal::Internal(error) => {
-            tracing::debug!(error = %error, "mainnet authority refused");
+            tracing::debug!(error = %error, "protected authority refused");
             ledger_err_result(&WalletError::Internal(
                 stellar_agent_core::error::InternalError::UnexpectedState {
                     detail: error.to_string(),
@@ -4802,7 +4802,7 @@ pub(super) async fn verify_attestation_subject_gate(
     Ok(None)
 }
 
-/// Decides a complete mainnet proof of `nonce` for the call's admitted
+/// Decides a complete protected proof of `nonce` for the call's admitted
 /// `operation` and returns its witness.
 ///
 /// [`durable_proof_witness`] verifies the presented bytes against the
@@ -4906,7 +4906,7 @@ async fn protected_proof_gate(
 /// and binds it to the call's admitted `operation`. The approval inbox is not
 /// read.
 ///
-/// The decision time is the mainnet authorization clock the resolver and the
+/// The decision time is the protected authorization clock the resolver and the
 /// mint read, raised to the consent evidence floor when the record's kind
 /// enforces delivery. The record's operation
 /// must be `operation`; a consumed record of that operation still verifies
@@ -5022,7 +5022,7 @@ impl WalletServer {
     }
 
     /// The cross-check thresholds of the profile and the verified
-    /// mainnet policy.
+    /// protected policy.
     pub(super) fn protected_thresholds<'a>(
         &'a self,
         profile: &'a stellar_agent_core::profile::Profile,
@@ -6030,7 +6030,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// A mainnet clock that cannot be read refuses with the wallet's clock
+    /// An authorization clock that cannot be read refuses with the wallet's clock
     /// error, not a deadline label.
     #[test]
     #[serial_test::serial(keyring)]
@@ -6800,6 +6800,8 @@ pub(crate) mod tests {
             source: String,
             source_key: String,
             source_balance: Arc<AtomicI64>,
+            /// The sequence of the source account in the ledger.
+            pub(crate) source_sequence: Arc<AtomicI64>,
             static_entries: Arc<Vec<(String, String)>>,
             unhealthy_after_reads: Arc<AtomicBool>,
             ledger_reads: Arc<AtomicUsize>,
@@ -6812,6 +6814,7 @@ pub(crate) mod tests {
                     source: source.to_owned(),
                     source_key: account_ledger_key_xdr(source),
                     source_balance: Arc::new(AtomicI64::new(HEALTHY_BALANCE_STROOPS)),
+                    source_sequence: Arc::new(AtomicI64::new(ACCOUNT_SEQUENCE)),
                     static_entries: Arc::new(entries),
                     unhealthy_after_reads: Arc::default(),
                     ledger_reads: Arc::default(),
@@ -6897,7 +6900,7 @@ pub(crate) mod tests {
                                     &self.source,
                                     balance,
                                     0,
-                                    ACCOUNT_SEQUENCE,
+                                    self.source_sequence.load(Ordering::SeqCst),
                                 ),
                                 "lastModifiedLedgerSeq": 1999
                             }));
@@ -7539,7 +7542,7 @@ pub(crate) mod tests {
     /// A gate whose evaluation instant cannot be read refuses with
     /// `wallet.clock_error` on each dispatch path, although the same calls
     /// allow under a readable clock and no criterion reads time; an allowed
-    /// testnet outcome carries its instant and no mainnet decision.
+    /// testnet outcome carries its instant and no protected decision.
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
@@ -9561,7 +9564,7 @@ pub(crate) mod tests {
             assert!(is_err);
             assert_eq!(code, "internal.unexpected_state");
             assert!(
-                message.contains("unexpected mainnet evaluation refusal"),
+                message.contains("unexpected protected evaluation refusal"),
                 "unexpected message: {message}"
             );
         }
@@ -10857,6 +10860,148 @@ pub(crate) mod tests {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(blob)
     }
 
+    /// The validated stored intent of the operation the `business_id` of `args`
+    /// names on `server`.
+    pub(crate) fn stored_intent(
+        server: &WalletServer,
+        args: &Value,
+    ) -> stellar_agent_core::approval::ClassicIntent {
+        use stellar_agent_network::operation_entry::{operation_refusal, preparation_intent};
+        use stellar_agent_network::policy_state::{BusinessId, LookupOutcome};
+        let id = BusinessId::parse(args["business_id"].as_str().unwrap()).unwrap();
+        let Some(LookupOutcome::Resumable(handle)) = server
+            .operation_step(|recorder| recorder.lookup(&id).map_err(operation_refusal))
+            .unwrap()
+        else {
+            panic!("the operation is resumable")
+        };
+        preparation_intent(
+            &handle,
+            server.security_profile(),
+            server.current_protected_policy().unwrap(),
+        )
+        .unwrap()
+        .expect("a canonical slot validates")
+    }
+
+    /// `operation` is canonical, and `approval` binds the digest of its stored
+    /// `intent` under `kind` and `nonce`.
+    pub(crate) fn assert_approval_binds_intent(
+        operation: &stellar_agent_network::policy_state::OperationView,
+        intent: &stellar_agent_core::approval::ClassicIntent,
+        approval: &stellar_agent_network::policy_state::WireApproval,
+        kind: stellar_agent_core::approval::witness::ApprovedKind,
+        nonce: &str,
+        context: &str,
+    ) {
+        use stellar_agent_core::approval::subject::SubjectKind;
+        use stellar_agent_network::policy_state::SlotKind;
+        let digest = *intent.digest().as_bytes();
+        assert_eq!(operation.slot_kind, SlotKind::Canonical, "{context}");
+        assert_eq!(operation.intent_digest, digest, "{context}");
+        assert_eq!(
+            approval.subject_kind,
+            SubjectKind::IntentDigest,
+            "{context}"
+        );
+        assert_eq!(approval.subject, digest, "{context}");
+        assert_eq!(approval.kind, kind, "{context}");
+        assert_eq!(approval.nonce, nonce, "{context}");
+    }
+
+    /// The transaction of the signed envelope `xdr`.
+    pub(crate) fn sent_transaction(xdr: &str) -> stellar_xdr::Transaction {
+        use stellar_xdr::{Limits, ReadXdr as _, TransactionEnvelope};
+        match TransactionEnvelope::from_xdr_base64(xdr, Limits::none()).unwrap() {
+            TransactionEnvelope::Tx(envelope) => envelope.tx,
+            _ => panic!("a classic envelope"),
+        }
+    }
+
+    /// The deadline of the signed envelope `xdr`, in Unix seconds.
+    pub(crate) fn sent_deadline(xdr: &str) -> u64 {
+        match sent_transaction(xdr).cond {
+            stellar_xdr::Preconditions::Time(bounds) => bounds.max_time.0,
+            _ => panic!("the sent envelope carries time bounds"),
+        }
+    }
+
+    /// Shared wall-clock cell read by `mainnet::MainnetRpc` responders mounted on
+    /// the owning thread; `None` inside reads the host clock.
+    pub(crate) type WallClockSlot =
+        Arc<std::sync::Mutex<Option<Arc<dyn stellar_agent_core::timefmt::Clock>>>>;
+
+    thread_local! {
+        static FIXTURE_WALL_CLOCK: WallClockSlot = Arc::new(std::sync::Mutex::new(None));
+    }
+
+    /// Restores the thread-local wall clock and the wall clock of every
+    /// `MainnetRpc` responder mounted through `mount_rpc` from this thread on drop.
+    #[must_use = "the override lasts only while the guard lives"]
+    pub(crate) struct WallClockGuard {
+        _core: stellar_agent_core::timefmt::test_clock::Guard,
+        previous: Option<Arc<dyn stellar_agent_core::timefmt::Clock>>,
+    }
+
+    impl Drop for WallClockGuard {
+        fn drop(&mut self) {
+            FIXTURE_WALL_CLOCK.with(|slot| {
+                *slot.lock().unwrap() = self.previous.take();
+            });
+        }
+    }
+
+    /// Installs `clock` on this thread and on every `MainnetRpc` mounted through `mount_rpc`
+    /// from this thread, whether mounted before or after this call, until
+    /// the guard drops. Dropping the guard restores the previous clock on
+    /// this thread and on every still-mounted responder.
+    pub(crate) fn install_wall_clock(
+        clock: Arc<dyn stellar_agent_core::timefmt::Clock>,
+    ) -> WallClockGuard {
+        let previous =
+            FIXTURE_WALL_CLOCK.with(|slot| slot.lock().unwrap().replace(Arc::clone(&clock)));
+        let core = stellar_agent_core::timefmt::test_clock::install(clock);
+        WallClockGuard {
+            _core: core,
+            previous,
+        }
+    }
+
+    /// Holds the wall, authorization and policy clocks at one instant until
+    /// dropped. The wall clock also drives the RPC doubles the calling
+    /// thread mounted.
+    pub(crate) struct FrozenInstant {
+        wall_ms: Arc<std::sync::atomic::AtomicU64>,
+        _wall: WallClockGuard,
+        network: stellar_agent_network::clock::TestClockGuard,
+        policy: stellar_agent_core::policy::v1::criteria::state_store::QueryTimeGuard,
+    }
+
+    impl FrozenInstant {
+        pub(crate) fn at(now_ms: u64) -> Self {
+            let wall_ms = Arc::new(std::sync::atomic::AtomicU64::new(now_ms));
+            let read = Arc::clone(&wall_ms);
+            Self {
+                wall_ms,
+                _wall: install_wall_clock(Arc::new(stellar_agent_core::timefmt::MockClock::new(
+                    move || Ok(read.load(Ordering::SeqCst)),
+                ))),
+                network: stellar_agent_network::clock::set_now_ms_for_test(now_ms),
+                policy:
+                    stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(
+                        now_ms,
+                    ),
+            }
+        }
+
+        /// Moves every clock to `now_ms`.
+        pub(crate) fn set(&self, now_ms: u64) {
+            self.wall_ms.store(now_ms, Ordering::SeqCst);
+            self.network.set(now_ms);
+            self.policy.set(now_ms);
+        }
+    }
+
     #[cfg(feature = "mainnet-write")]
     pub(crate) mod mainnet {
         use super::*;
@@ -11324,7 +11469,7 @@ pub(crate) mod tests {
             /// On the protected chain the consent is the production one: a challenge
             /// issued under the current owner-signed policy, an assertion of
             /// the test-support fixture credential over it, the core verifier
-            /// and the mainnet attester, for the operator's binding. For
+            /// and the protected attester, for the operator's binding. For
             /// another profile the returned blob is the version 5 HMAC of
             /// the same record under that profile's binding, which no gate of
             /// this profile accepts. A foreign testnet binding records the standard
@@ -11811,7 +11956,7 @@ pub(crate) mod tests {
         async fn dispatch_carries_evaluation_ttls_and_exact_confirmation_scope() {
             /// Asserts that `outcome` of `tool` is `Allow` with 600,000 ms
             /// under an allowing rule, and otherwise the rule's approval
-            /// requirement of 300 seconds; both carry the mainnet decision.
+            /// requirement of 300 seconds; both carry the protected decision.
             fn assert_carried(tool: &str, require: bool, outcome: &DispatchOutcome) {
                 assert!(outcome.protected_decision().is_some(), "{tool}");
                 match outcome {
@@ -12092,7 +12237,7 @@ pub(crate) mod tests {
         }
 
         /// An `Allow` preparation paired with an `Allow` commit stays `Allow`
-        /// on mainnet, with its 600,000 ms and its mainnet decision.
+        /// on mainnet, with its 600,000 ms and its protected decision.
         #[tokio::test]
         #[serial_test::serial(keyring)]
         #[serial_test::serial]
@@ -12483,7 +12628,7 @@ pub(crate) mod tests {
                     );
                     cases.push((format!("{decision} {proof}"), case));
                 }
-                // An outcome without a mainnet decision, and a decision whose
+                // An outcome without a protected decision, and a decision whose
                 // governing end overflows.
                 let overflow = stellar_agent_core::protected::decision::ProtectedDecision::for_test(
                     Decision::Allow,
@@ -13313,81 +13458,6 @@ pub(crate) mod tests {
             pub on_request_body: std::sync::Mutex<Option<RequestBodyHook>>,
         }
 
-        /// Shared wall-clock cell read by [`MainnetRpc`] responders mounted on
-        /// the owning thread; `None` inside reads the host clock.
-        pub(crate) type WallClockSlot =
-            Arc<std::sync::Mutex<Option<Arc<dyn stellar_agent_core::timefmt::Clock>>>>;
-
-        thread_local! {
-            static FIXTURE_WALL_CLOCK: WallClockSlot = Arc::new(std::sync::Mutex::new(None));
-        }
-
-        /// Restores the thread-local wall clock and the wall clock of every
-        /// `MainnetRpc` responder mounted through `mount_rpc` from this thread on drop.
-        #[must_use = "the override lasts only while the guard lives"]
-        pub(crate) struct WallClockGuard {
-            _core: stellar_agent_core::timefmt::test_clock::Guard,
-            previous: Option<Arc<dyn stellar_agent_core::timefmt::Clock>>,
-        }
-
-        impl Drop for WallClockGuard {
-            fn drop(&mut self) {
-                FIXTURE_WALL_CLOCK.with(|slot| {
-                    *slot.lock().unwrap() = self.previous.take();
-                });
-            }
-        }
-
-        /// Installs `clock` on this thread and on every `MainnetRpc` mounted through `mount_rpc`
-        /// from this thread, whether mounted before or after this call, until
-        /// the guard drops. Dropping the guard restores the previous clock on
-        /// this thread and on every still-mounted responder.
-        pub(crate) fn install_wall_clock(
-            clock: Arc<dyn stellar_agent_core::timefmt::Clock>,
-        ) -> WallClockGuard {
-            let previous =
-                FIXTURE_WALL_CLOCK.with(|slot| slot.lock().unwrap().replace(Arc::clone(&clock)));
-            let core = stellar_agent_core::timefmt::test_clock::install(clock);
-            WallClockGuard {
-                _core: core,
-                previous,
-            }
-        }
-
-        /// Holds the wall, mainnet and policy clocks at one instant until
-        /// dropped. The wall clock also drives the RPC doubles the calling
-        /// thread mounted.
-        pub(crate) struct FrozenInstant {
-            wall_ms: Arc<std::sync::atomic::AtomicU64>,
-            _wall: WallClockGuard,
-            network: stellar_agent_network::clock::TestClockGuard,
-            policy: stellar_agent_core::policy::v1::criteria::state_store::QueryTimeGuard,
-        }
-
-        impl FrozenInstant {
-            pub(crate) fn at(now_ms: u64) -> Self {
-                let wall_ms = Arc::new(std::sync::atomic::AtomicU64::new(now_ms));
-                let read = Arc::clone(&wall_ms);
-                Self {
-                    wall_ms,
-                    _wall: install_wall_clock(Arc::new(
-                        stellar_agent_core::timefmt::MockClock::new(move || {
-                            Ok(read.load(Ordering::SeqCst))
-                        }),
-                    )),
-                    network: stellar_agent_network::clock::set_now_ms_for_test(now_ms),
-                    policy: stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(now_ms),
-                }
-            }
-
-            /// Moves every clock to `now_ms`.
-            pub(crate) fn set(&self, now_ms: u64) {
-                self.wall_ms.store(now_ms, Ordering::SeqCst);
-                self.network.set(now_ms);
-                self.policy.set(now_ms);
-            }
-        }
-
         /// A callback the RPC double runs before it answers a request.
         pub(crate) type RequestHook = Arc<dyn Fn(&str) + Send + Sync>;
         /// A callback the RPC double runs with the request method and JSON body.
@@ -14039,6 +14109,18 @@ pub(crate) mod tests {
                 }
             }
 
+            /// The kind of approval the action asks for.
+            pub(crate) fn approved_kind(
+                self,
+            ) -> stellar_agent_core::approval::witness::ApprovedKind {
+                use stellar_agent_core::approval::witness::ApprovedKind;
+                match self {
+                    Self::Pay | Self::CreateAccount => ApprovedKind::Payment,
+                    Self::Claim => ApprovedKind::Claim,
+                    Self::Trustline => ApprovedKind::Trustline,
+                }
+            }
+
             /// The preparation arguments of a below-threshold action.
             pub(crate) fn prepare_args(self, f: &Fixture) -> serde_json::Value {
                 let issuer =
@@ -14211,15 +14293,7 @@ pub(crate) mod tests {
                 queued: bool,
                 dropped: bool,
             ) -> Option<stellar_agent_core::audit_log::OutboxRowRef> {
-                let kind = match self.tool {
-                    Tool::Pay | Tool::CreateAccount => {
-                        stellar_agent_core::approval::witness::ApprovedKind::Payment
-                    }
-                    Tool::Claim => stellar_agent_core::approval::witness::ApprovedKind::Claim,
-                    Tool::Trustline => {
-                        stellar_agent_core::approval::witness::ApprovedKind::Trustline
-                    }
-                };
+                let kind = self.tool.approved_kind();
                 Self::deliver_consent(
                     &self.f,
                     self.args["business_id"].as_str().unwrap(),
@@ -15073,15 +15147,7 @@ pub(crate) mod tests {
                     .resolve_approval_dir()
                     .unwrap()
                     .join("operator.toml");
-                let kind = match self.tool {
-                    Tool::Pay | Tool::CreateAccount => {
-                        stellar_agent_core::approval::witness::ApprovedKind::Payment
-                    }
-                    Tool::Claim => stellar_agent_core::approval::witness::ApprovedKind::Claim,
-                    Tool::Trustline => {
-                        stellar_agent_core::approval::witness::ApprovedKind::Trustline
-                    }
-                };
+                let kind = self.tool.approved_kind();
                 self.f
                     .server
                     .classic_pending_approval(
@@ -15392,7 +15458,6 @@ pub(crate) mod tests {
         #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mcp_shared_delivery_refusal_precedes_seed() {
-            use stellar_agent_core::approval::witness::ApprovedKind;
             use stellar_agent_network::operation_entry::consent_test_seam::{Stage, refuse_once};
             use stellar_agent_network::policy_state::approvals::ConsentEvidenceEnforcementGuard;
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -15401,11 +15466,7 @@ pub(crate) mod tests {
                 let run = ClassicRun::unconsented(tool).await;
                 run.canonical_delivery_fixture(true, false).unwrap();
                 let name = run.f.server.profile_name_for_approval();
-                let kind = match tool {
-                    Tool::Pay | Tool::CreateAccount => ApprovedKind::Payment,
-                    Tool::Claim => ApprovedKind::Claim,
-                    Tool::Trustline => ApprovedKind::Trustline,
-                };
+                let kind = tool.approved_kind();
                 let _enabled = ConsentEvidenceEnforcementGuard::new(&name, kind);
                 let fault = refuse_once(&name, Stage::Delivery);
                 let mut args = run.args.clone();
@@ -17272,7 +17333,7 @@ pub(crate) mod tests {
         /// refuses with `policy.approval_required` and the exported witness
         /// refuses with `approval.expired`: the clock comparison at the signed
         /// expiry decides, with no observation recorded before it. One
-        /// millisecond past `end` on the mainnet authorization clock, the
+        /// millisecond past `end` on the protected authorization clock, the
         /// commit refuses with the uniform envelope, reads no seed and sends
         /// nothing.
         #[tokio::test]
@@ -17343,7 +17404,7 @@ pub(crate) mod tests {
                 "exported witness refuses at the signed expiry"
             );
             drop(store);
-            // The commit decides on the mainnet authorization clock just past
+            // The commit decides on the protected authorization clock just past
             // the signed expiry, where the consent's execution window is
             // still open: the durable proof refuses with the uniform envelope.
             let _clock = stellar_agent_network::clock::set_now_ms_for_test(end + 1);
@@ -19957,7 +20018,7 @@ pub(crate) mod tests {
                     .into_iter()
                     .filter(|fields| {
                         fields.get("message").is_some_and(|message| {
-                            message.contains("mainnet authorization refused")
+                            message.contains("protected authorization refused")
                         })
                     })
                     .collect();
@@ -21940,7 +22001,7 @@ pub(crate) mod tests {
                 .filter(|fields| {
                     fields
                         .get("message")
-                        .is_some_and(|message| message.contains("mainnet authorization refused"))
+                        .is_some_and(|message| message.contains("protected authorization refused"))
                 })
                 .map(|fields| {
                     (
@@ -22291,7 +22352,7 @@ pub(crate) mod tests {
                 .filter(|fields| {
                     fields
                         .get("message")
-                        .is_some_and(|message| message.contains("mainnet authorization refused"))
+                        .is_some_and(|message| message.contains("protected authorization refused"))
                 })
                 .collect();
             assert_eq!(refusals.len(), 1, "one log of the refusal: {refusals:?}");

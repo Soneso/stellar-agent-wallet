@@ -125,12 +125,12 @@ impl ClassicCliConsumer {
     }
 }
 
-/// Refusal produced by the CLI mainnet policy evaluator or authority wrapper.
+/// Refusal produced by the CLI protected policy evaluator or authority wrapper.
 #[derive(Debug)]
 pub(crate) enum CliAuthorityRefusal {
     /// Gate or ceremony refusal carrying a typed wallet error.
     Gate(WalletError),
-    /// Mainnet policy refusal (denial, engine error, or clock error).
+    /// Protected policy refusal (denial, engine error, or clock error).
     Refusal(ProtectedRefusal),
     /// Unexpected internal authority error.
     Internal(AuthorityError),
@@ -1988,7 +1988,7 @@ pub(crate) mod tests {
                     detail: "fixture".to_owned(),
                 }),
                 "internal.unexpected_state",
-                "unexpected internal state: mainnet authority internal error: fixture",
+                "unexpected internal state: authority internal error: fixture",
             ),
         ];
         for (refusal, code, message) in cases {

@@ -194,7 +194,7 @@ fn build_canonical_document(doc: &DocumentMut) -> Result<String, PolicyError> {
                 mainnet
                     .as_table_like()
                     .ok_or_else(|| PolicyError::PolicyFileParseFailed {
-                        detail: "mainnet must be a table".into(),
+                        detail: "[protections] or [mainnet] must be a table".into(),
                     })?;
             let mut table = Table::new();
             for key in super::schema::PROTECTIONS_KEYS {
@@ -202,7 +202,7 @@ fn build_canonical_document(doc: &DocumentMut) -> Result<String, PolicyError> {
                     if *key == "cross_check_thresholds" {
                         let values = item.as_table_like().ok_or_else(|| {
                             PolicyError::PolicyFileParseFailed {
-                                detail: "mainnet.cross_check_thresholds must be a table".into(),
+                                detail: "cross_check_thresholds must be a table".into(),
                             }
                         })?;
                         let mut thresholds = Table::new();
@@ -583,7 +583,7 @@ mod tests {
         assert!(
             matches!(
                 &err,
-                PolicyError::PolicyFileParseFailed { detail } if detail == "mainnet must be a table"
+                PolicyError::PolicyFileParseFailed { detail } if detail == "[protections] or [mainnet] must be a table"
             ),
             "a non-table mainnet value must be refused, got {err:?}"
         );

@@ -696,7 +696,7 @@ pub struct WalletServer {
         Arc<tokio::sync::Barrier>,
         Arc<std::sync::atomic::AtomicUsize>,
     )>,
-    /// Issued payment nonces and their retained mainnet operation facts.
+    /// Issued payment nonces and their retained operation facts.
     pub(crate) prepared_payments:
         Arc<TokioMutex<HashMap<String, crate::tools::pay::PreparedPaymentNonce>>>,
     /// In-process per-source-account confirmed-sequence floor.
@@ -1563,13 +1563,13 @@ impl ServerHandler for WalletServer {
              and mint nonce, returns envelope_xdr+nonce+expires_at_unix_ms); \
              stellar_create_account_commit (commit step: re-check envelope, \
              verify nonce except for a stored protected intent, sign via keyring, \
-             submit; destructive, and on mainnet \
-             only under the configured mainnet authorization); \
+             submit; destructive, and with mainnet protections \
+             only under the checked authorization); \
              stellar_pay (simulate step: build Payment envelope for native or \
              non-native assets, runs SEP-29 memo-required check, mints nonce); \
              stellar_pay_commit (commit step: re-check envelope, verify any required nonce, \
-             sign via keyring, submit; destructive, and on mainnet only under \
-             the configured mainnet authorization); \
+             sign via keyring, submit; destructive, and with mainnet protections only \
+             under the checked authorization); \
              stellar_sep43_get_address (SEP-43 getAddress: returns the active \
              wallet address, read-only); \
              stellar_sep43_get_network (SEP-43 getNetwork: returns active network \

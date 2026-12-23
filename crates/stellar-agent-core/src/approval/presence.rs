@@ -2,7 +2,7 @@
 //!
 //! A protected approval takes effect only with a fresh WebAuthn assertion, with
 //! user presence (UP) and user verification (UV), from a credential the
-//! owner-signed policy lists in `mainnet.approval_credentials`
+//! owner-signed policy lists in `approval_credentials`
 //! ([`PresenceApprovalCredential`]). Terminal input, a process identity, and
 //! the attestation HMAC key alone produce no protected consent.
 //! The policy loader's checked requirements bind the actual mainnet or testnet
@@ -180,16 +180,16 @@ use crate::protected::verified_policy::{ProtectionsBody, VerifiedPolicy};
 /// without `approval_origin`).
 pub const PRESENCE_RP_ID: &str = "localhost";
 
-/// The CAIP-2 chain of every mainnet consent.
+/// The CAIP-2 chain of a mainnet consent.
 pub const MAINNET_CHAIN_ID: &str = "stellar:mainnet";
 
 /// The longest life of one presence challenge, in milliseconds.
 pub const PRESENCE_CHALLENGE_TTL_MS: u64 = 120_000;
 
-/// The fewest approval credentials a mainnet policy lists.
+/// The fewest approval credentials a protected policy lists.
 pub const PRESENCE_APPROVAL_CREDENTIALS_MIN: usize = 1;
 
-/// The most approval credentials a mainnet policy lists.
+/// The most approval credentials a protected policy lists.
 pub const PRESENCE_APPROVAL_CREDENTIALS_MAX: usize = 16;
 
 pub use super::registration_input::{CREDENTIAL_ID_MAX_BYTES, CREDENTIAL_ID_MIN_BYTES};
@@ -251,7 +251,7 @@ const CREDENTIAL_FINGERPRINT_DOMAIN: &[u8] = b"stellar-agent-mainnet-approval-cr
 const REFUSED_FLAGS: u8 = 0x02 | 0x20 | super::webauthn::FLAG_AT | super::webauthn::FLAG_ED;
 
 /// The fixed message of an unsupported pending kind.
-pub const UNSUPPORTED_KIND_MESSAGE: &str = "This pending kind has no mainnet consent path.";
+pub const UNSUPPORTED_KIND_MESSAGE: &str = "This pending kind has no passkey consent path.";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Encodings
@@ -384,7 +384,7 @@ fn is_https_origin_shape(origin: &str) -> bool {
 }
 
 /// The relying party and origin rule a verified policy selects for its
-/// mainnet consent.
+/// protected consent.
 ///
 /// A policy without `approval_origin` selects [`PRESENCE_RP_ID`] and
 /// the loopback origins of [`is_presence_origin`]. A policy with it
@@ -401,7 +401,7 @@ enum PresenceSite<'a> {
 }
 
 impl<'a> PresenceSite<'a> {
-    /// The site selected from a mainnet policy body.
+    /// The site selected from a protected policy body.
     ///
     /// # Errors
     ///
@@ -636,7 +636,7 @@ impl PresenceApprovalCredential {
         format!("sha256:{}", crate::hex::encode(&preimage.hasher.finalize()))
     }
 
-    /// The canonical inline-table entry of `mainnet.approval_credentials`.
+    /// The canonical inline-table entry of `approval_credentials`.
     #[must_use]
     pub fn policy_entry_toml(&self) -> String {
         format!(
@@ -1210,7 +1210,7 @@ fn check_assertion(
         &rp_id_hash,
     )
     .map_err(|error| {
-        tracing::debug!(reason = %error, "mainnet presence assertion refused");
+        tracing::debug!(reason = %error, "presence assertion refused");
         presence_invalid()
     })?;
     let mut counter = [0u8; super::webauthn::SIGN_COUNT_BYTES];
@@ -1987,7 +1987,7 @@ impl PresenceReceipt {
 
     /// Whether every field has its shape: a canonical UUIDv4 request ID, a
     /// canonical 32-byte random value, a lowercase hex policy digest and
-    /// owner, an assertion within the mainnet bounds, and the origin and
+    /// owner, an assertion within the protected consent bounds, and the origin and
     /// identity fields of the version.
     ///
     /// Version 1 has a loopback origin and no identity fields. Version 2 has

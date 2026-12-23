@@ -9,6 +9,8 @@
 //! several `getLedgerEntries` requests for different keys.
 //!
 //! [`rpc_request_count`] counts the recorded requests for one RPC method.
+//! [`rpc_requests`] returns all recorded requests, and [`sent_envelopes`] the
+//! envelopes among them.
 //!
 //! Used by consumer crates' wiremock integration tests that exercise wallet
 //! flows through a mocked Stellar RPC endpoint.
@@ -41,6 +43,37 @@ pub async fn rpc_request_count(server: &wiremock::MockServer, rpc: &str) -> usiz
                 .is_some_and(|body| body["method"] == rpc)
         })
         .count()
+}
+
+/// The bodies of all requests recorded on `rpc`, in order of arrival.
+///
+/// # Panics
+///
+/// Panics if request recording is disabled on `rpc` or a body is not JSON.
+#[expect(
+    clippy::unwrap_used,
+    reason = "tests require recorded JSON-RPC requests"
+)]
+pub async fn rpc_requests(rpc: &wiremock::MockServer) -> Vec<serde_json::Value> {
+    rpc.received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect()
+}
+
+/// The base64 envelopes of the `sendTransaction` calls in `requests`.
+///
+/// # Panics
+///
+/// The iterator panics at a submission without a transaction.
+#[expect(clippy::unwrap_used, reason = "a submission names its transaction")]
+pub fn sent_envelopes(requests: &[serde_json::Value]) -> impl Iterator<Item = &str> {
+    requests
+        .iter()
+        .filter(|request| request["method"] == "sendTransaction")
+        .map(|request| request["params"]["transaction"].as_str().unwrap())
 }
 
 /// A wiremock responder that wraps a fixed `result` in a JSON-RPC envelope.

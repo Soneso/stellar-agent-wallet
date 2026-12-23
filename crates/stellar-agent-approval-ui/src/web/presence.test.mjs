@@ -74,7 +74,7 @@ test("the mainnet page shows the mainnet code and names the owner's signature", 
   assert.equal(challenge.init.headers["x-session-proof"], PROOF);
   assert.equal(posted.init.headers["x-session-proof"], PROOF);
   assert.equal(page.credentialCalls[0].publicKey.rp.id, "localhost");
-  assert.match(page.byId.status.textContent, /mainnet\.approval_credentials/);
+  assert.match(page.byId.status.textContent, /\[protections\]\.approval_credentials \(legacy \[mainnet\]\.approval_credentials/);
   assert.match(page.byId.status.textContent, /signs the policy/);
   assert.doesNotMatch(page.byId.status.textContent, /allowed_credentials/);
   assert.equal(page.byId["enroll-btn"].disabled, true);

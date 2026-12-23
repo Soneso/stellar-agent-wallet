@@ -5,22 +5,7 @@ use stellar_agent_mcp::server::WalletServer;
 use stellar_agent_test_support::xdr_fixtures::{
     account_entry_xdr, account_ledger_key_xdr, data_ledger_key_xdr, trustline_ledger_key_xdr,
 };
-use wiremock::MockServer;
-pub(crate) async fn rpc_requests(rpc: &MockServer) -> Vec<Value> {
-    rpc.received_requests()
-        .await
-        .unwrap()
-        .iter()
-        .map(|request| serde_json::from_slice(&request.body).unwrap())
-        .collect()
-}
-
-pub(crate) fn sent_envelopes(requests: &[Value]) -> impl Iterator<Item = &str> {
-    requests
-        .iter()
-        .filter(|request| request["method"] == "sendTransaction")
-        .map(|request| request["params"]["transaction"].as_str().unwrap())
-}
+pub(crate) use stellar_agent_test_support::{rpc_requests, sent_envelopes};
 
 pub(crate) fn request_log(
     requests: &[Value],

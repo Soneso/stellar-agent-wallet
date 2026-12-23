@@ -168,7 +168,7 @@ pub fn x402_transfer_terms(
     })
 }
 
-/// Lifetime of the authority an `Allow` decision grants on mainnet, in
+/// Lifetime of the authority an `Allow` decision grants on a protected profile, in
 /// seconds: the window of an interactive confirmation and the governing
 /// lifetime of a policy authority.
 pub const PROTECTED_POLICY_AUTHORITY_TTL_SECONDS: u64 = 600;
@@ -928,7 +928,7 @@ impl ApprovalKind {
         }
     }
 
-    /// Whether a record of this kind can carry a mainnet presence receipt:
+    /// Whether a record of this kind can carry a presence receipt:
     /// a kind with a protected consent path, or the consumed tombstone of one.
     #[must_use]
     fn admits_protected_presence(&self) -> bool {
@@ -963,13 +963,13 @@ impl ApprovalKind {
 }
 
 /// Refuses an approver the version 4 record paths cannot store: a malformed
-/// credential ID, or a mainnet passkey approver. Only the protected attester
-/// records a mainnet passkey approver, with its receipt: under version 5 on
+/// credential ID, or a protected passkey approver. Only the protected attester
+/// records a protected passkey approver, with its receipt: under version 5 on
 /// an envelope-text record and under version 6 on an intent-digest record.
 fn refuse_version_4_approver(approver: &AttestedApprover) -> Result<(), ApprovalError> {
     if matches!(approver, AttestedApprover::MainnetPasskey { .. }) {
         return Err(ApprovalError::Invalid {
-            reason: "a mainnet passkey approval is recorded only with its presence receipt"
+            reason: "a protected passkey approval is recorded only with its presence receipt"
                 .to_owned(),
         });
     }
@@ -1611,7 +1611,7 @@ struct PendingApprovalOnDisk {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     attested_approver: Option<AttestedApproverWire>,
     // The presence receipt a version 5 or 6 attestation binds; present only
-    // with a mainnet passkey approver.
+    // with a protected passkey approver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mainnet_presence: Option<PresenceReceipt>,
     // The strict sink handoff; present only beside a protected consent receipt.
@@ -1738,7 +1738,7 @@ fn legacy_attestation_version() -> u32 {
 /// `{ kind = "mainnet_passkey", credential_id_b64url = "<id>" }`.
 ///
 /// Unknown fields refuse, and so do a local approver that names a credential
-/// and a remote or mainnet passkey approver whose credential ID is absent or
+/// and a remote or protected passkey approver whose credential ID is absent or
 /// not canonical base64url, so a hand-edited approver never decodes as a
 /// different one.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2449,7 +2449,7 @@ impl PendingApproval {
             }
             Some(wire) => Some(wire.into_approver().map_err(serde::de::Error::custom)?),
         };
-        // A presence receipt, a mainnet passkey approver for the receipt's
+        // A presence receipt, a protected passkey approver for the receipt's
         // credential and a protected consent version (5 or 6) are recorded
         // together. Any one without the others marks a hand-edited or
         // cross-version record. Which of the two versions belongs to the
@@ -2483,14 +2483,14 @@ impl PendingApproval {
             || !same_credential
         {
             return Err(serde::de::Error::custom(
-                "mainnet_presence, a mainnet_passkey approver and a mainnet attestation version \
+                "mainnet_presence, a mainnet_passkey approver and a protected attestation version \
                  are recorded together",
             ));
         }
         let consent_publication = raw.consent_publication.take();
         if consent_publication.is_some() && mainnet_presence.is_none() {
             return Err(serde::de::Error::custom(
-                "consent_publication is present without a mainnet consent",
+                "consent_publication is present without a passkey consent",
             ));
         }
 
@@ -3001,7 +3001,7 @@ impl PendingApproval {
 
         if mainnet_presence.is_some() && !kind.admits_protected_presence() {
             return Err(serde::de::Error::custom(
-                "mainnet_presence is present on a kind without a mainnet consent",
+                "mainnet_presence is present on a kind without a passkey consent",
             ));
         }
         if subject_kind == SubjectKind::IntentDigest && !kind.admits_intent_subject() {
@@ -3237,7 +3237,7 @@ impl PendingApproval {
 
     /// The layout this record's attestation is verified under, or `None`,
     /// which verifies nothing. Version 4 needs a recorded local or remote
-    /// approver. Version 5 needs a mainnet passkey approver and its presence
+    /// approver. Version 5 needs a protected passkey approver and its presence
     /// receipt, and version 6 needs both on an intent-digest record.
     ///
     /// A record under version 2 or 3 returns `None`. So does one without a
@@ -5287,7 +5287,7 @@ impl PendingApprovalStore {
     /// # Errors
     ///
     /// - [`ApprovalError::Invalid`] if `approver` is a remote approver whose
-    ///   credential ID is not canonical base64url, or a mainnet passkey
+    ///   credential ID is not canonical base64url, or a protected passkey
     ///   approver, which only the protected attester records.
     /// - [`ApprovalError::NotFound`] if no entry with `approval_nonce` exists.
     /// - [`ApprovalError::Expired`] if the entry's TTL has elapsed.
@@ -5584,8 +5584,8 @@ impl PendingApprovalStore {
     /// about the outcome; the entry's summary data (destination, amount,
     /// asset, and so on) does not survive. The value is the transaction hash
     /// for a submission and a kind-specific digest otherwise: the
-    /// final-envelope digest of a mainnet x402 payment, or its signed-authorization
-    /// digest on testnet. Rule proposals carry their proposal digest.
+    /// final-envelope digest of a protected x402 payment, or its
+    /// signed-authorization digest on standard testnet. Rule proposals carry their proposal digest.
     /// Those callers supply `unknown`; the store retains the first supplied outcome.
     ///
     /// The entry keeps its `attestation_blob_b64` and its original
@@ -6057,7 +6057,7 @@ impl PendingApprovalStore {
 
     /// Records a protected consent in one store replacement. It stores the
     /// blob under the version the subject kind selects, 5 or 6, with the
-    /// mainnet passkey approver and the presence receipt the blob binds, and
+    /// protected passkey approver and the presence receipt the blob binds, and
     /// with `publication`, the sink handoff of a strict consent.
     ///
     /// Only the protected attester calls it, after verifying the assertion and
@@ -6067,7 +6067,7 @@ impl PendingApprovalStore {
     /// # Errors
     ///
     /// - [`ApprovalError::Invalid`] for an approver that is not a well-formed
-    ///   mainnet passkey approver, a receipt that is not well formed, or a
+    ///   protected passkey approver, a receipt that is not well formed, or a
     ///   receipt whose assertion names another credential.
     /// - [`ApprovalError::NotFound`], [`ApprovalError::Expired`],
     ///   [`ApprovalError::AlreadyAttested`].
@@ -6090,7 +6090,7 @@ impl PendingApprovalStore {
         } = &approver
         else {
             return Err(ApprovalError::Invalid {
-                reason: "a mainnet consent is recorded only with a mainnet passkey approver"
+                reason: "a passkey consent is recorded only with a protected passkey approver"
                     .to_owned(),
             });
         };
@@ -6273,7 +6273,7 @@ impl PendingApprovalStore {
     /// # Errors
     ///
     /// - [`ApprovalError::Invalid`] if `approver` is a remote approver whose
-    ///   credential ID is not canonical base64url, or a mainnet passkey
+    ///   credential ID is not canonical base64url, or a protected passkey
     ///   approver, which only the protected attester records.
     /// - [`ApprovalError::NotFound`] if no entry with `approval_nonce` exists.
     /// - [`ApprovalError::Expired`] if the entry's TTL has elapsed.
@@ -6352,7 +6352,7 @@ impl PendingApprovalStore {
     /// # Errors
     ///
     /// - [`ApprovalError::Invalid`] if `approver` is a remote approver whose
-    ///   credential ID is not canonical base64url, or a mainnet passkey
+    ///   credential ID is not canonical base64url, or a protected passkey
     ///   approver, which only the protected attester records.
     /// - [`ApprovalError::NotFound`] if no entry with `approval_nonce` exists.
     /// - [`ApprovalError::Expired`] if the entry's TTL has elapsed.

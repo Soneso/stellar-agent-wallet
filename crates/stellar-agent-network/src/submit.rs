@@ -1773,7 +1773,7 @@ where
 /// recorder, and returns the refusal.
 ///
 /// With zero attempts, this reports [`SubmissionOutcome::NotSent`] under
-/// the timeout code, or the mainnet authorization refusal on an authorized path.
+/// the timeout code, or the protected authorization refusal on an authorized path.
 /// Before exposure and before any send, the wallet recorder attempts to release
 /// windowed reservation entries, close the pending row and remove the receipt.
 /// Total-budget debits stay charged; approval remains unspent.
@@ -2097,7 +2097,7 @@ where
                 tracing::info!(
                     tx_hash = %redacted,
                     ledger,
-                    "submit_transaction_and_wait: primary endpoint reported SUCCESS; mainnet outcome requires checked status recovery"
+                    "submit_transaction_and_wait: primary endpoint reported SUCCESS; a protected outcome requires checked status recovery"
                 );
                 if let Some(rec) = recorder {
                     rec.outcome(
@@ -6670,7 +6670,7 @@ mod tests {
             case.server.verify().await;
         }
 
-        /// A refusal leaves the public entry point as the generic mainnet
+        /// A refusal leaves the public entry point as the generic protected
         /// authorization refusal.
         #[tokio::test]
         #[serial(clock)]

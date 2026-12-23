@@ -222,8 +222,8 @@ pub(super) struct CommitRecord<'a> {
     pub(super) approval_dir: Option<std::path::PathBuf>,
     /// The caller's clock in unix milliseconds.
     pub(super) now_ms: u64,
-    /// The provenance of the governing mainnet decision, which the pending
-    /// audit row records; `None` off mainnet.
+    /// The provenance of the governing protected decision, which the pending
+    /// audit row records; `None` on standard testnet.
     pub(super) provenance: Option<stellar_agent_core::protected::decision::ProtectedProvenance>,
 }
 
@@ -1817,7 +1817,7 @@ mod tests {
             .seen()
             .into_iter()
             .filter(|fields| {
-                fields.get("message").map(String::as_str) == Some("mainnet authorization refused")
+                fields.get("message").map(String::as_str) == Some("protected authorization refused")
             })
             .map(|fields| {
                 (
@@ -1836,15 +1836,30 @@ mod tests {
         assert_eq!(f.seed_reads.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
+    /// What the fixture policy decides for a payment. The rules of the other
+    /// verbs always require approval.
+    #[derive(Clone, Copy, Debug)]
+    enum PaymentRule {
+        Allow,
+        /// `allow`, with a balance floor on the preparation.
+        AllowAboveFloor,
+        RequireApproval,
+        /// `allow`, with an approval required above 10 stroops.
+        ApprovalAbove,
+    }
+
+    /// The server, its policy fixture, its RPC double, an unsigned payment of
+    /// 17 stroops, and the source sequence the double answers.
     async fn protected_testnet_server(
         name: &str,
         tools: &[&str],
-        balance_floor: bool,
+        payment_rule: PaymentRule,
     ) -> (
         crate::server::WalletServer,
         stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture,
         wiremock::MockServer,
         stellar_agent_test_support::SignedTestEnvelope,
+        Arc<std::sync::atomic::AtomicI64>,
     ) {
         use crate::tools::common::tests::classic_floor_fixture::{ACCOUNT_SEQUENCE, FloorRpc};
         use stellar_agent_core::approval::protected_fixtures::{
@@ -1880,10 +1895,22 @@ mod tests {
         };
         let rule = rules.find(|rule| rule.contains(template)).unwrap();
         let rule = match tools[0] {
-            "stellar_pay" | "stellar_pay_commit" => rule
-                .replace(ALLOWED_DESTINATION, recipient.destination())
-                .replace("\"require_approval\"", "\"allow\"")
-                .replace("ttl_secs = 3600", ""),
+            "stellar_pay" | "stellar_pay_commit" => {
+                let rule = rule.replace(ALLOWED_DESTINATION, recipient.destination());
+                let allow = |rule: String| {
+                    rule.replace("\"require_approval\"", "\"allow\"")
+                        .replace("ttl_secs = 3600", "")
+                };
+                match payment_rule {
+                    PaymentRule::RequireApproval => rule,
+                    PaymentRule::Allow | PaymentRule::AllowAboveFloor => allow(rule),
+                    PaymentRule::ApprovalAbove => allow(rule).replace(
+                        "criteria = [",
+                        r#"criteria = [
+    { kind = "approval_above", asset = "native", max_stroops = "10" },"#,
+                    ),
+                }
+            }
             "stellar_create_account" => rule
                 .replace("\"100\"", "\"10000000\"")
                 .replace("\"200\"", "\"20000000\""),
@@ -1893,7 +1920,7 @@ mod tests {
             .iter()
             .map(|tool| {
                 let mut rule = rule.replace(template, tool);
-                if balance_floor && *tool == "stellar_pay" {
+                if matches!(payment_rule, PaymentRule::AllowAboveFloor) && *tool == "stellar_pay" {
                     rule = rule.replace(
                         "criteria = [",
                         r#"criteria = [{ kind = "balance_floor", min_stroops = "1" },"#,
@@ -1942,9 +1969,9 @@ mod tests {
             }
             _ => vec![],
         };
-        FloorRpc::healthy(envelope.source(), entries)
-            .mount(&rpc)
-            .await;
+        let responder = FloorRpc::healthy(envelope.source(), entries);
+        let source_sequence = Arc::clone(&responder.source_sequence);
+        responder.mount(&rpc).await;
         let server = WalletServer::new_with_selection_and_routes_for_test(
             fixture.profile().clone(),
             ProfileNameSource::Flag,
@@ -1952,7 +1979,7 @@ mod tests {
             &[(ENDPOINT_HOST, &rpc.uri()), (ORACLE_HOST, &rpc.uri())],
         )
         .unwrap();
-        (server, fixture, rpc, envelope)
+        (server, fixture, rpc, envelope, source_sequence)
     }
 
     /// Asserts that the one attempt in the window of `server` recorded the
@@ -1980,8 +2007,8 @@ mod tests {
         };
         const NAME: &str = "mcp-testnet-write";
         let now_ms = stellar_agent_network::clock::now_ms().unwrap();
-        let (server, _fixture, rpc, envelope) =
-            protected_testnet_server(NAME, &["stellar_pay_commit"], false).await;
+        let (server, _fixture, rpc, envelope, _) =
+            protected_testnet_server(NAME, &["stellar_pay_commit"], PaymentRule::Allow).await;
         let evidence = server.write_evidence().unwrap();
         let xdr = envelope.envelope_xdr();
         let operation = server
@@ -2094,14 +2121,18 @@ mod tests {
             ("testnet-toolset", Some(true)),
             ("testnet-floor", None),
         ] {
-            let (mut server, fixture, rpc, envelope) = protected_testnet_server(
+            let (mut server, fixture, rpc, envelope, _) = protected_testnet_server(
                 name,
                 &[
                     "stellar_pay",
                     "stellar_pay_commit",
                     "stellar_toolset_invoke",
                 ],
-                toolset_first.is_none(),
+                if toolset_first.is_some() {
+                    PaymentRule::Allow
+                } else {
+                    PaymentRule::AllowAboveFloor
+                },
             )
             .await;
             let attestation = &fixture.profile().attestation_key_id;
@@ -2144,11 +2175,8 @@ mod tests {
                 Some(grants),
             )
             .unwrap();
-            let args = serde_json::json!({
-                "chain_id": chain, "source": envelope.source(), "asset": "native",
-                "destination": envelope.destination(), "amount_in_stroops": "17",
-                "business_id": "testnet-commit",
-            });
+            let mut args = payment_args(&envelope);
+            args["business_id"] = "testnet-commit".into();
             let wire = |result: &CallToolResult| -> serde_json::Value {
                 serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap()
             };
@@ -2207,125 +2235,317 @@ mod tests {
         }
     }
 
-    /// The trustline's issuer has clawback enabled, so its preparation first
-    /// needs the owner's presence-backed opt-in, which a repeat does not
-    /// request twice.
+    /// The arguments of the payment of [`protected_testnet_server`].
+    fn payment_args(
+        envelope: &stellar_agent_test_support::SignedTestEnvelope,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "chain_id": "stellar:testnet", "source": envelope.source(), "asset": "native",
+            "destination": envelope.destination(), "amount_in_stroops": "17",
+        })
+    }
+
+    /// The fee every case of [`classic_case`] asks for, above the fixture's
+    /// default of 100 stroops.
+    const CLASSIC_FEE_STROOPS: u32 = 200;
+
+    /// One classic verb: the arguments of its calls, one changed lasting
+    /// argument, and the approval kind, memo and operation they lead to.
+    struct ClassicCase {
+        args: serde_json::Value,
+        changed: (&'static str, serde_json::Value),
+        kind: stellar_agent_core::approval::witness::ApprovedKind,
+        memo: stellar_xdr::Memo,
+        operation: stellar_xdr::OperationBody,
+    }
+
+    fn classic_case(
+        tool: &str,
+        envelope: &stellar_agent_test_support::SignedTestEnvelope,
+    ) -> ClassicCase {
+        use serde_json::json;
+        use stellar_agent_core::approval::protected_fixtures::{
+            ALLOWED_DESTINATION, TRUSTLINE_ISSUER,
+        };
+        use stellar_agent_core::approval::witness::ApprovedKind;
+        use stellar_xdr::{
+            AlphaNum4, Asset, AssetCode4, ChangeTrustAsset, ChangeTrustOp, ClaimClaimableBalanceOp,
+            ClaimableBalanceId, CreateAccountOp, Hash, Memo, OperationBody, PaymentOp,
+        };
+        let source = json!(envelope.source());
+        let (overrides, changed, kind, memo, operation) = match tool {
+            "stellar_pay" => (
+                vec![("memo_text", json!("invoice 17"))],
+                ("amount_in_stroops", json!("18")),
+                ApprovedKind::Payment,
+                Memo::Text("invoice 17".try_into().unwrap()),
+                OperationBody::Payment(PaymentOp {
+                    destination: envelope.destination().parse().unwrap(),
+                    asset: Asset::Native,
+                    amount: 17,
+                }),
+            ),
+            "stellar_create_account" => (
+                vec![
+                    ("source", source),
+                    ("destination", json!(ALLOWED_DESTINATION)),
+                ],
+                ("starting_balance", json!("2 XLM")),
+                ApprovedKind::Payment,
+                Memo::None,
+                OperationBody::CreateAccount(CreateAccountOp {
+                    destination: ALLOWED_DESTINATION.parse().unwrap(),
+                    starting_balance: 10_000_000,
+                }),
+            ),
+            "stellar_trustline" => (
+                vec![
+                    ("from", source),
+                    ("asset", json!(format!("USD:{TRUSTLINE_ISSUER}"))),
+                    ("limit_stroops", json!("10")),
+                ],
+                (
+                    "from",
+                    json!(
+                        stellar_agent_test_support::signed_envelope::account_id_for_seed([9; 32])
+                    ),
+                ),
+                ApprovedKind::Trustline,
+                Memo::None,
+                OperationBody::ChangeTrust(ChangeTrustOp {
+                    line: ChangeTrustAsset::CreditAlphanum4(AlphaNum4 {
+                        asset_code: AssetCode4(*b"USD\0"),
+                        issuer: TRUSTLINE_ISSUER.parse().unwrap(),
+                    }),
+                    limit: 10,
+                }),
+            ),
+            "stellar_claim" => (
+                vec![("source_account", source)],
+                ("balance_id", json!("cd".repeat(32))),
+                ApprovedKind::Claim,
+                Memo::None,
+                OperationBody::ClaimClaimableBalance(ClaimClaimableBalanceOp {
+                    balance_id: ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash([7; 32])),
+                }),
+            ),
+            _ => panic!("{tool} is no classic verb"),
+        };
+        let mut args = if tool == "stellar_pay" {
+            payment_args(envelope)
+        } else {
+            crate::tools::mainnet_entry_refusal_tests::startup_write_cases("stellar:testnet")
+                .into_iter()
+                .find(|(name, _)| *name == tool)
+                .unwrap()
+                .1
+        };
+        args["business_id"] = tool.into();
+        args["fee"] = CLASSIC_FEE_STROOPS.to_string().into();
+        for (field, value) in overrides {
+            args[field] = value;
+        }
+        ClassicCase {
+            args,
+            changed,
+            kind,
+            memo,
+            operation,
+        }
+    }
+
+    /// Prepares `tool`. The trustline's issuer has clawback enabled, so its
+    /// preparation first needs the owner's presence-backed opt-in, which a
+    /// repeat does not request twice.
+    async fn prepare_classic(
+        server: &crate::server::WalletServer,
+        tool: &str,
+        args: &serde_json::Value,
+    ) -> serde_json::Value {
+        use crate::tools::common::tests::{attest_with, repeated_opt_in_request};
+        use crate::tools::mainnet_entry_refusal_tests::call_direct;
+        use crate::tools::x402_create_payment::approval_tests::value;
+        let mut prepared = call_direct(server, tool, args.clone()).await;
+        if tool == "stellar_trustline" {
+            let again = call_direct(server, tool, args.clone()).await;
+            let opt_in = repeated_opt_in_request(server, &prepared, &again);
+            attest_with(server, &opt_in, "operator", "stellar:testnet", true);
+            prepared = call_direct(server, tool, args.clone()).await;
+            assert_eq!(
+                value(&prepared)["ok"],
+                true,
+                "the opt-in counts under the current signed policy: {prepared:?}"
+            );
+        }
+        value(&prepared)
+    }
+
+    /// The signed envelope `xdr` carries the source, memo, operation and fee
+    /// of `case`, the sequence `sequence` and the deadline `deadline_secs`.
+    fn assert_sent_as_approved(
+        xdr: &str,
+        case: &ClassicCase,
+        source: &str,
+        sequence: i64,
+        deadline_secs: u64,
+        context: &str,
+    ) {
+        let sent = crate::tools::common::tests::sent_transaction(xdr);
+        assert_eq!(sent.source_account, source.parse().unwrap(), "{context}");
+        assert_eq!(sent.memo, case.memo, "{context}");
+        assert_eq!(
+            sent.operations.to_vec(),
+            [stellar_xdr::Operation {
+                source_account: None,
+                body: case.operation.clone(),
+            }],
+            "{context}"
+        );
+        assert_eq!(sent.fee, CLASSIC_FEE_STROOPS, "{context}");
+        assert_eq!(sent.seq_num.0, sequence, "{context}");
+        assert_eq!(
+            crate::tools::common::tests::sent_deadline(xdr),
+            deadline_secs,
+            "{context}"
+        );
+    }
+
+    /// Each classic verb on a protected testnet profile binds its approval to
+    /// the stored intent and spends it on one send; a repeat answers from the
+    /// record. The commit by business id comes 200 seconds after the
+    /// preparation, past the deadline of the prepared envelope, and after the
+    /// source sequence rose by five. It refuses a changed argument, then
+    /// sends the approved terms with the next sequence and a fresh deadline.
+    /// The commit with the prepared envelope stays inside that deadline.
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn protected_testnet_classic_commits_consume_consent_once() {
-        use crate::tools::mainnet_entry_refusal_tests::{call_direct, startup_write_cases};
-        use crate::tools::x402_create_payment::approval_tests::value;
-        use stellar_agent_core::approval::{
-            PendingApprovalStore,
-            protected_fixtures::{ALLOWED_DESTINATION, TRUSTLINE_ISSUER},
+        use crate::tools::common::tests::{
+            FrozenInstant, assert_approval_binds_intent, attest_with,
+            classic_floor_fixture::ACCOUNT_SEQUENCE, stored_intent,
         };
+        use crate::tools::mainnet_entry_refusal_tests::call_direct;
+        use crate::tools::x402_create_payment::approval_tests::value;
+        use stellar_agent_core::approval::PendingApprovalStore;
         use stellar_agent_network::policy_state::{
             ApprovalState, ApprovalStatus, BusinessId, OperationState, OperationStatus,
         };
+        use stellar_agent_test_support::{rpc_requests, sent_envelopes};
 
-        let chain = "stellar:testnet";
-        let cases = startup_write_cases(chain);
-        let mut failures = Vec::new();
-        for (tool, source) in [
-            ("stellar_claim", "source_account"),
-            ("stellar_create_account", "source"),
-            ("stellar_trustline", "from"),
+        for (tool, payment_rule) in [
+            ("stellar_pay", PaymentRule::RequireApproval),
+            ("stellar_pay", PaymentRule::ApprovalAbove),
+            ("stellar_claim", PaymentRule::RequireApproval),
+            ("stellar_create_account", PaymentRule::RequireApproval),
+            ("stellar_trustline", PaymentRule::RequireApproval),
         ] {
             let commit = format!("{tool}_commit");
             for by_envelope in [false, true] {
+                let context = format!("{tool} {payment_rule:?} envelope={by_envelope}");
                 stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test("operator");
-                let (server, fixture, rpc, envelope) =
-                    protected_testnet_server("operator", &[tool, &commit], false).await;
-                let mut args = cases
-                    .iter()
-                    .find(|(name, _)| *name == tool)
-                    .unwrap()
-                    .1
-                    .clone();
-                args[source] = envelope.source().into();
-                args["business_id"] = tool.into();
-                if tool == "stellar_create_account" {
-                    args["destination"] = ALLOWED_DESTINATION.into();
-                } else if tool == "stellar_trustline" {
-                    args["asset"] = format!("USD:{TRUSTLINE_ISSUER}").into();
-                    args["limit_stroops"] = "10".into();
-                }
-                let mut prepared = call_direct(&server, tool, args.clone()).await;
-                if tool == "stellar_trustline" {
-                    let again = call_direct(&server, tool, args.clone()).await;
-                    let opt_in = crate::tools::common::tests::repeated_opt_in_request(
-                        &server, &prepared, &again,
-                    );
-                    crate::tools::common::tests::attest_with(
-                        &server, &opt_in, "operator", chain, true,
-                    );
-                    prepared = call_direct(&server, tool, args.clone()).await;
-                    assert_eq!(
-                        value(&prepared)["ok"],
-                        true,
-                        "the opt-in counts under the current signed policy: {prepared:?}"
-                    );
-                }
-                let prepared = value(&prepared);
+                let prepared_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+                let clock = FrozenInstant::at(prepared_ms);
+                let (server, fixture, rpc, envelope, source_sequence) =
+                    protected_testnet_server("operator", &[tool, &commit], payment_rule).await;
+                let case = classic_case(tool, &envelope);
+                let prepared = prepare_classic(&server, tool, &case.args).await;
                 let data = &prepared["data"];
-                let operations =
-                    OperationStatus::new(&server.window_store, server.security_profile());
-                let Some(operation) = operations.view(&BusinessId::parse(tool).unwrap()).unwrap()
-                else {
-                    failures.push(format!(
-                        "{tool} envelope={by_envelope}: no stored operation: {prepared}"
-                    ));
-                    continue;
-                };
-                assert_eq!(operation.state, OperationState::AwaitingApproval, "{tool}");
+                let operation =
+                    OperationStatus::new(&server.window_store, server.security_profile())
+                        .view(&BusinessId::parse(tool).unwrap())
+                        .unwrap()
+                        .unwrap_or_else(|| panic!("{context}: no stored operation: {prepared}"));
+                assert_eq!(
+                    operation.state,
+                    OperationState::AwaitingApproval,
+                    "{context}"
+                );
                 let nonce = data["approval"]["approval_nonce"].as_str().unwrap();
                 let approvals =
                     ApprovalStatus::new(&server.window_store, server.security_profile());
-                let state = || {
+                let approval = || {
                     approvals
                         .find_by_operation(operation.operation_id)
                         .unwrap()
-                        .map(|a| a.record.state)
+                        .unwrap()
+                        .record
                 };
-                assert_eq!(state(), Some(ApprovalState::Pending), "{tool}");
+                let pending = approval();
+                assert_eq!(pending.state, ApprovalState::Pending, "{context}");
+                let intent = stored_intent(&server, &case.args);
+                assert_approval_binds_intent(
+                    &operation, &intent, &pending, case.kind, nonce, &context,
+                );
+                assert_eq!(
+                    intent.base().fee_bound_stroops(),
+                    CLASSIC_FEE_STROOPS,
+                    "{context}"
+                );
                 let entry = PendingApprovalStore::open(fixture.store_path())
                     .unwrap()
                     .get(nonce)
                     .unwrap()
                     .clone();
-                assert_eq!(
-                    stellar_agent_test_support::rpc_request_count(&rpc, "sendTransaction").await,
-                    0
-                );
+                let mut args = case.args.clone();
                 args["approval_nonce"] = nonce.into();
-                args["approval_attestation"] = crate::tools::common::tests::attest_with(
-                    &server, &entry, "operator", chain, true,
-                )
-                .into();
+                args["approval_attestation"] =
+                    attest_with(&server, &entry, "operator", "stellar:testnet", true).into();
+                let mut committed_ms = prepared_ms;
                 if by_envelope {
                     for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
-                        assert!(!data[field].is_null(), "{tool}: missing {field}");
+                        assert!(!data[field].is_null(), "{context}: missing {field}");
                         args[field] = data[field].clone();
                     }
+                } else {
+                    committed_ms += 200_000;
+                    clock.set(committed_ms);
+                    source_sequence.fetch_add(5, std::sync::atomic::Ordering::SeqCst);
+                    let mut changed = args.clone();
+                    let (field, other) = &case.changed;
+                    changed[*field] = other.clone();
+                    let refused = value(&call_direct(&server, &commit, changed).await);
+                    assert_eq!(
+                        refused["error"]["code"], "operation.business_id_conflict",
+                        "{context} {field}: {refused}"
+                    );
                 }
-                let answer = call_direct(&server, &commit, args).await;
                 assert_eq!(
-                    state(),
-                    Some(ApprovalState::Consumed),
-                    "{tool} envelope={by_envelope}: {answer:?}"
+                    sent_envelopes(&rpc_requests(&rpc).await).count(),
+                    0,
+                    "{context}"
                 );
-                assert_eq!(value(&answer)["ok"], true, "{tool}");
-                assert_pre_exposure_ledger(&server);
+
+                let answer = value(&call_direct(&server, &commit, args.clone()).await);
                 assert_eq!(
-                    stellar_agent_test_support::rpc_request_count(&rpc, "sendTransaction").await,
+                    approval().state,
+                    ApprovalState::Consumed,
+                    "{context}: {answer}"
+                );
+                assert_eq!(answer["ok"], true, "{context}: {answer}");
+                assert_pre_exposure_ledger(&server);
+                let requests = rpc_requests(&rpc).await;
+                let sent: Vec<_> = sent_envelopes(&requests).collect();
+                assert_eq!(sent.len(), 1, "{context}");
+                assert_sent_as_approved(
+                    sent[0],
+                    &case,
+                    envelope.source(),
+                    ACCOUNT_SEQUENCE + if by_envelope { 1 } else { 6 },
+                    committed_ms / 1_000 + 120,
+                    &context,
+                );
+
+                let repeat = value(&call_direct(&server, &commit, args).await);
+                assert_eq!(repeat["data"]["status"], "replayed", "{context}: {repeat}");
+                assert_eq!(
+                    sent_envelopes(&rpc_requests(&rpc).await).count(),
                     1,
-                    "{tool}"
+                    "{context}"
                 );
             }
         }
-        assert!(failures.is_empty(), "{failures:?}");
     }
 
     /// A profile under `dir` whose window key and audit chain key live in the

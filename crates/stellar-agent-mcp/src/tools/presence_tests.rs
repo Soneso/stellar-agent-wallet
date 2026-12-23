@@ -31,10 +31,11 @@ use stellar_agent_test_support::webauthn::{
     FLAG_UP, FLAG_UV, TestAssertion, TestAuthenticator, fixture_authenticator,
 };
 
+use super::common::tests::install_wall_clock;
 use super::common::tests::mainnet::{
     ClassicRun, Fixture, REMOTE_CREDENTIAL, Tool, X402Run, approval_for, assert_no_pre_send_entry,
-    assert_x402_refused_before_intent, authorizations, install_wall_clock, is_consumed,
-    remote_approval, rule_index_of, stored_approval, wire, x402_args,
+    assert_x402_refused_before_intent, authorizations, is_consumed, remote_approval, rule_index_of,
+    stored_approval, wire, x402_args,
 };
 use super::common::{
     DispatchOutcome, GatedApprovalKind, approval_required_indistinguishable,
@@ -416,14 +417,6 @@ mod producers {
         (args, handle)
     }
 
-    fn kind(tool: Tool) -> ApprovedKind {
-        match tool {
-            Tool::Pay | Tool::CreateAccount => ApprovedKind::Payment,
-            Tool::Trustline => ApprovedKind::Trustline,
-            Tool::Claim => ApprovedKind::Claim,
-        }
-    }
-
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial(clock)]
@@ -455,7 +448,7 @@ mod producers {
                 let record = record.unwrap().record;
                 assert_eq!(
                     record.kind,
-                    kind(tool),
+                    tool.approved_kind(),
                     "the record keeps the approval kind"
                 );
                 assert_eq!(record.created_at_ms, run.entry.created_at_unix_ms);
@@ -1083,7 +1076,7 @@ mod producers {
                 };
                 let _published = publish_scope(
                     &run.f.server,
-                    kind(tool),
+                    tool.approved_kind(),
                     mode != "unready",
                     if mode == "capacity" {
                         MAX_SLOTS
@@ -1286,7 +1279,12 @@ mod producers {
     async fn a_published_canonical_payment_binds_the_intent_digest() {
         use stellar_agent_core::approval::subject::SubjectKind;
         let run = ClassicRun::unconsented(Tool::Pay).await;
-        let _published = publish_scope(&run.f.server, kind(Tool::Pay), true, MAX_SLOTS - 1);
+        let _published = publish_scope(
+            &run.f.server,
+            Tool::Pay.approved_kind(),
+            true,
+            MAX_SLOTS - 1,
+        );
         let mut args = Tool::Pay.prepare_args(&run.f);
         args["business_id"] = serde_json::json!(crate::tools::common::tests::fresh_business_id());
         let response = wire(&Tool::Pay.prepare(&run.f.server, &args).await);
@@ -1331,7 +1329,8 @@ mod producers {
         use super::super::common::tests::mainnet::require_approval_rules;
         for tool in Tool::ALL {
             let run = ClassicRun::unconsented(tool).await;
-            let _published = publish_scope(&run.f.server, kind(tool), true, MAX_SLOTS - 1);
+            let _published =
+                publish_scope(&run.f.server, tool.approved_kind(), true, MAX_SLOTS - 1);
             let (args, _) = fresh(&run);
             let first = wire(&tool.prepare(&run.f.server, &args).await);
             assert_eq!(first["ok"], true, "{tool:?}: {first}");
@@ -1516,7 +1515,7 @@ mod producers {
                     .expect("the unpublished preparation opens its record");
                 let _published = publish_scope(
                     &run.f.server,
-                    kind(tool),
+                    tool.approved_kind(),
                     true,
                     if full { MAX_SLOTS } else { MAX_SLOTS - 1 },
                 );
@@ -1951,7 +1950,7 @@ mod producers {
         for tool in Tool::ALL {
             for mode in ["corrupt", "store"] {
                 let run = ClassicRun::unconsented(tool).await;
-                let _published = publish_scope(&run.f.server, kind(tool), true, 0);
+                let _published = publish_scope(&run.f.server, tool.approved_kind(), true, 0);
                 let (args, handle) = fresh(&run);
                 let torn = (mode == "corrupt").then(|| tear_evidence(&run.f.server));
                 let inbox = std::fs::read(store_path(&run.f)).unwrap();

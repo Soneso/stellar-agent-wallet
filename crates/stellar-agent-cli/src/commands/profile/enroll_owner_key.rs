@@ -75,7 +75,7 @@ pub(crate) struct EnrollOwnerKeyArgs {
     /// Profile whose owner public key should be enrolled.
     ///
     /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
-    /// A mainnet profile must be named with this flag.
+    /// A profile with mainnet protections must be named with this flag.
     #[arg(long = "profile", value_name = "NAME")]
     pub(crate) profile: Option<String>,
 
@@ -427,7 +427,7 @@ fn authorize_at(
         let detail = if nonce {
             let nonce_entry = protections_enablement_entry_ref(window_key);
             format!(
-                "profile '{profile_name}' holds a mainnet enablement nonce at keyring service \
+                "profile '{profile_name}' holds an enablement nonce at keyring service \
                  '{}' account '{}' but stores no policy pin at account '{}'; remove the nonce \
                  entry with the platform keyring tool, run `stellar-agent profile \
                  enable-mainnet --profile {profile_name}`, and sign the rebound policy",

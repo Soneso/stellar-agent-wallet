@@ -3,7 +3,7 @@
 //! Parent module for all account-management subcommands. Currently contains:
 //!
 //! - [`create`]: create a new Stellar account on-chain via sponsored
-//!   `CreateAccount` op or via Friendbot (testnet only).
+//!   `CreateAccount` op or via Friendbot (standard testnet only).
 //! - [`deploy_c`]: deploy a new OpenZeppelin smart-account (C-account)
 //!   contract instance via Soroban `CreateContractV2`.
 //!
@@ -36,12 +36,13 @@ enum AccountsSubcommand {
     /// Supports two mutually-exclusive modes:
     ///
     /// **Sponsored mode** (`--sponsor` + signer + `--starting-balance`): submits
-    /// a `CreateAccount` op signed by the sponsor account. On mainnet it runs
-    /// under the mainnet authorization and refuses `--generate`.
+    /// a `CreateAccount` op signed by the sponsor account. With mainnet
+    /// protections it runs under the checked authorization and refuses
+    /// `--generate`.
     ///
     /// **Friendbot mode** (`--fund-with-friendbot`): funds the account via the
-    /// Stellar Friendbot HTTP endpoint. Testnet only; structurally refused on
-    /// mainnet.
+    /// Stellar Friendbot HTTP endpoint. Standard testnet only; refused on
+    /// mainnet and protected testnet.
     Create(Box<create::CreateArgs>),
 
     /// Deploy a new OpenZeppelin smart-account (C-account) contract instance.

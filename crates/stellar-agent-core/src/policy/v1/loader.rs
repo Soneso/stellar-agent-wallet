@@ -2086,13 +2086,13 @@ mod tests {
                 (
                     v2_mainnet("[mainnet]"),
                     format!(
-                        "mainnet: unknown key; the mainnet table accepts {}",
+                        "unknown key; the table of the mainnet protections accepts {}",
                         crate::policy::v1::schema::PROTECTIONS_KEYS.join(", ")
                     ),
                 ),
                 (
                     v2_mainnet("[mainnet.cross_check_thresholds]"),
-                    "mainnet.cross_check_thresholds: unknown key; the thresholds table accepts \
+                    "cross_check_thresholds: unknown key; the thresholds table accepts \
                      native and asset identities"
                         .to_owned(),
                 ),
@@ -4388,7 +4388,7 @@ decision = "deny"
             matches!(
                 err,
                 PolicyError::PolicyFileParseFailed { ref detail }
-                    if detail == "mainnet.approval_origin must be a canonical HTTPS DNS origin"
+                    if detail == "approval_origin must be a canonical HTTPS DNS origin"
             ),
             "{err:?}"
         );

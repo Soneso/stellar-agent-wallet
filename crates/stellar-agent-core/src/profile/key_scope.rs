@@ -296,7 +296,7 @@ const POOL_DEFAULT: &str = "pool_master_key_id (default)";
 const OWNER_CANONICAL: &str = "policy_owner_key_id (canonical)";
 const WINDOW_GENERATION: &str = "policy_window_state_key_id (generation)";
 const WINDOW_POLICY_PIN: &str = "policy_window_state_key_id (policy pin)";
-const WINDOW_ENABLEMENT: &str = "policy_window_state_key_id (mainnet enablement)";
+const WINDOW_ENABLEMENT: &str = "policy_window_state_key_id (enablement)";
 const RULE_APPROVALS_SPENT: &str = "attestation_key_id (spent rule approvals)";
 const SIGNER_IDENTITY: &str = "mcp_signer_default (enrolled identity)";
 const AUDIT_BINDING: &str = "audit binding (derived)";
@@ -1269,7 +1269,7 @@ mod tests {
         derived_collision(MPP_GENERATION_INTENT);
     }
 
-    /// The policy pin, the mainnet enablement nonce, and the signer identity
+    /// The policy pin, the enablement nonce, and the signer identity
     /// record are enumerated, so a sibling naming one is found from both
     /// sides.
     #[test]
@@ -1310,7 +1310,7 @@ mod tests {
 
     /// Every finding a coordinate in a profile file or an environment overlay
     /// can raise names the fields, the sibling and the derived default, and
-    /// neither the mainnet refusal nor the warnings that follow it carry the
+    /// neither the protected refusal nor the warnings that follow it carry the
     /// coordinate.
     #[test]
     #[serial_test::serial]

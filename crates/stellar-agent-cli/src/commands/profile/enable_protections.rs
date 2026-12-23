@@ -505,7 +505,7 @@ pub(super) fn execute(
     let signer = enrolled_signer_pin(name, profile)
         .map_err(|e| e.to_string())
         .and_then(|pin| {
-            let pin = pin.ok_or_else(|| "mainnet signer pin absent".to_owned())?;
+            let pin = pin.ok_or_else(|| "signer pin absent".to_owned())?;
             let key = stellar_strkey::ed25519::PublicKey::from_string(&pin)
                 .map_err(|e| e.to_string())?
                 .0;
@@ -804,7 +804,7 @@ fn refuse_absent_pin(
     Err((
         PolicyError::PinAbsent.wire_code(),
         format!(
-            "the installation holds a mainnet enablement nonce but no policy pin, and no wallet \
+            "the installation holds an enablement nonce but no policy pin, and no wallet \
              command establishes the pin of an enabled installation; remove the keyring entry \
              with service '{}' and account '{}' with the platform keyring tool, rerun \
              `stellar-agent profile enable-protections --profile {name}` (alias enable-mainnet), and sign the rebound \
@@ -913,7 +913,9 @@ fn ensure_policy_pin(
             &profile.network_passphrase,
         )
         .map_err(error)?;
-        return Err(precondition("sign a v2 policy before enabling mainnet"));
+        return Err(precondition(
+            "sign a v2 policy before enabling the protections",
+        ));
     }
     pin_provisioning_policy(
         &PolicyLoad {
@@ -2382,7 +2384,7 @@ mod tests {
             let (refused, detail) = fixture.run().unwrap_err();
             assert_eq!(refused, code, "{body}: {detail}");
             if body == "v1" {
-                assert_eq!(detail, "sign a v2 policy before enabling mainnet");
+                assert_eq!(detail, "sign a v2 policy before enabling the protections");
             }
             assert_eq!(get(&fixture.nonce_ref()), None, "{body}");
             assert!(!fixture.dir.path().join("audit.jsonl").exists(), "{body}");

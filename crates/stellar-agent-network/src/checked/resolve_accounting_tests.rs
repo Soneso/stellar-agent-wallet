@@ -1976,7 +1976,7 @@ fn checked_invalidation_retains_claimed_holds_and_warns_once() {
     let warnings = capture.seen();
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     for (field, expected) in [
-        ("message", "mainnet authorization cleanup failed"),
+        ("message", "protected authorization cleanup failed"),
         ("path", "consume_message_sign"),
         ("precondition", "store_unavailable"),
     ] {
@@ -2142,7 +2142,7 @@ fn checked_accounting_reporting_preserves_result_and_fields() {
     let warnings = capture.seen();
     assert_eq!(warnings.len(), 1);
     for (field, expected) in [
-        ("message", "mainnet authorization refused"),
+        ("message", "protected authorization refused"),
         ("path", "accounting-test"),
         ("precondition", "clock_unavailable"),
         ("detail", "bound detail"),

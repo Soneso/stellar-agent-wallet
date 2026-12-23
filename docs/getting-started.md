@@ -237,7 +237,7 @@ If you hold no account yet, `accounts create` generates one and funds it in a
 single step. `--generate` mints a fresh ed25519 keypair in-process and returns
 both the G-strkey and the secret in the JSON envelope (the secret in
 `data.secret_key`, never in `--output table` and never logged).
-`--fund-with-friendbot` funds it from Friendbot (testnet only):
+`--fund-with-friendbot` funds it from Friendbot (standard testnet only):
 
 ```bash
 stellar-agent accounts create --generate --fund-with-friendbot
@@ -971,7 +971,7 @@ instead names the missing prerequisite.
 
 Report an authorization refusal to the operator. The operator reads the failed
 check in the `precondition` field of the warn-level log entry
-`mainnet authorization refused`. For missing enablement, sign a v2 policy,
+`protected authorization refused`. For missing enablement, sign a v2 policy,
 run `profile enable-mainnet`, complete the policy, then run `profile sign-policy`.
 Then restart the MCP server. CLI entry checks can refuse missing engine,
 verified policy, or enablement before the resolver runs.
@@ -988,7 +988,8 @@ the owner-signed policy as an approval credential:
 1. Run `stellar-agent approve credential enroll --profile <NAME>`, create the
    passkey in the local browser, and type the code the page shows.
 2. Review the printed `policy_entry_toml` and add it to
-   `mainnet.approval_credentials` in the policy file.
+   `[protections].approval_credentials` in the policy file (legacy
+   `[mainnet].approval_credentials` is also accepted).
 3. Sign the policy with `profile sign-policy`, which assigns a higher sequence.
 4. Restart the MCP server and every `approve serve` inbox of the profile.
 
