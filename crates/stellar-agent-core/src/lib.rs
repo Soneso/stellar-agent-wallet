@@ -135,7 +135,7 @@ pub mod policy;
 
 /// Proofs, decisions, and checked facts that core owns for authorizing
 /// writes on mainnet and on a protected testnet profile.
-pub mod mainnet;
+pub mod protected;
 
 /// Per-profile wallet configuration.
 ///

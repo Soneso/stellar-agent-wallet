@@ -15,7 +15,7 @@ fn inspect(fx: &Fx, now: u64) -> Result<Value, WalletError> {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn approval_status_durable_lifecycle_and_clock_views() {
     for consumed in [false, true] {
@@ -197,7 +197,7 @@ fn approval_status_durable_lifecycle_and_clock_views() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn approval_status_duplicate_durable_identity_refuses() {
     let mut fx = Fx::new(300_000);
@@ -222,7 +222,7 @@ fn approval_status_duplicate_durable_identity_refuses() {
 /// Approval status renders the retained business id of the linked operation
 /// record, and of its tombstone after compaction, verbatim.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn approval_status_renders_retained_business_ids() {
     let mut fx = Fx::new(300_000);

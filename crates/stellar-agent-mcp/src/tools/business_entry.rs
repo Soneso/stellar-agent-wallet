@@ -19,9 +19,9 @@ use stellar_agent_core::audit_log::{AuditOutbox, PolicyDecision};
 use stellar_agent_core::error::{
     ApprovalFailure, InternalError, SubmissionError, ValidationError, WalletError,
 };
-use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
+use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
+use stellar_agent_network::checked::CheckedConsumer;
 use stellar_agent_network::fees::ClassicFeeChoice;
-use stellar_agent_network::mainnet::MainnetConsumer;
 use stellar_agent_network::operation_entry::{
     self, ApprovalAttempt, ClassicEntry, CommitEntry, CommitPreview, ConsentAdmission,
     EnvelopeFacts, IdentityFacts, IntentBaseFacts, OpenedEntry, Preparation,
@@ -668,9 +668,11 @@ impl WalletServer {
             let intent = if handle.intent().kind()
                 == stellar_agent_network::policy_state::SlotKind::Canonical
             {
-                let policy = self.current_mainnet_policy().ok_or(WalletError::Approval(
-                    ApprovalFailure::PresencePolicyUnavailable,
-                ))?;
+                let policy = self
+                    .current_protected_policy()
+                    .ok_or(WalletError::Approval(
+                        ApprovalFailure::PresencePolicyUnavailable,
+                    ))?;
                 operation_entry::preparation_intent(handle, self.security_profile(), policy)?
             } else {
                 None
@@ -773,7 +775,7 @@ impl WalletServer {
                     detail: "the signed approval interval ends before it starts".to_owned(),
                 })
             })?;
-        let subject = stellar_agent_core::approval::mainnet_consent_subject(
+        let subject = stellar_agent_core::approval::presence_consent_subject(
             entry,
             &stellar_agent_core::approval::AttestationBinding::new(
                 &self.profile_name_for_approval(),
@@ -1005,7 +1007,7 @@ impl WalletServer {
     pub(super) fn canonical_prepare_entry(
         &self,
         business_id: BusinessId,
-        consumer: MainnetConsumer,
+        consumer: CheckedConsumer,
         source: &str,
         fee_choice: ClassicFeeChoice,
         memo: &stellar_xdr::Memo,
@@ -1031,7 +1033,7 @@ impl WalletServer {
             .operation_step(|recorder| {
                 operation_entry::lookup_canonical(recorder, &business_id, base, facts)
             })
-            .map_err(|error| classic_refusal(&error, consumer == MainnetConsumer::McpPay))?;
+            .map_err(|error| classic_refusal(&error, consumer == CheckedConsumer::McpPay))?;
         let resume = match entry {
             ClassicEntry::Build => None,
             ClassicEntry::Resume(handle) => Some(handle),
@@ -1598,7 +1600,7 @@ impl<'s> X402Steps<'s> {
         Ok(Some(attempt))
     }
 
-    /// Returns the exposure callback for `X402MainnetProofs::create_payment_with_timeout`.
+    /// Returns the exposure callback for `X402CheckedProofs::create_payment_with_timeout`.
     pub(super) fn expose_hook(&self) -> stellar_agent_x402::exact::BeforeExposure<'_> {
         Box::new(move |transmit| self.expose(transmit))
     }
@@ -1724,15 +1726,15 @@ mod tests {
 
     #[test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn classic_writer_uses_one_captured_time() {
         use std::sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
         };
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
-        let fixture = MainnetConsentFixture::new("classic-clock");
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
+        let fixture = ProtectedConsentFixture::new("classic-clock");
         stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(fixture.name());
         let coordinate = &fixture.profile().audit_log_hash_chain_key_id;
         use base64::Engine as _;
@@ -1871,14 +1873,14 @@ mod tests {
     }
 
     fn producer_fixture() -> (
-        stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture,
+        stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture,
         WalletServer,
         PendingApproval,
         OperationHandle,
     ) {
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_network::policy_state::{IntentSlot, OpenOutcome, OpenRequest};
-        let fixture = MainnetConsentFixture::new("producer-refusal");
+        let fixture = ProtectedConsentFixture::new("producer-refusal");
         stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(fixture.name());
         use base64::Engine as _;
         let coordinate = &fixture.profile().audit_log_hash_chain_key_id;
@@ -2056,7 +2058,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     #[allow(clippy::panic, reason = "test assertions")]
     fn published_admission_refusal_does_not_reconcile_unpersisted_nonce() {
@@ -2133,11 +2135,12 @@ mod tests {
     #[allow(clippy::panic, reason = "test assertions")]
     fn retained_winner_adapter(kind: ApprovedKind, competing: bool) {
         use stellar_agent_core::approval::{
-            AttestationBinding, mainnet_consent_subject, mainnet_fixtures::MainnetConsentFixture,
+            AttestationBinding, presence_consent_subject,
+            protected_fixtures::ProtectedConsentFixture,
         };
         use stellar_agent_network::policy_state::{IntentSlot, OpenOutcome, OpenRequest};
         for published in [false, true] {
-            let fixture = MainnetConsentFixture::new("winner-mcp");
+            let fixture = ProtectedConsentFixture::new("winner-mcp");
             stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(fixture.name());
             let coordinate = &fixture.profile().audit_log_hash_chain_key_id;
             use base64::Engine as _;
@@ -2163,7 +2166,7 @@ mod tests {
             if let ApprovalKind::X402Payment { home_domain, .. } = &mut entry.kind {
                 *home_domain = Some("merchant.example".into());
             }
-            let subject = mainnet_consent_subject(
+            let subject = presence_consent_subject(
                 &entry,
                 &AttestationBinding::new(fixture.name(), "stellar:mainnet"),
             )
@@ -2210,7 +2213,7 @@ mod tests {
                     intent: stellar_agent_network::policy_state::X402Intent {
                         network: "stellar:mainnet".into(),
                         asset: asset.clone(),
-                        payer: MainnetConsentFixture::x402_payer(),
+                        payer: ProtectedConsentFixture::x402_payer(),
                         pay_to: payee.clone(),
                         amount: amount.clone(),
                         home_domain: None,
@@ -2478,7 +2481,7 @@ mod tests {
         ($name:ident, $kind:ident) => {
             #[test]
             #[serial_test::serial(keyring)]
-            #[serial_test::serial(mainnet_clock)]
+            #[serial_test::serial(clock)]
             #[serial_test::serial]
             fn $name() {
                 retained_winner_adapter(ApprovedKind::$kind, false);
@@ -2491,7 +2494,7 @@ mod tests {
     winner_adapter!(x402_winner_validates_fresh_and_existing, X402Payment);
     #[test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn competing_winner_validates_before_return() {
         retained_winner_adapter(ApprovedKind::Payment, true);
@@ -2511,7 +2514,7 @@ mod tests {
         pub(in crate::tools) fn classic_prepare_entry(
             &self,
             business_id: BusinessId,
-            consumer: MainnetConsumer,
+            consumer: CheckedConsumer,
             source: &str,
             fee_choice: ClassicFeeChoice,
             memo: &stellar_xdr::Memo,
@@ -2600,7 +2603,7 @@ mod tests {
         let operation = server
             .canonical_prepare_entry(
                 id.clone(),
-                MainnetConsumer::McpCreateAccount,
+                CheckedConsumer::McpCreateAccount,
                 f.envelope.source(),
                 ClassicFeeChoice::Explicit(500),
                 &stellar_xdr::Memo::None,
@@ -2649,7 +2652,7 @@ mod tests {
             IntentBaseFacts::new(
                 server.security_profile(),
                 f.envelope.source(),
-                server.current_mainnet_policy().unwrap(),
+                server.current_protected_policy().unwrap(),
                 ClassicFeeChoice::Explicit(500),
                 MemoFact::None,
             ),
@@ -2745,7 +2748,7 @@ mod tests {
             IntentBaseFacts::new(
                 server.security_profile(),
                 f.envelope.source(),
-                server.current_mainnet_policy().unwrap(),
+                server.current_protected_policy().unwrap(),
                 ClassicFeeChoice::Explicit(500),
                 MemoFact::None,
             ),
@@ -2791,7 +2794,7 @@ mod tests {
                 IntentBaseFacts::new(
                     server.security_profile(),
                     f.envelope.source(),
-                    server.current_mainnet_policy().unwrap(),
+                    server.current_protected_policy().unwrap(),
                     ClassicFeeChoice::Explicit(500),
                     MemoFact::None,
                 ),
@@ -2820,7 +2823,7 @@ mod tests {
             IntentBaseFacts::new(
                 server.security_profile(),
                 f.envelope.source(),
-                server.current_mainnet_policy().unwrap(),
+                server.current_protected_policy().unwrap(),
                 ClassicFeeChoice::Explicit(500),
                 MemoFact::None,
             ),
@@ -3106,7 +3109,7 @@ mod tests {
                                                 requirements: server
                                                     .security_profile()
                                                     .protection_requirements(),
-                                                policy: server.current_mainnet_policy().unwrap(),
+                                                policy: server.current_protected_policy().unwrap(),
                                                 operation: Some((
                                                     *handle.id().as_bytes(),
                                                     now + 301_000,

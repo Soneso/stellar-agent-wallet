@@ -56,7 +56,7 @@ SEP-43 transaction tools keep their own policy decision for the same envelope.
 | `SacTransferFee { total_stroops: u32, inclusion_bid_stroops: u32, resource_stroops: u32 }` | Returns the checked decomposition of the envelope fee. |
 | `refuse_contract_destination(destination: &str, memo: bool) -> Result<(), SacPaymentError>` | Refuses a canonical C or W destination: `MemoUnsupported` with a memo, otherwise `Unavailable`. Other text passes to its own checks. |
 | `refuse_contract_transfer(envelope_xdr: &str, context: Option<&SacPaymentContext>) -> Result<(), SacPaymentError>` | Passes envelopes that are not one transfer invocation. Otherwise returns the verifier's reason, `Invalid` without context, or `Unavailable` once verified. |
-| `TxSignRequest<'a>::sac_payment_context: Option<&'a SacPaymentContext>` | Proves a contract transfer for a payment consumer before the endpoint probe. `MainnetAuthorizationError::ContractPayment` keeps the closed code through the wallet and signing-path errors. Current callers pass `None`. |
+| `TxSignRequest<'a>::sac_payment_context: Option<&'a SacPaymentContext>` | Proves a contract transfer for a payment consumer before the endpoint probe. `CheckedAuthorizationError::ContractPayment` keeps the closed code through the wallet and signing-path errors. Current callers pass `None`. |
 
 `VerifiedSacPayment` has private construction and no deserializer. It accepts
 signed envelopes for inspection without authenticating their signatures.
@@ -186,7 +186,7 @@ The table distinguishes tested properties from operational claims that are not p
 | Mechanism | Scope | Lock lifetime | Result under contention | Across a restart | Exceptions and evidence per claim |
 |---|---|---|---|---|---|
 | Nonce replay window | Per `WalletServer` instance; one server per process. Instance scope: not pinned. | In-process mutex for replay-window access; lifetime: not pinned. | Reusing a nonce refuses: `replay_rejected` in nonce `replay_rejected.rs`. Mint and verify: `mint_verify_round_trip_happy_path` in `crates/stellar-agent-nonce/tests/nonce/mint_verify_round_trip.rs`. | Every mint in one process shares one boot salt: `boot_nonce_stable_within_process` and `boot_nonce_must_be_identical_across_instances` in `crates/stellar-agent-nonce/tests/nonce/boot_nonce_invalidates_pre_restart.rs`. A fresh salt per process: not pinned. | A different boot salt changes the HMAC: `mint::tests::compute_tag_differs_on_boot_nonce`. A nonce from another boot therefore fails authentication; an actual process restart is not pinned. A changed salt fails authentication: `a_changed_salt_byte_fails_verification` in `crates/stellar-agent-nonce/tests/nonce/salt_binding.rs`. |
-| Sequence floor | Advisory per MCP server and source account. Scope: not pinned. | In-process mutex during tracker access; lifetime: not pinned. | Bounded catch-up never invents a sequence: `sequence_floor::tests::proceeds_with_stale_value_after_window_exhausted` in network. An outer bad sequence maps to `submission.sequence_number_stale`: `get_failed_outer_tx_bad_seq_yields_sequence_number_stale` in network `submit_integration.rs`. Under checked pair policy, atomic pre-sign pair admission under the window lock excludes concurrent signers before signing: `policy_state::ledger::tests::mainnet_pair_admission_is_atomic_before_signing`. | The advisory floor is lost; restart behavior: not pinned. Durable protected pair ownership survives store reopen: `policy_state::ledger::tests::mainnet_pair_admission_survives_restart_and_handoff`. Actual process restart: not pinned. | Under ordinary Testnet policy a race between processes can still reach submission and fail stale; that process race is not pinned. Under protected policy, durable pair admission refuses a second signer before signing even when the advisory floor is stale or absent. |
+| Sequence floor | Advisory per MCP server and source account. Scope: not pinned. | In-process mutex during tracker access; lifetime: not pinned. | Bounded catch-up never invents a sequence: `sequence_floor::tests::proceeds_with_stale_value_after_window_exhausted` in network. An outer bad sequence maps to `submission.sequence_number_stale`: `get_failed_outer_tx_bad_seq_yields_sequence_number_stale` in network `submit_integration.rs`. Under checked pair policy, atomic pre-sign pair admission under the window lock excludes concurrent signers before signing: `policy_state::ledger::tests::checked_pair_admission_is_atomic_before_signing`. | The advisory floor is lost; restart behavior: not pinned. Durable protected pair ownership survives store reopen: `policy_state::ledger::tests::checked_pair_admission_survives_restart_and_handoff`. Actual process restart: not pinned. | Under ordinary Testnet policy a race between processes can still reach submission and fail stale; that process race is not pinned. Under protected policy, durable pair admission refuses a second signer before signing even when the advisory floor is stale or absent. |
 | Pool allocator | One shared `ChannelPool` instance. | Exclusive in-process lease until release: `n4_m8_exactly_n_succeed_m_minus_n_exhausted_immediately` in `crates/stellar-agent-pool/tests/concurrency.rs`. | Full pool refuses immediately: `acquire_returns_exhausted_immediately_when_full` in the same file. | Two processes using one pool state can lease the same channel; not pinned. | A collision surfaces as a sequence refusal at submit, with no authorization effect; cross-process behavior: not pinned. |
 | Keyring store registration and entries | Registration is per process, last writer wins; not pinned. Persistent entries are shared. | Backend registration has no cross-process exclusion; not pinned. | A rotation through one headless handle is read by another at its next read: network `keyring::tests::a_rotation_is_visible_to_another_headless_store_handle`. | Entries persist; an actual restart is not pinned by the two-handle test. | Platform-keyring rotation visibility is not pinned by the headless test. |
 | Receipt store | Per receipt file. | Advisory sidecar lock during mutation, with bounded retries: core `profile::receipt::tests::a_held_sidecar_lock_refuses_a_write_after_the_bounded_retry`. | Duplicate envelope: `the_same_envelope_twice_reports_already_present`; source and sequence: `a_second_submission_at_the_same_sequence_is_refused`; approval: `approval_hold_survives_reopen_and_refuses_another_sequence`, all in core `profile::receipt::tests`. Wire mapping under lock contention: not pinned here. | Approval identity survives reopen: the approval-hold test. Actual restart: not pinned. | With ordinary receipt policy a failed receipt frees its sequence; protected pair policy requires checked release evidence independently of display status: `a_settled_receipt_does_not_block_the_same_sequence`. |
@@ -1495,9 +1495,9 @@ Intent network IDs remain SHA-256 of the checked context's actual passphrase.
 Submit checks receipt profile before applying the shared actual-chain comparison.
 
 The authorization module owns
-[the sealing boundary](../../crates/stellar-agent-network/src/mainnet/authorization.rs#L19),
-[one signature per Soroban intent](../../crates/stellar-agent-network/src/mainnet/authorization.rs#L40),
-and [behavior without mainnet writes](../../crates/stellar-agent-network/src/mainnet/authorization.rs#L52).
+[the sealing boundary](../../crates/stellar-agent-network/src/checked/authorization.rs#L19),
+[one signature per Soroban intent](../../crates/stellar-agent-network/src/checked/authorization.rs#L40),
+and [behavior without mainnet writes](../../crates/stellar-agent-network/src/checked/authorization.rs#L52).
 These contracts cover private construction, observations, binding checks, expiry, and relinquished Soroban signing authority.
 Checked classic submission accepts protected Testnet through the library in both builds.
 Checked library message resolution, consumption and receipt validation work on protected Testnet in both builds.
@@ -1607,9 +1607,9 @@ reverify the receipt against the current policy and exact asset tuple.
 
 Protected consent uses a version 5 attestation, or version 6 for a canonical
 intent, with a mainnet passkey approver and a WebAuthn presence receipt. The
-attester takes a `ConsentAuthorization`. A mainnet binding admits only an
-authorization carrying a `VerifiedMainnetPresence` from
-`verify_mainnet_presence` and the current owner-signed policy. `Standard`
+attester takes a `ConsentAuthorization`. A protected binding admits only an
+authorization carrying a `VerifiedPresence` from
+`verify_presence` and the current owner-signed policy. `Standard`
 refuses on a mainnet binding with `approval.presence_required` before any key
 read, row, or store write.
 
@@ -1636,10 +1636,10 @@ script passes that `rp_id` to the browser. No origin maps to another
 relying-party ID, and no policy admits both forms.
 
 The ceremony issues one challenge per pending entry under the policy that
-`MainnetApprovalAuthority` loads from the persisted profile's owner key,
-signed policy, pin, and enablement. `issue_mainnet_presence` serves a
+`PresenceApprovalAuthority` loads from the persisted profile's owner key,
+signed policy, pin, and enablement. `issue_presence` serves a
 localhost listener and refuses under a signed origin with
-`approval.presence_invalid`. `issue_mainnet_intent_presence` takes the
+`approval.presence_invalid`. `issue_intent_presence` takes the
 listener and an optional classic intent. Issue and verification refuse an
 intent for another chain or another record kind with
 `approval.presence_invalid`. A localhost listener names its bound origin. A signed-origin listener names a `ListenerIdentity`, the policy
@@ -2251,7 +2251,7 @@ Inside `pre_send_inner`, a window precheck error skips the pending row and reser
 Exposed refusal handling preserves existing records and attempts retention
 only at the stages it reaches.
 
-On the authorized mainnet path, classic send-by is the envelope's `maxTime` less `MAINNET_SEND_MARGIN_SECONDS` (30 s), capped by authority expiry and persisted on the attempt (`AttemptRequest.send_by_ms`, unchanged across restart). The resolver and submit entry refuse a deadline inside that margin before their requests, with `network.mainnet_authorization_refused` and the logged label `deadline_within_margin`. Protected MCP envelope rebuilds refuse with `simulation.deadline_invalid` after their earlier entry, semantic and authority checks, before protocol nonce verification and signing. They preserve the accepted zero-minimum Time bounds and compare the rebuilt envelope exactly; standard rebuilds retain absent preconditions and reject presented Time or V2 bounds by divergence. These library checks apply in both builds without enabling protected-testnet public writes. A margin of 30 s leaves the network time to take a transaction sent at the send-by instant before its time bound closes.
+On the authorized path, classic send-by is the envelope's `maxTime` less `PROTECTED_SEND_MARGIN_SECONDS` (30 s), capped by authority expiry and persisted on the attempt (`AttemptRequest.send_by_ms`, unchanged across restart). The resolver and submit entry refuse a deadline inside that margin before their requests, with `network.mainnet_authorization_refused` and the logged label `deadline_within_margin`. Protected MCP envelope rebuilds refuse with `simulation.deadline_invalid` after their earlier entry, semantic and authority checks, before protocol nonce verification and signing. They preserve the accepted zero-minimum Time bounds and compare the rebuilt envelope exactly; standard rebuilds retain absent preconditions and reject presented Time or V2 bounds by divergence. These library checks apply in both builds without enabling protected-testnet public writes. A margin of 30 s leaves the network time to take a transaction sent at the send-by instant before its time bound closes.
 
 For authorized x402 payments, the library reads `getLatestLedger` before creating the authorization and again after signing. It measures headroom from the highest ledger it has seen, including the unsigned simulation, both readiness checks, the oracle, the fresh reads and any earlier ledger passed through `with_observed_ledger`. With fewer than six ledgers left, the library returns `X402Error::Margin`. With exactly six left before authorization, `send_by_ms == observed_at_ms`, so it returns `X402Error::Deadline` without creating an authorization or reserving funds. Both errors use `network.mainnet_authorization_refused`. Seven ledgers allow the payment to proceed if the deadline has not passed. Preparation checks the cumulative 30-second budget before and after `resolve_soroban_intent` without cancelling or time-limiting the resolver's interior; on post-return expiry, the minted authorization is immediately guarded and invalidated unconsumed before signing. After the persistence and pre-sign callbacks return, the original preparation deadline and wall-clock `send_by_ms` are rechecked immediately before signing. Signed re-simulation is the first transmission of signed bytes and is bounded by `min(signed_phase_start + submit_timeout, send_by_ms)`, rechecking the unchanged wall-clock `send_by_ms` before the first transmission and before every busy retry (`simulate_transaction_envelope_within`). No ledger read runs after exposure; MCP release checks only the wall clock against the `AuthorizedPayment.send_by_ms` field through one shared helper before child consumption (cleaning up the unconsumed child while retaining exposed obligations) and again at final handoff after child and pending-approval consumption (retaining consumed records).
 
@@ -2803,7 +2803,7 @@ The authorized SEP-10 completion refuses an unreadable clock and verifies its ow
 signature before submission. Its precondition labels for these refusals are
 `clock_unavailable` and `signature_invalid`. The `Debug` output of
 `MessageUseReceipt` shows only its domain, identifier, and home domain.
-`MainnetIdentityInputs` shows only the profile, and `PreparedEphemeralAuth`
+`CheckedIdentityInputs` shows only the profile, and `PreparedEphemeralAuth`
 shows only its account and home domain. The verified session redacts its JWT to
 the first and last eight characters.
 
@@ -3847,7 +3847,7 @@ reset unchanged. Status uses authenticated inspection and writes nothing.
 
 Each reported primary authorization refusal emits one warn-level entry with `path`,
 `precondition`, and message `mainnet authorization refused`. `precondition`
-uses stable snake-case labels from `MainnetPrecondition`. The labels identify
+uses stable snake-case labels from `CheckedPrecondition`. The labels identify
 failed checks, not separate public wire codes. The public code remains
 `network.mainnet_authorization_refused`. Context entry refusal instead logs
 `mainnet write context refused`. The MCP identity mapper of the authenticated

@@ -618,11 +618,11 @@ pub(crate) mod tests {
     /// same recovery object.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn status_handlers_forward_retry_on_a_managed_attempt() {
-        use crate::commands::pay::tests::mainnet_full as pay;
-        use crate::common::mainnet_write_fixture::{
+        use crate::commands::pay::tests::protected_full as pay;
+        use crate::common::protected_write_fixture::{
             AGENT_SEED, DESTINATION, ISSUER, ORACLE_HOST, PRIMARY_HOST, Spec, pay_rule,
         };
         use crate::test_rpc::{ClassicRpc, last_rendered};
@@ -642,13 +642,13 @@ pub(crate) mod tests {
             .oracle(endpoints[1].clone())
             .build()
             .await;
-        let paid = pay::run(&fixture, &pay::mainnet_args(&fixture)).await;
+        let paid = pay::run(&fixture, &pay::protected_args(&fixture)).await;
         assert_eq!(paid.code, 0, "{}", paid.envelope);
         let tx_hash = paid.envelope["data"]["tx_hash"]
             .as_str()
             .expect("hash")
             .to_owned();
-        let record = |fixture: &crate::common::mainnet_write_fixture::MainnetFixture| {
+        let record = |fixture: &crate::common::protected_write_fixture::ProtectedWriteFixture| {
             fixture.window_body()["operations"]["records"][0].clone()
         };
         assert_eq!(record(&fixture)["state"], "sent_outcome_unknown");
@@ -709,7 +709,7 @@ pub(crate) mod tests {
                     })
             }
         };
-        let run_of = |fixture: &crate::common::mainnet_write_fixture::MainnetFixture| {
+        let run_of = |fixture: &crate::common::protected_write_fixture::ProtectedWriteFixture| {
             record(fixture)["attempts"][0]["recovery_run"].clone()
         };
 
@@ -791,11 +791,11 @@ pub(crate) mod tests {
     /// MCP error flag with its envelope.
     #[cfg(feature = "mainnet-write")]
     async fn both_surfaces(
-        fixture: &crate::common::mainnet_write_fixture::MainnetFixture,
+        fixture: &crate::common::protected_write_fixture::ProtectedWriteFixture,
         tx_hash: Option<&str>,
         business_id: Option<&str>,
     ) -> ((i32, serde_json::Value), (bool, serde_json::Value)) {
-        use crate::common::mainnet_write_fixture::{ORACLE_HOST, PRIMARY_HOST};
+        use crate::common::protected_write_fixture::{ORACLE_HOST, PRIMARY_HOST};
         crate::common::render::take_rendered_for_test();
         let code = super::run(&super::StatusArgs {
             tx_hash: tx_hash.map(str::to_owned),
@@ -858,7 +858,7 @@ pub(crate) mod tests {
     /// The control is a tombstone with stored standard provenance, which
     /// keeps one `getTransaction` per surface.
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn cancelled_status_preserves_protected_obligations() {
         use crate::common::selection_fixture::TestnetFixture;
@@ -1093,7 +1093,7 @@ pub(crate) mod tests {
                 predecessor: None,
                 approval_operation: None,
                 chain: self.profile.chain_id,
-                consumer: stellar_agent_network::mainnet::MainnetConsumer::CliPay,
+                consumer: stellar_agent_network::checked::CheckedConsumer::CliPay,
                 binding: DomainBinding::Transaction {
                     unsigned_envelope_sha256: envelope,
                     tx_hash,
@@ -1110,13 +1110,13 @@ pub(crate) mod tests {
                     evaluated_at_ms: now_ms,
                     governing_until_ms: now_ms
                         + crate::common::selection_fixture::FIXTURE_GOVERNING_HORIZON_MS,
-                    scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+                    scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
                 }),
                 chain_deadline_ms: None,
                 restriction_end_ms: None,
                 authorization_ttl_ms:
                     crate::common::selection_fixture::FIXTURE_AUTHORIZATION_TTL_MS,
-                bindings: stellar_agent_network::mainnet::digest::BindingFacts {
+                bindings: stellar_agent_network::checked::digest::BindingFacts {
                     endpoint: None,
                     signer: [2; 32],
                     policy: [3; 32],
@@ -1238,7 +1238,7 @@ pub(crate) mod tests {
         /// and signed policy do not load, so its protected settlement
         /// readiness refuses.
         fn break_enablement(&self) {
-            let coordinate = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+            let coordinate = stellar_agent_core::profile::schema::protections_enablement_entry_ref(
                 &self.profile.policy_window_state_key_id,
             );
             keyring_core::Entry::new(&coordinate.service, &coordinate.account)
@@ -1268,7 +1268,7 @@ pub(crate) mod tests {
     /// settlement and answers from cached results; a hash no operation
     /// exposed keeps its primary lookup on both surfaces.
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn status_target_precedes_settlement_readiness() {
         use crate::common::selection_fixture::TestnetFixture;
@@ -1418,7 +1418,7 @@ pub(crate) mod tests {
     /// provenance, the stored provenance is unchanged and nothing is sent. A
     /// protected-origin hash answers UNKNOWN with no request in every state.
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn retained_status_survives_disable_reenable() {
         use crate::common::selection_fixture::TestnetFixture;
@@ -1537,7 +1537,7 @@ pub(crate) mod tests {
                 .mount(&primary)
                 .await;
             let _routes =
-                crate::common::mainnet_write::set_test_routes(&[(PRIMARY_HOST, &primary.uri())]);
+                crate::common::protected_write::set_test_routes(&[(PRIMARY_HOST, &primary.uri())]);
             for current in [true, false] {
                 fixture.set_protected(current);
                 let mut profile = fixture.profile.clone();
@@ -1684,8 +1684,8 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]
     async fn status_selector_matrix_mainnet() {
-        use crate::commands::pay::tests::mainnet_full as pay;
-        use crate::common::mainnet_write_fixture::{
+        use crate::commands::pay::tests::protected_full as pay;
+        use crate::common::protected_write_fixture::{
             AGENT_SEED, DESTINATION, ISSUER, Spec, pay_rule,
         };
         use crate::test_rpc::ClassicRpc;
@@ -1699,7 +1699,7 @@ pub(crate) mod tests {
             .oracle(ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER]))
             .build()
             .await;
-        let args = pay::mainnet_args(&fixture);
+        let args = pay::protected_args(&fixture);
         let business_id = args.business_id.clone().expect("business id");
         let paid = pay::run(&fixture, &args).await;
         assert_eq!(paid.code, 0, "{}", paid.envelope);
@@ -1844,8 +1844,8 @@ pub(crate) mod tests {
     async fn settlement_fixture(
         name: &'static str,
         enabled: bool,
-    ) -> crate::common::mainnet_write_fixture::MainnetFixture {
-        use crate::common::mainnet_write_fixture::{
+    ) -> crate::common::protected_write_fixture::ProtectedWriteFixture {
+        use crate::common::protected_write_fixture::{
             AGENT_SEED, DESTINATION, ISSUER, Spec, pay_rule,
         };
         use crate::test_rpc::ClassicRpc;
@@ -1874,13 +1874,18 @@ pub(crate) mod tests {
 
     /// Whether the stored window still holds the seeded reservation.
     #[cfg(feature = "mainnet-write")]
-    fn holds_seeded(fixture: &crate::common::mainnet_write_fixture::MainnetFixture) -> bool {
+    fn holds_seeded(
+        fixture: &crate::common::protected_write_fixture::ProtectedWriteFixture,
+    ) -> bool {
         holds(fixture, SEEDED_HOLD)
     }
 
     /// Whether the stored window still holds the reservation `id`.
     #[cfg(feature = "mainnet-write")]
-    fn holds(fixture: &crate::common::mainnet_write_fixture::MainnetFixture, id: &str) -> bool {
+    fn holds(
+        fixture: &crate::common::protected_write_fixture::ProtectedWriteFixture,
+        id: &str,
+    ) -> bool {
         super::PersistedWindowStore::for_profile(fixture.name)
             .pending_reservations(&fixture.profile())
             .expect("window")
@@ -1891,9 +1896,9 @@ pub(crate) mod tests {
     /// The startup MCP server of `fixture`, routed to its endpoints.
     #[cfg(feature = "mainnet-write")]
     fn status_server(
-        fixture: &crate::common::mainnet_write_fixture::MainnetFixture,
+        fixture: &crate::common::protected_write_fixture::ProtectedWriteFixture,
     ) -> stellar_agent_mcp::server::WalletServer {
-        use crate::common::mainnet_write_fixture::{ORACLE_HOST, PRIMARY_HOST};
+        use crate::common::protected_write_fixture::{ORACLE_HOST, PRIMARY_HOST};
         stellar_agent_mcp::server::WalletServer::new_with_selection_and_routes_for_test(
             fixture.profile(),
             stellar_agent_core::profile::name::ProfileNameSource::Flag,
@@ -1909,7 +1914,7 @@ pub(crate) mod tests {
     /// Runs `tx status` on the seeded hold.
     #[cfg(feature = "mainnet-write")]
     async fn cli_status(
-        fixture: &crate::common::mainnet_write_fixture::MainnetFixture,
+        fixture: &crate::common::protected_write_fixture::ProtectedWriteFixture,
     ) -> (i32, serde_json::Value) {
         cli_status_of(fixture.name, SEEDED_TX).await
     }
@@ -1963,28 +1968,31 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]
     async fn status_refuses_a_moved_endpoint_before_any_settlement() {
-        use crate::common::mainnet_write_fixture::{ORACLE_HOST, PRIMARY_HOST};
+        use crate::common::protected_write_fixture::{ORACLE_HOST, PRIMARY_HOST};
         for (name, binding) in [
             ("status-moved-oracle", "on_disk_oracle_host"),
             ("status-moved-primary", "on_disk_host"),
         ] {
             let fixture = settlement_fixture(name, true).await;
             let server = status_server(&fixture);
-            let moved = |fixture: &crate::common::mainnet_write_fixture::MainnetFixture,
-                         moved: bool| {
-                match (binding, moved) {
-                    ("on_disk_host", true) => {
-                        fixture.set_stored_rpc_url("https://moved-primary.example.invalid");
+            let moved =
+                |fixture: &crate::common::protected_write_fixture::ProtectedWriteFixture,
+                 moved: bool| {
+                    match (binding, moved) {
+                        ("on_disk_host", true) => {
+                            fixture.set_stored_rpc_url("https://moved-primary.example.invalid");
+                        }
+                        ("on_disk_host", false) => {
+                            fixture.set_stored_rpc_url(&format!("https://{PRIMARY_HOST}"));
+                        }
+                        (_, true) => {
+                            fixture.set_stored_oracle_url("https://moved-oracle.example.invalid");
+                        }
+                        (_, false) => {
+                            fixture.set_stored_oracle_url(&format!("https://{ORACLE_HOST}"))
+                        }
                     }
-                    ("on_disk_host", false) => {
-                        fixture.set_stored_rpc_url(&format!("https://{PRIMARY_HOST}"));
-                    }
-                    (_, true) => {
-                        fixture.set_stored_oracle_url("https://moved-oracle.example.invalid");
-                    }
-                    (_, false) => fixture.set_stored_oracle_url(&format!("https://{ORACLE_HOST}")),
-                }
-            };
+                };
             moved(&fixture, true);
             // The policy is newer than the pin: a lookup must not advance it.
             let pin = stellar_agent_core::profile::schema::policy_pin_entry_ref(
@@ -2102,7 +2110,7 @@ pub(crate) mod tests {
     /// otherwise flips one digit of its policy signature.
     #[cfg(feature = "mainnet-write")]
     fn break_policy_load(
-        fixture: &crate::common::mainnet_write_fixture::MainnetFixture,
+        fixture: &crate::common::protected_write_fixture::ProtectedWriteFixture,
         owner_removed: bool,
     ) {
         if owner_removed {
@@ -2325,7 +2333,7 @@ pub(crate) mod tests {
     async fn status_of_an_unloadable_policy_with_an_unreadable_nonce_refuses() {
         let fixture = settlement_fixture("status-unreadable-nonce", false).await;
         break_policy_load(&fixture, false);
-        let nonce = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+        let nonce = stellar_agent_core::profile::schema::protections_enablement_entry_ref(
             &fixture.profile().policy_window_state_key_id,
         );
         stellar_agent_test_support::keyring_mock::inject_error(
@@ -2356,8 +2364,8 @@ pub(crate) mod tests {
     #[cfg(feature = "mainnet-write")]
     async fn testnet_settlement_fixture(
         name: &'static str,
-    ) -> crate::common::mainnet_write_fixture::MainnetFixture {
-        use crate::common::mainnet_write_fixture::{
+    ) -> crate::common::protected_write_fixture::ProtectedWriteFixture {
+        use crate::common::protected_write_fixture::{
             AGENT_SEED, DESTINATION, ISSUER, Spec, pay_rule,
         };
         use crate::test_rpc::ClassicRpc;
@@ -2472,9 +2480,9 @@ pub(crate) mod tests {
         use serde_json::{Value, json};
         use sha2::{Digest as _, Sha256};
 
-        use crate::commands::pay::tests::mainnet_full as pay;
-        use crate::common::mainnet_write_fixture::{
-            AGENT_SEED, DESTINATION, ISSUER, MainnetFixture, PinnedClock, Spec, pay_rule,
+        use crate::commands::pay::tests::protected_full as pay;
+        use crate::common::protected_write_fixture::{
+            AGENT_SEED, DESTINATION, ISSUER, PinnedClock, ProtectedWriteFixture, Spec, pay_rule,
         };
         use crate::test_rpc::ClassicRpc;
 
@@ -2512,7 +2520,7 @@ pub(crate) mod tests {
         /// A committed mainnet payment whose outcome is unknown, with its
         /// hold open and both endpoint scripts unarmed.
         struct Paid {
-            fixture: MainnetFixture,
+            fixture: ProtectedWriteFixture,
             answers: Answers,
             tx_hash: String,
             hold: String,
@@ -2536,7 +2544,7 @@ pub(crate) mod tests {
                     .oracle(endpoints[1].clone())
                     .build()
                     .await;
-                let paid = pay::run(&fixture, &pay::mainnet_args(&fixture)).await;
+                let paid = pay::run(&fixture, &pay::protected_args(&fixture)).await;
                 assert_eq!(paid.code, 0, "{}", paid.envelope);
                 let tx_hash = paid.envelope["data"]["tx_hash"]
                     .as_str()
@@ -2737,7 +2745,7 @@ pub(crate) mod tests {
         /// transition row with the evidence digest and both ledgers, and the
         /// hold gone from the pending list.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mcp_status_settles_an_agreed_success_at_the_due_time() {
             let paid = Paid::new("settle-mcp").await;
@@ -2755,7 +2763,7 @@ pub(crate) mod tests {
 
         /// The same settlement through `tx status` with no server.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn cli_status_settles_an_agreed_success_at_the_due_time() {
             let paid = Paid::new("settle-cli").await;
@@ -2776,7 +2784,7 @@ pub(crate) mod tests {
         /// exits 0 with UNKNOWN and keeps the hold. After the holder
         /// releases the log, the same command settles it.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn cli_status_with_a_held_audit_writer_refuses_then_settles() {
             let paid = Paid::new("settle-cli-locked").await;
@@ -2821,7 +2829,7 @@ pub(crate) mod tests {
         /// and maxTime + 6 s as `earliest_retry_ms`, keeps the hold and
         /// writes no `succeeded` row.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn status_before_the_due_time_keeps_the_hold() {
             let paid = Paid::new("settle-early").await;
@@ -2860,7 +2868,7 @@ pub(crate) mod tests {
         /// status` reads the oracle's answer once, stops on `Disagreement`,
         /// writes no `succeeded` row and keeps the hold.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn cli_status_with_an_absent_oracle_answer_keeps_the_hold() {
             let paid = Paid::new("settle-oracle-absent-cli").await;
@@ -2879,7 +2887,7 @@ pub(crate) mod tests {
         /// own payment: the tool reads the oracle's answer once, stops on
         /// `Disagreement`, writes no `succeeded` row and keeps the hold.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mcp_status_with_an_absent_oracle_answer_keeps_the_hold() {
             let paid = Paid::new("settle-oracle-absent-mcp").await;
@@ -2985,14 +2993,14 @@ pub(crate) mod tests {
         /// via verified unsigned identity, project its receipt without inventing
         /// an operation record, and unlock its `(source, sequence)` pair.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
-        async fn mainnet_pair_admission_survives_restart_and_handoff() {
-            use stellar_agent_core::mainnet::decision::AuthorityScope;
+        async fn checked_pair_admission_survives_restart_and_handoff() {
             use stellar_agent_core::profile::caip2::Caip2;
             use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
-            use stellar_agent_network::mainnet::MainnetConsumer;
-            use stellar_agent_network::mainnet::digest::BindingFacts;
+            use stellar_agent_core::protected::decision::AuthorityScope;
+            use stellar_agent_network::checked::CheckedConsumer;
+            use stellar_agent_network::checked::digest::BindingFacts;
             use stellar_agent_network::policy_state::{
                 DomainBinding, MintAuthority, MintRequest, PolicyAuthorityBinding,
             };
@@ -3057,7 +3065,7 @@ pub(crate) mod tests {
                     predecessor: None,
                     approval_operation: None,
                     chain: Caip2::Mainnet,
-                    consumer: MainnetConsumer::CliPay,
+                    consumer: CheckedConsumer::CliPay,
                     binding: DomainBinding::Transaction {
                         unsigned_envelope_sha256: unsigned_sha,
                         tx_hash,
@@ -3090,7 +3098,7 @@ pub(crate) mod tests {
                     native_reservation: None,
                 };
                 let minted = window.mint_authorization(&profile, &req).expect("mint");
-                stellar_agent_network::mainnet::test_support::claim_minted(
+                stellar_agent_network::checked::test_support::claim_minted(
                     &window, &profile, &req, &minted,
                 )
                 .expect("claim");
@@ -3103,7 +3111,7 @@ pub(crate) mod tests {
                 );
 
                 // Before recovery, distinct B at S+1 refuses with A's tx_hash and owner-only details.
-                let mut b_args = pay::mainnet_args(&fixture);
+                let mut b_args = pay::protected_args(&fixture);
                 b_args.memo_text = Some("blocked-by-claimed".to_owned());
                 let refused = pay::run(&fixture, &b_args).await;
                 assert_eq!(refused.code, 1, "{label}: {}", refused.envelope);
@@ -3164,7 +3172,7 @@ pub(crate) mod tests {
                 // Fresh independent B now succeeds!
                 clock.hand.set(base_ms);
                 *answers.lock().expect("answers") = [None, None];
-                let mut b_ok_args = pay::mainnet_args(&fixture);
+                let mut b_ok_args = pay::protected_args(&fixture);
                 b_ok_args.memo_text = Some("after-claimed-recovery".to_owned());
                 let ok = pay::run(&fixture, &b_ok_args).await;
                 assert_eq!(ok.code, 0, "{label}: {}", ok.envelope);
@@ -3179,7 +3187,7 @@ pub(crate) mod tests {
         /// nonce and owner key, report `UNKNOWN` with the compacted
         /// projection, no recovery object and no primary or oracle request.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_tombstone_status_sends_no_primary_request() {
             let paid = Paid::new("status-tombstone").await;
@@ -3259,7 +3267,7 @@ pub(crate) mod tests {
             }
             let fixture = &paid.fixture;
             fixture.delete_keyring_entry(
-                &stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+                &stellar_agent_core::profile::schema::protections_enablement_entry_ref(
                     &fixture.profile().policy_window_state_key_id,
                 ),
             );
@@ -3283,7 +3291,7 @@ pub(crate) mod tests {
         /// `WireRecord`-verified legacy orphan receipt on paired inclusion
         /// without creating a business-operation record.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn legacy_orphan_receipt_checked_recovery_releases_pair() {
             use stellar_agent_core::policy::v1::criteria::state_store::{
@@ -3402,7 +3410,7 @@ pub(crate) mod tests {
                     .expect("wire record");
 
                 // Same-pair B still refuses before checked recovery.
-                let mut b_refused_args = pay::mainnet_args(&fixture);
+                let mut b_refused_args = pay::protected_args(&fixture);
                 b_refused_args.memo_text = Some("orphan-blocked".to_owned());
                 let b_refused = pay::run(&fixture, &b_refused_args).await;
                 assert_eq!(b_refused.code, 1, "{label}: {}", b_refused.envelope);
@@ -3453,7 +3461,7 @@ pub(crate) mod tests {
                 // Fresh independent B at S+1 now succeeds cleanly!
                 clock.hand.set(base_ms);
                 *answers.lock().expect("answers") = [None, None];
-                let mut b_ok_args = pay::mainnet_args(&fixture);
+                let mut b_ok_args = pay::protected_args(&fixture);
                 b_ok_args.memo_text = Some("orphan-released".to_owned());
                 let ok = pay::run(&fixture, &b_ok_args).await;
                 assert_eq!(ok.code, 0, "{label}: {}", ok.envelope);

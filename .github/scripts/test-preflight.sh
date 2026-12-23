@@ -187,7 +187,7 @@ coverage-floors	python3 .github/scripts/check-coverage.py cov-feature-off.json -
 coverage:feature-on	cargo llvm-cov nextest --profile ci --workspace --features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry --json --summary-only --output-path cov-feature-on.json
 coverage-floors:feature-on	python3 .github/scripts/check-coverage.py cov-feature-on.json --configuration feature-on
 inbox-js	node --test crates/stellar-agent-approval-ui/src/web/app_shared.test.mjs crates/stellar-agent-webauthn-bridge/src/web/glue.test.mjs crates/stellar-agent-approval-remote/src/web/signed-login.test.mjs
-mainnet-presence-js	node --test crates/stellar-agent-approval-ui/src/web/mainnet-presence.test.mjs
+mainnet-presence-js	node --test crates/stellar-agent-approval-ui/src/web/presence.test.mjs
 interop:mpp	.github/scripts/test-mpp-interop.sh
 interop:sdk-v17	.github/scripts/test-sdk-v17-interop.sh
 EOF

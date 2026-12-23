@@ -34,8 +34,8 @@ use stellar_agent_core::profile::schema::{
 use stellar_agent_core::redact::describe_json_error;
 use subtle::ConstantTimeEq as _;
 
+use crate::checked::AuthorizationId;
 use crate::endpoint_identity::ReadOracle;
-use crate::mainnet::AuthorizationId;
 use crate::policy_state::ledger::{self, WireAuthorization, WireAuthorizationHold};
 use crate::policy_state::lock::WindowStoreLock;
 use crate::policy_state::operations::{
@@ -1281,7 +1281,7 @@ pub(super) struct WireTotalSum {
     pub(super) scope_specificity: u8,
     /// The canonical `total:` bucket on the file's network.
     pub(super) bucket: String,
-    #[serde(with = "crate::mainnet::types::hex32")]
+    #[serde(with = "crate::checked::types::hex32")]
     pub(super) epoch: [u8; 32],
     #[serde(with = "i128_decimal_str")]
     pub(super) amount: i128,
@@ -1829,7 +1829,7 @@ fn verify_reset_consent(
     record: &ResetRecord<'_>,
     consent: &ResetConsent,
 ) -> Result<Option<super::reset_consent::VerifiedResetConsent>, WindowStoreError> {
-    let enabled = stellar_agent_core::mainnet::enablement::has_enablement_nonce(profile)
+    let enabled = stellar_agent_core::protected::enablement::has_enablement_nonce(profile)
         .map_err(WindowStoreError::ResetEnablementUnreadable)?;
     if enabled && consent.owner_signature.is_none() {
         return Err(WindowStoreError::ResetOwnerRequired);
@@ -8685,7 +8685,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn held_approval_reads_and_verifies_once() {
         use crate::policy_state::approvals::{ApprovalRecorder, tests::Fx};
@@ -8719,7 +8719,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn operation_held_reads_when_snapshot_absent() {
         use crate::policy_state::approvals::tests::Fx;
@@ -8750,7 +8750,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn held_write_refuses_compacted_foreign_approval() {
         use crate::policy_state::approvals::tests::Fx;
@@ -8787,7 +8787,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn public_held_revoke_refuses_compacted_foreign_approval() {
         use crate::policy_state::approvals::{ApprovalRecorder, tests::Fx};
@@ -8821,49 +8821,49 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn authenticated_approval_refuses_legacy_testnet() {
         assert_authenticated_approval_origin_refusal("legacy testnet");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn authenticated_approval_refuses_standard_origin() {
         assert_authenticated_approval_origin_refusal("standard origin");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn authenticated_approval_refuses_chain_scope() {
         assert_authenticated_approval_origin_refusal("chain scope");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn authenticated_approval_refuses_operation_setting() {
         assert_authenticated_approval_origin_refusal("operation setting");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn authenticated_approval_refuses_operation_intent() {
         assert_authenticated_approval_origin_refusal("operation intent");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn authenticated_approval_refuses_tombstone_setting() {
         assert_authenticated_approval_origin_refusal("tombstone setting");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn authenticated_approval_refuses_tombstone_intent() {
         assert_authenticated_approval_origin_refusal("tombstone intent");
@@ -8962,7 +8962,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn authenticated_approval_origin_checks_current_and_prepared_history() {
         use crate::policy_state::approvals::{ApprovalStatus, tests::Fx};
@@ -9069,7 +9069,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_run_versions_and_safe_refusals() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9319,7 +9319,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn an_unbounded_source_subject_never_closes() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9484,7 +9484,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn freshness_is_rechecked_at_the_protected_commit() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9542,7 +9542,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn older_readers_refuse_final_intent_snapshots() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9906,7 +9906,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn reset_obeys_intent_retention_and_refusal_order() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10139,7 +10139,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn intent_views_report_horizons_without_mutation() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10211,7 +10211,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     async fn schedule_closure_requires_two_terminal_reads() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10347,7 +10347,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn schedule_evidence_matches_guarded_record() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10550,7 +10550,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn insufficient_evidence_keeps_intents_open() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10745,7 +10745,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn stored_testnet_default_primary_authorizes_capability() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10786,7 +10786,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn overflowing_fallback_history_refuses_a_zero_authorization() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10966,7 +10966,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial]
     fn intent_reset_explanations_follow_open_records_and_stored_endpoints() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11018,7 +11018,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn reset_retains_closed_intents_on_store_clock() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11070,7 +11070,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn stale_observation_commits_pruning_once() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11137,7 +11137,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn witnessed_closure_requires_stored_pair() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11345,7 +11345,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn refused_admission_commits_only_progress() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11409,7 +11409,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn intent_horizon_overflow_changes_nothing() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11505,7 +11505,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn final_submission_links_and_charges_once() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11799,7 +11799,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn same_authority_with_changed_legs_refuses() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -12001,7 +12001,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn restart_preserves_exposed_intent_without_envelope() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -12065,7 +12065,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn malformed_intent_snapshots_refuse() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -14880,7 +14880,7 @@ mod tests {
         /// Records a mainnet enablement nonce for the installation.
         fn enable(&self) {
             put_raw(
-                &stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+                &stellar_agent_core::profile::schema::protections_enablement_entry_ref(
                     &self.profile.policy_window_state_key_id,
                 ),
                 "enablement-nonce",
@@ -15169,7 +15169,7 @@ mod tests {
         // h: the nonce coordinate cannot be read.
         {
             let f = ResetFixture::new();
-            let nonce = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+            let nonce = stellar_agent_core::profile::schema::protections_enablement_entry_ref(
                 &f.profile.policy_window_state_key_id,
             );
             keyring_mock::inject_error(
@@ -15488,7 +15488,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn reset_consent_replaces_latest_record_and_survives_pruning() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -15688,7 +15688,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn owner_reset_preserves_all_reset_barriers() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -15831,7 +15831,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn owner_reset_preserves_terminal_history_and_unreleased_reservations() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -17570,7 +17570,7 @@ mod tests {
     /// obligation and the outcome marker stay owed. A different attempt at
     /// the same source and sequence suppresses nothing.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn recovery_expiry_suppression_completes_receipt_flag() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -17648,7 +17648,7 @@ mod tests {
     /// completes the flag with no second expiry projection call, and outcome
     /// repair then completes on its own.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn recovery_expiry_receipt_flag_replays_after_crash() {
         let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -17745,7 +17745,7 @@ mod tests {
     /// keeps it unset. Both keep the exact receipt and replay to completion
     /// without a second release or audit row.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn recovery_projection_acknowledgement_survives_commit_point() {
         let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -17817,7 +17817,7 @@ mod tests {
     /// evidence, keeping an operator clear; accounting and the outcome
     /// marker stay as they are.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn recovery_projection_heals_late_expiry_write() {
         let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -18119,7 +18119,7 @@ mod tests {
     /// acknowledgement persists. A stop before the generation commit leaves
     /// the prior authenticated state and owes nothing.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn restart_replays_exact_owed_decision() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -19278,7 +19278,7 @@ mod tests {
     /// straddling the caller's time, the one whose horizon it passed expires
     /// and the one whose horizon it has not reached is retained.
     #[tokio::test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     async fn reconciliation_expires_accounting_at_the_callers_horizon() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -19402,7 +19402,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn recorded_transaction_prefers_hold_then_expiry_then_attempt() {
         use super::super::operations::tests::{
@@ -19738,7 +19738,7 @@ mod tests {
     /// longer duration at query time. Each record still expires on the duration
     /// it was admitted under.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn policy_duration_edits_apply_the_longer_window_at_query_time() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -20172,11 +20172,11 @@ mod tests {
             pair_owned: false,
             intent_digest: None,
             predecessor: None,
-            id: crate::mainnet::AuthorizationId::from_bytes([n; 32]),
+            id: crate::checked::AuthorizationId::from_bytes([n; 32]),
             profile: "versions".to_owned(),
             chain: stellar_agent_core::profile::caip2::Caip2::Mainnet,
-            domain: crate::mainnet::AuthorizationDomain::Soroban,
-            consumer: crate::mainnet::MainnetConsumer::X402Create,
+            domain: crate::checked::AuthorizationDomain::Soroban,
+            consumer: crate::checked::CheckedConsumer::X402Create,
             content_digest: binding.content_digest(),
             binding,
             state: ledger::AuthorizationState::Expired,
@@ -20292,8 +20292,8 @@ mod tests {
             sequence: 1,
             max_time: None,
         };
-        anchored.domain = crate::mainnet::AuthorizationDomain::Transaction;
-        anchored.consumer = crate::mainnet::MainnetConsumer::CliPay;
+        anchored.domain = crate::checked::AuthorizationDomain::Transaction;
+        anchored.consumer = crate::checked::CheckedConsumer::CliPay;
         anchored.content_digest = anchored.binding.content_digest();
         anchored.consumption = Some(ledger::ConsumptionBinding::Transaction(
             ledger::SubmissionBinding {
@@ -20368,7 +20368,7 @@ mod tests {
     /// when its compaction never happened. A commitment naming another body
     /// refuses, and the next write uses the current write version.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn every_prepared_version_pair_survives_both_sides_of_the_commit_point() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -20585,7 +20585,7 @@ mod tests {
             sequence: 11,
             max_time: None,
         };
-        let open_id = crate::mainnet::AuthorizationId::from_bytes([0x33; 32]);
+        let open_id = crate::checked::AuthorizationId::from_bytes([0x33; 32]);
         wire.authorizations.push(ledger::WireAuthorization {
             pair_owned: false,
             intent_digest: None,
@@ -20593,8 +20593,8 @@ mod tests {
             id: open_id,
             profile: "intent".to_owned(),
             chain: Caip2::Testnet,
-            domain: crate::mainnet::AuthorizationDomain::Transaction,
-            consumer: crate::mainnet::MainnetConsumer::CliPay,
+            domain: crate::checked::AuthorizationDomain::Transaction,
+            consumer: crate::checked::CheckedConsumer::CliPay,
             content_digest: binding.content_digest(),
             binding,
             state: ledger::AuthorizationState::Open,
@@ -20643,7 +20643,7 @@ mod tests {
                     rule_index: 2,
                     evaluated_at_ms: 1000,
                     governing_until_ms: 1000 + RETENTION_MS,
-                    scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+                    scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
                 }
                 .into(),
             );
@@ -20703,7 +20703,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn an_operation_file_reserializes_byte_identically() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -20744,7 +20744,7 @@ mod tests {
     /// commits and the HMAC tag stay identical on both sides of the prepared
     /// commit.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn version_ten_file_reserializes_byte_identically() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -20795,7 +20795,7 @@ mod tests {
     /// successor, and a failed compaction leaves the successor readable
     /// beside its parent. The window totals follow the selected side.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn version_ten_prepared_pairs_survive_both_sides_of_the_commit_point() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -20829,7 +20829,7 @@ mod tests {
                         rule_index: 3,
                         evaluated_at_ms: 1000,
                         governing_until_ms: 1000 + RETENTION_MS,
-                        scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+                        scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
                     }
                     .into(),
                 );
@@ -20902,7 +20902,7 @@ mod tests {
     /// An unrelated settled write to a version 10 file keeps its signed
     /// intent, its owed accounting expiry and its pending hold byte for byte.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn unrelated_write_preserves_intents_obligations_and_pending_holds() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -21069,7 +21069,7 @@ mod tests {
             predecessor: None,
             approval_operation: None,
             chain: Caip2::Mainnet,
-            consumer: crate::mainnet::MainnetConsumer::CliPay,
+            consumer: crate::checked::CheckedConsumer::CliPay,
             binding: ledger::DomainBinding::Transaction {
                 unsigned_envelope_sha256: [n; 32],
                 tx_hash: [n ^ 0x80; 32],
@@ -21085,12 +21085,12 @@ mod tests {
                 rule_index: 0,
                 evaluated_at_ms: now,
                 governing_until_ms: now + 600_000,
-                scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+                scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
             }),
             chain_deadline_ms: None,
             restriction_end_ms: None,
             authorization_ttl_ms: 120_000,
-            bindings: crate::mainnet::digest::BindingFacts {
+            bindings: crate::checked::digest::BindingFacts {
                 endpoint: None,
                 signer: [2; 32],
                 policy: [3; 32],
@@ -21115,7 +21115,7 @@ mod tests {
     /// is live, with the release row the operator clear wrote, and clears
     /// the floors.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn reset_refuses_open_operations_and_keeps_terminal_records() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -21389,7 +21389,7 @@ mod tests {
     /// commit moves it to the current write version. Every earlier section keeps its bytes,
     /// and the new file reserializes to itself.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_version_ten_file_migrates_to_twelve_preserving_every_section() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -21471,7 +21471,7 @@ mod tests {
     /// the current write version with its next commit, keeping every earlier section byte
     /// for byte.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_version_ten_golden_body_migrates_to_eleven() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -21550,7 +21550,7 @@ mod tests {
     /// policy authority, or operation content. Native amounts below version
     /// 10 refuse, and the amounts survive an operation write.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn native_amounts_need_version_ten_and_writers_select_twelve() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -21614,7 +21614,7 @@ mod tests {
     /// without authenticated scope refuses the operation write and stays
     /// unchanged.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn an_operation_write_preserves_authenticated_history() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -21690,7 +21690,7 @@ mod tests {
     /// The version pairs (10, 11) and (11, 11) are read on both sides of the
     /// commit point at every commit seam, as the version 10 pairs are.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn version_eleven_prepared_pairs_survive_both_sides_of_the_commit_point() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -21806,7 +21806,7 @@ mod tests {
     /// A commit with or without version-11 content selects the current write version on
     /// both version selections.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn version_eleven_file_never_selects_ten() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -21851,7 +21851,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_mint_that_fails_to_commit_leaves_the_record_pending() {
         use super::super::approvals::{ApprovalState, tests::Fx};
@@ -21891,7 +21891,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_rolled_back_file_cannot_restore_a_pending_record() {
         use super::super::approvals::{ApprovalState, tests::Fx};
@@ -21928,7 +21928,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn reset_refuses_pending_approvals_and_keeps_terminal_history() {
         use super::super::approvals::{ApprovalState, tests::Fx};
@@ -22112,7 +22112,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn earlier_build_fixture_keeps_legacy_approval_readable() {
         use super::super::approvals::tests::Fx;
@@ -22138,7 +22138,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn approvals_select_the_provenance_version() {
         use super::super::approvals::tests::Fx;
@@ -22173,7 +22173,7 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn approvals_section_survives_both_sides_of_the_commit_point() {
         use super::super::approvals::{ApprovalsSection, tests::Fx};
@@ -22499,14 +22499,14 @@ mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     #[cfg(feature = "mainnet-write")]
     fn a_claimed_record_blocks_the_mainnet_reset() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use crate::mainnet::fixtures::{self, LedgerFixture};
+        use crate::checked::fixtures::{self, LedgerFixture};
         let f = LedgerFixture::new("claimed-reset", 1_800_000_000_000);
         let envelope = fixtures::unsigned_envelope();
         let auth = f.mint(
@@ -22539,7 +22539,7 @@ mod tests {
     /// reset with nothing changed in either build on mainnet and testnet; once
     /// it expires, the reset proceeds.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_reset_refuses_while_an_authorization_is_open() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -22907,8 +22907,8 @@ mod tests {
             sequence: 1,
             max_time: None,
         };
-        auth.domain = crate::mainnet::AuthorizationDomain::Transaction;
-        auth.consumer = crate::mainnet::MainnetConsumer::CliPay;
+        auth.domain = crate::checked::AuthorizationDomain::Transaction;
+        auth.consumer = crate::checked::CheckedConsumer::CliPay;
         auth.content_digest = auth.binding.content_digest();
         auth.consumption = Some(ledger::ConsumptionBinding::Transaction(
             ledger::SubmissionBinding {
@@ -23312,7 +23312,7 @@ mod tests {
         fn total_hold(id: u8, amount: i128, epoch: Option<[u8; 32]>) -> WireAuthorizationHold {
             WireAuthorizationHold {
                 kind: ledger::HoldKind::Value,
-                authorization_id: crate::mainnet::AuthorizationId::from_bytes([id; 32]),
+                authorization_id: crate::checked::AuthorizationId::from_bytes([id; 32]),
                 ordinal: 0,
                 scope_specificity: 1,
                 bucket: "total:native".to_owned(),
@@ -23335,7 +23335,7 @@ mod tests {
         // ── operator clears and cancellations ────────────────────────────
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn an_operator_clear_keeps_the_total_debit() {
             let _home = marked_sandbox_guard();
@@ -23374,7 +23374,7 @@ mod tests {
         /// reservation's total once; a reservation it does not name, or one
         /// with an observed success, keeps its total.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn an_unsent_reservation_releases_only_its_own_total() {
             let _home = marked_sandbox_guard();
@@ -23548,7 +23548,7 @@ mod tests {
         /// of 10, and the stale process's admission of 6 refuses because the
         /// writer rereads the file under the lock. Its 4 then admits.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_stale_second_process_cannot_overshoot() {
             let _home = marked_sandbox_guard();
@@ -23558,7 +23558,7 @@ mod tests {
         /// One batch that spells one asset two ways fills one allocation: 6
         /// under `native` and 6 under its asset contract refuse against 10.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn two_spellings_in_one_batch_share_one_allocation() {
             let _home = marked_sandbox_guard();
@@ -23589,7 +23589,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn pre_exposure_cancellation_keeps_the_total() {
             let _home = marked_sandbox_guard();
@@ -23604,7 +23604,7 @@ mod tests {
         // ── the projection ───────────────────────────────────────────────
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn snapshot_hydration_uses_capture_time_and_keeps_its_image() {
             let guard_home = tempfile::tempdir().unwrap();
@@ -23693,7 +23693,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_row_sum_overflow_refuses() {
             let _home = marked_sandbox_guard();
@@ -23709,7 +23709,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_hold_sum_overflow_refuses() {
             let _home = marked_sandbox_guard();
@@ -23727,7 +23727,7 @@ mod tests {
         // ── admission ────────────────────────────────────────────────────
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn record_and_persist_refuses_a_total_entry() {
             let _home = marked_sandbox_guard();
@@ -23749,7 +23749,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn record_authorized_admits_a_total_once() {
             let _home = marked_sandbox_guard();
@@ -23763,7 +23763,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_total_admission_binds_the_pin() {
             let _home = marked_sandbox_guard();
@@ -23796,7 +23796,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn negative_incoming_totals_refuse() {
             let _home = marked_sandbox_guard();
@@ -23825,7 +23825,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn the_successor_is_validated_before_commit() {
             let _home = marked_sandbox_guard();
@@ -23853,7 +23853,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn an_admission_overflow_refuses() {
             let _home = marked_sandbox_guard();
@@ -23901,7 +23901,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_mixed_digest_batch_accumulates_per_digest() {
             let _home = marked_sandbox_guard();
@@ -23910,7 +23910,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn same_digest_batch_cannot_overshoot() {
             let _home = marked_sandbox_guard();
@@ -23928,7 +23928,7 @@ mod tests {
         /// hydrated gate reports, and durable admission in that bucket still
         /// refuses as an invalid record.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_negative_stored_total_never_lowers_the_reported_use() {
             let _home = marked_sandbox_guard();
@@ -23954,7 +23954,7 @@ mod tests {
         /// total admission in that bucket refuses, as an invalid record; a
         /// total admission in another bucket of the same file succeeds.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_negative_stored_total_refuses_only_its_bucket() {
             let _home = marked_sandbox_guard();
@@ -24018,7 +24018,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn new_fields_need_version_twelve() {
             let _home = marked_sandbox_guard();
@@ -24085,7 +24085,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn prepared_successors_validate_before_writing() {
             let _home = marked_sandbox_guard();
@@ -24158,7 +24158,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn owner_reset_preserves_total_history() {
             use stellar_agent_core::profile::ProtectionSetting;
@@ -24240,7 +24240,7 @@ mod tests {
         /// A reset keeps D1's settled 6. Under a new pin D2 charges 4 from
         /// zero; back on D1 the 6 still counts, and 5 refuses against 10.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_reset_and_a_repin_keep_each_digest() {
             use stellar_agent_core::profile::ProtectionSetting;
@@ -24298,7 +24298,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn reset_survives_every_commit_fault() {
             use stellar_agent_core::profile::ProtectionSetting;
@@ -24378,7 +24378,7 @@ mod tests {
         // ── earlier builds ───────────────────────────────────────────────
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_pin_advanced_before_upgrade_moves_nothing() {
             let _home = marked_sandbox_guard();
@@ -24396,7 +24396,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn pruned_earlier_history_retires_the_digest() {
             let _home = marked_sandbox_guard();
@@ -24414,7 +24414,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_new_digest_admits_after_retirement() {
             let _home = marked_sandbox_guard();
@@ -24427,7 +24427,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn retirement_is_written_once() {
             let _home = marked_sandbox_guard();
@@ -24449,7 +24449,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn retirement_survives_a_commit_fault() {
             let _home = marked_sandbox_guard();
@@ -24491,7 +24491,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn earlier_history_without_a_pin_refuses() {
             let _home = marked_sandbox_guard();
@@ -24521,7 +24521,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn retirement_leaves_the_original_untouched() {
             let _home = marked_sandbox_guard();
@@ -24558,7 +24558,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn retirement_rereads_under_the_lock() {
             let _home = marked_sandbox_guard();
@@ -24608,7 +24608,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn unmarked_content_selects_twelve_and_writes_carry_the_marker() {
             let _home = marked_sandbox_guard();
@@ -24648,7 +24648,7 @@ mod tests {
         /// floor also stays. The retirement threshold stays at the epoch
         /// version.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn final_charges_and_sums_select_the_sums_version() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -24696,7 +24696,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn an_older_reader_refuses_version_twelve() {
             let _home = marked_sandbox_guard();
@@ -24720,7 +24720,7 @@ mod tests {
 
         /// Admitted authorized spend of 2 is a final charge.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn authorized_spend_is_a_final_charge() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -24737,7 +24737,7 @@ mod tests {
         /// folds into a sum of 6. Restarts with a clock before the row and
         /// far past it read 6 and refuse 5 against 10.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_final_charge_folds_strictly_after_retention() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -24771,7 +24771,7 @@ mod tests {
 
         /// Repeated writes after a fold keep one sum of 6 and no source row.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_repeated_fold_adds_once() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -24799,7 +24799,7 @@ mod tests {
         /// final 6 fold into exactly 10, which admits 0 and refuses 1. A
         /// final 0 folds into a sum of 0.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn sum_arithmetic_is_checked_at_the_limits() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -24841,7 +24841,7 @@ mod tests {
         /// D2's 2 and scope 2's 1 keep their own sums, in the file and in
         /// hydration.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn aliases_fold_into_one_sum_per_scope_and_digest() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -24886,7 +24886,7 @@ mod tests {
         /// of 2. Past retention only the proven 2 folds; the claim stays an
         /// individual counted row.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn only_a_proven_origin_upgrades_to_a_final_charge() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -24902,7 +24902,7 @@ mod tests {
                         ts_ms: T,
                         amount: 6,
                         epoch: Some(D1),
-                        authorization_id: Some(crate::mainnet::AuthorizationId::from_bytes(
+                        authorization_id: Some(crate::checked::AuthorizationId::from_bytes(
                             [9; 32],
                         )),
                         ..WireRecord::confirmed_defaults()
@@ -24928,7 +24928,7 @@ mod tests {
         /// representation of 6: the row before the counter commits, the sum
         /// after it. A repeated write keeps 6.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_fold_follows_the_commit_counter() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -24965,7 +24965,7 @@ mod tests {
         /// A first final charge whose file write fails after its counter
         /// commits leaves a typed refusal, not an empty allocation.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn an_interrupted_first_charge_refuses_typed() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -24989,7 +24989,7 @@ mod tests {
         /// Each malformed sum or marker refuses the current and the prepared
         /// image with its typed detail.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn malformed_sums_and_markers_refuse_in_both_images() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -25104,7 +25104,7 @@ mod tests {
         /// Two OS processes on one store: the first commits 6 and folds it
         /// into a sum; the second, hydrated before, refuses 6 and admits 4.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_stale_process_counts_a_folded_sum() {
             let _home = marked_sandbox_guard();
@@ -25115,7 +25115,7 @@ mod tests {
         /// without a new retirement or signature. It moves to the
         /// native-coverage version and keeps 6.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_version_twelve_file_upgrades_without_retirement() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -25142,7 +25142,7 @@ mod tests {
         /// expiry, which writes no pruning step. The successor still marks
         /// the 2 final, and the 2 folds once it is older than retention.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_first_unpruned_commit_promotes_legacy_rows() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -25187,7 +25187,7 @@ mod tests {
         /// snapshot holding a final charge and a prepared image that marks
         /// one beside a version 12 parent.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_version_fourteen_reader_refuses_both_images() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -25229,7 +25229,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn retirement_refuses_every_total_admission() {
             let _home = marked_sandbox_guard();
@@ -25259,7 +25259,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn retirement_survives_pruning() {
             let _home = marked_sandbox_guard();
@@ -25291,7 +25291,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_signed_intent_admits_and_exhausts_a_total_leg() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -25380,7 +25380,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn record_and_persist_refuses_a_total_limit_on_a_windowed_key() {
             let _home = marked_sandbox_guard();
@@ -25394,7 +25394,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn record_and_persist_refuses_an_amount_limit_on_a_total_key() {
             let _home = marked_sandbox_guard();
@@ -25408,7 +25408,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn record_authorized_refuses_a_total_limit_on_a_windowed_key() {
             let _home = marked_sandbox_guard();
@@ -25418,7 +25418,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn record_authorized_refuses_an_amount_limit_on_a_total_key() {
             let _home = marked_sandbox_guard();
@@ -25428,7 +25428,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn record_pending_refuses_a_total_limit_on_a_windowed_key() {
             let _home = marked_sandbox_guard();
@@ -25438,7 +25438,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn record_pending_refuses_an_amount_limit_on_a_total_key() {
             let _home = marked_sandbox_guard();
@@ -25448,7 +25448,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn record_pending_linked_refuses_a_total_limit_on_a_windowed_key() {
             let _home = marked_sandbox_guard();
@@ -25467,7 +25467,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn record_pending_linked_refuses_an_amount_limit_on_a_total_key() {
             let _home = marked_sandbox_guard();
@@ -25486,7 +25486,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_signed_intent_refuses_a_total_limit_on_a_windowed_key() {
             let _home = marked_sandbox_guard();
@@ -25500,7 +25500,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_signed_intent_refuses_an_amount_limit_on_a_total_key() {
             let _home = marked_sandbox_guard();
@@ -25514,7 +25514,7 @@ mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_total_entry_needs_its_epoch() {
             let _home = marked_sandbox_guard();
@@ -26707,7 +26707,7 @@ mod tests {
     /// mismatch stays pinned to the observed miss without re-statting, and
     /// generation-race retries stay live.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn protected_integrity_refuses_each_defect_in_both_builds() {
         use stellar_agent_core::profile::ProtectionSetting;
@@ -27186,7 +27186,7 @@ mod tests {
     /// refusing every defect with no mutation. Ordinary standard state with no
     /// protected history serves as a control.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn integrity_refusal_survives_protection_switches() {
         use stellar_agent_core::profile::ProtectionSetting;
@@ -27385,7 +27385,7 @@ mod tests {
         Option<ledger::WireAuthorizationHold>,
     ) {
         use ledger::{AuthorizationState, HoldKind, PolicyAuthorityBinding, WireAuthorizationHold};
-        use stellar_agent_core::mainnet::decision::AuthorityScope;
+        use stellar_agent_core::protected::decision::AuthorityScope;
 
         let mut auth = settled_authorization(seed);
         auth.profile = profile_name.to_owned();
@@ -27510,7 +27510,7 @@ mod tests {
     /// mainnet, protected testnet, disabled standard testnet, and re-enabled
     /// testnet, using the store clock rather than the caller's audit timestamp.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn reset_open_authority_survives_feature_and_protection_switches() {
         use ledger::AuthorizationState;
@@ -27806,7 +27806,7 @@ mod tests {
     /// native coverage, terminal operations/tombstones/provenance, and
     /// version-20 floor) across restart and repeated reset.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn reset_preserves_obligations_after_authority_expires() {
         use ledger::{AuthorizationState, HoldKind, WireAuthorizationHold};
@@ -28208,7 +28208,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn direct_store_operations_validate_chain_scope_before_effects() {
         assert_direct_store_validates_chain_scope_before_effects().await;

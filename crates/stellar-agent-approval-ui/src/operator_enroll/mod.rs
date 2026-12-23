@@ -22,7 +22,7 @@
 //! surfaces. A testnet remote listener with its own domain uses the
 //! argument-mode import path from its own `/enroll` page instead; see
 //! `stellar-agent-approval-remote`'s crate docs.
-//! [`signed_mainnet_approval_enroll`] registers a mainnet approval
+//! [`signed_presence_approval_enroll`] registers a presence approval
 //! credential for the host of a signed approval origin instead, at that
 //! origin, behind a TLS listener its caller runs.
 //!
@@ -92,16 +92,16 @@
 //!
 //! # Mainnet approval credentials
 //!
-//! [`start_mainnet_approval_enroll`] runs the same ceremony for an approval
-//! credential of the owner-signed mainnet policy
-//! ([`EnrollmentPurpose::MainnetApproval`]). It has its own session purpose,
+//! [`start_presence_approval_enroll`] runs the same ceremony for an approval
+//! credential of the owner-signed policy
+//! ([`EnrollmentPurpose::PresenceApproval`]). It has its own session purpose,
 //! so its cookie name and proof storage key differ from the operator
 //! enrollment's, and its own confirmation-code domain, so a code computed
 //! for one purpose never confirms the other. The server renders the purpose
 //! into the page, which derives the code domain from it. This mode neither
 //! reads nor writes any credential store: the confirmed credential is only
 //! exported, through
-//! [`ConfirmedOperatorEnrollment::into_mainnet_policy_credential`], for the
+//! [`ConfirmedOperatorEnrollment::into_presence_policy_credential`], for the
 //! owner to add to `mainnet.approval_credentials` and sign. Enrollment alone
 //! grants no approval authority.
 //!
@@ -116,7 +116,7 @@
 //!
 //! # Signed-origin enrollment
 //!
-//! [`signed_mainnet_approval_enroll`] builds the mainnet approval ceremony for
+//! [`signed_presence_approval_enroll`] builds the presence approval ceremony for
 //! one signed HTTPS origin and returns its router without binding a socket.
 //! The origin, its host as RP and nothing else come from the caller's
 //! validated policy body; no header or port supplies them. The caller binds
@@ -146,7 +146,7 @@ use stellar_agent_loopback_http::brand::PageIdentity;
 
 use crate::auth::{AuthState, OpaqueToken, SessionPurpose};
 use crate::{HostHeaderAllowlistLayer, OriginHeaderAllowlistLayer, SecurityHeadersLayer};
-use confirmation::{MAINNET_APPROVAL_CODE_DOMAIN, OPERATOR_CODE_DOMAIN};
+use confirmation::{OPERATOR_CODE_DOMAIN, PRESENCE_APPROVAL_CODE_DOMAIN};
 
 mod confirmation;
 mod enrollment_code;
@@ -162,8 +162,8 @@ mod web;
 mod router_tests;
 
 pub use confirmation::{
-    ConfirmedOperatorEnrollment, EnrollmentKind, MainnetApprovalEnrollment,
-    MainnetCredentialExportError, OperatorEnrollmentConfirmationError, PendingOperatorEnrollment,
+    ConfirmedOperatorEnrollment, EnrollmentKind, OperatorEnrollmentConfirmationError,
+    PendingOperatorEnrollment, PresenceApprovalEnrollment, PresenceCredentialExportError,
     RemoteOperatorEnrollment,
 };
 pub use error::{OperatorEnrollAwaitError, OperatorEnrollShutdownError, OperatorEnrollStartError};
@@ -182,7 +182,7 @@ pub enum EnrollmentPurpose {
     RemoteOperator,
     /// An approval credential of the owner-signed mainnet policy, exported
     /// for the owner and never persisted by the ceremony.
-    MainnetApproval,
+    PresenceApproval,
 }
 
 impl EnrollmentPurpose {
@@ -190,7 +190,7 @@ impl EnrollmentPurpose {
     fn session_purpose(self) -> SessionPurpose {
         match self {
             Self::RemoteOperator => SessionPurpose::OperatorEnroll,
-            Self::MainnetApproval => SessionPurpose::MainnetApprovalEnroll,
+            Self::PresenceApproval => SessionPurpose::PresenceApprovalEnroll,
         }
     }
 
@@ -199,7 +199,7 @@ impl EnrollmentPurpose {
     fn page_value(self) -> &'static str {
         match self {
             Self::RemoteOperator => "remote-operator",
-            Self::MainnetApproval => "mainnet-approval",
+            Self::PresenceApproval => "mainnet-approval",
         }
     }
 
@@ -207,7 +207,7 @@ impl EnrollmentPurpose {
     fn code_domain(self) -> &'static [u8] {
         match self {
             Self::RemoteOperator => OPERATOR_CODE_DOMAIN,
-            Self::MainnetApproval => MAINNET_APPROVAL_CODE_DOMAIN,
+            Self::PresenceApproval => PRESENCE_APPROVAL_CODE_DOMAIN,
         }
     }
 }
@@ -471,7 +471,7 @@ pub async fn start_operator_enroll_server(
 /// OS-assigned port.
 ///
 /// The ceremony is the one [`start_operator_enroll_server`] runs, under
-/// [`EnrollmentPurpose::MainnetApproval`]: its own session purpose and
+/// [`EnrollmentPurpose::PresenceApproval`]: its own session purpose and
 /// confirmation-code domain, and no credential store. `profile` is shown on
 /// the page for orientation only; `label_prefill` and `page_identity` are as
 /// there.
@@ -480,11 +480,11 @@ pub async fn start_operator_enroll_server(
 ///
 /// [`OperatorEnrollStartError::LoopbackPair`] when both loopback addresses
 /// cannot be held on one port.
-pub async fn start_mainnet_approval_enroll(
+pub async fn start_presence_approval_enroll(
     profile: String,
     label_prefill: Option<String>,
     page_identity: PageIdentity,
-) -> Result<OperatorEnrollHandle<MainnetApprovalEnrollment>, OperatorEnrollStartError> {
+) -> Result<OperatorEnrollHandle<PresenceApprovalEnrollment>, OperatorEnrollStartError> {
     start(
         None,
         profile,
@@ -571,8 +571,8 @@ fn expected_origin(local_addr: SocketAddr) -> String {
 /// profile value or port changes them. The session cookie carries `Secure`.
 /// The enrollment code lives `min(600 seconds, timeout)` and admits five
 /// attempts. `profile`, `label_prefill` and `page_identity` are as for
-/// [`start_mainnet_approval_enroll`].
-pub fn signed_mainnet_approval_enroll(
+/// [`start_presence_approval_enroll`].
+pub fn signed_presence_approval_enroll(
     origin: &ApprovalOrigin,
     profile: String,
     label_prefill: Option<String>,
@@ -589,7 +589,7 @@ pub fn signed_mainnet_approval_enroll(
     )
 }
 
-/// [`signed_mainnet_approval_enroll`] for the validated `origin` and its
+/// [`signed_presence_approval_enroll`] for the validated `origin` and its
 /// host `rp_id`.
 pub(crate) fn signed_ceremony(
     origin: &str,
@@ -599,7 +599,7 @@ pub(crate) fn signed_ceremony(
     page_identity: PageIdentity,
     timeout: Duration,
 ) -> (Router, SignedEnrollmentCeremony) {
-    let purpose = MainnetApprovalEnrollment::PURPOSE;
+    let purpose = PresenceApprovalEnrollment::PURPOSE;
     let session_token = OpaqueToken::generate();
     let session_token_hex = session_token.to_hex();
     let auth = AuthState::new(session_token, purpose.session_purpose()).with_secure_cookie();
@@ -641,7 +641,7 @@ pub(crate) fn signed_ceremony(
 }
 
 /// Handle to a signed-origin ceremony built by
-/// [`signed_mainnet_approval_enroll`].
+/// [`signed_presence_approval_enroll`].
 ///
 /// `Debug` shows neither the enrollment code nor the session state.
 pub struct SignedEnrollmentCeremony {
@@ -700,7 +700,7 @@ impl SignedEnrollmentCeremony {
     pub async fn await_completion_until(
         &mut self,
         deadline: Instant,
-    ) -> Result<PendingOperatorEnrollment<MainnetApprovalEnrollment>, OperatorEnrollAwaitError>
+    ) -> Result<PendingOperatorEnrollment<PresenceApprovalEnrollment>, OperatorEnrollAwaitError>
     {
         let Some(mut rx) = self.completion_rx.take() else {
             return Err(OperatorEnrollAwaitError::AlreadyAwaited);
@@ -922,7 +922,7 @@ mod tests {
         .await
         .unwrap();
         let mainnet =
-            start_mainnet_approval_enroll("main".to_owned(), None, PageIdentity::neutral())
+            start_presence_approval_enroll("main".to_owned(), None, PageIdentity::neutral())
                 .await
                 .unwrap();
         let from_ipv6 = start_operator_enroll_server(

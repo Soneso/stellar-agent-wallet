@@ -1700,7 +1700,7 @@ mod tests {
 
     /// Protected V1 guidance orders bootstrap, binding and consent separately from runtime writes.
     #[test]
-    fn next_steps_for_mainnet_v1_end_with_the_oracle_setting() {
+    fn next_steps_for_protected_v1_set_the_oracle_before_signing_the_policy() {
         let steps = next_steps("alpha", PolicyEngineKind::V1, true);
         assert_steps_in_order(
             &steps,
@@ -2468,7 +2468,7 @@ mod tests {
     /// values.
     #[tokio::test]
     #[serial_test::serial]
-    async fn spending_flags_outside_mainnet_v1_refuse() {
+    async fn spending_flags_outside_protected_v1_refuse() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -2920,7 +2920,7 @@ mod tests {
 
     /// A mainnet V1 profile reviews the generated version 2 body.
     #[test]
-    fn next_steps_for_mainnet_v1_require_policy_body_version_2() {
+    fn next_steps_for_protected_v1_require_policy_body_version_2() {
         let steps = next_steps("alpha", PolicyEngineKind::V1, true);
         assert_eq!(steps.len(), 13, "{steps:#?}");
         for marker in [
@@ -2945,9 +2945,9 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
 
         let mainnet_dir = tempfile::tempdir().unwrap();
-        let mut mainnet_args = mainnet("alpha");
-        mainnet_args.unlisted_budget = Some(YesNo::No);
-        let mainnet_out = init_at(&mainnet_args, mainnet_dir.path(), false, queue(&[])).await;
+        let mut protected_args = mainnet("alpha");
+        protected_args.unlisted_budget = Some(YesNo::No);
+        let mainnet_out = init_at(&protected_args, mainnet_dir.path(), false, queue(&[])).await;
         assert_eq!(mainnet_out.code, 0, "{}", mainnet_out.envelope);
         let mainnet_steps: Vec<&str> = mainnet_out.envelope["data"]["next_steps"]
             .as_array()

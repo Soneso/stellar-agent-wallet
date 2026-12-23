@@ -103,7 +103,7 @@ mod x402_authenticated_mainnet_tests;
 
 // Mainnet consent at the commit boundary: presence-backed v5 and v6 proofs.
 #[cfg(all(test, feature = "mainnet-write"))]
-mod mainnet_presence_tests;
+mod presence_tests;
 
 // Business ids at the value tools: replay, conflict, mismatch and testnet echo.
 #[cfg(all(test, feature = "mainnet-write"))]

@@ -55,11 +55,11 @@ use stellar_agent_core::approval::{
 };
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{InternalError, NetworkError, WalletError};
-use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 use stellar_agent_core::profile::loader as profile_loader;
 use stellar_agent_core::profile::owner_key::OwnerKeyContext;
 use stellar_agent_core::profile::schema::{Profile, default_approval_dir};
+use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
 use stellar_agent_network::account::AccountFlagsView;
 use stellar_agent_network::cross_check::CrossCheckView;
 use stellar_agent_network::payment::{
@@ -75,10 +75,10 @@ use stellar_agent_stablecoin::{
 use crate::commands::pay::{PaymentFlags, payment_error, run_payment};
 use crate::commands::policy_engine::trustline_policy_args;
 use crate::common::business_entry::{entry_business_id, write_replay};
-use crate::common::mainnet_write::mainnet_write_build_refusal;
 use crate::common::profile_access::{
     ProfileAccessError, ProfileOrigin, injected_profile_load, reconcile_loaded_profile,
 };
+use crate::common::protected_write::mainnet_write_build_refusal;
 use crate::common::render::{WithPreview, with_preview_detail, write_envelope};
 use crate::common::{ResolvedProfileName, resolve_profile_name};
 
@@ -792,7 +792,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn protected_trustline_build_uses_profile_bounds() {
         use crate::test_rpc::bounds;
@@ -2560,7 +2560,7 @@ pub(crate) mod tests {
     /// The mainnet pipeline over the fixture's stored profile, ceremony and
     /// routed endpoints.
     #[cfg(feature = "mainnet-write")]
-    pub(crate) mod mainnet_full {
+    pub(crate) mod protected_full {
         use super::*;
         use std::sync::Arc;
 
@@ -2569,10 +2569,10 @@ pub(crate) mod tests {
         use stellar_agent_test_support::WarningCapture;
         use stellar_agent_test_support::signed_envelope::get_network_result;
 
-        use crate::common::mainnet_write_fixture::{
-            AGENT_SEED, DESTINATION, ISSUER, MainnetFixture, PinnedClock, Spec, TRUSTLINE_ASSET,
-            assert_no_invalidation, balance_floor, minimum_reserve, refusal_warnings,
-            trustline_rule,
+        use crate::common::protected_write_fixture::{
+            AGENT_SEED, DESTINATION, ISSUER, PinnedClock, ProtectedWriteFixture, Spec,
+            TRUSTLINE_ASSET, assert_no_invalidation, balance_floor, minimum_reserve,
+            refusal_warnings, trustline_rule,
         };
         use crate::common::signer_ceremony::signer_resolutions_on_this_thread;
         use crate::test_rpc::{ACCOUNT_SEQUENCE, ClassicRpc, account_key, account_xdr};
@@ -2613,7 +2613,7 @@ pub(crate) mod tests {
 
         /// A trustline from the agent to [`TRUSTLINE_ASSET`] on the
         /// fixture's profile.
-        pub(crate) fn mainnet_args(fixture: &MainnetFixture) -> TrustlineArgs {
+        pub(crate) fn protected_args(fixture: &ProtectedWriteFixture) -> TrustlineArgs {
             TrustlineArgs {
                 profile: Some(fixture.name.to_owned()),
                 from: fixture.agent.g.clone(),
@@ -2639,7 +2639,7 @@ pub(crate) mod tests {
             }
         }
 
-        pub(crate) async fn run(fixture: &MainnetFixture, args: &TrustlineArgs) -> Run {
+        pub(crate) async fn run(fixture: &ProtectedWriteFixture, args: &TrustlineArgs) -> Run {
             let mut out = Vec::new();
             let code =
                 run_with_dependencies(args, fixture.loader(), fixture.initializer(), &mut out)
@@ -2651,7 +2651,7 @@ pub(crate) mod tests {
         }
 
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn cli_primary_success_keeps_receipt_unresolved() {
             use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
@@ -2671,7 +2671,7 @@ pub(crate) mod tests {
                 .rules(vec![trustline_rule("allow", "")])
                 .build()
                 .await;
-            let result = run(&fixture, &mainnet_args(&fixture)).await;
+            let result = run(&fixture, &protected_args(&fixture)).await;
             assert_eq!(result.code, 0, "{}", result.envelope);
             let tx_hash = result.envelope["data"]["tx_hash"]
                 .as_str()
@@ -2693,7 +2693,7 @@ pub(crate) mod tests {
         }
 
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn cli_unresolved_pair_refuses_before_signing() {
             let primary = ledger(true, 0);
@@ -2715,7 +2715,7 @@ pub(crate) mod tests {
                 .await;
             let base_ms = now();
             let clock = PinnedClock::new(base_ms);
-            let first = run(&fixture, &mainnet_args(&fixture)).await;
+            let first = run(&fixture, &protected_args(&fixture)).await;
             assert_eq!(first.code, 0, "{}", first.envelope);
             let a_tx_hash = first.envelope["data"]["tx_hash"]
                 .as_str()
@@ -2725,7 +2725,7 @@ pub(crate) mod tests {
             clock.hand.set(base_ms + 5_000);
             let signers_before = signer_resolutions_on_this_thread();
 
-            let mut second = mainnet_args(&fixture);
+            let mut second = protected_args(&fixture);
             second.limit_stroops = Some(50_000_000);
             let refused = run(&fixture, &second).await;
             assert_eq!(refused.code, 1, "{}", refused.envelope);
@@ -2779,7 +2779,7 @@ pub(crate) mod tests {
                     .await;
                 fixture.present_in_browser(flags);
                 let before = signer_resolutions_on_this_thread();
-                let result = run(&fixture, &mainnet_args(&fixture)).await;
+                let result = run(&fixture, &protected_args(&fixture)).await;
                 if verdict == "require_approval" && flags == 1 {
                     assert_eq!(
                         result.code(),
@@ -2795,7 +2795,7 @@ pub(crate) mod tests {
                     assert_eq!(result.code, 0, "{}", result.envelope);
                     assert_eq!(fixture.sent_envelopes().await.len(), 1);
                     assert_eq!(signer_resolutions_on_this_thread(), before + 1);
-                    crate::common::mainnet_authority_tests::assert_authorized(
+                    crate::common::protected_authority_tests::assert_authorized(
                         &fixture,
                         verdict == "require_approval",
                         0,
@@ -2810,7 +2810,7 @@ pub(crate) mod tests {
         }
 
         async fn assert_refused_before_confirmation(
-            fixture: &MainnetFixture,
+            fixture: &ProtectedWriteFixture,
             run: &Run,
             code: &str,
         ) {
@@ -2850,7 +2850,7 @@ pub(crate) mod tests {
             .unwrap_or_else(|e| panic!("the test holds the keyed writer: {e}"));
             let resolutions = signer_resolutions_on_this_thread();
 
-            let run = run(&fixture, &mainnet_args(&fixture)).await;
+            let run = run(&fixture, &protected_args(&fixture)).await;
 
             assert_refused_before_confirmation(&fixture, &run, "audit.chain_key_unavailable").await;
             assert!(
@@ -2880,18 +2880,18 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn the_trustline_preflight_refuses_a_writer_taken_after_the_lookup() {
             use stellar_agent_core::error::{ApprovalFailure, WalletError};
-            let late = crate::common::mainnet_write_fixture::LateWriter::default();
+            let late = crate::common::protected_write_fixture::LateWriter::default();
             let mut fixture = Spec::new("mainnet-trustline-late-writer")
                 .primary(late.on(ledger(true, 0), "getFeeStats"))
                 .oracle(ledger(true, 0))
                 .build()
                 .await;
-            let mut args = mainnet_args(&fixture);
+            let mut args = protected_args(&fixture);
             args.business_id = Some("late-writer".to_owned());
             // An automatic fee reads the fee statistics in the build, which
             // follows the lookup and precedes the preflight.
             args.classic_base = Some("auto".to_owned());
-            fixture.present_with(|_: &crate::common::mainnet_presence::driver::Ceremony| {
+            fixture.present_with(|_: &crate::common::presence::driver::Ceremony| {
                 Err(WalletError::Approval(ApprovalFailure::PresenceCanceled))
             });
             let first = run(&fixture, &args).await;
@@ -2956,7 +2956,7 @@ pub(crate) mod tests {
                 .build()
                 .await;
 
-            let _run = run(&fixture, &mainnet_args(&fixture)).await;
+            let _run = run(&fixture, &protected_args(&fixture)).await;
 
             let methods = fixture.primary_methods().await;
             assert_eq!(
@@ -2987,7 +2987,7 @@ pub(crate) mod tests {
                 .await;
             primary.close_ledgers_ago(120);
 
-            let run = run(&fixture, &mainnet_args(&fixture)).await;
+            let run = run(&fixture, &protected_args(&fixture)).await;
 
             assert_refused_before_confirmation(&fixture, &run, "network.endpoint_not_ready").await;
             assert_eq!(
@@ -3001,7 +3001,7 @@ pub(crate) mod tests {
         /// Accept: the trustline is witnessed through the routed oracle,
         /// signed through the keyring handle and sent once.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_time_bounds_trustline() {
             let fixture = spec("mainnet-trustline-accept").build().await;
@@ -3009,13 +3009,13 @@ pub(crate) mod tests {
             let built_at_ms = now();
             let _clock = PinnedClock::new(built_at_ms);
             let (capture, _guard) = WarningCapture::capture(None);
-            let run = run(&fixture, &mainnet_args(&fixture)).await;
+            let run = run(&fixture, &protected_args(&fixture)).await;
 
             assert_eq!(run.code, 0, "{}", run.envelope);
             let sent = fixture.sent_envelopes().await;
             assert_eq!(sent.len(), 1);
             fixture.assert_signed_by_agent(&sent[0]);
-            crate::common::mainnet_write_fixture::assert_deadline_bound(&sent[0], built_at_ms);
+            crate::common::protected_write_fixture::assert_deadline_bound(&sent[0], built_at_ms);
             let data = &run.envelope["data"];
             assert_eq!(data["status"], "submitted", "{}", run.envelope);
             assert_eq!(data["action"], "change_trust");
@@ -3024,7 +3024,7 @@ pub(crate) mod tests {
             assert!(!fixture.oracle_methods().await.is_empty());
             assert!(fixture.open_authorizations(now()).is_empty());
             assert_no_invalidation(&fixture, &capture);
-            crate::common::mainnet_authority_tests::assert_consumption_owed(&fixture);
+            crate::common::protected_authority_tests::assert_consumption_owed(&fixture);
         }
 
         /// Elapsed bound: a confirmation one second past the prepared
@@ -3033,13 +3033,13 @@ pub(crate) mod tests {
         /// time and signs it once; no refusal is logged and nothing is
         /// invalidated.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_time_bounds_trustline_elapsed_rebuilds_after_consent() {
             let mut fixture = spec("mainnet-trustline-elapsed").build().await;
             let clock = PinnedClock::new(now());
             fixture.present_past_the_deadline(Arc::clone(&clock.hand));
-            let args = mainnet_args(&fixture);
+            let args = protected_args(&fixture);
             let resolutions = signer_resolutions_on_this_thread();
             let (capture, _guard) = WarningCapture::capture(None);
 
@@ -3051,7 +3051,10 @@ pub(crate) mod tests {
             assert!(refusal_warnings(&capture, "resolve_canonical_tx_sign").is_empty());
             let sent = fixture.sent_envelopes().await;
             assert_eq!(sent.len(), 1, "signed once");
-            crate::common::mainnet_write_fixture::assert_deadline_bound(&sent[0], confirmed_at_ms);
+            crate::common::protected_write_fixture::assert_deadline_bound(
+                &sent[0],
+                confirmed_at_ms,
+            );
             assert_no_invalidation(&fixture, &capture);
             assert_eq!(signer_resolutions_on_this_thread(), resolutions + 1);
         }
@@ -3062,7 +3065,7 @@ pub(crate) mod tests {
         async fn a_noop_engine_refuses_before_the_keyring() {
             let fixture = spec("mainnet-trustline-noop").noop_engine().build().await;
 
-            let run = run(&fixture, &mainnet_args(&fixture)).await;
+            let run = run(&fixture, &protected_args(&fixture)).await;
 
             assert_eq!(
                 run.code(),
@@ -3085,7 +3088,7 @@ pub(crate) mod tests {
                 .build()
                 .await;
 
-            let run = run(&fixture, &mainnet_args(&fixture)).await;
+            let run = run(&fixture, &protected_args(&fixture)).await;
 
             assert_refused_before_confirmation(&fixture, &run, "network.mainnet_write_forbidden")
                 .await;
@@ -3105,7 +3108,7 @@ pub(crate) mod tests {
             let fixture = spec("mainnet-trustline-tampered").build().await;
             fixture.tamper_policy_signature();
 
-            let run = run(&fixture, &mainnet_args(&fixture)).await;
+            let run = run(&fixture, &protected_args(&fixture)).await;
 
             assert_refused_before_confirmation(
                 &fixture,
@@ -3122,7 +3125,7 @@ pub(crate) mod tests {
             let fixture = spec("mainnet-trustline-unpinned").build().await;
             fixture.unpin_signer();
 
-            let run = run(&fixture, &mainnet_args(&fixture)).await;
+            let run = run(&fixture, &protected_args(&fixture)).await;
 
             assert_refused_before_confirmation(&fixture, &run, "auth.enrolled_signer_unpinned")
                 .await;
@@ -3135,7 +3138,7 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn a_holder_other_than_the_enrolled_key_refuses() {
             let fixture = spec("mainnet-trustline-other-holder").build().await;
-            let mut args = mainnet_args(&fixture);
+            let mut args = protected_args(&fixture);
             args.from = DESTINATION.to_owned();
 
             let run = run(&fixture, &args).await;
@@ -3184,13 +3187,13 @@ pub(crate) mod tests {
                 .await;
 
             // A fee over the cap refuses before the opt-in is parked.
-            let mut args = mainnet_args(&fixture);
+            let mut args = protected_args(&fixture);
             args.classic_base = Some("501".to_owned());
             let capped = self::run(&fixture, &args).await;
             assert_refused_before_confirmation(&fixture, &capped, "fees.percentile_exceeds_cap")
                 .await;
 
-            let run = run(&fixture, &mainnet_args(&fixture)).await;
+            let run = run(&fixture, &protected_args(&fixture)).await;
 
             assert_eq!(run.code, 1, "{}", run.envelope);
             assert_eq!(run.envelope["ok"], true, "{}", run.envelope);
@@ -3203,7 +3206,7 @@ pub(crate) mod tests {
             assert!(fixture.summaries().is_empty(), "no mainnet confirmation");
 
             approve_opt_in(fixture.name, &run.envelope, false).await;
-            let accepted = self::run(&fixture, &mainnet_args(&fixture)).await;
+            let accepted = self::run(&fixture, &protected_args(&fixture)).await;
             assert_eq!(accepted.code, 0, "{}", accepted.envelope);
             assert_eq!(
                 accepted.envelope["data"]["preview"]["issuer_flags"]["auth_clawback_enabled"],
@@ -3230,7 +3233,7 @@ pub(crate) mod tests {
                 ])
                 .build()
                 .await;
-            let mut args = mainnet_args(&fixture);
+            let mut args = protected_args(&fixture);
             args.asset = testnet_asset;
 
             let run = run(&fixture, &args).await;
@@ -3265,7 +3268,7 @@ pub(crate) mod tests {
                 .await;
                 fixture.seed_expired_hold(&"e3".repeat(32), &"f4".repeat(32));
                 let held = fixture.window_body();
-                let mut args = mainnet_args(&fixture);
+                let mut args = protected_args(&fixture);
                 args.asset = format!("USDC:{issuer}");
 
                 let run = run(&fixture, &args).await;
@@ -3279,7 +3282,7 @@ pub(crate) mod tests {
         /// confirms refuses after the rebuild. No authorization opens, no signer
         /// resolves and nothing is sent.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn an_opt_in_lost_during_the_confirmation_withholds_the_signature() {
             for (name, removed, expired) in [
@@ -3292,7 +3295,7 @@ pub(crate) mod tests {
                     .oracle(ledger(true, AUTH_CLAWBACK_ENABLED))
                     .build()
                     .await;
-                let requested = run(&fixture, &mainnet_args(&fixture)).await;
+                let requested = run(&fixture, &protected_args(&fixture)).await;
                 approve_opt_in(name, &requested.envelope, false).await;
                 let opt_in = &requested.envelope["data"]["opt_in_approval"];
                 let nonce = opt_in["approval_nonce"].as_str().unwrap().to_owned();
@@ -3300,7 +3303,7 @@ pub(crate) mod tests {
                 let clock = expired.then(|| PinnedClock::new(expires_ms - 1_000));
                 let hand = clock.as_ref().map(|clock| clock.hand.clone());
                 let path = fixture.approval_store_path();
-                let mut answer = crate::common::mainnet_presence::driver::fixture_credential();
+                let mut answer = crate::common::presence::driver::fixture_credential();
                 fixture.present_with(move |ceremony| {
                     if let Some(hand) = &hand {
                         hand.set(expires_ms + 1);
@@ -3324,7 +3327,7 @@ pub(crate) mod tests {
                 });
                 let resolutions = signer_resolutions_on_this_thread();
 
-                let refused = run(&fixture, &mainnet_args(&fixture)).await;
+                let refused = run(&fixture, &protected_args(&fixture)).await;
 
                 assert_eq!(refused.code, 1, "{}", refused.envelope);
                 assert_eq!(
@@ -3372,7 +3375,7 @@ pub(crate) mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
 
-            let run = run(&fixture, &mainnet_args(&fixture)).await;
+            let run = run(&fixture, &protected_args(&fixture)).await;
 
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
             assert_eq!(
@@ -3403,7 +3406,7 @@ pub(crate) mod tests {
             fixture.delete_keyring_entry(&fixture.profile().mcp_signer_default);
             let (capture, _guard) = WarningCapture::capture(None);
 
-            let run = run(&fixture, &mainnet_args(&fixture)).await;
+            let run = run(&fixture, &protected_args(&fixture)).await;
 
             assert_eq!(run.code, 1, "{}", run.envelope);
             assert!(run.code().starts_with("auth."), "{}", run.envelope);
@@ -3446,7 +3449,7 @@ pub(crate) mod tests {
                 .build()
                 .await;
 
-            let run = run(&fixture, &mainnet_args(&fixture)).await;
+            let run = run(&fixture, &protected_args(&fixture)).await;
 
             assert_eq!(
                 run.code(),
@@ -3463,7 +3466,7 @@ pub(crate) mod tests {
         /// Rendering: a refusal inside the submit renders the after-signing
         /// text under the generic code.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn a_submit_refusal_renders_the_after_signing_text() {
             let started_at = now();
@@ -3487,7 +3490,7 @@ pub(crate) mod tests {
 
             // Issuance and authorization share the clock after a delayed setup.
             clock.hand.set(started_at + 6_000);
-            let run = run(&fixture, &mainnet_args(&fixture)).await;
+            let run = run(&fixture, &protected_args(&fixture)).await;
 
             assert_eq!(
                 run.code(),
@@ -3528,7 +3531,7 @@ pub(crate) mod tests {
                     .rules(vec![trustline_rule("allow", &minimum_reserve(margin))])
                     .build()
                     .await;
-                let args = mainnet_args(&fixture);
+                let args = protected_args(&fixture);
                 let before = signer_resolutions_on_this_thread();
 
                 let run = run(&fixture, &args).await;
@@ -3589,7 +3592,7 @@ pub(crate) mod tests {
                 }
                 .build()
                 .await;
-                let mut args = mainnet_args(&fixture);
+                let mut args = protected_args(&fixture);
                 args.asset = spelling;
                 args.limit_stroops = Some(0);
 
@@ -3604,7 +3607,7 @@ pub(crate) mod tests {
         /// floor source, which requests the trustline too: removing the
         /// held trustline at 1.6 XLM against 1.5 XLM signs and sends.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn removing_a_held_trustline_under_a_floor_adds_no_reserve() {
             let agent = agent();
@@ -3633,7 +3636,7 @@ pub(crate) mod tests {
                 .build()
                 .await;
                 fixture.cover_native_history();
-                let mut args = mainnet_args(&fixture);
+                let mut args = protected_args(&fixture);
                 args.asset = asset;
                 args.limit_stroops = Some(0);
 
@@ -3656,7 +3659,7 @@ pub(crate) mod tests {
                 .build()
                 .await;
 
-            let run = run(&fixture, &mainnet_args(&fixture)).await;
+            let run = run(&fixture, &protected_args(&fixture)).await;
 
             assert_refused_before_confirmation(
                 &fixture,
@@ -3670,7 +3673,7 @@ pub(crate) mod tests {
         /// trustline's fee takes the observed balance below a floor at that
         /// balance.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn the_floor_reads_the_observed_account_on_mainnet() {
             let fixture = Spec::new("mainnet-trustline-floor")
@@ -3684,7 +3687,7 @@ pub(crate) mod tests {
                 .await;
             fixture.cover_native_history();
 
-            let run = run(&fixture, &mainnet_args(&fixture)).await;
+            let run = run(&fixture, &protected_args(&fixture)).await;
 
             assert_refused_before_confirmation(&fixture, &run, "account.floor_refused").await;
         }
@@ -3702,7 +3705,7 @@ pub(crate) mod tests {
                 stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread();
             let mut out = Vec::new();
             let code = run_with_dependencies(
-                &mainnet_args(&fixture),
+                &protected_args(&fixture),
                 fixture.loader(),
                 fixture.initializer(),
                 &mut out,
@@ -3720,7 +3723,7 @@ pub(crate) mod tests {
             );
             assert!(fixture.sent_envelopes().await.is_empty());
             assert!(
-                crate::common::mainnet_write_fixture::open_authorizations_of(
+                crate::common::protected_write_fixture::open_authorizations_of(
                     fixture.name,
                     stellar_agent_core::timefmt::now_unix_ms().unwrap()
                 )
@@ -3743,7 +3746,7 @@ pub(crate) mod tests {
                 ])
                 .build()
                 .await;
-            let mut args = mainnet_args(&fixture);
+            let mut args = protected_args(&fixture);
             args.asset = testnet_asset;
 
             let run = run(&fixture, &args).await;
@@ -3780,7 +3783,7 @@ pub(crate) mod tests {
                 .build()
                 .await;
 
-            let run = run(&fixture, &mainnet_args(&fixture)).await;
+            let run = run(&fixture, &protected_args(&fixture)).await;
 
             assert_eq!(run.code, 1, "{}", run.envelope);
             assert_eq!(run.code(), "ledger.op_failed", "{}", run.envelope);
@@ -3817,7 +3820,7 @@ pub(crate) mod tests {
                 }))
                 .build()
                 .await;
-            let args = mainnet_args(&fixture);
+            let args = protected_args(&fixture);
 
             version.store(31, Ordering::Relaxed);
             let before = fixture.primary.received_requests().await.unwrap().len();
@@ -3840,7 +3843,7 @@ pub(crate) mod tests {
         }
     }
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn early_observation_precedes_window_gate() {
         use crate::commands::submission_record::intent_gate_fixture::{IntentGateState, home};
@@ -3985,10 +3988,10 @@ pub(crate) mod tests {
         use stellar_agent_core::approval::AttestedApprover;
         use stellar_agent_core::approval::attest::Surface;
         use stellar_agent_core::approval::fixtures::clawback_opt_in_pending;
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::caip2::Caip2;
         use stellar_agent_core::timefmt::{MockClock, now_unix_ms, test_clock};
-        let fixture = MainnetConsentFixture::on_chain("trustline-presence", Caip2::Testnet);
+        let fixture = ProtectedConsentFixture::on_chain("trustline-presence", Caip2::Testnet);
         fixture.write_signed(&fixture.policy_body(
             2,
             &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
@@ -4049,21 +4052,22 @@ pub(crate) mod tests {
     /// On protected testnet two runs name one opt-in request, and after the
     /// owner's passkey consents to it the next run sends.
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn a_protected_testnet_repeat_names_the_waiting_opt_in() {
-        use crate::common::mainnet_presence::driver;
+        use crate::common::presence::driver;
         use crate::test_rpc::{ClassicRpc, account_key, account_xdr, sent};
-        use stellar_agent_core::approval::mainnet_fixtures::{
-            ENDPOINT_HOST, MainnetConsentFixture, ORACLE_HOST, TRUSTLINE_ISSUER,
+        use stellar_agent_core::approval::protected_fixtures::{
+            ENDPOINT_HOST, ORACLE_HOST, ProtectedConsentFixture, TRUSTLINE_ISSUER,
         };
         use stellar_agent_core::profile::caip2::Caip2;
         const SEED: [u8; 32] = [0x5d; 32];
         let source = stellar_agent_test_support::signed_envelope::account_id_for_seed(SEED);
         let name = "cli-testnet-opt-in";
-        let fixture = MainnetConsentFixture::with_chain_profile(name, Caip2::Testnet, |profile| {
-            profile.mcp_signer_default.account.clone_from(&source);
-        });
+        let fixture =
+            ProtectedConsentFixture::with_chain_profile(name, Caip2::Testnet, |profile| {
+                profile.mcp_signer_default.account.clone_from(&source);
+            });
         fixture.write_signed(&fixture.policy_body(
             2,
             &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
@@ -4080,7 +4084,7 @@ pub(crate) mod tests {
             .serve()
             .await;
         let uri = rpc.uri();
-        let _routes = crate::common::mainnet_write::set_test_routes(&[
+        let _routes = crate::common::protected_write::set_test_routes(&[
             (ENDPOINT_HOST, &uri),
             (ORACLE_HOST, &uri),
         ]);
@@ -4120,11 +4124,11 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn protected_trustline_rejects_unsupported_endpoint_protocol() {
-        use stellar_agent_core::approval::mainnet_fixtures::{
-            ENDPOINT_HOST, MainnetConsentFixture, ORACLE_HOST,
+        use stellar_agent_core::approval::protected_fixtures::{
+            ENDPOINT_HOST, ORACLE_HOST, ProtectedConsentFixture,
         };
         use wiremock::{Mock, MockServer, matchers::method};
-        let fixture = MainnetConsentFixture::on_chain(
+        let fixture = ProtectedConsentFixture::on_chain(
             "tl-probe",
             stellar_agent_core::profile::caip2::Caip2::Testnet,
         );
@@ -4190,7 +4194,7 @@ pub(crate) mod tests {
             }
             let uri = rpc.uri();
             let routes = [(ENDPOINT_HOST, uri.as_str()), (ORACLE_HOST, uri.as_str())];
-            let _routes = crate::common::mainnet_write::set_test_routes(&routes);
+            let _routes = crate::common::protected_write::set_test_routes(&routes);
             let context = NetworkContext::from_profile(profile).with_test_transport_routes(&routes);
             let args = TrustlineArgs {
                 profile: Some("tl-probe".into()),
@@ -4267,7 +4271,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn classic_floor_refusals_preserve_effect_boundary() {
         use crate::test_rpc::classic_floor_fixture::{CliFloorFixture, FloorCase};

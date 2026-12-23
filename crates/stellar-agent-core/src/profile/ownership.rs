@@ -341,7 +341,7 @@ pub fn profile_inventory(
         inventory.entries.extend([
             KeyringEntryRef::new(&key.service, generation_account(&key.account)),
             policy_pin_entry_ref(key),
-            mainnet_enablement_entry_ref(key),
+            protections_enablement_entry_ref(key),
             key.clone(),
         ]);
     }

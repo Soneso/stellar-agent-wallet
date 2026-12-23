@@ -621,7 +621,7 @@ pub(super) fn prepare_policy(
     use stellar_agent_core::policy::{
         PolicyError,
         pin::PinState,
-        v1::{mainnet_minimum, verified::read_pin_for_publication},
+        v1::{protected_minimum, verified::read_pin_for_publication},
     };
     let path = policy_path.display();
     let not_canonical = |e: PolicyError| {
@@ -711,8 +711,8 @@ pub(super) fn prepare_policy(
     canonical_bytes(&prepared_raw).map_err(not_canonical)?;
     validate_unsigned_policy(&prepared_raw, name, &profile.network_passphrase)
         .map_err(|e| body_invalid(&e))?;
-    if mainnet_minimum::required(&body, profile) {
-        mainnet_minimum::validate(&body, profile, name).map_err(|e| {
+    if protected_minimum::required(&body, profile) {
+        protected_minimum::validate(&body, profile, name).map_err(|e| {
             (
                 e.wire_code(),
                 format!(
@@ -734,8 +734,9 @@ pub(super) fn prepare_policy(
     if stellar_agent_core::policy::v1::schema::has_protections_table(&body) {
         stellar_agent_core::policy::v1::verified::validate_provisioning_body(&body, profile)
             .map_err(field_error)?;
-        let nonce_present = stellar_agent_core::mainnet::enablement::has_enablement_nonce(profile)
-            .map_err(|e| (e.code(), e.to_string()))?;
+        let nonce_present =
+            stellar_agent_core::protected::enablement::has_enablement_nonce(profile)
+                .map_err(|e| (e.code(), e.to_string()))?;
         if nonce_present {
             stellar_agent_core::policy::v1::verified::validate_profile_body(&body, profile)
                 .map_err(field_error)?;
@@ -3307,7 +3308,7 @@ pub(super) mod tests {
             PinMode::CompareOnly,
         )
         .unwrap();
-        let credentials = &verified.mainnet().unwrap().approval_credentials;
+        let credentials = &verified.protections().unwrap().approval_credentials;
         assert_eq!(credentials.len(), 1);
         assert_eq!(
             credentials[0].credential_id_b64url(),
@@ -3886,7 +3887,7 @@ pub(super) mod tests {
     }
 
     pub(in crate::commands::profile) fn nonce_state(profile: &Profile, state: &str) {
-        let coordinate = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+        let coordinate = stellar_agent_core::profile::schema::protections_enablement_entry_ref(
             &profile.policy_window_state_key_id,
         );
         match state {
@@ -4044,9 +4045,10 @@ pub(super) mod tests {
         for version in [1, 2] {
             for nonce in ["absent", "present", "unreadable"] {
                 let profile = provisioning_profile();
-                let coordinate = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
-                    &profile.policy_window_state_key_id,
-                );
+                let coordinate =
+                    stellar_agent_core::profile::schema::protections_enablement_entry_ref(
+                        &profile.policy_window_state_key_id,
+                    );
                 let reads = Arc::new(AtomicUsize::new(0));
                 let observed = reads.clone();
                 keyring_mock::install_with_read_hooks(vec![keyring_mock::ReadHook::new(
@@ -4163,7 +4165,7 @@ pub(super) mod tests {
                     "ttl_secs = 3600",
                     &format!(
                         "ttl_secs = {}",
-                        stellar_agent_core::policy::v1::mainnet_minimum::MAX_PROTECTED_RULE_TTL_SECONDS
+                        stellar_agent_core::policy::v1::protected_minimum::MAX_PROTECTED_RULE_TTL_SECONDS
                             + 1
                     ),
                 );

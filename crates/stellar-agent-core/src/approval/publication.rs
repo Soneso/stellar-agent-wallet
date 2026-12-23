@@ -229,7 +229,7 @@ pub fn verify_consent_publication(
     let receipt = entry
         .mainnet_presence
         .as_ref()
-        .and_then(super::presence::MainnetPresenceReceipt::digest)
+        .and_then(super::presence::PresenceReceipt::digest)
         .ok_or_else(|| invalid("the consent publication has no receipt"))?;
     if (publication.sink == PublicationSink::Queued) != publication.outbox_row.is_some() {
         return Err(invalid(

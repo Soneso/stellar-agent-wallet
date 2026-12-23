@@ -339,8 +339,8 @@ fn authorize_owner_write(
     new_owner: &[u8; 32],
 ) -> Result<Vec<WindowStoreLock>, Envelope<()>> {
     use stellar_agent_core::{
-        mainnet::enablement::has_enablement_nonce,
         policy::{PolicyError, pin},
+        protected::enablement::has_enablement_nonce,
     };
     let configured = profile.policy_window_state_key_id.clone();
     let default = KeyringEntryRef::default_policy_window_state_key(profile_name);
@@ -417,13 +417,15 @@ fn authorize_at(
                 OwnerKeySource, PolicyLoad, acquire_existing_state_lock, check_owner_enrollment,
             },
         },
-        profile::schema::{default_policy_dir, mainnet_enablement_entry_ref, policy_pin_entry_ref},
+        profile::schema::{
+            default_policy_dir, policy_pin_entry_ref, protections_enablement_entry_ref,
+        },
     };
     let window_key = &scoped.policy_window_state_key_id;
     let pin_absent = || {
         let pin_entry = policy_pin_entry_ref(window_key);
         let detail = if nonce {
-            let nonce_entry = mainnet_enablement_entry_ref(window_key);
+            let nonce_entry = protections_enablement_entry_ref(window_key);
             format!(
                 "profile '{profile_name}' holds a mainnet enablement nonce at keyring service \
                  '{}' account '{}' but stores no policy pin at account '{}'; remove the nonce \
@@ -1086,7 +1088,6 @@ mod tests {
             use sha2::Digest as _;
             use stellar_agent_core::profile::signer_identity::SignerIdentityRecord;
             use stellar_agent_core::{
-                mainnet::enablement::{read_enablement_nonce, verify_enablement},
                 policy::v1::{
                     PolicyStateStore,
                     verified::{OwnerKeySource, PinMode, PolicyLoad, load_verified_policy},
@@ -1095,9 +1096,10 @@ mod tests {
                     name::ProfileNameSource,
                     schema::{
                         default_policy_dir, default_policy_window_state_path_for,
-                        default_profile_dir, mainnet_enablement_entry_ref,
+                        default_profile_dir, protections_enablement_entry_ref,
                     },
                 },
+                protected::enablement::{read_enablement_nonce, verify_enablement},
             };
             keyring_mock::install().unwrap();
             let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1213,7 +1215,7 @@ mod tests {
                 PinMode::Advance,
             )
             .unwrap();
-            let coord = mainnet_enablement_entry_ref(&profile.policy_window_state_key_id);
+            let coord = protections_enablement_entry_ref(&profile.policy_window_state_key_id);
             let nonce_entry = KeyringEntry::new(&coord.service, &coord.account).unwrap();
             nonce_entry.set_password(NONCE).unwrap();
             verify_enablement(
@@ -1465,7 +1467,7 @@ mod tests {
                 pin::{self, PinScope, PinState},
                 state_lock::StateLockError,
             },
-            profile::schema::mainnet_enablement_entry_ref,
+            profile::schema::protections_enablement_entry_ref,
         };
         for (configured, expected_guards) in [
             (KeyringEntryRef::new("moved-window", "default"), 2),
@@ -1489,7 +1491,7 @@ mod tests {
             pin::write_for_test(&lock, &PinScope::for_profile(&f.window, &profile), &pinned)
                 .unwrap();
             drop(lock);
-            let nonce = mainnet_enablement_entry_ref(&configured);
+            let nonce = protections_enablement_entry_ref(&configured);
             KeyringEntry::new(&nonce.service, &nonce.account)
                 .unwrap()
                 .set_password(NONCE)
@@ -1608,9 +1610,10 @@ mod tests {
             let mut held = None;
             match cause {
                 "nonce_unreadable" => {
-                    let coord = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
-                        &f.profile.policy_window_state_key_id,
-                    );
+                    let coord =
+                        stellar_agent_core::profile::schema::protections_enablement_entry_ref(
+                            &f.profile.policy_window_state_key_id,
+                        );
                     keyring_mock::inject_error(
                         &coord.service,
                         &coord.account,
@@ -1699,7 +1702,7 @@ mod tests {
     #[serial]
     async fn a_moved_window_state_key_cannot_re_root_an_enabled_profile() {
         use stellar_agent_core::profile::schema::{
-            default_profile_dir, mainnet_enablement_entry_ref, policy_pin_entry_ref,
+            default_profile_dir, policy_pin_entry_ref, protections_enablement_entry_ref,
         };
         let f = Enabled::new();
         let mut moved = f.profile.clone();
@@ -1708,7 +1711,7 @@ mod tests {
         loader::save_to_dir("operator", &moved, &profiles).unwrap();
         let loaded = loader::load_from_dir("operator", &profiles, None).unwrap();
         assert_eq!(loaded.policy_window_state_key_id.account, "moved");
-        let moved_nonce = mainnet_enablement_entry_ref(&loaded.policy_window_state_key_id);
+        let moved_nonce = protections_enablement_entry_ref(&loaded.policy_window_state_key_id);
         let moved_pin = policy_pin_entry_ref(&loaded.policy_window_state_key_id);
         let absent = |coord: &KeyringEntryRef| {
             matches!(
@@ -1736,7 +1739,7 @@ mod tests {
         #[derive(clap::Parser)]
         struct Command {
             #[command(flatten)]
-            args: super::super::enable_mainnet::EnableMainnetArgs,
+            args: super::super::enable_protections::EnableProtectionsArgs,
         }
         let policy = std::fs::read_to_string(&f.path).unwrap();
         let pinned = f.pin();
@@ -1748,7 +1751,7 @@ mod tests {
             )
             .unwrap();
             let mut audited = false;
-            let (refused, detail) = super::super::enable_mainnet::execute(
+            let (refused, detail) = super::super::enable_protections::execute(
                 &command.args,
                 "operator",
                 &loaded,
@@ -1845,7 +1848,7 @@ mod tests {
     async fn a_testnet_detour_cannot_re_root_an_enabled_profile() {
         for testnet in [false, true] {
             use stellar_agent_core::profile::schema::{
-                default_profile_dir, mainnet_enablement_entry_ref, policy_pin_entry_ref,
+                default_profile_dir, policy_pin_entry_ref, protections_enablement_entry_ref,
             };
             for (pin, code) in [
                 (false, "policy.pin_absent"),
@@ -1890,7 +1893,7 @@ mod tests {
                 assert_eq!(f.nonce_entry.get_password().unwrap(), NONCE, "{pin}");
                 assert_eq!(f.pin(), before, "{pin}");
                 for coord in [
-                    mainnet_enablement_entry_ref(&loaded.policy_window_state_key_id),
+                    protections_enablement_entry_ref(&loaded.policy_window_state_key_id),
                     policy_pin_entry_ref(&loaded.policy_window_state_key_id),
                 ] {
                     assert!(

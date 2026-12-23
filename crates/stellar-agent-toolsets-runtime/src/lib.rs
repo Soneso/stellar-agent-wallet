@@ -674,15 +674,15 @@ pub struct ToolsetGrantLease {
 /// reverified, so the destination is the invocation's exact address even
 /// when the stored grant names its base account. The requirements are the
 /// ones the token was resolved under, which acquisition required unchanged.
-impl stellar_agent_core::mainnet::toolset_grant::ToolsetGrantEvidence for ToolsetGrantLease {
-    fn facts(&self) -> stellar_agent_core::mainnet::toolset_grant::ToolsetGrantFacts<'_> {
+impl stellar_agent_core::protected::toolset_grant::ToolsetGrantEvidence for ToolsetGrantLease {
+    fn facts(&self) -> stellar_agent_core::protected::toolset_grant::ToolsetGrantFacts<'_> {
         let VerifiedToolsetGrant {
             pin,
             grant,
             invocation,
             requirements: _,
         } = &self.grant;
-        stellar_agent_core::mainnet::toolset_grant::ToolsetGrantFacts {
+        stellar_agent_core::protected::toolset_grant::ToolsetGrantFacts {
             grant_id: &grant.grant_id,
             expires_at_unix_ms: grant.expires_at_unix_ms,
             install_id: &pin.install_id,
@@ -4071,7 +4071,9 @@ attestation_version = 3
         chain: stellar_agent_core::profile::caip2::Caip2,
         expected: ProtectionRequirements,
     ) {
-        use stellar_agent_core::mainnet::toolset_grant::{ToolsetGrantEvidence, ToolsetGrantFacts};
+        use stellar_agent_core::protected::toolset_grant::{
+            ToolsetGrantEvidence, ToolsetGrantFacts,
+        };
         let recorded = fixture.record_grant();
         let key = stellar_strkey::ed25519::PublicKey::from_string(GatedGrantFixture::DESTINATION)
             .unwrap()
@@ -4370,7 +4372,7 @@ attestation_version = 3
 
             let lease = acquire_toolset_grant_lease(&token, &fixture.recheck_params()).unwrap();
             assert_eq!(
-                stellar_agent_core::mainnet::toolset_grant::ToolsetGrantEvidence::requirements(
+                stellar_agent_core::protected::toolset_grant::ToolsetGrantEvidence::requirements(
                     &lease
                 ),
                 requirements
@@ -4385,9 +4387,9 @@ attestation_version = 3
     #[cfg(feature = "test-helpers")]
     #[serial_test::serial]
     fn a_lease_refuses_a_changed_protection_scope() {
-        use stellar_agent_core::mainnet::toolset_grant::ToolsetGrantEvidence;
         use stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent;
         use stellar_agent_core::profile::caip2::Caip2::Testnet;
+        use stellar_agent_core::protected::toolset_grant::ToolsetGrantEvidence;
         let _storage = storage_guard();
         let fixture = GatedGrantFixture::new();
         let standard = requirements_for(Testnet, None);
@@ -4428,7 +4430,7 @@ attestation_version = 3
     #[cfg(feature = "test-helpers")]
     #[serial_test::serial]
     fn contract_grant_first_invoke_reopen_and_lease() {
-        use stellar_agent_core::mainnet::toolset_grant::ToolsetGrantEvidence;
+        use stellar_agent_core::protected::toolset_grant::ToolsetGrantEvidence;
         let _storage = storage_guard();
         let fixture = GatedGrantFixture::new();
         let contract = "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ";

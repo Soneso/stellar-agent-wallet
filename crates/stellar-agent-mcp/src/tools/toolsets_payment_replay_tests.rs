@@ -3,7 +3,7 @@ use super::super::pay::PreparedPaymentNonce;
 use stellar_xdr::Memo;
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn consumed_preparation_precedes_refreshed_envelope_binding() {
     consumed_preparation_binding_cases(&[]).await;
@@ -12,7 +12,7 @@ async fn consumed_preparation_precedes_refreshed_envelope_binding() {
 macro_rules! binding_refusal_test {
     ($name:ident, $case:literal) => {
         #[tokio::test]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring, clock)]
         #[serial_test::serial]
         async fn $name() {
             consumed_preparation_binding_cases(&[$case]).await;
@@ -38,7 +38,7 @@ async fn consumed_preparation_binding_cases(cases: &[&'static str]) {
     };
     use stellar_agent_network::policy_state::{BusinessId, OperationKind, OperationTool};
     let now = 1_800_000_000_500;
-    let _network = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+    let _network = stellar_agent_network::clock::set_now_ms_for_test(now);
     let _wall = super::super::common::tests::mainnet::install_wall_clock(Arc::new(
         stellar_agent_core::timefmt::MockClock::new(move || Ok(now)),
     ));
@@ -52,7 +52,7 @@ async fn consumed_preparation_binding_cases(cases: &[&'static str]) {
         IntentBaseFacts {
             chain_id: "stellar:mainnet",
             source: f.envelope.source(),
-            policy_digest: server.current_mainnet_policy().unwrap().digest(),
+            policy_digest: server.current_protected_policy().unwrap().digest(),
             signed_fee_cap: Some(500),
             profile_fee_cap: None,
             fee_choice: stellar_agent_network::fees::ClassicFeeChoice::ProfileDefault,
@@ -89,7 +89,7 @@ async fn consumed_preparation_binding_cases(cases: &[&'static str]) {
     let mut operation = server
         .canonical_prepare_entry(
             id.clone(),
-            stellar_agent_network::mainnet::MainnetConsumer::McpPay,
+            stellar_agent_network::checked::CheckedConsumer::McpPay,
             f.envelope.source(),
             stellar_agent_network::fees::ClassicFeeChoice::ProfileDefault,
             &Memo::None,

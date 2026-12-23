@@ -78,12 +78,12 @@ pub mod error;
 pub mod fixtures;
 pub mod inspection;
 pub mod intent;
-#[cfg(any(test, feature = "test-helpers"))]
-pub mod mainnet_fixtures;
 pub mod mpp;
 pub mod operator_credentials;
 pub mod presence;
 pub mod presence_policy;
+#[cfg(any(test, feature = "test-helpers"))]
+pub mod protected_fixtures;
 pub mod publication;
 pub mod registration_input;
 pub mod remote_authorization;
@@ -102,17 +102,18 @@ pub mod witness;
 pub use assertion_input::AssertionInput;
 pub use attest::{
     ConsentAudit, ConsentAuthorization, Surface, ToolsetGrantRequest, attest_and_persist,
-    attest_mainnet_confirmation, classic_entry_summary, decode_sha256_hex, load_and_validate_entry,
-    load_attestation_key,
+    attest_protected_confirmation, classic_entry_summary, decode_sha256_hex,
+    load_and_validate_entry, load_attestation_key,
 };
 pub use attestation::AttestationBinding;
 pub use attestation::{
     ATTESTATION_VERSION, ATTESTATION_VERSION_V2, AttestationScope, AttestedApprover,
-    AttestedLifetime, MAINNET_ATTESTATION_VERSION, MAINNET_INTENT_ATTESTATION_VERSION,
-    PENDING_ATTESTATION_VERSION, TOOLSET_GATE_DOMAIN_TAG, TRUSTLINE_CLAWBACK_OPT_IN_DOMAIN_TAG,
-    compute_attestation, compute_attestation_v4, compute_attestation_v5, compute_attestation_v6,
-    compute_toolset_gate_digest, compute_trustline_clawback_opt_in_digest, envelope_sha256,
-    mainnet_attestation_version, verify_attestation, verify_toolset_gate_attestation,
+    AttestedLifetime, PENDING_ATTESTATION_VERSION, PROTECTED_ATTESTATION_VERSION,
+    PROTECTED_INTENT_ATTESTATION_VERSION, TOOLSET_GATE_DOMAIN_TAG,
+    TRUSTLINE_CLAWBACK_OPT_IN_DOMAIN_TAG, compute_attestation, compute_attestation_v4,
+    compute_attestation_v5, compute_attestation_v6, compute_toolset_gate_digest,
+    compute_trustline_clawback_opt_in_digest, envelope_sha256, protected_attestation_version,
+    verify_attestation, verify_toolset_gate_attestation,
 };
 pub use context::{ApprovalContext, approve_hint};
 pub use error::ApprovalError;
@@ -125,14 +126,14 @@ pub use operator_credentials::{
     default_operator_approval_credentials_path,
 };
 pub use presence::{
-    ApprovalCredentialError, INTENT_CHALLENGE_DOMAIN, ListenerIdentity, MAINNET_APPROVAL_RP_ID,
-    MainnetApprovalCredential, MainnetAssertionWire, MainnetPresenceOptions,
-    MainnetPresenceReceipt, PendingMainnetPresence, PresenceListener, VerifiedMainnetPresence,
-    approval_view_digest, approval_view_subject, issue_mainnet_intent_presence,
-    issue_mainnet_presence, mainnet_consent_subject, mainnet_consent_view_digest,
-    mainnet_intent_consent_view_digest, mainnet_presence_origin, verify_mainnet_presence,
+    ApprovalCredentialError, INTENT_CHALLENGE_DOMAIN, ListenerIdentity, PRESENCE_RP_ID,
+    PendingPresence, PresenceApprovalCredential, PresenceAssertionWire, PresenceListener,
+    PresenceOptions, PresenceReceipt, VerifiedPresence, approval_view_digest,
+    approval_view_subject, issue_intent_presence, issue_presence, presence_consent_subject,
+    presence_consent_view_digest, presence_intent_consent_view_digest, presence_origin,
+    verify_presence,
 };
-pub use presence_policy::{CurrentMainnetApprovalPolicy, MainnetApprovalAuthority};
+pub use presence_policy::{CurrentPresencePolicy, PresenceApprovalAuthority};
 pub use publication::{
     CONSENT_PUBLICATION_DOMAIN, ConsentPublicationV1, VerifiedConsentPublication,
     verify_consent_publication,
@@ -154,7 +155,7 @@ pub use spent::{
 };
 pub use store::{
     ApprovalKind, ConsumedOutcome, DEFAULT_TTL_MS, EXPECTED_NONCE_LEN,
-    MAINNET_POLICY_AUTHORITY_TTL_SECONDS, PendingApproval, PendingApprovalStore,
+    PROTECTED_POLICY_AUTHORITY_TTL_SECONDS, PendingApproval, PendingApprovalStore,
     RuleProposalGateError, generate_csrf_token, governing_ttl_ms,
 };
 pub use toolset_grant::{

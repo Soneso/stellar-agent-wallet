@@ -13,8 +13,8 @@ use std::sync::Arc;
 use stellar_agent_core::approval::{
     ApprovalKind, AttestationBinding, AttestedApprover, ConsumedOutcome, PendingApproval,
     PendingApprovalStore, compute_attestation_v4, fixtures,
-    mainnet_fixtures::{ALLOWED_DESTINATION, ATTESTATION_KEY, MainnetConsentFixture},
     presence::approval_view_subject,
+    protected_fixtures::{ALLOWED_DESTINATION, ATTESTATION_KEY, ProtectedConsentFixture},
 };
 use stellar_agent_mcp::server::WalletServer;
 
@@ -122,7 +122,7 @@ async fn surfaces(name: &str, server: &WalletServer, nonce: &str) -> (i32, Value
 
 fn unsupported() -> Vec<PendingApproval> {
     let uid = "123".to_owned();
-    let rp = stellar_agent_core::approval::MAINNET_APPROVAL_RP_ID.to_owned();
+    let rp = stellar_agent_core::approval::PRESENCE_RP_ID.to_owned();
     vec![
         PendingApproval::new_passkey_pending(
             [0; 32],
@@ -493,7 +493,7 @@ async fn approval_status_durable_cli_mcp_parity() {
         }
     }
     for canonical in [false, true] {
-        let fixture = MainnetConsentFixture::new(NAME);
+        let fixture = ProtectedConsentFixture::new(NAME);
         let (entry, intent) = if canonical {
             let (entry, intent) = fixture.intent_payment(600_000);
             (entry, Some(intent))

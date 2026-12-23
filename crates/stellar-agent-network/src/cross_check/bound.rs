@@ -425,7 +425,7 @@ fn soroban_subject(
     ensure(invokes_root, "operation")?;
     let network_id: [u8; 32] =
         <sha2::Sha256 as sha2::Digest>::digest(network_passphrase.as_bytes()).into();
-    crate::mainnet::digest::soroban_intent_digest(&network_id, bound.expected_root)
+    crate::checked::digest::soroban_intent_digest(&network_id, bound.expected_root)
 }
 
 /// Outcome of a bound Soroban witness check together with the oracle's
@@ -1333,7 +1333,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn canonical_claim_requires_present_witness_entry() {
-        use crate::mainnet::canonical::witnessed_claim_payload;
+        use crate::checked::canonical::witnessed_claim_payload;
         use stellar_xdr::{
             ClaimPredicate, ClaimableBalanceEntry, ClaimableBalanceEntryExt, Claimant, ClaimantV0,
             LedgerKeyClaimableBalance,

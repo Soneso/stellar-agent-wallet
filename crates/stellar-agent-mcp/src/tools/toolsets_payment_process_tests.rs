@@ -152,7 +152,7 @@ fn successful(output: &std::process::Output) {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_payment_crashes_preserve_recovery_at_every_durable_write() {
     if let Ok(root) = std::env::var("TOOLSET_PAYMENT_PROCESS_ROOT") {
@@ -490,7 +490,7 @@ async fn public_payment_crashes_preserve_recovery_at_every_durable_write() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_stale_process_gate_cannot_overwrite_a_competing_payment() {
     use std::io::{BufRead, Write};
@@ -719,7 +719,7 @@ async fn public_stale_process_gate_cannot_overwrite_a_competing_payment() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_noninclusion_after_restart_releases_only_the_original_payment() {
     if let Ok(root) = std::env::var("TOOLSET_PAYMENT_ABSENT_ROOT") {
@@ -942,7 +942,7 @@ async fn prove_absence(run: &Run) {
 /// operation resumes, here after proved non-inclusion.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_consumed_preparation_refuses_before_queueing() {
     let now = now_unix_ms().unwrap() / 1000 * 1000 + 500;
@@ -951,7 +951,7 @@ async fn public_consumed_preparation_refuses_before_queueing() {
     let _wall = install_wall_clock(Arc::new(stellar_agent_core::timefmt::MockClock::new(
         move || Ok(wall.load(Ordering::SeqCst)),
     )));
-    let network = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+    let network = stellar_agent_network::clock::set_now_ms_for_test(now);
     let policy =
         stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(now);
     let run = Run::with_recording("require_approval", "allow", &["propose-transaction", "sign-payment"],
@@ -1022,7 +1022,7 @@ async fn public_consumed_preparation_refuses_before_queueing() {
 /// `nonce.expired` before any queue write, and the agent prepares again.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_proofless_commit_in_a_fresh_process_refuses_before_queueing() {
     if let Ok(root) = std::env::var("TOOLSET_PAYMENT_RESTART_ROOT") {

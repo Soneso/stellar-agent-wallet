@@ -90,8 +90,8 @@
 //!
 //! ```compile_fail,E0308
 //! use stellar_agent_network::Testnet;
-//! use stellar_agent_network::mainnet::MainnetConsumer;
-//! use stellar_agent_network::mainnet::authorization::{Authorization, SignedSorobanIntent};
+//! use stellar_agent_network::checked::CheckedConsumer;
+//! use stellar_agent_network::checked::authorization::{Authorization, SignedSorobanIntent};
 //! use stellar_agent_network::signing::Signer;
 //! use stellar_agent_sep43::signing::sign_soroban_auth_entry_authorized;
 //!
@@ -106,7 +106,7 @@
 //!         key,
 //!         "Test SDF Network ; September 2015",
 //!         None,
-//!         MainnetConsumer::X402Create,
+//!         CheckedConsumer::X402Create,
 //!         authorization,
 //!     )
 //!     .await;
@@ -117,8 +117,8 @@
 //!
 //! ```compile_fail,E0382
 //! use stellar_agent_network::Testnet;
-//! use stellar_agent_network::mainnet::MainnetConsumer;
-//! use stellar_agent_network::mainnet::authorization::{Authorization, SorobanIntent};
+//! use stellar_agent_network::checked::CheckedConsumer;
+//! use stellar_agent_network::checked::authorization::{Authorization, SorobanIntent};
 //! use stellar_agent_network::signing::Signer;
 //! use stellar_agent_sep43::signing::sign_soroban_auth_entry_authorized;
 //!
@@ -133,7 +133,7 @@
 //!         key,
 //!         "Test SDF Network ; September 2015",
 //!         None,
-//!         MainnetConsumer::X402Create,
+//!         CheckedConsumer::X402Create,
 //!         authorization,
 //!     )
 //!     .await;
@@ -143,7 +143,7 @@
 //!         key,
 //!         "Test SDF Network ; September 2015",
 //!         None,
-//!         MainnetConsumer::X402Create,
+//!         CheckedConsumer::X402Create,
 //!         authorization,
 //!     )
 //!     .await;
@@ -154,8 +154,8 @@
 //!
 //! ```compile_fail,E0308
 //! use stellar_agent_network::Testnet;
-//! use stellar_agent_network::mainnet::MainnetConsumer;
-//! use stellar_agent_network::mainnet::authorization::{
+//! use stellar_agent_network::checked::CheckedConsumer;
+//! use stellar_agent_network::checked::authorization::{
 //!     Authorization, MainnetSignedSorobanIntent, SorobanIntent,
 //! };
 //! use stellar_agent_network::signing::Signer;
@@ -173,7 +173,7 @@
 //!         key,
 //!         "Test SDF Network ; September 2015",
 //!         None,
-//!         MainnetConsumer::X402Create,
+//!         CheckedConsumer::X402Create,
 //!         authorization,
 //!     )
 //!     .await
@@ -185,8 +185,8 @@
 //!
 //! ```
 //! use stellar_agent_network::Testnet;
-//! use stellar_agent_network::mainnet::MainnetConsumer;
-//! use stellar_agent_network::mainnet::authorization::{
+//! use stellar_agent_network::checked::CheckedConsumer;
+//! use stellar_agent_network::checked::authorization::{
 //!     Authorization, MainnetSignedSorobanIntent, MainnetSorobanIntentAuthorization,
 //!     SignedSorobanIntent, SorobanIntent,
 //! };
@@ -207,7 +207,7 @@
 //!             key,
 //!             "Test SDF Network ; September 2015",
 //!             None,
-//!             MainnetConsumer::X402Create,
+//!             CheckedConsumer::X402Create,
 //!             testnet,
 //!         )
 //!         .await;
@@ -218,7 +218,7 @@
 //!             key,
 //!             "Public Global Stellar Network ; September 2015",
 //!             None,
-//!             MainnetConsumer::X402Create,
+//!             CheckedConsumer::X402Create,
 //!             mainnet,
 //!         )
 //!         .await;

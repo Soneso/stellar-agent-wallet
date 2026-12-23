@@ -18,7 +18,7 @@ use super::super::ledger::{ClaimExpect, DomainBinding, MintedRecord};
 use super::super::operations::{BusinessId, OperationRecorder, OperationState, WireTombstone};
 use super::tests::Fx;
 use super::*;
-use crate::mainnet::MainnetConsumer;
+use crate::checked::CheckedConsumer;
 use crate::operation_entry::ConsentAdmission;
 
 /// Stores the audit key of `profile`, which every profile with integrated
@@ -110,7 +110,7 @@ pub(super) fn publish(
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn shared_delivery_requires_the_full_queued_reference() {
     for field in ["g", "s", "digest"] {
@@ -181,7 +181,7 @@ fn holds(outbox: &AuditOutbox, id: &[u8; 32]) -> bool {
     outbox.evidence().unwrap().unwrap().holds_record(id)
 }
 
-fn refused(result: Result<impl std::fmt::Debug, WindowStoreError>) -> MainnetPrecondition {
+fn refused(result: Result<impl std::fmt::Debug, WindowStoreError>) -> CheckedPrecondition {
     match result {
         Err(WindowStoreError::AuthorizationRefused { precondition }) => precondition,
         other => panic!("expected a refusal, got {other:?}"),
@@ -227,7 +227,7 @@ fn tombstone(fx: &mut Fx) {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn release_authority_follows_terminal_operation_states() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -265,7 +265,7 @@ fn release_authority_follows_terminal_operation_states() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn terminal_release_requires_committed_authority() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -341,7 +341,7 @@ fn terminal_release_requires_committed_authority() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn failed_release_keeps_the_committed_revocation() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -366,7 +366,7 @@ fn failed_release_keeps_the_committed_revocation() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn release_retries_after_terminal_commit() {
     use super::super::operations::{
@@ -494,7 +494,7 @@ fn release_retries_after_terminal_commit() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn maintenance_keeps_live_outcomes_and_reads_nothing_unenforced() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -555,7 +555,7 @@ fn maintenance_keeps_live_outcomes_and_reads_nothing_unenforced() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn consent_floor_uses_current_authenticated_scope() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -617,7 +617,7 @@ fn consent_floor_uses_current_authenticated_scope() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn mint_refreshes_floor_after_validation() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -662,14 +662,14 @@ fn mint_refreshes_floor_after_validation() {
         } else {
             assert_eq!(
                 refused(public),
-                MainnetPrecondition::ApprovalExpired,
+                CheckedPrecondition::ApprovalExpired,
                 "the public mint decides at the fresh floor"
             );
             assert!(
                 matches!(
                     held,
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::ApprovalExpired
+                        precondition: CheckedPrecondition::ApprovalExpired
                     })
                 ),
                 "the held mint decides at the fresh floor: {held:?}"
@@ -699,7 +699,7 @@ fn mint_refreshes_floor_after_validation() {
                     rule_index: 0,
                     evaluated_at_ms: fx.witness.consent_at_ms(),
                     governing_until_ms: end.checked_add_signed(offset).unwrap(),
-                    scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+                    scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
                 },
             );
             fx.store
@@ -728,7 +728,7 @@ fn mint_refreshes_floor_after_validation() {
     for offset in [0, 1] {
         assert_eq!(
             refused(continuation_after_floor(offset)),
-            MainnetPrecondition::ApprovalExpired,
+            CheckedPrecondition::ApprovalExpired,
             "the continuation mint at the record cap plus {offset} decides at the fresh floor"
         );
     }
@@ -744,7 +744,7 @@ fn continuation_after_floor(offset: i64) -> Result<MintedRecord, WindowStoreErro
     let (mut writer, outbox) = keyed_evidence(fx.fixture.profile(), &name);
     publish(&mut fx, &mut writer, &outbox, true);
     let mut request = fx.mint_request();
-    request.consumer = MainnetConsumer::X402Create;
+    request.consumer = CheckedConsumer::X402Create;
     request.binding = DomainBinding::Soroban {
         intent_digest: fx.facts.intent_digest,
     };
@@ -773,7 +773,7 @@ fn continuation_after_floor(offset: i64) -> Result<MintedRecord, WindowStoreErro
 /// on a record of that kind decides at a floor above wall time, and
 /// maintenance reads the evidence.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn every_enforced_kind_reads_the_floor() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -852,7 +852,7 @@ fn every_enforced_kind_reads_the_floor() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn decision_time_selects_the_records_enforced_kind() {
     for kind in ENFORCED_KINDS {
@@ -881,7 +881,7 @@ fn decision_time_selects_the_records_enforced_kind() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn decision_time_reads_protected_storage_and_absent_ownership() {
     use super::super::operations::OperationProvenance;
@@ -1048,7 +1048,7 @@ fn use_after_floor(
     let (mut writer, outbox) = keyed_evidence(fx.fixture.profile(), &name);
     publish(&mut fx, &mut writer, &outbox, true);
     let mut request = fx.mint_request();
-    request.consumer = MainnetConsumer::X402Create;
+    request.consumer = CheckedConsumer::X402Create;
     request.binding = DomainBinding::Soroban {
         intent_digest: fx.facts.intent_digest,
     };
@@ -1101,14 +1101,14 @@ fn use_after_floor(
 /// past the floor succeeds; X402Payment is listed, so that half covers the
 /// x402 fixture's test opt-out, not a production state.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn issued_authorization_cannot_outlive_the_floor() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
     for (step, expired) in [
-        ("claim", MainnetPrecondition::Expired),
-        ("consume", MainnetPrecondition::NotOpen),
+        ("claim", CheckedPrecondition::Expired),
+        ("consume", CheckedPrecondition::NotOpen),
     ] {
         use_after_floor(step, -1, true, false).unwrap();
         for offset in [0, 1] {

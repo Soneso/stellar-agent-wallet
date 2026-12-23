@@ -2861,7 +2861,7 @@ fn the_decision_id_encoding_has_a_known_answer() {
 /// `submission_accounting_expired` row under the authenticated identifier, and
 /// the projection overwrites the forged code with the accounting code.
 #[tokio::test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 #[cfg(feature = "test-hooks")]
 async fn authentic_decision_overrides_forged_release_code() {
@@ -3252,7 +3252,7 @@ impl Respond for IdentityResponder {
 /// debit stays and the receipt stays pending until recovery decides.
 #[tokio::test]
 #[serial]
-async fn a_mainnet_success_answer_is_not_read_by_legacy_reconciliation() {
+async fn a_protected_success_answer_is_not_read_by_legacy_reconciliation() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -4023,7 +4023,7 @@ async fn reported_success_keeps_short_window(delayed: bool) {
 }
 
 #[tokio::test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 #[cfg(feature = "test-hooks")]
 async fn delayed_success_does_not_backdate_accounting() {
@@ -4034,7 +4034,7 @@ async fn delayed_success_does_not_backdate_accounting() {
 }
 
 #[tokio::test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 #[cfg(feature = "test-hooks")]
 async fn early_success_retains_deadline_plus_short_window() {

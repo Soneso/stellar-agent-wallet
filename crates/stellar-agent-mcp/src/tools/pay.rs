@@ -12,7 +12,7 @@ use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 use stellar_xdr::Memo;
 
-use crate::server::{MainnetWriteGuard, WalletServer};
+use crate::server::{ProtectedWriteGuard, WalletServer};
 #[cfg(any(test, feature = "test-helpers"))]
 use crate::tools::canonical_commit::candidate_hook;
 use crate::tools::canonical_commit::check_toolset_candidate;
@@ -30,14 +30,14 @@ use stellar_agent_core::approval::{
     DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, open_with_retry,
 };
 use stellar_agent_core::envelope_decode::decode_authoritative_args;
-use stellar_agent_core::mainnet::decision::MainnetDecision;
 use stellar_agent_core::policy::v1::ValueClass;
 use stellar_agent_core::profile::receipt::DestinationFields;
+use stellar_agent_core::protected::decision::ProtectedDecision;
 use stellar_agent_core::timefmt::now_unix_ms;
 use stellar_agent_network::{
     Asset, CheckedChain, CheckedWriteContext, RecorderSubmitGrant,
     account::AccountFlagsView,
-    mainnet::{authority::MainnetAuthority, restriction::ToolsetRestriction},
+    checked::{authority::ProtectedAuthority, restriction::ToolsetRestriction},
     operation_entry::envelope_result_destinations,
     parse_memo_fields,
     payment::{
@@ -1077,7 +1077,7 @@ impl WalletServer {
     /// retained operation answers here, without an account read or nonce use.
     async fn presented_payment<'a>(
         &self,
-        policy: Option<&stellar_agent_core::mainnet::verified_policy::VerifiedPolicy>,
+        policy: Option<&stellar_agent_core::protected::verified_policy::VerifiedPolicy>,
         args: &'a StellarPayCommitArgs,
         (asset, amount): (&Asset, StellarAmount),
         (envelope, nonce, expires_at_ms): (&'a str, &'a str, u64),
@@ -1115,7 +1115,7 @@ impl WalletServer {
     )]
     pub(super) async fn presented_entry<'a>(
         &self,
-        policy: Option<&stellar_agent_core::mainnet::verified_policy::VerifiedPolicy>,
+        policy: Option<&stellar_agent_core::protected::verified_policy::VerifiedPolicy>,
         kind: OperationKind,
         chain: &str,
         id: Option<&str>,
@@ -1356,13 +1356,13 @@ impl WalletServer {
 
     pub(super) fn payment_admission(
         &self,
-        consumer: stellar_agent_network::mainnet::MainnetConsumer,
+        consumer: stellar_agent_network::checked::CheckedConsumer,
     ) -> Result<Option<crate::server::ClassicWriteGuard<'_>>, CallToolResult> {
         if !self.protected() {
             return Ok(None);
         }
         let guard = self.write_admission(consumer)?;
-        self.verify_mainnet_freshness(&guard)?;
+        self.verify_protected_freshness(&guard)?;
         Ok(Some(guard))
     }
 
@@ -1389,13 +1389,13 @@ impl WalletServer {
         ToolError,
     > {
         use stellar_agent_network::{
-            mainnet::MainnetConsumer,
+            checked::CheckedConsumer,
             operation_entry::canonical_max_time_s,
             policy_state::{OperationKind, OperationTool},
         };
         let (consumer, tool, commit, storage, kind, memo) = match &preparation.operation {
             Operation::Pay(pay) => (
-                MainnetConsumer::McpPay,
+                CheckedConsumer::McpPay,
                 "stellar_pay",
                 COMMIT_TOOL,
                 OperationTool::StellarPay,
@@ -1403,7 +1403,7 @@ impl WalletServer {
                 pay.memo,
             ),
             Operation::Trustline(..) => (
-                MainnetConsumer::McpTrustline,
+                CheckedConsumer::McpTrustline,
                 "stellar_trustline",
                 "stellar_trustline_commit",
                 OperationTool::StellarTrustline,
@@ -1411,7 +1411,7 @@ impl WalletServer {
                 &Memo::None,
             ),
             Operation::Claim(..) => (
-                MainnetConsumer::McpClaim,
+                CheckedConsumer::McpClaim,
                 "stellar_claim",
                 "stellar_claim_commit",
                 OperationTool::StellarClaim,
@@ -1419,7 +1419,7 @@ impl WalletServer {
                 &Memo::None,
             ),
             Operation::Create(..) => (
-                MainnetConsumer::McpCreateAccount,
+                CheckedConsumer::McpCreateAccount,
                 "stellar_create_account",
                 "stellar_create_account_commit",
                 OperationTool::StellarCreateAccount,
@@ -1535,7 +1535,7 @@ impl WalletServer {
                                     )
                                     .await
                                     .map_err(|e| super::common::wallet_error_result(&e))?;
-                                use stellar_agent_network::mainnet::canonical::witnessed_claim_payload;
+                                use stellar_agent_network::checked::canonical::witnessed_claim_payload;
                                 let payload = witnessed_claim_payload(checked.witness())
                                     .map_err(|e| ledger_err_result(&e))?;
                                 cross_check = Some(checked);
@@ -1573,7 +1573,7 @@ impl WalletServer {
         if let Some(checked) = cross_check
             && let Some(handle) = &result.0.handle
         {
-            let policy = self.current_mainnet_policy().ok_or_else(|| {
+            let policy = self.current_protected_policy().ok_or_else(|| {
                 ledger_err_result(&stellar_agent_core::WalletError::Approval(
                     stellar_agent_core::error::ApprovalFailure::PresencePolicyUnavailable,
                 ))
@@ -1601,7 +1601,7 @@ impl WalletServer {
         }
         let pay_deadline = stellar_agent_network::operational::readiness_deadline();
         if let Err(result) =
-            self.payment_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay)
+            self.payment_admission(stellar_agent_network::checked::CheckedConsumer::McpPay)
         {
             return Ok(result);
         }
@@ -2000,7 +2000,7 @@ impl WalletServer {
             return Ok(result);
         }
         let protected =
-            match self.payment_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay) {
+            match self.payment_admission(stellar_agent_network::checked::CheckedConsumer::McpPay) {
                 Ok(guard) => guard,
                 Err(result) => return Ok(result),
             };
@@ -2090,7 +2090,7 @@ impl WalletServer {
     /// policy, approval, witness, audit, lease, nonce, signature, submission.
     async fn commit_payment<C: CheckedChain>(
         &self,
-        guard: Option<MainnetWriteGuard<'_, CheckedWriteContext<C>>>,
+        guard: Option<ProtectedWriteGuard<'_, CheckedWriteContext<C>>>,
         action: CommitAction<'_>,
         commit: PaymentCommit<'_>,
         mut toolset: Option<ToolsetPaymentContext>,
@@ -2100,7 +2100,7 @@ impl WalletServer {
     {
         let profile = self.security_profile();
         use super::common::GatedApprovalKind;
-        use stellar_agent_network::mainnet::MainnetConsumer;
+        use stellar_agent_network::checked::CheckedConsumer;
         let (source, chain, nonce, attestation, tool, prepare_tool, kind, approval_kind, consumer) =
             match action {
                 CommitAction::Trustline(args, ..) => (
@@ -2112,7 +2112,7 @@ impl WalletServer {
                     "stellar_trustline",
                     OperationKind::Trustline,
                     GatedApprovalKind::Trustline,
-                    MainnetConsumer::McpTrustline,
+                    CheckedConsumer::McpTrustline,
                 ),
                 CommitAction::Pay(args, ..) => (
                     args.source.as_str(),
@@ -2123,7 +2123,7 @@ impl WalletServer {
                     "stellar_pay",
                     OperationKind::Pay,
                     GatedApprovalKind::Payment,
-                    MainnetConsumer::McpPay,
+                    CheckedConsumer::McpPay,
                 ),
                 CommitAction::Claim(args, source, _) => (
                     source,
@@ -2134,7 +2134,7 @@ impl WalletServer {
                     "stellar_claim",
                     OperationKind::Claim,
                     GatedApprovalKind::Claim,
-                    MainnetConsumer::McpClaim,
+                    CheckedConsumer::McpClaim,
                 ),
                 CommitAction::Create(args, _) => (
                     args.source.as_str(),
@@ -2145,7 +2145,7 @@ impl WalletServer {
                     "stellar_create_account",
                     OperationKind::CreateAccount,
                     GatedApprovalKind::Payment,
-                    MainnetConsumer::McpCreateAccount,
+                    CheckedConsumer::McpCreateAccount,
                 ),
             };
         let mut floor_tools = vec![tool];
@@ -2243,7 +2243,7 @@ impl WalletServer {
                 commit.deadline,
                 &floor_hook,
                 self.signed_classic_fee_cap(),
-                &self.mainnet_thresholds(profile),
+                &self.protected_thresholds(profile),
                 tool,
                 self.classic_floor_source_requesting(&commit.client, source, &lines, &floor_tools),
                 async |envelope, views| {
@@ -2305,7 +2305,7 @@ impl WalletServer {
                             || approval_subject_classic(commit.envelope),
                             |intent| *intent.digest().as_bytes(),
                         );
-                        let verified = super::common::mainnet_authority(
+                        let verified = super::common::protected_authority(
                             self,
                             &outcome,
                             approval_kind.expectation(subject),
@@ -2318,8 +2318,8 @@ impl WalletServer {
                         .await
                         .map_err(|e| super::common::authority_refusal_result(self, e))?;
                         end = end.min(match &verified {
-                            MainnetAuthority::Approval(approval) => approval.expires_at_ms(),
-                            MainnetAuthority::Policy(policy) => policy.governing_until_ms(),
+                            ProtectedAuthority::Approval(approval) => approval.expires_at_ms(),
+                            ProtectedAuthority::Policy(policy) => policy.governing_until_ms(),
                         });
                         let _ = authority.set(verified);
                     } else {
@@ -2444,7 +2444,7 @@ impl WalletServer {
                             approval_nonce: proof.nonce.clone(),
                             approval_dir: self.resolve_approval_dir().ok(),
                             now_ms,
-                            provenance: outcome.mainnet_decision().map(MainnetDecision::provenance),
+                            provenance: outcome.protected_decision().map(ProtectedDecision::provenance),
                         },
                         candidate.cross_check.witness(),
                         Some(&floor_hook),
@@ -2679,7 +2679,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn preparation_memo_errors_keep_their_wrapper() {
             use crate::tools::common::bounds_test_support as support;
@@ -2706,7 +2706,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn preparation_operation_errors_keep_their_wrapper() {
             use crate::tools::common::bounds_test_support as support;
@@ -2733,7 +2733,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn explicit_deadline_bypasses_default_and_clock() {
             use crate::tools::common::bounds_test_support as support;
@@ -2755,7 +2755,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn preparation_build_errors_keep_their_wrapper() {
             use crate::tools::common::bounds_test_support as support;
@@ -2789,7 +2789,7 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn protected_pay_prepare_uses_profile_bounds() {
             use crate::tools::common::bounds_test_support as support;
@@ -2837,7 +2837,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn preparation_reuse_and_explicit_deadline_are_not_refreshed() {
             use crate::tools::common::bounds_test_support as support;
@@ -2877,7 +2877,7 @@ pub(crate) mod tests {
         use crate::tools::business_entry::InboxWrite;
         use std::cell::Cell;
         use stellar_agent_core::approval::PendingApprovalStore;
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::audit_log::{AuditWriterRegistry, PolicyDecision};
         use stellar_agent_network::policy_state::{
             ApprovalStatus, BusinessId, IntentSlot, OpenOutcome, OpenRequest, OperationAudit,
@@ -2912,7 +2912,7 @@ pub(crate) mod tests {
                 self.write.insert(entry)
             }
         }
-        let fixture = MainnetConsentFixture::new("published-recovery");
+        let fixture = ProtectedConsentFixture::new("published-recovery");
         AuditWriterRegistry::remove_for_test(fixture.name());
         let coordinate = &fixture.profile().audit_log_hash_chain_key_id;
         use base64::Engine as _;
@@ -3072,28 +3072,28 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn published_direct_selects_original_payment() {
         published_payment_selection(false, "retained");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn published_toolset_selects_original_payment() {
         published_payment_selection(true, "retained");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn published_payment_refuses_expired_recovery_before_open() {
         published_payment_selection(true, "expired");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn published_payment_absence_builds_and_binds_once() {
         published_payment_selection(false, "fresh");
@@ -3124,7 +3124,7 @@ pub(crate) mod tests {
             IntentBaseFacts {
                 chain_id: "stellar:mainnet",
                 source,
-                policy_digest: server.current_mainnet_policy().unwrap().digest(),
+                policy_digest: server.current_protected_policy().unwrap().digest(),
                 signed_fee_cap: Some(500),
                 profile_fee_cap: None,
                 fee_choice: stellar_agent_network::fees::ClassicFeeChoice::ProfileDefault,
@@ -3150,7 +3150,7 @@ pub(crate) mod tests {
             let mut operation = server
                 .canonical_prepare_entry(
                     BusinessId::parse(id).unwrap(),
-                    stellar_agent_network::mainnet::MainnetConsumer::McpPay,
+                    stellar_agent_network::checked::CheckedConsumer::McpPay,
                     source,
                     stellar_agent_network::fees::ClassicFeeChoice::ProfileDefault,
                     &Memo::None,
@@ -3296,7 +3296,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     #[allow(clippy::unwrap_used, reason = "test fixtures and assertions")]
     async fn payment_writer_uses_captured_time() {
@@ -3305,9 +3305,9 @@ pub(crate) mod tests {
             Arc,
             atomic::{AtomicUsize, Ordering},
         };
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::audit_log::PolicyDecision;
-        let fixture = MainnetConsentFixture::new("payment-clock");
+        let fixture = ProtectedConsentFixture::new("payment-clock");
         stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(fixture.name());
         let coordinate = &fixture.profile().audit_log_hash_chain_key_id;
         use base64::Engine as _;
@@ -3688,9 +3688,9 @@ pub(crate) mod tests {
     async fn payment_recovery_producers_forward_stored_protection() {
         use crate::tools::business_entry::InboxWrite;
         use stellar_agent_core::approval::PendingApprovalStore;
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::{Profile, ProtectionSetting};
-        let fixture = MainnetConsentFixture::new("recovery");
+        let fixture = ProtectedConsentFixture::new("recovery");
         let policy = fixture.current_policy();
         let sample = fixture.payment(60_000);
         let stellar_agent_core::approval::ApprovalKind::PaymentSimulated {
@@ -3880,7 +3880,7 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[allow(clippy::unwrap_used, reason = "test fixtures and assertions")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn pay_memo_policy_prepare_commit_parity() {
         use crate::tools::common::tests::mainnet::{ClassicRun, Tool, authorizations, wire};
@@ -4019,7 +4019,7 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[allow(clippy::unwrap_used, reason = "test assertions")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn a_malformed_payment_leg_refuses_before_exposure() {
         use crate::tools::common::tests::mainnet::{ClassicRun, Tool, authorizations};
@@ -4592,7 +4592,7 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     #[allow(
         clippy::unwrap_used,

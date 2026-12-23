@@ -11,9 +11,9 @@ use stellar_agent_core::error::{
 use stellar_agent_core::profile::schema::{Profile, ProviderRole};
 use stellar_agent_core::{
     DEFAULT_CLASSIC_FEE_STROOPS,
-    mainnet::verified_policy::VerifiedPolicy,
     policy::v1::schema::DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS,
     profile::{ProtectionRequirements, caip2::Caip2},
+    protected::verified_policy::VerifiedPolicy,
     sac_payment::{ContractTransferFeeCap, SacPaymentError},
 };
 use stellar_rpc_client::{FeeStat, GetFeeStatsResponse};

@@ -399,7 +399,7 @@ fn production_lines(source: &str) -> Vec<&str> {
 
 /// The repository paths of the CLI source files whose production code calls
 /// the mainnet write pipeline; the file that defines it is no caller.
-fn mainnet_write_callers() -> std::collections::BTreeSet<String> {
+fn protected_write_callers() -> std::collections::BTreeSet<String> {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     collect_rs_files(&manifest.join("src"), &mut files);
@@ -426,7 +426,7 @@ fn mainnet_write_callers() -> std::collections::BTreeSet<String> {
 /// [`CLI_PROOF_ROWS`] equals the CLI rows of the matrix, and their sources are
 /// the production files that call the mainnet write pipeline.
 #[test]
-fn cli_proof_rows_match_the_mainnet_write_callers() {
+fn cli_proof_rows_match_the_protected_write_callers() {
     use std::collections::BTreeSet;
 
     let matrix: toml::Table = toml::from_str(MATRIX).expect("the matrix parses");
@@ -469,7 +469,7 @@ fn cli_proof_rows_match_the_mainnet_write_callers() {
         .iter()
         .map(|row| row.source.to_owned())
         .collect();
-    let callers = mainnet_write_callers();
+    let callers = protected_write_callers();
     let without_row: Vec<&String> = callers.difference(&sources).collect();
     let without_caller: Vec<&String> = sources.difference(&callers).collect();
     assert!(

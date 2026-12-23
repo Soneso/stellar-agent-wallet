@@ -49,33 +49,33 @@
 use std::sync::Arc;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{WalletError, WalletStateError};
-use stellar_agent_core::mainnet::decision::{
-    EvaluationScope, MainnetEvaluationRequest, MainnetRefusal, evaluate_mainnet,
-};
 use stellar_agent_core::policy::v1::{
     AccountIdentityView, AccountReservesView, CounterpartyCacheView, PolicyEngineV1,
 };
 use stellar_agent_core::policy::{Decision, PolicyEngine, ToolValueKind, policy_now_ms};
+use stellar_agent_core::protected::decision::{
+    EvaluationScope, ProtectedEvaluationRequest, ProtectedRefusal, evaluate_protected,
+};
 use stellar_agent_core::wallet::WalletLifecycleError;
 // `OWNER_KEY_SERVICE_PREFIX` and the strip that inverts it are owned by
 // `stellar-agent-core`, beside `KeyringEntryRef::default_owner_key`, which is
 // the only writer of the coordinate. Both binaries import them, so the
 // construction and its inverse cannot drift apart.
-use stellar_agent_core::mainnet::enablement::EnablementRecord;
-use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
 use stellar_agent_core::policy::v1::verified::OwnerKeySource;
 use stellar_agent_core::profile::name::{
     OWNER_KEY_SERVICE_PREFIX, ProfileNameSource, derive_profile_name_from_owner_key,
 };
 use stellar_agent_core::profile::owner_key::{OwnerKeyDecodeError, decode_owner_public_key};
 use stellar_agent_core::profile::schema::{PolicyEngineKind, Profile, default_policy_dir};
+use stellar_agent_core::protected::enablement::EnablementRecord;
+use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
 use stellar_agent_network::policy_engine::{
     BuiltPolicyEngine, PolicyEngineBuildError, ProfileSelection, build_policy_engine,
 };
 use stellar_agent_network::policy_state::refuse_uncovered_floor;
 use stellar_agent_network::{CheckedChain, CheckedWriteContext, CounterpartyCacheSnapshot};
 
-use crate::common::mainnet_confirm::{CliAuthorityRefusal, render_authority_refusal};
+use crate::common::protected_confirm::{CliAuthorityRefusal, render_authority_refusal};
 
 /// A policy build refusal with its stable business code.
 #[derive(Debug)]
@@ -424,7 +424,7 @@ fn build_error_message(
 }
 
 pub(crate) use stellar_agent_network::policy_view::{
-    MainnetEvaluation, MainnetPolicy, MainnetVerdict,
+    ProtectedEvaluation, ProtectedPolicy, ProtectedVerdict,
 };
 
 /// Loads the verified V1 policy of the context's stored profile, with the
@@ -444,14 +444,14 @@ pub(crate) use stellar_agent_network::policy_view::{
 ///   verified policy of a mainnet profile has no `[protections]` or `[mainnet]`
 ///   table. On protected testnet that policy does not verify, so it refuses with
 ///   `engine_code`.
-pub(crate) fn load_mainnet_policy_engine<C: CheckedChain>(
+pub(crate) fn load_protected_policy_engine<C: CheckedChain>(
     verb: &'static str,
     engine_code: &'static str,
     context: &CheckedWriteContext<C>,
     source: ProfileNameSource,
     profile_dir: &std::path::Path,
-) -> Result<MainnetPolicy, Envelope<()>> {
-    let built = build_mainnet_engine(
+) -> Result<ProtectedPolicy, Envelope<()>> {
+    let built = build_protected_engine(
         verb,
         engine_code,
         context,
@@ -461,11 +461,11 @@ pub(crate) fn load_mainnet_policy_engine<C: CheckedChain>(
             profile_dir,
         }),
     )?;
-    mainnet_policy_from(built, verb)
+    protected_policy_from(built, verb)
 }
 
 /// Rebuilds the engine of `enabled` over the window state as it stands now,
-/// for a verb whose reconcile pass ran after [`load_mainnet_policy_engine`]
+/// for a verb whose reconcile pass ran after [`load_protected_policy_engine`]
 /// verified the enablement.
 ///
 /// The verb verifies the enablement before its pass and evaluates after it,
@@ -474,19 +474,19 @@ pub(crate) fn load_mainnet_policy_engine<C: CheckedChain>(
 ///
 /// # Errors
 ///
-/// - The build errors of [`load_mainnet_policy_engine`].
+/// - The build errors of [`load_protected_policy_engine`].
 /// - `network.mainnet_write_forbidden` when the signed policy's facts differ
 ///   from the ones `enabled` verified.
-pub(crate) fn reload_mainnet_policy_engine<C: CheckedChain>(
+pub(crate) fn reload_protected_policy_engine<C: CheckedChain>(
     verb: &'static str,
     engine_code: &'static str,
     context: &CheckedWriteContext<C>,
-    enabled: MainnetPolicy,
-) -> Result<MainnetPolicy, Envelope<()>> {
-    let built = build_mainnet_engine(verb, engine_code, context, None)?;
+    enabled: ProtectedPolicy,
+) -> Result<ProtectedPolicy, Envelope<()>> {
+    let built = build_protected_engine(verb, engine_code, context, None)?;
     match built.verified {
         Some(verified) if verified.fact_digest() == enabled.verified.fact_digest() => {
-            Ok(MainnetPolicy {
+            Ok(ProtectedPolicy {
                 verified,
                 body: enabled.body,
                 enablement: enabled.enablement,
@@ -505,7 +505,7 @@ pub(crate) fn reload_mainnet_policy_engine<C: CheckedChain>(
 /// Builds the engine of the context's stored profile, verifying the
 /// enablement when `selection` is given, and maps a build failure to the
 /// verb's envelope.
-fn build_mainnet_engine<C: CheckedChain>(
+fn build_protected_engine<C: CheckedChain>(
     verb: &'static str,
     engine_code: &'static str,
     context: &CheckedWriteContext<C>,
@@ -571,18 +571,18 @@ fn build_mainnet_engine<C: CheckedChain>(
 ///   or `[mainnet]` table and [`verify_enablement`] refuses.
 /// - `internal.unexpected_state` when the profiles directory is unavailable.
 ///
-/// [`verify_enablement`]: stellar_agent_core::mainnet::enablement::verify_enablement
+/// [`verify_enablement`]: stellar_agent_core::protected::enablement::verify_enablement
 pub(super) fn settlement_enablement(
     verb: &str,
     resolved: &stellar_agent_core::profile::name::ResolvedProfileName,
     profile: &Profile,
     window_path: &std::path::Path,
 ) -> Result<Option<EnablementRecord>, Envelope<()>> {
-    use stellar_agent_core::mainnet::enablement::{
-        has_enablement_nonce, read_enablement_nonce, verify_enablement,
-    };
     use stellar_agent_core::policy::v1::PolicyStateStore;
     use stellar_agent_core::policy::v1::verified::{PinMode, PolicyLoad, load_verified_policy};
+    use stellar_agent_core::protected::enablement::{
+        has_enablement_nonce, read_enablement_nonce, verify_enablement,
+    };
     let loaded = resolve_owner_key(verb, profile)
         .map_err(|message| Envelope::<()>::err_raw("policy.engine_unavailable", message))
         .and_then(|owner| {
@@ -618,10 +618,10 @@ pub(super) fn settlement_enablement(
         Err(_) if matches!(has_enablement_nonce(profile), Ok(false)) => return Ok(None),
         Err(refusal) => return Err(refusal),
     };
-    if verified.mainnet().is_none() {
+    if verified.protections().is_none() {
         return Ok(None);
     }
-    let profiles_dir = crate::common::mainnet_write::mainnet_profiles_dir()
+    let profiles_dir = crate::common::protected_write::protected_profiles_dir()
         .map_err(|error| Envelope::<()>::err(&error))?;
     verify_enablement(
         &verified,
@@ -644,16 +644,16 @@ pub(super) fn settlement_enablement(
 /// `network.mainnet_write_forbidden` with the message naming the table and the
 /// ceremony step that supplies it. Only a mainnet policy verifies without the
 /// table.
-fn mainnet_policy_from(
+fn protected_policy_from(
     built: BuiltPolicyEngine,
     verb: &str,
-) -> Result<MainnetPolicy, Envelope<()>> {
+) -> Result<ProtectedPolicy, Envelope<()>> {
     built
         .verified
         .zip(built.enablement)
         .and_then(|(verified, enablement)| {
-            let body = verified.mainnet()?.clone();
-            Some(MainnetPolicy {
+            let body = verified.protections()?.clone();
+            Some(ProtectedPolicy {
                 verified,
                 body,
                 enablement,
@@ -697,7 +697,7 @@ const MAINNET_WRITE_FORBIDDEN: &str = "network.mainnet_write_forbidden";
     clippy::too_many_arguments,
     reason = "the evaluation requires the policy, tool, arguments, and account views"
 )]
-pub(crate) fn evaluate_mainnet_policy(
+pub(crate) fn evaluate_protected_policy(
     policy: &VerifiedPolicy,
     profile: &Profile,
     tool_name: &'static str,
@@ -706,17 +706,17 @@ pub(crate) fn evaluate_mainnet_policy(
     policy_args: &serde_json::Value,
     account_view: Option<&dyn AccountReservesView>,
     identity_view: Option<&dyn AccountIdentityView>,
-) -> Result<MainnetEvaluation, CliAuthorityRefusal> {
-    use stellar_agent_network::mainnet::authority::MainnetAuthority;
+) -> Result<ProtectedEvaluation, CliAuthorityRefusal> {
+    use stellar_agent_network::checked::authority::ProtectedAuthority;
     let tool_descriptor = tool_descriptor(tool_name, value_kind, chain_id);
     let decision = policy_now_ms()
-        .map_err(MainnetRefusal::Clock)
+        .map_err(ProtectedRefusal::Clock)
         .and_then(|now_ms| {
-            evaluate_mainnet(
+            evaluate_protected(
                 policy,
                 EvaluationScope::Classic,
                 now_ms,
-                MainnetEvaluationRequest {
+                ProtectedEvaluationRequest {
                     chain_id,
                     tool: &tool_descriptor,
                     args: policy_args,
@@ -733,8 +733,8 @@ pub(crate) fn evaluate_mainnet_policy(
         .and_then(|decision| refuse_uncovered_floor(policy, decision, account_view))
         .map_err(CliAuthorityRefusal::Refusal)?;
     let verdict = match decision.decision() {
-        Decision::Allow => MainnetVerdict::Allow,
-        Decision::RequireApproval(_) => MainnetVerdict::RequireApproval {
+        Decision::Allow => ProtectedVerdict::Allow,
+        Decision::RequireApproval(_) => ProtectedVerdict::RequireApproval {
             ttl_ms: decision.governing_ttl_ms(),
         },
         _ => {
@@ -742,11 +742,11 @@ pub(crate) fn evaluate_mainnet_policy(
                 clippy::unwrap_used,
                 reason = "the factory rejects every decision except Allow and RequireApproval, which are matched above"
             )]
-            let error = MainnetAuthority::from_decision(&decision, None).unwrap_err();
+            let error = ProtectedAuthority::from_decision(&decision, None).unwrap_err();
             return Err(CliAuthorityRefusal::Internal(error));
         }
     };
-    Ok(MainnetEvaluation { verdict, decision })
+    Ok(ProtectedEvaluation { verdict, decision })
 }
 
 #[cfg(test)]
@@ -933,7 +933,7 @@ fn evaluation_to_result(
         },
         Err(e) => Err(render_authority_refusal(
             verb,
-            CliAuthorityRefusal::Refusal(MainnetRefusal::Engine(e)),
+            CliAuthorityRefusal::Refusal(ProtectedRefusal::Engine(e)),
         )),
     }
 }
@@ -3714,7 +3714,7 @@ decision = "allow"
     /// exact envelopes.
     #[test]
     #[serial_test::serial]
-    fn mainnet_policy_refusals_render_today() {
+    fn protected_policy_refusals_render_today() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -3722,18 +3722,18 @@ decision = "allow"
         let profile = make_profile(PolicyEngineKind::V1, "stellar-agent-owner-guard");
         let verified = refusal_guard_policy(dir.path(), &profile);
         let render = |result: Result<
-            MainnetEvaluation,
-            crate::common::mainnet_confirm::CliAuthorityRefusal,
+            ProtectedEvaluation,
+            crate::common::protected_confirm::CliAuthorityRefusal,
         >| {
             let Err(refusal) = result else {
                 panic!("the evaluation must refuse");
             };
             let mut envelope =
-                crate::common::mainnet_confirm::render_authority_refusal("pay", refusal);
+                crate::common::protected_confirm::render_authority_refusal("pay", refusal);
             envelope.request_id = "guard".to_owned();
             serde_json::to_string(&envelope).expect("envelope JSON")
         };
-        let denied = evaluate_mainnet_policy(
+        let denied = evaluate_protected_policy(
             &verified,
             &profile,
             "stellar_pay",
@@ -3747,7 +3747,7 @@ decision = "allow"
             render(denied),
             r#"{"ok":false,"error":{"code":"policy.deny.per_tx_cap_exceeded","message":"pay operation denied by operator policy"},"request_id":"guard"}"#
         );
-        let failed = evaluate_mainnet_policy(
+        let failed = evaluate_protected_policy(
             &verified,
             &profile,
             "stellar_claim",
@@ -3783,7 +3783,7 @@ decision = "allow"
         let dir = tempfile::TempDir::new().expect("tempdir");
         let profile = make_profile(PolicyEngineKind::V1, "stellar-agent-owner-guard");
         let verified = refusal_guard_policy(dir.path(), &profile);
-        let Err(envelope) = evaluate_mainnet_policy(
+        let Err(envelope) = evaluate_protected_policy(
             &verified,
             &profile,
             "stellar_claim",
@@ -3798,7 +3798,7 @@ decision = "allow"
             panic!("an evaluator error must refuse");
         };
         assert_eq!(
-            crate::common::mainnet_confirm::render_authority_refusal("claim", envelope)
+            crate::common::protected_confirm::render_authority_refusal("claim", envelope)
                 .error
                 .unwrap()
                 .code,
@@ -3846,7 +3846,7 @@ decision = "allow"
         let profile = make_profile(PolicyEngineKind::V1, "stellar-agent-owner-guard");
         let verified = refusal_guard_policy(dir.path(), &profile);
         let evaluate = || {
-            evaluate_mainnet_policy(
+            evaluate_protected_policy(
                 &verified,
                 &profile,
                 "stellar_pay",
@@ -3863,7 +3863,7 @@ decision = "allow"
         let Err(envelope) = evaluate() else {
             panic!("a clock failure must refuse");
         };
-        let error = crate::common::mainnet_confirm::render_authority_refusal("pay", envelope)
+        let error = crate::common::protected_confirm::render_authority_refusal("pay", envelope)
             .error
             .expect("refusal envelope must carry an error block");
         assert_eq!(error.code, "wallet.clock_error");
@@ -3876,7 +3876,7 @@ decision = "allow"
         let Ok(evaluation) = evaluate() else {
             panic!("the call under the cap allows once the clock reads");
         };
-        assert!(matches!(evaluation.verdict, MainnetVerdict::Allow));
+        assert!(matches!(evaluation.verdict, ProtectedVerdict::Allow));
     }
 
     /// Each off-mainnet evaluation refuses with `wallet.clock_error` when its
@@ -3884,7 +3884,7 @@ decision = "allow"
     /// readable clock and no criterion reads time.
     #[test]
     #[serial_test::serial]
-    fn off_mainnet_clock_failure_renders_wallet_clock_error() {
+    fn standard_testnet_clock_failure_renders_wallet_clock_error() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -4034,12 +4034,12 @@ decision = "allow"
         for (mcp_arm, verdict, decision) in [
             (
                 "Self::Allow(_)=>stellar_agent_core::audit_log::PolicyDecision::Allow",
-                MainnetVerdict::Allow,
+                ProtectedVerdict::Allow,
                 stellar_agent_core::audit_log::PolicyDecision::Allow,
             ),
             (
                 "Self::RequireApproval(_)=>{stellar_agent_core::audit_log::PolicyDecision::RequireApproval}",
-                MainnetVerdict::RequireApproval { ttl_ms: 300_000 },
+                ProtectedVerdict::RequireApproval { ttl_ms: 300_000 },
                 stellar_agent_core::audit_log::PolicyDecision::RequireApproval,
             ),
         ] {
@@ -4063,7 +4063,7 @@ decision = "allow"
         let gate = stellar_agent_test_support::source_order::function_body(
             "policy_engine.rs",
             include_str!("policy_engine.rs"),
-            "pub(crate) fn evaluate_mainnet_policy(",
+            "pub(crate) fn evaluate_protected_policy(",
         );
         assert!(gate.contains("refuse_uncovered_floor(policy"));
     }
@@ -4076,8 +4076,8 @@ decision = "allow"
                 include_str!("profile/add_counterparty.rs"),
             ),
             (
-                "enable_mainnet.rs",
-                include_str!("profile/enable_mainnet.rs"),
+                "enable_protections.rs",
+                include_str!("profile/enable_protections.rs"),
             ),
             ("init.rs", include_str!("profile/init.rs")),
         ] {
@@ -4169,19 +4169,19 @@ decision = "allow"
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]
     async fn the_reload_after_the_pass_requires_the_verified_policy() {
-        let fixture = crate::common::mainnet_write_fixture::Spec::new("mainnet-policy-reload")
+        let fixture = crate::common::protected_write_fixture::Spec::new("mainnet-policy-reload")
             .build()
             .await;
-        let context = crate::common::mainnet_write::checked_context(
+        let context = crate::common::protected_write::checked_context(
             stellar_agent_network::NetworkContext::mainnet_write,
             &fixture.profile(),
             &stellar_agent_core::profile::name::ResolvedProfileName::from_flag(fixture.name),
-            stellar_agent_network::MainnetEndpointFlags::default(),
+            stellar_agent_network::CheckedEndpointFlags::default(),
         )
         .unwrap();
-        let profiles = crate::common::mainnet_write::mainnet_profiles_dir().unwrap();
+        let profiles = crate::common::protected_write::protected_profiles_dir().unwrap();
         let load = || {
-            load_mainnet_policy_engine(
+            load_protected_policy_engine(
                 "pay",
                 "policy.engine_unavailable",
                 &context,
@@ -4209,7 +4209,7 @@ decision = "allow"
             "native",
             window_secs,
         );
-        let used = |policy: &MainnetPolicy| {
+        let used = |policy: &ProtectedPolicy| {
             policy
                 .verified
                 .engine()
@@ -4220,7 +4220,7 @@ decision = "allow"
         };
         assert_eq!(used(&enabled), 0, "the verified image predates the hold");
         let reloaded =
-            reload_mainnet_policy_engine("pay", "policy.engine_unavailable", &context, enabled)
+            reload_protected_policy_engine("pay", "policy.engine_unavailable", &context, enabled)
                 .unwrap();
         assert_eq!(reloaded.verified.fact_digest(), digest);
         assert_eq!(reloaded.enablement.fact_digest(), record);
@@ -4233,7 +4233,7 @@ decision = "allow"
         let mut other = load();
         other.verified = VerifiedPolicy::for_test([9; 32], other.verified.engine());
         let result =
-            reload_mainnet_policy_engine("pay", "policy.engine_unavailable", &context, other);
+            reload_protected_policy_engine("pay", "policy.engine_unavailable", &context, other);
         assert!(result.is_err(), "a changed policy refuses the reload");
         let envelope = result.err().unwrap();
         let error = envelope.error.unwrap();
@@ -4245,7 +4245,7 @@ decision = "allow"
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn shared_classic_floor_delegate_preserves_observed_source() {
         use super::classic_floor_cases::{Fixture, SOURCE};
@@ -4272,7 +4272,7 @@ decision = "allow"
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn shared_classic_floor_delegate_refusal_codes() {
         use super::classic_floor_cases::{Fixture, SOURCE};

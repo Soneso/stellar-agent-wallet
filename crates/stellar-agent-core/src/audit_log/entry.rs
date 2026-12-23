@@ -52,8 +52,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(any(test, feature = "test-helpers"))]
 use super::schema::ExecutableRefPinFirst8;
 use super::schema::{
-    ContractKind, EventKind, ExecutableRefPin, KeyPurpose, MainnetPresenceAudit, PinsUpdateReason,
-    PolicyDecision, ValueLegRecord, VerifierAdvisoryKind, WasmHashPin, executable_refs_or_empty,
+    ContractKind, EventKind, ExecutableRefPin, KeyPurpose, PinsUpdateReason, PolicyDecision,
+    PresenceAudit, ValueLegRecord, VerifierAdvisoryKind, WasmHashPin, executable_refs_or_empty,
 };
 use crate::error::ValidationError;
 use crate::observability::RedactedStrkey;
@@ -2346,7 +2346,7 @@ impl AuditEntry {
     #[must_use]
     pub fn with_provenance(
         mut self,
-        provenance: &crate::mainnet::decision::MainnetProvenance,
+        provenance: &crate::protected::decision::ProtectedProvenance,
     ) -> Self {
         match &mut self.event_kind {
             EventKind::ValueActionPending {
@@ -4122,7 +4122,7 @@ impl AuditEntry {
     /// Constructs the `ApprovalAttested` audit entry of a mainnet consent.
     ///
     /// As [`Self::new_approval_attested`], plus the full CAIP-2 `chain_id`
-    /// and the verified ceremony's [`MainnetPresenceAudit`]. `request_id` is
+    /// and the verified ceremony's [`PresenceAudit`]. `request_id` is
     /// the consent request ID the challenge bound, so the row and the
     /// receipt name the same ceremony.
     #[must_use]
@@ -4130,7 +4130,7 @@ impl AuditEntry {
         clippy::too_many_arguments,
         reason = "one audit row: each argument is a distinct recorded field"
     )]
-    pub fn new_mainnet_approval_attested(
+    pub fn new_presence_approval_attested(
         approval_kind: impl Into<String>,
         gated_tool: impl Into<String>,
         envelope_sha256_hex: Option<String>,
@@ -4138,7 +4138,7 @@ impl AuditEntry {
         origin: impl Into<String>,
         request_id: impl Into<String>,
         chain_id: impl Into<String>,
-        presence: MainnetPresenceAudit,
+        presence: PresenceAudit,
     ) -> Self {
         Self::attested_row(
             approval_kind,
@@ -4161,7 +4161,7 @@ impl AuditEntry {
         origin: impl Into<String>,
         request_id: impl Into<String>,
         chain_id: Option<impl Into<String>>,
-        mainnet_presence: Option<MainnetPresenceAudit>,
+        mainnet_presence: Option<PresenceAudit>,
     ) -> Self {
         Self {
             ts: current_iso8601_utc(),
@@ -8695,7 +8695,7 @@ mod tests {
     /// leaves every other row kind unchanged.
     #[test]
     fn with_provenance_records_the_policy_provenance() {
-        let provenance = crate::mainnet::decision::MainnetProvenance {
+        let provenance = crate::protected::decision::ProtectedProvenance {
             policy_digest: [0xab; 32],
             policy_sequence: 12,
             rule_index: 3,

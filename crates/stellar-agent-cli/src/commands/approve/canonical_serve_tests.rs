@@ -1,5 +1,5 @@
 use super::*;
-use crate::common::mainnet_confirm::tests::{
+use crate::common::protected_confirm::tests::{
     canonical_consent_tests::{park_staged, staged},
     confirmation_fixture,
 };
@@ -8,8 +8,8 @@ use stellar_agent_approval_ui::decision::{
 };
 use stellar_agent_core::approval::{
     ApprovalContext, MemoFact, PendingApprovalStore, PresenceListener, approval_view_digest,
-    issue_mainnet_intent_presence, mainnet_fixtures::MainnetConsentFixture,
-    verify_mainnet_presence,
+    issue_intent_presence, protected_fixtures::ProtectedConsentFixture,
+    verify_presence,
 };
 use stellar_agent_network::policy_state::{ApprovalStatus, PersistedWindowStore, RowProvenance};
 
@@ -24,13 +24,13 @@ fn canonical_installed_provider_and_completion_use_authenticated_records() {
             if signed {
                 fixture.sign_signed_origin_policy(
                     &[&credential],
-                    &stellar_agent_core::approval::mainnet_fixtures::SIGNED_CERT_SPKI_SHA256,
+                    &stellar_agent_core::approval::protected_fixtures::SIGNED_CERT_SPKI_SHA256,
                 );
             }
             let (intent, summary, handle) = staged(&fixture, &context, kind, MemoFact::None, 0);
             let entry = park_staged(&fixture, &context, &intent, &summary, &handle);
             let current = fixture.authority().load_current().unwrap();
-            let lookup = crate::common::mainnet_presence::StoredIntents::new(
+            let lookup = crate::common::presence::StoredIntents::new(
                 &fixture.store_path(),
                 fixture.name(),
             );
@@ -55,8 +55,8 @@ fn canonical_installed_provider_and_completion_use_authenticated_records() {
             let approval_context = ApprovalContext::from_profile(fixture.name(), fixture.profile());
             let listener =
                 stellar_agent_core::approval::ListenerIdentity::capture(current.policy()).ok();
-            let origin = MainnetConsentFixture::origin();
-            let pending = issue_mainnet_intent_presence(
+            let origin = ProtectedConsentFixture::origin();
+            let pending = issue_intent_presence(
                 &entry,
                 &approval_context.binding(),
                 current.policy(),
@@ -70,10 +70,10 @@ fn canonical_installed_provider_and_completion_use_authenticated_records() {
                 std::time::Instant::now(),
             )
             .unwrap();
-            let assertion = MainnetConsentFixture::sign_issued(&credential, &pending);
-            let presence = verify_mainnet_presence(
+            let assertion = ProtectedConsentFixture::sign_issued(&credential, &pending);
+            let presence = verify_presence(
                 pending,
-                MainnetConsentFixture::input(&assertion),
+                ProtectedConsentFixture::input(&assertion),
                 stellar_agent_core::timefmt::now_unix_ms().unwrap(),
                 std::time::Instant::now(),
             )
@@ -99,7 +99,7 @@ fn canonical_installed_provider_and_completion_use_authenticated_records() {
                     writer,
                     None,
                 )
-                .with_mainnet_authority(fixture.authority()),
+                .with_presence_authority(fixture.authority()),
                 fixture.name(),
                 fixture.profile(),
             );
@@ -127,7 +127,7 @@ fn canonical_installed_provider_and_completion_use_authenticated_records() {
                 if signed {
                     RequestIdentity::SignedOrigin(presence)
                 } else {
-                    RequestIdentity::Mainnet(presence)
+                    RequestIdentity::Presence(presence)
                 },
             );
             assert!(

@@ -27,16 +27,16 @@ use stellar_agent_test_support::signed_envelope::{
     MAINNET_PASSPHRASE, envelope_hash, transaction_hash_hex,
 };
 
-use crate::commands::accounts::create::tests::mainnet_full as create;
-use crate::commands::claim::tests::mainnet_full as claim;
-use crate::commands::pay::tests::mainnet_full as pay;
-use crate::commands::trustline::tests::mainnet_full as trustline;
+use crate::commands::accounts::create::tests::protected_full as create;
+use crate::commands::claim::tests::protected_full as claim;
+use crate::commands::pay::tests::protected_full as pay;
+use crate::commands::trustline::tests::protected_full as trustline;
 use crate::common::business_entry::{
     fresh_business_id, replay_exit_code, take_printed_replays_for_test,
 };
-use crate::common::mainnet_write_fixture::{
-    AGENT_SEED, AGENT_VAR, DESTINATION, ISSUER, MainnetFixture, PinnedClock, Spec, TRUSTLINE_ASSET,
-    claim_rule, create_rule, pay_rule, trustline_rule,
+use crate::common::protected_write_fixture::{
+    AGENT_SEED, AGENT_VAR, DESTINATION, ISSUER, PinnedClock, ProtectedWriteFixture, Spec,
+    TRUSTLINE_ASSET, claim_rule, create_rule, pay_rule, trustline_rule,
 };
 use crate::common::signer_ceremony::signer_resolutions_on_this_thread;
 use crate::test_rpc::ClassicRpc;
@@ -86,7 +86,7 @@ fn assert_receipt(receipts: &[SubmissionReceipt], hash: &str, digest: &str) {
 }
 
 fn assert_receipt_and_hold(
-    fixture: &MainnetFixture,
+    fixture: &ProtectedWriteFixture,
     receipts: &[SubmissionReceipt],
     hash: &str,
     digest: &str,
@@ -103,11 +103,11 @@ fn assert_receipt_and_hold(
 
 /// A child loses its response after durable exposure; a fresh process replays it.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn payment_process_lost_response_replays_without_effects() {
     use crate::commands::tx::status::tests::{STATUS_RULE, cli_status_of};
-    use crate::common::mainnet_write_fixture::{NEW_ACCOUNT, ORACLE_HOST, PRIMARY_HOST};
+    use crate::common::protected_write_fixture::{NEW_ACCOUNT, ORACLE_HOST, PRIMARY_HOST};
     use crate::test_rpc::{scripted, success};
     use stellar_agent_core::approval::fixtures::{restore_process_keyring, save_process_keyring};
     use stellar_agent_core::profile::receipt::ReceiptStatus;
@@ -119,13 +119,13 @@ async fn payment_process_lost_response_replays_without_effects() {
         let root = std::path::PathBuf::from(root);
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(&root);
         let changes = restore_process_keyring(&root.join("keys.json"));
-        let _routes = crate::common::mainnet_write::set_test_routes(&[
+        let _routes = crate::common::protected_write::set_test_routes(&[
             (PRIMARY_HOST, &std::env::var("CLI_PAYMENT_PRIMARY").unwrap()),
             (ORACLE_HOST, &std::env::var("CLI_PAYMENT_ORACLE").unwrap()),
         ]);
         let _tty = crate::common::tty::tests::test_tty(true, true);
-        let _presence = crate::common::mainnet_presence::driver::install(
-            crate::common::mainnet_presence::driver::fixture_credential(),
+        let _presence = crate::common::presence::driver::install(
+            crate::common::presence::driver::fixture_credential(),
         );
         let now: u64 = std::env::var("CLI_PAYMENT_TIME").unwrap().parse().unwrap();
         let _clock = PinnedClock::new(now);
@@ -513,13 +513,13 @@ impl Verb {
         }
     }
 
-    async fn mainnet(self, row: Row) -> MainnetFixture {
+    async fn mainnet(self, row: Row) -> ProtectedWriteFixture {
         self.spec(row).build().await
     }
 
     /// The testnet fixture of the verb for `row`, its rules on
     /// `stellar:testnet`.
-    async fn testnet(self, row: Row) -> MainnetFixture {
+    async fn testnet(self, row: Row) -> ProtectedWriteFixture {
         let agent = stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
         let spec = Spec::new(self.name(row)).testnet().rules(vec![
             pay_rule("allow", ""),
@@ -545,7 +545,7 @@ impl Verb {
     /// the `auto` fee; a testnet fixture signs from the seed in [`AGENT_VAR`].
     async fn run(
         self,
-        fixture: &MainnetFixture,
+        fixture: &ProtectedWriteFixture,
         business_id: Option<&str>,
         intent: Intent,
         testnet: bool,
@@ -555,7 +555,7 @@ impl Verb {
         let signer = testnet.then(|| AGENT_VAR.to_owned());
         let (code, envelope) = match self {
             Self::Pay => {
-                let mut args = pay::mainnet_args(fixture);
+                let mut args = pay::protected_args(fixture);
                 args.fee = Some("auto".to_owned());
                 args.business_id = business_id;
                 args.secret_env = signer;
@@ -566,7 +566,7 @@ impl Verb {
                 (run.code, run.envelope)
             }
             Self::Claim => {
-                let mut args = claim::mainnet_args(fixture);
+                let mut args = claim::protected_args(fixture);
                 args.fee = Some("auto".to_owned());
                 args.business_id = business_id;
                 args.secret_env = signer;
@@ -579,7 +579,7 @@ impl Verb {
                 (run.code, run.envelope)
             }
             Self::CreateAccount => {
-                let mut args = create::mainnet_args(fixture);
+                let mut args = create::protected_args(fixture);
                 args.fee = Some("auto".to_owned());
                 args.business_id = business_id;
                 args.secret_env = signer;
@@ -590,7 +590,7 @@ impl Verb {
                 (run.code, run.envelope)
             }
             Self::Trustline => {
-                let mut args = trustline::mainnet_args(fixture);
+                let mut args = trustline::protected_args(fixture);
                 args.classic_base = Some("auto".to_owned());
                 args.business_id = business_id;
                 if testnet {
@@ -609,26 +609,30 @@ impl Verb {
     /// Runs the verb on `fixture` under `business_id` with table output and
     /// returns its exit code and the text it printed. A verb whose one output
     /// form is its JSON envelope gives `None`.
-    async fn run_text(self, fixture: &MainnetFixture, business_id: &str) -> Option<(i32, String)> {
+    async fn run_text(
+        self,
+        fixture: &ProtectedWriteFixture,
+        business_id: &str,
+    ) -> Option<(i32, String)> {
         use stellar_agent_core::envelope::OutputFormat;
         let business_id = Some(business_id.to_owned());
         take_printed_replays_for_test();
         Some(match self {
             Self::Pay => {
-                let mut args = pay::mainnet_args(fixture);
+                let mut args = pay::protected_args(fixture);
                 args.business_id = business_id;
                 args.output = OutputFormat::Table;
                 let code = pay::run_code(fixture, &args).await;
                 (code, take_printed_replays_for_test().join("\n"))
             }
             Self::Claim => {
-                let mut args = claim::mainnet_args(fixture);
+                let mut args = claim::protected_args(fixture);
                 args.business_id = business_id;
                 args.output = OutputFormat::Table;
                 claim::run_text(fixture, &args).await
             }
             Self::CreateAccount => {
-                let mut args = create::mainnet_args(fixture);
+                let mut args = create::protected_args(fixture);
                 args.business_id = business_id;
                 args.output = OutputFormat::Table;
                 let code = create::run_code(fixture, &args).await;
@@ -648,7 +652,7 @@ fn testnet_asset() -> String {
 }
 
 /// The operations section of the fixture's window file, `null` without one.
-fn operations(fixture: &MainnetFixture) -> Value {
+fn operations(fixture: &ProtectedWriteFixture) -> Value {
     if !fixture.window_path().exists() {
         return Value::Null;
     }
@@ -656,7 +660,7 @@ fn operations(fixture: &MainnetFixture) -> Value {
 }
 
 /// The one operation record under `business_id`.
-fn record(fixture: &MainnetFixture, business_id: &str) -> Value {
+fn record(fixture: &ProtectedWriteFixture, business_id: &str) -> Value {
     let found: Vec<Value> = operations(fixture)["records"]
         .as_array()
         .cloned()
@@ -685,7 +689,7 @@ struct Effects {
 }
 
 impl Effects {
-    async fn of(fixture: &MainnetFixture) -> Self {
+    async fn of(fixture: &ProtectedWriteFixture) -> Self {
         let window = fixture.window_body();
         Self {
             ceremonies: fixture.ceremonies().len(),
@@ -844,7 +848,7 @@ async fn every_value_verb_opens_the_record_before_the_ceremony() {
         let observed = Arc::clone(&seen);
         let path = fixture.window_path();
         let probe_id = id.clone();
-        let mut answer = crate::common::mainnet_presence::driver::fixture_credential();
+        let mut answer = crate::common::presence::driver::fixture_credential();
         fixture.present_with(move |ceremony| {
             observed
                 .lock()
@@ -1030,7 +1034,7 @@ fn expiring_balance(expired: &Arc<AtomicBool>) -> ClassicRpc {
 /// runs once the stored attempt is due, so the recovery driver reserves one
 /// automatic run for it and stores a stop with an automatic retry time.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn claim_replays_its_business_id_after_the_predicate_expires() {
     let expired = Arc::new(AtomicBool::new(false));
@@ -1224,7 +1228,7 @@ async fn testnet_verbs_echo_the_business_id() {
 /// fixture's window-state file.
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
-async fn off_mainnet_producers_call_no_facade() {
+async fn standard_testnet_producers_call_no_facade() {
     use stellar_agent_network::policy_state::{
         ApprovalStatus, PersistedWindowStore, approvals::facade_calls,
     };
@@ -1290,7 +1294,7 @@ fn replay_exit_codes_follow_the_state() {
 /// stores a time bound 120 seconds ahead. A replay 61 seconds later and one
 /// past the bound each send both endpoints the base requests of a replay.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_delayed_replay_runs_no_recovery_stage() {
     delayed_replay_runs_no_recovery_stage_case(Row::Delayed, &Verb::ALL, |_| {}).await;
@@ -1299,7 +1303,7 @@ async fn a_delayed_replay_runs_no_recovery_stage() {
 /// Wall-clock drift between the start of the first run and the canonical
 /// rebuild does not move the stored deadline when the test pins its clock.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_delayed_replay_pins_the_clock_across_wall_drift() {
     use std::sync::atomic::AtomicU64;
@@ -1312,7 +1316,7 @@ async fn a_delayed_replay_pins_the_clock_across_wall_drift() {
     delayed_replay_runs_no_recovery_stage_case(Row::DelayedDrift, &Verb::ALL, |fixture| {
         wall_ms.store(base_ms, Ordering::SeqCst);
         let step = Arc::clone(&wall_ms);
-        let mut answer = crate::common::mainnet_presence::driver::fixture_credential();
+        let mut answer = crate::common::presence::driver::fixture_credential();
         fixture.present_with(move |ceremony| {
             step.fetch_add(6_000, Ordering::SeqCst);
             answer(ceremony)
@@ -1324,7 +1328,7 @@ async fn a_delayed_replay_pins_the_clock_across_wall_drift() {
 async fn delayed_replay_runs_no_recovery_stage_case(
     row: Row,
     verbs: &[Verb],
-    configure: impl Fn(&mut MainnetFixture),
+    configure: impl Fn(&mut ProtectedWriteFixture),
 ) {
     for &verb in verbs {
         let mut fixture = verb.mainnet(row).await;
@@ -1372,7 +1376,7 @@ async fn delayed_replay_runs_no_recovery_stage_case(
 /// with zero authorization, attempt, signature or send; a ready 65 s control
 /// commits cleanly.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn cli_value_later_readiness_failure_blocks_signing() {
     use stellar_agent_core::approval::IntentPayload;
@@ -1437,7 +1441,7 @@ async fn cli_value_later_readiness_failure_blocks_signing() {
             // 2. Open a SlotKind::Envelope record with the exact same operation identity and envelope.
             let profile = fixture.profile();
             let verified =
-                stellar_agent_core::approval::MainnetApprovalAuthority::for_profile(name)
+                stellar_agent_core::approval::PresenceApprovalAuthority::for_profile(name)
                     .unwrap()
                     .load_current()
                     .unwrap()
@@ -1513,7 +1517,7 @@ async fn cli_value_later_readiness_failure_blocks_signing() {
             //    55 s remains inside the 120 s envelope deadline (> 30 s margin).
             let rpc_for_driver = primary_rpc.clone();
             let clock_for_driver = Arc::clone(&clock.hand);
-            let mut answer = crate::common::mainnet_presence::driver::fixture_credential();
+            let mut answer = crate::common::presence::driver::fixture_credential();
             fixture.present_with(move |ceremony| {
                 clock_for_driver.set(base_ms + 65_000);
                 match mode {
@@ -1627,7 +1631,7 @@ async fn cli_value_later_readiness_failure_blocks_signing() {
 
             let rpc_for_driver = primary_rpc.clone();
             let clock_for_driver = Arc::clone(&clock.hand);
-            let mut answer = crate::common::mainnet_presence::driver::fixture_credential();
+            let mut answer = crate::common::presence::driver::fixture_credential();
             fixture.present_with(move |ceremony| {
                 clock_for_driver.set(base_ms + 90_000);
                 match mode {
@@ -1660,7 +1664,7 @@ async fn cli_value_later_readiness_failure_blocks_signing() {
                 );
                 let sent = fixture.sent_envelopes().await;
                 assert_eq!(sent.len(), before_sends + 1);
-                crate::common::mainnet_write_fixture::assert_deadline_bound(
+                crate::common::protected_write_fixture::assert_deadline_bound(
                     sent.last().unwrap(),
                     base_ms + 90_000,
                 );
@@ -1701,7 +1705,7 @@ async fn cli_value_later_readiness_failure_blocks_signing() {
 /// (unhealthy, stale close time, future/invalid close time) before any account
 /// read, consent prompt, signer resolution, or send; a ready control commits.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn cli_value_readiness_before_account_matrix() {
     use stellar_agent_network::policy_state::{OperationStatus, PersistedWindowStore};
@@ -1779,7 +1783,7 @@ async fn cli_value_readiness_before_account_matrix() {
 
             let presence_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let p_count = Arc::clone(&presence_calls);
-            let mut answer = crate::common::mainnet_presence::driver::fixture_credential();
+            let mut answer = crate::common::presence::driver::fixture_credential();
             fixture.present_with(move |ceremony| {
                 p_count.fetch_add(1, Ordering::SeqCst);
                 answer(ceremony)
@@ -1848,7 +1852,7 @@ async fn cli_value_readiness_before_account_matrix() {
 /// independently of `submit_timeout_seconds` (1 s submit timeout permits a 1.3 s
 /// readiness probe; an over-budget probe refuses before account reads/signing).
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn cli_value_budget_is_independent_of_submit_timeout() {
     const OK_NAMES: [&str; 4] = [
@@ -1945,7 +1949,7 @@ async fn cli_value_budget_is_independent_of_submit_timeout() {
 /// signing/send), and canonical authority shortening refuses when remaining
 /// authority falls within the 30-second margin.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn classic_public_send_margin_matrix() {
     use stellar_agent_core::approval::IntentPayload;
@@ -1995,7 +1999,7 @@ async fn classic_public_send_margin_matrix() {
 
             let profile = fixture.profile();
             let verified =
-                stellar_agent_core::approval::MainnetApprovalAuthority::for_profile(name)
+                stellar_agent_core::approval::PresenceApprovalAuthority::for_profile(name)
                     .unwrap()
                     .load_current()
                     .unwrap()
@@ -2074,7 +2078,7 @@ async fn classic_public_send_margin_matrix() {
             }
 
             let clock_for_driver = Arc::clone(&clock.hand);
-            let mut answer = crate::common::mainnet_presence::driver::fixture_credential();
+            let mut answer = crate::common::presence::driver::fixture_credential();
             fixture.present_with(move |ceremony| {
                 clock_for_driver.set(base_ms + delay_ms);
                 answer(ceremony)
@@ -2161,10 +2165,10 @@ async fn classic_public_send_margin_matrix() {
 /// forbid first send when recording crosses `send_by_ms`, and cut off
 /// `TRY_AGAIN_LATER` retries once the clock reaches `send_by_ms`.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn classic_public_attempt_send_by_matrix() {
-    use crate::common::mainnet_write_fixture::ClockHand;
+    use crate::common::protected_write_fixture::ClockHand;
     use std::sync::{Mutex, Weak, mpsc};
     use std::time::Duration;
     use stellar_agent_network::policy_state::{OperationStatus, PersistedWindowStore};
@@ -2423,7 +2427,7 @@ async fn classic_public_attempt_send_by_matrix() {
 /// `wallet.clock_error` across all four CLI value verbs before account reads,
 /// signing, or sending.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_readiness_clock_failure_matrix() {
     use std::sync::atomic::AtomicBool;

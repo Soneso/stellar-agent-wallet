@@ -117,9 +117,9 @@ use stellar_agent_core::profile::receipt::{
 };
 use stellar_agent_core::profile::schema::Profile;
 
-use crate::mainnet::consumed::AuthorizationConsumed;
-use crate::mainnet::refusal::AuthorizedPathError;
-use crate::mainnet::{AuditFacts, AuthorizationDomain, MainnetPrecondition, RecomputedFacts};
+use crate::checked::consumed::AuthorizationConsumed;
+use crate::checked::refusal::AuthorizedPathError;
+use crate::checked::{AuditFacts, AuthorizationDomain, CheckedPrecondition, RecomputedFacts};
 use crate::policy_state::{
     CommittedBatch, ConsumptionBinding, ConsumptionExposure, ExposureIdentity, OperationId,
     OperationRecorder, OperationResult, OperationState, PersistedWindowStore, SubmissionBinding,
@@ -552,7 +552,7 @@ pub struct WalletSubmissionRecorder<'a> {
     witness: Option<stellar_agent_core::audit_log::CrossCheckRecord>,
     /// The authorization this recorder was built from; `None` for a recorder
     /// built without one, which carries no operation attempt.
-    pub(crate) authorization: Option<crate::mainnet::AuthorizationId>,
+    pub(crate) authorization: Option<crate::checked::AuthorizationId>,
     pub(crate) profile: &'a Profile,
     pub(crate) profile_name: String,
     tool: &'static str,
@@ -571,7 +571,7 @@ pub struct WalletSubmissionRecorder<'a> {
     /// The envelope hash whose approval consumption a restricted submission
     /// owes, recorded by its outcome; `None` when consumption is not deferred.
     owed_approval: Option<std::sync::Mutex<Option<String>>>,
-    provenance: Option<stellar_agent_core::mainnet::decision::MainnetProvenance>,
+    provenance: Option<stellar_agent_core::protected::decision::ProtectedProvenance>,
     pub(crate) operation: Option<OperationAttempt>,
     pre_exposure_ledger: Option<u32>,
     observation: Option<crate::policy_state::WindowObservation>,
@@ -618,7 +618,7 @@ impl<'a> WalletSubmissionRecorder<'a> {
     #[must_use]
     pub fn with_provenance(
         mut self,
-        provenance: stellar_agent_core::mainnet::decision::MainnetProvenance,
+        provenance: stellar_agent_core::protected::decision::ProtectedProvenance,
     ) -> Self {
         self.provenance = Some(provenance);
         self
@@ -724,9 +724,9 @@ impl<'a> WalletSubmissionRecorder<'a> {
         chain_id: Option<String>,
         policy_decision: PolicyDecision,
         legs: Vec<ValueLegRecord>,
-        authorization: &crate::mainnet::authorization::Authorization<
+        authorization: &crate::checked::authorization::Authorization<
             C,
-            crate::mainnet::authorization::Transaction,
+            crate::checked::authorization::Transaction,
         >,
         receipts: ReceiptStore,
         window: PersistedWindowStore,
@@ -1598,7 +1598,7 @@ impl WalletSubmissionRecorder<'_> {
                     &expect(audit),
                 ),
                 Ok(None) => Err((
-                    AuthorizedPathError::Refused(MainnetPrecondition::AuditNotAnchored),
+                    AuthorizedPathError::Refused(CheckedPrecondition::AuditNotAnchored),
                     UnwoundAfter::PendingRow,
                     None,
                 )),
@@ -1718,7 +1718,7 @@ impl WalletSubmissionRecorder<'_> {
         &self,
         intent: &SubmissionIntent,
         writer: &AuditWriterHandle,
-        authorization_id: crate::mainnet::AuthorizationId,
+        authorization_id: crate::checked::AuthorizationId,
         envelope_hash: [u8; 32],
         tx_hash: [u8; 32],
         expect: &crate::policy_state::ConsumeExpect,
@@ -1838,7 +1838,7 @@ fn signing_reservation_refusal(
 /// of them refuse the send.
 fn reservation_refusal(error: WindowStoreError, intent: &SubmissionIntent) -> WalletError {
     if let Some(error) = error.chain_validation_error().or_else(|| {
-        crate::mainnet::TotalEpochRefusal::from_store(&error)
+        crate::checked::TotalEpochRefusal::from_store(&error)
             .map(|refusal| refusal.validation_error())
     }) {
         return WalletError::Validation(error);
@@ -1857,7 +1857,7 @@ fn reservation_refusal(error: WindowStoreError, intent: &SubmissionIntent) -> Wa
 enum ConsumptionRefusal {
     /// The ledger refused a precondition; reported as the generic mainnet
     /// refusal, with the precondition logged.
-    Precondition(MainnetPrecondition),
+    Precondition(CheckedPrecondition),
     /// Audit append and exposure state refusals keep their operation codes,
     /// duplicate consumptions report already submitted, and other errors are
     /// reported as `pre_send` reports a reservation refusal.
@@ -1947,7 +1947,7 @@ enum AccountingAction<'a> {
     },
     Consume {
         writer: &'a AuditWriterHandle,
-        authorization_id: crate::mainnet::AuthorizationId,
+        authorization_id: crate::checked::AuthorizationId,
         envelope_hash: [u8; 32],
         tx_hash: [u8; 32],
         expect: &'a dyn Fn(AuditFacts) -> crate::policy_state::ConsumeExpect,
@@ -2186,7 +2186,7 @@ impl WalletSubmissionRecorder<'_> {
         let intent = projected.as_ref();
         let checked = (|| {
             let writer = self.audit.as_ref().ok_or(AuthorizedPathError::Refused(
-                MainnetPrecondition::AuditNotAnchored,
+                CheckedPrecondition::AuditNotAnchored,
             ))?;
             Ok::<_, AuthorizedPathError>((
                 writer,
@@ -2197,12 +2197,12 @@ impl WalletSubmissionRecorder<'_> {
         .inspect_err(|error| self.end_unsent_attempt(presend_refusal_code(error)))?;
         let (writer, envelope_hash, tx_hash) = checked;
         let content_digest =
-            crate::mainnet::digest::content_digest(AuthorizationDomain::Transaction, &tx_hash);
+            crate::checked::digest::content_digest(AuthorizationDomain::Transaction, &tx_hash);
         let authorization_id = authorization.id();
         let expect = |audit| {
             authorization.consume_expect(&RecomputedFacts {
                 content_digest,
-                entries_digest: crate::mainnet::digest::entries_digest(authorization.entries()),
+                entries_digest: crate::checked::digest::entries_digest(authorization.entries()),
                 audit,
             })
         };
@@ -2983,126 +2983,126 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_ledger_accounting_uses_shared_stages_on_both_chains() {
         checked_ledger_accounting_case("checked-storage");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_binding_source() {
         checked_ledger_accounting_case("binding_source");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_binding_envelope() {
         checked_ledger_accounting_case("binding_envelope");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_binding_transaction() {
         checked_ledger_accounting_case("binding_transaction");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_binding_chain() {
         checked_ledger_accounting_case("binding_chain");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_binding_destinations() {
         checked_ledger_accounting_case("binding_destinations");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_binding_max_time() {
         checked_ledger_accounting_case("binding_max_time");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_binding_recorded_time() {
         checked_ledger_accounting_case("binding_recorded_time");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_binding_ledger() {
         checked_ledger_accounting_case("binding_ledger");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_operation_identity() {
         checked_ledger_accounting_case("operation_identity");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_operation_metadata() {
         checked_ledger_accounting_case("operation_metadata");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_operation_request() {
         checked_ledger_accounting_case("operation_request");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_operation_envelope() {
         checked_ledger_accounting_case("operation_envelope");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_operation_transaction() {
         checked_ledger_accounting_case("operation_transaction");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_operation_max_time() {
         checked_ledger_accounting_case("operation_max_time");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_operation_receipt() {
         checked_ledger_accounting_case("operation_receipt");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_operation_source() {
         checked_ledger_accounting_case("operation_source");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_operation_ledger() {
         checked_ledger_accounting_case("operation_ledger");
@@ -3337,11 +3337,11 @@ mod tests {
                 self.minted.bindings_digest,
                 self.recorded,
                 &RecomputedFacts {
-                    content_digest: crate::mainnet::digest::content_digest(
+                    content_digest: crate::checked::digest::content_digest(
                         AuthorizationDomain::Transaction,
                         &digest_override.unwrap_or(self.tx_hash),
                     ),
-                    entries_digest: crate::mainnet::digest::entries_digest(&self.request.holds),
+                    entries_digest: crate::checked::digest::entries_digest(&self.request.holds),
                     audit,
                 },
             )
@@ -3351,7 +3351,7 @@ mod tests {
     /// A success only the primary reported leaves a protected testnet receipt
     /// pending without a ledger, and finalizes a standard testnet one.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn primary_success_keeps_a_protected_testnet_receipt_pending() {
         use stellar_agent_core::profile::caip2::Caip2;
@@ -3389,7 +3389,7 @@ mod tests {
     /// A protected testnet receipt holds its source and sequence after it
     /// leaves `Pending`, until the window releases the sequence.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn a_protected_testnet_pair_is_held_until_its_sequence_is_released() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3459,7 +3459,7 @@ mod tests {
     /// A protected testnet claim refuses without an audit writer and, with
     /// one, stores the recorder's ledger observation in the window.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn a_protected_testnet_claim_needs_its_writer_and_stores_the_observation() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3498,10 +3498,10 @@ mod tests {
     /// Binding a prepared recorder keeps every prepared fact and attaches the
     /// authorization's minted entries, its attempt and the observation.
     #[test]
-    #[serial_test::serial(keyring, mainnet_clock)]
+    #[serial_test::serial(keyring, clock)]
     #[serial_test::serial]
     fn binding_a_prepared_recorder_carries_every_fact() {
-        use crate::mainnet::authorization::tests::typed_header::{
+        use crate::checked::authorization::tests::typed_header::{
             inputs, transaction_authorization,
         };
         use crate::policy_state::{SubmissionObservation, WindowObservation};
@@ -4044,11 +4044,11 @@ mod tests {
             } else {
                 let refusal = result.unwrap_err();
                 let expected = match case {
-                    "chain" => Some(MainnetPrecondition::ChainMismatch),
-                    "pin" => Some(MainnetPrecondition::PolicyPinMismatch),
-                    "digest" => Some(MainnetPrecondition::ContentDigest),
-                    "binding" => Some(MainnetPrecondition::BindingMismatch),
-                    "tip" => Some(MainnetPrecondition::AuditNotAnchored),
+                    "chain" => Some(CheckedPrecondition::ChainMismatch),
+                    "pin" => Some(CheckedPrecondition::PolicyPinMismatch),
+                    "digest" => Some(CheckedPrecondition::ContentDigest),
+                    "binding" => Some(CheckedPrecondition::BindingMismatch),
+                    "tip" => Some(CheckedPrecondition::AuditNotAnchored),
                     _ => None,
                 };
                 if let Some(expected) = expected {
@@ -4133,56 +4133,56 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn checked_operation_consumption_lock_order() {
         checked_refusal_case("locks").await;
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn checked_operation_consumption_writer_poison() {
         checked_refusal_case("poison").await;
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn checked_consumption_rejects_mismatched_chain() {
         checked_refusal_case("chain").await;
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn checked_consumption_rejects_mismatched_pin() {
         checked_refusal_case("pin").await;
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn checked_consumption_rejects_mismatched_digest() {
         checked_refusal_case("digest").await;
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn checked_consumption_rejects_mismatched_binding() {
         checked_refusal_case("binding").await;
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn checked_consumption_ledger_refusal_preserves_holds() {
         checked_refusal_case("ledger").await;
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     #[cfg(feature = "test-hooks")]
     async fn checked_consumption_uncovered_tip_closes_row() {
@@ -4190,14 +4190,14 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn exposed_scope_refusal_ends_operation_unknown() {
         checked_refusal_case("exposed").await;
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn plain_early_refusals_end_the_attached_attempt() {
         for case in ["early-scope", "early-anchor", "early-claim"] {
@@ -4206,7 +4206,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn mismatched_unsent_proof_releases_neither_reservation() {
         use stellar_agent_core::policy::v1::criteria::state_store::{
@@ -4413,7 +4413,7 @@ mod tests {
 
     #[cfg(feature = "test-hooks")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn shared_presend_lock_order_and_guard_release() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4678,11 +4678,11 @@ mod tests {
         assert!(matches!(
             consumption_refusal(
                 WindowStoreError::AuthorizationRefused {
-                    precondition: MainnetPrecondition::NotOpen,
+                    precondition: CheckedPrecondition::NotOpen,
                 },
                 &intent
             ),
-            ConsumptionRefusal::Precondition(MainnetPrecondition::NotOpen)
+            ConsumptionRefusal::Precondition(CheckedPrecondition::NotOpen)
         ));
     }
 
@@ -5051,7 +5051,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn bound_mismatch_refuses_at_gate_and_bind() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5162,7 +5162,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn entryless_admission_commits_progress() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5268,7 +5268,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn final_submission_links_and_charges_once() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5984,7 +5984,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn scope_refusals_preserve_submission_state_and_warn_for_outcomes() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6217,8 +6217,8 @@ mod tests {
     }
 
     /// The provenance the recorder tests attach, and its pending-row form.
-    fn test_provenance() -> stellar_agent_core::mainnet::decision::MainnetProvenance {
-        stellar_agent_core::mainnet::decision::MainnetProvenance {
+    fn test_provenance() -> stellar_agent_core::protected::decision::ProtectedProvenance {
+        stellar_agent_core::protected::decision::ProtectedProvenance {
             policy_digest: [3; 32],
             policy_sequence: 4,
             rule_index: 2,
@@ -6459,7 +6459,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn contract_submission_recovery_retains_exact_provenance() {
         use stellar_agent_core::policy::v1::criteria::state_store::{
@@ -6730,7 +6730,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn contract_bound_submission_projects_an_admitted_intent() {
         use stellar_agent_core::policy::v1::{CheckedSizing, SizingBasis};
@@ -9158,9 +9158,9 @@ mod tests {
         use stellar_agent_test_support::signed_envelope::SignedTestEnvelope;
 
         use super::*;
-        use crate::mainnet::AuthorizationId;
-        use crate::mainnet::authorization::MainnetTxSignAuthorization;
-        use crate::mainnet::fixtures::{self, LedgerFixture, keyed_writer, tip_facts};
+        use crate::checked::AuthorizationId;
+        use crate::checked::authorization::MainnetTxSignAuthorization;
+        use crate::checked::fixtures::{self, LedgerFixture, keyed_writer, tip_facts};
         use crate::policy_state::DomainBinding;
 
         const NOW: u64 = 1_800_000_000_000;
@@ -9192,7 +9192,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn submission_fixture_uses_explicit_deadline_without_ambient_clock() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9308,7 +9308,7 @@ mod tests {
                 matches!(err, WindowStoreError::DuplicateSequence { tx_hash } if tx_hash == expected),
                 "expected DuplicateSequence({blocking_tx_hash}), got {err:?}"
             );
-            let mapped: WalletError = crate::mainnet::MainnetAuthorizationError::from_store(&err)
+            let mapped: WalletError = crate::checked::CheckedAuthorizationError::from_store(&err)
                 .unwrap()
                 .into();
             assert_eq!(mapped.code(), "submission.tx_already_submitted");
@@ -9355,7 +9355,7 @@ mod tests {
 
         fn refused(
             result: Result<AuthorizationConsumed, AuthorizedPathError>,
-        ) -> MainnetPrecondition {
+        ) -> CheckedPrecondition {
             match result {
                 Err(AuthorizedPathError::Refused(precondition)) => precondition,
                 other => panic!("expected a refusal, got {other:?}"),
@@ -9383,7 +9383,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn primary_success_observation_retains_pending_receipt() {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9464,7 +9464,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn unsupported_recorder_refuses_without_consuming_the_grant() {
             struct Unsupported;
@@ -9493,7 +9493,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn authorized_contract_submission_binds_before_projection() {
             use stellar_agent_core::profile::caip2::Caip2;
@@ -9555,7 +9555,7 @@ mod tests {
         /// written, the receipt is claimed and marked submitted, and the proof
         /// names the envelope, its content, and the authorization.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_grant_is_consumed_with_the_submission() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9578,7 +9578,7 @@ mod tests {
             assert_eq!(*proof.envelope_hash(), envelope_hash);
             assert_eq!(
                 *proof.content_digest(),
-                crate::mainnet::digest::content_digest(AuthorizationDomain::Transaction, &tx_hash)
+                crate::checked::digest::content_digest(AuthorizationDomain::Transaction, &tx_hash)
             );
             assert_eq!(proof.authorization_id(), id);
             assert!(!fx.is_open(id), "the record is used");
@@ -9598,7 +9598,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_mainnet_consumption_carries_destinations() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9730,21 +9730,21 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn contract_mismatch_in_pre_send_ends_attempt() {
             assert_contract_mismatch_ends_attempt(ContractPreSendEntry::Plain).await;
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn contract_mismatch_in_pre_send_bound_ends_attempt() {
             assert_contract_mismatch_ends_attempt(ContractPreSendEntry::Bound).await;
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn contract_mismatch_in_pre_send_authorized_ends_attempt() {
             assert_contract_mismatch_ends_attempt(ContractPreSendEntry::Authorized).await;
@@ -9755,7 +9755,7 @@ mod tests {
         /// `Always` release row in the same commit. Once the pre-send hook
         /// was entered the stage-marked recorder leaves the end to the hook.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn sign_failure_records_not_sent_with_an_always_row() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9815,7 +9815,7 @@ mod tests {
                     context,
                     client: &crate::StellarRpcClient::new(&server.uri()).unwrap(),
                     oracle: None,
-                    consumer: crate::mainnet::MainnetConsumer::CliPay,
+                    consumer: crate::checked::CheckedConsumer::CliPay,
                     timeout: std::time::Duration::from_secs(1),
                     unsigned_xdr: "not an envelope",
                     signer: &signer,
@@ -9825,7 +9825,7 @@ mod tests {
                 };
             let failure =
                 crate::submission_flow::sign_and_submit_authorized(request, authorization, |_| {
-                    crate::mainnet::resolve::InvalidationStage::SignRefused
+                    crate::checked::resolve::InvalidationStage::SignRefused
                 })
                 .await
                 .unwrap_err();
@@ -9840,7 +9840,7 @@ mod tests {
         /// leaves the authorization open and its attempt sending. The honest
         /// facts reach the decoder.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn one_foreign_fact_refuses_before_signing_and_cleanup() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9939,7 +9939,7 @@ mod tests {
         /// whose transaction is under way, neither ends that operation's
         /// attempt nor frees its spend.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_foreign_recorder_keeps_its_exposed_attempt_and_spend() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10001,7 +10001,7 @@ mod tests {
         /// stage-marked wrapper and ends a transport failure after send as
         /// `SentOutcomeUnknown` through the outcome callback.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn submission_recorder_drain_includes_unsent_cleanup() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10053,7 +10053,7 @@ mod tests {
 
         /// Consumption commits exposure even when the first send misses its deadline.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn outcome_maps_not_sent_and_every_other_arm() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10147,7 +10147,7 @@ mod tests {
         /// the exposure with the attempt still `Sending`, and the outcome then
         /// records `SentOutcomeUnknown`.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn zero_entry_path_records_both_stages() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10190,7 +10190,7 @@ mod tests {
         /// An authorization minted without holds is consumed by a recorder
         /// that sizes no window entries, and nothing is reserved.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn an_empty_entries_grant_still_consumes() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10215,7 +10215,7 @@ mod tests {
         /// authenticated legacy v21 snapshot carrying an already-minted Open
         /// grant is still refused at the window check before consumption.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_second_grant_after_a_lost_receipt_refuses_at_the_window_check() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10271,7 +10271,7 @@ mod tests {
         /// duplicate at the receipt stage, while current v22 mint refuses earlier.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_duplicate_at_the_consumption_takes_the_receipt_stage() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10375,7 +10375,7 @@ mod tests {
         /// A recorder with no entries still checks the original reservation.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn an_empty_recorder_preserves_a_lost_receipts_open_row() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10387,7 +10387,7 @@ mod tests {
         /// A duplicate refuses before a mismatched entries digest can close a row.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn duplicate_reservation_precedes_the_entries_comparison() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10399,7 +10399,7 @@ mod tests {
         /// A grant without holds still refuses bytes with an existing reservation.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn duplicate_reservation_refuses_an_authorization_without_holds() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10411,7 +10411,7 @@ mod tests {
         /// Different bytes at the same unresolved pair refuse at mint even without
         /// holds or a receipt; a fresh distinct pair still consumes cleanly.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn an_empty_recorder_consumes_unheld_bytes_after_a_lost_receipt() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10512,7 +10512,7 @@ mod tests {
         /// Retained audit ownership protects a consumed envelope without holds.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn stateless_duplicate_refuses_before_a_new_row() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10524,7 +10524,7 @@ mod tests {
         /// An uncovered later tip cannot close the original stateless submission.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn stateless_duplicate_refuses_before_an_uncovered_tip() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10536,7 +10536,7 @@ mod tests {
         /// A later tip read error cannot close the original stateless submission.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn stateless_duplicate_refuses_before_a_tip_error() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10548,7 +10548,7 @@ mod tests {
         /// An endpoint report with a lost receipt refuses resend and preserves
         /// the original pending audit row.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn endpoint_outcomes_keep_stateless_consumption_open() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10633,7 +10633,7 @@ mod tests {
         /// A settlement read error removes only the receipt and preserves the
         /// open grant without appending a pending or closing row.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_settlement_lookup_error_takes_the_receipt_stage() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10667,7 +10667,7 @@ mod tests {
         /// appended past the writer's verified tip does not settle the owed
         /// pending row, so the precheck refuses the bytes as submitted.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn the_precheck_reads_through_the_held_guard() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10710,7 +10710,7 @@ mod tests {
         /// it: the precheck refuses the bytes as submitted, as it does without
         /// the planted row.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_quarantined_forged_quarantine_row_leaves_the_precheck_refusing() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10769,7 +10769,7 @@ mod tests {
         /// The row-writing step acquires the writer guard before looking up an
         /// owed row, so a lock refusal wins over that row's duplicate refusal.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn the_settlement_lookup_requires_the_writer_guard() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10823,7 +10823,7 @@ mod tests {
         /// Different bytes at the same unresolved pair refuse at mint even without
         /// holds or a receipt; a fresh distinct pair consumes after a stateless receipt loss.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn stateless_fresh_bytes_consume_after_a_lost_receipt() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10872,7 +10872,7 @@ mod tests {
         /// An uncovered tip for fresh bytes closes only that submission's row.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn an_uncovered_tip_closes_a_fresh_submissions_row() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10887,7 +10887,7 @@ mod tests {
                 fx.recorder(vec![], Some(Arc::clone(&fx.writer)))
                     .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
             };
-            assert_eq!(refused(result), MainnetPrecondition::AuditNotAnchored);
+            assert_eq!(refused(result), CheckedPrecondition::AuditNotAnchored);
             assert!(fx.is_open(id));
             assert!(receipt(&fx, &sub.intent).is_none());
             assert_eq!(
@@ -10901,7 +10901,7 @@ mod tests {
         /// used.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_failed_mark_submitted_releases_the_converted_holds() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10959,7 +10959,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn empty_recorder_failed_mark_releases_only_its_grant_holds() {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11015,7 +11015,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn operation_consumption_writer_poison_returns_no_proof() {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11069,7 +11069,7 @@ mod tests {
 
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn authorized_shared_observers_see_released_guards_and_committed_identity() {
             use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11164,7 +11164,7 @@ mod tests {
         /// Nothing is released, and a second admission of 10 refuses.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_public_not_sent_report_after_the_receipt_mark_releases_nothing() {
             let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11210,7 +11210,7 @@ mod tests {
         /// byte, so its unwind releases the total debit of that attempt.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_failed_mark_submitted_releases_the_total_debit() {
             let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11250,7 +11250,7 @@ mod tests {
         /// A consumed grant whose submission is reported unsent after
         /// `pre_send_authorized` returned keeps its total debit.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_reported_non_send_keeps_the_authorized_total_debit() {
             let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11287,7 +11287,7 @@ mod tests {
         /// A receipt for the same source and sequence refuses the claim,
         /// before anything of this submission is written or consumed.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_duplicate_sequence_refuses_before_the_consumption() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11324,7 +11324,7 @@ mod tests {
         /// Without an audit writer the grant is refused before the receipt,
         /// the row, or the consumption.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_missing_audit_writer_refuses_before_anything_is_recorded() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11340,7 +11340,7 @@ mod tests {
                     fx.recorder(holds, None)
                         .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
                 ),
-                MainnetPrecondition::AuditNotAnchored
+                CheckedPrecondition::AuditNotAnchored
             );
             assert!(fx.is_open(id));
             assert!(receipt(&fx, &sub.intent).is_none());
@@ -11352,7 +11352,7 @@ mod tests {
         /// consumption and closes the row; every hold stays with the open
         /// record.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn an_anchor_that_does_not_cover_the_row_refuses_before_the_consumption() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11388,7 +11388,7 @@ mod tests {
         /// capability. Once `pre_send` returns, a not-sent report keeps the
         /// total charged.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn the_unsent_capability_releases_the_total_only_before_the_send() {
             let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11452,7 +11452,7 @@ mod tests {
         /// refuses the send under `policy.total_epoch_stale`, and a retired
         /// or unreadable epoch keeps its own code through the same adapter.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_reservation_epoch_refusal_keeps_its_code() {
             let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11510,7 +11510,7 @@ mod tests {
         /// total-budget denial, reserves nothing, and the rendered envelope
         /// keeps that code.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_total_overflow_refuses_as_budget_exhausted() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11562,7 +11562,7 @@ mod tests {
         /// does not parse, refuses before the consumption: no row exists, and
         /// the record stays open.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_pending_row_that_cannot_be_appended_refuses_before_the_consumption() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11599,7 +11599,7 @@ mod tests {
         /// itself still appends.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_pending_row_append_failure_takes_the_receipt_stage() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11638,7 +11638,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn authorized_branch_hashes_grant_entries() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11654,7 +11654,7 @@ mod tests {
                     recorder
                         .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
                 ),
-                MainnetPrecondition::EntriesDigest
+                CheckedPrecondition::EntriesDigest
             );
             assert!(fx.is_open(id));
             assert_eq!(reservations(&fx), 0);
@@ -11664,7 +11664,7 @@ mod tests {
         /// A recorder built from an authorization writes the policy
         /// provenance it carries into the pending row its consume appends.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn authorized_pending_row_carries_the_provenance() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11690,7 +11690,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn authorized_recorder_retains_minted_exposure() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11728,7 +11728,7 @@ mod tests {
         /// A reported refusal retains converted exposure, leaves the authorization
         /// used and the audit row pending, and tombstones the consumed approval.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_reported_rejection_retains_the_converted_rows() {
             use stellar_agent_core::approval::{
@@ -11820,7 +11820,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn used_authorization_is_not_consumed_twice() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11834,11 +11834,11 @@ mod tests {
                 let id = authorization.id();
                 let tx_hash = decode_intent_hash(&sub.intent.tx_hash).unwrap();
                 let expect = authorization.consume_expect(&RecomputedFacts {
-                    content_digest: crate::mainnet::digest::content_digest(
+                    content_digest: crate::checked::digest::content_digest(
                         AuthorizationDomain::Transaction,
                         &tx_hash,
                     ),
-                    entries_digest: crate::mainnet::digest::entries_digest(authorization.entries()),
+                    entries_digest: crate::checked::digest::entries_digest(authorization.entries()),
                     audit: covered_audit_facts(tip_facts(&fx.writer)).unwrap(),
                 });
                 let mut binding = SubmissionBinding {
@@ -11887,7 +11887,7 @@ mod tests {
                         &ConsumptionBinding::Transaction(binding)
                     ),
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::NotOpen
+                        precondition: CheckedPrecondition::NotOpen
                     })
                 ));
                 assert_eq!(
@@ -11900,7 +11900,7 @@ mod tests {
 
         /// The audit facts of a writer over another log are refused.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn audit_facts_of_another_log_are_refused() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11917,7 +11917,7 @@ mod tests {
                     fx.recorder(holds, Some(other))
                         .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
                 ),
-                MainnetPrecondition::AuditLogPath
+                CheckedPrecondition::AuditLogPath
             );
             assert!(fx.is_open(id));
             assert_eq!(reservations(&fx), 0);
@@ -11926,7 +11926,7 @@ mod tests {
         /// An authorization whose audit proof names another segment of the
         /// log than the recorder's writer is refused.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn audit_facts_of_another_segment_are_refused() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11946,13 +11946,13 @@ mod tests {
                     fx.recorder(holds, Some(Arc::clone(&fx.writer)))
                         .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
                 ),
-                MainnetPrecondition::AuditSegment
+                CheckedPrecondition::AuditSegment
             );
             assert!(fx.is_open(id));
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn exposed_outcome_and_refusal_end_operation_as_sent_outcome_unknown() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -12181,7 +12181,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn unexposed_operation_attempt_repair_leaves_receipt_abandonable() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -12283,7 +12283,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn submitted_not_sent_attempt_repair_leaves_approval_unconsumed_and_abandonable() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -12527,7 +12527,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn submitted_repair_retains_ambiguous_sending_outcome() {
             let setup = SubmittedRepairFixture::new(
@@ -12573,7 +12573,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn submitted_repair_retains_mixed_not_sent_and_sending_outcomes() {
             let setup = SubmittedRepairFixture::new(
@@ -12681,7 +12681,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn submitted_repair_retains_bound_signed_intent_over_not_sent() {
             use stellar_agent_core::policy::v1::criteria::state_store::{
@@ -12869,7 +12869,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn submitted_repair_leaves_not_sent_sibling_unacknowledged_and_abandonable() {
             let setup = SubmittedRepairFixture::new("sibling-not-sent", b"sibling-holder-envelope");
@@ -12912,7 +12912,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn submitted_repair_acknowledges_sent_sibling_and_retains_it() {
             let setup = SubmittedRepairFixture::new("sibling-sent", b"sibling-holder-envelope");
@@ -12955,7 +12955,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn submitted_repair_retains_when_window_file_is_absent() {
             let setup = SubmittedRepairFixture::new(
@@ -12999,7 +12999,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn submitted_repair_retains_when_window_has_no_matching_operation() {
             let setup = SubmittedRepairFixture::new(
@@ -13033,9 +13033,9 @@ mod tests {
         /// checked release evidence blocks a distinct operation at the same
         /// pair through both pre-sign mint and atomic recorder claim routes.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
-        async fn mainnet_pair_gate_covers_every_unresolved_receipt() {
+        async fn checked_pair_gate_covers_every_unresolved_receipt() {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
             let sub_a = submission();
@@ -13121,9 +13121,9 @@ mod tests {
         /// independent operation while preserving exact-envelope replay refusal
         /// and keeping A's outcome unresolved on sequence-only release.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
-        async fn mainnet_pair_gate_preserves_replay_and_distinct_pairs() {
+        async fn checked_pair_gate_preserves_replay_and_distinct_pairs() {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
             let fx = LedgerFixture::new("pair-replay-and-distinct", NOW);
@@ -13230,9 +13230,9 @@ mod tests {
         /// checks for corrupt receipts and held window locks live in
         /// `stellar_agent_mcp::tools::canonical_commit_tests::mcp_unresolved_pair_refuses_before_signing`.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
-        async fn mainnet_pair_gate_storage_refusal_precedes_signature() {
+        async fn checked_pair_gate_storage_refusal_precedes_signature() {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
             let fx = LedgerFixture::new("storage-fault-pair-gate", NOW);

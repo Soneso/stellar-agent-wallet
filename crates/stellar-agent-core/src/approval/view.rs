@@ -727,7 +727,7 @@ impl PendingApprovalView {
         requirements: crate::profile::ProtectionRequirements,
         entry: &PendingApproval,
         intent: &super::ClassicIntent,
-        policy: Option<&crate::mainnet::verified_policy::VerifiedPolicy>,
+        policy: Option<&crate::protected::verified_policy::VerifiedPolicy>,
         now_unix_ms: u64,
     ) -> Result<Self, crate::error::WalletError> {
         use crate::sac_payment::{
@@ -1064,10 +1064,10 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn protected_local_views_keep_actual_scope() {
-        use crate::approval::{IntentAsset, mainnet_fixtures::MainnetConsentFixture};
+        use crate::approval::{IntentAsset, protected_fixtures::ProtectedConsentFixture};
         use crate::profile::{ProtectionRequirements, caip2::Caip2};
         for chain in [Caip2::Mainnet, Caip2::Testnet] {
-            let fixture = MainnetConsentFixture::on_chain("local-view", chain);
+            let fixture = ProtectedConsentFixture::on_chain("local-view", chain);
             let requirements = fixture.profile().protection_requirements();
             let entry = fixtures::sac_payment_pending(chain, IntentAsset::Native);
             let now = entry.created_at_unix_ms;
@@ -1151,10 +1151,10 @@ mod tests {
     }
 
     fn refuses_sac_policy_scope(scope: Option<crate::profile::ProtectionRequirements>) {
-        use crate::approval::{IntentAsset, mainnet_fixtures::MainnetConsentFixture};
+        use crate::approval::{IntentAsset, protected_fixtures::ProtectedConsentFixture};
         use crate::profile::caip2::Caip2;
-        let fixture = MainnetConsentFixture::on_chain("sac-scope", Caip2::Testnet);
-        let policy = crate::mainnet::verified_policy::VerifiedPolicy::from_verified(
+        let fixture = ProtectedConsentFixture::on_chain("sac-scope", Caip2::Testnet);
+        let policy = crate::protected::verified_policy::VerifiedPolicy::from_verified(
             1,
             b"sac-scope",
             [0; 32],
@@ -1201,9 +1201,9 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn contract_consent_checks_intent_policy_and_fee_parts() {
-        use crate::approval::{IntentAsset, mainnet_fixtures::MainnetConsentFixture};
+        use crate::approval::{IntentAsset, protected_fixtures::ProtectedConsentFixture};
         use crate::profile::caip2::Caip2;
-        let fixture = MainnetConsentFixture::on_chain("consent", Caip2::Testnet);
+        let fixture = ProtectedConsentFixture::on_chain("consent", Caip2::Testnet);
         let entry = fixtures::sac_payment_pending(Caip2::Testnet, IntentAsset::Native);
         let now = entry.created_at_unix_ms;
         let intent = fixtures::sac_payment_intent(&entry, [0; 32], 1_000_000);

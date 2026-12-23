@@ -74,22 +74,22 @@ use tracing::{debug, warn};
 use url::Url;
 
 use stellar_agent_core::error::MAINNET_SIGNING_REFUSAL_DETAIL;
-use stellar_agent_core::mainnet::enablement::EnablementRecord;
-use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
 use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
+use stellar_agent_core::protected::enablement::EnablementRecord;
+use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
+use stellar_agent_network::checked::audit_readiness::AuditReadiness;
+use stellar_agent_network::checked::authority::ProtectedAuthority;
+use stellar_agent_network::checked::message::MessageUseReceipt;
+use stellar_agent_network::checked::resolve::{
+    MessageSignRequest, SorobanIntent, consume_message_sign, resolve_message_sign,
+};
+use stellar_agent_network::checked::{CheckedAuthorizationError, CheckedConsumer};
 use stellar_agent_network::counterparty::{
     CounterpartyError,
     fetch::{fetch_stellar_toml, validate_home_domain},
     parser::parse_minimal_sep1,
     validation::{is_same_domain_or_subdomain, strip_trailing_dot},
 };
-use stellar_agent_network::mainnet::audit_readiness::AuditReadiness;
-use stellar_agent_network::mainnet::authority::MainnetAuthority;
-use stellar_agent_network::mainnet::message::MessageUseReceipt;
-use stellar_agent_network::mainnet::resolve::{
-    MessageSignRequest, SorobanIntent, consume_message_sign, resolve_message_sign,
-};
-use stellar_agent_network::mainnet::{MainnetAuthorizationError, MainnetConsumer};
 use stellar_agent_network::policy_state::PersistedWindowStore;
 use stellar_agent_network::quote_server_text;
 use stellar_agent_network::{CheckedChain, CheckedWriteContext, Mainnet};
@@ -616,7 +616,7 @@ fn sep10_client_for_test(network_passphrase: &str) -> Result<Sep10Client, Identi
 
 /// These inputs authorize the SEP-10 challenge for an authenticated payment.
 /// The authority must cover both the payment intent and the home domain.
-pub struct MainnetIdentityInputs<'a, C: CheckedChain = Mainnet> {
+pub struct CheckedIdentityInputs<'a, C: CheckedChain = Mainnet> {
     /// The operation whose approval authorizes the message mint.
     pub approval_operation: Option<stellar_agent_network::policy_state::OperationId>,
     /// The checked context supplies the SEP-10 passphrase.
@@ -628,14 +628,14 @@ pub struct MainnetIdentityInputs<'a, C: CheckedChain = Mainnet> {
     /// The verified enablement.
     pub enablement: &'a EnablementRecord,
     /// The authority of the authenticated payment.
-    pub authority: &'a MainnetAuthority<'a>,
+    pub authority: &'a ProtectedAuthority<'a>,
     /// The audit readiness, consumed by the message resolution.
     pub audit: AuditReadiness,
     /// The window store holding the authorization ledger.
     pub store: &'a PersistedWindowStore,
 }
 
-impl<C: CheckedChain> std::fmt::Debug for MainnetIdentityInputs<'_, C> {
+impl<C: CheckedChain> std::fmt::Debug for CheckedIdentityInputs<'_, C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MainnetIdentityInputs")
             .field("profile", &self.context.profile_name())
@@ -645,12 +645,12 @@ impl<C: CheckedChain> std::fmt::Debug for MainnetIdentityInputs<'_, C> {
 
 /// This session includes the receipt for the consumed message authorization.
 /// Call [`Self::into_parts`] and pass the receipt to the payment on the same chain.
-pub struct MainnetCounterpartySession<C: CheckedChain = Mainnet> {
+pub struct CheckedCounterpartySession<C: CheckedChain = Mainnet> {
     session: VerifiedCounterpartySession,
     receipt: MessageUseReceipt<C>,
 }
 
-impl<C: CheckedChain> MainnetCounterpartySession<C> {
+impl<C: CheckedChain> CheckedCounterpartySession<C> {
     /// The verified session and the message receipt.
     #[must_use]
     pub fn into_parts(self) -> (VerifiedCounterpartySession, MessageUseReceipt<C>) {
@@ -658,7 +658,7 @@ impl<C: CheckedChain> MainnetCounterpartySession<C> {
     }
 }
 
-impl<C: CheckedChain> std::fmt::Debug for MainnetCounterpartySession<C> {
+impl<C: CheckedChain> std::fmt::Debug for CheckedCounterpartySession<C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MainnetCounterpartySession")
             .field("session", &self.session)
@@ -716,8 +716,8 @@ impl<C: CheckedChain> std::fmt::Debug for MainnetCounterpartySession<C> {
 /// Never panics.
 pub async fn resolve_and_verify_counterparty_authorized<C: CheckedChain>(
     home_domain: &str,
-    inputs: MainnetIdentityInputs<'_, C>,
-) -> Result<MainnetCounterpartySession<C>, IdentityError> {
+    inputs: CheckedIdentityInputs<'_, C>,
+) -> Result<CheckedCounterpartySession<C>, IdentityError> {
     let resolved = resolve_web_auth(home_domain).await?;
     complete_authorized_gate(home_domain, resolved, sep10_client, inputs).await
 }
@@ -744,8 +744,8 @@ pub async fn resolve_and_verify_counterparty_authorized_at<C: CheckedChain>(
     toml_base_url: &str,
     http: &reqwest::Client,
     web_auth_override: Option<&str>,
-    inputs: MainnetIdentityInputs<'_, C>,
-) -> Result<MainnetCounterpartySession<C>, IdentityError> {
+    inputs: CheckedIdentityInputs<'_, C>,
+) -> Result<CheckedCounterpartySession<C>, IdentityError> {
     let resolved = resolve_web_auth_at(
         home_domain,
         TestTransport {
@@ -763,8 +763,8 @@ async fn complete_authorized_gate<C: CheckedChain>(
     home_domain: &str,
     resolved: ResolvedWebAuth,
     make_client: fn(&str) -> Result<Sep10Client, IdentityError>,
-    inputs: MainnetIdentityInputs<'_, C>,
-) -> Result<MainnetCounterpartySession<C>, IdentityError> {
+    inputs: CheckedIdentityInputs<'_, C>,
+) -> Result<CheckedCounterpartySession<C>, IdentityError> {
     let web_auth_endpoint = resolved.web_auth_endpoint;
     let sep10_failure = |e: Sep10Error| sep10_identity_error(&e, &web_auth_endpoint, home_domain);
     let web_auth_domain =
@@ -790,7 +790,7 @@ async fn complete_authorized_gate<C: CheckedChain>(
     let authorization = resolve_message_sign(MessageSignRequest {
         approval_operation: inputs.approval_operation,
         context: inputs.context,
-        consumer: MainnetConsumer::X402Authenticated,
+        consumer: CheckedConsumer::X402Authenticated,
         intent: inputs.intent,
         message: &message,
         policy: inputs.policy,
@@ -805,7 +805,7 @@ async fn complete_authorized_gate<C: CheckedChain>(
     let session = complete_ephemeral_auth_authorized(
         &client,
         prepared,
-        MainnetConsumer::X402Authenticated,
+        CheckedConsumer::X402Authenticated,
         &receipt,
     )
     .await
@@ -817,7 +817,7 @@ async fn complete_authorized_gate<C: CheckedChain>(
         "x402-identity: authorized SEP-10 auth succeeded; JWT obtained",
     );
 
-    Ok(MainnetCounterpartySession {
+    Ok(CheckedCounterpartySession {
         session: VerifiedCounterpartySession {
             jwt: session.jwt.clone(),
             sub: session.sub.clone(),
@@ -877,9 +877,9 @@ fn sep10_identity_error(
 /// already logged where it was refused, is the generic refusal, which names
 /// none; a policy denial, which the message resolver never returns, is
 /// refused the same way.
-fn authorization_identity_error(error: &MainnetAuthorizationError) -> IdentityError {
+fn authorization_identity_error(error: &CheckedAuthorizationError) -> IdentityError {
     match error {
-        MainnetAuthorizationError::FeatureDisabled => mainnet_signing_forbidden(),
+        CheckedAuthorizationError::FeatureDisabled => mainnet_signing_forbidden(),
         // Refused, PolicyDenied, and any later variant fail closed.
         _ => IdentityError::MainnetAuthorizationRefused,
     }
@@ -1327,8 +1327,8 @@ mod tests {
     /// precondition.
     #[test]
     fn authorization_errors_map_to_the_identity_errors() {
-        use stellar_agent_network::mainnet::MainnetPrecondition;
-        let forbidden = authorization_identity_error(&MainnetAuthorizationError::FeatureDisabled);
+        use stellar_agent_network::checked::CheckedPrecondition;
+        let forbidden = authorization_identity_error(&CheckedAuthorizationError::FeatureDisabled);
         assert!(
             matches!(
                 &forbidden,
@@ -1339,15 +1339,15 @@ mod tests {
         );
         for (error, label) in [
             (
-                MainnetAuthorizationError::Refused(MainnetPrecondition::MessageClientAccount),
+                CheckedAuthorizationError::Refused(CheckedPrecondition::MessageClientAccount),
                 "message_client_account",
             ),
             (
-                MainnetAuthorizationError::Refused(MainnetPrecondition::ApprovalNonceReused),
+                CheckedAuthorizationError::Refused(CheckedPrecondition::ApprovalNonceReused),
                 "approval_nonce_reused",
             ),
             (
-                MainnetAuthorizationError::PolicyDenied(Box::new(
+                CheckedAuthorizationError::PolicyDenied(Box::new(
                     stellar_agent_core::policy::DenyReason::AssetNotAllowlisted,
                 )),
                 "asset_not_allowlisted",

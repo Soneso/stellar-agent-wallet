@@ -267,7 +267,7 @@ mod tests {
             .mount(&server)
             .await;
         let _routes =
-            crate::common::mainnet_write::set_test_routes(&[("fees.example", &server.uri())]);
+            crate::common::protected_write::set_test_routes(&[("fees.example", &server.uri())]);
         for name in [
             "standard",
             "protected",

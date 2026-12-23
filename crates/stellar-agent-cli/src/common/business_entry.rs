@@ -153,10 +153,10 @@ mod tests {
                 },
             },
             policy_state::OperationTool,
-            policy_view::MainnetVerdict,
+            policy_view::ProtectedVerdict,
         };
         let (fixture, context, envelope) =
-            crate::common::mainnet_confirm::tests::confirmation_fixture("canonical-staging");
+            crate::common::protected_confirm::tests::confirmation_fixture("canonical-staging");
         let args = stellar_agent_core::envelope_decode::decode_authoritative_args(
             &envelope,
             "stellar_pay_commit",
@@ -201,7 +201,7 @@ mod tests {
                 kind,
                 candidate,
                 payload,
-                MainnetVerdict::Allow,
+                ProtectedVerdict::Allow,
             )
             .unwrap()
         };

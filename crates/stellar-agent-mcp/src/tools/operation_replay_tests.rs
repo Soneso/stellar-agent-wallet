@@ -223,7 +223,7 @@ fn requirements_for(f: &Fixture, amount: &str) -> String {
 /// their result.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn retried_business_id_returns_the_stored_operation_for_every_kind() {
     for tool in Tool::ALL {
@@ -365,7 +365,7 @@ async fn retried_business_id_returns_the_stored_operation_for_every_kind() {
 /// that bounds a rebuilt envelope's time bounds.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn retried_prepare_returns_the_stored_envelope() {
     for tool in Tool::ALL {
@@ -399,7 +399,7 @@ async fn retried_prepare_returns_the_stored_envelope() {
 /// byte-identical.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn another_intent_under_the_same_business_id_refuses_for_every_kind() {
     for tool in Tool::ALL {
@@ -467,7 +467,7 @@ async fn another_intent_under_the_same_business_id_refuses_for_every_kind() {
 /// is read past the probe and nothing signs, mints or sends.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_claim_by_another_claimant_under_the_same_business_id_conflicts() {
     let id = fresh_business_id();
@@ -570,7 +570,7 @@ fn entries_with_second_balance(f: &Fixture) -> Vec<Value> {
 /// under an unknown id keeps the ledger's refusal.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_claim_retry_after_its_balance_left_replays_the_stored_claim() {
     use stellar_xdr::{LedgerEntryData, Limits, ReadXdr as _};
@@ -616,7 +616,7 @@ async fn a_claim_retry_after_its_balance_left_replays_the_stored_claim() {
 /// automatic run for it and stores a stop with an automatic retry time.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_retained_claim_replays_after_its_predicate_expires() {
     let id = fresh_business_id();
@@ -728,7 +728,7 @@ async fn a_retained_claim_replays_after_its_predicate_expires() {
 /// completes.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_retry_while_sending_replays_without_signing() {
     for tool in Tool::ALL {
@@ -770,7 +770,7 @@ async fn a_retry_while_sending_replays_without_signing() {
 /// attempt in `Sending` with no exposure.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn begin_attempt_commits_sending_before_the_signature() {
     for tool in Tool::ALL {
@@ -1062,7 +1062,7 @@ async fn x402_payload_and_error_outcomes() {
 /// commit under the preparation's id then proceeds.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn commit_with_another_business_id_refuses_with_mismatch() {
     for tool in Tool::ALL {
@@ -1164,7 +1164,7 @@ async fn assert_foreign_envelope_conflicts(run: &ClassicRun, context: &str) {
 /// the refusal comes before the approval is verified or its nonce consumed.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_commit_of_an_envelope_a_retained_record_does_not_bind_conflicts() {
     for tool in Tool::ALL {
@@ -1218,7 +1218,7 @@ async fn a_commit_of_an_envelope_a_retained_record_does_not_bind_conflicts() {
 /// record's own commit then proceeds.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_commit_of_an_envelope_a_waiting_record_does_not_bind_conflicts() {
     for tool in Tool::ALL {
@@ -1335,7 +1335,7 @@ pub(super) fn assert_closed_payment(result: &Value) {
 /// nothing mints.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_commit_of_other_facts_under_a_tombstone_conflicts() {
     for tool in Tool::ALL {
@@ -1369,7 +1369,7 @@ async fn a_commit_of_other_facts_under_a_tombstone_conflicts() {
 /// nothing mints.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_commit_under_a_tombstone_of_another_slot_kind_conflicts() {
     use stellar_agent_network::policy_state::{
@@ -1472,7 +1472,7 @@ async fn a_commit_under_a_tombstone_of_another_slot_kind_conflicts() {
 /// probe, minted or sent.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_commit_retried_under_its_tombstone_replays() {
     for tool in Tool::ALL {
@@ -1499,7 +1499,7 @@ async fn a_commit_retried_under_its_tombstone_replays() {
 /// fee per operation matches the tombstone.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_commit_retried_under_a_tombstone_of_an_explicit_fee_replays() {
     use stellar_agent_network::fees::ClassicFeeChoice;
@@ -1511,14 +1511,14 @@ async fn a_commit_retried_under_a_tombstone_of_an_explicit_fee_replays() {
         let guard = run
             .f
             .server
-            .mainnet_write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay)
+            .mainnet_write_admission(stellar_agent_network::checked::CheckedConsumer::McpPay)
             .ok()
             .unwrap();
         let cap = stellar_agent_network::operation_entry::fee_bound(
             profile.classic_max_fee_per_op_stroops,
             guard
                 .policy
-                .mainnet()
+                .protections()
                 .map(|body| body.classic_max_fee_per_op_stroops),
             ClassicFeeChoice::ProfileDefault,
         )
@@ -1542,7 +1542,7 @@ async fn a_commit_retried_under_a_tombstone_of_an_explicit_fee_replays() {
 /// binds under that kind, and no identity under any other kind.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn commit_identities_follow_the_tool_kind() {
     use stellar_agent_network::policy_state::{BusinessId, OperationKind, OperationStatus};
@@ -1563,7 +1563,7 @@ async fn commit_identities_follow_the_tool_kind() {
         let guard = run
             .f
             .server
-            .mainnet_write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay)
+            .mainnet_write_admission(stellar_agent_network::checked::CheckedConsumer::McpPay)
             .ok()
             .unwrap();
         let envelope = run.args["envelope_xdr"].as_str().unwrap();
@@ -1604,7 +1604,7 @@ fn with_raw_id(mut args: Value, raw: Option<&str>) -> Value {
 /// reads past the endpoint probe, mints or opens a record.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn mainnet_call_without_business_id_refuses_for_every_kind() {
     for tool in Tool::ALL {
@@ -1890,7 +1890,7 @@ async fn testnet_echoes_the_business_id_and_creates_no_record() {
 /// run that sends no transaction.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn transaction_status_forwards_retry_on_a_managed_attempt() {
     let id = fresh_business_id();
@@ -2012,7 +2012,7 @@ async fn transaction_status_forwards_retry_on_a_managed_attempt() {
 /// leaving persisted state unchanged.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn mcp_unready_recorded_operation_replays_without_readiness() {
     for mode in ["unhealthy", "stale"] {

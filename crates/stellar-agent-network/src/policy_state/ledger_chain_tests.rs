@@ -50,7 +50,7 @@ mod chain_tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn ledger_accounting_uses_actual_chain() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -64,7 +64,7 @@ mod chain_tests {
             } else {
                 Caip2::Testnet
             };
-            assert_eq!(refusal(l.mint(&wrong)), MainnetPrecondition::ChainMismatch);
+            assert_eq!(refusal(l.mint(&wrong)), CheckedPrecondition::ChainMismatch);
             let minted = l.mint(&request).unwrap();
             assert_eq!(l.wire().chain_scope, Some(ChainScope::for_chain(chain)));
             assert_eq!(l.record(minted.id).chain, chain);
@@ -81,7 +81,7 @@ mod chain_tests {
                     l.store
                         .consume_authorization(&l.profile, minted.id, &expect, &binding)
                 ),
-                MainnetPrecondition::ProfileMismatch
+                CheckedPrecondition::ProfileMismatch
             );
             expect.profile = l.expect(&request, &minted).profile;
             expect.chain = wrong.chain;
@@ -90,7 +90,7 @@ mod chain_tests {
                     l.store
                         .consume_authorization(&l.profile, minted.id, &expect, &binding)
                 ),
-                MainnetPrecondition::ChainMismatch
+                CheckedPrecondition::ChainMismatch
             );
             let mut wrong_binding = binding.clone();
             if let ConsumptionBinding::Transaction(submission) = &mut wrong_binding {
@@ -122,7 +122,7 @@ mod chain_tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn invalid_profile_refuses_before_ledger_effects() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -164,7 +164,7 @@ mod chain_tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn settled_writers_validate_profiles_before_effects() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -204,7 +204,7 @@ mod chain_tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn signed_intent_entries_validate_profiles_before_effects() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -246,7 +246,7 @@ mod chain_tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn empty_intent_cancellation_validates_profile() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -276,7 +276,7 @@ mod chain_tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn mismatched_request_refuses_before_ledger_effects() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -289,14 +289,14 @@ mod chain_tests {
         let log = keyring_mock::record_mutations().unwrap();
         assert_eq!(
             refusal(store.mint_authorization(&l.profile, &request)),
-            MainnetPrecondition::ChainMismatch
+            CheckedPrecondition::ChainMismatch
         );
         assert!(!path.parent().unwrap().exists());
         assert!(log.mutations().is_empty());
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn existing_accounting_rejects_invalid_profile_passphrases() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -356,7 +356,7 @@ mod chain_tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn each_chain_claims_and_consumes_holds_once() {
         use crate::policy_state::operations::{
@@ -378,7 +378,7 @@ mod chain_tests {
                 for wrapper in 0..6 {
                     let l = Ledger::on_chain(chain, protected);
                     let holds =
-                        if domain.domain().hold_owner() == crate::mainnet::HoldOwner::NoHolds {
+                        if domain.domain().hold_owner() == crate::checked::HoldOwner::NoHolds {
                             vec![]
                         } else {
                             vec![hold(70), hold_in("fee", 3)]
@@ -426,10 +426,10 @@ mod chain_tests {
                         let mut recorder =
                             OperationRecorder::new(&l.store, &l.profile, &mut sink, "domain-table");
                         let (kind, tool) = match request.consumer {
-                            MainnetConsumer::X402Create => {
+                            CheckedConsumer::X402Create => {
                                 (OperationKind::X402Payment, OperationTool::X402CreatePayment)
                             }
-                            MainnetConsumer::X402Authenticated => (
+                            CheckedConsumer::X402Authenticated => (
                                 OperationKind::X402AuthenticatedPayment,
                                 OperationTool::X402AuthenticatedPayment,
                             ),
@@ -490,7 +490,7 @@ mod chain_tests {
                         let before = l.bytes();
                         assert_eq!(
                             refusal(l.consume(&request, &minted, &wrong)),
-                            MainnetPrecondition::IntentRecordMismatch
+                            CheckedPrecondition::IntentRecordMismatch
                         );
                         assert_eq!(l.bytes(), before);
                     }
@@ -505,7 +505,7 @@ mod chain_tests {
                             minted.id,
                             &l.claim_expect(&request, &minted)
                         )),
-                        MainnetPrecondition::NotOpen
+                        CheckedPrecondition::NotOpen
                     );
                     let item = (minted.id, l.expect(&request, &minted), binding.clone());
                     assert_eq!(
@@ -513,7 +513,7 @@ mod chain_tests {
                             l.store
                                 .consume_authorizations(&l.profile, &[item.clone(), item.clone()])
                         ),
-                        MainnetPrecondition::NotOpen
+                        CheckedPrecondition::NotOpen
                     );
                     assert_eq!(
                         l.bytes(),
@@ -582,7 +582,7 @@ mod chain_tests {
                             Err(WindowStoreError::DuplicateReservation)
                         ));
                     } else {
-                        assert_eq!(refusal(replay), MainnetPrecondition::NotOpen);
+                        assert_eq!(refusal(replay), CheckedPrecondition::NotOpen);
                     }
                     assert_eq!(l.bytes(), before);
                 }
@@ -591,7 +591,7 @@ mod chain_tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn each_chain_releases_only_the_proved_obligation() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -698,7 +698,7 @@ mod chain_tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn each_chain_invalidation_releases_only_its_holds() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();

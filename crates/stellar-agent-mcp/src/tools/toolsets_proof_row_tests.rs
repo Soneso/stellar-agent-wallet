@@ -78,10 +78,10 @@ fn effects(run: &Run) -> (u32, usize, usize) {
 /// conflict before proof verification.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn the_toolset_commit_needs_a_presence_verified_approval_of_the_signed_policy() {
-    use crate::tools::mainnet_presence_tests::{
+    use crate::tools::presence_tests::{
         Diagnostics, FORGED, FORGED_PROOF_REFUSAL, assert_uniform, forge,
     };
     let mut run = outer_consent_run().await;
@@ -145,7 +145,7 @@ async fn the_toolset_commit_needs_a_presence_verified_approval_of_the_signed_pol
 /// the committed transaction while retaining its operations and memo.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_toolset_first_record_binds_the_stored_intent() {
     let run = outer_consent_run().await;
@@ -219,7 +219,7 @@ fn windows(record: &stellar_agent_network::policy_state::WireApproval) -> (u64, 
 /// restart, and a repeat then sends nothing.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_toolset_approval_keeps_its_state_and_windows_across_restart() {
     let mut run = outer_consent_run().await;
@@ -302,7 +302,7 @@ fn value_rows(run: &Run) -> Vec<Value> {
 /// cell's CLI ref drives.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_revoked_approval_refuses_the_toolset_commit() {
     use stellar_agent_network::policy_state::approvals::ApprovalRecorder;
@@ -352,7 +352,7 @@ async fn a_revoked_approval_refuses_the_toolset_commit() {
 /// row, seed read or send.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_refused_toolset_preparation_preserves_the_prior_settlement() {
     use stellar_agent_network::policy_state::{
@@ -454,10 +454,10 @@ async fn a_refused_toolset_preparation_preserves_the_prior_settlement() {
 /// attestation sends once and spends the approval.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_consent_at_the_signed_origin_commits_the_toolset_payment() {
-    use crate::tools::mainnet_presence_tests::{signed_origin_consent, signed_origin_policy};
+    use crate::tools::presence_tests::{signed_origin_consent, signed_origin_policy};
     let mut run = outer_consent_run().await;
     super::super::common::tests::mainnet::Fixture::write_policy(&signed_origin_policy(&run.f.raw));
     run.restart();
@@ -521,7 +521,7 @@ async fn operation_status(run: &Run, business_id: &str) -> Value {
 /// and the attempt's recovery result with its next action, `TargetedStatus`.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn the_toolset_commit_reports_its_operation_and_next_step() {
     let run = Run::with_policy(
@@ -659,7 +659,7 @@ async fn assert_refused_before_the_nonce(run: &Run, case: &str, nonce_reads: u32
 /// free.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn the_toolset_commit_takes_its_locks_across_processes_in_order() {
     use std::io::Write as _;
@@ -877,7 +877,7 @@ fn bucket_rows(run: &Run) -> std::collections::BTreeMap<String, usize> {
 /// commit, and the refusal adds none.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn the_toolset_commit_sizes_its_second_payment_from_persisted_accounting() {
     let mut failures = Vec::new();

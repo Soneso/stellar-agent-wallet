@@ -259,7 +259,7 @@ fn seed_retained(root: &std::path::Path, profile: &Profile) -> String {
         predecessor: None,
         approval_operation: None,
         chain: profile.chain_id,
-        consumer: stellar_agent_network::mainnet::MainnetConsumer::CliPay,
+        consumer: stellar_agent_network::checked::CheckedConsumer::CliPay,
         binding: DomainBinding::Transaction {
             unsigned_envelope_sha256: envelope,
             tx_hash,
@@ -275,12 +275,12 @@ fn seed_retained(root: &std::path::Path, profile: &Profile) -> String {
             rule_index: 0,
             evaluated_at_ms: now_ms,
             governing_until_ms: now_ms + 600_000,
-            scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+            scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
         }),
         chain_deadline_ms: None,
         restriction_end_ms: None,
         authorization_ttl_ms: 60_000,
-        bindings: stellar_agent_network::mainnet::digest::BindingFacts {
+        bindings: stellar_agent_network::checked::digest::BindingFacts {
             endpoint: None,
             signer: [2; 32],
             policy: [3; 32],

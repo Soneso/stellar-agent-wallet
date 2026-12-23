@@ -27,8 +27,8 @@ use stellar_agent_core::approval::witness::ApprovalWitness;
 use stellar_agent_core::approval::{PendingApproval, process_uid_for_attestation};
 use stellar_agent_core::policy::v1::ValueClass;
 use stellar_agent_core::profile::caip2::{MAINNET_PASSPHRASE, TESTNET_PASSPHRASE};
-use stellar_agent_network::mainnet::MainnetConsumer;
-use stellar_agent_network::mainnet::message::{MessageFacts, MessageUseReceipt};
+use stellar_agent_network::checked::CheckedConsumer;
+use stellar_agent_network::checked::message::{MessageFacts, MessageUseReceipt};
 use stellar_agent_sep10::Sep10Client;
 use stellar_agent_sep10::ephemeral::{
     PreparedEphemeralAuth, complete_ephemeral_auth_authorized, corrupt_next_signature_for_test,
@@ -961,7 +961,7 @@ async fn call_one_writes_the_pending_approval_without_a_request() {
             "stellar:mainnet",
             ValueClass::single(x402_value_leg(&requirements, 10)),
             None,
-            stellar_agent_core::mainnet::decision::EvaluationScope::X402Authenticated {
+            stellar_agent_core::protected::decision::EvaluationScope::X402Authenticated {
                 home_domain: HOME.to_owned(),
                 tool: TOOL.to_owned(),
             },
@@ -1040,7 +1040,7 @@ async fn call_one_reads_the_payer_under_a_minimum_reserve_rule() {
 /// message or payment is minted or signed.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn authenticated_floor_reads_the_payer_at_both_calls() {
     const BALANCE: i64 = 100_000_000_000;
@@ -1456,11 +1456,12 @@ async fn call_two_accepts_a_witness_required_payment() {
 #[serial_test::serial(keyring)]
 #[serial_test::serial]
 async fn call_two_refuses_after_the_enablement_rotates() {
-    use stellar_agent_core::profile::schema::mainnet_enablement_entry_ref;
+    use stellar_agent_core::profile::schema::protections_enablement_entry_ref;
     for posted in [false, true] {
         let run = Run::new().await;
         let approval = run.prepare().await;
-        let nonce = mainnet_enablement_entry_ref(&run.f.server.profile.policy_window_state_key_id);
+        let nonce =
+            protections_enablement_entry_ref(&run.f.server.profile.policy_window_state_key_id);
         let rotate = move || put(&nonce, "rotated-installation");
         if posted {
             *run.double.control.on_post.lock().unwrap() = Some(Box::new(rotate));
@@ -1704,7 +1705,7 @@ async fn an_unavailable_anchor_at_the_transmit_gate_withholds_the_payment() {
 /// A mainnet server, the SEP-10 double, and the fixture payment's intent.
 struct Boundary {
     f: Fixture,
-    decision: stellar_agent_core::mainnet::decision::MainnetDecision,
+    decision: stellar_agent_core::protected::decision::ProtectedDecision,
     double: Sep10Double,
     requirements: stellar_agent_x402::wire::PaymentRequirements,
     root: stellar_xdr::SorobanAuthorizedInvocation,
@@ -1728,7 +1729,7 @@ impl Boundary {
 
     /// The `Allow` decision of the authenticated rule for `HOME`, from the
     /// tool's gate.
-    async fn allow_decision(&self) -> stellar_agent_core::mainnet::decision::MainnetDecision {
+    async fn allow_decision(&self) -> stellar_agent_core::protected::decision::ProtectedDecision {
         let outcome = self
             .f
             .server
@@ -1738,7 +1739,7 @@ impl Boundary {
                 "stellar:mainnet",
                 ValueClass::single(x402_value_leg(&self.requirements, 10)),
                 None,
-                stellar_agent_core::mainnet::decision::EvaluationScope::X402Authenticated {
+                stellar_agent_core::protected::decision::EvaluationScope::X402Authenticated {
                     home_domain: HOME.to_owned(),
                     tool: TOOL.to_owned(),
                 },
@@ -1749,7 +1750,7 @@ impl Boundary {
             outcome,
             crate::tools::common::DispatchOutcome::Allow(_)
         ));
-        outcome.mainnet_decision().unwrap().clone()
+        outcome.protected_decision().unwrap().clone()
     }
 
     async fn with(policy: impl FnOnce(String) -> String) -> Self {
@@ -1768,7 +1769,7 @@ impl Boundary {
                 "stellar:mainnet",
                 ValueClass::single(x402_value_leg(&requirements, 10)),
                 None,
-                stellar_agent_core::mainnet::decision::EvaluationScope::X402Authenticated {
+                stellar_agent_core::protected::decision::EvaluationScope::X402Authenticated {
                     home_domain: HOME.to_owned(),
                     tool: TOOL.to_owned(),
                 },
@@ -1778,7 +1779,7 @@ impl Boundary {
         Self {
             _unenforced: super::common::tests::mainnet::unenforced(&f),
             f,
-            decision: outcome.mainnet_decision().unwrap().clone(),
+            decision: outcome.protected_decision().unwrap().clone(),
             double,
             requirements,
             root,
@@ -1824,7 +1825,7 @@ impl Boundary {
                 "stellar:mainnet",
                 ValueClass::single(x402_value_leg(&self.requirements, 10)),
                 None,
-                stellar_agent_core::mainnet::decision::EvaluationScope::X402Authenticated {
+                stellar_agent_core::protected::decision::EvaluationScope::X402Authenticated {
                     home_domain: HOME.to_owned(),
                     tool: TOOL.to_owned(),
                 },
@@ -1870,9 +1871,9 @@ impl Boundary {
         .unwrap()
     }
 
-    fn intent(&self) -> stellar_agent_network::mainnet::resolve::SorobanIntent<'_> {
-        stellar_agent_network::mainnet::resolve::SorobanIntent {
-            consumer: MainnetConsumer::X402Authenticated,
+    fn intent(&self) -> stellar_agent_network::checked::resolve::SorobanIntent<'_> {
+        stellar_agent_network::checked::resolve::SorobanIntent {
+            consumer: CheckedConsumer::X402Authenticated,
             root_invocation: &self.root,
             network_id: self.network_id,
         }
@@ -1887,7 +1888,7 @@ impl Boundary {
     fn receipt(&self, facts: &MessageFacts, approval: &ApprovalWitness) -> MessageUseReceipt {
         self.receipt_under(
             facts,
-            &stellar_agent_network::mainnet::authority::MainnetAuthority::from_decision(
+            &stellar_agent_network::checked::authority::ProtectedAuthority::from_decision(
                 &self.decision,
                 Some(approval),
             )
@@ -1900,19 +1901,19 @@ impl Boundary {
     fn receipt_under(
         &self,
         facts: &MessageFacts,
-        authority: &stellar_agent_network::mainnet::authority::MainnetAuthority<'_>,
+        authority: &stellar_agent_network::checked::authority::ProtectedAuthority<'_>,
     ) -> MessageUseReceipt {
-        use stellar_agent_network::mainnet::resolve::{
+        use stellar_agent_network::checked::resolve::{
             MessageSignRequest, consume_message_sign, resolve_message_sign,
         };
         let guard = self
             .f
             .server
-            .mainnet_write_admission(MainnetConsumer::X402Authenticated)
+            .mainnet_write_admission(CheckedConsumer::X402Authenticated)
             .unwrap();
         let store = self.store();
         let intent = self.intent();
-        let audit = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
+        let audit = stellar_agent_network::checked::audit_readiness::audit_readiness(
             guard.context().profile(),
             "operator",
         )
@@ -1920,7 +1921,7 @@ impl Boundary {
         let authorization = resolve_message_sign(MessageSignRequest {
             approval_operation: self.approval_operation(authority),
             context: guard.context(),
-            consumer: MainnetConsumer::X402Authenticated,
+            consumer: CheckedConsumer::X402Authenticated,
             intent: &intent,
             message: facts,
             policy: guard.policy,
@@ -1937,9 +1938,9 @@ impl Boundary {
     /// window; `None` for a policy authority.
     fn approval_operation(
         &self,
-        authority: &stellar_agent_network::mainnet::authority::MainnetAuthority<'_>,
+        authority: &stellar_agent_network::checked::authority::ProtectedAuthority<'_>,
     ) -> Option<stellar_agent_network::policy_state::OperationId> {
-        let stellar_agent_network::mainnet::authority::MainnetAuthority::Approval(approval) =
+        let stellar_agent_network::checked::authority::ProtectedAuthority::Approval(approval) =
             authority
         else {
             return None;
@@ -1970,7 +1971,7 @@ impl Boundary {
         complete_ephemeral_auth_authorized(
             &Self::client(MAINNET_PASSPHRASE),
             prepared,
-            MainnetConsumer::X402Authenticated,
+            CheckedConsumer::X402Authenticated,
             receipt,
         )
         .await
@@ -2008,7 +2009,7 @@ impl Boundary {
 /// under an approval and under policy authority.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn the_sibling_refuses_an_expired_authorization() {
     for policy in [false, true] {
@@ -2017,7 +2018,7 @@ async fn the_sibling_refuses_an_expired_authorization() {
             let prepared = b.prepare(&Boundary::client(MAINNET_PASSPHRASE)).await;
             let decision = b.allow_decision().await;
             let authority =
-                stellar_agent_network::mainnet::authority::MainnetAuthority::from_decision(
+                stellar_agent_network::checked::authority::ProtectedAuthority::from_decision(
                     &decision, None,
                 )
                 .unwrap();
@@ -2128,7 +2129,7 @@ async fn the_sibling_refuses_a_receipt_with_another_digest() {
 /// The completion refuses when the mainnet clock fails.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn the_sibling_refuses_a_failing_clock() {
     let b = Boundary::new().await;
@@ -2196,7 +2197,7 @@ async fn the_sibling_fails_to_attach_to_a_full_envelope() {
 /// before anything is minted or signed.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn the_identity_gate_refuses_a_future_created_approval() {
     let b = Boundary::new().await;
@@ -2206,11 +2207,11 @@ async fn the_identity_gate_refuses_a_future_created_approval() {
     );
     let guard =
         b.f.server
-            .mainnet_write_admission(MainnetConsumer::X402Authenticated)
+            .mainnet_write_admission(CheckedConsumer::X402Authenticated)
             .unwrap();
     let store = b.store();
     let intent = b.intent();
-    let audit = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
+    let audit = stellar_agent_network::checked::audit_readiness::audit_readiness(
         guard.context().profile(),
         "operator",
     )
@@ -2220,17 +2221,18 @@ async fn the_identity_gate_refuses_a_future_created_approval() {
         &b.double.server.uri(),
         &Sep10Double::http(),
         Some(&b.double.endpoint()),
-        stellar_agent_x402_identity::MainnetIdentityInputs {
+        stellar_agent_x402_identity::CheckedIdentityInputs {
             approval_operation: None,
             context: guard.context(),
             intent: &intent,
             policy: guard.policy,
             enablement: guard.enablement,
-            authority: &stellar_agent_network::mainnet::authority::MainnetAuthority::from_decision(
-                &b.decision,
-                Some(&approval),
-            )
-            .unwrap(),
+            authority:
+                &stellar_agent_network::checked::authority::ProtectedAuthority::from_decision(
+                    &b.decision,
+                    Some(&approval),
+                )
+                .unwrap(),
             audit,
             store: &store,
         },
@@ -2248,26 +2250,27 @@ async fn the_identity_gate_refuses_a_future_created_approval() {
 /// before anything is minted or signed.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn the_identity_gate_refuses_an_ended_policy_authority() {
     let b = Boundary::allowed().await;
     let decision = b.allow_decision().await;
-    let authority =
-        stellar_agent_network::mainnet::authority::MainnetAuthority::from_decision(&decision, None)
-            .unwrap();
-    let stellar_agent_network::mainnet::authority::MainnetAuthority::Policy(policy) = &authority
+    let authority = stellar_agent_network::checked::authority::ProtectedAuthority::from_decision(
+        &decision, None,
+    )
+    .unwrap();
+    let stellar_agent_network::checked::authority::ProtectedAuthority::Policy(policy) = &authority
     else {
         panic!("an allowed decision without a witness is policy authority")
     };
     let _clock = stellar_agent_network::clock::set_now_ms_for_test(policy.governing_until_ms());
     let guard =
         b.f.server
-            .mainnet_write_admission(MainnetConsumer::X402Authenticated)
+            .mainnet_write_admission(CheckedConsumer::X402Authenticated)
             .unwrap();
     let store = b.store();
     let intent = b.intent();
-    let audit = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
+    let audit = stellar_agent_network::checked::audit_readiness::audit_readiness(
         guard.context().profile(),
         "operator",
     )
@@ -2277,7 +2280,7 @@ async fn the_identity_gate_refuses_an_ended_policy_authority() {
         &b.double.server.uri(),
         &Sep10Double::http(),
         Some(&b.double.endpoint()),
-        stellar_agent_x402_identity::MainnetIdentityInputs {
+        stellar_agent_x402_identity::CheckedIdentityInputs {
             approval_operation: None,
             context: guard.context(),
             intent: &intent,
@@ -2307,22 +2310,22 @@ async fn the_identity_inputs_print_the_profile_only() {
     let (entry, approval) = b.approval().await;
     let guard =
         b.f.server
-            .mainnet_write_admission(MainnetConsumer::X402Authenticated)
+            .mainnet_write_admission(CheckedConsumer::X402Authenticated)
             .unwrap();
     let store = b.store();
     let intent = b.intent();
-    let audit = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
+    let audit = stellar_agent_network::checked::audit_readiness::audit_readiness(
         guard.context().profile(),
         "operator",
     )
     .unwrap();
-    let inputs = stellar_agent_x402_identity::MainnetIdentityInputs {
+    let inputs = stellar_agent_x402_identity::CheckedIdentityInputs {
         approval_operation: None,
         context: guard.context(),
         intent: &intent,
         policy: guard.policy,
         enablement: guard.enablement,
-        authority: &stellar_agent_network::mainnet::authority::MainnetAuthority::from_decision(
+        authority: &stellar_agent_network::checked::authority::ProtectedAuthority::from_decision(
             &b.decision,
             Some(&approval),
         )
@@ -2342,7 +2345,7 @@ async fn the_identity_inputs_print_the_profile_only() {
 
     // Policy authority prints nothing of its provenance either.
     let verified = b.f.server.verified_policy.as_deref().unwrap();
-    let decision = stellar_agent_core::mainnet::decision::MainnetDecision::for_test(
+    let decision = stellar_agent_core::protected::decision::ProtectedDecision::for_test(
         stellar_agent_core::policy::Decision::Allow,
         None,
         verified.digest(),
@@ -2352,20 +2355,21 @@ async fn the_identity_inputs_print_the_profile_only() {
         "stellar:mainnet",
         stellar_agent_core::timefmt::now_unix_ms().unwrap(),
         600_000,
-        stellar_agent_core::mainnet::decision::AuthorityScope::X402Authenticated {
+        stellar_agent_core::protected::decision::AuthorityScope::X402Authenticated {
             home_domain: HOME.to_owned(),
             tool: TOOL.to_owned(),
         },
     );
-    let authority =
-        stellar_agent_network::mainnet::authority::MainnetAuthority::from_decision(&decision, None)
-            .unwrap();
-    let audit = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
+    let authority = stellar_agent_network::checked::authority::ProtectedAuthority::from_decision(
+        &decision, None,
+    )
+    .unwrap();
+    let audit = stellar_agent_network::checked::audit_readiness::audit_readiness(
         guard.context().profile(),
         "operator",
     )
     .unwrap();
-    let inputs = stellar_agent_x402_identity::MainnetIdentityInputs {
+    let inputs = stellar_agent_x402_identity::CheckedIdentityInputs {
         approval_operation: None,
         context: guard.context(),
         intent: &intent,
@@ -2400,16 +2404,16 @@ async fn the_mainnet_session_prints_no_jwt_and_no_envelope() {
     let (entry, approval) = b.approval().await;
     let guard =
         b.f.server
-            .mainnet_write_admission(MainnetConsumer::X402Authenticated)
+            .mainnet_write_admission(CheckedConsumer::X402Authenticated)
             .unwrap();
     let store = b.store();
     let intent = b.intent();
-    let audit = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
+    let audit = stellar_agent_network::checked::audit_readiness::audit_readiness(
         guard.context().profile(),
         "operator",
     )
     .unwrap();
-    let authority = stellar_agent_network::mainnet::authority::MainnetAuthority::from_decision(
+    let authority = stellar_agent_network::checked::authority::ProtectedAuthority::from_decision(
         &b.decision,
         Some(&approval),
     )
@@ -2419,7 +2423,7 @@ async fn the_mainnet_session_prints_no_jwt_and_no_envelope() {
         &b.double.server.uri(),
         &Sep10Double::http(),
         Some(&b.double.endpoint()),
-        stellar_agent_x402_identity::MainnetIdentityInputs {
+        stellar_agent_x402_identity::CheckedIdentityInputs {
             approval_operation: b.approval_operation(&authority),
             context: guard.context(),
             intent: &intent,
@@ -2464,16 +2468,17 @@ async fn the_mainnet_session_prints_no_jwt_and_no_envelope() {
 async fn the_policy_session_prints_no_jwt_and_no_envelope() {
     let b = Boundary::allowed().await;
     let decision = b.allow_decision().await;
-    let authority =
-        stellar_agent_network::mainnet::authority::MainnetAuthority::from_decision(&decision, None)
-            .unwrap();
+    let authority = stellar_agent_network::checked::authority::ProtectedAuthority::from_decision(
+        &decision, None,
+    )
+    .unwrap();
     let guard =
         b.f.server
-            .mainnet_write_admission(MainnetConsumer::X402Authenticated)
+            .mainnet_write_admission(CheckedConsumer::X402Authenticated)
             .unwrap();
     let store = b.store();
     let intent = b.intent();
-    let audit = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
+    let audit = stellar_agent_network::checked::audit_readiness::audit_readiness(
         guard.context().profile(),
         "operator",
     )
@@ -2483,7 +2488,7 @@ async fn the_policy_session_prints_no_jwt_and_no_envelope() {
         &b.double.server.uri(),
         &Sep10Double::http(),
         Some(&b.double.endpoint()),
-        stellar_agent_x402_identity::MainnetIdentityInputs {
+        stellar_agent_x402_identity::CheckedIdentityInputs {
             approval_operation: None,
             context: guard.context(),
             intent: &intent,
@@ -2894,7 +2899,7 @@ fn with_x402_balance_floor(raw: &str) -> String {
 /// simulation, or payload/JWT release, while ready controls succeed.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn x402_public_stale_primary_refuses_before_effects() {
     for authenticated in [false, true] {
@@ -2971,7 +2976,7 @@ async fn x402_public_stale_primary_refuses_before_effects() {
 /// zero signed re-simulation, and zero live authorizations/holds.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn x402_later_readiness_failure_blocks_signing() {
     for authenticated in [false, true] {
@@ -3028,7 +3033,7 @@ async fn x402_later_readiness_failure_blocks_signing() {
 /// withheld audit row).
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn x402_public_pre_send_budget_and_rpc_deadlines() {
     for authenticated in [false, true] {
@@ -3118,7 +3123,7 @@ async fn x402_public_pre_send_budget_and_rpc_deadlines() {
 /// authority expiry.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn x402_public_signature_margin_matrix() {
     for authenticated in [false, true] {
@@ -3258,7 +3263,7 @@ async fn x402_public_signature_margin_matrix() {
 /// ledger longer signs, with the post-sign read still trailing.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_lagging_headroom_read_counts_from_the_simulation_and_readiness_ledgers() {
     for authenticated in [false, true] {
@@ -3326,7 +3331,7 @@ async fn a_lagging_headroom_read_counts_from_the_simulation_and_readiness_ledger
 /// refuses before the seed is read; a window of 11 signs.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_lagging_headroom_read_counts_from_the_entry_readiness_ledger() {
     for authenticated in [false, true] {
@@ -3398,7 +3403,7 @@ async fn a_lagging_headroom_read_counts_from_the_entry_readiness_ledger() {
 /// 70-second timeout (`expiration = 114`, 7 ledgers) signs.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn pre_sep10_readiness_ledger_refuses_margin_when_later_reads_lag() {
     for (timeout_secs, signs) in [(60_u32, false), (70_u32, true)] {
@@ -3461,7 +3466,7 @@ async fn pre_sep10_readiness_ledger_refuses_margin_when_later_reads_lag() {
 /// state retained, zero ledger RPC after exposure).
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn x402_public_attempt_send_by_matrix() {
     use stellar_agent_network::policy_state::{BusinessId, OperationStatus, PersistedWindowStore};
@@ -3591,7 +3596,7 @@ async fn x402_public_attempt_send_by_matrix() {
 /// `x402.payment_build_failed` or `x402.rpc_simulate_failed`.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn x402_readiness_deadline_margin_codes_survive_authenticated_route() {
     for authenticated in [false, true] {
@@ -3682,7 +3687,7 @@ async fn x402_readiness_deadline_margin_codes_survive_authenticated_route() {
 /// clients.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn x402_one_primary_client_per_payment() {
     // 1. No-read approval preparation (Call 1 without reserve/floor criterion): built == 0.
@@ -3806,7 +3811,7 @@ async fn x402_one_primary_client_per_payment() {
 ///    invalidation returns an explicit error instead of falsely reporting empty.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn x402_resolver_budget_expiry_invalidates_returned_authorization() {
     use stellar_agent_network::policy_state::PersistedWindowStore;
@@ -3999,17 +4004,17 @@ async fn x402_resolver_budget_expiry_invalidates_returned_authorization() {
             .collect::<Vec<_>>()
             .try_into()
             .unwrap();
-        let real_id = stellar_agent_network::mainnet::AuthorizationId::from_bytes(id_bytes);
+        let real_id = stellar_agent_network::checked::AuthorizationId::from_bytes(id_bytes);
         let crate::server::WriteContext::Mainnet(context) =
             run.f.server.write_context.as_deref().unwrap()
         else {
             unreachable!()
         };
-        let cleanup_err = stellar_agent_network::mainnet::resolve::invalidate_unconsumed(
+        let cleanup_err = stellar_agent_network::checked::resolve::invalidate_unconsumed(
             &run.f.server.window_store,
             context,
             real_id,
-            stellar_agent_network::mainnet::resolve::InvalidationStage::SignRefused,
+            stellar_agent_network::checked::resolve::InvalidationStage::SignRefused,
         );
         assert!(
             cleanup_err.is_err(),
@@ -4017,11 +4022,11 @@ async fn x402_resolver_budget_expiry_invalidates_returned_authorization() {
         );
         // Once the directory is writable again, invalidation of that exact ID succeeds.
         ro_guard.lock().unwrap().take();
-        stellar_agent_network::mainnet::resolve::invalidate_unconsumed(
+        stellar_agent_network::checked::resolve::invalidate_unconsumed(
             &run.f.server.window_store,
             context,
             real_id,
-            stellar_agent_network::mainnet::resolve::InvalidationStage::SignRefused,
+            stellar_agent_network::checked::resolve::InvalidationStage::SignRefused,
         )
         .expect("cleanup succeeds once writable");
         let after = records(&run.f, "soroban");
@@ -4046,7 +4051,7 @@ async fn x402_resolver_budget_expiry_invalidates_returned_authorization() {
 /// - exact 6-ledger post-sign control when wall-clock permits -> succeeds!
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn x402_post_sign_headroom_refusal_is_unexposed() {
     for authenticated in [false, true] {
@@ -4180,7 +4185,7 @@ fn result_has_no_payload(res: &serde_json::Value) -> bool {
 /// 3. A wall-clock failure at release preserves `wallet.clock_error`.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn x402_release_send_by_withholds_payload() {
     for authenticated in [false, true] {
@@ -4545,7 +4550,7 @@ fn install_keyring_after_get_hook(
 /// and succeeds.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn x402_signed_simulation_busy_retry_cutoff_retains_exposed_obligations() {
     use std::sync::atomic::AtomicU64;
@@ -4688,7 +4693,7 @@ async fn x402_signed_simulation_busy_retry_cutoff_retains_exposed_obligations() 
 /// transitioned to `not_sent`.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn x402_slow_persistence_callback_refuses_before_signing() {
     use std::sync::atomic::AtomicU64;
@@ -4818,7 +4823,7 @@ async fn x402_slow_persistence_callback_refuses_before_signing() {
 /// succeeds.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn x402_mainnet_early_deadline_accumulates_across_w_payer_and_entry() {
     use std::sync::OnceLock;

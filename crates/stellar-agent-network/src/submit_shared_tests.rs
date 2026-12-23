@@ -8,8 +8,8 @@
 )]
 
 use super::*;
-use crate::mainnet::resolve::final_tests::{CONSUMER_SIGNER_SEED, ClassicCase, audit, checked};
-use crate::mainnet::resolve::{InvalidationStage, resolve_tx_sign};
+use crate::checked::resolve::final_tests::{CONSUMER_SIGNER_SEED, ClassicCase, audit, checked};
+use crate::checked::resolve::{InvalidationStage, resolve_tx_sign};
 use crate::signing::test_doubles::CountingSigner;
 use crate::submission_record::WalletSubmissionRecorder;
 use serde_json::json;
@@ -85,7 +85,7 @@ fn signed_on(envelope: &str, seed: [u8; 32], passphrase: &str) -> String {
     envelope.to_xdr_base64(stellar_xdr::Limits::none()).unwrap()
 }
 
-async fn case(name: &str, consumer: MainnetConsumer) -> ClassicCase<Testnet> {
+async fn case(name: &str, consumer: CheckedConsumer) -> ClassicCase<Testnet> {
     ClassicCase::new(&unique_name(name), Caip2::Testnet, consumer, |f| {
         Ok(checked(f))
     })
@@ -188,7 +188,7 @@ impl SubmissionRecorder for Recorder<'_> {
             Ok(AuthorizationConsumed::new(
                 envelope,
                 content,
-                crate::mainnet::AuthorizationId::from_bytes(id),
+                crate::checked::AuthorizationId::from_bytes(id),
             ))
         } else {
             Ok(proof)
@@ -209,10 +209,10 @@ impl SubmissionRecorder for Recorder<'_> {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn submission_anchor_survives_consumption_and_reopen() {
-    let c = case("submit-anchor", MainnetConsumer::CliPay).await;
+    let c = case("submit-anchor", CheckedConsumer::CliPay).await;
     let auth = resolve_tx_sign(c.request(None)).await.unwrap();
     let anchor = auth
         .header
@@ -255,7 +255,7 @@ async fn submission_anchor_survives_consumption_and_reopen() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn optional_and_zero_ledger_witnesses_do_not_invent_an_anchor() {
     for (optional, zero) in [(true, false), (false, true)] {
@@ -296,11 +296,11 @@ async fn optional_and_zero_ledger_witnesses_do_not_invent_an_anchor() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn mismatching_produced_witness_is_refused_before_submission() {
     use stellar_xdr::WriteXdr as _;
-    let c = case("submit-wrong-witness", MainnetConsumer::CliPay).await;
+    let c = case("submit-wrong-witness", CheckedConsumer::CliPay).await;
     let mut envelope = TransactionEnvelope::from_xdr_base64(
         &c.rebuilt.unsigned_envelope_b64,
         stellar_xdr::Limits::none(),
@@ -318,7 +318,7 @@ async fn mismatching_produced_witness_is_refused_before_submission() {
     let error = resolve_tx_sign(request).await.unwrap_err();
     assert!(matches!(
         error,
-        crate::mainnet::MainnetAuthorizationError::Refused(MainnetPrecondition::WitnessSubject)
+        crate::checked::CheckedAuthorizationError::Refused(CheckedPrecondition::WitnessSubject)
     ));
     assert!(
         c.store
@@ -333,7 +333,7 @@ async fn mismatching_produced_witness_is_refused_before_submission() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn restriction_is_held_until_outcome_callback_finishes() {
     for (tamper, cancel, send, poll) in lease_scenarios() {
@@ -345,7 +345,7 @@ async fn restriction_is_held_until_outcome_callback_finishes() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn restriction_is_held_during_send_and_poll_pauses() {
     let c = ClassicCase::restricted(&unique_name("submit-rpc-lease"), |f| Ok(checked(f)))
@@ -366,7 +366,7 @@ where
         "stellar_pay_commit",
     )
     .unwrap();
-    let (restriction, drops) = crate::mainnet::resolve::accounting_tests::Evidence::counted_payment(
+    let (restriction, drops) = crate::checked::resolve::accounting_tests::Evidence::counted_payment(
         &c.context,
         &args,
         c.now + 120_000,
@@ -469,7 +469,7 @@ fn lease_scenarios() -> [(Option<u8>, bool, &'static str, &'static str); 10] {
 
 #[cfg(feature = "mainnet-write")]
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn mainnet_restriction_is_held_until_outcome_callback_finishes() {
     for (tamper, cancel, send, poll) in lease_scenarios() {
@@ -478,7 +478,7 @@ async fn mainnet_restriction_is_held_until_outcome_callback_finishes() {
                 f.profile(),
                 &stellar_agent_core::profile::ResolvedProfileName::from_flag(f.name()),
                 &f.home().join("profiles"),
-                crate::MainnetEndpointFlags::default(),
+                crate::CheckedEndpointFlags::default(),
             )
         })
         .await
@@ -490,7 +490,7 @@ async fn mainnet_restriction_is_held_until_outcome_callback_finishes() {
             f.profile(),
             &stellar_agent_core::profile::ResolvedProfileName::from_flag(f.name()),
             &f.home().join("profiles"),
-            crate::MainnetEndpointFlags::default(),
+            crate::CheckedEndpointFlags::default(),
         )
     })
     .await
@@ -513,7 +513,7 @@ async fn lease_case<C: CheckedChain>(
         "stellar_pay_commit",
     )
     .unwrap();
-    let (restriction, drops) = crate::mainnet::resolve::accounting_tests::Evidence::counted_payment(
+    let (restriction, drops) = crate::checked::resolve::accounting_tests::Evidence::counted_payment(
         &c.context,
         &args,
         c.now + 120_000,
@@ -558,7 +558,7 @@ async fn lease_case<C: CheckedChain>(
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn restriction_survives_presend_pause_expiry_and_cancellation() {
     use std::sync::atomic::Ordering;
@@ -572,7 +572,7 @@ async fn restriction_survives_presend_pause_expiry_and_cancellation() {
         )
         .unwrap();
         let (restriction, drops) =
-            crate::mainnet::resolve::accounting_tests::Evidence::counted_payment(
+            crate::checked::resolve::accounting_tests::Evidence::counted_payment(
                 &c.context,
                 &args,
                 c.now + 120_000,
@@ -625,7 +625,7 @@ async fn restriction_survives_presend_pause_expiry_and_cancellation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn restricted_retry_expiry_keeps_bytes_and_durable_obligations() {
     use std::sync::{Arc, atomic::Ordering};
@@ -639,7 +639,7 @@ async fn restricted_retry_expiry_keeps_bytes_and_durable_obligations() {
         "stellar_pay_commit",
     )
     .unwrap();
-    let (restriction, drops) = crate::mainnet::resolve::accounting_tests::Evidence::counted_payment(
+    let (restriction, drops) = crate::checked::resolve::accounting_tests::Evidence::counted_payment(
         &c.context,
         &args,
         c.now + 120_000,
@@ -743,11 +743,11 @@ async fn reads_send_and_poll_keep_distinct_absolute_deadlines() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn shared_workflow_reads_and_recording_leave_the_full_send_timeout() {
     use stellar_agent_test_support::timing::{ClockHold, drive_call, wait_until};
-    let c = case("submit-budget-success", MainnetConsumer::CliPay).await;
+    let c = case("submit-budget-success", CheckedConsumer::CliPay).await;
     let auth = resolve_tx_sign(c.request(None)).await.unwrap();
     let rec = recorder(&c, &auth);
     answers(&c, "PENDING", "SUCCESS").await;
@@ -803,11 +803,11 @@ async fn shared_workflow_reads_and_recording_leave_the_full_send_timeout() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn shared_workflow_two_reads_exhaust_one_budget() {
     use stellar_agent_test_support::timing::{ClockHold, drive_call, wait_until};
-    let c = case("submit-budget-exhausted", MainnetConsumer::CliPay).await;
+    let c = case("submit-budget-exhausted", CheckedConsumer::CliPay).await;
     let auth = resolve_tx_sign(c.request(None)).await.unwrap();
     let rec = recorder(&c, &auth);
     let envelope = signed(&c).await;
@@ -858,11 +858,11 @@ async fn shared_workflow_two_reads_exhaust_one_budget() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn shared_workflow_send_by_clips_reads_at_equality() {
     use stellar_agent_test_support::timing::{ClockHold, drive_call, wait_until};
-    let c = case("submit-read-sendby", MainnetConsumer::CliPay).await;
+    let c = case("submit-read-sendby", CheckedConsumer::CliPay).await;
     let rec = RouteRecorder::default();
     let envelope = signed(&c).await;
     answers(&c, "PENDING", "SUCCESS").await;
@@ -921,11 +921,11 @@ async fn shared_workflow_send_by_clips_reads_at_equality() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn authorized_first_send_refuses_at_exact_margin() {
     use stellar_agent_test_support::timing::{ClockHold, drive_call};
-    let c = case("submit-send-equality", MainnetConsumer::CliPay).await;
+    let c = case("submit-send-equality", CheckedConsumer::CliPay).await;
     let auth = resolve_tx_sign(c.request(None)).await.unwrap();
     let mut rec = recorder(&c, &auth);
     rec.pause_pre_send = true;
@@ -957,10 +957,10 @@ async fn authorized_first_send_refuses_at_exact_margin() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn authorized_zero_timeout_keeps_the_existing_first_attempt() {
-    let c = case("submit-zero-timeout", MainnetConsumer::CliPay).await;
+    let c = case("submit-zero-timeout", CheckedConsumer::CliPay).await;
     let auth = resolve_tx_sign(c.request(None)).await.unwrap();
     let rec = recorder(&c, &auth);
     answers(&c, "PENDING", "SUCCESS").await;
@@ -1005,12 +1005,12 @@ async fn authorized_zero_timeout_keeps_the_existing_first_attempt() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn shared_workflow_rejects_late_answers_and_deadline_sleeps() {
     use stellar_agent_test_support::timing::{ClockHold, drive_call, wait_until};
     for (late, transient) in [(false, false), (true, false), (false, true)] {
-        let c = case("submit-poll-deadline", MainnetConsumer::CliPay).await;
+        let c = case("submit-poll-deadline", CheckedConsumer::CliPay).await;
         let auth = resolve_tx_sign(c.request(None)).await.unwrap();
         let rec = recorder(&c, &auth);
         let envelope = signed(&c).await;
@@ -1106,21 +1106,21 @@ fn workflow_error_adapters_preserve_every_error_channel() {
     ));
     assert!(matches!(
         WorkflowError::from(AuthorizedPathError::Refused(
-            MainnetPrecondition::ConsumerMismatch
+            CheckedPrecondition::ConsumerMismatch
         ))
         .authorized(&client, timeout),
-        AuthorizedPathError::Refused(MainnetPrecondition::ConsumerMismatch)
+        AuthorizedPathError::Refused(CheckedPrecondition::ConsumerMismatch)
     ));
     assert!(matches!(
-        WorkflowError::from(crate::mainnet::MainnetAuthorizationError::Refused(
-            MainnetPrecondition::Expired
+        WorkflowError::from(crate::checked::CheckedAuthorizationError::Refused(
+            CheckedPrecondition::Expired
         ))
         .authorized(&client, timeout),
-        AuthorizedPathError::Refused(MainnetPrecondition::Expired)
+        AuthorizedPathError::Refused(CheckedPrecondition::Expired)
     ));
     assert!(matches!(
         WorkflowError::from(AuthorizedPathError::Refused(
-            MainnetPrecondition::ConsumerMismatch
+            CheckedPrecondition::ConsumerMismatch
         ))
         .ordinary(),
         SentByError::Failed(WalletError::Network(
@@ -1133,25 +1133,25 @@ fn workflow_error_adapters_preserve_every_error_channel() {
             sent_tx_hash: None
         })
         .authorized(&client, timeout),
-        AuthorizedPathError::Refused(MainnetPrecondition::DeadlineWithinMargin)
+        AuthorizedPathError::Refused(CheckedPrecondition::DeadlineWithinMargin)
     ));
 }
 
 #[cfg(feature = "mainnet-write")]
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn mainnet_compatibility_entry_and_erased_capability_keep_the_same_owner() {
     let c = ClassicCase::new(
         &unique_name("submit-mainnet"),
         Caip2::Mainnet,
-        MainnetConsumer::CliPay,
+        CheckedConsumer::CliPay,
         |f| {
             crate::NetworkContext::mainnet_write(
                 f.profile(),
                 &stellar_agent_core::profile::ResolvedProfileName::from_flag(f.name()),
                 &f.home().join("profiles"),
-                crate::MainnetEndpointFlags::default(),
+                crate::CheckedEndpointFlags::default(),
             )
         },
     )
@@ -1179,11 +1179,11 @@ async fn mainnet_compatibility_entry_and_erased_capability_keep_the_same_owner()
 
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn authorized_mark_and_window_failures_prevent_send_with_durable_disposition() {
     for mark in [false, true] {
-        let c = case("submit-store-refusal", MainnetConsumer::CliPay).await;
+        let c = case("submit-store-refusal", CheckedConsumer::CliPay).await;
         let auth = resolve_tx_sign(c.request(None)).await.unwrap();
         let id = auth.id();
         let rec = recorder(&c, &auth);
@@ -1225,7 +1225,7 @@ async fn authorized_mark_and_window_failures_prevent_send_with_durable_dispositi
 
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn restricted_recorder_refusals_release_the_lease_without_consumption() {
     use std::sync::atomic::Ordering;
@@ -1253,7 +1253,7 @@ async fn restricted_recorder_refusals_release_the_lease_without_consumption() {
         )
         .unwrap();
         let (restriction, drops) =
-            crate::mainnet::resolve::accounting_tests::Evidence::counted_payment(
+            crate::checked::resolve::accounting_tests::Evidence::counted_payment(
                 &c.context,
                 &args,
                 c.now + 120_000,
@@ -1360,7 +1360,7 @@ async fn ordinary_entry_uses_shared_workflow() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn checked_muxed_payments_preserve_destination_provenance() {
     for credit in [false, true] {
@@ -1404,10 +1404,10 @@ async fn checked_muxed_payments_preserve_destination_provenance() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn clock_refusal_precedes_decode_and_consumption() {
-    let c = case("submit-clock", MainnetConsumer::CliPay).await;
+    let c = case("submit-clock", CheckedConsumer::CliPay).await;
     let auth = resolve_tx_sign(c.request(None)).await.unwrap();
     let id = auth.id();
     let rec = recorder(&c, &auth);
@@ -1492,11 +1492,11 @@ impl SubmissionRecorder for RouteRecorder {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn ordinary_and_exposed_entries_select_exactly_one_callback() {
     for mode in ["absent", "ordinary", "exposed"] {
-        let c = case("submit-callback", MainnetConsumer::CliPay).await;
+        let c = case("submit-callback", CheckedConsumer::CliPay).await;
         let rec = RouteRecorder::default();
         let (plan, _) = crate::signed_intent::test_helpers::intent_fixture_plan(1, 60);
         let exposure = crate::IntentProof::new(None, plan).expose();
@@ -1574,10 +1574,10 @@ async fn missing_exposure_recorder_precedes_mainnet_decode_and_clock() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn bound_recorder_forwards_genuine_checked_consumption() {
-    let c = case("submit-bound-authorized", MainnetConsumer::CliPay).await;
+    let c = case("submit-bound-authorized", CheckedConsumer::CliPay).await;
     let auth = resolve_tx_sign(c.request(None)).await.unwrap();
     let rec = recorder(&c, &auth);
     let bound = BoundIntentRecorder(&rec);
@@ -1674,10 +1674,10 @@ where
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn checked_submit_uses_actual_chain_for_every_binding() {
-    let c = case("submit-binding", MainnetConsumer::CliPay).await;
+    let c = case("submit-binding", CheckedConsumer::CliPay).await;
     let auth = resolve_tx_sign(c.request(None)).await.unwrap();
     let id = auth.id();
     let rec = recorder(&c, &auth);
@@ -1753,14 +1753,14 @@ async fn checked_submit_uses_actual_chain_for_every_binding() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn local_refusals_precede_decode_record_and_rpc() {
     local_refusal_cases(None).await;
 }
 
 async fn local_refusal_cases(only: Option<&str>) {
-    use MainnetConsumer::*;
+    use CheckedConsumer::*;
     for consumer in [
         CliPay,
         CliCreateAccount,
@@ -1826,12 +1826,12 @@ async fn local_refusal_cases(only: Option<&str>) {
             .unwrap_err();
             drop(clock);
             let expected = match fault {
-                "chain" => Some(MainnetPrecondition::ChainMismatch),
-                "unknown-chain" => Some(MainnetPrecondition::ChainNotMainnet),
-                "consumer" => Some(MainnetPrecondition::ConsumerMismatch),
-                "authority" => Some(MainnetPrecondition::EndpointAuthority),
-                "client" => Some(MainnetPrecondition::EndpointClient),
-                "expiry" => Some(MainnetPrecondition::Expired),
+                "chain" => Some(CheckedPrecondition::ChainMismatch),
+                "unknown-chain" => Some(CheckedPrecondition::ChainNotMainnet),
+                "consumer" => Some(CheckedPrecondition::ConsumerMismatch),
+                "authority" => Some(CheckedPrecondition::EndpointAuthority),
+                "client" => Some(CheckedPrecondition::EndpointClient),
+                "expiry" => Some(CheckedPrecondition::Expired),
                 _ => None,
             };
             assert!(
@@ -1859,7 +1859,7 @@ async fn local_refusal_cases(only: Option<&str>) {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn network_facts_refuse_before_consumption() {
     use stellar_agent_test_support::{EchoIdResponder, signed_envelope::get_network_result};
@@ -1874,7 +1874,7 @@ async fn network_facts_refuse_before_consumption() {
         "signature",
         "source",
     ] {
-        let c = case("submit-network-fact", MainnetConsumer::CliPay).await;
+        let c = case("submit-network-fact", CheckedConsumer::CliPay).await;
         let auth = resolve_tx_sign(c.request(None)).await.unwrap();
         let id = auth.id();
         let rec = recorder(&c, &auth);
@@ -1994,10 +1994,10 @@ async fn network_facts_refuse_before_consumption() {
         );
         match (fault, error) {
             ("bound-signer", AuthorizedPathError::Refused(p)) => {
-                assert_eq!(p, MainnetPrecondition::SignerKeyMismatch)
+                assert_eq!(p, CheckedPrecondition::SignerKeyMismatch)
             }
             ("sequence" | "source", AuthorizedPathError::Refused(p)) => {
-                assert_eq!(p, MainnetPrecondition::TxHash)
+                assert_eq!(p, CheckedPrecondition::TxHash)
             }
             (_, AuthorizedPathError::Wallet(error)) => assert_eq!(
                 error.code(),
@@ -2028,7 +2028,7 @@ async fn network_facts_refuse_before_consumption() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn authorized_envelope_refusals_precede_reads_and_consumption() {
     for fault in [
@@ -2039,7 +2039,7 @@ async fn authorized_envelope_refusals_precede_reads_and_consumption() {
         "muxed-contract",
         "v0",
     ] {
-        let c = case("submit-shape", MainnetConsumer::CliPay).await;
+        let c = case("submit-shape", CheckedConsumer::CliPay).await;
         let auth = resolve_tx_sign(c.request(None)).await.unwrap();
         let id = auth.id();
         let rec = recorder(&c, &auth);
@@ -2050,7 +2050,7 @@ async fn authorized_envelope_refusals_precede_reads_and_consumption() {
             "missing" => builder.time_bounds(0, 0),
             "margin" => builder.time_bounds(
                 0,
-                c.now / 1000 + crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS,
+                c.now / 1000 + crate::checked::resolve::PROTECTED_SEND_MARGIN_SECONDS,
             ),
             "overflow" => builder.time_bounds(0, u64::MAX),
             "fee-bump" => builder.fee_bump([9; 32]),
@@ -2102,10 +2102,10 @@ async fn authorized_envelope_refusals_precede_reads_and_consumption() {
         .await
         .unwrap_err();
         let expected = match fault {
-            "missing" => Some(MainnetPrecondition::DeadlineMissing),
-            "margin" => Some(MainnetPrecondition::DeadlineWithinMargin),
-            "overflow" => Some(MainnetPrecondition::DeadlineTooFar),
-            "fee-bump" => Some(MainnetPrecondition::BindingMismatch),
+            "missing" => Some(CheckedPrecondition::DeadlineMissing),
+            "margin" => Some(CheckedPrecondition::DeadlineWithinMargin),
+            "overflow" => Some(CheckedPrecondition::DeadlineTooFar),
+            "fee-bump" => Some(CheckedPrecondition::BindingMismatch),
             _ => None,
         };
         assert!(
@@ -2147,7 +2147,7 @@ async fn authorized_envelope_refusals_precede_reads_and_consumption() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn consume_and_record_complete_before_any_send() {
     proof_mismatch_cases(None).await;
@@ -2158,7 +2158,7 @@ async fn proof_mismatch_cases(only: Option<u8>) {
         if only.is_some_and(|only| only != tamper) {
             continue;
         }
-        let c = case("submit-proof", MainnetConsumer::CliPay).await;
+        let c = case("submit-proof", CheckedConsumer::CliPay).await;
         let auth = resolve_tx_sign(c.request(None)).await.unwrap();
         let id = auth.id();
         let mut rec = recorder(&c, &auth);
@@ -2206,7 +2206,7 @@ async fn proof_mismatch_cases(only: Option<u8>) {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn unsupported_authorized_recorder_refuses_without_effects() {
     struct Unsupported;
@@ -2219,7 +2219,7 @@ async fn unsupported_authorized_recorder_refuses_without_effects() {
             panic!("no send or consumption completed")
         }
     }
-    let c = case("submit-unsupported", MainnetConsumer::CliPay).await;
+    let c = case("submit-unsupported", CheckedConsumer::CliPay).await;
     let auth = resolve_tx_sign(c.request(None)).await.unwrap();
     let id = auth.id();
     let error = submit(&c, &signed(&c).await, &Unsupported, SubmitGrant::Tx(auth))
@@ -2247,10 +2247,10 @@ async fn unsupported_authorized_recorder_refuses_without_effects() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn authorized_recorder_completion_precedes_the_first_send() {
-    let c = case("submit-barrier", MainnetConsumer::CliPay).await;
+    let c = case("submit-barrier", CheckedConsumer::CliPay).await;
     let auth = resolve_tx_sign(c.request(None)).await.unwrap();
     let mut rec = recorder(&c, &auth);
     rec.pause_pre_send = true;
@@ -2280,7 +2280,7 @@ async fn authorized_recorder_completion_precedes_the_first_send() {
 
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn authorized_append_failure_retains_the_grant_and_sends_nothing() {
     struct Reset;
@@ -2290,7 +2290,7 @@ async fn authorized_append_failure_retains_the_grant_and_sends_nothing() {
                 .store(false, std::sync::atomic::Ordering::Release);
         }
     }
-    let c = case("submit-append-refusal", MainnetConsumer::CliPay).await;
+    let c = case("submit-append-refusal", CheckedConsumer::CliPay).await;
     let auth = resolve_tx_sign(c.request(None)).await.unwrap();
     let id = auth.id();
     let rec = recorder(&c, &auth);
@@ -2324,7 +2324,7 @@ async fn authorized_append_failure_retains_the_grant_and_sends_nothing() {
 
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn authorized_retries_preserve_bytes_and_consume_once() {
     struct Reset;
@@ -2334,7 +2334,7 @@ async fn authorized_retries_preserve_bytes_and_consume_once() {
         }
     }
     for lost_answer in [false, true] {
-        let c = case("submit-retry", MainnetConsumer::CliPay).await;
+        let c = case("submit-retry", CheckedConsumer::CliPay).await;
         let auth = resolve_tx_sign(c.request(None)).await.unwrap();
         let id = auth.id();
         let rec = recorder(&c, &auth);
@@ -2378,7 +2378,7 @@ async fn authorized_retries_preserve_bytes_and_consume_once() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn protected_negative_answers_never_use_primary_or_foreign_chain_proof() {
     // `None` is no oracle, `wrong-host` a loopback oracle outside the signed
@@ -2386,7 +2386,7 @@ async fn protected_negative_answers_never_use_primary_or_foreign_chain_proof() {
     // checked oracle of the profile.
     for oracle_kind in ["none", "wrong-host", "foreign", "bound"] {
         for (send, poll) in [("ERROR", "SUCCESS"), ("PENDING", "FAILED")] {
-            let (c, bound) = confirmed_case("submit-negative", MainnetConsumer::CliPay).await;
+            let (c, bound) = confirmed_case("submit-negative", CheckedConsumer::CliPay).await;
             let wrong_host = StellarRpcClient::new(&c._oracle.uri()).unwrap();
             if oracle_kind == "foreign" {
                 oracle_identity(&c, OracleId::Network(MAINNET_PASSPHRASE, 29)).await;
@@ -2447,7 +2447,7 @@ async fn protected_negative_answers_never_use_primary_or_foreign_chain_proof() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn all_submit_entries_use_one_workflow() {
     WORKFLOW_ENTRIES
@@ -2475,7 +2475,7 @@ async fn all_submit_entries_use_one_workflow() {
             )
             .await;
             assert_eq!(WORKFLOW_ENTRIES.get().get(), 2);
-            let c = case("submit-owner", MainnetConsumer::CliPay).await;
+            let c = case("submit-owner", CheckedConsumer::CliPay).await;
             let auth = resolve_tx_sign(c.request(None)).await.unwrap();
             let rec = recorder(&c, &auth);
             answers(&c, "PENDING", "SUCCESS").await;
@@ -2486,9 +2486,9 @@ async fn all_submit_entries_use_one_workflow() {
             );
             assert_eq!(WORKFLOW_ENTRIES.get().get(), 3);
             // The signature check refuses a foreign consumer before the claim.
-            for consumer in [MainnetConsumer::CliPay, MainnetConsumer::McpPay] {
+            for consumer in [CheckedConsumer::CliPay, CheckedConsumer::McpPay] {
                 let signer = CountingSigner::new(CONSUMER_SIGNER_SEED);
-                let c = case("submit-execution", MainnetConsumer::CliPay).await;
+                let c = case("submit-execution", CheckedConsumer::CliPay).await;
                 let auth = resolve_tx_sign(c.request(None)).await.unwrap();
                 let id = serde_json::to_value(auth.id()).unwrap();
                 answers(&c, "PENDING", "SUCCESS").await;
@@ -2532,7 +2532,7 @@ async fn all_submit_entries_use_one_workflow() {
 }
 
 pub(super) async fn authorized_timeout_refuses_before_recording() {
-    let c = case("submit-timeout", MainnetConsumer::CliPay).await;
+    let c = case("submit-timeout", CheckedConsumer::CliPay).await;
     let auth = resolve_tx_sign(c.request(None)).await.unwrap();
     let rec = recorder(&c, &auth);
     let before = c._primary.received_requests().await.unwrap().len();
@@ -2625,15 +2625,15 @@ pub(super) fn oracle_failure() -> Option<String> {
 pub(super) const ORACLE_CODE: &str = "ledger.op_failed";
 
 /// The four CLI and four MCP classic consumers of a transaction grant.
-const CONSUMERS: [MainnetConsumer; 8] = [
-    MainnetConsumer::CliPay,
-    MainnetConsumer::McpPay,
-    MainnetConsumer::CliClaim,
-    MainnetConsumer::McpClaim,
-    MainnetConsumer::CliTrustline,
-    MainnetConsumer::McpTrustline,
-    MainnetConsumer::CliCreateAccount,
-    MainnetConsumer::McpCreateAccount,
+const CONSUMERS: [CheckedConsumer; 8] = [
+    CheckedConsumer::CliPay,
+    CheckedConsumer::McpPay,
+    CheckedConsumer::CliClaim,
+    CheckedConsumer::McpClaim,
+    CheckedConsumer::CliTrustline,
+    CheckedConsumer::McpTrustline,
+    CheckedConsumer::CliCreateAccount,
+    CheckedConsumer::McpCreateAccount,
 ];
 
 /// A client whose endpoint identity is `url` and whose requests reach
@@ -2859,7 +2859,7 @@ where
 /// grant is consumed: nothing a negative report decides releases them.
 fn assert_exposure_retained<C: CheckedChain>(
     case: &ClassicCase<C>,
-    id: crate::mainnet::AuthorizationId,
+    id: crate::checked::AuthorizationId,
 ) {
     let receipts = ReceiptStore::open_at(&case.f.home().join("receipts"), case.f.name())
         .unwrap()
@@ -2886,7 +2886,7 @@ fn assert_exposure_retained<C: CheckedChain>(
 
 async fn confirmed_case(
     name: &str,
-    consumer: MainnetConsumer,
+    consumer: CheckedConsumer,
 ) -> (ClassicCase<Testnet>, StellarRpcClient) {
     let c = case(name, consumer).await;
     oracle_transaction(&c, OracleTx::Echo("FAILED", oracle_failure())).await;
@@ -2895,7 +2895,7 @@ async fn confirmed_case(
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn protected_oracle_policy_follows_grant_chain() {
     for consumer in CONSUMERS {
@@ -2908,7 +2908,7 @@ async fn protected_oracle_policy_follows_grant_chain() {
         assert_exposure_retained(&c, id);
     }
     // An ordinary submission keeps the primary's own failure and asks no oracle.
-    let (c, _) = confirmed_case("oracle-policy-ordinary", MainnetConsumer::CliPay).await;
+    let (c, _) = confirmed_case("oracle-policy-ordinary", CheckedConsumer::CliPay).await;
     answers(&c, "PENDING", "FAILED").await;
     let before = bodies(&c._oracle).await.len();
     let error = submit_transaction_and_wait(
@@ -2924,7 +2924,7 @@ async fn protected_oracle_policy_follows_grant_chain() {
     assert_eq!(error.code(), "submission.sequence_number_stale");
     assert_eq!(bodies(&c._oracle).await.len(), before);
     // A protected submission without an oracle is never confirmed by the primary.
-    let (c, _) = confirmed_case("oracle-policy-none", MainnetConsumer::CliPay).await;
+    let (c, _) = confirmed_case("oracle-policy-none", CheckedConsumer::CliPay).await;
     let auth = resolve_tx_sign(c.request(None)).await.unwrap();
     let id = auth.id();
     let observed = observe_grant(&c, auth, "PENDING", "FAILED", None).await;
@@ -2934,7 +2934,7 @@ async fn protected_oracle_policy_follows_grant_chain() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn all_authorized_adapters_share_oracle_outcome_owner() {
     use crate::endpoint_identity::SUBMIT_ORACLE_READS;
@@ -2956,7 +2956,7 @@ async fn all_authorized_adapters_share_oracle_outcome_owner() {
     }
     SUBMIT_ORACLE_READS
         .scope(std::cell::Cell::new(0), async {
-            let (c, _) = confirmed_case("oracle-owner-ordinary", MainnetConsumer::CliPay).await;
+            let (c, _) = confirmed_case("oracle-owner-ordinary", CheckedConsumer::CliPay).await;
             answers(&c, "PENDING", "FAILED").await;
             let _ = submit_transaction_and_wait(
                 &c.client,
@@ -2973,7 +2973,7 @@ async fn all_authorized_adapters_share_oracle_outcome_owner() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn oracle_identity_uses_actual_chain_and_strict_protocol() {
     let supported = *crate::SUPPORTED_PROTOCOL_VERSIONS.start();
@@ -2987,7 +2987,7 @@ async fn oracle_identity_uses_actual_chain_and_strict_protocol() {
         (TESTNET_PASSPHRASE, supported - 1, false),
         (TESTNET_PASSPHRASE, above, false),
     ] {
-        let (c, oracle) = confirmed_case("oracle-identity", MainnetConsumer::CliPay).await;
+        let (c, oracle) = confirmed_case("oracle-identity", CheckedConsumer::CliPay).await;
         oracle_identity(&c, OracleId::Network(passphrase, protocol)).await;
         let observed = observe(&c, "PENDING", "FAILED", Some(&oracle)).await;
         if valid {
@@ -3010,7 +3010,7 @@ async fn oracle_identity_uses_actual_chain_and_strict_protocol() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn substituted_oracle_host_never_certifies_failure() {
     for url in [
@@ -3019,7 +3019,7 @@ async fn substituted_oracle_host_never_certifies_failure() {
         "https://rpc.example.invalid:8443",
         "https://oracle.foreign.invalid",
     ] {
-        let (c, _) = confirmed_case("oracle-host", MainnetConsumer::CliPay).await;
+        let (c, _) = confirmed_case("oracle-host", CheckedConsumer::CliPay).await;
         let auth = resolve_tx_sign(c.request(None)).await.unwrap();
         let id = auth.id();
         let observed = observe_grant(
@@ -3035,7 +3035,7 @@ async fn substituted_oracle_host_never_certifies_failure() {
         assert_exposure_retained(&c, id);
     }
     // The primary client itself is outside the signed scope.
-    let (c, _) = confirmed_case("oracle-host-primary", MainnetConsumer::CliPay).await;
+    let (c, _) = confirmed_case("oracle-host-primary", CheckedConsumer::CliPay).await;
     observe(&c, "PENDING", "FAILED", Some(&c.client))
         .await
         .unconfirmed("is not at the authorization's signed oracle host", 0);
@@ -3044,7 +3044,7 @@ async fn substituted_oracle_host_never_certifies_failure() {
         1
     );
     // A spelling the enablement's normalization maps to the signed host works.
-    let (c, _) = confirmed_case("oracle-host-normalized", MainnetConsumer::CliPay).await;
+    let (c, _) = confirmed_case("oracle-host-normalized", CheckedConsumer::CliPay).await;
     let equivalent = client_at("https://ORACLE.Example.Invalid:443", &c._oracle);
     observe(&c, "PENDING", "FAILED", Some(&equivalent))
         .await
@@ -3066,7 +3066,7 @@ async fn substituted_oracle_host_never_certifies_failure() {
 
 /// The clock stands still, so the send deadline never ends a loopback read.
 #[tokio::test(start_paused = true)]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn oracle_negative_classification_uses_only_usable_oracle_evidence() {
     use stellar_agent_test_support::timing::{ClockHold, drive_call};
@@ -3121,7 +3121,7 @@ async fn oracle_negative_classification_uses_only_usable_oracle_evidence() {
             1,
         ),
     ] {
-        let c = case("oracle-classify", MainnetConsumer::CliPay).await;
+        let c = case("oracle-classify", CheckedConsumer::CliPay).await;
         oracle_transaction(
             &c,
             transaction.unwrap_or(OracleTx::Echo("FAILED", oracle_failure())),
@@ -3141,7 +3141,7 @@ async fn oracle_negative_classification_uses_only_usable_oracle_evidence() {
         assert_exposure_retained(&c, id);
     }
     // A primary SUCCESS stays the successful result and asks no oracle.
-    let (c, oracle) = confirmed_case("oracle-classify-success", MainnetConsumer::CliPay).await;
+    let (c, oracle) = confirmed_case("oracle-classify-success", CheckedConsumer::CliPay).await;
     let observed = drive_call(
         observe(&c, "PENDING", "SUCCESS", Some(&oracle)),
         |_| async {},
@@ -3150,7 +3150,7 @@ async fn oracle_negative_classification_uses_only_usable_oracle_evidence() {
     assert!(observed.result.is_ok(), "{:?}", observed.result);
     assert!(observed.oracle_methods.is_empty());
     // The oracle's own failure code wins over the primary's.
-    let (c, oracle) = confirmed_case("oracle-classify-code", MainnetConsumer::CliPay).await;
+    let (c, oracle) = confirmed_case("oracle-classify-code", CheckedConsumer::CliPay).await;
     drive_call(observe(&c, "PENDING", "FAILED", Some(&oracle)), |_| async {
     })
     .await
@@ -3170,7 +3170,7 @@ fn failed_naming(tx_hash: Option<String>) -> OracleTx {
 /// Submits a fresh grant whose oracle answers `answer` for the transaction
 /// whose local hash `answer_for` receives, after a primary `FAILED`.
 async fn oracle_record_case(answer_for: impl FnOnce(&str, &str) -> OracleTx) -> Observed {
-    let c = case("oracle-record", MainnetConsumer::CliPay).await;
+    let c = case("oracle-record", CheckedConsumer::CliPay).await;
     let envelope = signed(&c).await;
     let local = stellar_agent_test_support::signed_envelope::transaction_hash_hex(
         &envelope,
@@ -3189,7 +3189,7 @@ async fn oracle_record_case(answer_for: impl FnOnce(&str, &str) -> OracleTx) -> 
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn oracle_failure_without_a_hash_stays_unknown() {
     oracle_record_case(|_, _| failed_naming(None))
@@ -3198,7 +3198,7 @@ async fn oracle_failure_without_a_hash_stays_unknown() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn oracle_failure_with_a_malformed_hash_stays_unknown() {
     for spelled in ["zz".repeat(32), "ab".to_owned()] {
@@ -3209,7 +3209,7 @@ async fn oracle_failure_with_a_malformed_hash_stays_unknown() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn oracle_failure_for_another_transaction_stays_unknown() {
     // The same envelope hashed for Mainnet, then an unrelated transaction.
@@ -3222,7 +3222,7 @@ async fn oracle_failure_for_another_transaction_stays_unknown() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn oracle_failure_hash_compares_parsed_bytes() {
     let upper = |local: &str| local.to_ascii_uppercase();
@@ -3251,7 +3251,7 @@ async fn oracle_failure_hash_compares_parsed_bytes() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn oracle_failure_without_a_result_stays_unknown() {
     oracle_record_case(|_, _| OracleTx::Echo("FAILED", None))
@@ -3260,7 +3260,7 @@ async fn oracle_failure_without_a_result_stays_unknown() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn oracle_failure_with_an_undecodable_result_stays_unknown() {
     oracle_record_case(|_, _| OracleTx::Echo("FAILED", Some("AAAA".to_owned())))
@@ -3269,7 +3269,7 @@ async fn oracle_failure_with_an_undecodable_result_stays_unknown() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn oracle_failure_with_a_success_result_stays_unknown() {
     let success = result_b64(TransactionResultResult::TxSuccess(
@@ -3281,7 +3281,7 @@ async fn oracle_failure_with_a_success_result_stays_unknown() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn oracle_failure_with_an_inner_success_result_stays_unknown() {
     use stellar_xdr::{
@@ -3303,7 +3303,7 @@ async fn oracle_failure_with_an_inner_success_result_stays_unknown() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn protected_send_refusal_and_confirmed_failure_keep_exposure() {
     for (send, poll, reason) in [
@@ -3319,7 +3319,7 @@ async fn protected_send_refusal_and_confirmed_failure_keep_exposure() {
         ),
         ("PENDING", "FAILED", None),
     ] {
-        let (c, oracle) = confirmed_case("oracle-exposure", MainnetConsumer::CliPay).await;
+        let (c, oracle) = confirmed_case("oracle-exposure", CheckedConsumer::CliPay).await;
         let auth = resolve_tx_sign(c.request(None)).await.unwrap();
         let id = auth.id();
         let observed = observe_grant(&c, auth, send, poll, Some(&oracle)).await;
@@ -3345,7 +3345,7 @@ async fn protected_send_refusal_and_confirmed_failure_keep_exposure() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn oracle_deadline_and_outcome_keep_original_lease() {
     use std::sync::atomic::Ordering;
@@ -3355,7 +3355,7 @@ async fn oracle_deadline_and_outcome_keep_original_lease() {
             "stellar_pay_commit",
         )
         .unwrap();
-        crate::mainnet::resolve::accounting_tests::Evidence::counted_payment(
+        crate::checked::resolve::accounting_tests::Evidence::counted_payment(
             &c.context,
             &args,
             c.now + 120_000,
@@ -3474,7 +3474,7 @@ async fn oracle_deadline_and_outcome_keep_original_lease() {
     );
 
     // No oracle request starts at or after the deadline.
-    let (c, oracle) = confirmed_case("oracle-expired", MainnetConsumer::CliPay).await;
+    let (c, oracle) = confirmed_case("oracle-expired", CheckedConsumer::CliPay).await;
     let auth = resolve_tx_sign(c.request(None)).await.unwrap();
     let before = bodies(&c._oracle).await.len();
     let verifier = crate::endpoint_identity::SubmitOracle::bind(
@@ -3499,7 +3499,7 @@ async fn oracle_deadline_and_outcome_keep_original_lease() {
         (500, 0, 1, false),
         (0, 0, 0, false),
     ] {
-        let (c, oracle) = confirmed_case("oracle-boundary", MainnetConsumer::CliPay).await;
+        let (c, oracle) = confirmed_case("oracle-boundary", CheckedConsumer::CliPay).await;
         let auth = resolve_tx_sign(c.request(None)).await.unwrap();
         let id = auth.id();
         let mut future = Box::pin(crate::endpoint_identity::SUBMIT_ORACLE_TIMING.scope(
@@ -3541,7 +3541,7 @@ async fn oracle_deadline_and_outcome_keep_original_lease() {
 /// The oracle then holds its identity or its lookup, so only the deadline ends
 /// the wait, and the outcome reaches the recorder at that instant.
 #[tokio::test(start_paused = true)]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn the_send_deadline_ends_a_late_oracle_identity_and_lookup() {
     use stellar_agent_test_support::timing::{ClockHold, drive_call, wait_until, wake_at};
@@ -3559,7 +3559,7 @@ async fn the_send_deadline_ends_a_late_oracle_identity_and_lookup() {
             1,
         ),
     ] {
-        let c = case("oracle-deadline", MainnetConsumer::CliPay).await;
+        let c = case("oracle-deadline", CheckedConsumer::CliPay).await;
         let auth = resolve_tx_sign(c.request(None)).await.unwrap();
         let id = auth.id();
         let arrived = oracle_holds(&c, late).await;
@@ -3589,11 +3589,11 @@ async fn the_send_deadline_ends_a_late_oracle_identity_and_lookup() {
 
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn acceptance_hook_runs_the_production_oracle_verifier() {
     let deadline = || tokio::time::Instant::now() + Duration::from_secs(5);
-    let (c, oracle) = confirmed_case("oracle-hook", MainnetConsumer::CliPay).await;
+    let (c, oracle) = confirmed_case("oracle-hook", CheckedConsumer::CliPay).await;
     let requirements = c.context.profile().protection_requirements();
     let local = stellar_agent_test_support::signed_envelope::transaction_hash_hex(
         &signed(&c).await,
@@ -3608,7 +3608,7 @@ async fn acceptance_hook_runs_the_production_oracle_verifier() {
         stellar_agent_test_support::rpc_request_count(&c._oracle, "getTransaction").await,
         1
     );
-    let c = case("oracle-hook-mismatch", MainnetConsumer::CliPay).await;
+    let c = case("oracle-hook-mismatch", CheckedConsumer::CliPay).await;
     oracle_transaction(&c, failed_naming(Some("00".repeat(32)))).await;
     let error =
         confirm_oracle_failure_for_test(&c.checked_oracle(), requirements, local, deadline())
@@ -3616,7 +3616,7 @@ async fn acceptance_hook_runs_the_production_oracle_verifier() {
             .unwrap_err();
     assert!(error.contains("names another transaction"), "{error}");
     // The protected requirements reach the probe: an unsupported protocol refuses.
-    let (c, oracle) = confirmed_case("oracle-hook-protocol", MainnetConsumer::CliPay).await;
+    let (c, oracle) = confirmed_case("oracle-hook-protocol", CheckedConsumer::CliPay).await;
     let above = *crate::SUPPORTED_PROTOCOL_VERSIONS.end() + 1;
     oracle_identity(&c, OracleId::Network(TESTNET_PASSPHRASE, above)).await;
     let error = confirm_oracle_failure_for_test(&oracle, requirements, local, deadline())
@@ -3629,7 +3629,7 @@ async fn acceptance_hook_runs_the_production_oracle_verifier() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn oracle_submission_checks_do_not_change_read_capabilities() {
     use stellar_agent_core::profile::schema::{PrimaryProviderRecord, ProviderRecord};
@@ -3680,7 +3680,7 @@ async fn oracle_submission_checks_do_not_change_read_capabilities() {
         true,
     ))
     .build();
-    let scope = crate::mainnet::authorization::OracleScope::new(
+    let scope = crate::checked::authorization::OracleScope::new(
         profile.protection_requirements(),
         "oracle.example.invalid".to_owned(),
     );

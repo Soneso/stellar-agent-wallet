@@ -6,10 +6,6 @@ use std::{
     sync::Arc,
 };
 use stellar_agent_core::{
-    mainnet::{
-        enablement::{EnablementRecord, read_enablement_nonce, verify_enablement},
-        verified_policy::VerifiedPolicy,
-    },
     policy::{
         NoopPolicyEngine, PolicyEngine, PolicyError,
         v1::{
@@ -20,6 +16,10 @@ use stellar_agent_core::{
     profile::{
         name::{ProfileNameSource, derive_profile_name_from_owner_key},
         schema::{PolicyEngineKind, Profile, default_policy_dir},
+    },
+    protected::{
+        enablement::{EnablementRecord, read_enablement_nonce, verify_enablement},
+        verified_policy::VerifiedPolicy,
     },
 };
 
@@ -202,7 +202,7 @@ pub fn build_policy_engine(
         });
     }
     let enablement =
-        if profile.protection_requirements().is_protected() && verified.mainnet().is_some() {
+        if profile.protection_requirements().is_protected() && verified.protections().is_some() {
             selection
                 .map(|selection| {
                     verify_enablement(

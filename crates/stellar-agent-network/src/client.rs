@@ -1590,7 +1590,7 @@ mod tests {
     use super::*;
     #[test]
     fn protected_identity_verdict_binds_chain_protocol_and_digest() {
-        use stellar_agent_core::mainnet::fact::{FACT_LABEL_ENDPOINT, FactDigest};
+        use stellar_agent_core::protected::fact::{FACT_LABEL_ENDPOINT, FactDigest};
         let client = StellarRpcClient::new("https://rpc.example/path?SECRET_SENTINEL").unwrap();
         let other_client =
             StellarRpcClient::new("https://rpc.example/path?SECRET_SENTINEL").unwrap();

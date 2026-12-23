@@ -3,7 +3,7 @@
 use super::classic_rows::{
     self, commit_args, commit_prepared, prepare, rpc_requests, sent_envelopes,
 };
-use super::mainnet_presence::driver;
+use super::presence::driver;
 use crate::commands::claim::tests::CLAIM_RPC_BALANCE_HEX64 as BALANCE_ID;
 use std::rc::Rc;
 use stellar_agent_test_support::webauthn::{
@@ -13,8 +13,8 @@ use wiremock::MockServer;
 pub(super) const CLAIM_ADDRESS: &str = "BAAKXK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK6UVM";
 use crate::test_rpc::ClassicRpc;
 use serde_json::{Value, json};
-use stellar_agent_core::approval::mainnet_fixtures::{
-    ENDPOINT_HOST, MainnetConsentFixture, ORACLE_HOST,
+use stellar_agent_core::approval::protected_fixtures::{
+    ENDPOINT_HOST, ORACLE_HOST, ProtectedConsentFixture,
 };
 use stellar_agent_core::profile::caip2::Caip2;
 /// The seed of the enrolled agent signer.
@@ -189,7 +189,7 @@ const CLI_REPLAY: &[&str] = &[NETWORK, HEALTH, LEDGERS];
 const SIGN: &[&str] = &[HEALTH, LEDGERS, SOURCE, NETWORK, SOURCE];
 
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn checked_classic_rows() {
     use Verb::*;
@@ -337,10 +337,11 @@ async fn checked_classic_rows() {
             for case in [Success, Policy, Witness, Stop] {
                 let surface = if row.mcp { "mcp" } else { "cli" };
                 let name = format!("ck-{chain:?}-{:?}-{surface}-{case:?}", row.op).to_lowercase();
-                let fixture = MainnetConsentFixture::without_policy(previous.take(), &name, |p| {
-                    MainnetConsentFixture::set_chain(p, chain);
-                    p.mcp_signer_default.account = source.clone();
-                });
+                let fixture =
+                    ProtectedConsentFixture::without_policy(previous.take(), &name, |p| {
+                        ProtectedConsentFixture::set_chain(p, chain);
+                        p.mcp_signer_default.account = source.clone();
+                    });
                 totals[index] += Box::pin(checked_case(&shared, &fixture, row, case)).await;
                 stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(&name);
                 previous = Some(fixture);
@@ -363,7 +364,7 @@ struct ChainRows<'a> {
 }
 async fn checked_case(
     shared: &ChainRows<'_>,
-    fixture: &MainnetConsentFixture,
+    fixture: &ProtectedConsentFixture,
     row: Row<'_>,
     case: Outcome,
 ) -> usize {
@@ -506,7 +507,7 @@ async fn checked_case(
     .await;
     let routes = [(ENDPOINT_HOST, primary.uri()), (ORACLE_HOST, oracle.uri())];
     let routes = routes.each_ref().map(|(h, u)| (*h, u.as_str()));
-    let _route = super::mainnet_write::set_test_routes(&routes);
+    let _route = super::protected_write::set_test_routes(&routes);
     let _driver = driver::install(driver::credential(
         Rc::clone(shared.credential),
         FLAG_UP | FLAG_UV,
@@ -524,7 +525,7 @@ async fn checked_case(
     use stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread;
     let signs = sign_requests_on_this_thread();
     let mut commit = None;
-    super::mainnet_confirm::clear_shown_summaries();
+    super::protected_confirm::clear_shown_summaries();
     let warnings =
         (case == Stop).then(|| stellar_agent_test_support::WarningCapture::capture(None));
     use clap::Parser as _;
@@ -663,7 +664,7 @@ async fn checked_case(
     };
     let body = window();
     if !mcp {
-        let summaries = super::mainnet_confirm::shown_summaries();
+        let summaries = super::protected_confirm::shown_summaries();
         assert_eq!(summaries.len(), usize::from(approved), "{name} summaries");
         if approved {
             let terms = match op {

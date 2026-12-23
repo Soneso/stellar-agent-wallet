@@ -19,7 +19,7 @@
 use serde::{Deserialize, Serialize};
 use stellar_agent_core::amount::StellarAmount;
 use stellar_agent_core::approval::IntentAsset;
-use stellar_agent_network::mainnet::canonical::require_exact_claim_asset;
+use stellar_agent_network::checked::canonical::require_exact_claim_asset;
 use stellar_xdr::{ClaimableBalanceEntry, ClaimableBalanceEntryExt, Claimant};
 
 use crate::entry::TrustlineState;

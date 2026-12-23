@@ -167,7 +167,7 @@ impl Fixture {
 
     fn enable(&self) {
         put(
-            &stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+            &stellar_agent_core::profile::schema::protections_enablement_entry_ref(
                 &self.profile.policy_window_state_key_id,
             ),
             "test-nonce",
@@ -642,7 +642,7 @@ fn owner_reset_without_nonce_records_verified_signature() {
             let pin_ref = stellar_agent_core::profile::schema::policy_pin_entry_ref(
                 &f.profile.policy_window_state_key_id,
             );
-            let nonce_ref = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+            let nonce_ref = stellar_agent_core::profile::schema::protections_enablement_entry_ref(
                 &f.profile.policy_window_state_key_id,
             );
             let raw = |entry: &KeyringEntryRef| {

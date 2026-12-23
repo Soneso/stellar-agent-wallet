@@ -17,7 +17,7 @@ use stellar_agent_core::{
         McpToolRegistration,
         v1::{
             canonical::canonical_bytes,
-            mainnet_minimum::MAINNET_READ_ONLY_TOOLS,
+            protected_minimum::PROTECTED_READ_ONLY_TOOLS,
             signature::{digest, sign},
         },
     },
@@ -30,7 +30,7 @@ use stellar_agent_mcp::server::WalletServer;
 use stellar_agent_test_support::{CaptureWriter, StellarAgentHomeGuard, keyring_mock};
 
 #[test]
-fn mainnet_read_only_tools_match_registry_both_directions() {
+fn protected_read_only_tools_match_registry_both_directions() {
     use std::collections::BTreeSet;
     let mut registry: BTreeSet<&str> = inventory::iter::<McpToolRegistration>
         .into_iter()
@@ -38,7 +38,10 @@ fn mainnet_read_only_tools_match_registry_both_directions() {
         .map(|r| r.name)
         .collect();
     registry.insert("stellar_transaction_status");
-    assert_eq!(registry, MAINNET_READ_ONLY_TOOLS.iter().copied().collect());
+    assert_eq!(
+        registry,
+        PROTECTED_READ_ONLY_TOOLS.iter().copied().collect()
+    );
     assert!(!registry.contains("stellar_sep43_sign_message"));
     assert!(!registry.contains("stellar_sep53_sign_message"));
     assert!(!registry.contains("stellar_toolset_invoke"));
@@ -194,7 +197,7 @@ async fn selected_startup_verifies_the_installation_binding() {
         policy::BuildRegistryError,
         profile::{
             name::ProfileNameSource,
-            schema::{default_profile_dir, mainnet_enablement_entry_ref},
+            schema::{default_profile_dir, protections_enablement_entry_ref},
         },
     };
     use stellar_agent_mcp::transport::{build_selected_server, build_server};
@@ -229,7 +232,7 @@ async fn selected_startup_verifies_the_installation_binding() {
             .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
             .build();
         }
-        stellar_agent_core::approval::mainnet_fixtures::set_fixture_oracle(&mut profile);
+        stellar_agent_core::approval::protected_fixtures::set_fixture_oracle(&mut profile);
         stellar_agent_core::profile::loader::save_to_dir(
             "operator",
             &profile,
@@ -277,7 +280,7 @@ async fn selected_startup_verifies_the_installation_binding() {
         )
         .unwrap();
         drop(build_server(profile.clone(), BindingCheck::Enforce).unwrap());
-        let coordinate = mainnet_enablement_entry_ref(&profile.policy_window_state_key_id);
+        let coordinate = protections_enablement_entry_ref(&profile.policy_window_state_key_id);
         let entry = keyring_core::Entry::new(&coordinate.service, &coordinate.account).unwrap();
         entry.set_password(nonce).unwrap();
         let selected =

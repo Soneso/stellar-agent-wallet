@@ -203,7 +203,7 @@ pub use reader::{
 pub use rotation::{SidecarResignError, resign_chain_root_sidecars};
 pub use schema::{
     CrossCheckRecord, EVENT_KIND_VARIANT_COUNT, EntryTagsRekeyCause, EventKind, ExecutableRefPin,
-    ExecutableRefPinFirst8, KeyPurpose, MainnetPresenceAudit, PinsUpdateReason, PolicyDecision,
+    ExecutableRefPinFirst8, KeyPurpose, PinsUpdateReason, PolicyDecision, PresenceAudit,
     TipAnchorReason, ValueActionKind, ValueLegRecord, WasmHashPin, WasmHashPinParseError,
     executable_refs_or_empty,
 };

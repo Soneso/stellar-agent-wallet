@@ -55,8 +55,8 @@
 # five tests need no browser. The operator-enroll browser acceptance suite
 # (operator_enroll_browser_acceptance) has the same Chromium dependency for
 # its one browser-driven test only; its two negative-path tests drive the
-# real HTTP surface directly and need no browser. The mainnet consent browser
-# suite (mainnet_presence_browser_acceptance) has the same Chromium
+# real HTTP surface directly and need no browser. The presence browser
+# suite (presence_browser_acceptance) has the same Chromium
 # dependency. Both suites need no testnet or RPC. Their loopback cases serve
 # plain HTTP; their HTTPS cases serve a signed origin whose certificate a
 # test authority issues. Before each attempt the driver generates that
@@ -147,7 +147,7 @@ BROWSER_SUITE_TARGETS=(
   "smart_account_rules_webauthn_testnet_acceptance"
   "smart_account_ergonomics_testnet_acceptance"
   "operator_enroll_browser_acceptance"
-  "mainnet_presence_browser_acceptance"
+  "presence_browser_acceptance"
   "remote_approval_browser_testnet_acceptance"
   "rule_proposal_remote_browser_testnet_acceptance"
   "browser_origin_testnet_acceptance"
@@ -181,7 +181,7 @@ needs_server_child() {
 # STELLAR_AGENT_BROWSER_TRUST_DIR; nothing else in the environment changes.
 TRUSTED_BROWSER_SUITES=(
   "operator_enroll_browser_acceptance"
-  "mainnet_presence_browser_acceptance"
+  "presence_browser_acceptance"
 )
 # The DNS names of the leaf certificates: the signed host of the suites'
 # fixtures and a host of another RP. The suites map both to loopback.
@@ -362,7 +362,7 @@ suite_storage() {
     stellar-agent-smart-account-acceptance/smart_account_policy_observability_testnet_acceptance) echo fixture ;;
     stellar-agent-smart-account-acceptance/smart_account_ergonomics_testnet_acceptance) echo fixture ;;
     stellar-agent-approval-remote/operator_enroll_browser_acceptance) echo fixture ;;
-    stellar-agent-approval-remote/mainnet_presence_browser_acceptance) echo fixture ;;
+    stellar-agent-approval-remote/presence_browser_acceptance) echo fixture ;;
     stellar-agent-approval-remote/remote_approval_browser_testnet_acceptance) echo fixture ;;
     stellar-agent-approval-remote/rule_proposal_remote_browser_testnet_acceptance) echo fixture ;;
     *) echo "error: unclassified acceptance suite $1/$2" >&2; return 1 ;;
@@ -451,7 +451,7 @@ SUITES=(
   "stellar-agent-smart-account-acceptance testnet-integration smart_account_policy_observability_testnet_acceptance"
   "stellar-agent-smart-account-acceptance testnet-integration smart_account_ergonomics_testnet_acceptance"
   "stellar-agent-approval-remote operator-enroll-browser-acceptance operator_enroll_browser_acceptance"
-  "stellar-agent-approval-remote operator-enroll-browser-acceptance mainnet_presence_browser_acceptance"
+  "stellar-agent-approval-remote operator-enroll-browser-acceptance presence_browser_acceptance"
   "stellar-agent-approval-remote testnet-acceptance remote_approval_browser_testnet_acceptance"
   "stellar-agent-approval-remote testnet-acceptance rule_proposal_remote_browser_testnet_acceptance"
   "stellar-agent-cli testnet-acceptance provider_preflight_testnet_acceptance"

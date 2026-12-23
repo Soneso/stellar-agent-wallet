@@ -37,7 +37,7 @@ const SIGNER_CONSTRUCTORS: &[&str] = &[
     "submit_defi(",
     // Also matches `lazy_signer_from_keyring(`.
     "signer_from_keyring(",
-    "mainnet_signer(",
+    "protected_signer(",
     "resolve_signer(",
     "resolve_signer_for_role(",
     "resolve_rule_signer(",
@@ -113,7 +113,7 @@ const CHECKED_ENTRIES: &[(&str, &str, &str)] = &[
 /// Files that define the signer constructors or the shared mainnet pipeline;
 /// their callers hold the check.
 const DEFINITION_FILES: &[&str] = &[
-    "common/mainnet_write.rs",
+    "common/protected_write.rs",
     "commands/smart_account/common.rs",
     "common/signer_ceremony.rs",
 ];

@@ -78,7 +78,7 @@ use stellar_agent_core::approval::operator_credentials::OperatorApprovalCredenti
 use stellar_agent_core::approval::presence_policy::PolicyAdmission;
 use stellar_agent_core::approval::user_id::{ApproverIdentity, VerifiedPasskeyAssertion};
 use stellar_agent_core::approval::{
-    ApprovalKind, MainnetApprovalCredential, PendingApprovalView, approval_view_digest,
+    ApprovalKind, PendingApprovalView, PresenceApprovalCredential, approval_view_digest,
 };
 use stellar_agent_core::timefmt;
 
@@ -161,7 +161,7 @@ impl stellar_agent_approval_ui::presence::ConsentSessionGate for RemoteServeStat
 
     fn verified(
         &self,
-        presence: &stellar_agent_core::approval::VerifiedMainnetPresence,
+        presence: &stellar_agent_core::approval::VerifiedPresence,
     ) -> Result<(), stellar_agent_core::WalletError> {
         verified_under(self, presence, None)
     }
@@ -187,7 +187,7 @@ impl stellar_agent_approval_ui::presence::ConsentSessionGate for RemoteServeStat
 
     fn verified_admitted(
         &self,
-        presence: &stellar_agent_core::approval::VerifiedMainnetPresence,
+        presence: &stellar_agent_core::approval::VerifiedPresence,
         admission: &PolicyAdmission,
     ) -> Result<(), stellar_agent_core::WalletError> {
         verified_under(self, presence, Some(admission))
@@ -198,7 +198,7 @@ impl stellar_agent_approval_ui::presence::ConsentSessionGate for RemoteServeStat
 /// through `admission` when the request holds one.
 fn verified_under(
     state: &RemoteServeState,
-    presence: &stellar_agent_core::approval::VerifiedMainnetPresence,
+    presence: &stellar_agent_core::approval::VerifiedPresence,
     admission: Option<&PolicyAdmission>,
 ) -> Result<(), stellar_agent_core::WalletError> {
     use stellar_agent_core::{ApprovalFailure, WalletError};
@@ -225,7 +225,7 @@ fn verified_under(
 /// What the current owner-signed policy says about one credential.
 enum PolicyCredential {
     /// The policy lists the credential for this listener's origin.
-    Listed(MainnetApprovalCredential),
+    Listed(PresenceApprovalCredential),
     /// The policy does not list it, or cannot be loaded and verified.
     Unlisted,
     /// The policy-state lock stays held by a writer through the final retry.
@@ -302,13 +302,13 @@ fn signed_admission(state: &RemoteServeState) -> Result<Option<PolicyAdmission>,
 /// this listener's scope, profile, origin, relying party and certificate pin.
 fn listed_credential(
     state: &RemoteServeState,
-    current: &stellar_agent_core::approval::CurrentMainnetApprovalPolicy,
+    current: &stellar_agent_core::approval::CurrentPresencePolicy,
     id: &str,
-) -> Option<MainnetApprovalCredential> {
+) -> Option<PresenceApprovalCredential> {
     if !crate::current_listener_matches(state, current) {
         return None;
     }
-    let body = current.policy().mainnet()?;
+    let body = current.policy().protections()?;
     body.approval_credentials
         .iter()
         .find(|credential| credential.credential_id_b64url() == id)
@@ -327,7 +327,7 @@ fn listed_credential(
 async fn record_counter(
     state: &RemoteServeState,
     credential_id: &str,
-    policy_key: Option<MainnetApprovalCredential>,
+    policy_key: Option<PresenceApprovalCredential>,
     sign_count: u32,
 ) -> Result<(), Response> {
     let store =
@@ -3367,8 +3367,8 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn signed_live_scope_and_login_gate() {
-        use stellar_agent_core::approval::mainnet_fixtures::{
-            MainnetConsentFixture, SIGNED_ORIGIN, SIGNED_RP_ID,
+        use stellar_agent_core::approval::protected_fixtures::{
+            ProtectedConsentFixture, SIGNED_ORIGIN, SIGNED_RP_ID,
         };
         use stellar_agent_core::approval::{
             ApprovalContext, ListenerIdentity, RemoteApprovalAuthority,
@@ -3387,7 +3387,7 @@ mod tests {
                 let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
                 let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
                 let fx = fixture("signed-live");
-                let mut signed = MainnetConsentFixture::on_chain("signed-live", chain);
+                let mut signed = ProtectedConsentFixture::on_chain("signed-live", chain);
                 let mut profile = signed.profile().clone();
                 profile.remote_approval = Some(
                     serde_json::from_value(json!({
@@ -3421,7 +3421,7 @@ mod tests {
                 state.ctx = Arc::new(crate::RemoteContext {
                     context: ApprovalContext::from_profile(signed.name(), &profile),
                     store_path: signed.store_path(),
-                    mainnet_authority: Some(signed.authority()),
+                    presence_authority: Some(signed.authority()),
                     decision: None,
                 });
                 let router = signed_router();
@@ -3450,7 +3450,7 @@ mod tests {
                         state.ctx = Arc::new(crate::RemoteContext {
                             context: ApprovalContext::from_profile("foreign", &profile),
                             store_path: signed.store_path(),
-                            mainnet_authority: Some(signed.authority()),
+                            presence_authority: Some(signed.authority()),
                             decision: None,
                         })
                     }

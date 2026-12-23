@@ -157,13 +157,13 @@ use zeroize::Zeroizing;
 
 use crate::commands::pay::{PaymentFlags, payment_error, run_payment};
 use crate::common::business_entry::{entry_business_id, print_replay};
-use crate::common::mainnet_write::mainnet_write_build_refusal;
 use crate::common::network::{
     EndpointFlags, EndpointUrlFlag, TargetNetwork, network_context_for_command,
 };
 use crate::common::profile_access::{
     ProfileOrigin, injected_profile_load, load_profile_or_synthesize_testnet_with,
 };
+use crate::common::protected_write::mainnet_write_build_refusal;
 use crate::common::render::{print_error, render_json};
 use crate::common::{ResolvedProfileName, resolve_profile_name};
 
@@ -2911,7 +2911,7 @@ pub(crate) mod tests {
     /// The mainnet pipeline over the fixture's stored profile, ceremony and
     /// routed endpoints.
     #[cfg(feature = "mainnet-write")]
-    pub(crate) mod mainnet_full {
+    pub(crate) mod protected_full {
         use super::*;
         use std::{rc::Rc, sync::Arc};
 
@@ -2919,11 +2919,11 @@ pub(crate) mod tests {
         use stellar_agent_core::DEFAULT_CLASSIC_FEE_STROOPS;
         use stellar_agent_test_support::WarningCapture;
 
-        use crate::common::mainnet_write::submission_kinds_on_this_thread;
-        use crate::common::mainnet_write_fixture::{
-            AGENT_SEED, AGENT_VAR, DESTINATION, ISSUER, MainnetFixture, NEW_ACCOUNT, PinnedClock,
-            Spec, assert_no_invalidation, balance_floor, create_rule, install_ledger_double,
-            minimum_reserve, open_authorizations_of, refusal_warnings,
+        use crate::common::protected_write::submission_kinds_on_this_thread;
+        use crate::common::protected_write_fixture::{
+            AGENT_SEED, AGENT_VAR, DESTINATION, ISSUER, NEW_ACCOUNT, PinnedClock,
+            ProtectedWriteFixture, Spec, assert_no_invalidation, balance_floor, create_rule,
+            install_ledger_double, minimum_reserve, open_authorizations_of, refusal_warnings,
         };
         use crate::common::signer_ceremony::signer_resolutions_on_this_thread;
         use crate::test_rpc::{ClassicRpc, last_rendered};
@@ -2932,7 +2932,7 @@ pub(crate) mod tests {
         const BALANCE: i64 = 100_000_000_000;
         /// The protocol reserve of an account without subentries.
         const RESERVE: i64 = 10_000_000;
-        /// The starting balance of [`mainnet_args`]: 2 XLM.
+        /// The starting balance of [`protected_args`]: 2 XLM.
         const STARTING_BALANCE: i64 = 20_000_000;
 
         /// The fixture's default primary: an endpoint funding the agent, the
@@ -2946,7 +2946,7 @@ pub(crate) mod tests {
         /// A sponsored create of [`NEW_ACCOUNT`] with 2 XLM, sponsored by the
         /// agent, with no signer flag: a mainnet profile signs with the
         /// enrolled seed in the keyring.
-        pub(crate) fn mainnet_args(fixture: &MainnetFixture) -> CreateArgs {
+        pub(crate) fn protected_args(fixture: &ProtectedWriteFixture) -> CreateArgs {
             CreateArgs {
                 profile: Some(fixture.name.to_owned()),
                 new_account: Some(NEW_ACCOUNT.to_owned()),
@@ -2978,7 +2978,7 @@ pub(crate) mod tests {
             }
         }
 
-        pub(crate) async fn run(fixture: &MainnetFixture, args: &CreateArgs) -> Run {
+        pub(crate) async fn run(fixture: &ProtectedWriteFixture, args: &CreateArgs) -> Run {
             crate::common::render::take_rendered_for_test();
             let code = run_with_dependencies(args, fixture.loader(), fixture.initializer()).await;
             Run {
@@ -2989,12 +2989,12 @@ pub(crate) mod tests {
 
         /// Runs `args` on the fixture and returns the exit code alone, for a
         /// run whose output is not one JSON envelope.
-        pub(crate) async fn run_code(fixture: &MainnetFixture, args: &CreateArgs) -> i32 {
+        pub(crate) async fn run_code(fixture: &ProtectedWriteFixture, args: &CreateArgs) -> i32 {
             run_with_dependencies(args, fixture.loader(), fixture.initializer()).await
         }
 
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn cli_primary_success_keeps_receipt_unresolved() {
             use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
@@ -3018,7 +3018,7 @@ pub(crate) mod tests {
                 .rules(vec![create_rule("allow", "")])
                 .build()
                 .await;
-            let result = run(&fixture, &mainnet_args(&fixture)).await;
+            let result = run(&fixture, &protected_args(&fixture)).await;
             assert_eq!(result.code, 0, "{}", result.envelope);
             let tx_hash = result.envelope["data"]["tx_hash"]
                 .as_str()
@@ -3040,7 +3040,7 @@ pub(crate) mod tests {
         }
 
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn cli_unresolved_pair_refuses_before_signing() {
             let agent =
@@ -3066,7 +3066,7 @@ pub(crate) mod tests {
                 .await;
             let base_ms = now();
             let clock = PinnedClock::new(base_ms);
-            let first = run(&fixture, &mainnet_args(&fixture)).await;
+            let first = run(&fixture, &protected_args(&fixture)).await;
             assert_eq!(first.code, 0, "{}", first.envelope);
             let a_tx_hash = first.envelope["data"]["tx_hash"]
                 .as_str()
@@ -3076,7 +3076,7 @@ pub(crate) mod tests {
             clock.hand.set(base_ms + 5_000);
             let signers_before = signer_resolutions_on_this_thread();
 
-            let mut second = mainnet_args(&fixture);
+            let mut second = protected_args(&fixture);
             second.starting_balance = Some("3 XLM".to_owned());
             let refused = run(&fixture, &second).await;
             assert_eq!(refused.code, 1, "{}", refused.envelope);
@@ -3130,7 +3130,7 @@ pub(crate) mod tests {
                     .await;
                 fixture.present_in_browser(flags);
                 let before = signer_resolutions_on_this_thread();
-                let result = run(&fixture, &mainnet_args(&fixture)).await;
+                let result = run(&fixture, &protected_args(&fixture)).await;
                 if verdict == "require_approval" && flags == 1 {
                     assert_eq!(
                         result.code(),
@@ -3146,7 +3146,7 @@ pub(crate) mod tests {
                     assert_eq!(result.code, 0, "{}", result.envelope);
                     assert_eq!(fixture.sent_envelopes().await.len(), 1);
                     assert_eq!(signer_resolutions_on_this_thread(), before + 1);
-                    crate::common::mainnet_authority_tests::assert_authorized(
+                    crate::common::protected_authority_tests::assert_authorized(
                         &fixture,
                         verdict == "require_approval",
                         0,
@@ -3161,7 +3161,7 @@ pub(crate) mod tests {
         }
 
         async fn assert_refused_before_confirmation(
-            fixture: &MainnetFixture,
+            fixture: &ProtectedWriteFixture,
             run: &Run,
             code: &str,
         ) {
@@ -3204,7 +3204,7 @@ pub(crate) mod tests {
             .unwrap_or_else(|e| panic!("the test holds the keyed writer: {e}"));
             let resolutions = signer_resolutions_on_this_thread();
 
-            let run = run(&fixture, &mainnet_args(&fixture)).await;
+            let run = run(&fixture, &protected_args(&fixture)).await;
 
             assert_refused_before_confirmation(&fixture, &run, "audit.chain_key_unavailable").await;
             assert!(
@@ -3232,11 +3232,11 @@ pub(crate) mod tests {
         /// summary, runs no ceremony, leaves the waiting entry as it was,
         /// resolves no signer and sends nothing.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn the_create_preflight_refuses_a_writer_taken_after_the_lookup() {
             use stellar_agent_core::error::{ApprovalFailure, WalletError};
-            let late = crate::common::mainnet_write_fixture::LateWriter::default();
+            let late = crate::common::protected_write_fixture::LateWriter::default();
             let mut fixture = Spec::new("mainnet-create-late-writer")
                 .primary(late.on(
                     sponsor_ledger().entries_at_readiness_ledger(),
@@ -3246,9 +3246,9 @@ pub(crate) mod tests {
                 .build()
                 .await;
             fixture.cover_native_history();
-            let mut args = mainnet_args(&fixture);
+            let mut args = protected_args(&fixture);
             args.business_id = Some("late-writer".to_owned());
-            fixture.present_with(|_: &crate::common::mainnet_presence::driver::Ceremony| {
+            fixture.present_with(|_: &crate::common::presence::driver::Ceremony| {
                 Err(WalletError::Approval(ApprovalFailure::PresenceCanceled))
             });
             let first = run(&fixture, &args).await;
@@ -3314,7 +3314,7 @@ pub(crate) mod tests {
                 .build()
                 .await;
 
-            let _run = run(&fixture, &mainnet_args(&fixture)).await;
+            let _run = run(&fixture, &protected_args(&fixture)).await;
 
             let methods = fixture.primary_methods().await;
             assert_eq!(
@@ -3345,7 +3345,7 @@ pub(crate) mod tests {
                 .await;
             primary.close_ledgers_ago(120);
 
-            let run = run(&fixture, &mainnet_args(&fixture)).await;
+            let run = run(&fixture, &protected_args(&fixture)).await;
 
             assert_refused_before_confirmation(&fixture, &run, "network.endpoint_not_ready").await;
             assert_eq!(
@@ -3369,7 +3369,7 @@ pub(crate) mod tests {
                 std::env::var_os(AGENT_VAR).is_some(),
                 "the seed is exported"
             );
-            let mut args = mainnet_args(&fixture);
+            let mut args = protected_args(&fixture);
             args.secret_env = Some(AGENT_VAR.to_owned());
             let audit_rows = fixture.audit_row_count();
             let resolutions = signer_resolutions_on_this_thread();
@@ -3402,7 +3402,7 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn a_mainnet_create_without_a_signer_flag_signs_with_the_keyring() {
             let fixture = Spec::new("mainnet-create-keyring").build().await;
-            let args = mainnet_args(&fixture);
+            let args = protected_args(&fixture);
             assert!(args.secret_env.is_none() && !args.sign_with_ledger);
             fixture.remove_agent_seed_variable();
             assert!(std::env::var_os(AGENT_VAR).is_none());
@@ -3430,7 +3430,7 @@ pub(crate) mod tests {
         /// is sent once with the enrolled key's signature, and settles its
         /// authorization and its confirmation entry.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_time_bounds_sponsored_accounts_create() {
             for (name, fee, stroops) in [
@@ -3443,7 +3443,7 @@ pub(crate) mod tests {
                     }))
                     .build()
                     .await;
-                let mut args = mainnet_args(&fixture);
+                let mut args = protected_args(&fixture);
                 args.fee = fee.map(str::to_owned);
 
                 let built_at_ms = now();
@@ -3455,7 +3455,10 @@ pub(crate) mod tests {
                 let sent = fixture.sent_envelopes().await;
                 assert_eq!(sent.len(), 1);
                 fixture.assert_signed_by_agent(&sent[0]);
-                crate::common::mainnet_write_fixture::assert_deadline_bound(&sent[0], built_at_ms);
+                crate::common::protected_write_fixture::assert_deadline_bound(
+                    &sent[0],
+                    built_at_ms,
+                );
                 let stellar_xdr::TransactionEnvelope::Tx(envelope) =
                     crate::test_rpc::bounds::decode(&sent[0])
                 else {
@@ -3476,7 +3479,7 @@ pub(crate) mod tests {
                 );
                 assert!(fixture.open_authorizations(now()).is_empty());
                 assert_no_invalidation(&fixture, &capture);
-                crate::common::mainnet_authority_tests::assert_consumption_owed(&fixture);
+                crate::common::protected_authority_tests::assert_consumption_owed(&fixture);
             }
         }
 
@@ -3486,14 +3489,14 @@ pub(crate) mod tests {
         /// time and the Ledger signs it once; no refusal is logged and
         /// nothing is invalidated.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_time_bounds_sponsored_accounts_create_elapsed_rebuilds_after_consent() {
             let mut fixture = Spec::new("mainnet-create-elapsed").build().await;
             let clock = PinnedClock::new(now());
             fixture.present_past_the_deadline(Arc::clone(&clock.hand));
             let (_ledger, calls) = install_ledger_double(|| Ok(()), || Ok(()));
-            let mut args = mainnet_args(&fixture);
+            let mut args = protected_args(&fixture);
             args.sign_with_ledger = true;
             let resolutions = signer_resolutions_on_this_thread();
             let (capture, _guard) = WarningCapture::capture(None);
@@ -3506,7 +3509,10 @@ pub(crate) mod tests {
             assert!(refusal_warnings(&capture, "resolve_canonical_tx_sign").is_empty());
             let sent = fixture.sent_envelopes().await;
             assert_eq!(sent.len(), 1, "signed once");
-            crate::common::mainnet_write_fixture::assert_deadline_bound(&sent[0], confirmed_at_ms);
+            crate::common::protected_write_fixture::assert_deadline_bound(
+                &sent[0],
+                confirmed_at_ms,
+            );
             assert_no_invalidation(&fixture, &capture);
             assert!(calls.lock().unwrap().contains(&"sign_tx_payload"));
             assert_eq!(signer_resolutions_on_this_thread(), resolutions + 1);
@@ -3518,7 +3524,7 @@ pub(crate) mod tests {
         async fn a_noop_engine_refuses_before_the_keyring() {
             let fixture = Spec::new("mainnet-create-noop").noop_engine().build().await;
 
-            let run = run(&fixture, &mainnet_args(&fixture)).await;
+            let run = run(&fixture, &protected_args(&fixture)).await;
 
             assert_eq!(
                 run.code(),
@@ -3546,7 +3552,7 @@ pub(crate) mod tests {
                 .build()
                 .await;
 
-            let run = run(&fixture, &mainnet_args(&fixture)).await;
+            let run = run(&fixture, &protected_args(&fixture)).await;
 
             assert_refused_before_confirmation(&fixture, &run, "network.mainnet_write_forbidden")
                 .await;
@@ -3562,7 +3568,7 @@ pub(crate) mod tests {
             let fixture = Spec::new("mainnet-create-unpinned").build().await;
             fixture.unpin_signer();
 
-            let run = run(&fixture, &mainnet_args(&fixture)).await;
+            let run = run(&fixture, &protected_args(&fixture)).await;
 
             assert_refused_before_confirmation(&fixture, &run, "auth.enrolled_signer_unpinned")
                 .await;
@@ -3575,7 +3581,7 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn a_sponsor_other_than_the_enrolled_key_refuses() {
             let fixture = Spec::new("mainnet-create-other-sponsor").build().await;
-            let mut args = mainnet_args(&fixture);
+            let mut args = protected_args(&fixture);
             args.sponsor = Some(DESTINATION.to_owned());
 
             let run = run(&fixture, &args).await;
@@ -3601,8 +3607,8 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn signer_key_mismatch_names_sponsor() {
             let fixture = Spec::new("mainnet-create-signer-mismatch").build().await;
-            let _ledger = crate::common::mainnet_write_fixture::install_mismatched_ledger();
-            let mut args = mainnet_args(&fixture);
+            let _ledger = crate::common::protected_write_fixture::install_mismatched_ledger();
+            let mut args = protected_args(&fixture);
             args.sign_with_ledger = true;
 
             let run = run(&fixture, &args).await;
@@ -3629,10 +3635,10 @@ pub(crate) mod tests {
                 .noop_engine()
                 .build()
                 .await;
-            let mut generate = mainnet_args(&fixture);
+            let mut generate = protected_args(&fixture);
             generate.new_account = None;
             generate.generate = true;
-            let mut sponsor = mainnet_args(&fixture);
+            let mut sponsor = protected_args(&fixture);
             sponsor.sponsor = Some("not-an-account".to_owned());
             let balance = |amount: &str| {
                 try_parse_create(&[
@@ -3701,7 +3707,7 @@ pub(crate) mod tests {
                     .rules(vec![create_rule("allow", "")])
                     .build()
                     .await;
-                let args = mainnet_args(&fixture);
+                let args = protected_args(&fixture);
 
                 let run = run(&fixture, &args).await;
 
@@ -3740,7 +3746,7 @@ pub(crate) mod tests {
                 },
                 || Ok(()),
             );
-            let mut args = mainnet_args(&fixture);
+            let mut args = protected_args(&fixture);
             args.sign_with_ledger = true;
 
             let run = run(&fixture, &args).await;
@@ -3751,7 +3757,7 @@ pub(crate) mod tests {
             assert!(open[0][0].claimed_at_ms.is_some());
             assert_eq!(
                 open[0][0].consumer,
-                stellar_agent_network::mainnet::MainnetConsumer::CliCreateAccount
+                stellar_agent_network::checked::CheckedConsumer::CliCreateAccount
             );
             assert_eq!(*calls.lock().unwrap(), ["construct", "sign_tx_payload"]);
         }
@@ -3772,7 +3778,7 @@ pub(crate) mod tests {
                 .build()
                 .await;
 
-            let run = run(&fixture, &mainnet_args(&fixture)).await;
+            let run = run(&fixture, &protected_args(&fixture)).await;
 
             assert_refused_before_confirmation(
                 &fixture,
@@ -3786,7 +3792,7 @@ pub(crate) mod tests {
         /// the starting balance and the fee take the observed balance below a
         /// floor at that balance.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn the_floor_reads_the_observed_account_on_mainnet() {
             let agent =
@@ -3804,7 +3810,7 @@ pub(crate) mod tests {
                 .await;
             fixture.cover_native_history();
 
-            let run = run(&fixture, &mainnet_args(&fixture)).await;
+            let run = run(&fixture, &protected_args(&fixture)).await;
 
             assert_refused_before_confirmation(&fixture, &run, "account.floor_refused").await;
         }
@@ -3826,7 +3832,7 @@ pub(crate) mod tests {
                 stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread();
             crate::common::render::take_rendered_for_test();
             let code = run_with_dependencies(
-                &mainnet_args(&fixture),
+                &protected_args(&fixture),
                 fixture.loader(),
                 fixture.initializer(),
             )
@@ -3867,7 +3873,7 @@ pub(crate) mod tests {
                 )])
                 .build()
                 .await;
-            let mut args = mainnet_args(&fixture);
+            let mut args = protected_args(&fixture);
             args.secret_env = Some(AGENT_VAR.to_owned());
 
             let run = run(&fixture, &args).await;
@@ -3904,7 +3910,7 @@ pub(crate) mod tests {
                 .build()
                 .await;
 
-            let run = run(&fixture, &mainnet_args(&fixture)).await;
+            let run = run(&fixture, &protected_args(&fixture)).await;
 
             assert_eq!(run.code, 1, "{}", run.envelope);
             assert_eq!(run.code(), "ledger.op_failed", "{}", run.envelope);
@@ -3948,7 +3954,7 @@ pub(crate) mod tests {
                 )
                 .build()
                 .await;
-            let args = mainnet_args(&fixture);
+            let args = protected_args(&fixture);
 
             version.store(31, Ordering::Relaxed);
             let before = fixture.primary.received_requests().await.unwrap().len();
@@ -4009,7 +4015,7 @@ pub(crate) mod tests {
         );
     }
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn early_observation_precedes_window_gate() {
         use crate::commands::submission_record::intent_gate_fixture::{IntentGateState, home};
@@ -4278,12 +4284,12 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn protected_accounts_create_rejects_unsupported_endpoint_protocol() {
-        use stellar_agent_core::approval::mainnet_fixtures::{
-            ENDPOINT_HOST, MainnetConsentFixture, ORACLE_HOST,
+        use stellar_agent_core::approval::protected_fixtures::{
+            ENDPOINT_HOST, ORACLE_HOST, ProtectedConsentFixture,
         };
         use stellar_agent_core::profile::caip2::Caip2;
         let name = "create-probe";
-        let fixture = MainnetConsentFixture::on_chain(name, Caip2::Testnet);
+        let fixture = ProtectedConsentFixture::on_chain(name, Caip2::Testnet);
         fixture.write_signed(&fixture.policy_body(
             2,
             &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
@@ -4304,7 +4310,7 @@ pub(crate) mod tests {
                 .mount(&rpc)
                 .await;
             let uri = rpc.uri();
-            let _routes = crate::common::mainnet_write::set_test_routes(&[
+            let _routes = crate::common::protected_write::set_test_routes(&[
                 (ENDPOINT_HOST, &uri),
                 (ORACLE_HOST, &uri),
             ]);
@@ -4373,7 +4379,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn classic_floor_refusals_preserve_effect_boundary() {
         use crate::test_rpc::EnvSigner;

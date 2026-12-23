@@ -544,8 +544,8 @@ impl WalletServer {
     pub(super) async fn x402_sign_in<C: CheckedChain>(
         &self,
         home_domain: &str,
-        inputs: stellar_agent_x402_identity::MainnetIdentityInputs<'_, C>,
-    ) -> Result<stellar_agent_x402_identity::MainnetCounterpartySession<C>, CallToolResult> {
+        inputs: stellar_agent_x402_identity::CheckedIdentityInputs<'_, C>,
+    ) -> Result<stellar_agent_x402_identity::CheckedCounterpartySession<C>, CallToolResult> {
         #[cfg(any(test, feature = "test-helpers"))]
         let verified = if let Some(transport) = &self.x402_identity_transport_override {
             stellar_agent_x402_identity::resolve_and_verify_counterparty_authorized_at(
@@ -600,19 +600,19 @@ pub(super) fn authenticated_payment_error<C: CheckedChain>(
     transmitted: Option<&SignedRequest>,
 ) -> CallToolResult {
     use crate::tools::x402_create_payment::protected_x402_error;
-    use stellar_agent_network::mainnet::MainnetAuthorizationError;
+    use stellar_agent_network::checked::CheckedAuthorizationError;
     use stellar_agent_x402::X402Error;
     match error {
         X402Error::MuxedContractProtocolUnsupported { .. } => {
             payment_error_result(error.wire_code(), error.to_string(), transmitted)
         }
-        X402Error::MainnetAuthorization(
-            MainnetAuthorizationError::PolicyDenied(_) | MainnetAuthorizationError::TotalEpoch(_),
+        X402Error::CheckedAuthorization(
+            CheckedAuthorizationError::PolicyDenied(_) | CheckedAuthorizationError::TotalEpoch(_),
         )
         | X402Error::Readiness(_)
         | X402Error::Deadline
         | X402Error::Margin => protected_x402_error::<C>(error, withheld, transmitted),
-        X402Error::MainnetAuthorization(_) | X402Error::MainnetAuthorizationRefused => {
+        X402Error::CheckedAuthorization(_) | X402Error::MainnetAuthorizationRefused => {
             payment_authorization_refusal::<C>(transmitted)
         }
         X402Error::EndpointIdentity(refusal) | X402Error::CrossCheck(refusal) => {
@@ -1353,7 +1353,7 @@ mod tests {
 
     /// Preconditions whose labels must never reach an agent-facing text.
     fn precondition_labels() -> Vec<&'static str> {
-        use stellar_agent_network::mainnet::MainnetPrecondition as P;
+        use stellar_agent_network::checked::CheckedPrecondition as P;
         [
             P::MessageUseMismatch,
             P::MessageClientAccount,
@@ -1408,14 +1408,14 @@ mod tests {
     /// code.
     #[test]
     fn library_errors_map_to_the_payment_codes() {
-        use stellar_agent_network::mainnet::{
-            MainnetAuthorizationError as A, MainnetPrecondition as P,
+        use stellar_agent_network::checked::{
+            CheckedAuthorizationError as A, CheckedPrecondition as P,
         };
         use stellar_agent_x402::X402Error;
         const PAYMENT: &str = "authorization for this payment was refused; the payment payload was \
              withheld";
         for error in [
-            X402Error::MainnetAuthorization(A::Refused(P::ApprovalNonceReused)),
+            X402Error::CheckedAuthorization(A::Refused(P::ApprovalNonceReused)),
             X402Error::MainnetAuthorizationRefused,
         ] {
             for (result, chain) in [
@@ -1442,7 +1442,7 @@ mod tests {
             }
         }
         let denied = authenticated_payment_error::<Mainnet>(
-            &X402Error::MainnetAuthorization(A::PolicyDenied(Box::new(DenyReason::NoMatchingRule))),
+            &X402Error::CheckedAuthorization(A::PolicyDenied(Box::new(DenyReason::NoMatchingRule))),
             "before signed transmission",
             None,
         );
@@ -1467,7 +1467,7 @@ mod tests {
     /// own code on the authenticated payment tool.
     #[test]
     fn a_ledger_epoch_refusal_keeps_its_payment_code() {
-        use stellar_agent_network::mainnet::{MainnetAuthorizationError, TotalEpochRefusal};
+        use stellar_agent_network::checked::{CheckedAuthorizationError, TotalEpochRefusal};
         use stellar_agent_x402::X402Error;
         for (refusal, code) in [
             (
@@ -1480,7 +1480,7 @@ mod tests {
             (TotalEpochRefusal::Retired, "policy.total_epoch_retired"),
         ] {
             let result = authenticated_payment_error::<Mainnet>(
-                &X402Error::MainnetAuthorization(MainnetAuthorizationError::TotalEpoch(refusal)),
+                &X402Error::CheckedAuthorization(CheckedAuthorizationError::TotalEpoch(refusal)),
                 "after intent authorization",
                 None,
             );
@@ -1496,19 +1496,19 @@ mod tests {
     /// expiration ledger, under unchanged codes; before it they do not.
     #[test]
     fn post_gate_payment_errors_name_the_transmitted_authorization() {
-        use stellar_agent_network::mainnet::{
-            MainnetAuthorizationError as A, MainnetPrecondition as P,
+        use stellar_agent_network::checked::{
+            CheckedAuthorizationError as A, CheckedPrecondition as P,
         };
         use stellar_agent_x402::X402Error;
         const SENTENCE: &str = "; the signed authorization may have reached the configured RPC \
                                 and is valid through ledger 1060";
         let errors = [
             (
-                X402Error::MainnetAuthorization(A::Refused(P::NotOpen)),
+                X402Error::CheckedAuthorization(A::Refused(P::NotOpen)),
                 "network.mainnet_authorization_refused",
             ),
             (
-                X402Error::MainnetAuthorization(A::PolicyDenied(Box::new(
+                X402Error::CheckedAuthorization(A::PolicyDenied(Box::new(
                     DenyReason::NoMatchingRule,
                 ))),
                 "policy.deny.no_matching_rule",
@@ -1582,7 +1582,7 @@ mod tests {
         use crate::tools::x402_create_payment::{
             ReleaseFailure, X402Failure, release_decision, x402_withheld_stage,
         };
-        use stellar_agent_network::mainnet::resolve::InvalidationStage;
+        use stellar_agent_network::checked::resolve::InvalidationStage;
         let simulate = stellar_agent_x402::X402Error::RpcSimulateFailed {
             detail: "re-simulate returned error".to_owned(),
         };

@@ -14,12 +14,12 @@ use stellar_agent_core::approval::{
     intent::ClassicIntent, witness::verify_durable_intent_approval,
 };
 use stellar_agent_core::error::WalletError;
-use stellar_agent_core::mainnet::{
-    decision::{AuthorityScope, MainnetDecision},
-    verified_policy::VerifiedPolicy,
-};
 use stellar_agent_core::policy::{Decision, DenyReason};
 use stellar_agent_core::profile::caip2::Caip2;
+use stellar_agent_core::protected::{
+    decision::{AuthorityScope, ProtectedDecision},
+    verified_policy::VerifiedPolicy,
+};
 
 fn facts(fx: &Fx) -> ApprovalFacts {
     ApprovalStatus::new(&fx.store, fx.fixture.profile())
@@ -64,7 +64,7 @@ fn refusal(result: Result<ApprovalWitness, WalletError>, code: &str, message: &s
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn durable_witness_requires_the_admitted_operation() {
     for kind in [
@@ -78,7 +78,7 @@ fn durable_witness_requires_the_admitted_operation() {
                 Fx::x402(300_000)
             } else {
                 let fixture =
-                    stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::new(
+                    stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::new(
                         "durable-binding",
                     );
                 let entry = fixture.entry(kind, 300_000);
@@ -208,7 +208,7 @@ fn durable_witness_requires_the_admitted_operation() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn durable_operation_binding_preserves_policy_precedence() {
     let mut fx = Fx::new(300_000);
@@ -260,7 +260,7 @@ fn invalid_presence(facts: &ApprovalFacts) -> ApprovalFacts {
             SubjectKind::IntentDigest => stellar_agent_core::approval::compute_attestation_v6,
         };
         payload.attestation = seal(
-            &stellar_agent_core::approval::mainnet_fixtures::ATTESTATION_KEY,
+            &stellar_agent_core::approval::protected_fixtures::ATTESTATION_KEY,
             &stellar_agent_core::approval::AttestationBinding::new(
                 facts.profile(),
                 facts.chain().caip2_str(),
@@ -369,7 +369,7 @@ fn intent_proof_precedence(operation: Option<&[u8; 16]>, presence: bool) {
 macro_rules! durable_proof_order_test {
     ($name:ident, $verify:ident, $operation:expr, $presence:expr) => {
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn $name() {
             $verify($operation, $presence);
@@ -428,7 +428,7 @@ durable_proof_order_test!(
 );
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn durable_intent_proof_and_policy_precede_operation_binding() {
     let fx = IntentFx::new(300_000);
@@ -496,7 +496,7 @@ fn durable_intent_proof_and_policy_precede_operation_binding() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn locked_record_preserves_binding_and_refusal_order() {
     for consumed in [false, true] {
@@ -520,7 +520,7 @@ fn locked_record_preserves_binding_and_refusal_order() {
             assert!(matches!(
                 fx.store.mint_authorization(fx.fixture.profile(), &request),
                 Err(WindowStoreError::AuthorizationRefused {
-                    precondition: MainnetPrecondition::ApprovalNonceReused
+                    precondition: CheckedPrecondition::ApprovalNonceReused
                 })
             ));
         }
@@ -530,7 +530,7 @@ fn locked_record_preserves_binding_and_refusal_order() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn durable_facts_match_the_record_and_read_without_writing() {
     let mut fx = Fx::new(300_000);
@@ -659,7 +659,7 @@ fn durable_facts_match_the_record_and_read_without_writing() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn durable_witness_state_matrix() {
     let mut fx = Fx::new(300_000);
@@ -731,7 +731,7 @@ fn durable_witness_state_matrix() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn durable_scope_and_policy_are_current() {
     let mut fx = Fx::new(300_000);
@@ -873,7 +873,7 @@ fn durable_scope_and_policy_are_current() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn presented_attestation_must_match_the_record() {
     let mut fx = Fx::new(300_000);
@@ -906,7 +906,7 @@ fn presented_attestation_must_match_the_record() {
         .clone()
         .unwrap();
     let foreign = stellar_agent_core::approval::compute_attestation_v5(
-        &stellar_agent_core::approval::mainnet_fixtures::ATTESTATION_KEY,
+        &stellar_agent_core::approval::protected_fixtures::ATTESTATION_KEY,
         &fx.fixture.binding(),
         &fx.facts.nonce,
         &fx.facts.subject,
@@ -959,7 +959,7 @@ fn presented_attestation_must_match_the_record() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn durable_envelope_bounds_refuse_alone() {
     for ttl in [300_000, 86_400_000] {
@@ -1013,7 +1013,7 @@ fn durable_envelope_bounds_refuse_alone() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn missing_intent_challenge_refuses_before_retention() {
     let mut fx = Fx::new(300_000);
@@ -1021,7 +1021,7 @@ fn missing_intent_challenge_refuses_before_retention() {
     // This negative combination cannot come from the producer. A valid V6 HMAC
     // isolates the missing witness field from the later payload authentication.
     fx.payload.attestation = stellar_agent_core::approval::compute_attestation_v6(
-        &stellar_agent_core::approval::mainnet_fixtures::ATTESTATION_KEY,
+        &stellar_agent_core::approval::protected_fixtures::ATTESTATION_KEY,
         &fx.fixture.binding(),
         &fx.facts.nonce,
         &fx.facts.subject,
@@ -1053,7 +1053,7 @@ fn missing_intent_challenge_refuses_before_retention() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn durable_x402_envelope_record_verifies() {
     let mut fx = Fx::x402(300_000);
@@ -1079,7 +1079,7 @@ fn durable_x402_envelope_record_verifies() {
 
 pub(crate) struct IntentFx {
     operation: OperationId,
-    pub(crate) fixture: stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture,
+    pub(crate) fixture: stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture,
     intent: ClassicIntent,
     pub(crate) facts: ApprovalFacts,
     pub(crate) policy: VerifiedPolicy,
@@ -1133,9 +1133,10 @@ impl IntentFx {
         use super::super::operations::{
             BusinessId, IntentSlot, OpenOutcome, OpenRequest, OperationKind, OperationTool,
         };
-        let fixture = stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::new(
-            "durable-intent",
-        );
+        let fixture =
+            stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::new(
+                "durable-intent",
+            );
         let unpublished = ConsentEvidenceDisableGuard::new(fixture.name(), kind);
         let policy = fixture.current_policy();
         let (mut entry, intent) = if kind == ApprovedKind::Payment {
@@ -1153,7 +1154,7 @@ impl IntentFx {
                     claimant: source.clone(),
                 },
                 ApprovedKind::Trustline => IntentPayload::Trustline {
-                    issuer: stellar_agent_core::approval::mainnet_fixtures::TRUSTLINE_ISSUER
+                    issuer: stellar_agent_core::approval::protected_fixtures::TRUSTLINE_ISSUER
                         .to_owned(),
                     code: "USD".to_owned(),
                     limit_stroops: 10,
@@ -1282,8 +1283,8 @@ impl IntentFx {
         )
     }
 
-    pub(crate) fn decision(&self, decision: Decision, ttl: u64, at: u64) -> MainnetDecision {
-        MainnetDecision::for_test(
+    pub(crate) fn decision(&self, decision: Decision, ttl: u64, at: u64) -> ProtectedDecision {
+        ProtectedDecision::for_test(
             decision,
             None,
             self.policy.digest(),
@@ -1304,7 +1305,7 @@ impl IntentFx {
     pub(crate) fn verify(
         &self,
         facts: &ApprovalFacts,
-        decision: &MainnetDecision,
+        decision: &ProtectedDecision,
         at: u64,
     ) -> Result<ApprovalWitness, WalletError> {
         verify_durable_intent_approval(
@@ -1322,7 +1323,7 @@ impl IntentFx {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn durable_intent_clocks_and_signed_digest_survive_retry() {
     use sha2::Digest as _;
@@ -1387,10 +1388,10 @@ fn durable_intent_clocks_and_signed_digest_survive_retry() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn durable_intent_allow_preserves_approval_and_producer_contract() {
-    use crate::mainnet::authority::MainnetAuthority;
+    use crate::checked::authority::ProtectedAuthority;
     let fx = IntentFx::new(300_000);
     let allow = fx.decision(Decision::Allow, 1_000, fx.at() + 2_000);
     let result = fx.verify(&fx.facts, &allow, fx.at() + 2_000);
@@ -1399,15 +1400,15 @@ fn durable_intent_allow_preserves_approval_and_producer_contract() {
     assert_eq!(witness.execution_expires_at_ms(), fx.at() + 300_000);
     assert!(
         matches!(
-            MainnetAuthority::from_decision(&allow, Some(&witness)).unwrap(),
-            MainnetAuthority::Approval(_)
+            ProtectedAuthority::from_decision(&allow, Some(&witness)).unwrap(),
+            ProtectedAuthority::Approval(_)
         ),
         "supplied proof keeps Approval authority"
     );
     for decision in [
         fx.fixture.decision(301_000),
         fx.decision(Decision::Deny(DenyReason::NoMatchingRule), 300_000, fx.at()),
-        MainnetDecision::for_test(
+        ProtectedDecision::for_test(
             Decision::Allow,
             None,
             fx.policy.digest(),
@@ -1448,7 +1449,7 @@ fn durable_intent_allow_preserves_approval_and_producer_contract() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn durable_subject_dispatch_and_receipt_challenge() {
     let fx = IntentFx::new(300_000);
@@ -1529,7 +1530,7 @@ fn durable_subject_dispatch_and_receipt_challenge() {
         payload.receipt = serde_json::from_value(json).unwrap();
         consent.receipt_sha256 = payload.receipt.digest().unwrap();
         payload.attestation = stellar_agent_core::approval::compute_attestation_v6(
-            &stellar_agent_core::approval::mainnet_fixtures::ATTESTATION_KEY,
+            &stellar_agent_core::approval::protected_fixtures::ATTESTATION_KEY,
             &fx.fixture.binding(),
             &record.nonce,
             &record.subject,
@@ -1592,7 +1593,7 @@ fn assert_independent_challenge(fx: &IntentFx) {
 // Independent fixture preimages for receipts without a certificate pin.
 fn independent_challenge(facts: &ApprovalFacts, policy: &VerifiedPolicy) -> [u8; 32] {
     use sha2::Digest as _;
-    use stellar_agent_core::approval::presence::MAINNET_APPROVAL_RP_ID;
+    use stellar_agent_core::approval::presence::PRESENCE_RP_ID;
     let record = facts.record();
     let payload = record.consent.as_ref().unwrap().payload.as_ref().unwrap();
     let receipt = &payload.receipt;
@@ -1633,7 +1634,7 @@ fn independent_challenge(facts: &ApprovalFacts, policy: &VerifiedPolicy) -> [u8;
         preimage.push(1);
         preimage.extend(record.subject);
     }
-    lp(&mut preimage, MAINNET_APPROVAL_RP_ID.as_bytes());
+    lp(&mut preimage, PRESENCE_RP_ID.as_bytes());
     lp(&mut preimage, receipt.expected_origin().as_bytes());
     if intent {
         preimage.push(0);
@@ -1650,7 +1651,7 @@ fn scope_proof(
     chain: Caip2,
 ) -> (ApprovalFacts, [u8; 32]) {
     use stellar_agent_core::approval::{
-        mainnet_fixtures::ATTESTATION_KEY, presence::MAINNET_APPROVAL_RP_ID,
+        presence::PRESENCE_RP_ID, protected_fixtures::ATTESTATION_KEY,
     };
     use stellar_agent_test_support::webauthn::{FLAG_UP, FLAG_UV, fixture_authenticator};
     // The producer refuses foreign scope. Sign both proofs independently so
@@ -1663,7 +1664,7 @@ fn scope_proof(
     let assertion = fixture_authenticator().assert(
         challenge,
         payload.receipt.expected_origin(),
-        MAINNET_APPROVAL_RP_ID,
+        PRESENCE_RP_ID,
         FLAG_UP | FLAG_UV,
         1,
     );
@@ -1699,7 +1700,7 @@ fn scope_proof(
 /// consent, the durable verifier and the mint check refuse the record as
 /// revoked, and a lookup does not keep its operation waiting.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn a_revocation_after_the_waiting_expiry_stops_a_late_consent() {
     use super::super::operations::{BusinessId, LookupOutcome, OperationRecorder, OperationState};
@@ -1781,7 +1782,7 @@ fn a_revocation_after_the_waiting_expiry_stops_a_late_consent() {
         matches!(
             checked,
             Err(WindowStoreError::AuthorizationRefused {
-                precondition: MainnetPrecondition::ApprovalRevoked
+                precondition: CheckedPrecondition::ApprovalRevoked
             })
         ),
         "{checked:?}"
@@ -1799,7 +1800,7 @@ fn a_revocation_after_the_waiting_expiry_stops_a_late_consent() {
 /// repeated commit of the same receipt with `approval.revoked` and keeps its
 /// file unchanged.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn a_revoked_record_refuses_a_repeat_of_its_consent() {
     let (fx, mut parts) = IntentFx::unconsented(300_000);
@@ -1843,7 +1844,7 @@ fn a_revoked_record_refuses_a_repeat_of_its_consent() {
 /// Under the current policy the intent, bound to the earlier digest, no
 /// longer matches the policy the decision names.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn durable_intent_consent_refuses_after_a_resign() {
     let fx = IntentFx::new(300_000);

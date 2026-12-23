@@ -112,7 +112,7 @@ use crate::file_lock::HeldFileLock;
 use super::assertion_input::{AssertionInput, validate_signature_compact};
 use super::attestation::AttestedApprover;
 use super::error::ApprovalError;
-use super::presence::MainnetPresenceReceipt;
+use super::presence::PresenceReceipt;
 use super::registration_input::{
     CREDENTIAL_ID_MAX_BYTES, CREDENTIAL_ID_MIN_BYTES, RegistrationInput,
     validate_registration_input_invariants,
@@ -171,13 +171,13 @@ pub fn x402_transfer_terms(
 /// Lifetime of the authority an `Allow` decision grants on mainnet, in
 /// seconds: the window of an interactive confirmation and the governing
 /// lifetime of a policy authority.
-pub const MAINNET_POLICY_AUTHORITY_TTL_SECONDS: u64 = 600;
+pub const PROTECTED_POLICY_AUTHORITY_TTL_SECONDS: u64 = 600;
 
 /// Returns the approval lifetime permitted by the evaluated decision.
 #[must_use]
 pub fn governing_ttl_ms(evaluation: &crate::policy::Evaluation) -> u64 {
     match &evaluation.decision {
-        crate::policy::Decision::Allow => MAINNET_POLICY_AUTHORITY_TTL_SECONDS * 1000,
+        crate::policy::Decision::Allow => PROTECTED_POLICY_AUTHORITY_TTL_SECONDS * 1000,
         crate::policy::Decision::RequireApproval(requirement) => {
             u64::from(requirement.ttl_seconds) * 1000
         }
@@ -1613,7 +1613,7 @@ struct PendingApprovalOnDisk {
     // The presence receipt a version 5 or 6 attestation binds; present only
     // with a mainnet passkey approver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    mainnet_presence: Option<MainnetPresenceReceipt>,
+    mainnet_presence: Option<PresenceReceipt>,
     // The strict sink handoff; present only beside a protected consent receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     consent_publication: Option<super::publication::ConsentPublicationV1>,
@@ -2010,9 +2010,9 @@ pub struct PendingApproval {
     /// Constructors initialize this to
     /// [`super::attestation::PENDING_ATTESTATION_VERSION`] (version 4), which
     /// standard consent records. Protected consent records version 5
-    /// ([`super::attestation::MAINNET_ATTESTATION_VERSION`]) for envelope-text
+    /// ([`super::attestation::PROTECTED_ATTESTATION_VERSION`]) for envelope-text
     /// entries or version 6
-    /// ([`super::attestation::MAINNET_INTENT_ATTESTATION_VERSION`]) for
+    /// ([`super::attestation::PROTECTED_INTENT_ATTESTATION_VERSION`]) for
     /// intent-digest entries. A record written without the field reads as
     /// [`super::attestation::ATTESTATION_VERSION_V2`]; [`Self::attestation_scope`]
     /// admits only versions 4, 5, and 6 when they match the entry's subject kind,
@@ -2036,7 +2036,7 @@ pub struct PendingApproval {
     /// envelope-text record, version 6 on an intent-digest record. Distinct from
     /// [`Self::passkey_assertion`], which belongs to `SignWithPasskey`. A
     /// consumed tombstone retains it with the blob it is bound into.
-    pub mainnet_presence: Option<MainnetPresenceReceipt>,
+    pub mainnet_presence: Option<PresenceReceipt>,
 
     /// The sink handoff of a strict protected consent, stored in the same
     /// replacement as the blob and receipt it binds.
@@ -2461,8 +2461,8 @@ impl PendingApproval {
         );
         let mainnet_version = matches!(
             raw.attestation_version,
-            super::attestation::MAINNET_ATTESTATION_VERSION
-                | super::attestation::MAINNET_INTENT_ATTESTATION_VERSION
+            super::attestation::PROTECTED_ATTESTATION_VERSION
+                | super::attestation::PROTECTED_INTENT_ATTESTATION_VERSION
         );
         let same_credential = match (&attested_approver, &mainnet_presence) {
             (
@@ -5849,7 +5849,7 @@ impl PendingApprovalStore {
         key: &[u8; 32],
         binding: &super::AttestationBinding<'_>,
         requirements: crate::profile::ProtectionRequirements,
-        policy: Option<&crate::mainnet::verified_policy::VerifiedPolicy>,
+        policy: Option<&crate::protected::verified_policy::VerifiedPolicy>,
         code: &str,
         issuer: &str,
         now_ms: u64,
@@ -5871,7 +5871,7 @@ impl PendingApprovalStore {
             tracing::debug!("no current signed policy; treating the clawback opt-in as absent");
             return false;
         };
-        self.verify_mainnet_trustline_clawback_opt_in(key, binding, code, issuer, policy, now_ms)
+        self.verify_protected_trustline_clawback_opt_in(key, binding, code, issuer, policy, now_ms)
             .unwrap_or_else(|error| {
                 tracing::debug!(
                     code = error.code(),
@@ -5890,7 +5890,7 @@ impl PendingApprovalStore {
     ///
     /// A mainnet binding, a mainnet `network`, or a version 5 or 6 passkey
     /// record always returns `false`. Protected opt-in is verified only by
-    /// [`Self::verify_mainnet_trustline_clawback_opt_in`], which requires the
+    /// [`Self::verify_protected_trustline_clawback_opt_in`], which requires the
     /// signed presence proof.
     pub(super) fn verify_attested_trustline_clawback_opt_in(
         &self,
@@ -5944,19 +5944,19 @@ impl PendingApprovalStore {
         })
     }
 
-    /// [`Self::verify_mainnet_trustline_clawback_opt_in_admitted`] for a caller
+    /// [`Self::verify_protected_trustline_clawback_opt_in_admitted`] for a caller
     /// without an admission: the current policy is read on its own.
     ///
     /// # Errors
     ///
-    /// As [`Self::verify_mainnet_trustline_clawback_opt_in_admitted`].
-    pub(super) fn verify_mainnet_trustline_clawback_opt_in(
+    /// As [`Self::verify_protected_trustline_clawback_opt_in_admitted`].
+    pub(super) fn verify_protected_trustline_clawback_opt_in(
         &self,
         key: &[u8; 32],
         binding: &super::AttestationBinding<'_>,
         code: &str,
         issuer: &str,
-        policy: &crate::mainnet::verified_policy::VerifiedPolicy,
+        policy: &crate::protected::verified_policy::VerifiedPolicy,
         now_ms: u64,
     ) -> Result<bool, crate::error::WalletError> {
         self.opt_in_under(key, binding, code, issuer, policy, now_ms, None)
@@ -5986,13 +5986,13 @@ impl PendingApprovalStore {
         clippy::too_many_arguments,
         reason = "the opt-in inputs and the admission the read runs under"
     )]
-    pub fn verify_mainnet_trustline_clawback_opt_in_admitted(
+    pub fn verify_protected_trustline_clawback_opt_in_admitted(
         &self,
         key: &[u8; 32],
         binding: &super::AttestationBinding<'_>,
         code: &str,
         issuer: &str,
-        policy: &crate::mainnet::verified_policy::VerifiedPolicy,
+        policy: &crate::protected::verified_policy::VerifiedPolicy,
         now_ms: u64,
         admission: &super::presence_policy::PolicyAdmission,
     ) -> Result<bool, crate::error::WalletError> {
@@ -6009,7 +6009,7 @@ impl PendingApprovalStore {
         binding: &super::AttestationBinding<'_>,
         code: &str,
         issuer: &str,
-        policy: &crate::mainnet::verified_policy::VerifiedPolicy,
+        policy: &crate::protected::verified_policy::VerifiedPolicy,
         now_ms: u64,
         admission: Option<&super::presence_policy::PolicyAdmission>,
     ) -> Result<bool, crate::error::WalletError> {
@@ -6019,7 +6019,7 @@ impl PendingApprovalStore {
 
         super::presence_policy::require_policy_scope(policy, binding)?;
         let authority =
-            super::presence_policy::MainnetApprovalAuthority::for_profile(binding.profile_name)?;
+            super::presence_policy::PresenceApprovalAuthority::for_profile(binding.profile_name)?;
         let current = match admission {
             Some(admission) => authority.load_admitted(admission)?,
             None => authority.load_current_compare_only()?,
@@ -6074,12 +6074,12 @@ impl PendingApprovalStore {
     /// - [`ApprovalError::WrongKind`] for a kind without a protected consent
     ///   path.
     /// - [`ApprovalError::Io`] / [`ApprovalError::Toml`] on persistence failure.
-    pub(super) fn record_mainnet_attestation_at(
+    pub(super) fn record_protected_attestation_at(
         &mut self,
         approval_nonce: &str,
         attestation_blob: [u8; 32],
         approver: AttestedApprover,
-        receipt: MainnetPresenceReceipt,
+        receipt: PresenceReceipt,
         publication: Option<super::publication::ConsentPublicationV1>,
         now_ms: u64,
     ) -> Result<(), ApprovalError> {
@@ -6124,7 +6124,7 @@ impl PendingApprovalStore {
         }
         entry.attestation_blob_b64 = Some(URL_SAFE_NO_PAD.encode(attestation_blob));
         entry.attestation_version =
-            super::attestation::mainnet_attestation_version(entry.subject_kind);
+            super::attestation::protected_attestation_version(entry.subject_kind);
         entry.attested_approver = Some(approver);
         entry.mainnet_presence = Some(receipt);
         entry.consent_publication = publication;
@@ -7610,7 +7610,14 @@ mod tests {
                 .record_attestation(nonce, [7; 32], AttestedApprover::Local)
                 .unwrap_err(),
             store
-                .record_mainnet_attestation_at(nonce, [7; 32], passkey, receipt, None, TEST_NOW_MS)
+                .record_protected_attestation_at(
+                    nonce,
+                    [7; 32],
+                    passkey,
+                    receipt,
+                    None,
+                    TEST_NOW_MS,
+                )
                 .unwrap_err(),
             store
                 .consume(nonce, &"a".repeat(64), ConsumedOutcome::Confirmed)
@@ -12302,7 +12309,8 @@ is_proposer = true
             })
             .collect();
         entries.extend(canonical_inbox_entries());
-        let fixture = super::super::mainnet_fixtures::MainnetConsentFixture::new("terminal-fields");
+        let fixture =
+            super::super::protected_fixtures::ProtectedConsentFixture::new("terminal-fields");
         let (entry, intent) = fixture.intent_payment(DEFAULT_TTL_MS);
         let (store, _) = fixture.intent_consent(&entry, &intent);
         let mut signed = store.get(&entry.approval_nonce).unwrap().clone();
@@ -12310,7 +12318,7 @@ is_proposer = true
         assert!(signed.mainnet_presence.is_some());
         use super::super::publication::{ConsentPublicationV1, PublicationFacts};
         signed.consent_publication = Some(ConsentPublicationV1::seal(
-            &super::super::mainnet_fixtures::ATTESTATION_KEY,
+            &super::super::protected_fixtures::ATTESTATION_KEY,
             &PublicationFacts {
                 binding: &fixture.binding(),
                 entry: &signed,
@@ -14071,11 +14079,7 @@ asset = "CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR"
         let source = stellar_strkey::ed25519::PublicKey([1; 32]).to_string();
         let destination = stellar_strkey::ed25519::PublicKey([2; 32]).to_string();
         let uid = "1000".to_owned();
-        let layouts: [(
-            u32,
-            Option<AttestedApprover>,
-            Option<MainnetPresenceReceipt>,
-        ); 5] = [
+        let layouts: [(u32, Option<AttestedApprover>, Option<PresenceReceipt>); 5] = [
             (2, None, None),
             (3, None, None),
             (4, Some(AttestedApprover::Local), None),
@@ -14086,7 +14090,7 @@ asset = "CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR"
                       (version, approver, receipt): &(
             u32,
             Option<AttestedApprover>,
-            Option<MainnetPresenceReceipt>,
+            Option<PresenceReceipt>,
         )| {
             let mut attested = entry.clone();
             attested.attestation_blob_b64 =
@@ -14863,17 +14867,17 @@ asset = "CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR"
     #[test]
     #[serial_test::serial]
     fn repeated_reject_is_idempotent_and_preserves_tombstone_and_bytes() {
-        use super::super::mainnet_fixtures::MainnetConsentFixture;
+        use super::super::protected_fixtures::ProtectedConsentFixture;
         use crate::policy::ApprovalRequest;
         use crate::profile::{ProtectionRequirements, caip2::Caip2};
 
-        let fixture = MainnetConsentFixture::new("reject-idempotent");
+        let fixture = ProtectedConsentFixture::new("reject-idempotent");
         let policy = fixture.current_policy();
         let path = fixture.store_path();
         let mut store = PendingApprovalStore::open(path.clone()).unwrap();
         let envelope = super::super::fixtures::payment_envelope(
             &stellar_strkey::ed25519::PublicKey([3; 32]).to_string(),
-            super::super::mainnet_fixtures::ALLOWED_DESTINATION,
+            super::super::protected_fixtures::ALLOWED_DESTINATION,
             "XLM",
             1_000_000,
             None,

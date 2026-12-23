@@ -353,7 +353,7 @@ mod tests {
 
     /// Authorized payloads outside their interval never access the key.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn transaction_signing_refuses_outside_the_authorization_interval() {
         let key = SoftwareSigningKey::new_from_bytes([7; 32]);

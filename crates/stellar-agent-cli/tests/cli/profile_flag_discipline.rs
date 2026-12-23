@@ -701,7 +701,7 @@ fn from_flag_is_confined_to_explicit_argument_boundaries() {
         ("commands/profile/add_counterparty.rs", "start"),
         ("commands/profile/apply_fragment.rs", "run"),
         ("commands/profile/bind_signer.rs", "run_with_dependencies"),
-        ("commands/profile/enable_mainnet.rs", "run_with_keyring"),
+        ("commands/profile/enable_protections.rs", "run_with_keyring"),
         (
             "commands/profile/rotate_nonce_key.rs",
             "run_with_dependencies",

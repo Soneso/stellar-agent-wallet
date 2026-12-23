@@ -69,7 +69,7 @@ async fn standard_probe_on_testnet_warns_outside_supported_protocol_range() {
 
 #[tokio::test]
 async fn protected_probe_uses_actual_chain_and_strict_protocol() {
-    use stellar_agent_core::mainnet::fact::{FACT_LABEL_ENDPOINT, FactDigest};
+    use stellar_agent_core::protected::fact::{FACT_LABEL_ENDPOINT, FactDigest};
     let min = *SUPPORTED_PROTOCOL_VERSIONS.start();
     let max = *SUPPORTED_PROTOCOL_VERSIONS.end();
     for chain in [Caip2::Testnet, Caip2::Mainnet] {
@@ -823,7 +823,7 @@ impl Respond for AdvancingLedger {
 /// identity, stamps the moment its own answer arrived, and stays under the
 /// deadline given at preparation.
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn prepared_observation_keeps_client_deadline_and_arrival_time() {
     let server = serve_get_network(network(TESTNET_PASSPHRASE, 29)).await;

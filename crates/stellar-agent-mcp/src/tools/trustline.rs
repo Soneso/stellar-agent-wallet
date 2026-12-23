@@ -33,7 +33,7 @@ use stellar_agent_core::timefmt::now_unix_ms;
 use stellar_agent_network::{
     Asset,
     account::AccountFlagsView,
-    mainnet::MainnetConsumer,
+    checked::CheckedConsumer,
     payment::{ChangeTrust, Operation, PayPreparation},
     policy_state::OperationKind,
 };
@@ -286,7 +286,7 @@ impl WalletServer {
             &key,
             &stellar_agent_core::approval::AttestationBinding::new(&profile_name, network),
             self.security_profile().protection_requirements(),
-            self.current_mainnet_policy(),
+            self.current_protected_policy(),
             code,
             issuer,
             now_ms,
@@ -589,7 +589,7 @@ impl WalletServer {
         if let Some(result) = self.write_entry_refusal("stellar_trustline", None) {
             return Ok(result);
         }
-        if let Err(result) = self.payment_admission(MainnetConsumer::McpTrustline) {
+        if let Err(result) = self.payment_admission(CheckedConsumer::McpTrustline) {
             return Ok(result);
         }
         // ── Parse limit_stroops (0..=i64::MAX; see the field rustdoc for the
@@ -877,7 +877,7 @@ impl WalletServer {
         if let Some(result) = self.write_entry_refusal("stellar_trustline_commit", None) {
             return Ok(result);
         }
-        let mainnet = match self.payment_admission(MainnetConsumer::McpTrustline) {
+        let mainnet = match self.payment_admission(CheckedConsumer::McpTrustline) {
             Ok(guard) => guard,
             Err(result) => return Ok(result),
         };
@@ -1214,7 +1214,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn preparation_operation_errors_keep_their_wrapper() {
             use crate::tools::common::bounds_test_support as support;
@@ -1240,7 +1240,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn preparation_build_errors_keep_their_wrapper() {
             use crate::tools::common::bounds_test_support as support;
@@ -1273,7 +1273,7 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn protected_trustline_prepare_uses_profile_bounds() {
             use crate::tools::common::bounds_test_support as support;
@@ -1322,7 +1322,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn preparation_reuse_and_explicit_deadline_are_not_refreshed() {
             use crate::tools::common::bounds_test_support as support;
@@ -1885,7 +1885,7 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     #[allow(
         clippy::unwrap_used,

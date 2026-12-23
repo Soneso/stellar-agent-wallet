@@ -27,7 +27,7 @@ use stellar_agent_core::approval::store::PendingApproval;
 use stellar_agent_core::approval::user_id::process_uid_for_attestation;
 use stellar_agent_core::envelope_decode::decode_authoritative_args;
 use stellar_agent_core::timefmt::now_unix_ms;
-use stellar_agent_network::mainnet::MainnetConsumer;
+use stellar_agent_network::checked::CheckedConsumer;
 use stellar_agent_network::payment::{Operation, PayPreparation};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -341,7 +341,7 @@ impl WalletServer {
         if let Some(result) = self.write_entry_refusal("stellar_claim", None) {
             return Ok(result);
         }
-        if let Err(result) = self.payment_admission(MainnetConsumer::McpClaim) {
+        if let Err(result) = self.payment_admission(CheckedConsumer::McpClaim) {
             return Ok(result);
         }
         let source = args
@@ -571,7 +571,7 @@ impl WalletServer {
         if let Some(result) = self.write_entry_refusal("stellar_claim_commit", None) {
             return Ok(result);
         }
-        let mainnet = match self.payment_admission(MainnetConsumer::McpClaim) {
+        let mainnet = match self.payment_admission(CheckedConsumer::McpClaim) {
             Ok(guard) => guard,
             Err(result) => return Ok(result),
         };
@@ -813,7 +813,7 @@ pub(crate) mod tests {
         use super::*;
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn preparation_build_errors_keep_their_wrapper() {
             use crate::tools::common::bounds_test_support as support;
@@ -846,7 +846,7 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn protected_claim_prepare_uses_profile_bounds() {
             use crate::tools::common::bounds_test_support as support;
@@ -895,7 +895,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn preparation_reuse_and_explicit_deadline_are_not_refreshed() {
             use crate::tools::common::bounds_test_support as support;
@@ -992,7 +992,7 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     #[allow(
         clippy::unwrap_used,
@@ -1078,7 +1078,7 @@ pub(crate) mod tests {
     /// `BeforeAbsoluteTime` boundary.
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     #[allow(clippy::unwrap_used, reason = "test fixtures and assertions")]
     async fn prepare_checks_the_predicate_on_the_nonce_sample() {

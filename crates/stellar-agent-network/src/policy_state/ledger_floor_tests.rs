@@ -286,7 +286,7 @@ fn floor_locked_admission_rechecks_and_preserves_refusals() {
         100,
         "funding resumes once"
     );
-    assert_eq!(refusal(l.mint(&funded)), MainnetPrecondition::DuplicateOpen);
+    assert_eq!(refusal(l.mint(&funded)), CheckedPrecondition::DuplicateOpen);
     let mut repeated = under_policy(funded.clone(), T0 + APPROVAL_MS);
     repeated.floor = Some(super::super::accounting::CheckedFloor::for_test(
         &repeated, "ledger", T0, 1_000,
@@ -295,7 +295,7 @@ fn floor_locked_admission_rechecks_and_preserves_refusals() {
         matches!(
             l.mint(&repeated),
             Err(WindowStoreError::AuthorizationRefused {
-                precondition: MainnetPrecondition::DuplicateOpen
+                precondition: CheckedPrecondition::DuplicateOpen
             })
         ),
         "policy replay with ample balance still refuses duplicate content"
@@ -445,7 +445,7 @@ fn floor_mint_commit_crash_matrix() {
         assert_eq!(floor_sum(&restarted, Some(floor_seen())).unwrap(), 60);
         assert_eq!(
             refusal(restarted.mint(&request)),
-            MainnetPrecondition::DuplicateOpen,
+            CheckedPrecondition::DuplicateOpen,
             "retry at {point}"
         );
     }
@@ -503,7 +503,7 @@ fn floor_capacity_sweeps_only_provably_unused_entries() {
     assert!(matches!(
         l.mint(&floor_request(&l, 17, T0 + 1, 100)),
         Err(WindowStoreError::AuthorizationRefused {
-            precondition: MainnetPrecondition::TooManyOpen
+            precondition: CheckedPrecondition::TooManyOpen
         })
     ));
     assert_eq!(

@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn mcp_claim_concurrent_different_digest_keeps_business_id_conflict() {
     use crate::tools::common::tests::mainnet::{ClassicRun, Tool, wire};
@@ -12,10 +12,10 @@ async fn mcp_claim_concurrent_different_digest_keeps_business_id_conflict() {
     let source = run.f.envelope.source();
     let payload = |amount| IntentPayload::Claim { balance_id: format!("00000000{}", "ab".repeat(32)), claimant: source.into(), asset: IntentAsset::Native, amount_stroops: amount };
     let id = BusinessId::parse("claim-concurrent-winner").unwrap();
-    let start = || server.canonical_prepare_entry(id.clone(), MainnetConsumer::McpClaim, source, ClassicFeeChoice::Explicit(100), &stellar_xdr::Memo::None, IdentityFacts::Intent(payload(10))).unwrap();
+    let start = || server.canonical_prepare_entry(id.clone(), CheckedConsumer::McpClaim, source, ClassicFeeChoice::Explicit(100), &stellar_xdr::Memo::None, IdentityFacts::Intent(payload(10))).unwrap();
     let mut first = start(); let mut stale = start();
     for (operation, amount) in [(&mut first, 10), (&mut stale, 20)] {
-        let intent = operation_entry::classic_intent(IntentBaseFacts::new(server.security_profile(), source, server.current_mainnet_policy().unwrap(), ClassicFeeChoice::Explicit(100), MemoFact::None), payload(amount)).unwrap();
+        let intent = operation_entry::classic_intent(IntentBaseFacts::new(server.security_profile(), source, server.current_protected_policy().unwrap(), ClassicFeeChoice::Explicit(100), MemoFact::None), payload(amount)).unwrap();
         operation.preparation = ClassicPreparation::Staged(Preparation::Canonical { intent: Box::new(intent), decision: stellar_agent_core::audit_log::PolicyDecision::Allow, rule_ttl_ms: None });
     }
     let xdr = run.args["envelope_xdr"].as_str().unwrap().to_owned();
@@ -30,7 +30,7 @@ async fn mcp_claim_concurrent_different_digest_keeps_business_id_conflict() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn resumed_mcp_claim_envelope_keeps_stored_envelope_without_prepare_witness() {
     use crate::tools::common::tests::mainnet::{ClassicRun, Tool, wire};
@@ -55,7 +55,7 @@ async fn resumed_mcp_claim_envelope_keeps_stored_envelope_without_prepare_witnes
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn unstaged_canonical_resume_refuses_unexpected_state() {
     use crate::tools::common::tests::mainnet::{ClassicRun, Tool, wire};
@@ -67,7 +67,7 @@ async fn unstaged_canonical_resume_refuses_unexpected_state() {
     let mut operation = server
         .canonical_prepare_entry(
             id,
-            MainnetConsumer::McpClaim,
+            CheckedConsumer::McpClaim,
             source,
             ClassicFeeChoice::ProfileDefault,
             &stellar_xdr::Memo::None,
@@ -91,7 +91,7 @@ async fn unstaged_canonical_resume_refuses_unexpected_state() {
         IntentBaseFacts::new(
             server.security_profile(),
             source,
-            server.current_mainnet_policy().unwrap(),
+            server.current_protected_policy().unwrap(),
             ClassicFeeChoice::ProfileDefault,
             stellar_agent_core::approval::MemoFact::None,
         ),
@@ -158,7 +158,7 @@ fn claim_entries_with(
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn repeated_mcp_claim_prepare_requires_witnessed_intent_equality() {
     use crate::tools::common::tests::mainnet::{ClassicRun, Tool, wire};
@@ -179,7 +179,7 @@ async fn repeated_mcp_claim_prepare_requires_witnessed_intent_equality() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn repeated_mcp_claim_prepare_after_sequence_advance() {
     use crate::tools::common::tests::mainnet::{ClassicRun, Tool, wire, stored_approval};
@@ -205,7 +205,7 @@ async fn repeated_mcp_claim_prepare_after_sequence_advance() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn claim_payload_is_created_only_from_witnessed_record() {
     use crate::tools::common::tests::mainnet::{ClassicRun, Tool, wire};
@@ -233,7 +233,7 @@ async fn claim_payload_is_created_only_from_witnessed_record() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn claim_wrong_balance_refuses_before_approval() {
     use crate::tools::common::tests::mainnet::{ClassicRun, Tool, fixture_entries, wire};
@@ -267,7 +267,7 @@ async fn claim_wrong_balance_refuses_before_approval() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn claim_prepare_rejects_noncanonical_asset() {
     use crate::tools::common::tests::mainnet::{ClassicRun, Tool, fixture_entries, wire};
@@ -301,7 +301,7 @@ async fn claim_prepare_rejects_noncanonical_asset() {
 
 #[test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn published_direct_selects_canonical_payment() {
     use crate::tools::common::tests::mainnet::Fixture;
@@ -330,7 +330,7 @@ fn published_direct_selects_canonical_payment() {
         )));
     let server = &f.server;
     let name = server.profile_name_for_approval();
-    let policy = server.current_mainnet_policy().unwrap();
+    let policy = server.current_protected_policy().unwrap();
     let intent = operation_entry::classic_intent(
         IntentBaseFacts::new(
             server.security_profile(),
@@ -475,14 +475,14 @@ fn published_direct_selects_canonical_payment() {
 }
 #[test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn producer_clock_failures_precede_writes() {
     use std::sync::Arc;
-    use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+    use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
     use stellar_agent_core::timefmt::MockClock;
     use stellar_agent_core::wallet::WalletLifecycleError;
-    let fixture = MainnetConsentFixture::new("producer-clock-failure");
+    let fixture = ProtectedConsentFixture::new("producer-clock-failure");
     let mut server = WalletServer::new(fixture.profile().clone()).unwrap();
     let fail = || {
         Err(WalletLifecycleError::ClockError {
@@ -584,15 +584,15 @@ fn producer_clock_failures_precede_writes() {
 
 #[test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn authenticated_x402_uses_captured_insertion_time() {
     use std::sync::Arc;
-    use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+    use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
     use stellar_agent_network::policy_state::{IntentSlot, OpenOutcome, OpenRequest};
 
     for published in [false, true] {
-        let fixture = MainnetConsentFixture::new("authenticated-clock");
+        let fixture = ProtectedConsentFixture::new("authenticated-clock");
         stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(fixture.name());
         let coordinate = &fixture.profile().audit_log_hash_chain_key_id;
         use base64::Engine as _;
@@ -636,7 +636,7 @@ fn authenticated_x402_uses_captured_insertion_time() {
                             intent: stellar_agent_network::policy_state::X402Intent {
                                 network: "stellar:mainnet".into(),
                                 asset: asset.clone(),
-                                payer: MainnetConsentFixture::x402_payer(),
+                                payer: ProtectedConsentFixture::x402_payer(),
                                 pay_to: payee.clone(),
                                 amount: amount.clone(),
                                 home_domain: None,
@@ -751,7 +751,7 @@ fn canonical_shared_producer_consent_uses_full_subject() {
             IntentBaseFacts::new(
                 server.security_profile(),
                 source,
-                server.current_mainnet_policy().unwrap(),
+                server.current_protected_policy().unwrap(),
                 ClassicFeeChoice::Explicit(500),
                 MemoFact::None,
             ),
@@ -972,7 +972,7 @@ fn failed_open_without_record_cleans_only_disposable_candidate() {
                                     requirements: server
                                         .security_profile()
                                         .protection_requirements(),
-                                    policy: server.current_mainnet_policy().unwrap(),
+                                    policy: server.current_protected_policy().unwrap(),
                                     operation: Some((*handle.id().as_bytes(), now + 301_000)),
                                 },
                                 entry.clone(),
@@ -1063,7 +1063,7 @@ fn replace_preserves_bound_work_before_insert() {
                     profile: "operator",
                     chain: server.context.chain_id,
                     requirements: server.security_profile().protection_requirements(),
-                    policy: server.current_mainnet_policy().unwrap(),
+                    policy: server.current_protected_policy().unwrap(),
                     operation: Some((*handle.id().as_bytes(), now + 301_000)),
                 },
                 bound.clone(),

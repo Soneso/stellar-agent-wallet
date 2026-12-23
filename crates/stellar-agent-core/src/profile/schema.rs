@@ -861,10 +861,10 @@ pub struct Profile {
     /// Protected profiles require a matching `providers.oracle` record asserting independent
     /// administration and a host distinct from the primary, and a
     /// `[providers.primary]` record.
-    /// An absent URL skips these second-endpoint checks at load. Mainnet
-    /// enablement and every mainnet write refuse a profile without the URL
-    /// and its record; see
-    /// [`require_mainnet_oracle`](crate::mainnet::oracle::require_mainnet_oracle).
+    /// An absent URL skips these second-endpoint checks at load. The
+    /// enablement and every write of a protected profile refuse a profile
+    /// without the URL and its record; see
+    /// [`require_protected_oracle`](crate::protected::oracle::require_protected_oracle).
     /// A high-value rebuild mismatch reports `simulation.divergence`.
     ///
     /// The loader checks a configured value with [`check_endpoint_url_for_requirements`].
@@ -1884,9 +1884,9 @@ impl Profile {
 /// 2. the scheme is `http` or `https`
 ///    ([`EndpointUrlRejection::UnsupportedScheme`]);
 /// 3. on mainnet, the scheme is `https`
-///    ([`EndpointUrlRejection::MainnetRequiresHttps`]);
+///    ([`EndpointUrlRejection::ProtectedRequiresHttps`]);
 /// 4. on mainnet, the URL carries no username and no password
-///    ([`EndpointUrlRejection::MainnetCredentialInUrl`]).
+///    ([`EndpointUrlRejection::ProtectedCredentialInUrl`]).
 ///
 /// No separate host check exists: the `url` crate refuses an `http` or
 /// `https` URL with an empty host at parse time, so every URL that passes the
@@ -1913,7 +1913,7 @@ impl Profile {
 ///
 /// let err = check_endpoint_url("rpc_url", "http://127.0.0.1:8000", Caip2::Mainnet).unwrap_err();
 /// assert_eq!(err.field, "rpc_url");
-/// assert_eq!(err.reason, EndpointUrlRejection::MainnetRequiresHttps);
+/// assert_eq!(err.reason, EndpointUrlRejection::ProtectedRequiresHttps);
 /// ```
 pub fn check_endpoint_url(
     field: &'static str,
@@ -1942,10 +1942,10 @@ pub fn check_endpoint_url_for_requirements(
     }
     if requirements.is_protected() {
         if url.scheme() != "https" {
-            return Err(reject(EndpointUrlRejection::MainnetRequiresHttps));
+            return Err(reject(EndpointUrlRejection::ProtectedRequiresHttps));
         }
         if !url.username().is_empty() || url.password().is_some() {
-            return Err(reject(EndpointUrlRejection::MainnetCredentialInUrl));
+            return Err(reject(EndpointUrlRejection::ProtectedCredentialInUrl));
         }
     }
     Ok(url)
@@ -2676,7 +2676,7 @@ pub(super) const POLICY_PIN_SUFFIX: &str = "-policy-pin";
 
 /// The keyring account suffix of the mainnet enablement nonce beside the
 /// window-state key.
-const MAINNET_ENABLEMENT_SUFFIX: &str = "-mainnet-enablement";
+const PROTECTIONS_ENABLEMENT_SUFFIX: &str = "-mainnet-enablement";
 
 /// The keyring account that holds the enrolled signer's identity record,
 /// under the signer's own service.
@@ -2734,18 +2734,18 @@ pub fn rule_approval_spent_entry_ref(attestation_key: &KeyringEntryRef) -> Keyri
 /// # Examples
 ///
 /// ```
-/// use stellar_agent_core::profile::schema::{KeyringEntryRef, mainnet_enablement_entry_ref};
+/// use stellar_agent_core::profile::schema::{KeyringEntryRef, protections_enablement_entry_ref};
 ///
 /// let window = KeyringEntryRef::default_policy_window_state_key("alice");
-/// let nonce = mainnet_enablement_entry_ref(&window);
+/// let nonce = protections_enablement_entry_ref(&window);
 /// assert_eq!(nonce.service, "stellar-agent-policy-window-alice");
 /// assert_eq!(nonce.account, "default-mainnet-enablement");
 /// ```
 #[must_use]
-pub fn mainnet_enablement_entry_ref(window_key: &KeyringEntryRef) -> KeyringEntryRef {
+pub fn protections_enablement_entry_ref(window_key: &KeyringEntryRef) -> KeyringEntryRef {
     KeyringEntryRef::new(
         window_key.service.clone(),
-        format!("{}{MAINNET_ENABLEMENT_SUFFIX}", window_key.account),
+        format!("{}{PROTECTIONS_ENABLEMENT_SUFFIX}", window_key.account),
     )
 }
 
@@ -3075,10 +3075,10 @@ impl EndpointUrlError {
         let summary = match self.reason {
             EndpointUrlRejection::Unparseable(_) => "is not a valid URL",
             EndpointUrlRejection::UnsupportedScheme => "must be an http or https URL",
-            EndpointUrlRejection::MainnetRequiresHttps => {
+            EndpointUrlRejection::ProtectedRequiresHttps => {
                 "must be an https URL on a protected profile"
             }
-            EndpointUrlRejection::MainnetCredentialInUrl => {
+            EndpointUrlRejection::ProtectedCredentialInUrl => {
                 "carries a username or password, which a protected profile does not accept"
             }
         };
@@ -3104,13 +3104,13 @@ pub enum EndpointUrlRejection {
     UnsupportedScheme,
     /// A protected profile endpoint uses a scheme other than `https`.
     #[error("must be an https URL on a protected profile")]
-    MainnetRequiresHttps,
+    ProtectedRequiresHttps,
     /// A protected profile endpoint carries a username or a password.
     #[error(
         "carries a username or password, which a protected profile does not accept; \
          remove the userinfo from the URL in the profile file"
     )]
-    MainnetCredentialInUrl,
+    ProtectedCredentialInUrl,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4510,13 +4510,13 @@ mod tests {
             check_endpoint_url("rpc_url", "http://user@example.com", Caip2::Mainnet)
                 .unwrap_err()
                 .reason,
-            EndpointUrlRejection::MainnetRequiresHttps
+            EndpointUrlRejection::ProtectedRequiresHttps
         );
         assert_eq!(
             check_endpoint_url("rpc_url", "https://user@example.com", Caip2::Mainnet)
                 .unwrap_err()
                 .reason,
-            EndpointUrlRejection::MainnetCredentialInUrl
+            EndpointUrlRejection::ProtectedCredentialInUrl
         );
         for chain in [Caip2::Testnet, Caip2::Mainnet] {
             assert!(check_endpoint_url("rpc_url", "https://example.com", chain).is_ok());
@@ -4557,7 +4557,7 @@ mod tests {
             secondary.validate_endpoint_urls(),
             Err(EndpointUrlError {
                 field: "secondary_rpc_url",
-                reason: EndpointUrlRejection::MainnetRequiresHttps,
+                reason: EndpointUrlRejection::ProtectedRequiresHttps,
             })
         );
 
@@ -4568,7 +4568,7 @@ mod tests {
             oracle.validate_endpoint_urls(),
             Err(EndpointUrlError {
                 field: "oracle_provider_url",
-                reason: EndpointUrlRejection::MainnetCredentialInUrl,
+                reason: EndpointUrlRejection::ProtectedCredentialInUrl,
             })
         );
 
@@ -6529,10 +6529,10 @@ mod tests {
                 EndpointUrlRejection::Unparseable(Url::parse(sentinel::UNPARSEABLE).unwrap_err()),
             ),
             (sentinel::FTP, EndpointUrlRejection::UnsupportedScheme),
-            (sentinel::HTTP, EndpointUrlRejection::MainnetRequiresHttps),
+            (sentinel::HTTP, EndpointUrlRejection::ProtectedRequiresHttps),
             (
                 sentinel::HTTPS,
-                EndpointUrlRejection::MainnetCredentialInUrl,
+                EndpointUrlRejection::ProtectedCredentialInUrl,
             ),
         ];
         for (bad_url, expected) in &url_cases {

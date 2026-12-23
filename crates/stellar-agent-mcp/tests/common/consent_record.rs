@@ -37,7 +37,7 @@ impl ConsentRecording for TestConsents {
             .map_err(operation_refusal)?;
         if view.is_some_and(|view| view.record.state == ApprovalState::Revoked) {
             return Err(operation_refusal(WindowStoreError::AuthorizationRefused {
-                precondition: stellar_agent_network::mainnet::MainnetPrecondition::ApprovalRevoked,
+                precondition: stellar_agent_network::checked::CheckedPrecondition::ApprovalRevoked,
             }));
         }
         Ok(())

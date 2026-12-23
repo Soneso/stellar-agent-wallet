@@ -1461,7 +1461,7 @@ async fn bootstrap_trace_redacts_token() {
 
 const SIGNED_ORIGIN: &str = "https://approve.example.invalid:8443";
 const SIGNED_RP_ID: &str = "approve.example.invalid";
-const MAINNET_PROOF_KEY: &str = "stellar-agent-mainnet-approval-enroll-session-proof";
+const PRESENCE_ENROLL_PROOF_KEY: &str = "stellar-agent-mainnet-approval-enroll-session-proof";
 
 /// A signed-origin ceremony's router, without the signed Host and Origin
 /// layers its listener installs.
@@ -1566,7 +1566,7 @@ async fn signed_enrollment_code_form_and_exchange() {
     let cookie = headers[header::SET_COOKIE].to_str().unwrap().to_owned();
     assert!(cookie.ends_with("; Secure"), "{cookie}");
     let island = extract_island(&page, "session-bootstrap-data");
-    assert_eq!(island["storageKey"], MAINNET_PROOF_KEY);
+    assert_eq!(island["storageKey"], PRESENCE_ENROLL_PROOF_KEY);
     assert_eq!(island["next"], "/enroll");
     let proof = island["proof"].as_str().unwrap().to_owned();
     assert_eq!(proof.len(), 64);
@@ -1721,11 +1721,11 @@ async fn signed_registration_origin_uses_body_state() {
         .unwrap();
     let confirmed = pending
         .confirm(
-            &valid.confirmation_code_for(super::EnrollmentPurpose::MainnetApproval),
+            &valid.confirmation_code_for(super::EnrollmentPurpose::PresenceApproval),
             std::time::Instant::now(),
         )
         .unwrap();
-    let credential = confirmed.into_mainnet_policy_credential().unwrap();
+    let credential = confirmed.into_presence_policy_credential().unwrap();
     assert_eq!(credential.credential_id(), registrar.credential_id());
 }
 
@@ -1830,8 +1830,8 @@ async fn loopback_transcript(purpose: super::EnrollmentPurpose) -> String {
             .unwrap();
             handle_transcript(handle).await
         }
-        super::EnrollmentPurpose::MainnetApproval => {
-            let handle = super::start_mainnet_approval_enroll(
+        super::EnrollmentPurpose::PresenceApproval => {
+            let handle = super::start_presence_approval_enroll(
                 "main".to_owned(),
                 None,
                 PageIdentity::neutral(),
@@ -1925,7 +1925,7 @@ async fn loopback_enrollment_transcript_keeps_base_bytes() {
             "04a1a846b20ad004576dfbf4d2084512aa1165b87d50e3f4a3116409fe85f368",
         ),
         (
-            super::EnrollmentPurpose::MainnetApproval,
+            super::EnrollmentPurpose::PresenceApproval,
             "e7fbba0769d0bbecededcf0492caa4cb827045d8e588d97179121be20cb18229",
             "ac9fb699b9d01bfbca86de0c451b06a1d02196bf6c6e4501d9a4b0c4a953b94b",
         ),
@@ -1933,7 +1933,7 @@ async fn loopback_enrollment_transcript_keeps_base_bytes() {
         let transcript = loopback_transcript(purpose).await;
         let prefix = match purpose {
             super::EnrollmentPurpose::RemoteOperator => "stellar_agent_operator_enroll_session_",
-            super::EnrollmentPurpose::MainnetApproval => {
+            super::EnrollmentPurpose::PresenceApproval => {
                 "stellar_agent_mainnet_approval_enroll_session_"
             }
         };

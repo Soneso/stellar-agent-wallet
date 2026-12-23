@@ -77,7 +77,7 @@ pub(crate) struct TestnetFixture {
     /// The server answering as a testnet [`ClassicRpc`] funding [`SOURCE`].
     pub(crate) server: wiremock::MockServer,
     seed_writer: Arc<Mutex<AuditWriter>>,
-    _routes: Option<crate::common::mainnet_write::TestRoutesGuard>,
+    _routes: Option<crate::common::protected_write::TestRoutesGuard>,
     _home: stellar_agent_test_support::StellarAgentHomeGuard,
     sandbox: stellar_agent_test_support::sandbox::StateSandbox,
 }
@@ -91,7 +91,7 @@ impl TestnetFixture {
         stellar_agent_test_support::keyring_mock::install().expect("mock keyring");
         let server = ClassicRpc::testnet(&[SOURCE]).serve().await;
         let routes =
-            crate::common::mainnet_write::set_test_routes(&[(PRIMARY_HOST, &server.uri())]);
+            crate::common::protected_write::set_test_routes(&[(PRIMARY_HOST, &server.uri())]);
         let profile = build_profile(name, protected, sandbox.path());
         stellar_agent_network::keyring::rotate_keyring_secret_32(
             &profile.audit_log_hash_chain_key_id.service,
@@ -137,7 +137,7 @@ impl TestnetFixture {
     /// Re-routes the stored primary and oracle hosts on this thread.
     pub(crate) fn route_oracle(&mut self, oracle_uri: &str) {
         self._routes = None;
-        self._routes = Some(crate::common::mainnet_write::set_test_routes(&[
+        self._routes = Some(crate::common::protected_write::set_test_routes(&[
             (PRIMARY_HOST, &self.server.uri()),
             (ORACLE_HOST, oracle_uri),
         ]));
@@ -156,7 +156,8 @@ impl TestnetFixture {
         };
         use stellar_agent_core::policy::v1::{PolicyStateStore, canonical, signature};
         use stellar_agent_core::profile::schema::{
-            PrimaryProviderRecord, ProviderRecord, default_policy_dir, mainnet_enablement_entry_ref,
+            PrimaryProviderRecord, ProviderRecord, default_policy_dir,
+            protections_enablement_entry_ref,
         };
 
         let submit_timeout_seconds = self.profile.submit_timeout_seconds;
@@ -248,7 +249,8 @@ impl TestnetFixture {
         )
         .expect("pin enabled protected testnet policy");
 
-        let nonce_coord = mainnet_enablement_entry_ref(&self.profile.policy_window_state_key_id);
+        let nonce_coord =
+            protections_enablement_entry_ref(&self.profile.policy_window_state_key_id);
         keyring_core::Entry::new(&nonce_coord.service, &nonce_coord.account)
             .expect("nonce entry")
             .set_password(nonce)
@@ -362,7 +364,7 @@ impl TestnetFixture {
             predecessor: None,
             approval_operation: None,
             chain: self.profile.chain_id,
-            consumer: stellar_agent_network::mainnet::MainnetConsumer::CliPay,
+            consumer: stellar_agent_network::checked::CheckedConsumer::CliPay,
             binding: DomainBinding::Transaction {
                 unsigned_envelope_sha256: envelope,
                 tx_hash,
@@ -378,12 +380,12 @@ impl TestnetFixture {
                 rule_index: 0,
                 evaluated_at_ms: now_ms,
                 governing_until_ms: now_ms + FIXTURE_GOVERNING_HORIZON_MS,
-                scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+                scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
             }),
             chain_deadline_ms: None,
             restriction_end_ms: None,
             authorization_ttl_ms: FIXTURE_AUTHORIZATION_TTL_MS,
-            bindings: stellar_agent_network::mainnet::digest::BindingFacts {
+            bindings: stellar_agent_network::checked::digest::BindingFacts {
                 endpoint: None,
                 signer: [2; 32],
                 policy: [3; 32],

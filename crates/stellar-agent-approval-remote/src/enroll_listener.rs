@@ -40,8 +40,8 @@ use std::time::{Duration, Instant};
 
 use axum_server::tls_rustls::RustlsConfig;
 use stellar_agent_approval_ui::operator_enroll::{
-    MainnetApprovalEnrollment, OperatorEnrollAwaitError, PendingOperatorEnrollment,
-    SignedEnrollmentCeremony, signed_mainnet_approval_enroll,
+    OperatorEnrollAwaitError, PendingOperatorEnrollment, PresenceApprovalEnrollment,
+    SignedEnrollmentCeremony, signed_presence_approval_enroll,
 };
 use stellar_agent_core::policy::v1::approval_origin::ApprovalOrigin;
 use stellar_agent_core::profile::schema::Profile;
@@ -200,7 +200,7 @@ impl SignedEnrollmentHandle {
     pub async fn await_completion_until(
         &mut self,
         deadline: Instant,
-    ) -> Result<PendingOperatorEnrollment<MainnetApprovalEnrollment>, OperatorEnrollAwaitError>
+    ) -> Result<PendingOperatorEnrollment<PresenceApprovalEnrollment>, OperatorEnrollAwaitError>
     {
         self.ceremony.await_completion_until(deadline).await
     }
@@ -289,7 +289,7 @@ pub async fn start_signed_enrollment(
         .map_err(|error| RemoteServeStartError::Bind { kind: error.kind() })?;
 
     let origin = config.origin.as_str().to_owned();
-    let (router, ceremony) = signed_mainnet_approval_enroll(
+    let (router, ceremony) = signed_presence_approval_enroll(
         &config.origin,
         config.profile_name.clone(),
         config.label_prefill,
@@ -344,8 +344,8 @@ mod tests {
     use stellar_agent_approval_ui::operator_enroll::test_support::{
         EnrollmentClient, SoftwareRegistrar, signed_origin_request,
     };
-    use stellar_agent_core::approval::mainnet_fixtures::{
-        MainnetConsentFixture, SIGNED_ORIGIN, SIGNED_RP_ID,
+    use stellar_agent_core::approval::protected_fixtures::{
+        ProtectedConsentFixture, SIGNED_ORIGIN, SIGNED_RP_ID,
     };
 
     /// A mainnet profile whose `[remote_approval]` table binds loopback
@@ -353,7 +353,7 @@ mod tests {
     /// picks the port, and a test reads it from the running handle. The
     /// signed origin comes from a policy body with that leaf's pin.
     struct Setup {
-        fixture: MainnetConsentFixture,
+        fixture: ProtectedConsentFixture,
         leaf: PinnedLeaf,
         _files: tempfile::TempDir,
     }
@@ -362,7 +362,7 @@ mod tests {
     #[serial_test::serial]
     async fn signed_enrollment_scope_errors_precede_remote_configuration() {
         use stellar_agent_core::profile::ProtectionSetting;
-        let mut fixture = MainnetConsentFixture::on_chain(
+        let mut fixture = ProtectedConsentFixture::on_chain(
             "bootstrap",
             stellar_agent_core::profile::caip2::Caip2::Testnet,
         );
@@ -372,7 +372,7 @@ mod tests {
         );
         let origin = fixture
             .current_policy()
-            .mainnet()
+            .protections()
             .unwrap()
             .approval_origin
             .clone()
@@ -432,7 +432,7 @@ mod tests {
                 use std::os::unix::fs::PermissionsExt as _;
                 std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
             }
-            let mut fixture = MainnetConsentFixture::with_profile("enroll-listener", |profile| {
+            let mut fixture = ProtectedConsentFixture::with_profile("enroll-listener", |profile| {
                 profile.remote_approval = Some(
                     serde_json::from_value(serde_json::json!({
                         "enabled": true, "bind": "127.0.0.1:0", "rp_id": SIGNED_RP_ID,
@@ -455,7 +455,7 @@ mod tests {
         fn origin(&self) -> ApprovalOrigin {
             self.fixture
                 .current_policy()
-                .mainnet()
+                .protections()
                 .unwrap()
                 .approval_origin
                 .clone()
@@ -752,11 +752,11 @@ mod tests {
             .unwrap();
         let credential = pending
             .confirm(
-                &valid.confirmation_code_for(EnrollmentPurpose::MainnetApproval),
+                &valid.confirmation_code_for(EnrollmentPurpose::PresenceApproval),
                 std::time::Instant::now(),
             )
             .unwrap()
-            .into_mainnet_policy_credential()
+            .into_presence_policy_credential()
             .unwrap();
         assert_eq!(credential.credential_id(), signed.credential_id());
         handle.shutdown().await.unwrap();

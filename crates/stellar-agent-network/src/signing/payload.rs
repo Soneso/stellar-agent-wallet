@@ -27,12 +27,12 @@
 //!
 //! - A checked transaction payload is built by `pub(in crate::signing)`
 //!   `TxSigningPayload::authorized` under an
-//!   [`Authorization<C, Transaction>`](crate::mainnet::authorization::Authorization).
+//!   [`Authorization<C, Transaction>`](crate::checked::authorization::Authorization).
 //!   It hashes under `C::CHAIN.network_passphrase()` and checks the bound
 //!   transaction hash. `attach_signature_authorized` signs it.
 //! - A checked Soroban payload is built by [`SorobanAuthPayload::authorized`],
 //!   which takes an
-//!   [`Authorization<C, SorobanIntent>`](crate::mainnet::authorization::Authorization)
+//!   [`Authorization<C, SorobanIntent>`](crate::checked::authorization::Authorization)
 //!   by value. It returns an [`AuthorizedSorobanAuthPayload<C>`](AuthorizedSorobanAuthPayload)
 //!   ([`MainnetSorobanAuthPayload`] is its mainnet type alias). The wrapper is
 //!   neither `Copy` nor `Clone`, retains the authorization by value, and
@@ -206,7 +206,7 @@
 //! both mainnet and testnet:
 //!
 //! ```compile_fail,E0624
-//! use stellar_agent_network::mainnet::authorization::MainnetTxSignAuthorization;
+//! use stellar_agent_network::checked::authorization::MainnetTxSignAuthorization;
 //! use stellar_agent_network::signing::payload::TxSigningPayload;
 //! fn build(envelope: &stellar_xdr::TransactionEnvelope, authorization: &MainnetTxSignAuthorization) {
 //!     let _ = TxSigningPayload::authorized(envelope, authorization);
@@ -215,7 +215,7 @@
 //!
 //! ```compile_fail,E0624
 //! use stellar_agent_network::Testnet;
-//! use stellar_agent_network::mainnet::authorization::{Authorization, Transaction};
+//! use stellar_agent_network::checked::authorization::{Authorization, Transaction};
 //! use stellar_agent_network::signing::payload::TxSigningPayload;
 //! fn build(
 //!     envelope: &stellar_xdr::TransactionEnvelope,
@@ -271,7 +271,7 @@
 //! ```
 //!
 //! ```compile_fail,E0451
-//! use stellar_agent_network::mainnet::authorization::MainnetSorobanIntentAuthorization;
+//! use stellar_agent_network::checked::authorization::MainnetSorobanIntentAuthorization;
 //! use stellar_agent_network::signing::payload::{MainnetSorobanAuthPayload, SorobanAuthPayload};
 //! fn build(payload: SorobanAuthPayload, authorization: MainnetSorobanIntentAuthorization) {
 //!     let _ = MainnetSorobanAuthPayload { payload, authorization };
@@ -280,7 +280,7 @@
 //!
 //! ```compile_fail,E0451
 //! use stellar_agent_network::Testnet;
-//! use stellar_agent_network::mainnet::authorization::{Authorization, SorobanIntent};
+//! use stellar_agent_network::checked::authorization::{Authorization, SorobanIntent};
 //! use stellar_agent_network::signing::payload::{AuthorizedSorobanAuthPayload, SorobanAuthPayload};
 //! fn build(
 //!     payload: SorobanAuthPayload,
@@ -350,8 +350,8 @@
 //!
 //! ```compile_fail,E0308
 //! use stellar_agent_network::Testnet;
-//! use stellar_agent_network::mainnet::MainnetConsumer;
-//! use stellar_agent_network::mainnet::authorization::{Authorization, SorobanIntent};
+//! use stellar_agent_network::checked::CheckedConsumer;
+//! use stellar_agent_network::checked::authorization::{Authorization, SorobanIntent};
 //! use stellar_agent_network::signing::payload::{
 //!     AuthorizedPayloadError, MainnetSorobanAuthPayload, SorobanAuthPayload,
 //! };
@@ -359,14 +359,14 @@
 //!     preimage: &stellar_xdr::HashIdPreimage,
 //!     authorization: Authorization<Testnet, SorobanIntent>,
 //! ) -> Result<MainnetSorobanAuthPayload, AuthorizedPayloadError> {
-//!     SorobanAuthPayload::authorized(preimage, MainnetConsumer::X402Create, &[0; 32], authorization)
+//!     SorobanAuthPayload::authorized(preimage, CheckedConsumer::X402Create, &[0; 32], authorization)
 //! }
 //! ```
 //!
 //! ```compile_fail,E0308
 //! use stellar_agent_network::Testnet;
-//! use stellar_agent_network::mainnet::MainnetConsumer;
-//! use stellar_agent_network::mainnet::authorization::{Authorization, Transaction};
+//! use stellar_agent_network::checked::CheckedConsumer;
+//! use stellar_agent_network::checked::authorization::{Authorization, Transaction};
 //! use stellar_agent_network::signing::payload::SorobanAuthPayload;
 //! fn wrong_use(
 //!     preimage: &stellar_xdr::HashIdPreimage,
@@ -374,7 +374,7 @@
 //! ) {
 //!     let _ = SorobanAuthPayload::authorized(
 //!         preimage,
-//!         MainnetConsumer::X402Create,
+//!         CheckedConsumer::X402Create,
 //!         &[0; 32],
 //!         authorization,
 //!     );
@@ -383,8 +383,8 @@
 //!
 //! ```compile_fail,E0308
 //! use stellar_agent_network::Testnet;
-//! use stellar_agent_network::mainnet::MainnetConsumer;
-//! use stellar_agent_network::mainnet::authorization::{Authorization, SignedSorobanIntent};
+//! use stellar_agent_network::checked::CheckedConsumer;
+//! use stellar_agent_network::checked::authorization::{Authorization, SignedSorobanIntent};
 //! use stellar_agent_network::signing::payload::SorobanAuthPayload;
 //! fn signed_use(
 //!     preimage: &stellar_xdr::HashIdPreimage,
@@ -392,7 +392,7 @@
 //! ) {
 //!     let _ = SorobanAuthPayload::authorized(
 //!         preimage,
-//!         MainnetConsumer::X402Create,
+//!         CheckedConsumer::X402Create,
 //!         &[0; 32],
 //!         authorization,
 //!     );
@@ -414,8 +414,8 @@
 //!
 //! ```
 //! use stellar_agent_network::keyring::KeyringSignHandle;
-//! use stellar_agent_network::mainnet::MainnetConsumer;
-//! use stellar_agent_network::mainnet::authorization::{
+//! use stellar_agent_network::checked::CheckedConsumer;
+//! use stellar_agent_network::checked::authorization::{
 //!     Authorization, MainnetSorobanIntentAuthorization, MainnetTxSignAuthorization,
 //!     SignedSorobanIntent, SorobanIntent, Transaction as TxUse,
 //! };
@@ -443,7 +443,7 @@
 //!     let testnet_payload: Result<AuthorizedSorobanAuthPayload<Testnet>, AuthorizedPayloadError> =
 //!         SorobanAuthPayload::authorized(
 //!             preimage,
-//!             MainnetConsumer::X402Create,
+//!             CheckedConsumer::X402Create,
 //!             &[0; 32],
 //!             testnet_auth,
 //!         );
@@ -453,7 +453,7 @@
 //!     let mainnet_payload: Result<MainnetSorobanAuthPayload, AuthorizedPayloadError> =
 //!         SorobanAuthPayload::authorized(
 //!             preimage,
-//!             MainnetConsumer::X402Create,
+//!             CheckedConsumer::X402Create,
 //!             &[0; 32],
 //!             mainnet_auth,
 //!         );
@@ -503,15 +503,15 @@ use stellar_xdr::{
     TransactionSignaturePayloadTaggedTransaction, WriteXdr,
 };
 
-use crate::mainnet::authorization::{
+use crate::checked::authorization::{
     Authorization, SignedSorobanIntent, SorobanIntent, Transaction, check_validity,
 };
-use crate::mainnet::refusal::{AuthorizedPathError, require};
-use crate::mainnet::soroban::{
+use crate::checked::refusal::{AuthorizedPathError, require};
+use crate::checked::soroban::{
     chain_network_id, check_preimage_against_authorization, check_signer_address,
 };
-use crate::mainnet::{
-    MainnetAuthorizationError, MainnetConsumer, MainnetPrecondition as P, SignerRole,
+use crate::checked::{
+    CheckedAuthorizationError, CheckedConsumer, CheckedPrecondition as P, SignerRole,
 };
 use crate::signing::Signer;
 use crate::signing::verify_binding::signature_verifies;
@@ -810,15 +810,15 @@ impl SorobanAuthPayload {
     /// time:
     ///
     /// 1. `preimage` must be envelope type 9 or 10
-    ///    ([`MainnetPrecondition::BindingMismatch`]).
+    ///    ([`CheckedPrecondition::BindingMismatch`]).
     /// 2. Its network id must equal `SHA-256` of `C::CHAIN.network_passphrase()`
     ///    and `authorization`'s stored chain must equal `C::CHAIN`
-    ///    ([`MainnetPrecondition::ChainNotMainnet`] for a mainnet foreign chain,
-    ///    otherwise [`MainnetPrecondition::ChainMismatch`]).
+    ///    ([`CheckedPrecondition::ChainNotMainnet`] for a mainnet foreign chain,
+    ///    otherwise [`CheckedPrecondition::ChainMismatch`]).
     /// 3. A type 10 preimage must be bound to the account of the
-    ///    authorization's signer ([`MainnetPrecondition::PreimageAddress`]).
+    ///    authorization's signer ([`CheckedPrecondition::PreimageAddress`]).
     /// 4. `expected_signer` must be the authorization's signer
-    ///    ([`MainnetPrecondition::SignerKeyMismatch`]).
+    ///    ([`CheckedPrecondition::SignerKeyMismatch`]).
     /// 5. The trusted clock [`crate::clock::now_ms`] is read.
     /// 6. [`check_preimage_against_authorization`] verifies the preimage
     ///    against `authorization` for `consumer`, the `C::CHAIN`-derived
@@ -838,19 +838,19 @@ impl SorobanAuthPayload {
     ///   clock cannot be read, or with
     ///   [`ProtocolError::XdrCodecFailed`] when the preimage does not encode.
     ///
-    /// [`MainnetPrecondition::BindingMismatch`]: crate::mainnet::MainnetPrecondition::BindingMismatch
-    /// [`MainnetPrecondition::ChainMismatch`]: crate::mainnet::MainnetPrecondition::ChainMismatch
-    /// [`MainnetPrecondition::ChainNotMainnet`]: crate::mainnet::MainnetPrecondition::ChainNotMainnet
-    /// [`MainnetPrecondition::PreimageAddress`]: crate::mainnet::MainnetPrecondition::PreimageAddress
-    /// [`MainnetPrecondition::SignerKeyMismatch`]: crate::mainnet::MainnetPrecondition::SignerKeyMismatch
+    /// [`CheckedPrecondition::BindingMismatch`]: crate::checked::CheckedPrecondition::BindingMismatch
+    /// [`CheckedPrecondition::ChainMismatch`]: crate::checked::CheckedPrecondition::ChainMismatch
+    /// [`CheckedPrecondition::ChainNotMainnet`]: crate::checked::CheckedPrecondition::ChainNotMainnet
+    /// [`CheckedPrecondition::PreimageAddress`]: crate::checked::CheckedPrecondition::PreimageAddress
+    /// [`CheckedPrecondition::SignerKeyMismatch`]: crate::checked::CheckedPrecondition::SignerKeyMismatch
     pub fn authorized<C: CheckedChain>(
         preimage: &HashIdPreimage,
-        consumer: MainnetConsumer,
+        consumer: CheckedConsumer,
         expected_signer: &[u8; 32],
         authorization: Authorization<C, SorobanIntent>,
     ) -> Result<AuthorizedSorobanAuthPayload<C>, AuthorizedPayloadError> {
         let Some((_, network_id, bound_address)) = preimage_parts(preimage) else {
-            return Err(MainnetAuthorizationError::Refused(P::BindingMismatch).into());
+            return Err(CheckedAuthorizationError::Refused(P::BindingMismatch).into());
         };
         let expected_network_id = chain_network_id(C::CHAIN);
         require(
@@ -983,18 +983,18 @@ impl<C: CheckedChain> AuthorizedSorobanAuthPayload<C> {
     /// # Errors
     ///
     /// - [`AuthorizedPayloadError::Refused`] naming
-    ///   [`MainnetPrecondition::SignerKeyMismatch`],
-    ///   [`MainnetPrecondition::SignerRoleMismatch`], or
-    ///   [`MainnetPrecondition::SignatureInvalid`].
+    ///   [`CheckedPrecondition::SignerKeyMismatch`],
+    ///   [`CheckedPrecondition::SignerRoleMismatch`], or
+    ///   [`CheckedPrecondition::SignatureInvalid`].
     /// - [`AuthorizedPayloadError::Refused`] when the authorization is expired,
     ///   not yet valid, or has inconsistent expiry bounds.
     /// - [`AuthorizedPayloadError::Refused`] when the window store refuses the claim:
     ///   `NotOpen`, `UnknownAuthorization`, a mismatched header fact, or `StoreUnavailable`.
     /// - [`AuthorizedPayloadError::Wallet`] with the signer's or clock's error.
     ///
-    /// [`MainnetPrecondition::SignerKeyMismatch`]: crate::mainnet::MainnetPrecondition::SignerKeyMismatch
-    /// [`MainnetPrecondition::SignerRoleMismatch`]: crate::mainnet::MainnetPrecondition::SignerRoleMismatch
-    /// [`MainnetPrecondition::SignatureInvalid`]: crate::mainnet::MainnetPrecondition::SignatureInvalid
+    /// [`CheckedPrecondition::SignerKeyMismatch`]: crate::checked::CheckedPrecondition::SignerKeyMismatch
+    /// [`CheckedPrecondition::SignerRoleMismatch`]: crate::checked::CheckedPrecondition::SignerRoleMismatch
+    /// [`CheckedPrecondition::SignatureInvalid`]: crate::checked::CheckedPrecondition::SignatureInvalid
     pub async fn sign(
         self,
         signer: &(dyn Signer + Send + Sync),
@@ -1054,7 +1054,7 @@ impl<C: CheckedChain> std::fmt::Debug for AuthorizedSorobanAuthPayload<C> {
 pub enum AuthorizedPayloadError {
     /// A check of the authorization refused.
     #[error(transparent)]
-    Refused(#[from] MainnetAuthorizationError),
+    Refused(#[from] CheckedAuthorizationError),
     /// The clock, the encoding, or the signer failed.
     #[error(transparent)]
     Wallet(#[from] WalletError),

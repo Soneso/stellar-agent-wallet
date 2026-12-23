@@ -57,7 +57,7 @@
 //! at all. Entries sharing a key count against each other within the batch.
 //!
 //! Evaluations of the same payment can compose their holds through
-//! `crate::mainnet::holds::size_evaluated_holds`. Each descriptor uses its own
+//! `crate::checked::holds::size_evaluated_holds`. Each descriptor uses its own
 //! evaluated recipient class. Explicit composition retains one debit per
 //! complete key and epoch, with the tighter compatible limit. Singleton calls
 //! retain repeated criteria. Mint admits the entire vector under its existing
@@ -531,7 +531,7 @@ pub enum WindowStoreError {
     #[error("the mainnet authorization ledger refused: {precondition}")]
     AuthorizationRefused {
         /// The broken precondition.
-        precondition: crate::mainnet::MainnetPrecondition,
+        precondition: crate::checked::CheckedPrecondition,
     },
 
     /// The store of a protected profile cannot be verified, so neither its
@@ -704,7 +704,7 @@ impl WindowStoreError {
     /// adapter reports under its own `policy.total_epoch_*` code.
     #[must_use]
     pub fn total_epoch_error(&self) -> Option<stellar_agent_core::error::ValidationError> {
-        crate::mainnet::TotalEpochRefusal::from_store(self)
+        crate::checked::TotalEpochRefusal::from_store(self)
             .map(|refusal| refusal.validation_error())
     }
 
@@ -718,7 +718,7 @@ impl WindowStoreError {
         if let Some(refusal) = self.total_epoch_error() {
             return Some(refusal.into());
         }
-        if let Some(refusal) = crate::mainnet::AccountingRefusal::from_store(self) {
+        if let Some(refusal) = crate::checked::AccountingRefusal::from_store(self) {
             return Some(refusal.validation_error().into());
         }
         Some(match self {

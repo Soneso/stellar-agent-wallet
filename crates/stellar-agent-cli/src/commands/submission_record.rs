@@ -9,15 +9,15 @@ use stellar_agent_network::submission_record::record_unavailable;
 
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{NetworkError, SubmissionError, WalletError};
-use stellar_agent_core::mainnet::decision::MainnetProvenance;
 use stellar_agent_core::policy::ToolValueKind;
 use stellar_agent_core::policy::v1::{ValueClass, ValueEffects};
 use stellar_agent_core::profile::schema::Profile;
+use stellar_agent_core::protected::decision::ProtectedProvenance;
 use stellar_agent_defi::adapter::{DefiAdapter, DefiAdapterCtx};
 use stellar_agent_defi::dispatch::{GateOutcome, dispatch_gate};
+use stellar_agent_network::checked::audit_readiness::AuditReadiness;
+use stellar_agent_network::checked::authority::ProtectedAuthority;
 use stellar_agent_network::cross_check::CrossCheckWitness;
-use stellar_agent_network::mainnet::audit_readiness::AuditReadiness;
-use stellar_agent_network::mainnet::authority::MainnetAuthority;
 use stellar_agent_network::policy_state::PersistedWindowStore;
 use stellar_agent_network::submission_flow::{
     self, PreparedRecorder, UnresolvedSubmission, audit_legs, open_receipts,
@@ -245,15 +245,15 @@ pub(super) fn no_value_admission(
     clippy::too_many_arguments,
     reason = "the recorder binds the governing decision and submission proofs"
 )]
-pub(crate) fn prepare_mainnet_recorder<'a>(
+pub(crate) fn prepare_checked_recorder<'a>(
     context: &'a CheckedWriteContext<impl CheckedChain>,
     tool: &'static str,
     decision: stellar_agent_core::audit_log::PolicyDecision,
-    provenance: MainnetProvenance,
+    provenance: ProtectedProvenance,
     effects: Option<&ValueEffects>,
     readiness: &AuditReadiness,
     witness: Option<&'a CrossCheckWitness>,
-    authority: &MainnetAuthority<'_>,
+    authority: &ProtectedAuthority<'_>,
 ) -> Result<PreparedRecorder<'a>, WalletError> {
     let profile_name = context.profile_name().to_owned();
     let receipts = open_receipts(&profile_name)?;
@@ -263,7 +263,7 @@ pub(crate) fn prepare_mainnet_recorder<'a>(
     Ok(PreparedRecorder {
         profile: context.profile(),
         tombstone: match authority {
-            MainnetAuthority::Approval(approval) => Some(ApprovalTombstone {
+            ProtectedAuthority::Approval(approval) => Some(ApprovalTombstone {
                 store_dir: crate::commands::approve::approval_store_dir().map_err(|e| {
                     record_unavailable(format!(
                         "the approval store directory could not be resolved: {e}"
@@ -272,7 +272,7 @@ pub(crate) fn prepare_mainnet_recorder<'a>(
                 profile_name: profile_name.clone(),
                 approval_nonce: approval.witness().nonce().to_owned(),
             }),
-            MainnetAuthority::Policy(_) => None,
+            ProtectedAuthority::Policy(_) => None,
         },
         provenance: Some(provenance),
         window: PersistedWindowStore::for_profile(&profile_name),
@@ -494,8 +494,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]
     async fn recovery_observation_precedes_deferred_ledger_failure() {
-        use crate::commands::pay::tests::mainnet_full as pay;
-        use crate::common::mainnet_write_fixture::{Spec, install_ledger_double, pay_rule};
+        use crate::commands::pay::tests::protected_full as pay;
+        use crate::common::protected_write_fixture::{Spec, install_ledger_double, pay_rule};
         let fixture = Spec::new("recovery-signer-refused")
             .rules(vec![pay_rule("allow", "")])
             .build()
@@ -508,7 +508,7 @@ mod tests {
             },
             || Ok(()),
         );
-        let mut args = pay::mainnet_args(&fixture);
+        let mut args = pay::protected_args(&fixture);
         args.sign_with_ledger = true;
         let run = pay::run(&fixture, &args).await;
         assert_eq!(
@@ -536,8 +536,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]
     async fn recovery_slow_oracle_leaves_a_short_authorization_its_lifetime() {
-        use crate::commands::pay::tests::mainnet_full as pay;
-        use crate::common::mainnet_write_fixture::{Spec, pay_rule};
+        use crate::commands::pay::tests::protected_full as pay;
+        use crate::common::protected_write_fixture::{Spec, pay_rule};
         use wiremock::{Mock, ResponseTemplate, matchers::body_partial_json};
         let fixture = Spec::new("recovery-slow-oracle")
             .rules(vec![pay_rule("allow", "")])
@@ -559,7 +559,7 @@ mod tests {
         .with_priority(1)
         .mount(&fixture.oracle)
         .await;
-        let run = pay::run(&fixture, &pay::mainnet_args(&fixture)).await;
+        let run = pay::run(&fixture, &pay::protected_args(&fixture)).await;
         assert_eq!(run.code, 0, "{}", run.envelope);
         let state = fixture.window_body();
         assert_eq!(
@@ -575,39 +575,39 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]
     async fn recovery_value_verbs_add_only_the_oracle_bound_read() {
-        use crate::commands::accounts::create::tests::mainnet_full as create;
-        use crate::commands::claim::tests::mainnet_full as claim;
-        use crate::commands::pay::tests::mainnet_full as pay;
-        use crate::commands::trustline::tests::mainnet_full as trustline;
-        use crate::common::mainnet_write_fixture::{Spec, pay_rule};
+        use crate::commands::accounts::create::tests::protected_full as create;
+        use crate::commands::claim::tests::protected_full as claim;
+        use crate::commands::pay::tests::protected_full as pay;
+        use crate::commands::trustline::tests::protected_full as trustline;
+        use crate::common::protected_write_fixture::{Spec, pay_rule};
         const BOUND: [&str; 2] = ["getLatestLedger", "getLedgers"];
         let mut lists = Vec::new();
         let fixture = Spec::new("recovery-guard-pay")
             .rules(vec![pay_rule("allow", "")])
             .build()
             .await;
-        pay::run(&fixture, &pay::mainnet_args(&fixture)).await;
+        pay::run(&fixture, &pay::protected_args(&fixture)).await;
         lists.push((
             "pay",
             fixture.primary_methods().await,
             fixture.oracle_methods().await,
         ));
         let fixture = claim::spec("recovery-guard-claim").build().await;
-        claim::run(&fixture, &claim::mainnet_args(&fixture)).await;
+        claim::run(&fixture, &claim::protected_args(&fixture)).await;
         lists.push((
             "claim",
             fixture.primary_methods().await,
             fixture.oracle_methods().await,
         ));
         let fixture = trustline::spec("recovery-guard-trustline").build().await;
-        trustline::run(&fixture, &trustline::mainnet_args(&fixture)).await;
+        trustline::run(&fixture, &trustline::protected_args(&fixture)).await;
         lists.push((
             "trustline",
             fixture.primary_methods().await,
             fixture.oracle_methods().await,
         ));
         let fixture = Spec::new("recovery-guard-create").build().await;
-        create::run(&fixture, &create::mainnet_args(&fixture)).await;
+        create::run(&fixture, &create::protected_args(&fixture)).await;
         lists.push((
             "create",
             fixture.primary_methods().await,
@@ -695,8 +695,8 @@ mod tests {
     /// `None` when the oracle read fails.
     #[cfg(feature = "mainnet-write")]
     async fn cli_bind_stores_the_bound(name: &'static str, oracle_ledger: Option<u32>) {
-        use crate::commands::pay::tests::mainnet_full::{mainnet_args, run};
-        use crate::common::mainnet_write_fixture::{Spec, pay_rule};
+        use crate::commands::pay::tests::protected_full::{protected_args, run};
+        use crate::common::protected_write_fixture::{Spec, pay_rule};
         use wiremock::{Mock, ResponseTemplate, matchers::body_partial_json};
         let fixture = Spec::new(name)
             .rules(vec![pay_rule("allow", "")])
@@ -755,7 +755,7 @@ mod tests {
                     }
                 }))
             }).with_priority(1).mount(&fixture.oracle).await;
-        let result = run(&fixture, &mainnet_args(&fixture)).await;
+        let result = run(&fixture, &protected_args(&fixture)).await;
         assert_eq!(result.code, 0, "{}", result.envelope);
         let state = fixture.window_body();
         let exposure = &state["operations"]["records"][0]["attempts"][0];
@@ -1376,16 +1376,16 @@ mod tests {
     #[cfg(feature = "mainnet-write")]
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]
-    async fn mainnet_recorder_tombstones_only_under_approval() {
-        use crate::common::mainnet_confirm::{
-            ClassicCliConsumer, MainnetWriteSummary, cli_mainnet_authority,
+    async fn checked_recorder_tombstones_only_under_approval() {
+        use crate::common::protected_confirm::{
+            ClassicCliConsumer, ProtectedWriteSummary, cli_protected_authority,
         };
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
-        use stellar_agent_core::mainnet::decision::{AuthorityScope, MainnetDecision};
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::name::ResolvedProfileName;
+        use stellar_agent_core::protected::decision::{AuthorityScope, ProtectedDecision};
 
         let name = "recorder-authority";
-        let fixture = MainnetConsentFixture::new(name);
+        let fixture = ProtectedConsentFixture::new(name);
         let chain_key = &fixture.profile().audit_log_hash_chain_key_id;
         stellar_agent_network::keyring::rotate_keyring_secret_32(
             &chain_key.service,
@@ -1396,10 +1396,10 @@ mod tests {
             fixture.profile(),
             &ResolvedProfileName::from_flag(name),
             &fixture.home().join("profiles"),
-            stellar_agent_network::MainnetEndpointFlags::default(),
+            stellar_agent_network::CheckedEndpointFlags::default(),
         )
         .unwrap();
-        let readiness = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
+        let readiness = stellar_agent_network::checked::audit_readiness::audit_readiness(
             context.profile(),
             context.profile_name(),
         )
@@ -1408,14 +1408,14 @@ mod tests {
         let envelope = stellar_agent_test_support::SignedTestEnvelope::builder([8; 32])
             .unsigned()
             .build();
-        let summary = MainnetWriteSummary::from_envelope(
+        let summary = ProtectedWriteSummary::from_envelope(
             envelope.envelope_xdr(),
             ClassicCliConsumer::Pay,
             500,
         )
         .unwrap();
-        let _presence = crate::common::mainnet_presence::driver::install(
-            crate::common::mainnet_presence::driver::fixture_credential(),
+        let _presence = crate::common::presence::driver::install(
+            crate::common::presence::driver::fixture_credential(),
         );
         for approval in [false, true] {
             let kind = if approval {
@@ -1425,7 +1425,7 @@ mod tests {
             } else {
                 stellar_agent_core::policy::Decision::Allow
             };
-            let decision = MainnetDecision::for_test(
+            let decision = ProtectedDecision::for_test(
                 kind,
                 None,
                 policy.digest(),
@@ -1438,12 +1438,12 @@ mod tests {
                 AuthorityScope::Classic,
             );
             let mut slot = None;
-            let operation = crate::common::mainnet_confirm::tests::prepared_operation(
+            let operation = crate::common::protected_confirm::tests::prepared_operation(
                 &context,
                 if approval { "approval" } else { "allow" },
                 envelope.envelope_xdr(),
             );
-            let authority = cli_mainnet_authority(
+            let authority = cli_protected_authority(
                 &decision,
                 &summary,
                 &context,
@@ -1455,7 +1455,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let prepared = prepare_mainnet_recorder(
+            let prepared = prepare_checked_recorder(
                 &context,
                 "stellar_pay",
                 if approval {
@@ -1470,11 +1470,14 @@ mod tests {
                 &authority,
             )
             .unwrap();
-            assert_eq!(matches!(authority, MainnetAuthority::Approval(_)), approval);
+            assert_eq!(
+                matches!(authority, ProtectedAuthority::Approval(_)),
+                approval
+            );
             assert_eq!(prepared.provenance, Some(decision.provenance()));
             match authority {
-                MainnetAuthority::Policy(_) => assert!(prepared.tombstone.is_none()),
-                MainnetAuthority::Approval(witness) => {
+                ProtectedAuthority::Policy(_) => assert!(prepared.tombstone.is_none()),
+                ProtectedAuthority::Approval(witness) => {
                     let tombstone = prepared.tombstone.unwrap();
                     assert_eq!(tombstone.approval_nonce, witness.witness().nonce());
                     assert_eq!(tombstone.profile_name, name);
@@ -1578,25 +1581,25 @@ mod tests {
         assert!(!profile.audit_log_path.exists());
     }
 
-    /// The legs `prepare_mainnet_recorder` records for `effects`, or its
+    /// The legs `prepare_checked_recorder` records for `effects`, or its
     /// refusal, under a policy authority, with the fixture whose home holds
     /// the run's receipts, window, and audit log.
     #[cfg(feature = "mainnet-write")]
-    async fn mainnet_recorder_legs(
+    async fn checked_recorder_legs(
         name: &'static str,
         effects: &ValueEffects,
     ) -> (
         Result<Vec<stellar_agent_core::audit_log::schema::ValueLegRecord>, WalletError>,
-        stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture,
+        stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture,
     ) {
-        use crate::common::mainnet_confirm::{
-            ClassicCliConsumer, MainnetWriteSummary, cli_mainnet_authority,
+        use crate::common::protected_confirm::{
+            ClassicCliConsumer, ProtectedWriteSummary, cli_protected_authority,
         };
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
-        use stellar_agent_core::mainnet::decision::{AuthorityScope, MainnetDecision};
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::name::ResolvedProfileName;
+        use stellar_agent_core::protected::decision::{AuthorityScope, ProtectedDecision};
 
-        let fixture = MainnetConsentFixture::new(name);
+        let fixture = ProtectedConsentFixture::new(name);
         let chain_key = &fixture.profile().audit_log_hash_chain_key_id;
         stellar_agent_network::keyring::rotate_keyring_secret_32(
             &chain_key.service,
@@ -1607,10 +1610,10 @@ mod tests {
             fixture.profile(),
             &ResolvedProfileName::from_flag(name),
             &fixture.home().join("profiles"),
-            stellar_agent_network::MainnetEndpointFlags::default(),
+            stellar_agent_network::CheckedEndpointFlags::default(),
         )
         .unwrap();
-        let readiness = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
+        let readiness = stellar_agent_network::checked::audit_readiness::audit_readiness(
             context.profile(),
             context.profile_name(),
         )
@@ -1619,13 +1622,13 @@ mod tests {
         let envelope = stellar_agent_test_support::SignedTestEnvelope::builder([8; 32])
             .unsigned()
             .build();
-        let summary = MainnetWriteSummary::from_envelope(
+        let summary = ProtectedWriteSummary::from_envelope(
             envelope.envelope_xdr(),
             ClassicCliConsumer::Pay,
             500,
         )
         .unwrap();
-        let decision = MainnetDecision::for_test(
+        let decision = ProtectedDecision::for_test(
             stellar_agent_core::policy::Decision::Allow,
             None,
             policy.digest(),
@@ -1638,12 +1641,12 @@ mod tests {
             AuthorityScope::Classic,
         );
         let mut slot = None;
-        let operation = crate::common::mainnet_confirm::tests::prepared_operation(
+        let operation = crate::common::protected_confirm::tests::prepared_operation(
             &context,
             "recorder-legs",
             envelope.envelope_xdr(),
         );
-        let authority = cli_mainnet_authority(
+        let authority = cli_protected_authority(
             &decision,
             &summary,
             &context,
@@ -1655,7 +1658,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let legs = prepare_mainnet_recorder(
+        let legs = prepare_checked_recorder(
             &context,
             "stellar_pay",
             stellar_agent_core::audit_log::PolicyDecision::Allow,
@@ -1674,7 +1677,7 @@ mod tests {
     #[cfg(feature = "mainnet-write")]
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]
-    async fn the_mainnet_recorder_hashes_the_complete_destination() {
+    async fn the_checked_recorder_hashes_the_complete_destination() {
         for asset in [
             "native",
             "USD:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
@@ -1691,7 +1694,7 @@ mod tests {
                 };
                 let mut effects = payment_effects(destination);
                 effects.legs[0].asset = Some(asset.to_owned());
-                let (legs, fixture) = mainnet_recorder_legs(name, &effects).await;
+                let (legs, fixture) = checked_recorder_legs(name, &effects).await;
                 let legs = legs.unwrap();
                 assert_eq!(legs.len(), 1, "{destination}");
                 assert_eq!(legs[0].destination_sha256.as_deref(), Some(sha256));
@@ -1714,7 +1717,7 @@ mod tests {
     async fn a_malformed_payment_leg_refuses_before_exposure_on_mainnet() {
         let effects = payment_effects(&HASHED_FORMS[2].0.to_lowercase());
         let (refused, fixture) =
-            mainnet_recorder_legs("recorder-malformed-mainnet", &effects).await;
+            checked_recorder_legs("recorder-malformed-mainnet", &effects).await;
         assert!(
             refused.is_err(),
             "malformed payment leg refuses before exposure"
@@ -2380,7 +2383,7 @@ pub(crate) mod intent_gate_fixture {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn early_observation_precedes_window_gate() {
         let (_home, _guard) = home();

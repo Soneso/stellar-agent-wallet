@@ -80,10 +80,10 @@ pub(super) fn testnet_fx(setting: ProtectionSetting) -> Fx {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn testnet_accounting_refusals_preserve_committed_state() {
-    use crate::mainnet::types::{AuditFacts, RecomputedFacts};
+    use crate::checked::types::{AuditFacts, RecomputedFacts};
     use crate::policy_state::ledger::{ConsumeExpect, SubmissionBinding};
     for setting in [
         ProtectionSetting::Standard,
@@ -126,7 +126,7 @@ fn testnet_accounting_refusals_preserve_committed_state() {
                 assert!(matches!(
                     fx.begin_mint(&handle, &wrong),
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::ChainMismatch
+                        precondition: CheckedPrecondition::ChainMismatch
                     })
                 ));
                 assert_eq!(file_bytes(&fx), before);
@@ -244,7 +244,7 @@ fn testnet_accounting_refusals_preserve_committed_state() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn testnet_attempt_faults_preserve_committed_state() {
     use crate::policy_state::store::{COMMIT_FAULT_AFTER_PREPARED, COMMIT_FAULT_COMPACTION};
@@ -301,7 +301,7 @@ fn testnet_attempt_faults_preserve_committed_state() {
                 assert!(matches!(
                     result,
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::ChainMismatch
+                        precondition: CheckedPrecondition::ChainMismatch
                     })
                 ));
             }
@@ -309,7 +309,7 @@ fn testnet_attempt_faults_preserve_committed_state() {
                 assert!(matches!(
                     result,
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::PolicyPinMismatch
+                        precondition: CheckedPrecondition::PolicyPinMismatch
                     })
                 ));
             }
@@ -360,7 +360,7 @@ fn open_linked_auth(op: OperationId, attempt_index: u32, now: u64) -> WireAuthor
         profile: "ops".to_owned(),
         chain: Caip2::Testnet,
         domain: AuthorizationDomain::Transaction,
-        consumer: MainnetConsumer::CliPay,
+        consumer: CheckedConsumer::CliPay,
         content_digest: binding.content_digest(),
         binding,
         state: AuthorizationState::Open,
@@ -404,7 +404,7 @@ fn open_linked_auth(op: OperationId, attempt_index: u32, now: u64) -> WireAuthor
 /// Both standard and protected testnet retain business identity across
 /// reopen, conflict, restart, expiry, compaction, and tombstone replay.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn retained_testnet_identity_reopens() {
     for setting in [
@@ -547,7 +547,7 @@ fn retained_testnet_identity_reopens() {
 /// Retained pair evidence survives legacy flags, disabled protection,
 /// pruning and reset; sequence evidence alone never closes the outcome.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn retained_classic_obligations_survive_pruning_and_reset() {
     let (_guard, _home) = homed();
@@ -724,7 +724,7 @@ fn retained_classic_obligations_survive_pruning_and_reset() {
 /// conflicts hold across settings, and begin_attempt refuses mismatched
 /// settings before mint or audit.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn provenance_survives_setting_changes() {
     for (initial, switched) in [
@@ -891,7 +891,7 @@ fn provenance_survives_setting_changes() {
 /// provenance substitutions refuse on current and prepared images with zero
 /// side effects.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn operation_scope_refuses_substitution() {
     let (_guard, _home) = homed();
@@ -1109,7 +1109,7 @@ fn operation_scope_refuses_substitution() {
 /// provenance without rewriting bytes; new writes upgrade to version 20 while
 /// preserving legacy absence, reader cap 19 refuses, and floor 20 never drops.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn version_twenty_preserves_legacy_protection() {
     let (_guard, _home) = homed();
@@ -1320,7 +1320,7 @@ fn version_twenty_preserves_legacy_protection() {
 /// Ambiguous or invalid authenticated operation provenance refuses on
 /// every fixture family while valid version-20 testnet controls succeed.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn ambiguous_operation_provenance_refuses() {
     let (_guard, _home) = homed();
@@ -1535,7 +1535,7 @@ fn ambiguous_operation_provenance_refuses() {
 /// check still refuses a record whose explicit provenance names another chain
 /// than the window, and the file stays as it was.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn resign_refuses_provenance_outside_the_window_scope() {
     let (_guard, _home) = homed();
@@ -1559,7 +1559,7 @@ fn resign_refuses_provenance_outside_the_window_scope() {
 /// A prepared successor whose record names another profile refuses before the
 /// store selects or drops either side, on reads and writes alike.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn prepared_image_with_another_record_profile_refuses() {
     let (_guard, _home) = homed();

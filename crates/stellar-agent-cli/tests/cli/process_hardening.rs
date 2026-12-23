@@ -156,7 +156,7 @@ fn a_same_user_process_cannot_read_the_cli_environment() {
         "STELLAR_AGENT_HEADLESS_KEYRING_KEY",
         URL_SAFE_NO_PAD.encode(protection_key),
     )
-    .env(crate::mainnet_presence::NO_BROWSER_ENV, "1")
+    .env(crate::presence::NO_BROWSER_ENV, "1")
     .env(PROBE_VAR, &marker)
     .env_remove("STELLAR_AGENT_PROFILE")
     .spawn()

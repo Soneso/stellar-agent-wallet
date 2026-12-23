@@ -18,8 +18,8 @@ use stellar_agent_approval_ui::operator_enroll::EnrollmentPurpose;
 use stellar_agent_approval_ui::operator_enroll::test_support::{
     EnrollmentClient, SoftwareRegistrar, signed_origin_request,
 };
-use stellar_agent_core::approval::mainnet_fixtures::{
-    ENDPOINT_HOST, MainnetConsentFixture, SIGNED_CERT_SPKI_SHA256, SIGNED_RP_ID,
+use stellar_agent_core::approval::protected_fixtures::{
+    ENDPOINT_HOST, ProtectedConsentFixture, SIGNED_CERT_SPKI_SHA256, SIGNED_RP_ID,
     policy_body_with_origin,
 };
 
@@ -50,7 +50,7 @@ const SIGNED_DEFAULT: &str = "https://approve.example.invalid";
 /// picks the port, and the hook of `run_signed` records it. Its installed
 /// signed policy carries an origin pin that conflicts with the leaf.
 struct SignedSetup {
-    fixture: MainnetConsentFixture,
+    fixture: ProtectedConsentFixture,
     leaf: PinnedLeaf,
     files: tempfile::TempDir,
     origin: String,
@@ -73,7 +73,7 @@ impl SignedSetup {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
-        let mut fixture = MainnetConsentFixture::with_profile("main", |profile| {
+        let mut fixture = ProtectedConsentFixture::with_profile("main", |profile| {
             let mut value = serde_json::to_value(&*profile).unwrap();
             value["chain_id"] = chain.caip2_str().into();
             value["network_passphrase"] = chain.network_passphrase().into();
@@ -324,7 +324,7 @@ async fn signed_run(
                         client.register_response(registrar, "laptop").await.unwrap();
                     assert_eq!(reply.status, 200, "{reply:?}");
                     let page_code =
-                        builder.confirmation_code_for(EnrollmentPurpose::MainnetApproval);
+                        builder.confirmation_code_for(EnrollmentPurpose::PresenceApproval);
                     let typed = match browser {
                         Browser::Register(Typing::PageCode) | Browser::Substitute => {
                             Some(Ok(Some(page_code.clone())))
@@ -792,7 +792,7 @@ async fn origin_from_exports_only_after_matching_code() {
         data["credential_id_b64url"],
         run.registrar.credential_id_b64url()
     );
-    let credential = MainnetApprovalCredential::from_encoded(
+    let credential = PresenceApprovalCredential::from_encoded(
         data["credential_id_b64url"].as_str().unwrap(),
         data["public_key_sec1_b64url"].as_str().unwrap(),
     )
@@ -846,7 +846,7 @@ async fn origin_from_export_round_trips_through_the_signed_origin_loader() {
     assert!(body.contains(entry));
     setup.fixture.write_signed(&body);
     let policy = setup.fixture.current_policy();
-    let mainnet = policy.mainnet().unwrap();
+    let mainnet = policy.protections().unwrap();
     assert_eq!(
         mainnet.approval_origin.as_ref().unwrap().as_str(),
         SIGNED_NONDEFAULT
@@ -1300,7 +1300,7 @@ async fn unavailable_run(setup: &SignedSetup, path: &std::path::Path) -> SignedR
         let (end, ()) = tokio::join!(
             enroll_until_done(
                 handle,
-                crate::common::mainnet_presence::OpenMode::Operator,
+                crate::common::presence::OpenMode::Operator,
                 refuse_opener,
                 Duration::from_secs(30),
                 std::future::pending(),
@@ -1385,7 +1385,7 @@ async fn protected_credential_enrollment_exports_only_confirmed_public_key() {
             data["credential_id_b64url"],
             run.registrar.credential_id_b64url()
         );
-        let credential = MainnetApprovalCredential::from_encoded(
+        let credential = PresenceApprovalCredential::from_encoded(
             data["credential_id_b64url"].as_str().unwrap(),
             data["public_key_sec1_b64url"].as_str().unwrap(),
         )

@@ -30,7 +30,7 @@ use crate::{
     auth::{AuthState, OpaqueToken, SessionPurpose, SessionState, compute_csrf},
     decision::{Decision, DecisionContext, RequestIdentity, apply_admitted_decision},
     routes::{SESSION_ACTIVITY_NONCE, authorize_mutation, outcome_to_response, require_session},
-    templates::{ConsentPageMode, render_mainnet_consent_page, render_not_found_page},
+    templates::{ConsentPageMode, render_not_found_page, render_presence_consent_page},
 };
 use axum::{
     Json, Router,
@@ -53,23 +53,22 @@ use stellar_agent_core::{
     ApprovalFailure as Failure, WalletError,
     approval::{
         ApprovalContext, ApprovalKind, ApprovalSummaryView, ApproverIdentity, ClassicIntent,
-        CurrentMainnetApprovalPolicy, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, IntentView,
-        ListenerIdentity, MainnetApprovalAuthority, MainnetAssertionWire, PendingApproval,
-        PendingApprovalStore, PendingApprovalView, PendingMainnetPresence, PresenceListener,
-        VerifiedMainnetPresence, approval_view_digest, issue_mainnet_intent_presence,
-        load_and_validate_entry, mainnet_intent_consent_view_digest, mainnet_presence_origin,
-        open_with_retry, presence_policy::PolicyAdmission, process_uid_for_attestation,
-        verify_mainnet_presence,
+        CurrentPresencePolicy, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, IntentView,
+        ListenerIdentity, PendingApproval, PendingApprovalStore, PendingApprovalView,
+        PendingPresence, PresenceApprovalAuthority, PresenceAssertionWire, PresenceListener,
+        VerifiedPresence, approval_view_digest, issue_intent_presence, load_and_validate_entry,
+        open_with_retry, presence_intent_consent_view_digest, presence_origin,
+        presence_policy::PolicyAdmission, process_uid_for_attestation, verify_presence,
     },
 };
 use stellar_agent_loopback_http::{LoopbackPair, PairBindError, PairServer};
 use tokio::sync::oneshot;
 
 #[cfg(test)]
-use stellar_agent_core::approval::{issue_mainnet_presence, mainnet_consent_view_digest};
+use stellar_agent_core::approval::{issue_presence, presence_consent_view_digest};
 
 /// Trusted inputs for a single protected consent page.
-pub struct MainnetPresenceConfig {
+pub struct PresenceConfig {
     /// The pending entry the command presents.
     pub entry: PendingApproval,
     /// The authenticated stored intent, absent for legacy envelope consent.
@@ -77,20 +76,20 @@ pub struct MainnetPresenceConfig {
     /// Persisted profile and network context.
     pub context: ApprovalContext,
     /// The owner-signed credential authority.
-    pub authority: MainnetApprovalAuthority,
+    pub authority: PresenceApprovalAuthority,
     /// The pending store selected by the command.
     pub store_path: PathBuf,
     /// The identity displayed by the page.
     pub page_identity: PageIdentity,
 }
 
-type Completion = oneshot::Sender<Result<VerifiedMainnetPresence, WalletError>>;
+type Completion = oneshot::Sender<Result<VerifiedPresence, WalletError>>;
 
 /// Admits the selected protected scope before any local listener resource exists.
 pub(crate) fn local_policy(
     context: &ApprovalContext,
-    authority: Option<&MainnetApprovalAuthority>,
-) -> Result<CurrentMainnetApprovalPolicy, ServeStartError> {
+    authority: Option<&PresenceApprovalAuthority>,
+) -> Result<CurrentPresencePolicy, ServeStartError> {
     let refused = || ServeStartError::Presence(PresenceStartRefusal::PolicyUnavailable);
     let current = authority
         .ok_or_else(refused)?
@@ -99,7 +98,7 @@ pub(crate) fn local_policy(
     context.check_policy(&current).map_err(|_| refused())?;
     if current
         .policy()
-        .mainnet()
+        .protections()
         .is_some_and(|body| body.approval_origin.is_some())
     {
         return Err(ServeStartError::Presence(
@@ -109,7 +108,7 @@ pub(crate) fn local_policy(
     Ok(current)
 }
 struct Challenge {
-    pending: PendingMainnetPresence,
+    pending: PendingPresence,
     view_digest: String,
 }
 
@@ -134,7 +133,7 @@ impl Mode {
     fn purpose(&self) -> SessionPurpose {
         match self {
             Self::Inbox(_) => SessionPurpose::Inbox,
-            Self::OneShot { .. } => SessionPurpose::MainnetPresence,
+            Self::OneShot { .. } => SessionPurpose::Presence,
         }
     }
 
@@ -215,7 +214,7 @@ pub trait ConsentSessionGate: Send + Sync + 'static {
     ///
     /// # Errors
     /// Returns a refusal when the listener cannot accept the verified assertion.
-    fn verified(&self, _presence: &VerifiedMainnetPresence) -> Result<(), WalletError> {
+    fn verified(&self, _presence: &VerifiedPresence) -> Result<(), WalletError> {
         Ok(())
     }
 
@@ -253,7 +252,7 @@ pub trait ConsentSessionGate: Send + Sync + 'static {
     /// As [`Self::verified`].
     fn verified_admitted(
         &self,
-        presence: &VerifiedMainnetPresence,
+        presence: &VerifiedPresence,
         admission: &PolicyAdmission,
     ) -> Result<(), WalletError> {
         let _ = admission;
@@ -294,7 +293,7 @@ enum Site {
 pub(crate) struct PresenceState<G: ConsentSessionGate = Mutex<AuthState>> {
     auth: Arc<G>,
     context: ApprovalContext,
-    authority: MainnetApprovalAuthority,
+    authority: PresenceApprovalAuthority,
     store_path: PathBuf,
     identity: Arc<PageIdentity>,
     origin: String,
@@ -313,10 +312,10 @@ impl PresenceState {
         Some(Arc::new(Self {
             auth,
             context: ctx.context.clone(),
-            authority: ctx.mainnet_authority.clone()?,
+            authority: ctx.presence_authority.clone()?,
             store_path: ctx.store_path.clone(),
             identity,
-            origin: mainnet_presence_origin(port),
+            origin: presence_origin(port),
             site: Site::Loopback,
             challenges: Mutex::new(HashMap::new()),
             mode: Mode::Inbox(ctx),
@@ -343,7 +342,7 @@ impl<G: ConsentSessionGate> PresenceState<G> {
     ) -> Result<
         (
             PendingApprovalStore,
-            CurrentMainnetApprovalPolicy,
+            CurrentPresencePolicy,
             Option<ClassicIntent>,
         ),
         WalletError,
@@ -359,7 +358,7 @@ impl<G: ConsentSessionGate> PresenceState<G> {
         if matches!(self.site, Site::Loopback)
             && current
                 .policy()
-                .mainnet()
+                .protections()
                 .is_some_and(|body| body.approval_origin.is_some())
         {
             return Err(failure(Failure::OriginSignedRemote));
@@ -369,7 +368,7 @@ impl<G: ConsentSessionGate> PresenceState<G> {
             && (listener.policy_digest() != current.policy().digest()
                 || current
                     .policy()
-                    .mainnet()
+                    .protections()
                     .and_then(|body| body.approval_cert_spki_sha256)
                     != Some(listener.cert_spki_sha256()))
         {
@@ -518,25 +517,25 @@ impl<G: ConsentSessionGate> PresenceState<G> {
 ///
 /// # Drop behaviour
 ///
-/// Dropping the handle without calling [`MainnetPresenceHandle::shutdown`]
+/// Dropping the handle without calling [`PresenceHandle::shutdown`]
 /// drops its [`PairServer`], whose drop aborts both listener tasks at once:
 /// both addresses stop accepting without waiting for open connections.
 /// Call `shutdown` to let open connections finish and to wait for both
 /// listeners.
-pub struct MainnetPresenceHandle {
+pub struct PresenceHandle {
     bootstrap_url: String,
-    completion: Option<oneshot::Receiver<Result<VerifiedMainnetPresence, WalletError>>>,
+    completion: Option<oneshot::Receiver<Result<VerifiedPresence, WalletError>>>,
     server: Option<PairServer>,
 }
 
-impl std::fmt::Debug for MainnetPresenceHandle {
+impl std::fmt::Debug for PresenceHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MainnetPresenceHandle")
             .finish_non_exhaustive()
     }
 }
 
-impl MainnetPresenceHandle {
+impl PresenceHandle {
     /// Observes listener task completion before shutdown consumes the server.
     #[cfg(any(test, feature = "test-helpers"))]
     #[must_use]
@@ -557,7 +556,7 @@ impl MainnetPresenceHandle {
     pub async fn await_presence(
         &mut self,
         deadline: Instant,
-    ) -> Result<VerifiedMainnetPresence, WalletError> {
+    ) -> Result<VerifiedPresence, WalletError> {
         let receiver = self
             .completion
             .take()
@@ -584,9 +583,9 @@ impl MainnetPresenceHandle {
 
 /// Waits on a ceremony's completion until `deadline`.
 async fn await_completion(
-    receiver: oneshot::Receiver<Result<VerifiedMainnetPresence, WalletError>>,
+    receiver: oneshot::Receiver<Result<VerifiedPresence, WalletError>>,
     deadline: Instant,
-) -> Result<VerifiedMainnetPresence, WalletError> {
+) -> Result<VerifiedPresence, WalletError> {
     tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), receiver)
         .await
         .map_err(|_| failure(Failure::PresenceExpired))?
@@ -640,18 +639,16 @@ fn start_refusal(error: &WalletError) -> ServeStartError {
 /// presented one. [`PresenceStartRefusal::Unavailable`] when the store
 /// cannot be read. [`ServeStartError::LoopbackPair`] when both loopback
 /// addresses cannot be held on one port.
-pub async fn start_mainnet_presence(
-    config: MainnetPresenceConfig,
-) -> Result<MainnetPresenceHandle, ServeStartError> {
-    start_mainnet_presence_with(config, || LoopbackPair::bind(0)).await
+pub async fn start_presence(config: PresenceConfig) -> Result<PresenceHandle, ServeStartError> {
+    start_presence_with(config, || LoopbackPair::bind(0)).await
 }
 
-/// [`start_mainnet_presence`] with the loopback pair from `bind_pair`, which
+/// [`start_presence`] with the loopback pair from `bind_pair`, which
 /// runs after admission and before token creation.
-async fn start_mainnet_presence_with<B, F>(
-    config: MainnetPresenceConfig,
+async fn start_presence_with<B, F>(
+    config: PresenceConfig,
     bind_pair: B,
-) -> Result<MainnetPresenceHandle, ServeStartError>
+) -> Result<PresenceHandle, ServeStartError>
 where
     B: FnOnce() -> F,
     F: Future<Output = Result<LoopbackPair, PairBindError>>,
@@ -676,21 +673,18 @@ where
     let token = OpaqueToken::generate();
     let bootstrap_url = format!(
         "{}/bootstrap/{}",
-        mainnet_presence_origin(address.port()),
+        presence_origin(address.port()),
         token.to_hex()
     );
     let (sender, completion) = oneshot::channel();
     let destination = one_shot_destination(&config.entry.approval_nonce);
     let state = Arc::new(PresenceState {
-        auth: Arc::new(Mutex::new(AuthState::new(
-            token,
-            SessionPurpose::MainnetPresence,
-        ))),
+        auth: Arc::new(Mutex::new(AuthState::new(token, SessionPurpose::Presence))),
         context: config.context,
         authority: config.authority,
         store_path: config.store_path,
         identity: Arc::new(config.page_identity),
-        origin: mainnet_presence_origin(address.port()),
+        origin: presence_origin(address.port()),
         site: Site::Loopback,
         challenges: Mutex::new(HashMap::new()),
         mode: Mode::OneShot {
@@ -728,7 +722,7 @@ where
             }),
         );
     let router = layers(router, address);
-    Ok(MainnetPresenceHandle {
+    Ok(PresenceHandle {
         bootstrap_url,
         completion: Some(completion),
         server: Some(pair.serve(router)),
@@ -771,7 +765,7 @@ fn intent_in_scope(
     entry: &PendingApproval,
     intent: Option<&ClassicIntent>,
     context: &ApprovalContext,
-    current: &CurrentMainnetApprovalPolicy,
+    current: &CurrentPresencePolicy,
 ) -> bool {
     (entry.subject_kind == stellar_agent_core::approval::subject::SubjectKind::IntentDigest)
         == intent.is_some()
@@ -784,7 +778,7 @@ fn intent_in_scope(
 fn check_presented_entry(
     context: &ApprovalContext,
     store: &PendingApprovalStore,
-    current: &CurrentMainnetApprovalPolicy,
+    current: &CurrentPresencePolicy,
     presented: &PendingApproval,
     intent: Option<&ClassicIntent>,
 ) -> Result<(), ServeStartError> {
@@ -794,10 +788,10 @@ fn check_presented_entry(
         return Err(ServeStartError::Presence(PresenceStartRefusal::Changed));
     }
     let binding = context.binding();
-    let stored = mainnet_intent_consent_view_digest(&entry, &binding, current.policy(), intent)
+    let stored = presence_intent_consent_view_digest(&entry, &binding, current.policy(), intent)
         .map_err(|error| start_refusal(&error))?;
     let presented =
-        mainnet_intent_consent_view_digest(presented, &binding, current.policy(), intent)
+        presence_intent_consent_view_digest(presented, &binding, current.policy(), intent)
             .map_err(|error| start_refusal(&error))?;
     if stored != presented {
         return Err(ServeStartError::Presence(PresenceStartRefusal::Changed));
@@ -820,7 +814,7 @@ pub enum SignedOriginMode {
     },
     /// The ceremony of one command for `config.entry`: the first verified
     /// presence or refusal goes to the returned [`PresenceCompletion`].
-    OneShot(Box<MainnetPresenceConfig>),
+    OneShot(Box<PresenceConfig>),
 }
 
 /// The consent routes of a signed-origin listener and, for a ceremony, the
@@ -846,7 +840,7 @@ impl SignedOriginConsent {
 }
 
 /// Where a signed-origin ceremony's verified presence arrives.
-pub struct PresenceCompletion(oneshot::Receiver<Result<VerifiedMainnetPresence, WalletError>>);
+pub struct PresenceCompletion(oneshot::Receiver<Result<VerifiedPresence, WalletError>>);
 
 impl std::fmt::Debug for PresenceCompletion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -859,10 +853,7 @@ impl PresenceCompletion {
     ///
     /// # Errors
     /// Returns the ceremony refusal, expiry, or an unavailable completion.
-    pub async fn await_presence(
-        self,
-        deadline: Instant,
-    ) -> Result<VerifiedMainnetPresence, WalletError> {
+    pub async fn await_presence(self, deadline: Instant) -> Result<VerifiedPresence, WalletError> {
         await_completion(self.0, deadline).await
     }
 }
@@ -903,7 +894,7 @@ pub fn signed_origin_consent<G: ConsentSessionGate>(
             page_identity,
         } => {
             let authority = context
-                .mainnet_authority
+                .presence_authority
                 .clone()
                 .ok_or(ServeStartError::Presence(
                     PresenceStartRefusal::PolicyUnavailable,
@@ -1135,7 +1126,7 @@ pub(crate) fn detail<G: ConsentSessionGate>(
 /// snapshot reads, when there is one, in place of the envelope summary.
 ///
 /// The island carries the consent view digest of the entry with that
-/// intent, [`mainnet_intent_consent_view_digest`], so the page stands for
+/// intent, [`presence_intent_consent_view_digest`], so the page stands for
 /// the intent it renders and for no other.
 fn render_detail<G: ConsentSessionGate>(
     state: &PresenceState<G>,
@@ -1227,7 +1218,7 @@ fn render_detail<G: ConsentSessionGate>(
         return Ok(state.settled_page(&view, session, None));
     }
     let consent = live_entry(&store, nonce).and_then(|entry| {
-        let digest = mainnet_intent_consent_view_digest(
+        let digest = presence_intent_consent_view_digest(
             &entry,
             &state.context.binding(),
             current.policy(),
@@ -1260,7 +1251,7 @@ fn render_detail<G: ConsentSessionGate>(
         _ => None,
     };
     let intent_view = intent.map(IntentView::new);
-    let page = render_mainnet_consent_page(
+    let page = render_presence_consent_page(
         &view,
         &state.context,
         &data,
@@ -1290,7 +1281,7 @@ async fn signed_revoke<G: ConsentSessionGate>(
         &headers,
         nonce,
         &body,
-        MainnetApprovalAuthority::admit_exclusive,
+        PresenceApprovalAuthority::admit_exclusive,
         |nonce| Decision::Revoke { nonce },
     )
 }
@@ -1310,7 +1301,7 @@ fn signed_action<G: ConsentSessionGate>(
     headers: &HeaderMap,
     nonce: String,
     body: &[u8],
-    admit: fn(&MainnetApprovalAuthority) -> Result<PolicyAdmission, WalletError>,
+    admit: fn(&PresenceApprovalAuthority) -> Result<PolicyAdmission, WalletError>,
     decision: impl FnOnce(String) -> Decision,
 ) -> Response {
     #[allow(
@@ -1363,7 +1354,7 @@ async fn revoke_style<G: ConsentSessionGate>(
 fn verified_blob<G: ConsentSessionGate>(
     state: &PresenceState<G>,
     store: &PendingApprovalStore,
-    current: &CurrentMainnetApprovalPolicy,
+    current: &CurrentPresencePolicy,
     nonce: &str,
     key: Option<&[u8]>,
     admission: &PolicyAdmission,
@@ -1389,7 +1380,7 @@ fn verified_blob<G: ConsentSessionGate>(
                 .ok_or_else(|| failure(Failure::PresenceChanged))?
                 .try_into()
                 .map_err(|_| failure(Failure::PresenceInvalid))?;
-            if !store.verify_mainnet_trustline_clawback_opt_in_admitted(
+            if !store.verify_protected_trustline_clawback_opt_in_admitted(
                 key,
                 &state.context.binding(),
                 code,
@@ -1462,7 +1453,7 @@ async fn challenge<G: ConsentSessionGate>(
         if let Mode::Inbox(context) = &state.mode {
             crate::decision::precheck_consent(context, &entry)?;
         }
-        let view_digest = hex::encode(mainnet_intent_consent_view_digest(
+        let view_digest = hex::encode(presence_intent_consent_view_digest(
             &entry,
             &state.context.binding(),
             current.policy(),
@@ -1474,7 +1465,7 @@ async fn challenge<G: ConsentSessionGate>(
         let now = now_ms()?;
         let instant = Instant::now();
         let pending = match &state.site {
-            Site::Loopback => issue_mainnet_intent_presence(
+            Site::Loopback => issue_intent_presence(
                 &entry,
                 &state.context.binding(),
                 current.policy(),
@@ -1484,7 +1475,7 @@ async fn challenge<G: ConsentSessionGate>(
                 instant,
             )?,
             Site::Signed(listener) => {
-                let pending = issue_mainnet_intent_presence(
+                let pending = issue_intent_presence(
                     &entry,
                     &state.context.binding(),
                     current.policy(),
@@ -1538,7 +1529,7 @@ fn verified_presence<G: ConsentSessionGate>(
     nonce: &str,
     body: &[u8],
     admission: &PolicyAdmission,
-) -> Result<(VerifiedMainnetPresence, String), WalletError> {
+) -> Result<(VerifiedPresence, String), WalletError> {
     let request: PresenceAssertionRequest =
         serde_json::from_slice(body).map_err(|_| failure(Failure::PresenceInvalid))?;
     let challenge = {
@@ -1562,15 +1553,14 @@ fn verified_presence<G: ConsentSessionGate>(
             .remove(&key)
             .ok_or_else(|| failure(Failure::PresenceConsumed))?
     };
-    let assertion = MainnetAssertionWire {
+    let assertion = PresenceAssertionWire {
         credential_id_b64url: request.credential_id_b64url,
         authenticator_data_b64url: request.authenticator_data_b64url,
         client_data_json_b64url: request.client_data_json_b64url,
         signature_der_b64url: request.signature_der_b64url,
     }
     .decode()?;
-    let presence =
-        verify_mainnet_presence(challenge.pending, assertion, now_ms()?, Instant::now())?;
+    let presence = verify_presence(challenge.pending, assertion, now_ms()?, Instant::now())?;
     state.auth.verified_admitted(&presence, admission)?;
     Ok((presence, challenge.view_digest))
 }
@@ -1617,7 +1607,7 @@ async fn assertion<G: ConsentSessionGate>(
             };
         let (store, current, intent) = state.snapshot(&nonce, Some(&admission))?;
         let entry = live_entry(&store, &nonce)?;
-        if hex::encode(mainnet_intent_consent_view_digest(
+        if hex::encode(presence_intent_consent_view_digest(
             &entry,
             &state.context.binding(),
             current.policy(),
@@ -1638,7 +1628,7 @@ async fn assertion<G: ConsentSessionGate>(
                     )?),
                 },
                 match state.site {
-                    Site::Loopback => RequestIdentity::Mainnet(presence),
+                    Site::Loopback => RequestIdentity::Presence(presence),
                     Site::Signed(_) => RequestIdentity::SignedOrigin(presence),
                 },
                 admission,
@@ -1756,7 +1746,7 @@ async fn signed_reject<G: ConsentSessionGate>(
         &headers,
         nonce,
         &body,
-        MainnetApprovalAuthority::admit,
+        PresenceApprovalAuthority::admit,
         |nonce| Decision::Reject { nonce },
     )
 }
@@ -1803,7 +1793,7 @@ async fn script<G: ConsentSessionGate>(
     State(state): State<Arc<PresenceState<G>>>,
     headers: HeaderMap,
 ) -> Response {
-    session_script(&state, &headers, include_bytes!("web/mainnet-presence.js"))
+    session_script(&state, &headers, include_bytes!("web/presence.js"))
 }
 
 async fn app_shared_script(

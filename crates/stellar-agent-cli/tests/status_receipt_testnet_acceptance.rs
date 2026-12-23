@@ -517,7 +517,7 @@ fn seed_retained(profile: &Profile) -> String {
         predecessor: None,
         approval_operation: None,
         chain: profile.chain_id,
-        consumer: stellar_agent_network::mainnet::MainnetConsumer::CliPay,
+        consumer: stellar_agent_network::checked::CheckedConsumer::CliPay,
         binding: DomainBinding::Transaction {
             unsigned_envelope_sha256: envelope,
             tx_hash,
@@ -533,12 +533,12 @@ fn seed_retained(profile: &Profile) -> String {
             rule_index: 0,
             evaluated_at_ms: now_ms,
             governing_until_ms: now_ms + 600_000,
-            scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+            scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
         }),
         chain_deadline_ms: None,
         restriction_end_ms: None,
         authorization_ttl_ms: 60_000,
-        bindings: stellar_agent_network::mainnet::digest::BindingFacts {
+        bindings: stellar_agent_network::checked::digest::BindingFacts {
             endpoint: None,
             signer: [2; 32],
             policy: [3; 32],
@@ -800,7 +800,7 @@ async fn shared_wallet_cli_clear_is_visible_to_mcp_status() {
         predecessor: None,
         approval_operation: None,
         chain: shared_profile.chain_id,
-        consumer: stellar_agent_network::mainnet::MainnetConsumer::CliPay,
+        consumer: stellar_agent_network::checked::CheckedConsumer::CliPay,
         binding: DomainBinding::Transaction {
             unsigned_envelope_sha256: envelope,
             tx_hash,
@@ -816,12 +816,12 @@ async fn shared_wallet_cli_clear_is_visible_to_mcp_status() {
             rule_index: 0,
             evaluated_at_ms: now_ms,
             governing_until_ms: now_ms + 600_000,
-            scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+            scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
         }),
         chain_deadline_ms: None,
         restriction_end_ms: None,
         authorization_ttl_ms: 60_000,
-        bindings: stellar_agent_network::mainnet::digest::BindingFacts {
+        bindings: stellar_agent_network::checked::digest::BindingFacts {
             endpoint: None,
             signer: [2; 32],
             policy: [3; 32],

@@ -63,7 +63,7 @@ impl DurableConsents {
 
 impl ConsentRecording for DurableConsents {
     fn check_revocation(&self, nonce: &str) -> Result<(), WalletError> {
-        use stellar_agent_network::mainnet::MainnetPrecondition;
+        use stellar_agent_network::checked::CheckedPrecondition;
         use stellar_agent_network::policy_state::{
             ApprovalState, ApprovalStatus, WindowStoreError,
         };
@@ -73,7 +73,7 @@ impl ConsentRecording for DurableConsents {
         if view.is_some_and(|view| view.record.state == ApprovalState::Revoked) {
             return Err(stellar_agent_network::operation_entry::operation_refusal(
                 WindowStoreError::AuthorizationRefused {
-                    precondition: MainnetPrecondition::ApprovalRevoked,
+                    precondition: CheckedPrecondition::ApprovalRevoked,
                 },
             ));
         }
@@ -163,10 +163,10 @@ mod tests {
     use stellar_agent_core::approval::{
         ConsentAudit, ConsentAuthorization, PendingApproval, PendingApprovalStore, Surface,
         approval_view_digest, attest::attest_and_persist_with_row, attest_and_persist,
-        mainnet_fixtures::ATTESTATION_KEY,
+        protected_fixtures::ATTESTATION_KEY,
     };
     use stellar_agent_core::policy::state_lock::{lock_requests, window_lock_path};
-    use stellar_agent_network::mainnet::MainnetPrecondition;
+    use stellar_agent_network::checked::CheckedPrecondition;
     use stellar_agent_network::policy_state::approvals::{
         ConsentDeliveryV1, ConsentEvidenceEnforcementGuard, UnreadableSiblingProfile,
     };
@@ -274,7 +274,7 @@ mod tests {
             &f.core.binding(),
             Surface::Serve,
             ConsentAudit::Writer(&mut f.core.audit_writer()),
-            ConsentAuthorization::Mainnet {
+            ConsentAuthorization::Presence {
                 presence: f.core.presence(&f.entry, &policy),
                 policy: &policy,
             },
@@ -302,7 +302,7 @@ mod tests {
             &f.core.binding(),
             Surface::Cli,
             ConsentAudit::Writer(&mut writer),
-            ConsentAuthorization::Mainnet {
+            ConsentAuthorization::Presence {
                 presence: f.presence(),
                 policy: &policy,
             },
@@ -314,7 +314,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn durable_consents_uses_shared_completion_refusal() {
         use stellar_agent_network::operation_entry::consent_test_seam::{Stage, refuse_once};
@@ -343,7 +343,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn inbox_precheck_requires_a_real_record_in_both_listeners() {
         for signed in [false, true] {
@@ -398,7 +398,7 @@ mod tests {
                     approval_view_digest(entry, &context.context.binding()).unwrap(),
                 ),
             },
-            RequestIdentity::Mainnet(f.core.presence(entry, &f.core.current_policy())),
+            RequestIdentity::Presence(f.core.presence(entry, &f.core.current_policy())),
         )
     }
 
@@ -412,16 +412,16 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn retained_testnet_origin_refuses_public_ordinary_consent() {
         use stellar_agent_core::approval::{
-            ApprovalContext, mainnet_fixtures::MainnetConsentFixture,
+            ApprovalContext, protected_fixtures::ProtectedConsentFixture,
         };
         use stellar_agent_core::profile::caip2::Caip2;
         for attested in [false, true] {
             let f = Fixture::from_core_of(
-                MainnetConsentFixture::on_chain("retained-local", Caip2::Testnet),
+                ProtectedConsentFixture::on_chain("retained-local", Caip2::Testnet),
                 ApprovedKind::Payment,
             );
             if attested {
@@ -490,10 +490,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn protected_testnet_decision_publishes_all_durable_kinds() {
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::caip2::Caip2;
         for kind in [
             ApprovedKind::Payment,
@@ -502,7 +502,7 @@ mod tests {
             ApprovedKind::X402Payment,
         ] {
             let mut f = Fixture::from_core_of(
-                MainnetConsentFixture::on_chain("testnet-record", Caip2::Testnet),
+                ProtectedConsentFixture::on_chain("testnet-record", Caip2::Testnet),
                 kind,
             );
             let _published = publish(&mut f, true).await;
@@ -526,10 +526,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn protected_local_consent_completes_once_before_response() {
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::caip2::Caip2;
         for kind in [
             ApprovedKind::Payment,
@@ -537,7 +537,7 @@ mod tests {
             ApprovedKind::Trustline,
             ApprovedKind::X402Payment,
         ] {
-            let core = MainnetConsentFixture::on_chain("local-completion", Caip2::Testnet);
+            let core = ProtectedConsentFixture::on_chain("local-completion", Caip2::Testnet);
             let mut f = Fixture::from_core_of(core, kind);
             let _published = publish(&mut f, true).await;
             let (listener, browser) = Browser::start(&f, false).await;
@@ -567,7 +567,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn durable_revocation_probe_refuses_corrupt_state() {
         let f = Fixture::new();
@@ -585,10 +585,10 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn revoked_consent_refuses_before_attestation_audit() {
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::caip2::Caip2;
         for chain in [Caip2::Mainnet, Caip2::Testnet] {
             for kind in [
@@ -598,7 +598,7 @@ mod tests {
                 ApprovedKind::X402Payment,
             ] {
                 let f = Fixture::from_core_of(
-                    MainnetConsentFixture::on_chain("revoked-consent", chain),
+                    ProtectedConsentFixture::on_chain("revoked-consent", chain),
                     kind,
                 );
                 let context = f.context();
@@ -632,7 +632,7 @@ mod tests {
                             approval_view_digest(&f.entry, &context.context.binding()).unwrap(),
                         ),
                     },
-                    RequestIdentity::Mainnet(presence),
+                    RequestIdentity::Presence(presence),
                 );
                 assert_eq!(outcome, Outcome::Unavailable);
                 assert_eq!(attested_rows(&f), 0);
@@ -645,14 +645,14 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn protected_local_revocation_survives_switch_and_race() {
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::caip2::Caip2;
         for disabled in [false, true] {
             let f = Fixture::from_core_of(
-                MainnetConsentFixture::on_chain("local-revoke", Caip2::Testnet),
+                ProtectedConsentFixture::on_chain("local-revoke", Caip2::Testnet),
                 ApprovedKind::Payment,
             );
             let context = f.context();
@@ -697,13 +697,13 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn operator_status_of_local_protected_consent_is_read_only() {
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::caip2::Caip2;
         let f = Fixture::from_core_of(
-            MainnetConsentFixture::on_chain("local-status", Caip2::Testnet),
+            ProtectedConsentFixture::on_chain("local-status", Caip2::Testnet),
             ApprovedKind::Payment,
         );
         let (listener, browser) = Browser::start(&f, false).await;
@@ -745,13 +745,13 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn local_decision_status_is_read_only_on_both_surfaces() {
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::caip2::Caip2;
         let f = Fixture::from_core_of(
-            MainnetConsentFixture::on_chain("status-local-decision", Caip2::Testnet),
+            ProtectedConsentFixture::on_chain("status-local-decision", Caip2::Testnet),
             ApprovedKind::Payment,
         );
         assert!(matches!(approve(&f, &f.entry), Outcome::Attested { .. }));
@@ -925,7 +925,7 @@ mod tests {
     /// also commits its verified direct delivery; a compatibility consent
     /// commits none.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn serve_installs_the_consent_adapter_for_both_listeners() {
         for (signed, published) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -989,7 +989,7 @@ mod tests {
     /// The consent commit runs after the inbox store is released: inside the
     /// window commit, another handle opens the inbox store.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn consent_paths_hold_no_inbox_lock_across_the_window_commit() {
         let f = Fixture::new();
@@ -1014,7 +1014,7 @@ mod tests {
     /// approve completes the consent from the stored receipt as `recovered`,
     /// writes no second row, and keeps its refusal.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn a_crashed_consent_commit_recovers_without_a_second_row() {
         let f = Fixture::new();
@@ -1060,7 +1060,7 @@ mod tests {
     /// the lock itself at that moment, so the completion's commit finds both
     /// released.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn consent_requests_no_window_lock_while_the_inbox_is_held() {
         for published in [true, false] {
@@ -1156,7 +1156,7 @@ mod tests {
     /// attests and commits one consent; the two rows name the same nonce.
     /// A published consent behaves the same and commits its direct delivery.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn a_crash_after_the_row_approves_again_with_one_consent() {
         for published in [false, true] {
@@ -1205,7 +1205,7 @@ mod tests {
     /// attested entry. The stored page recovers the consent from the stored
     /// receipt once; a second page writes nothing and no route writes a row.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn a_crash_after_the_attestation_recovers_once() {
         let f = Fixture::new();
@@ -1234,7 +1234,7 @@ mod tests {
     /// the approve reports no attestation. A repeated approve changes nothing
     /// and keeps its refusal.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn a_crash_after_the_commit_keeps_one_consent() {
         let f = Fixture::new();
@@ -1265,7 +1265,7 @@ mod tests {
     /// under the later one the record reads expired and no mint admits it.
     /// Neither writes a row.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn a_restart_clock_neither_revives_nor_releases_early() {
         for later in [false, true] {
@@ -1289,7 +1289,7 @@ mod tests {
                 matches!(
                     refused,
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::ApprovalExpired
+                        precondition: CheckedPrecondition::ApprovalExpired
                     })
                 ),
                 "{later}: {refused:?}"
@@ -1302,7 +1302,7 @@ mod tests {
     /// Two stored pages served at once both recover the same consent: one
     /// consent, both pages show the blob, and no row is written.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn competing_recoveries_record_one_consent() {
         let f = Fixture::new();
@@ -1328,7 +1328,7 @@ mod tests {
     /// the record keeps every lifecycle path, a revocation lookup and a no-op
     /// repeat, while its mint refuses as revoked.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn an_unusable_record_hides_the_blob_and_keeps_its_lifecycle() {
         let f = Fixture::new();
@@ -1352,7 +1352,7 @@ mod tests {
         assert!(matches!(
             f.store.mint_authorization(f.core.profile(), &f.mint()),
             Err(WindowStoreError::AuthorizationRefused {
-                precondition: MainnetPrecondition::ApprovalRevoked
+                precondition: CheckedPrecondition::ApprovalRevoked
             })
         ));
     }
@@ -1367,7 +1367,7 @@ mod tests {
     /// `routed_admission_refuses_pins_and_orphans` pins. The missing record
     /// is `inbox_precheck_requires_a_real_record_in_both_listeners`.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn inbox_challenge_requires_reservation_in_both_listeners() {
         for kind in listed_kinds() {
@@ -1433,7 +1433,7 @@ mod tests {
     /// a ready scope issues it, the consent answers `attested`, and its
     /// record holds direct delivery.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn activation_matrix_listener_rows() {
         use stellar_agent_network::policy_state::approvals::delivery_enforced;
@@ -1745,7 +1745,7 @@ mod tests {
                                 approval_view_digest(&f.entry, &context.context.binding()).unwrap(),
                             ),
                         },
-                        RequestIdentity::Mainnet(f.presence()),
+                        RequestIdentity::Presence(f.presence()),
                     );
                     assert!(
                         matches!(

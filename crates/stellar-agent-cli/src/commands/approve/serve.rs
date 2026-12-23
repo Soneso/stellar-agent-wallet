@@ -61,7 +61,7 @@ use stellar_agent_network::keyring::init_platform_keyring_store;
 
 use crate::commands::profile::policy_check::guard_consent_operator_open;
 use crate::commands::smart_account::common::open_audit_writer;
-use crate::common::mainnet_presence::OpenMode;
+use crate::common::presence::OpenMode;
 use crate::common::private_open;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::render::render_json;
@@ -222,7 +222,7 @@ pub(super) async fn run(args: ServeArgs) -> i32 {
 
     if protected {
         let authority =
-            stellar_agent_core::approval::MainnetApprovalAuthority::for_profile(&profile_name)
+            stellar_agent_core::approval::PresenceApprovalAuthority::for_profile(&profile_name)
                 .and_then(|authority| {
                     if !args.remote {
                         context.context.check_policy(&authority.load_current()?)?;
@@ -230,7 +230,7 @@ pub(super) async fn run(args: ServeArgs) -> i32 {
                     Ok(authority)
                 });
         match authority {
-            Ok(authority) => context = context.with_mainnet_authority(authority),
+            Ok(authority) => context = context.with_presence_authority(authority),
             Err(error) => {
                 render_json(&Envelope::<()>::err(&error));
                 return 1;
@@ -315,7 +315,7 @@ pub(super) fn install_durable_access(
 ) -> DecisionContext {
     let access =
         super::revoke::DurableRevocations::new(name, profile, context.audit_writer.clone());
-    let intents = crate::common::mainnet_presence::StoredIntents::new(&context.store_path, name);
+    let intents = crate::common::presence::StoredIntents::new(&context.store_path, name);
     context
         .with_intent_lookup(std::sync::Arc::new(intents))
         .with_revocation_access(std::sync::Arc::new(access))
@@ -448,7 +448,7 @@ async fn run_remote(
     context: DecisionContext,
     page_identity: PageIdentity,
 ) -> i32 {
-    let interrupt = crate::common::mainnet_presence::register_interrupt().await;
+    let interrupt = crate::common::presence::register_interrupt().await;
     let Some(remote_config) = remote_config.filter(|c| c.enabled) else {
         let err = WalletError::Internal(InternalError::UnexpectedState {
             detail: "approve.remote_not_configured: profile has no enabled [remote_approval] \
@@ -525,7 +525,7 @@ async fn run_remote(
     };
 
     #[cfg(any(test, feature = "test-helpers"))]
-    crate::common::mainnet_presence::remote_test_ready(&handle).await;
+    crate::common::presence::remote_test_ready(&handle).await;
 
     if signed {
         print_signed_remote_startup(handle.public_origin());
@@ -803,9 +803,9 @@ pub(crate) mod tests {
         use std::sync::{Arc, Mutex};
         use stellar_agent_approval_ui::presence::test_support::PresenceClient;
         use stellar_agent_core::approval::{
-            PendingApprovalStore, mainnet_fixtures::MainnetConsentFixture,
+            PendingApprovalStore, protected_fixtures::ProtectedConsentFixture,
         };
-        let fixture = MainnetConsentFixture::new("main");
+        let fixture = ProtectedConsentFixture::new("main");
         // The unkeyed log serves the operator-open flag, not a published consent.
         let _unpublished =
             stellar_agent_network::policy_state::approvals::ConsentEvidenceDisableGuard::every_kind(
@@ -837,7 +837,7 @@ pub(crate) mod tests {
             )),
             None,
         )
-        .with_mainnet_authority(fixture.authority())
+        .with_presence_authority(fixture.authority())
         .with_consent_recording(Arc::new(
             super::super::consent_record::DurableConsents::new(fixture.name(), fixture.profile()),
         ));
@@ -894,11 +894,11 @@ pub(crate) mod tests {
     /// its used parent authorization; the child mint reads the durable record.
     #[cfg(feature = "mainnet-write")]
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn surface_revocation_refuses_child_mint_under_used_parent() {
         use stellar_agent_approval_ui::decision::RevocationAccess as _;
-        use stellar_agent_network::mainnet::{MainnetConsumer, MessageDomain};
+        use stellar_agent_network::checked::{CheckedConsumer, MessageDomain};
         use stellar_agent_network::policy_state::approvals::ApprovalState;
         use stellar_agent_network::policy_state::{ConsumptionBinding, DomainBinding};
         let mut f = super::super::revoke::tests::Fixture::new();
@@ -909,7 +909,7 @@ pub(crate) mod tests {
             server_key: [3; 32],
         };
         let mut parent = f.mint();
-        parent.consumer = MainnetConsumer::X402Authenticated;
+        parent.consumer = CheckedConsumer::X402Authenticated;
         parent.binding = DomainBinding::Message {
             domain: domain.clone(),
             content_digest: [4; 32],
@@ -921,7 +921,7 @@ pub(crate) mod tests {
             .store
             .mint_authorization(f.core.profile(), &parent)
             .unwrap();
-        stellar_agent_network::mainnet::test_support::consume_minted(
+        stellar_agent_network::checked::test_support::consume_minted(
             &f.store,
             f.core.profile(),
             &parent,
@@ -958,7 +958,7 @@ pub(crate) mod tests {
                 Err(
                     stellar_agent_network::policy_state::WindowStoreError::AuthorizationRefused {
                         precondition:
-                            stellar_agent_network::mainnet::MainnetPrecondition::ApprovalRevoked
+                            stellar_agent_network::checked::CheckedPrecondition::ApprovalRevoked
                     }
                 )
             ),
@@ -975,11 +975,11 @@ pub(crate) mod tests {
     /// revocation keeps its lifetime.
     #[cfg(feature = "mainnet-write")]
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn revocation_refuses_the_payment_authorization_under_a_used_message() {
         use stellar_agent_approval_ui::decision::RevocationAccess as _;
-        use stellar_agent_network::mainnet::{MainnetConsumer, MainnetPrecondition, MessageDomain};
+        use stellar_agent_network::checked::{CheckedConsumer, CheckedPrecondition, MessageDomain};
         use stellar_agent_network::policy_state::{
             ConsumptionBinding, DomainBinding, WindowStoreError,
         };
@@ -992,7 +992,7 @@ pub(crate) mod tests {
         };
         // The SEP-10 message leg consumes the approval.
         let mut message = f.mint();
-        message.consumer = MainnetConsumer::X402Authenticated;
+        message.consumer = CheckedConsumer::X402Authenticated;
         message.binding = DomainBinding::Message {
             domain: domain.clone(),
             content_digest: [4; 32],
@@ -1004,7 +1004,7 @@ pub(crate) mod tests {
             .store
             .mint_authorization(f.core.profile(), &message)
             .unwrap();
-        stellar_agent_network::mainnet::test_support::consume_minted(
+        stellar_agent_network::checked::test_support::consume_minted(
             &f.store,
             f.core.profile(),
             &message,
@@ -1044,13 +1044,13 @@ pub(crate) mod tests {
             matches!(
                 result,
                 Err(WindowStoreError::AuthorizationRefused {
-                    precondition: MainnetPrecondition::ApprovalRevoked
+                    precondition: CheckedPrecondition::ApprovalRevoked
                 })
             ),
             "the payment authorization is minted after the revocation: {result:?}"
         );
         assert_eq!(
-            MainnetPrecondition::ApprovalRevoked.label(),
+            CheckedPrecondition::ApprovalRevoked.label(),
             "approval_revoked"
         );
         assert_eq!(
@@ -1069,14 +1069,14 @@ pub(crate) mod tests {
             assert!(!stderr.contains("http") && !stderr.contains("listens"));
             return;
         }
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         for (signed, remote, code) in [
             (false, false, "approval.presence_browser_required"),
             (true, false, "approval.presence_browser_required"),
             (false, true, "approval.mainnet_remote_unsupported"),
             (true, true, "internal.unexpected_state"),
         ] {
-            let mut fixture = MainnetConsentFixture::on_chain(
+            let mut fixture = ProtectedConsentFixture::on_chain(
                 &format!("serve-testnet-{signed}-{remote}"),
                 stellar_agent_core::profile::caip2::Caip2::Testnet,
             );
@@ -1126,11 +1126,11 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn protected_serve_refusals_precede_presence_state() {
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::caip2::Caip2;
         for chain in [Caip2::Mainnet, Caip2::Testnet] {
             for mode in ["remote", "no-open", "operator"] {
-                let fixture = MainnetConsentFixture::on_chain(
+                let fixture = ProtectedConsentFixture::on_chain(
                     &format!("serve-order-{}-{mode}", chain.is_mainnet()),
                     chain,
                 );
@@ -1234,11 +1234,11 @@ pub(crate) mod tests {
             );
         }
         let fixture =
-            stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::new("main");
+            stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::new("main");
         let entry = fixture.payment(60_000);
         let context =
             stellar_agent_core::approval::ApprovalContext::from_profile("main", fixture.profile());
-        let error = crate::common::mainnet_presence::acquire_mainnet_presence(
+        let error = crate::common::presence::acquire_presence(
             &entry,
             &context,
             &fixture.authority(),
@@ -1253,8 +1253,8 @@ pub(crate) mod tests {
         );
         #[cfg(feature = "mainnet-write")]
         {
-            use crate::common::mainnet_confirm::{
-                ClassicCliConsumer, MainnetWriteSummary, confirm_mainnet_write,
+            use crate::common::protected_confirm::{
+                ClassicCliConsumer, ProtectedWriteSummary, confirm_protected_write,
             };
             let key = &fixture.profile().audit_log_hash_chain_key_id;
             stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account)
@@ -1263,7 +1263,7 @@ pub(crate) mod tests {
                 fixture.profile(),
                 &stellar_agent_core::profile::name::ResolvedProfileName::from_flag("main"),
                 &fixture.home().join("profiles"),
-                stellar_agent_network::MainnetEndpointFlags::default(),
+                stellar_agent_network::CheckedEndpointFlags::default(),
             )
             .unwrap();
             let envelope = stellar_agent_test_support::SignedTestEnvelope::builder([8; 32])
@@ -1271,20 +1271,20 @@ pub(crate) mod tests {
                 .sequence(2)
                 .amount_stroops(17)
                 .build();
-            let summary = MainnetWriteSummary::from_envelope(
+            let summary = ProtectedWriteSummary::from_envelope(
                 envelope.envelope_xdr(),
                 ClassicCliConsumer::Pay,
                 100,
             )
             .unwrap();
-            let handle = crate::common::mainnet_confirm::tests::prepared_operation(
+            let handle = crate::common::protected_confirm::tests::prepared_operation(
                 &context,
                 "serve-browser-refusal",
                 envelope.envelope_xdr(),
             );
             let error = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
-                confirm_mainnet_write(
+                confirm_protected_write(
                     &summary,
                     600_000,
                     &context,
@@ -1292,7 +1292,7 @@ pub(crate) mod tests {
                     &fixture.store_path(),
                     &handle,
                     stellar_agent_core::audit_log::PolicyDecision::Allow,
-                    &crate::common::mainnet_confirm::tests::governing(
+                    &crate::common::protected_confirm::tests::governing(
                         &context,
                         &fixture.current_policy(),
                         600_000,

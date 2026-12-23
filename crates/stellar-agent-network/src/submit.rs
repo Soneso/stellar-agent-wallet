@@ -91,12 +91,12 @@ use stellar_xdr::{
     TransactionEnvelope, TransactionResult, TransactionResultResult,
 };
 
+use crate::checked::authorization::{Authorization, Transaction as TransactionUse};
+use crate::checked::consumed::AuthorizationConsumed;
+use crate::checked::refusal::AuthorizedPathError;
+use crate::checked::{AuthorizationDomain, CheckedConsumer, CheckedPrecondition};
 use crate::client::{RpcEndpoint, StellarRpcClient, rpc_unreachable, unexpected_status};
 use crate::endpoint_identity::SubmitOracle;
-use crate::mainnet::authorization::{Authorization, Transaction as TransactionUse};
-use crate::mainnet::consumed::AuthorizationConsumed;
-use crate::mainnet::refusal::AuthorizedPathError;
-use crate::mainnet::{AuthorizationDomain, MainnetConsumer, MainnetPrecondition};
 use crate::retry::{
     RetryPolicy, StartedByError, is_retryable_poll_error, is_retryable_send_error,
     retry_with_backoff_started_by,
@@ -838,7 +838,7 @@ enum Admission<'a, C: CheckedChain> {
     /// it, and the oracle client that may confirm a negative answer.
     Authorized {
         grant: Box<SubmitGrant<C>>,
-        consumer: MainnetConsumer,
+        consumer: CheckedConsumer,
         oracle: Option<&'a StellarRpcClient>,
         recorder: &'a dyn SubmissionRecorder,
     },
@@ -877,8 +877,8 @@ impl From<AuthorizedPathError> for WorkflowError {
     }
 }
 
-impl From<crate::mainnet::MainnetAuthorizationError> for WorkflowError {
-    fn from(error: crate::mainnet::MainnetAuthorizationError) -> Self {
+impl From<crate::checked::CheckedAuthorizationError> for WorkflowError {
+    fn from(error: crate::checked::CheckedAuthorizationError) -> Self {
         Self::Authorized(error.into())
     }
 }
@@ -997,13 +997,13 @@ where
     let authorized_send_by = if let Some(now_ms) = now_ms {
         let unix_ms = authorized_send_by_ms(&envelope)?;
         let ahead_ms = unix_ms.checked_sub(now_ms).filter(|ms| *ms > 0).ok_or(
-            AuthorizedPathError::Refused(MainnetPrecondition::DeadlineWithinMargin),
+            AuthorizedPathError::Refused(CheckedPrecondition::DeadlineWithinMargin),
         )?;
         Some(SendBy {
             at: tokio::time::Instant::now()
                 .checked_add(Duration::from_millis(ahead_ms))
                 .ok_or(AuthorizedPathError::Refused(
-                    MainnetPrecondition::DeadlineTooFar,
+                    CheckedPrecondition::DeadlineTooFar,
                 ))?,
             unix_ms,
         })
@@ -1017,7 +1017,7 @@ where
     // it. Refused here so it costs no round trip.
     reject_v0_envelope(&envelope)?;
     if authorized.is_some() && !matches!(envelope, TransactionEnvelope::Tx(_)) {
-        return Err(AuthorizedPathError::Refused(MainnetPrecondition::BindingMismatch).into());
+        return Err(AuthorizedPathError::Refused(CheckedPrecondition::BindingMismatch).into());
     }
     let envelope = &envelope;
     // An authorized probe requires the checked profile's actual chain under
@@ -1117,7 +1117,7 @@ where
                     network_passphrase,
                 )? {
                     return Err(AuthorizedPathError::Refused(
-                        MainnetPrecondition::SignerKeyMismatch,
+                        CheckedPrecondition::SignerKeyMismatch,
                     )
                     .into());
                 }
@@ -1229,7 +1229,7 @@ impl<C: CheckedChain> SubmitGrant<C> {
         self,
     ) -> (
         Self,
-        Option<crate::mainnet::restriction::ToolsetRestriction>,
+        Option<crate::checked::restriction::ToolsetRestriction>,
     ) {
         let Self::Tx(mut authorization) = self;
         let restriction = authorization.payload._restriction.take();
@@ -1277,7 +1277,7 @@ impl From<SubmitGrant<Testnet>> for RecorderSubmitGrant {
 ///    binding is the authority on the endpoint, so the URL heuristic of
 ///    [`refuse_mainnet_write`] does not apply.
 /// 2. The envelope is decoded. Its send-by instant is its `maxTime` less
-///    [`MAINNET_SEND_MARGIN_SECONDS`](crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS):
+///    [`PROTECTED_SEND_MARGIN_SECONDS`](crate::checked::resolve::PROTECTED_SEND_MARGIN_SECONDS):
 ///    an envelope without a deadline, and one whose send-by instant the
 ///    gate's clock reading has reached, are refused before any request. A
 ///    legacy `TxV0` envelope is refused, and only a `Tx` envelope is sent
@@ -1394,7 +1394,7 @@ pub async fn submit_authorized_transaction_and_wait<C: CheckedChain>(
     network_passphrase: &str,
     signer_kind: Option<SubmissionSignerKind>,
     recorder: &dyn SubmissionRecorder,
-    consumer: MainnetConsumer,
+    consumer: CheckedConsumer,
     grant: SubmitGrant<C>,
 ) -> Result<SubmissionResult, WalletError>
 where
@@ -1429,7 +1429,7 @@ pub(crate) async fn authorized_submission<C: CheckedChain>(
     network_passphrase: &str,
     signer_kind: Option<SubmissionSignerKind>,
     recorder: &dyn SubmissionRecorder,
-    consumer: MainnetConsumer,
+    consumer: CheckedConsumer,
     grant: SubmitGrant<C>,
 ) -> Result<SubmissionResult, AuthorizedPathError>
 where
@@ -1455,31 +1455,33 @@ where
 
 /// The instant after which no send attempt of the authorized `envelope`
 /// starts, in Unix milliseconds: its `maxTime` less
-/// [`MAINNET_SEND_MARGIN_SECONDS`](crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS),
+/// [`PROTECTED_SEND_MARGIN_SECONDS`](crate::checked::resolve::PROTECTED_SEND_MARGIN_SECONDS),
 /// saturating at zero.
 ///
 /// # Errors
 ///
-/// [`MainnetPrecondition::DeadlineMissing`] for an envelope without a
-/// deadline; [`MainnetPrecondition::DeadlineTooFar`] if milliseconds overflow.
+/// [`CheckedPrecondition::DeadlineMissing`] for an envelope without a
+/// deadline; [`CheckedPrecondition::DeadlineTooFar`] if milliseconds overflow.
 fn authorized_send_by_ms(envelope: &TransactionEnvelope) -> Result<u64, AuthorizedPathError> {
     let max_time = crate::idempotent_submit::extract_max_time(envelope);
     if max_time == 0 {
         return Err(AuthorizedPathError::Refused(
-            MainnetPrecondition::DeadlineMissing,
+            CheckedPrecondition::DeadlineMissing,
         ));
     }
     Ok(max_time
         .checked_mul(1000)
         .ok_or(AuthorizedPathError::Refused(
-            MainnetPrecondition::DeadlineTooFar,
+            CheckedPrecondition::DeadlineTooFar,
         ))?
-        .saturating_sub(crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS.saturating_mul(1000)))
+        .saturating_sub(
+            crate::checked::resolve::PROTECTED_SEND_MARGIN_SECONDS.saturating_mul(1000),
+        ))
 }
 
 /// The authorized path's form of a send-by refusal. Before the first transaction send
 /// the send margin refused the send
-/// ([`MainnetPrecondition::DeadlineWithinMargin`]), not the timeout at
+/// ([`CheckedPrecondition::DeadlineWithinMargin`]), not the timeout at
 /// `client`; every other error is the wallet error of
 /// [`SentByError::into_wallet_error`].
 fn authorized_send_by_error(
@@ -1490,7 +1492,7 @@ fn authorized_send_by_error(
     match error {
         SentByError::Elapsed {
             sent_tx_hash: None, ..
-        } => AuthorizedPathError::Refused(MainnetPrecondition::DeadlineWithinMargin),
+        } => AuthorizedPathError::Refused(CheckedPrecondition::DeadlineWithinMargin),
         other => AuthorizedPathError::Wallet(other.into_wallet_error(client, timeout)),
     }
 }
@@ -1522,13 +1524,13 @@ fn checked_submit_gate<C: CheckedChain>(
     network_passphrase: &str,
     authority: &str,
     client_id: u64,
-    consumer: MainnetConsumer,
+    consumer: CheckedConsumer,
     authorization: &Authorization<C, TransactionUse>,
     now_ms: u64,
 ) -> Result<(), AuthorizedPathError> {
     let chain = stellar_agent_core::profile::caip2::Caip2::from_passphrase(network_passphrase)
         .ok_or(AuthorizedPathError::Refused(
-            MainnetPrecondition::ChainNotMainnet,
+            CheckedPrecondition::ChainNotMainnet,
         ))?;
     authorization.check_chain(chain)?;
     authorization.check_consumer(consumer)?;
@@ -1546,22 +1548,22 @@ fn checked_submit_gate<C: CheckedChain>(
 fn proof_matches(
     proof: &AuthorizationConsumed,
     intent: &SubmissionIntent,
-    authorization_id: crate::mainnet::AuthorizationId,
-) -> Result<(), MainnetPrecondition> {
+    authorization_id: crate::checked::AuthorizationId,
+) -> Result<(), CheckedPrecondition> {
     let envelope_hash =
-        tx_hash_bytes(&intent.envelope_hash).map_err(|_| MainnetPrecondition::BindingMismatch)?;
+        tx_hash_bytes(&intent.envelope_hash).map_err(|_| CheckedPrecondition::BindingMismatch)?;
     let tx_hash =
-        tx_hash_bytes(&intent.tx_hash).map_err(|_| MainnetPrecondition::BindingMismatch)?;
+        tx_hash_bytes(&intent.tx_hash).map_err(|_| CheckedPrecondition::BindingMismatch)?;
     let content =
-        crate::mainnet::digest::content_digest(AuthorizationDomain::Transaction, &tx_hash);
+        crate::checked::digest::content_digest(AuthorizationDomain::Transaction, &tx_hash);
     if *proof.envelope_hash() != envelope_hash {
-        return Err(MainnetPrecondition::BindingMismatch);
+        return Err(CheckedPrecondition::BindingMismatch);
     }
     if *proof.content_digest() != content {
-        return Err(MainnetPrecondition::ContentDigest);
+        return Err(CheckedPrecondition::ContentDigest);
     }
     if proof.authorization_id() != authorization_id {
-        return Err(MainnetPrecondition::UnknownAuthorization);
+        return Err(CheckedPrecondition::UnknownAuthorization);
     }
     Ok(())
 }
@@ -3149,10 +3151,10 @@ mod tests {
 
     /// Each submission entry future boxes the workflow future so its stack frame stays bounded.
     #[test]
-    #[serial_test::serial(keyring, mainnet_clock)]
+    #[serial_test::serial(keyring, clock)]
     #[serial_test::serial]
     fn submission_entry_futures_box_the_workflow() {
-        use crate::mainnet::authorization::tests::typed_header::{
+        use crate::checked::authorization::tests::typed_header::{
             inputs, transaction_authorization,
         };
 
@@ -3206,7 +3208,7 @@ mod tests {
                 "Test SDF Network ; September 2015",
                 None,
                 &recorder,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 grant,
             );
             let authorized_size = std::mem::size_of_val(&authorized_fut);
@@ -3219,7 +3221,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(keyring, mainnet_clock)]
+    #[serial_test::serial(keyring, clock)]
     #[serial_test::serial]
     async fn entry_refuses_unrepresentable_timeout_before_recording() {
         super::shared_tests::authorized_timeout_refuses_before_recording().await;
@@ -3248,7 +3250,7 @@ mod tests {
     #[test]
     fn authorized_deadline_milliseconds_do_not_saturate() {
         use stellar_agent_test_support::signed_envelope::SignedTestEnvelope;
-        let margin = crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS;
+        let margin = crate::checked::resolve::PROTECTED_SEND_MARGIN_SECONDS;
         for seconds in [u64::MAX, u64::MAX / 1000 + 1] {
             let signed = SignedTestEnvelope::builder([7; 32])
                 .time_bounds(0, seconds)
@@ -3261,7 +3263,7 @@ mod tests {
             assert!(matches!(
                 authorized_send_by_ms(&envelope),
                 Err(AuthorizedPathError::Refused(
-                    MainnetPrecondition::DeadlineTooFar
+                    CheckedPrecondition::DeadlineTooFar
                 ))
             ));
         }
@@ -3285,7 +3287,7 @@ mod tests {
                 None => assert!(matches!(
                     authorized_send_by_ms(&envelope),
                     Err(AuthorizedPathError::Refused(
-                        MainnetPrecondition::DeadlineMissing
+                        CheckedPrecondition::DeadlineMissing
                     ))
                 )),
             }
@@ -3346,13 +3348,13 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn muxed_contract_authorized_submit_refuses_without_recording() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use crate::mainnet::{MainnetConsumer, test_support::AuthorizedSubmissionFixture};
+        use crate::checked::{CheckedConsumer, test_support::AuthorizedSubmissionFixture};
         let f = AuthorizedSubmissionFixture::new("muxed", 1_800_000_000_000);
         let endpoint = format!("http://{}:9", std::net::Ipv4Addr::LOCALHOST);
         let client = StellarRpcClient::new(&endpoint).unwrap();
@@ -3367,7 +3369,7 @@ mod tests {
             "Public Global Stellar Network ; September 2015",
             None,
             &recorder,
-            MainnetConsumer::CliPay,
+            CheckedConsumer::CliPay,
             grant,
         )
         .await;
@@ -4988,18 +4990,18 @@ mod tests {
         use wiremock::{Mock, MockServer};
 
         use super::*;
-        use crate::mainnet::authorization::MainnetTxSignAuthorization;
-        use crate::mainnet::fixtures::{self, LedgerFixture, SEQUENCE, SIGNER_SEED, TTL_MS};
+        use crate::checked::authorization::MainnetTxSignAuthorization;
+        use crate::checked::fixtures::{self, LedgerFixture, SEQUENCE, SIGNER_SEED, TTL_MS};
         use crate::policy_state::DomainBinding;
         use crate::submission_record::WalletSubmissionRecorder;
 
         const NOW: u64 = 1_800_000_000_000;
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn detaching_restriction_retains_lease_after_grant_drop() {
-            use stellar_agent_core::mainnet::toolset_grant::{
+            use stellar_agent_core::protected::toolset_grant::{
                 ToolsetGrantEvidence, ToolsetGrantFacts,
             };
             struct Lease(
@@ -5030,7 +5032,7 @@ mod tests {
                 "detach",
             );
             let drops = Arc::new(AtomicUsize::new(0));
-            auth.payload._restriction = Some(crate::mainnet::restriction::ToolsetRestriction::new(
+            auth.payload._restriction = Some(crate::checked::restriction::ToolsetRestriction::new(
                 Box::new(Lease(
                     Arc::clone(&drops),
                     fx.profile.protection_requirements(),
@@ -5146,7 +5148,7 @@ mod tests {
                 Ok(AuthorizationConsumed::new(
                     envelope_hash,
                     content_digest,
-                    crate::mainnet::AuthorizationId::from_bytes(id),
+                    crate::checked::AuthorizationId::from_bytes(id),
                 ))
             }
 
@@ -5423,7 +5425,7 @@ mod tests {
                 &self,
                 client: &StellarRpcClient,
                 passphrase: &str,
-                consumer: MainnetConsumer,
+                consumer: CheckedConsumer,
                 recorder: &CountingRecorder<'_>,
                 authorization: MainnetTxSignAuthorization,
             ) -> Result<SubmissionResult, AuthorizedPathError> {
@@ -5449,7 +5451,7 @@ mod tests {
                 self.submit_with(
                     &self.client,
                     MAINNET_PASSPHRASE,
-                    MainnetConsumer::CliPay,
+                    CheckedConsumer::CliPay,
                     recorder,
                     authorization,
                 )
@@ -5483,7 +5485,7 @@ mod tests {
                     MAINNET_PASSPHRASE,
                     None,
                     recorder,
-                    MainnetConsumer::CliPay,
+                    CheckedConsumer::CliPay,
                     MainnetSubmitGrant::Tx(self.grant()),
                 )
                 .await
@@ -5542,7 +5544,7 @@ mod tests {
             );
         }
 
-        fn refused(result: Result<SubmissionResult, AuthorizedPathError>) -> MainnetPrecondition {
+        fn refused(result: Result<SubmissionResult, AuthorizedPathError>) -> CheckedPrecondition {
             match result {
                 Err(AuthorizedPathError::Refused(precondition)) => precondition,
                 other => panic!("expected a refusal, got {other:?}"),
@@ -5554,7 +5556,7 @@ mod tests {
         fn assert_not_consumed(
             case: &Case,
             recorder: &CountingRecorder<'_>,
-            id: crate::mainnet::AuthorizationId,
+            id: crate::checked::AuthorizationId,
         ) {
             assert_eq!(recorder.consumes(), 0, "the consumption is not entered");
             assert_eq!(recorder.pre_sends(), 0);
@@ -5562,7 +5564,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         #[cfg(feature = "test-hooks")]
         async fn shared_presend_authorized_append_failure_prevents_send() {
@@ -5595,7 +5597,7 @@ mod tests {
                     MAINNET_PASSPHRASE,
                     None,
                     &recorder,
-                    MainnetConsumer::CliPay,
+                    CheckedConsumer::CliPay,
                     MainnetSubmitGrant::Tx(grant),
                 )
                 .await
@@ -5612,7 +5614,7 @@ mod tests {
                 assert!(
                     case.fx
                         .receipts
-                        .get(&crate::mainnet::digest::envelope_hash_hex(
+                        .get(&crate::checked::digest::envelope_hash_hex(
                             case.envelope.envelope_xdr()
                         ))
                         .unwrap()
@@ -5628,7 +5630,7 @@ mod tests {
 
         /// The valid grant is consumed once and the envelope sent once.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_valid_grant_sends_once() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5648,7 +5650,7 @@ mod tests {
                 MAINNET_PASSPHRASE,
                 None,
                 &recorder,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 MainnetSubmitGrant::Tx(authorization),
             )
             .await
@@ -5679,7 +5681,7 @@ mod tests {
         /// grant is consumed once for both sends.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_resent_envelope_is_consumed_once() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5711,7 +5713,7 @@ mod tests {
         /// A grant for another client of the same endpoint is refused before
         /// any request.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_grant_for_another_client_is_refused_before_any_request() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5727,7 +5729,7 @@ mod tests {
 
             assert_eq!(
                 refused(case.submit(&recorder, authorization).await),
-                MainnetPrecondition::EndpointClient
+                CheckedPrecondition::EndpointClient
             );
             assert_eq!(requests(&case.server).await, 0);
             assert_not_consumed(&case, &recorder, id);
@@ -5736,7 +5738,7 @@ mod tests {
         /// A grant for another endpoint authority is refused before any
         /// request.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_grant_for_another_authority_is_refused_before_any_request() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5753,14 +5755,14 @@ mod tests {
 
             assert_eq!(
                 refused(case.submit(&recorder, authorization).await),
-                MainnetPrecondition::EndpointAuthority
+                CheckedPrecondition::EndpointAuthority
             );
             assert_eq!(requests(&case.server).await, 0);
             assert_not_consumed(&case, &recorder, id);
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_grant_on_testnet_is_refused_before_any_request() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5777,20 +5779,20 @@ mod tests {
                     case.submit_with(
                         &case.client,
                         TESTNET_PASSPHRASE,
-                        MainnetConsumer::CliPay,
+                        CheckedConsumer::CliPay,
                         &recorder,
                         authorization,
                     )
                     .await
                 ),
-                MainnetPrecondition::ChainNotMainnet
+                CheckedPrecondition::ChainNotMainnet
             );
             assert_eq!(requests(&case.server).await, 0);
             assert_not_consumed(&case, &recorder, id);
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn another_consumer_is_refused_before_any_request() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5807,20 +5809,20 @@ mod tests {
                     case.submit_with(
                         &case.client,
                         MAINNET_PASSPHRASE,
-                        MainnetConsumer::McpPay,
+                        CheckedConsumer::McpPay,
                         &recorder,
                         authorization,
                     )
                     .await
                 ),
-                MainnetPrecondition::ConsumerMismatch
+                CheckedPrecondition::ConsumerMismatch
             );
             assert_eq!(requests(&case.server).await, 0);
             assert_not_consumed(&case, &recorder, id);
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn an_expired_grant_is_refused_before_any_request() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5834,7 +5836,7 @@ mod tests {
 
             assert_eq!(
                 refused(case.submit(&recorder, authorization).await),
-                MainnetPrecondition::Expired
+                CheckedPrecondition::Expired
             );
             assert_eq!(requests(&case.server).await, 0);
             assert_eq!(recorder.consumes(), 0, "the consumption is not entered");
@@ -5844,7 +5846,7 @@ mod tests {
         /// An endpoint that reports another network is refused after the
         /// probe and before any send.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn an_endpoint_on_another_network_is_refused_before_the_send() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5869,7 +5871,7 @@ mod tests {
 
         /// A grant over another transaction hash is refused before the send.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn another_transaction_hash_is_refused_before_the_send() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5890,7 +5892,7 @@ mod tests {
 
             assert_eq!(
                 refused(case.submit(&recorder, authorization).await),
-                MainnetPrecondition::TxHash
+                CheckedPrecondition::TxHash
             );
             assert_not_consumed(&case, &recorder, id);
             case.server.verify().await;
@@ -5900,7 +5902,7 @@ mod tests {
         /// signature the network binding accepts, is refused because the
         /// grant's signer did not sign it.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn an_envelope_without_the_grant_signer_is_refused_before_the_send() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5921,7 +5923,7 @@ mod tests {
 
             assert_eq!(
                 refused(case.submit(&recorder, authorization).await),
-                MainnetPrecondition::SignerKeyMismatch
+                CheckedPrecondition::SignerKeyMismatch
             );
             assert_not_consumed(&case, &recorder, id);
             case.server.verify().await;
@@ -5934,7 +5936,7 @@ mod tests {
         async fn assert_tampered_proof_refused(
             label: &str,
             tamper: Tamper,
-            expected: MainnetPrecondition,
+            expected: CheckedPrecondition,
         ) {
             let case = Case::new(label).await;
             mount(&case.server, &case.envelope, MAINNET_PASSPHRASE, 0).await;
@@ -5972,7 +5974,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_proof_of_another_envelope_is_refused_before_the_send() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5981,13 +5983,13 @@ mod tests {
             assert_tampered_proof_refused(
                 "submit-proof-envelope",
                 Tamper::EnvelopeHash,
-                MainnetPrecondition::BindingMismatch,
+                CheckedPrecondition::BindingMismatch,
             )
             .await;
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_proof_of_other_content_is_refused_before_the_send() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5996,13 +5998,13 @@ mod tests {
             assert_tampered_proof_refused(
                 "submit-proof-content",
                 Tamper::ContentDigest,
-                MainnetPrecondition::ContentDigest,
+                CheckedPrecondition::ContentDigest,
             )
             .await;
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_proof_of_another_authorization_is_refused_before_the_send() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6011,7 +6013,7 @@ mod tests {
             assert_tampered_proof_refused(
                 "submit-proof-id",
                 Tamper::AuthorizationId,
-                MainnetPrecondition::UnknownAuthorization,
+                CheckedPrecondition::UnknownAuthorization,
             )
             .await;
         }
@@ -6020,7 +6022,7 @@ mod tests {
         /// oracle reports applied settles nothing: the reservation keeps the
         /// debit and the caller gets the timeout shape.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_failed_confirmation_the_oracle_reports_applied_keeps_the_reservation() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6056,7 +6058,7 @@ mod tests {
         /// oracle's result, and the submission stands: a reported failure does
         /// not release possible spending and writes no failed row.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_failed_confirmation_the_oracle_confirms_returns_the_oracle_code_and_stands() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6133,7 +6135,7 @@ mod tests {
         /// A grant without a signed oracle scope confirms nothing, and its
         /// oracle receives no request.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_failed_confirmation_without_an_oracle_scope_asks_no_oracle() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6147,7 +6149,7 @@ mod tests {
         /// primary's operator fails the profile's provider rules, confirms
         /// nothing, and receives no request.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_failed_confirmation_through_a_refused_oracle_provider_asks_no_oracle() {
             use stellar_agent_core::profile::schema::{PrimaryProviderRecord, ProviderRecord};
@@ -6177,7 +6179,7 @@ mod tests {
         /// A `FAILED` confirmation with an oracle whose read fails, and with
         /// no oracle at all, settles nothing.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_failed_confirmation_without_an_oracle_answer_keeps_the_reservation() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6231,7 +6233,7 @@ mod tests {
         /// `FAILED` for the same hash does not settle the submission, and its
         /// transaction is never asked.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_failed_confirmation_an_oracle_on_another_network_reports_keeps_the_reservation()
         {
@@ -6270,7 +6272,7 @@ mod tests {
         /// deadline, before the oracle's late `FAILED`, and the reservation
         /// stands.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_failed_confirmation_the_oracle_confirms_after_the_deadline_keeps_the_reservation()
          {
@@ -6326,7 +6328,7 @@ mod tests {
         /// deadline, the call returns the timeout shape, the transaction is
         /// never asked, and the reservation stands.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_failed_confirmation_whose_oracle_identity_answers_after_the_deadline_keeps_the_reservation()
          {
@@ -6381,7 +6383,7 @@ mod tests {
         /// mainnet: the reservation and the pending receipt stand, and the
         /// sequence stays held against a second submission.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_refused_send_keeps_the_reservation_and_the_sequence() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6458,14 +6460,14 @@ mod tests {
         /// any request: at exactly the margin, and inside it. Nothing is
         /// recorded and the authorization stays open.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn authorized_submission_refuses_inside_the_margin_before_any_request() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _storage_home =
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-            use crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS;
-            for seconds in [MAINNET_SEND_MARGIN_SECONDS, 1] {
+            use crate::checked::resolve::PROTECTED_SEND_MARGIN_SECONDS;
+            for seconds in [PROTECTED_SEND_MARGIN_SECONDS, 1] {
                 let (envelope, binding) = envelope_due_in(seconds);
                 let case = Case::with_envelope(&format!("submit-margin-{seconds}"), envelope).await;
                 mount(&case.server, &case.envelope, MAINNET_PASSPHRASE, 0).await;
@@ -6475,7 +6477,7 @@ mod tests {
 
                 assert_eq!(
                     refused(case.submit(&recorder, authorization).await),
-                    MainnetPrecondition::DeadlineWithinMargin,
+                    CheckedPrecondition::DeadlineWithinMargin,
                     "{seconds}"
                 );
                 assert_eq!(requests(&case.server).await, 0, "{seconds}");
@@ -6498,15 +6500,15 @@ mod tests {
         /// converted holds are released, the pending row is closed, the
         /// receipt is removed, and the authorization stays used.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn authorized_submission_sends_by_the_margin() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _storage_home =
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-            use crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS;
+            use crate::checked::resolve::PROTECTED_SEND_MARGIN_SECONDS;
             // The send-by instant lies one second ahead of the fixture clock.
-            let (envelope, binding) = envelope_due_in(MAINNET_SEND_MARGIN_SECONDS + 1);
+            let (envelope, binding) = envelope_due_in(PROTECTED_SEND_MARGIN_SECONDS + 1);
             let case = Case::with_envelope("submit-send-by", envelope).await;
             mount(&case.server, &case.envelope, MAINNET_PASSPHRASE, 0).await;
             let mut recorder = case.recorder(None);
@@ -6516,7 +6518,7 @@ mod tests {
 
             assert_eq!(
                 refused(case.submit(&recorder, authorization).await),
-                MainnetPrecondition::DeadlineWithinMargin
+                CheckedPrecondition::DeadlineWithinMargin
             );
             assert_eq!(recorder.consumes(), 1);
             assert_eq!(recorder.outcomes(), ["not_sent"]);
@@ -6543,7 +6545,7 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn authorized_submission_resend_past_margin_keeps_records() {
             use std::sync::atomic::AtomicBool;
@@ -6570,8 +6572,8 @@ mod tests {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _storage_home =
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-            use crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS;
-            let (envelope, binding) = envelope_due_in(MAINNET_SEND_MARGIN_SECONDS + 1);
+            use crate::checked::resolve::PROTECTED_SEND_MARGIN_SECONDS;
+            let (envelope, binding) = envelope_due_in(PROTECTED_SEND_MARGIN_SECONDS + 1);
             let case = Case::with_envelope("submit-resend-send-by", envelope).await;
             for (rpc_method, result) in [
                 ("getNetwork", get_network_result(MAINNET_PASSPHRASE)),
@@ -6644,13 +6646,13 @@ mod tests {
         /// instant: the envelope's deadline less the send margin, in Unix
         /// milliseconds.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn the_intent_carries_the_attempt_send_by() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _storage_home =
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-            use crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS;
+            use crate::checked::resolve::PROTECTED_SEND_MARGIN_SECONDS;
             let case = Case::new("submit-intent-send-by").await;
             mount(&case.server, &case.envelope, MAINNET_PASSPHRASE, 1).await;
             let recorder = case.recorder(None);
@@ -6662,7 +6664,7 @@ mod tests {
             assert_eq!(
                 recorder.send_bys(),
                 [Some(
-                    (NOW / 1000 + 120) * 1000 - MAINNET_SEND_MARGIN_SECONDS * 1000
+                    (NOW / 1000 + 120) * 1000 - PROTECTED_SEND_MARGIN_SECONDS * 1000
                 )]
             );
             case.server.verify().await;
@@ -6671,7 +6673,7 @@ mod tests {
         /// A refusal leaves the public entry point as the generic mainnet
         /// authorization refusal.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_refused_grant_reports_the_authorization_refusal() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6689,7 +6691,7 @@ mod tests {
                 MAINNET_PASSPHRASE,
                 None,
                 &recorder,
-                MainnetConsumer::McpPay,
+                CheckedConsumer::McpPay,
                 MainnetSubmitGrant::Tx(case.grant()),
             )
             .await

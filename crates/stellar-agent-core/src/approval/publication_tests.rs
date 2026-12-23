@@ -15,8 +15,8 @@ use super::*;
 use crate::approval::attest::{
     ConsentAudit, ConsentAuthorization, Surface, attest_and_persist, attest_and_persist_with_row,
 };
-use crate::approval::mainnet_fixtures::{ATTESTATION_KEY, MainnetConsentFixture};
-use crate::approval::presence::{MAINNET_CHAIN_ID, mainnet_consent_subject};
+use crate::approval::presence::{MAINNET_CHAIN_ID, presence_consent_subject};
+use crate::approval::protected_fixtures::{ATTESTATION_KEY, ProtectedConsentFixture};
 use crate::approval::store::{DEFAULT_TTL_MS, PendingApprovalStore};
 
 const PROFILE: &str = "main";
@@ -32,7 +32,7 @@ fn now_ms() -> u64 {
 /// keyed outbox, its attested entry as reopened from disk, and the returned
 /// queued reference.
 fn strict_consent(
-    fixture: &MainnetConsentFixture,
+    fixture: &ProtectedConsentFixture,
     entry: &PendingApproval,
     queued: bool,
 ) -> (PendingApproval, Option<OutboxRowRef>) {
@@ -66,7 +66,7 @@ fn strict_consent(
         } else {
             ConsentAudit::Writer(&mut writer)
         },
-        ConsentAuthorization::Mainnet {
+        ConsentAuthorization::Presence {
             presence: fixture.presence(entry, &policy),
             policy: &policy,
         },
@@ -112,7 +112,7 @@ fn verdict(entry: &PendingApproval, binding: &AttestationBinding<'_>) -> Result<
 fn publication_handoff_is_authenticated_and_atomic() {
     let refused = Err("approval.attestation_invalid");
     for queued in [false, true] {
-        let fixture = MainnetConsentFixture::new(PROFILE);
+        let fixture = ProtectedConsentFixture::new(PROFILE);
         let entry = fixture.payment(DEFAULT_TTL_MS);
         let (stored, reference) = strict_consent(&fixture, &entry, queued);
         let binding = fixture.binding();
@@ -122,10 +122,10 @@ fn publication_handoff_is_authenticated_and_atomic() {
         assert_eq!(verified.is_direct_anchored(), !queued);
         assert_eq!(
             verified.subject(),
-            mainnet_consent_subject(&stored, &binding).unwrap()
+            presence_consent_subject(&stored, &binding).unwrap()
         );
 
-        let sibling_fixture = MainnetConsentFixture::new(PROFILE);
+        let sibling_fixture = ProtectedConsentFixture::new(PROFILE);
         let other = sibling_fixture.payment(DEFAULT_TTL_MS);
         let (sibling, _) = strict_consent(&sibling_fixture, &other, queued);
         let edits: [(&str, Box<Edit<'_>>); 8] = [
@@ -234,7 +234,7 @@ fn publication_handoff_canonical_vectors() {
     use hmac::Mac as _;
     use sha2::Digest as _;
     for queued in [false, true] {
-        let fixture = MainnetConsentFixture::new(PROFILE);
+        let fixture = ProtectedConsentFixture::new(PROFILE);
         let entry = fixture.payment(DEFAULT_TTL_MS);
         let (stored, reference) = strict_consent(&fixture, &entry, queued);
         let binding = fixture.binding();
@@ -249,7 +249,7 @@ fn publication_handoff_canonical_vectors() {
         prefixed(&mut expected, &stored.approval_nonce);
         prefixed(&mut expected, "PaymentSimulated");
         expected.push(1);
-        expected.extend_from_slice(&mainnet_consent_subject(&stored, &binding).unwrap());
+        expected.extend_from_slice(&presence_consent_subject(&stored, &binding).unwrap());
         expected.extend_from_slice(&stored.created_at_unix_ms.to_be_bytes());
         expected.extend_from_slice(&stored.expires_at_unix_ms.to_be_bytes());
         prefixed(&mut expected, &stored.process_uid);
@@ -323,7 +323,7 @@ fn publication_handoff_canonical_vectors() {
         );
     }
 
-    let fixture = MainnetConsentFixture::new(PROFILE);
+    let fixture = ProtectedConsentFixture::new(PROFILE);
     let policy = fixture.current_policy();
     let entry = fixture.payment(DEFAULT_TTL_MS);
     let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
@@ -336,7 +336,7 @@ fn publication_handoff_canonical_vectors() {
         &fixture.binding(),
         Surface::Cli,
         ConsentAudit::Writer(&mut writer),
-        ConsentAuthorization::Mainnet {
+        ConsentAuthorization::Presence {
             presence: fixture.presence(&entry, &policy),
             policy: &policy,
         },

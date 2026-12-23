@@ -1826,7 +1826,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn intent_total_recorder_codes_reach_mcp_adapter() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3383,8 +3383,8 @@ mod tests {
     async fn rule_proposal_mainnet_context_refuses_before_effects() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        use stellar_agent_core::approval::mainnet_fixtures::{
-            ENDPOINT_HOST, MainnetConsentFixture, ORACLE_HOST,
+        use stellar_agent_core::approval::protected_fixtures::{
+            ENDPOINT_HOST, ORACLE_HOST, ProtectedConsentFixture,
         };
         use stellar_agent_core::profile::{
             name::ProfileNameSource, schema::signer_identity_entry_ref,
@@ -3393,7 +3393,7 @@ mod tests {
 
         let signer_reads = Arc::new(AtomicUsize::new(0));
         let audit_reads = Arc::new(AtomicUsize::new(0));
-        let fixture = MainnetConsentFixture::with_profile("rule-proposals", |profile| {
+        let fixture = ProtectedConsentFixture::with_profile("rule-proposals", |profile| {
             let hooks = [
                 (&profile.mcp_signer_default, &signer_reads),
                 (&profile.audit_log_hash_chain_key_id, &audit_reads),

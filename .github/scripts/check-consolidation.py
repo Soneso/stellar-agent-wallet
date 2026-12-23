@@ -16,7 +16,7 @@ merge-base(BASE_SHA, HEAD_SHA) differ from those at HEAD_SHA, every
 first-parent pair from that merge base to HEAD_SHA;
 an unforced push into next checks every
 first-parent pair it adds; any other event checks the working tree. Other
-commits are read through git ls-tree, git show and git cat-file only.
+commits are read through git ls-tree, git show, git diff and git cat-file only.
 
 Sites are cfg and cfg_attr attributes, outer or inner, cfg! calls and
 required-features entries whose predicate names the feature, read after the
@@ -111,7 +111,8 @@ zero in every class and keeps an all-zero crate row: schema and baseline stay; l
 keys cannot be removed, and ungated and moved are append-only; each class
 count except doctest, and each unassigned count, only falls; an identity
 whose gates fall to zero needs an ungated row or a moved row from it; a
-moved row stays in its crate and moves a gated identity; no gate site but a
+moved row stays in its crate and moves a gated identity or the target of an
+earlier row that the pair adds; no gate site but a
 doctest lands on an ungated identity or inside one; a newly gated identity
 needs a retained row that the pair adds, at any position, of any change
 the pair lands, or a moved row to it; R6: a member's doctest count may
@@ -119,9 +120,14 @@ fall only when the changes the pair lands declare doctests_removed for it
 with exactly the number removed, and a declaration for a member whose count
 did not fall fails too; a rise is allowed. B6: a donor row is never
 removed, changes or is added only when its owner or deletes is among the
-keys the pair lands, and never after its deletes landed; the pair that
-adds the first donor rows adds them freely. No scanner allowlist count rises, and a suite
-that the parent lacks counts from an empty allowlist.
+keys the pair lands, and after its deletes landed only by a rename; the pair that
+adds the first donor rows adds them freely. A rename changes scope paths and
+the identifiers of absent, single, sequences, retain and delegates_to, and
+nothing else of the row: each old name is defined in the production code of
+the parent and nowhere in that of the child, each new name the other way
+round, git finds each Rust file at or under an old path, at least one, renamed to
+its place under the new path, and paths and names each pair one to one across the
+rows. No scanner allowlist count rises; a suite the parent lacks counts from zero.
 """
 import bisect
 import fnmatch
@@ -190,6 +196,8 @@ INCLUDE_USE = re.compile(r'\buse\b[^;]*\binclude(?:_str|_bytes)?\b')
 # Removal-check tokens of blanked code: :: as one token, an identifier (r#name as name) or number, one punctuation mark.
 LEX = re.compile(r'::|(?:r#)?\w+|\S')
 DEFINES = ('fn', 'const', 'static', 'static mut', 'struct', 'enum', 'union', 'type', 'trait', 'mod', 'macro_rules !')
+# The donor row fields that name code, which a rename may change after the deletion landed.
+RENAMED = ('scope', 'absent', 'single', 'sequences', 'retain', 'delegates_to')
 ALLOWLIST = re.compile(r'\b(?:const|static)\s+([A-Z][A-Z0-9_]*)\s*:[^=;]*=\s*&?\s*\[')
 ALLOW_NAME = re.compile(r'ALLOW|EXEMPT|PERMIT|EXCEPT|ACCEPT|KNOWN|IGNORE|SKIP')
 PRED = re.compile(r'\s*(?:(?P<word>[A-Za-z_]\w*)|(?P<string>"[^"]*")|(?P<punct>[(),=]))')
@@ -1046,9 +1054,68 @@ def check_scanners(tree, donors, errors):
             errors.append(f'{DONORS}: scanner {suite}: allowlists differ from the measured {found[suite]["allowlists"]}')
 
 
+def flat(value):
+    """The strings of a donor row field in order, each list led by its length."""
+    return [value] if S(value) else [len(value), *itertools.chain.from_iterable(map(flat, value))]
+
+
+def row_renames(old, new):
+    """The (scoped, old, new) paths of scope and names by which two donor rows differ; ValueError for any other difference."""
+    if old.keys() != new.keys():
+        raise ValueError('a field appears or disappears')
+    pairs = set()
+    for field in sorted(new):
+        if old[field] == new[field]:
+            continue
+        if field not in RENAMED:
+            raise ValueError(f'{field} differs')
+        for before, after in zip(flat(old[field]), flat(new[field])):
+            if I(before):
+                if before != after:
+                    raise ValueError(f'a list of {field} has {after} entries, not {before}')
+                continue
+            words, others = ([text] if field == 'scope' else lexed(text)[0].split('\0') for text in (before, after))
+            if len(words) != len(others):
+                raise ValueError(f'{before!r} and {after!r} differ in their token count')
+            pairs.update((field == 'scope', *pair) for pair in zip(words, others) if pair[0] != pair[1])
+    return pairs
+
+
+def exists(tree, name):
+    """Whether the production code of tree defines the identifier name."""
+    return name.isidentifier() and any(name in tree.read(path) and definitions(tree.production(path), name)
+                                       for path in tree.routes()[4])
+
+
+def rename_faults(parent, child, changed):
+    """Why each changed donor row, (old, new) by key, is more than a rename; a mere rename has no entry."""
+    renames, faults = {}, {}
+    for key, (old, new) in changed.items():
+        try:
+            renames[key] = row_renames(old, new)
+        except ValueError as error:
+            faults[key] = str(error)
+    moved = git('diff', '-M', '-l0', '--name-status', '--diff-filter=R', '-z', parent.rev, *filter(None, [child.rev])).split('\0')
+    moved = dict(zip(moved[1::3], moved[2::3]))
+    every = set().union(*renames.values())
+    for key, scoped, old, new in sorted((key, *pair) for key, pairs in renames.items() for pair in pairs):
+        if sum(scoped == s and (old == a or new == b) for s, a, b in every) > 1:
+            faults.setdefault(key, f'{old} -> {new} is not one to one')
+        if scoped and {moved.get(path) == new.rstrip('/') + path[len(old.rstrip('/')):]
+                       for path in parent.blobs if in_scope(path, [old])} != {True}:
+            faults.setdefault(key, f'git finds no rename of {old} to {new}')
+        for name, side, tree, other in () if scoped else ((old, 'parent', parent, child), (new, 'child', child, parent)):
+            if not exists(tree, name):
+                faults.setdefault(key, f'the {side} does not define {name}')
+            elif exists(other, name):
+                faults.setdefault(key, f'{name} is defined on both sides')
+    return faults
+
+
 def check_donor_pair(parent, child, old_donors, donors, changes, errors):
-    """B6: donor rows close and are never deleted, and change only with their owner or deletion; no allowlist grows."""
+    """B6: donor rows are never deleted, change only with their owner or deletion, and after it only by a rename; no allowlist grows."""
     old, rows = ({row['key']: row for row in data.get('donor', [])} for data in (old_donors, donors))
+    closed = {}
     # The pair that adds the first donor rows initializes them; after it, an added row is a change too.
     for key in sorted(old.keys() | (rows.keys() if old else set())):
         row, verb = old.get(key, rows.get(key)), 'changed' if key in old else 'added'
@@ -1056,9 +1123,11 @@ def check_donor_pair(parent, child, old_donors, donors, changes, errors):
             errors.append(f'pair: donor row {key} removed')
         elif rows[key] != old.get(key):
             if row['deletes'] in old_donors['landed']:
-                errors.append(f'pair: donor row {key} {verb} after its deletion landed')
+                closed[key] = old.get(key, {}), rows[key]
             elif row['owner'] not in changes and row['deletes'] not in changes:
                 errors.append(f'pair: donor row {key} {verb} without landing its owner or deletion')
+    for key, fault in rename_faults(parent, child, closed).items():
+        errors.append(f'pair: donor row {key} changed after its deletion landed: {fault}')
     old_scan = measured_scanners(parent)[0]
     for suite, row in measured_scanners(child)[0].items():
         before = old_scan.get(suite, {}).get('allowlists', {})  # A suite the parent lacks starts empty.
@@ -1118,11 +1187,13 @@ def check_pair(parent, child, errors):
     ungated = {(r['crate'], r['identity']) for r in gates.get('ungated', [])}
     new_moves = gates.get('moved', [])[len(old_gates.get('moved', [])):]
     moved = {(r['crate'], r['from']) for r in gates.get('moved', [])}
+    movable = set(was)
     for row in new_moves:
         if not (row['from'].startswith(row['crate'] + ':') and row['to'].startswith(row['crate'] + ':')):
             errors.append(f'R3: moved {row["from"]} -> {row["to"]} crosses crates')
-        if (row['crate'], row['from']) not in was:
+        if (row['crate'], row['from']) not in movable:
             errors.append(f'R3: moved {row["from"]} was not gated')
+        movable.add((row['crate'], row['to']))
     for key in sorted(was.keys() - now.keys()):
         if key not in ungated and key not in moved:
             errors.append(f'R3: {key[1]} lost its gates without an ungated row')

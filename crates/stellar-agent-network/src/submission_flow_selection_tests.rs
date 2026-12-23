@@ -387,7 +387,7 @@ async fn selection_status(
 /// and it fails no dispatch. The control, with no business id on the same
 /// mainnet profile and a readable window, reaches the recovery stage.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn unreadable_stored_id_read_selects_the_legacy_stage() {
     let (_home, _root) = selection_home();
@@ -439,7 +439,7 @@ async fn unreadable_stored_id_read_selects_the_legacy_stage() {
 /// replays as the legacy stage alone, while an unstored or unparsable id
 /// runs the recovery stage.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_stored_business_id_replays_the_legacy_stage() {
     let (_home, _root) = selection_home();
@@ -489,7 +489,7 @@ async fn a_stored_business_id_replays_the_legacy_stage() {
 /// Settling status recovers the Testnet hash only while the profile is protected.
 /// A hash nothing records keeps the primary lookup.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_window_owned_hash_uses_checked_recovery_only() {
     let (_home, _root) = selection_home();
@@ -577,7 +577,7 @@ async fn a_window_owned_hash_uses_checked_recovery_only() {
 /// and checked pair. A stored business id replays as the legacy stage;
 /// each full or dispatch pass makes one shared selection.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn scheduling_keeps_each_targets_retained_requirements() {
     let (_home, _root) = selection_home();
@@ -731,7 +731,7 @@ async fn scheduling_keeps_each_targets_retained_requirements() {
 /// protected terminal obligation of a mixed Testnet window. Both attempts
 /// were closed as not sent by a version that allowed this after exposure.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn recovery_releases_only_protected_testnet_obligations() {
     let (_home, _root) = selection_home();
@@ -802,7 +802,7 @@ async fn recovery_releases_only_protected_testnet_obligations() {
 /// dispatch pass asks the primary about it. A hold of another transaction
 /// taken after the switch stays ordinary.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_stored_recovery_subject_keeps_its_own_hold_ambiguous() {
     let (_home, _root) = selection_home();
@@ -885,7 +885,7 @@ async fn a_stored_recovery_subject_keeps_its_own_hold_ambiguous() {
 /// A hold linked to a standard-origin operation and an unlinked hold in a
 /// window without evidence settle as ordinary, asking the primary once.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn direct_reconciliation_retains_protected_testnet() {
     let (_home, root) = selection_home();
@@ -1078,7 +1078,7 @@ async fn direct_reconciliation_retains_protected_testnet() {
 /// examined and asked about in one `reconcile_due` pass. A kept hold past
 /// its accounting horizon still ends by accounting expiry with no request.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn kept_holds_leave_the_budget_and_still_expire() {
     let (_home, _root) = selection_home();
@@ -1215,7 +1215,7 @@ async fn kept_holds_leave_the_budget_and_still_expire() {
 /// pair keeps its record through compaction. A
 /// standard-origin target keeps the primary lookup.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn protected_testnet_status_reads_cached_results() {
     let (_home, _root) = selection_home();
@@ -1325,7 +1325,7 @@ async fn protected_testnet_status_reads_cached_results() {
 /// acknowledges all three receipts and restores them if removed. After
 /// compaction, both lookup modes report UNKNOWN without recovery or requests.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn protected_testnet_committed_decisions_project_and_repair() {
     use crate::policy_state::RecoveryInclusion;

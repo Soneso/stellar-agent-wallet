@@ -100,17 +100,17 @@ use super::attestation::{AttestationBinding, AttestationScope, verify_attestatio
 use super::intent::ClassicIntent;
 #[cfg(test)]
 use super::presence::MAINNET_CHAIN_ID;
-use super::presence_policy::{CurrentMainnetApprovalPolicy, MainnetApprovalAuthority};
+use super::presence_policy::{CurrentPresencePolicy, PresenceApprovalAuthority};
 use super::store::{ApprovalKind, PendingApproval, PendingApprovalStore};
 use super::subject::{SubjectKind, approval_subject_classic};
 use crate::error::{ApprovalFailure, WalletError};
-use crate::mainnet::decision::{AuthorityScope, MainnetDecision};
-use crate::mainnet::fact::{FACT_LABEL_APPROVAL, FactDigest};
-use crate::mainnet::verified_policy::VerifiedPolicy;
 use crate::policy::Decision;
 use crate::profile::caip2::Caip2;
 use crate::profile::owner_key::OwnerKeyContext;
 use crate::profile::schema::Profile;
+use crate::protected::decision::{AuthorityScope, ProtectedDecision};
+use crate::protected::fact::{FACT_LABEL_APPROVAL, FactDigest};
+use crate::protected::verified_policy::VerifiedPolicy;
 pub use durable::{
     ApprovalConsentFacts, ApprovalDisposition, ApprovalFacts, ApprovalPayloadFacts,
     ApprovalRecordFacts, approval_operation_matches, verify_durable_approval,
@@ -475,7 +475,7 @@ pub fn verify_approval(
         expected,
         policy,
         now_ms,
-        |name| MainnetApprovalAuthority::for_profile(name)?.load_current_compare_only(),
+        |name| PresenceApprovalAuthority::for_profile(name)?.load_current_compare_only(),
     )
 }
 
@@ -509,7 +509,7 @@ pub fn verify_approval_admitted(
         expected,
         policy,
         now_ms,
-        |name| MainnetApprovalAuthority::for_profile(name)?.load_admitted(admission),
+        |name| PresenceApprovalAuthority::for_profile(name)?.load_admitted(admission),
     )
 }
 
@@ -529,7 +529,7 @@ fn verify_approval_with(
     expected: &ApprovalExpectation,
     policy: &VerifiedPolicy,
     now_ms: u64,
-    current: impl FnOnce(&str) -> Result<CurrentMainnetApprovalPolicy, WalletError>,
+    current: impl FnOnce(&str) -> Result<CurrentPresencePolicy, WalletError>,
 ) -> Result<ApprovalWitness, WalletError> {
     let RecordFacts {
         binding,
@@ -642,7 +642,7 @@ pub fn verify_intent_approval(
     nonce: &str,
     attestation: &[u8; 32],
     intent: &ClassicIntent,
-    decision: &MainnetDecision,
+    decision: &ProtectedDecision,
     policy: &VerifiedPolicy,
     now_ms: u64,
 ) -> Result<ApprovalWitness, WalletError> {
@@ -656,7 +656,7 @@ pub fn verify_intent_approval(
         Some(decision),
         policy,
         now_ms,
-        |name| MainnetApprovalAuthority::for_profile(name)?.load_current_compare_only(),
+        |name| PresenceApprovalAuthority::for_profile(name)?.load_current_compare_only(),
     )
 }
 
@@ -690,7 +690,7 @@ pub fn verify_intent_consent_admitted(
         None,
         policy,
         now_ms,
-        |name| MainnetApprovalAuthority::for_profile(name)?.load_admitted(admission),
+        |name| PresenceApprovalAuthority::for_profile(name)?.load_admitted(admission),
     )
 }
 
@@ -707,10 +707,10 @@ fn verify_intent_approval_with(
     nonce: &str,
     attestation: &[u8; 32],
     intent: &ClassicIntent,
-    decision: Option<&MainnetDecision>,
+    decision: Option<&ProtectedDecision>,
     policy: &VerifiedPolicy,
     now_ms: u64,
-    current: impl FnOnce(&str) -> Result<CurrentMainnetApprovalPolicy, WalletError>,
+    current: impl FnOnce(&str) -> Result<CurrentPresencePolicy, WalletError>,
 ) -> Result<ApprovalWitness, WalletError> {
     let RecordFacts {
         binding,
@@ -792,7 +792,7 @@ fn verify_intent_approval_with(
         subject_kind: SubjectKind::IntentDigest,
         consent_at_ms,
         execution_expires_at_ms,
-        challenge_subject: Some(super::presence::mainnet_consent_subject(record, &binding)?),
+        challenge_subject: Some(super::presence::presence_consent_subject(record, &binding)?),
     })
 }
 
@@ -943,7 +943,7 @@ fn read_protected_record<'a>(
 }
 
 fn verify_current_policy_identity(
-    current: &CurrentMainnetApprovalPolicy,
+    current: &CurrentPresencePolicy,
     expected_chain: crate::profile::caip2::Caip2,
     policy: &VerifiedPolicy,
 ) -> Result<(), WalletError> {
@@ -983,8 +983,8 @@ fn tamper_client_data_wire(wire: &mut serde_json::Value) {
 #[cfg(test)]
 #[allow(clippy::expect_used, reason = "test helper for tampering receipt JSON")]
 fn tamper_receipt_client_data(
-    receipt: &crate::approval::presence::MainnetPresenceReceipt,
-) -> crate::approval::presence::MainnetPresenceReceipt {
+    receipt: &crate::approval::presence::PresenceReceipt,
+) -> crate::approval::presence::PresenceReceipt {
     let mut wire = serde_json::to_value(receipt).expect("serialize receipt");
     tamper_client_data_wire(&mut wire);
     serde_json::from_value(wire).expect("deserialize altered receipt")
@@ -1003,8 +1003,8 @@ mod tests {
     use crate::approval::attestation::{
         AttestedApprover, compute_attestation_v4, compute_attestation_v5,
     };
-    use crate::approval::mainnet_fixtures::{ATTESTATION_KEY, MainnetConsentFixture};
-    use crate::approval::presence::MainnetPresenceReceipt;
+    use crate::approval::presence::PresenceReceipt;
+    use crate::approval::protected_fixtures::{ATTESTATION_KEY, ProtectedConsentFixture};
     use crate::approval::store::{ConsumedOutcome, DEFAULT_TTL_MS, PendingApproval};
     use crate::approval::subject::approval_subject_x402;
     use base64::Engine as _;
@@ -1018,12 +1018,13 @@ mod tests {
     #[test]
     #[serial]
     fn protected_record_wrong_kind_names_protected_proof() {
-        let fixture = MainnetConsentFixture::on_chain(NAME, crate::profile::caip2::Caip2::Testnet);
+        let fixture =
+            ProtectedConsentFixture::on_chain(NAME, crate::profile::caip2::Caip2::Testnet);
         let mut entry = fixture.payment(DEFAULT_TTL_MS);
         entry.kind = ApprovalKind::TrustlineClawbackOptIn {
             network: "stellar:testnet".to_owned(),
             code: "USD".to_owned(),
-            issuer: crate::approval::mainnet_fixtures::TRUSTLINE_ISSUER.to_owned(),
+            issuer: crate::approval::protected_fixtures::TRUSTLINE_ISSUER.to_owned(),
         };
         let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
         store
@@ -1047,7 +1048,7 @@ mod tests {
         policy: VerifiedPolicy,
     }
 
-    fn consent(fixture: &MainnetConsentFixture, entry: &PendingApproval) -> Consented {
+    fn consent(fixture: &ProtectedConsentFixture, entry: &PendingApproval) -> Consented {
         let policy = fixture.current_policy();
         let (store, surfaced) = fixture.consent(entry);
         let blob = URL_SAFE_NO_PAD
@@ -1077,7 +1078,7 @@ mod tests {
     }
 
     fn verify(
-        fixture: &MainnetConsentFixture,
+        fixture: &ProtectedConsentFixture,
         consented: &Consented,
         expected: &ApprovalExpectation,
         policy: &VerifiedPolicy,
@@ -1103,7 +1104,7 @@ mod tests {
     #[serial]
     fn protected_testnet_witnesses_reverify_consent() {
         for chain in [Caip2::Mainnet, Caip2::Testnet] {
-            let fixture = MainnetConsentFixture::on_chain(NAME, chain);
+            let fixture = ProtectedConsentFixture::on_chain(NAME, chain);
             for kind in [
                 ApprovedKind::Payment,
                 ApprovedKind::Claim,
@@ -1114,7 +1115,7 @@ mod tests {
                 let consented = consent(&fixture, &entry);
                 let expected = ApprovalExpectation {
                     kind,
-                    subject: super::super::presence::mainnet_consent_subject(
+                    subject: super::super::presence::presence_consent_subject(
                         &entry,
                         &fixture.binding(),
                     )
@@ -1202,7 +1203,7 @@ mod tests {
         }
     }
 
-    fn receipt_of(store: &PendingApprovalStore, nonce: &str) -> MainnetPresenceReceipt {
+    fn receipt_of(store: &PendingApprovalStore, nonce: &str) -> PresenceReceipt {
         store
             .get(nonce)
             .unwrap()
@@ -1215,7 +1216,7 @@ mod tests {
     #[test]
     #[serial]
     fn contract_witness_binds_active_chain() {
-        let fixture = MainnetConsentFixture::new(NAME);
+        let fixture = ProtectedConsentFixture::new(NAME);
         let entry = crate::approval::fixtures::sac_payment_pending(
             Caip2::Mainnet,
             crate::approval::IntentAsset::Native,
@@ -1264,8 +1265,8 @@ mod tests {
     /// digests included.
     #[test]
     #[serial]
-    fn a_mainnet_presence_approval_yields_its_witness() {
-        let fixture = MainnetConsentFixture::new(NAME);
+    fn a_presence_approval_yields_its_witness() {
+        let fixture = ProtectedConsentFixture::new(NAME);
         let entry = fixture.payment(DEFAULT_TTL_MS);
         let consented = consent(&fixture, &entry);
         let expected = payment_expectation(&entry);
@@ -1306,7 +1307,7 @@ mod tests {
     #[test]
     #[serial]
     fn freshness_holds_on_the_stored_boundaries() {
-        let fixture = MainnetConsentFixture::new(NAME);
+        let fixture = ProtectedConsentFixture::new(NAME);
         let entry = fixture.payment(DEFAULT_TTL_MS);
         let consented = consent(&fixture, &entry);
         let expected = payment_expectation(&entry);
@@ -1346,7 +1347,7 @@ mod tests {
     #[test]
     #[serial]
     fn moving_an_expired_mainnet_approval_forward_refuses() {
-        let fixture = MainnetConsentFixture::new(NAME);
+        let fixture = ProtectedConsentFixture::new(NAME);
         let entry = fixture.payment(DEFAULT_TTL_MS);
         let consented = consent(&fixture, &entry);
         let expected = payment_expectation(&entry);
@@ -1390,7 +1391,7 @@ mod tests {
     #[test]
     #[serial]
     fn a_genuine_version_4_record_refuses_as_mainnet_proof() {
-        let fixture = MainnetConsentFixture::new(NAME);
+        let fixture = ProtectedConsentFixture::new(NAME);
         let policy = fixture.current_policy();
         for approver in [
             AttestedApprover::Local,
@@ -1436,7 +1437,7 @@ mod tests {
     #[test]
     #[serial]
     fn a_wrong_key_attestation_refuses_against_the_loaded_key() {
-        let fixture = MainnetConsentFixture::new(NAME);
+        let fixture = ProtectedConsentFixture::new(NAME);
         let entry = fixture.payment(DEFAULT_TTL_MS);
         let mut consented = consent(&fixture, &entry);
         let expected = payment_expectation(&entry);
@@ -1480,7 +1481,7 @@ mod tests {
     #[test]
     #[serial]
     fn each_mismatch_refuses_on_its_own() {
-        let fixture = MainnetConsentFixture::new(NAME);
+        let fixture = ProtectedConsentFixture::new(NAME);
         let entry = fixture.payment(DEFAULT_TTL_MS);
         let mut consented = consent(&fixture, &entry);
         let expected = payment_expectation(&entry);
@@ -1578,7 +1579,7 @@ mod tests {
     #[test]
     #[serial]
     fn every_mainnet_kind_yields_a_version_5_witness() {
-        let fixture = MainnetConsentFixture::new(NAME);
+        let fixture = ProtectedConsentFixture::new(NAME);
         let uid = super::super::process_uid_for_attestation().unwrap();
         let source = stellar_strkey::ed25519::PublicKey([1; 32]).to_string();
         let claim = super::super::fixtures::claim_pending(
@@ -1653,7 +1654,7 @@ mod tests {
     #[serial]
     fn a_version_5_claim_with_a_non_utf8_memo_refuses_as_inconsistent() {
         use stellar_xdr::{Limits, Memo, ReadXdr as _, TransactionEnvelope, WriteXdr as _};
-        let fixture = MainnetConsentFixture::new(NAME);
+        let fixture = ProtectedConsentFixture::new(NAME);
         let genuine = consent(&fixture, &fixture.payment(DEFAULT_TTL_MS));
         let receipt = receipt_of(&genuine.store, &genuine.nonce);
         let source = stellar_strkey::ed25519::PublicKey([1; 32]).to_string();
@@ -1699,7 +1700,7 @@ mod tests {
         let mut store = PendingApprovalStore::open(fixture.home().join("memo.toml")).unwrap();
         store.insert(entry.clone(), now()).unwrap();
         store
-            .record_mainnet_attestation_at(
+            .record_protected_attestation_at(
                 &entry.approval_nonce,
                 blob,
                 approver,
@@ -1737,7 +1738,7 @@ mod tests {
     #[test]
     #[serial]
     fn a_refused_stored_destination_yields_no_witness() {
-        let fixture = MainnetConsentFixture::new(NAME);
+        let fixture = ProtectedConsentFixture::new(NAME);
         let entry = fixture.payment(DEFAULT_TTL_MS);
         let Consented {
             store,
@@ -1790,14 +1791,14 @@ mod tests {
     /// witness checks the raw assertion again under the signed key.
     #[test]
     #[serial]
-    fn mainnet_witness_reverifies_the_assertion() {
+    fn protected_witness_reverifies_the_assertion() {
         for chain in [Caip2::Mainnet, Caip2::Testnet] {
             witness_assertion_on_chain(chain);
         }
     }
 
     fn witness_assertion_on_chain(chain: Caip2) {
-        let fixture = MainnetConsentFixture::on_chain(NAME, chain);
+        let fixture = ProtectedConsentFixture::on_chain(NAME, chain);
         let entry = fixture.payment(DEFAULT_TTL_MS);
         let consented = consent(&fixture, &entry);
         let expected = payment_expectation(&entry);
@@ -1823,7 +1824,7 @@ mod tests {
         let mut store = PendingApprovalStore::open(fixture.home().join("altered.toml")).unwrap();
         store.insert(entry.clone(), now()).unwrap();
         store
-            .record_mainnet_attestation_at(
+            .record_protected_attestation_at(
                 &entry.approval_nonce,
                 blob,
                 approver,
@@ -1855,7 +1856,7 @@ mod tests {
     /// names the old one.
     #[test]
     #[serial]
-    fn mainnet_witness_reloads_current_policy() {
+    fn protected_witness_reloads_current_policy() {
         for chain in [Caip2::Mainnet, Caip2::Testnet] {
             witness_policy_on_chain(chain);
         }
@@ -1864,7 +1865,7 @@ mod tests {
     fn witness_policy_on_chain(chain: Caip2) {
         let other = TestAuthenticator::from_seed([0x33; 32], vec![0x44; 16]);
         let fixture_auth = stellar_agent_test_support::webauthn::fixture_authenticator();
-        type Change = fn(&mut MainnetConsentFixture, &TestAuthenticator, &TestAuthenticator);
+        type Change = fn(&mut ProtectedConsentFixture, &TestAuthenticator, &TestAuthenticator);
         let changes: [(&str, Change); 4] = [
             ("credential removed", |fixture, other, _| {
                 fixture.sign_policy(&[other]);
@@ -1884,7 +1885,7 @@ mod tests {
             }),
         ];
         for (label, change) in changes {
-            let mut fixture = MainnetConsentFixture::on_chain(NAME, chain);
+            let mut fixture = ProtectedConsentFixture::on_chain(NAME, chain);
             let entry = fixture.payment(DEFAULT_TTL_MS);
             let consented = consent(&fixture, &entry);
             let expected = payment_expectation(&entry);
@@ -1926,7 +1927,7 @@ mod tests {
     /// Consents to an intent payment that lives `ttl_ms`, after `edit`
     /// adjusts the entry before it is inserted.
     fn intent_consent(
-        fixture: &MainnetConsentFixture,
+        fixture: &ProtectedConsentFixture,
         ttl_ms: u64,
         edit: impl FnOnce(&mut PendingApproval),
     ) -> IntentConsented {
@@ -1949,10 +1950,10 @@ mod tests {
     }
 
     fn verify_intent(
-        fixture: &MainnetConsentFixture,
+        fixture: &ProtectedConsentFixture,
         consented: &IntentConsented,
         intent: &ClassicIntent,
-        decision: &MainnetDecision,
+        decision: &ProtectedDecision,
         now_ms: u64,
     ) -> Result<ApprovalWitness, WalletError> {
         verify_intent_approval(
@@ -1974,8 +1975,8 @@ mod tests {
     /// writer. Once both are gone, each yields its witness.
     #[test]
     #[serial]
-    fn mainnet_witness_loads_answer_busy_and_unavailable_apart() {
-        let fixture = MainnetConsentFixture::new(NAME);
+    fn protected_witness_loads_answer_busy_and_unavailable_apart() {
+        let fixture = ProtectedConsentFixture::new(NAME);
         let decision = fixture.decision(DEFAULT_TTL_MS);
         let expect = |code: &dyn Fn() -> Option<String>| {
             let busy = Some("approval.presence_policy_busy".to_owned());
@@ -2016,7 +2017,7 @@ mod tests {
     /// The fixture store file with `edit` applied to the record `nonce`,
     /// opened as a store at another path.
     fn edited_store(
-        fixture: &MainnetConsentFixture,
+        fixture: &ProtectedConsentFixture,
         nonce: &str,
         name: &str,
         edit: impl FnOnce(&mut toml_edit::Table),
@@ -2040,7 +2041,7 @@ mod tests {
     #[test]
     #[serial]
     fn a_flipped_subject_kind_refuses_in_both_directions() {
-        let fixture = MainnetConsentFixture::new(NAME);
+        let fixture = ProtectedConsentFixture::new(NAME);
         let entry = fixture.payment(DEFAULT_TTL_MS);
         let envelope = consent(&fixture, &entry);
         assert!(
@@ -2159,7 +2160,7 @@ mod tests {
     #[serial]
     fn intent_witness_uses_receipt_time_and_governing_ttl() {
         for (ttl_ms, window_ms) in [(86_400_000, APPROVAL_EXECUTION_MAX_MS), (300_000, 300_000)] {
-            let fixture = MainnetConsentFixture::new(NAME);
+            let fixture = ProtectedConsentFixture::new(NAME);
             let consented = intent_consent(&fixture, ttl_ms, |entry| {
                 entry.created_at_unix_ms -= 60_000;
                 entry.expires_at_unix_ms -= 60_000;
@@ -2206,7 +2207,7 @@ mod tests {
     #[test]
     #[serial]
     fn intent_witness_restarts_after_waiting_expiry() {
-        let fixture = MainnetConsentFixture::new(NAME);
+        let fixture = ProtectedConsentFixture::new(NAME);
         let consented = intent_consent(&fixture, 300_000, |entry| {
             entry.created_at_unix_ms -= 60_000;
             entry.expires_at_unix_ms -= 60_000;
@@ -2311,7 +2312,7 @@ mod tests {
     fn intent_witness_reverifies_intent_decision_and_receipt() {
         use crate::approval::intent::{IntentAsset, IntentBase, IntentPayload};
         use crate::policy::{ApprovalRequest, Decision};
-        let fixture = MainnetConsentFixture::new(NAME);
+        let fixture = ProtectedConsentFixture::new(NAME);
         let decision = fixture.decision(3_600_000);
         let (_, any_intent) = fixture.intent_payment(3_600_000);
         let envelope_entry = fixture.payment(DEFAULT_TTL_MS);
@@ -2354,7 +2355,7 @@ mod tests {
         };
         let other_amount = intent_with(
             IntentPayload::Pay {
-                destination: crate::approval::mainnet_fixtures::ALLOWED_DESTINATION.to_owned(),
+                destination: crate::approval::protected_fixtures::ALLOWED_DESTINATION.to_owned(),
                 asset: IntentAsset::Native,
                 amount_stroops: 11,
             },
@@ -2362,7 +2363,7 @@ mod tests {
         );
         let trustline = intent_with(
             IntentPayload::Trustline {
-                issuer: crate::approval::mainnet_fixtures::ALLOWED_DESTINATION.to_owned(),
+                issuer: crate::approval::protected_fixtures::ALLOWED_DESTINATION.to_owned(),
                 code: "USDC".to_owned(),
                 limit_stroops: 0,
             },
@@ -2391,7 +2392,7 @@ mod tests {
                        chain: &str,
                        ttl: u64,
                        scope: AuthorityScope| {
-            MainnetDecision::for_test(
+            ProtectedDecision::for_test(
                 decision,
                 None,
                 policy_digest,
@@ -2530,7 +2531,7 @@ mod tests {
                     .unwrap();
             store.insert(entry.clone(), now()).unwrap();
             store
-                .record_mainnet_attestation_at(
+                .record_protected_attestation_at(
                     &entry.approval_nonce,
                     blob,
                     approver,
@@ -2570,7 +2571,7 @@ mod tests {
     #[test]
     #[serial]
     fn intent_witness_keeps_signed_bytes_and_fact_digest_layout() {
-        let fixture = MainnetConsentFixture::new(NAME);
+        let fixture = ProtectedConsentFixture::new(NAME);
         let consented = intent_consent(&fixture, 3_600_000, |_| {});
         let decision = fixture.decision(3_600_000);
         let before = std::fs::read(fixture.store_path()).unwrap();
@@ -2628,7 +2629,7 @@ mod tests {
     #[test]
     #[serial]
     fn envelope_witness_reports_its_pending_lifetime() {
-        let fixture = MainnetConsentFixture::new(NAME);
+        let fixture = ProtectedConsentFixture::new(NAME);
         let entry = fixture.payment(DEFAULT_TTL_MS);
         let consented = consent(&fixture, &entry);
         let expected = payment_expectation(&entry);

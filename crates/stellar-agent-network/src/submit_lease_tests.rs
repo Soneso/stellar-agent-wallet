@@ -7,7 +7,7 @@
 //! shared submit workflow. A peer process tries grant insertion, grant
 //! revocation, a forced reinstall and an uninstall at each stage, and reports
 //! each refusal. The case bodies are generic: this module runs them on
-//! protected Testnet in both builds, and `mainnet::restriction::tests` runs
+//! protected Testnet in both builds, and `checked::restriction::tests` runs
 //! them on Mainnet with `mainnet-write`.
 #![allow(
     clippy::unwrap_used,
@@ -19,9 +19,9 @@
 use super::shared_tests::{ORACLE_CODE, oracle_failure, signed, unique_name};
 use super::*;
 use crate::CheckedWriteContext;
-use crate::mainnet::resolve::final_tests::{ClassicCase, audit, checked};
-use crate::mainnet::resolve::{resolve_canonical_tx_sign, resolve_tx_sign};
-use crate::mainnet::restriction::ToolsetRestriction;
+use crate::checked::resolve::final_tests::{ClassicCase, audit, checked};
+use crate::checked::resolve::{resolve_canonical_tx_sign, resolve_tx_sign};
+use crate::checked::restriction::ToolsetRestriction;
 use crate::operation_entry::{begin_canonical_attempt, begin_classic_attempt, next_attempt_link};
 use crate::policy_state::{BusinessId, LookupOutcome, OperationRecorder};
 use crate::submission_record::WalletSubmissionRecorder;
@@ -29,15 +29,15 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
 use stellar_agent_core::approval::{
     ApprovalError, ApprovalKind, AttestationBinding, PendingApproval, PendingApprovalStore,
     TOOLSET_GRANT_DEFAULT_TTL_MS, ToolsetGrantStore,
 };
-use stellar_agent_core::mainnet::toolset_grant::{ToolsetGrantEvidence, ToolsetGrantFacts};
 use stellar_agent_core::profile::ProtectionRequirements;
 use stellar_agent_core::profile::caip2::Caip2;
 use stellar_agent_core::profile::receipt::ReceiptStore;
+use stellar_agent_core::protected::toolset_grant::{ToolsetGrantEvidence, ToolsetGrantFacts};
 use stellar_agent_test_support::SubmissionEchoResponder;
 use stellar_agent_toolsets_install::{ToolsetInstallError, lock_toolsets};
 use stellar_agent_toolsets_runtime::{
@@ -75,9 +75,9 @@ const PEER_CHAIN: &str = "LEASE_PEER_CHAIN";
 
 /// The checked context a case body builds for its chain.
 pub(crate) type ContextFor<C> =
-    fn(&MainnetConsentFixture) -> Result<CheckedWriteContext<C>, WalletError>;
+    fn(&ProtectedConsentFixture) -> Result<CheckedWriteContext<C>, WalletError>;
 
-fn testnet(f: &MainnetConsentFixture) -> Result<CheckedWriteContext<Testnet>, WalletError> {
+fn testnet(f: &ProtectedConsentFixture) -> Result<CheckedWriteContext<Testnet>, WalletError> {
     Ok(checked(f))
 }
 
@@ -1024,7 +1024,7 @@ pub(crate) async fn runtime_lease_cases<C: CheckedChain>(
             assert!(
                 matches!(
                     &auth.header.authority,
-                    crate::mainnet::authorization::AuthorityBinding::Approval(binding)
+                    crate::checked::authorization::AuthorityBinding::Approval(binding)
                         if binding.nonce == approval.nonce
                 ),
                 "{what}: minted under genuine approval authority"
@@ -1033,7 +1033,7 @@ pub(crate) async fn runtime_lease_cases<C: CheckedChain>(
             assert!(
                 matches!(
                     &auth.header.authority,
-                    crate::mainnet::authorization::AuthorityBinding::Policy(_)
+                    crate::checked::authorization::AuthorityBinding::Policy(_)
                 ),
                 "{what}: minted under policy allow authority"
             );
@@ -1086,7 +1086,7 @@ pub(crate) async fn runtime_lease_cases<C: CheckedChain>(
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn runtime_lease_reaches_checked_payment_submission() {
     if peer() {
@@ -1402,7 +1402,7 @@ pub(crate) async fn outcome_lease_cases<C: CheckedChain>(
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn writers_stay_excluded_until_outcome_completion() {
     if peer() {
@@ -1537,7 +1537,7 @@ pub(crate) async fn refusal_lease_cases<C: CheckedChain>(
     // outcome report runs under the lease.
     let (case, _toolset, writers, auth, drops) = counted_case(test, context_for, None).await;
     let max_time_ms = case.rebuilt.max_time_s * 1000;
-    let send_by_ms = max_time_ms - crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS * 1000;
+    let send_by_ms = max_time_ms - crate::checked::resolve::PROTECTED_SEND_MARGIN_SECONDS * 1000;
     assert!(send_by_ms - 1_000 < auth.header.expires_at_ms);
     let mut rec = recorder(&case, &auth, &writers);
     rec.after_consume = Duration::from_millis(1_500);
@@ -1787,7 +1787,7 @@ async fn local_refusal<C: CheckedChain>(
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn refusal_and_cancellation_release_only_local_lease() {
     if peer() {
@@ -1912,7 +1912,7 @@ pub(crate) async fn approval_lease_cases<C: CheckedChain>(
             assert!(
                 matches!(
                     &auth.header.authority,
-                    crate::mainnet::authorization::AuthorityBinding::Approval(binding)
+                    crate::checked::authorization::AuthorityBinding::Approval(binding)
                         if binding.nonce == nonce
                 ),
                 "{what}: genuine approval authority binds the consented nonce"
@@ -1921,7 +1921,7 @@ pub(crate) async fn approval_lease_cases<C: CheckedChain>(
             assert!(
                 matches!(
                     &auth.header.authority,
-                    crate::mainnet::authorization::AuthorityBinding::Policy(_)
+                    crate::checked::authorization::AuthorityBinding::Policy(_)
                 ),
                 "{what}: policy allow authority"
             );
@@ -2064,7 +2064,7 @@ pub(crate) async fn approval_lease_cases<C: CheckedChain>(
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn restricted_submission_consumes_its_approval_after_the_lease_drops() {
     if peer() {
@@ -2097,7 +2097,7 @@ pub(crate) async fn scope_refusal_cases<C: CheckedChain>(
 ) where
     RecorderSubmitGrant: From<SubmitGrant<C>>,
 {
-    use crate::mainnet::{MainnetAuthorizationError, MainnetPrecondition as P};
+    use crate::checked::{CheckedAuthorizationError, CheckedPrecondition as P};
     let case =
         ClassicCase::restricted_payment(&unique_name("lease-scope"), false, Some(42), context_for)
             .await
@@ -2110,7 +2110,7 @@ pub(crate) async fn scope_refusal_cases<C: CheckedChain>(
         scope
     };
     let mut clocks = Vec::new();
-    let mut cases: Vec<(&str, Scope, MainnetConsumer, P, Option<u64>)> = vec![
+    let mut cases: Vec<(&str, Scope, CheckedConsumer, P, Option<u64>)> = vec![
         (
             "profile",
             other(&|scope| scope.profile = "another-profile".to_owned()),
@@ -2131,7 +2131,7 @@ pub(crate) async fn scope_refusal_cases<C: CheckedChain>(
         (
             "consumer",
             own.clone(),
-            MainnetConsumer::CliPay,
+            CheckedConsumer::CliPay,
             P::ToolsetRestrictionConsumer,
             None,
         ),
@@ -2192,7 +2192,7 @@ pub(crate) async fn scope_refusal_cases<C: CheckedChain>(
             clocks.push(clock);
         }
         match result {
-            Err(MainnetAuthorizationError::Refused(actual)) => {
+            Err(CheckedAuthorizationError::Refused(actual)) => {
                 assert_eq!(actual, expected, "{what}");
             }
             Err(other) => panic!("{what}: expected {expected:?}, got {other:?}"),
@@ -2225,7 +2225,7 @@ pub(crate) async fn scope_refusal_cases<C: CheckedChain>(
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn restricted_scope_refuses_before_execution() {
     if peer() {

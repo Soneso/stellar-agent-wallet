@@ -203,7 +203,7 @@ The `payment_required` input of both tools is one selected `accepts[]` element o
   - A mismatched SEP-10 challenge passphrase is reported as the public testnet or mainnet passphrase, or `<other network>`, including for multibyte input.
   - On an admitted mainnet server, one approval binds the payment intent and home domain. On the signing call, primary endpoint readiness runs before SEP-10; call 2 then prepares and validates the SEP-10 challenge, consumes its message authorization, and completes authentication before building the payment on the same primary client.
   - `resolve_and_verify_counterparty` and its transport seam, which exists only with the `test-helpers` feature, refuse mainnet before fetching `stellar.toml`. An ordinary x402 identity entry reports `identity.mainnet_signing_forbidden` before any request.
-  - `resolve_and_verify_counterparty_authorized` takes `MainnetIdentityInputs` and returns `MainnetCounterpartySession`. Its `into_parts` method transfers the session and receipt to the payment caller.
+  - `resolve_and_verify_counterparty_authorized` takes `CheckedIdentityInputs` and returns `CheckedCounterpartySession`. Its `into_parts` method transfers the session and receipt to the payment caller.
   - `identity.mainnet_authorization_refused` reports that the bound identity authentication refused before submitting a signed challenge.
   - The authorized library function accepts a checked testnet context in either build. A mainnet context requires `mainnet-write`.
 

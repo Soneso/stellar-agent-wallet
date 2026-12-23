@@ -39,9 +39,9 @@ pub(crate) const SOURCE_G: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJG
 
 /// Arms read hooks before construction; callers reset the counter after startup.
 pub(crate) fn entry_read_hooks(profile: &Profile) -> Arc<std::sync::atomic::AtomicUsize> {
-    use stellar_agent_core::profile::schema::mainnet_enablement_entry_ref;
+    use stellar_agent_core::profile::schema::protections_enablement_entry_ref;
     let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let enablement = mainnet_enablement_entry_ref(&profile.policy_window_state_key_id);
+    let enablement = protections_enablement_entry_ref(&profile.policy_window_state_key_id);
     let hooks = [
         &profile.policy_owner_key_id,
         &enablement,
@@ -472,7 +472,7 @@ async fn build_refusal_precedes_halt_and_freshness_reads() {
     let clients = stellar_agent_network::client::constructions_on_this_thread();
     let mutations = stellar_agent_test_support::keyring_mock::record_mutations().unwrap();
     let result = server
-        .mainnet_write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay)
+        .mainnet_write_admission(stellar_agent_network::checked::CheckedConsumer::McpPay)
         .err()
         .unwrap();
     let (code, message, _) = crate::tools::common::assert_business_envelope(&result);

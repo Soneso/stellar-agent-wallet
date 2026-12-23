@@ -31,12 +31,12 @@ use stellar_agent_approval_remote::test_helpers::{
 use stellar_agent_core::{
     approval::{
         ClassicIntent, PendingApproval,
-        presence::{MAINNET_APPROVAL_RP_ID, MainnetApprovalCredential},
+        presence::{PRESENCE_RP_ID, PresenceApprovalCredential},
         subject::SubjectKind,
     },
-    mainnet::verified_policy::VerifiedPolicy,
     policy::v1::approval_origin::ApprovalOrigin,
     profile::{Profile, caip2::Caip2, loader},
+    protected::verified_policy::VerifiedPolicy,
 };
 use zeroize::{Zeroize as _, Zeroizing};
 
@@ -2137,7 +2137,7 @@ pub(crate) enum EnrollmentMode {
 /// Public output of a browser enrollment ceremony, reported as library enrollment.
 #[derive(Debug, Clone)]
 pub(crate) struct EnrolledCredential {
-    pub(crate) credential: MainnetApprovalCredential,
+    pub(crate) credential: PresenceApprovalCredential,
     pub(crate) mode: EnrollmentMode,
     pub(crate) origin: String,
     pub(crate) rp_id: String,
@@ -2160,7 +2160,7 @@ pub(crate) fn validate_signed_enrollment_result(
     {
         return Err(refused("enrollment", "surface_or_mode_invalid"));
     }
-    if enrolled.rp_id == MAINNET_APPROVAL_RP_ID
+    if enrolled.rp_id == PRESENCE_RP_ID
         || enrolled.rp_id != route.origin.rp_id()
         || enrolled.origin != route.origin.as_str()
     {
@@ -2182,11 +2182,11 @@ pub(crate) fn validate_signed_enrollment_result(
 /// Reads back verified policy and requires exact enrolled credential, signed origin, and pin.
 pub(crate) fn verify_installed_policy_bindings(
     verified: &VerifiedPolicy,
-    expected_credential: &MainnetApprovalCredential,
+    expected_credential: &PresenceApprovalCredential,
     expected_route: Option<&Route>,
 ) -> Result<(), Refusal> {
     let mainnet = verified
-        .mainnet()
+        .protections()
         .ok_or_else(|| refused("verification", "protections_missing"))?;
     let credential_installed = mainnet.approval_credentials.iter().any(|item| {
         item.credential_id_b64url() == expected_credential.credential_id_b64url()
@@ -2399,7 +2399,7 @@ impl IsolatedControlProfile {
         control_pin: &[u8; 32],
     ) -> Result<Self, Refusal> {
         use stellar_agent_core::{
-            approval::mainnet_fixtures::{
+            approval::protected_fixtures::{
                 ATTESTATION_KEY, ENABLEMENT_NONCE, ENDPOINT_HOST, policy_body_with_origin,
                 set_fixture_oracle, signed_policy_text,
             },
@@ -2411,7 +2411,7 @@ impl IsolatedControlProfile {
                 protections::ProtectionSetting,
                 schema::{
                     KeyringEntryRef, default_policy_window_state_path_for, generation_account,
-                    mainnet_enablement_entry_ref, policy_pin_entry_ref,
+                    policy_pin_entry_ref, protections_enablement_entry_ref,
                 },
             },
         };
@@ -2450,7 +2450,7 @@ impl IsolatedControlProfile {
             window_ref.clone(),
             KeyringEntryRef::new(&window_ref.service, generation_account(&window_ref.account)),
             policy_pin_entry_ref(window_ref),
-            mainnet_enablement_entry_ref(window_ref),
+            protections_enablement_entry_ref(window_ref),
         ] {
             owned.register(coordinate)?;
         }
@@ -2514,7 +2514,10 @@ impl IsolatedControlProfile {
             PinMode::Advance,
         )
         .map_err(|_| refused("isolated_controls", "policy_pin_failed"))?;
-        put(&mainnet_enablement_entry_ref(window_ref), ENABLEMENT_NONCE)?;
+        put(
+            &protections_enablement_entry_ref(window_ref),
+            ENABLEMENT_NONCE,
+        )?;
 
         Ok(Self {
             name,
@@ -2555,8 +2558,8 @@ impl IsolatedControlProfile {
 
     pub(crate) fn authority(
         &self,
-    ) -> Result<stellar_agent_core::approval::MainnetApprovalAuthority, Refusal> {
-        stellar_agent_core::approval::MainnetApprovalAuthority::for_profile(&self.name)
+    ) -> Result<stellar_agent_core::approval::PresenceApprovalAuthority, Refusal> {
+        stellar_agent_core::approval::PresenceApprovalAuthority::for_profile(&self.name)
             .map_err(|_| refused("isolated_controls", "authority_failed"))
     }
 
@@ -2569,11 +2572,11 @@ impl IsolatedControlProfile {
 
     pub(crate) fn sign_with_credential(
         &mut self,
-        credential: &MainnetApprovalCredential,
+        credential: &PresenceApprovalCredential,
         control_origin_str: &str,
         control_pin: &[u8; 32],
     ) -> Result<(), Refusal> {
-        use stellar_agent_core::approval::mainnet_fixtures::{
+        use stellar_agent_core::approval::protected_fixtures::{
             ENDPOINT_HOST, policy_body_with_origin, signed_policy_text,
         };
         self.sequence += 1;
@@ -2604,7 +2607,7 @@ impl IsolatedControlProfile {
             .map_err(|_| refused("isolated_controls", "uid_failed"))?;
         Ok(stellar_agent_core::approval::fixtures::payment_pending(
             &source,
-            stellar_agent_core::approval::mainnet_fixtures::ALLOWED_DESTINATION,
+            stellar_agent_core::approval::protected_fixtures::ALLOWED_DESTINATION,
             "XLM",
             10,
             Some("approved"),
@@ -2660,7 +2663,7 @@ pub(crate) struct IsolatedControlReport {
 
 impl IsolatedControlReport {
     pub(crate) fn validate(&self, live_policy: &VerifiedPolicy) -> Result<(), Refusal> {
-        let excluded_from_live = live_policy.mainnet().is_some_and(|mainnet| {
+        let excluded_from_live = live_policy.protections().is_some_and(|mainnet| {
             mainnet
                 .approval_credentials
                 .iter()
@@ -2710,7 +2713,7 @@ pub(crate) fn resolve_consent_handoff_origin(
             }
         }
         None => {
-            if parsed.scheme() != "http" || host != MAINNET_APPROVAL_RP_ID {
+            if parsed.scheme() != "http" || host != PRESENCE_RP_ID {
                 return Err(refused("consent", "local_handoff_origin_invalid"));
             }
         }
@@ -3272,7 +3275,7 @@ pub(crate) trait BrowserSessionDriver {
         Box::pin(async move {
             let verified = platform::verified_installation_policy(profile, profile_name)?;
             let current =
-                stellar_agent_core::approval::MainnetApprovalAuthority::for_profile(profile_name)
+                stellar_agent_core::approval::PresenceApprovalAuthority::for_profile(profile_name)
                     .map_err(|_| refused("policy", "unavailable"))?
                     .load_current_compare_only()
                     .map_err(|_| refused("policy", "unavailable"))?;
@@ -3610,7 +3613,7 @@ pub(crate) async fn run_attempt(
         // Stage 1: separate local-control enrollment, provisioning, readiness, and consent.
         let local_enrolled = driver.enroll_local_control(&local_name).await?;
         if local_enrolled.mode != EnrollmentMode::LocalControl
-            || local_enrolled.rp_id != MAINNET_APPROVAL_RP_ID
+            || local_enrolled.rp_id != PRESENCE_RP_ID
             || local_enrolled.entry_surface != ENROLLMENT_SURFACE
             || local_enrolled.authenticator_mode != AUTHENTICATOR_MODE
         {
@@ -3682,7 +3685,7 @@ pub(crate) async fn run_attempt(
             &local_pending_path,
             &local_inbox_target,
             None,
-            MAINNET_APPROVAL_RP_ID,
+            PRESENCE_RP_ID,
             env,
             &context,
             adapter,
@@ -3717,7 +3720,7 @@ pub(crate) async fn run_attempt(
             &local_pending_path,
             &local_target,
             None,
-            MAINNET_APPROVAL_RP_ID,
+            PRESENCE_RP_ID,
             env,
             &context,
             adapter,

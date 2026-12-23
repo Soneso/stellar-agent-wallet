@@ -100,7 +100,7 @@ pub mod asset_equivalence;
 /// Canonical-form serializer for owner-signature pre-image.
 pub mod canonical;
 /// The required restrictions of a mainnet policy.
-pub mod mainnet_minimum;
+pub mod protected_minimum;
 /// Signature verification and guarded policy pin advancement.
 pub mod verified;
 
@@ -1269,7 +1269,7 @@ impl PolicyEngineV1 {
     /// Constructs the engine of a verified policy, recording the digest of
     /// `canonical_bytes`, the bytes its owner signature covers.
     ///
-    /// The digest is the one [`crate::mainnet::verified_policy::VerifiedPolicy::digest`]
+    /// The digest is the one [`crate::protected::verified_policy::VerifiedPolicy::digest`]
     /// reports, so `total_budget` counts against the policy the loader
     /// verified.
     pub(crate) fn new_verified(
@@ -1279,7 +1279,7 @@ impl PolicyEngineV1 {
         canonical_bytes: &[u8],
     ) -> Self {
         Self {
-            policy_digest: crate::mainnet::verified_policy::policy_digest(canonical_bytes),
+            policy_digest: crate::protected::verified_policy::policy_digest(canonical_bytes),
             ..Self::new_with_store(document, profile_name, state_store)
         }
     }

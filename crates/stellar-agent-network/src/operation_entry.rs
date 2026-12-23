@@ -28,17 +28,17 @@ use stellar_agent_core::audit_log::{
 use stellar_agent_core::error::{
     ApprovalFailure, InternalError, SubmissionError, ValidationError, WalletError,
 };
-use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
 use stellar_agent_core::profile::caip2::Caip2;
 use stellar_agent_core::profile::receipt::{DestinationFields, PaymentDestinations};
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_core::profile::{name::profile_name_for_approval, owner_key::OwnerKeyContext};
+use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
 use stellar_agent_core::sac_payment::{ContractTransferFeeCap, SacPaymentError};
 use stellar_xdr::{Limits, Memo, ReadXdr as _, TransactionEnvelope};
 
+use crate::checked::CheckedAuthorizationError;
+use crate::checked::canonical::{CanonicalPart, CanonicalRefusal};
 use crate::fees::ClassicFeeChoice;
-use crate::mainnet::MainnetAuthorizationError;
-use crate::mainnet::canonical::{CanonicalPart, CanonicalRefusal};
 use crate::policy_state::approvals::{
     ConsentDeliveryV1, adopt_consent_evidence_pins, require_consent_evidence_inventory,
     sweep_ended_consent_evidence,
@@ -99,7 +99,7 @@ impl<'a> IntentBaseFacts<'a> {
             source,
             policy_digest: policy.digest(),
             signed_fee_cap: policy
-                .mainnet()
+                .protections()
                 .map(|body| body.classic_max_fee_per_op_stroops),
             profile_fee_cap: profile.classic_max_fee_per_op_stroops,
             fee_choice,
@@ -637,14 +637,14 @@ pub struct CanonicalRebuild {
 
 /// The deadline, in Unix seconds, of a canonical envelope built at `now_ms`
 /// under an authority that ends at `authority_end_ms`: the earlier of
-/// [`MAINNET_CLASSIC_DEADLINE_SECONDS`] after `now_ms` and the last whole
+/// [`PROTECTED_CLASSIC_DEADLINE_SECONDS`] after `now_ms` and the last whole
 /// second strictly before that end, as the resolver requires.
 ///
-/// [`MAINNET_CLASSIC_DEADLINE_SECONDS`]: crate::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS
+/// [`PROTECTED_CLASSIC_DEADLINE_SECONDS`]: crate::checked::resolve::PROTECTED_CLASSIC_DEADLINE_SECONDS
 #[must_use]
 pub fn canonical_max_time_s(now_ms: u64, authority_end_ms: u64) -> u64 {
     (now_ms / 1000)
-        .saturating_add(crate::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS)
+        .saturating_add(crate::checked::resolve::PROTECTED_CLASSIC_DEADLINE_SECONDS)
         .min(authority_end_ms.saturating_sub(1) / 1000)
 }
 
@@ -654,11 +654,11 @@ pub fn canonical_max_time_s(now_ms: u64, authority_end_ms: u64) -> u64 {
 /// statistics when the choice is a percentile, then the oracle check bound
 /// to the rebuilt envelope. The envelope takes the account's next sequence,
 /// the chosen fee, and a deadline at the earlier of
-/// [`MAINNET_CLASSIC_DEADLINE_SECONDS`] after the mainnet clock and the last
+/// [`PROTECTED_CLASSIC_DEADLINE_SECONDS`] after the authorization clock and the last
 /// whole second before the request's `authority_end_ms`, so the transaction
 /// cannot land once its authority has ended. Nothing is signed or stored.
 ///
-/// [`MAINNET_CLASSIC_DEADLINE_SECONDS`]: crate::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS
+/// [`PROTECTED_CLASSIC_DEADLINE_SECONDS`]: crate::checked::resolve::PROTECTED_CLASSIC_DEADLINE_SECONDS
 ///
 /// # Errors
 ///
@@ -718,17 +718,17 @@ pub(crate) fn checked_rebuild_intent<C: crate::CheckedChain>(
     policy: &VerifiedPolicy,
     intent: &IntentSlot,
 ) -> Result<ClassicIntent, WalletError> {
-    use crate::mainnet::{MainnetAuthorizationError, MainnetPrecondition};
+    use crate::checked::{CheckedAuthorizationError, CheckedPrecondition};
     let scope = policy
         .checked_requirements()
         .filter(|scope| scope.is_protected() && scope.chain() == context.chain());
     if scope.is_none()
         || policy
-            .mainnet()
+            .protections()
             .is_none_or(|body| body.profile != context.profile_name())
     {
         return Err(
-            MainnetAuthorizationError::Refused(MainnetPrecondition::PolicyNotMainnet).into(),
+            CheckedAuthorizationError::Refused(CheckedPrecondition::PolicyNotMainnet).into(),
         );
     }
     canonical_slot_intent(
@@ -762,7 +762,7 @@ pub async fn build_canonical_provisional<C: crate::CheckedChain>(
     }
     let signed = request
         .policy
-        .mainnet()
+        .protections()
         .map(|body| body.classic_max_fee_per_op_stroops);
     let signed_cap = crate::fees::select_signed_classic_fee_cap(context.profile(), signed)?
         .ok_or(ValidationError::MainnetFeeCapRequired)?;
@@ -823,22 +823,23 @@ pub fn canonical_candidate_timing(
     max_time_s: u64,
     now_ms: u64,
     authority_end_ms: u64,
-) -> Result<u64, MainnetAuthorizationError> {
-    use crate::mainnet::{MainnetAuthorizationError, MainnetPrecondition as P};
+) -> Result<u64, CheckedAuthorizationError> {
+    use crate::checked::{CheckedAuthorizationError, CheckedPrecondition as P};
     let deadline = u128::from(max_time_s) * 1000;
     let now = u128::from(now_ms);
     if authority_end_ms == 0
-        || deadline <= now + u128::from(crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS) * 1000
+        || deadline
+            <= now + u128::from(crate::checked::resolve::PROTECTED_SEND_MARGIN_SECONDS) * 1000
     {
-        return Err(MainnetAuthorizationError::Refused(P::DeadlineWithinMargin));
+        return Err(CheckedAuthorizationError::Refused(P::DeadlineWithinMargin));
     }
     if deadline >= u128::from(authority_end_ms)
         || deadline
-            > now + u128::from(crate::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS) * 1000
+            > now + u128::from(crate::checked::resolve::PROTECTED_CLASSIC_DEADLINE_SECONDS) * 1000
     {
-        return Err(MainnetAuthorizationError::Refused(P::DeadlineTooFar));
+        return Err(CheckedAuthorizationError::Refused(P::DeadlineTooFar));
     }
-    u64::try_from(deadline).map_err(|_| MainnetAuthorizationError::Refused(P::DeadlineTooFar))
+    u64::try_from(deadline).map_err(|_| CheckedAuthorizationError::Refused(P::DeadlineTooFar))
 }
 
 /// Clips only the candidate deadline and obtains one witness over the final bytes.
@@ -931,7 +932,7 @@ pub async fn finalize_canonical<C: crate::CheckedChain>(
         request.tool,
     )
     .await?;
-    crate::mainnet::canonical::require_witnessed_claim(intent, cross_check.witness())?;
+    crate::checked::canonical::require_witnessed_claim(intent, cross_check.witness())?;
 
     Ok(CanonicalRebuild {
         unsigned_envelope_b64: envelope,
@@ -1208,7 +1209,7 @@ fn attempt_send_by_ms(max_time_s: u64) -> u64 {
     }
     max_time_s
         .saturating_mul(1000)
-        .saturating_sub(crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS.saturating_mul(1000))
+        .saturating_sub(crate::checked::resolve::PROTECTED_SEND_MARGIN_SECONDS.saturating_mul(1000))
 }
 
 /// The authorization link of the next attempt of `handle`'s operation, which
@@ -1310,11 +1311,11 @@ pub fn begin_canonical_attempt<C: crate::CheckedChain>(
     request_id: &str,
     handle: &OperationHandle,
     unsigned_envelope_b64: &str,
-    pending: crate::mainnet::resolve::PendingTxSign<'_, C>,
+    pending: crate::checked::resolve::PendingTxSign<'_, C>,
 ) -> Result<
     (
         OperationAttempt,
-        crate::mainnet::authorization::Authorization<C, crate::mainnet::authorization::Transaction>,
+        crate::checked::authorization::Authorization<C, crate::checked::authorization::Transaction>,
     ),
     WalletError,
 > {
@@ -1373,11 +1374,11 @@ fn begin_envelope_attempt(
         AttemptAuthorization::Mint(request) => request
             .chain_deadline_ms
             .and_then(|deadline| {
-                deadline.checked_sub(crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS * 1000)
+                deadline.checked_sub(crate::checked::resolve::PROTECTED_SEND_MARGIN_SECONDS * 1000)
             })
             .ok_or_else(|| {
-                WalletError::from(crate::mainnet::MainnetAuthorizationError::Refused(
-                    crate::mainnet::MainnetPrecondition::DeadlineWithinMargin,
+                WalletError::from(crate::checked::CheckedAuthorizationError::Refused(
+                    crate::checked::CheckedPrecondition::DeadlineWithinMargin,
                 ))
             })?,
         _ => attempt_send_by_ms(envelope_max_time(unsigned_envelope_b64)?),
@@ -2446,7 +2447,7 @@ pub fn operation_refusal(error: WindowStoreError) -> WalletError {
     if let Some(refusal) = error.chain_validation_error() {
         return refusal.into();
     }
-    if let Some(refusal) = MainnetAuthorizationError::from_store(&error) {
+    if let Some(refusal) = CheckedAuthorizationError::from_store(&error) {
         return refusal.into();
     }
     match error {
@@ -2470,12 +2471,12 @@ pub(crate) mod tests {
     )]
 
     use super::*;
-    use crate::mainnet::MainnetPrecondition;
+    use crate::checked::CheckedPrecondition;
     use crate::policy_state::{OperationId, OperationResult};
     use stellar_agent_core::approval::IntentAsset;
 
     struct PublicationFixture {
-        fixture: stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture,
+        fixture: stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture,
         store: PersistedWindowStore,
         entry: PendingApproval,
         policy: VerifiedPolicy,
@@ -2511,8 +2512,8 @@ pub(crate) mod tests {
             use stellar_agent_core::approval::attest::{
                 ConsentAudit, ConsentAuthorization, Surface, attest_and_persist_with_row,
             };
-            use stellar_agent_core::approval::mainnet_fixtures::{
-                ATTESTATION_KEY, MainnetConsentFixture,
+            use stellar_agent_core::approval::protected_fixtures::{
+                ATTESTATION_KEY, ProtectedConsentFixture,
             };
             struct Rows;
             impl OperationAudit for Rows {
@@ -2520,7 +2521,7 @@ pub(crate) mod tests {
                     Ok(())
                 }
             }
-            let fixture = MainnetConsentFixture::on_chain("publication-completion", chain);
+            let fixture = ProtectedConsentFixture::on_chain("publication-completion", chain);
             let policy = fixture.current_policy();
             let (entry, intent) = if canonical {
                 let (entry, intent) = fixture.intent_entry(kind, 300_000);
@@ -2540,7 +2541,7 @@ pub(crate) mod tests {
                 } => Some(envelope_xdr_b64.clone()),
                 _ => None,
             };
-            let subject = stellar_agent_core::approval::presence::mainnet_consent_subject(
+            let subject = stellar_agent_core::approval::presence::presence_consent_subject(
                 &entry,
                 &fixture.binding(),
             )
@@ -2553,7 +2554,7 @@ pub(crate) mod tests {
                             intent: crate::policy_state::X402Intent {
                                 network: chain.caip2_str().to_owned(),
                                 asset: stellar_strkey::Contract([3; 32]).to_string().to_string(),
-                                payer: MainnetConsentFixture::x402_payer(),
+                                payer: ProtectedConsentFixture::x402_payer(),
                                 pay_to: stellar_strkey::Contract([5; 32]).to_string().to_string(),
                                 amount: "10".into(),
                                 home_domain: None,
@@ -2635,7 +2636,7 @@ pub(crate) mod tests {
                 } else {
                     ConsentAudit::Writer(&mut writer)
                 },
-                ConsentAuthorization::MainnetAdmitted {
+                ConsentAuthorization::PresenceAdmitted {
                     presence,
                     policy: &policy,
                     admission: &admission,
@@ -2681,7 +2682,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn publication_completion_delegates_under_admission() {
         for queued in [false, true] {
@@ -2714,7 +2715,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn protected_testnet_consent_restart_keeps_one_authority() {
         use stellar_agent_core::approval::inspection::{
@@ -2858,7 +2859,7 @@ pub(crate) mod tests {
                     let recorded = stellar_agent_core::approval::attest::attest_and_persist(
                         &mut ordinary,
                         &plain,
-                        &stellar_agent_core::approval::mainnet_fixtures::ATTESTATION_KEY,
+                        &stellar_agent_core::approval::protected_fixtures::ATTESTATION_KEY,
                         &fx.fixture.binding(),
                         surface,
                         stellar_agent_core::approval::attest::ConsentAudit::Writer(
@@ -2988,7 +2989,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn publication_envelope_completion_preserves_non_admitted_mode() {
         for queued in [false, true] {
@@ -3006,7 +3007,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn publication_completion_shared_refusal_preserves_original_consent() {
         for canonical in [false, true] {
@@ -3031,10 +3032,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn witnessed_publication_uses_the_shared_completion_boundary() {
-        use stellar_agent_core::approval::mainnet_fixtures::ATTESTATION_KEY;
+        use stellar_agent_core::approval::protected_fixtures::ATTESTATION_KEY;
         for canonical in [false, true] {
             for queued in [false, true] {
                 let fx = PublicationFixture::new(canonical, queued);
@@ -3102,13 +3103,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn publication_row_refuses_a_foreign_subject() {
         use stellar_agent_core::approval::attest::{
             ConsentAudit, ConsentAuthorization, Surface, attest_and_persist_with_row,
         };
-        use stellar_agent_core::approval::mainnet_fixtures::ATTESTATION_KEY;
+        use stellar_agent_core::approval::protected_fixtures::ATTESTATION_KEY;
         let fx = PublicationFixture::new(false, false);
         let pending = PendingApprovalStore::open(fx.fixture.store_path()).unwrap();
         let publication = verify_consent_publication(
@@ -3141,7 +3142,7 @@ pub(crate) mod tests {
             &fx.fixture.binding(),
             Surface::Cli,
             ConsentAudit::Writer(&mut fx.writer.lock().unwrap()),
-            ConsentAuthorization::Mainnet {
+            ConsentAuthorization::Presence {
                 presence,
                 policy: &fx.policy,
             },
@@ -3172,16 +3173,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn only_compatibility_completion_allows_a_missing_record() {
         use stellar_agent_core::approval::attest::{
             ConsentAudit, ConsentAuthorization, Surface, attest_and_persist_with_row,
         };
-        use stellar_agent_core::approval::mainnet_fixtures::{
-            ATTESTATION_KEY, MainnetConsentFixture,
+        use stellar_agent_core::approval::protected_fixtures::{
+            ATTESTATION_KEY, ProtectedConsentFixture,
         };
-        let fx = MainnetConsentFixture::new("missing-publication-record");
+        let fx = ProtectedConsentFixture::new("missing-publication-record");
         let entry = fx.payment(300_000);
         let policy = fx.current_policy();
         let mut pending = PendingApprovalStore::open(fx.store_path()).unwrap();
@@ -3199,7 +3200,7 @@ pub(crate) mod tests {
             &fx.binding(),
             Surface::Cli,
             ConsentAudit::Writer(&mut writer),
-            ConsentAuthorization::Mainnet {
+            ConsentAuthorization::Presence {
                 presence: fx.presence(&entry, &policy),
                 policy: &policy,
             },
@@ -3365,7 +3366,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn protected_delivery_preserves_refusals() {
         use stellar_agent_core::profile::caip2::Caip2;
@@ -3388,7 +3389,7 @@ pub(crate) mod tests {
 
     #[test]
     fn claim_witness_binding_is_shared_on_testnet() {
-        use crate::mainnet::canonical::{
+        use crate::checked::canonical::{
             CanonicalCheck, claim_payload, match_envelope, require_witnessed_claim,
         };
         use stellar_xdr::{
@@ -3456,7 +3457,7 @@ pub(crate) mod tests {
             )
             .claim_for_crate_tests(SOURCE, entry.clone(), [4; 32]);
             assert_eq!(
-                crate::mainnet::canonical::witnessed_claim_payload(Some(&witness)).unwrap(),
+                crate::checked::canonical::witnessed_claim_payload(Some(&witness)).unwrap(),
                 payload
             );
             require_witnessed_claim(&intent, Some(&witness)).unwrap();
@@ -3503,7 +3504,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn claim_rebuild_requires_witnessed_intent_equality() {
         use crate::cross_check::{
@@ -3596,7 +3597,7 @@ pub(crate) mod tests {
                     }).mount(endpoint).await;
             }
             let payload =
-                crate::mainnet::canonical::claim_payload(&entry.balance_id, SOURCE, &entry)
+                crate::checked::canonical::claim_payload(&entry.balance_id, SOURCE, &entry)
                     .unwrap();
             let intent = ClassicIntent::new(
                 stellar_agent_core::approval::IntentBase::new(
@@ -3676,7 +3677,7 @@ pub(crate) mod tests {
                             next_sequence
                         );
                         assert_eq!(
-                            crate::mainnet::canonical::witnessed_claim_payload(
+                            crate::checked::canonical::witnessed_claim_payload(
                                 rebuilt.cross_check.witness()
                             )
                             .unwrap(),
@@ -3700,13 +3701,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn require_retained_witnessed_claim_checks_canonical_slots_only() {
         use std::sync::Arc;
-        use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
         use stellar_agent_core::policy::v1::{PolicyDocument, PolicyEngineV1, ScopeId};
         use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
+        use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
         use stellar_xdr::{
             ClaimPredicate, ClaimableBalanceEntry, ClaimableBalanceEntryExt, ClaimableBalanceId,
             Claimant, ClaimantV0,
@@ -3745,7 +3746,7 @@ pub(crate) mod tests {
             ext: ClaimableBalanceEntryExt::V0,
         };
         let payload =
-            crate::mainnet::canonical::claim_payload(&entry.balance_id, SOURCE, &entry).unwrap();
+            crate::checked::canonical::claim_payload(&entry.balance_id, SOURCE, &entry).unwrap();
         let intent = classic_intent(
             IntentBaseFacts {
                 chain_id: fx.profile.chain_id.caip2_str(),
@@ -3875,13 +3876,13 @@ pub(crate) mod tests {
             ),
             (
                 WindowStoreError::AuthorizationRefused {
-                    precondition: MainnetPrecondition::NotOpen,
+                    precondition: CheckedPrecondition::NotOpen,
                 },
                 "network.mainnet_authorization_refused",
             ),
             (
                 WindowStoreError::AuthorizationRefused {
-                    precondition: MainnetPrecondition::IntentDivergence,
+                    precondition: CheckedPrecondition::IntentDivergence,
                 },
                 "simulation.divergence",
             ),
@@ -3943,7 +3944,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn an_operation_period_cap_denial_keeps_its_policy_code() {
         use stellar_agent_core::audit_log::AuditWriter;
@@ -4530,7 +4531,7 @@ pub(crate) mod tests {
     /// Shared replay JSON and committed batches distinguish retained ids
     /// from absent ephemeral ids without fabricating an id.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn retained_and_absent_ids_render_distinctly() {
         use crate::policy_state::{
@@ -4882,9 +4883,9 @@ pub(crate) mod tests {
     fn checked_rebuild_fixture(
         name: &str,
         source: &str,
-    ) -> stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture {
+    ) -> stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture {
         use stellar_agent_core::profile::ProtectionSetting;
-        stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::with_profile(
+        stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::with_profile(
             name,
             |profile| {
                 let audit_path = profile.audit_log_path.clone();
@@ -4899,14 +4900,14 @@ pub(crate) mod tests {
                 .rpc_url("https://rpc.example.invalid")
                 .build();
                 profile.audit_log_path = audit_path;
-                stellar_agent_core::approval::mainnet_fixtures::set_fixture_oracle(profile);
+                stellar_agent_core::approval::protected_fixtures::set_fixture_oracle(profile);
                 profile.cross_check_threshold_stroops = 0;
             },
         )
     }
 
     fn checked_rebuild_context(
-        fixture: &stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture,
+        fixture: &stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture,
         primary: &wiremock::MockServer,
         oracle: &wiremock::MockServer,
     ) -> crate::CheckedWriteContext<crate::Testnet> {
@@ -4914,7 +4915,7 @@ pub(crate) mod tests {
             fixture.profile(),
             &stellar_agent_core::profile::name::ResolvedProfileName::from_flag(fixture.name()),
             &fixture.home().join("profiles"),
-            crate::MainnetEndpointFlags::default(),
+            crate::CheckedEndpointFlags::default(),
         )
         .unwrap()
         .with_test_transport_routes(&[
@@ -5016,7 +5017,7 @@ pub(crate) mod tests {
     /// before the deadline clock is read.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn rebuild_reads_after_consent_and_rebinds_oracle() {
         rebuild_reads_after_consent_and_rebinds_oracle_case().await;
@@ -5027,7 +5028,7 @@ pub(crate) mod tests {
     /// authorization clock.
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn rebuild_reads_after_consent_survives_whole_second_boundary() {
         let start_reads = crate::clock::test_reads::count();
@@ -5047,11 +5048,11 @@ pub(crate) mod tests {
     }
 
     async fn rebuild_reads_after_consent_and_rebinds_oracle_case() {
+        use crate::checked::canonical::{CanonicalCheck, match_envelope};
         use crate::cross_check::{
             AccountObservation, CrossCheckOutcome, DestinationObservation, MemoObservation,
             PayWitnessInputs,
         };
-        use crate::mainnet::canonical::{CanonicalCheck, match_envelope};
         use stellar_agent_core::error::FeeSource;
         let source =
             stellar_agent_test_support::signed_envelope::SignedTestEnvelope::builder([9; 32])
@@ -5169,7 +5170,7 @@ pub(crate) mod tests {
             (
                 2,
                 100,
-                now_ms / 1000 + crate::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS
+                now_ms / 1000 + crate::checked::resolve::PROTECTED_CLASSIC_DEADLINE_SECONDS
             )
         );
         assert_eq!(subject(&first), tx_hash(&first.unsigned_envelope_b64));
@@ -5181,7 +5182,7 @@ pub(crate) mod tests {
         for (end_ms, expected_s) in [
             (
                 now_ms + 600_000,
-                now_ms / 1000 + crate::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS,
+                now_ms / 1000 + crate::checked::resolve::PROTECTED_CLASSIC_DEADLINE_SECONDS,
             ),
             (whole_s * 1000, whole_s - 1),
             (whole_s * 1000 + 500, whole_s),
@@ -5317,7 +5318,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn canonical_rebuild_preserves_fee_source_matrix() {
         canonical_rebuild_fee_cases(false).await;
@@ -5325,7 +5326,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn canonical_rebuild_readiness_failure_prevents_source_fee_and_oracle() {
         canonical_rebuild_fee_cases(true).await;
@@ -5490,9 +5491,9 @@ pub(crate) mod tests {
                         let rebuilt = result.unwrap();
                         assert_eq!(rebuilt.fee_per_op_stroops, selected, "{expected_source:?}");
                         assert_eq!(rebuilt.account.sequence_number, 17);
-                        let matched = crate::mainnet::canonical::match_envelope(
+                        let matched = crate::checked::canonical::match_envelope(
                             &rebuilt.unsigned_envelope_b64,
-                            &crate::mainnet::canonical::CanonicalCheck {
+                            &crate::checked::canonical::CanonicalCheck {
                                 intent: &intent,
                                 fee_cap_stroops: 500,
                                 now_ms: now,
@@ -5535,11 +5536,11 @@ pub(crate) mod tests {
 
     #[test]
     fn canonical_deadlines_are_strict_and_do_not_saturate() {
-        use crate::mainnet::MainnetPrecondition as P;
-        let refusal = |result: Result<u64, MainnetAuthorizationError>, expected| {
+        use crate::checked::CheckedPrecondition as P;
+        let refusal = |result: Result<u64, CheckedAuthorizationError>, expected| {
             assert_eq!(
                 result.unwrap_err(),
-                MainnetAuthorizationError::Refused(expected)
+                CheckedAuthorizationError::Refused(expected)
             );
         };
         for end in [0, 1, 100_000, 130_000, 130_999] {
@@ -5582,7 +5583,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn canonical_rebuild_uses_checked_identity_and_fresh_facts() {
         use crate::account::{AccountView, AssetView, BalanceView, ThresholdsView};
@@ -5595,7 +5596,7 @@ pub(crate) mod tests {
             fixture.profile(),
             &stellar_agent_core::profile::name::ResolvedProfileName::from_flag(fixture.name()),
             &fixture.home().join("profiles"),
-            crate::MainnetEndpointFlags::default(),
+            crate::CheckedEndpointFlags::default(),
         )
         .unwrap();
         let client = crate::StellarRpcClient::new("http://127.0.0.1:1").unwrap();
@@ -5760,7 +5761,7 @@ pub(crate) mod tests {
             ));
             for entry in [claim_entry(Asset::Native), claim_entry(usd)] {
                 let payload =
-                    crate::mainnet::canonical::claim_payload(&entry.balance_id, SOURCE, &entry)
+                    crate::checked::canonical::claim_payload(&entry.balance_id, SOURCE, &entry)
                         .unwrap();
                 cases.push((payload, Some(entry)));
             }
@@ -5808,9 +5809,9 @@ pub(crate) mod tests {
                 let facts = envelope_facts(built.unsigned_envelope_b64()).unwrap();
                 assert_eq!(facts.source_sequence, 17, "{payload:?}");
                 assert_eq!(facts.fee_per_op_stroops, 100, "{payload:?}");
-                crate::mainnet::canonical::match_envelope(
+                crate::checked::canonical::match_envelope(
                     built.unsigned_envelope_b64(),
-                    &crate::mainnet::canonical::CanonicalCheck {
+                    &crate::checked::canonical::CanonicalCheck {
                         intent: &staged,
                         fee_cap_stroops: 500,
                         now_ms: now,
@@ -5960,7 +5961,7 @@ pub(crate) mod tests {
     /// So does a creation whose stored fee exceeds the signed cap.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn a_stored_commit_refuses_foreign_terms_before_the_first_read() {
         use crate::payment::{CommitTerms, PreparationError};
@@ -6202,13 +6203,13 @@ pub(crate) mod tests {
         use serial_test::serial;
 
         use super::*;
-        use crate::mainnet::fixtures::{self, LedgerFixture};
+        use crate::checked::fixtures::{self, LedgerFixture};
 
         /// The committed attempt entry appends the adoption and `Sending`
         /// edges it commits; a refused second entry commits nothing and
         /// keeps the batch's earlier edges.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn attempt_wrappers_preserve_commits_on_success_and_refusal() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();

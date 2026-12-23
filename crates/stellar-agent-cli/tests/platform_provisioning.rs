@@ -23,7 +23,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use stellar_agent_core::{
-    approval::mainnet_fixtures::MainnetConsentFixture,
+    approval::protected_fixtures::ProtectedConsentFixture,
     error::{NetworkError, WalletError},
     profile::{
         caip2::Caip2,
@@ -857,7 +857,7 @@ fn platform_provisions_and_verifies_signed_installation() {
     let _store = DefaultStoreGuard::cleared();
     let env = Env::new();
     let inputs = env.inputs().unwrap();
-    let fixture = MainnetConsentFixture::with_profile("acceptance-signed", |profile| {
+    let fixture = ProtectedConsentFixture::with_profile("acceptance-signed", |profile| {
         use stellar_agent_core::profile::{
             ProtectionSetting,
             schema::{PrimaryProviderRecord, ProviderRecord, Providers},
@@ -893,7 +893,7 @@ fn platform_provisions_and_verifies_signed_installation() {
         profile.providers = Some(providers);
     });
     let body = fixture.policy_body(2, &[&fixture_authenticator()]).replace(
-        stellar_agent_core::approval::mainnet_fixtures::ENDPOINT_HOST,
+        stellar_agent_core::approval::protected_fixtures::ENDPOINT_HOST,
         &inputs.providers.primary.host,
     );
     let mut body: toml_edit::DocumentMut = body.parse().unwrap();
@@ -1169,7 +1169,7 @@ fn platform_provisions_and_verifies_signed_installation() {
         "stale sequence refuses"
     );
     std::fs::write(fixture.policy_path(), &original).unwrap();
-    let entry = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+    let entry = stellar_agent_core::profile::schema::protections_enablement_entry_ref(
         &fixture.profile().policy_window_state_key_id,
     );
     keyring_core::Entry::new(&entry.service, &entry.account)
@@ -1706,7 +1706,7 @@ fn platform_worker_sends_sigterm_once_and_waits() {
 #[tokio::test]
 #[serial_test::serial]
 async fn platform_readiness_requires_audit_and_live_operational_checks() {
-    let fixture = MainnetConsentFixture::on_chain("acceptance-readiness", Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain("acceptance-readiness", Caip2::Testnet);
     let client = NetworkContext::new(Caip2::Testnet, fixture.profile().rpc_url.clone())
         .with_test_transport_routes(&[(
             provider_host(&fixture.profile().rpc_url).unwrap().as_str(),
@@ -1738,7 +1738,7 @@ async fn platform_readiness_requires_audit_and_live_operational_checks() {
         &coordinate.account,
     )
     .unwrap();
-    let audit = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
+    let audit = stellar_agent_network::checked::audit_readiness::audit_readiness(
         fixture.profile(),
         fixture.name(),
     )
@@ -1938,11 +1938,11 @@ async fn platform_readiness_refuses_injected_anchor_and_wrong_path() {
         tip_anchor::InMemoryTipAnchorStore,
     };
     for wrong_path in [false, true] {
-        let fixture = MainnetConsentFixture::on_chain("acceptance-provenance", Caip2::Testnet);
+        let fixture = ProtectedConsentFixture::on_chain("acceptance-provenance", Caip2::Testnet);
         let key = &fixture.profile().audit_log_hash_chain_key_id;
         stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account)
             .unwrap();
-        let proof = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
+        let proof = stellar_agent_network::checked::audit_readiness::audit_readiness(
             fixture.profile(),
             fixture.name(),
         )
@@ -2018,10 +2018,10 @@ async fn platform_readiness_refuses_injected_anchor_and_wrong_path() {
 #[tokio::test]
 #[serial_test::serial]
 async fn platform_readiness_checks_tls_and_one_deadline() {
-    let fixture = MainnetConsentFixture::on_chain("acceptance-deadline", Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain("acceptance-deadline", Caip2::Testnet);
     let key = &fixture.profile().audit_log_hash_chain_key_id;
     stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account).unwrap();
-    stellar_agent_network::mainnet::audit_readiness::audit_readiness(
+    stellar_agent_network::checked::audit_readiness::audit_readiness(
         fixture.profile(),
         fixture.name(),
     )
@@ -2628,11 +2628,11 @@ async fn platform_worker_composes_cleanup_and_offline_evidence() {
                 let name = self.names.borrow().last().unwrap().clone();
                 let profile = loader::load(&name, None).unwrap();
                 let fixture =
-                    MainnetConsentFixture::with_profile(&name, |value| *value = profile.clone());
+                    ProtectedConsentFixture::with_profile(&name, |value| *value = profile.clone());
                 let mut body: toml_edit::DocumentMut = fixture
                     .policy_body(2, &[&fixture_authenticator()])
                     .replace(
-                        stellar_agent_core::approval::mainnet_fixtures::ENDPOINT_HOST,
+                        stellar_agent_core::approval::protected_fixtures::ENDPOINT_HOST,
                         "primary.example.invalid",
                     )
                     .parse()
@@ -2890,7 +2890,7 @@ fn platform_concurrent_workers_keep_distinct_ownership() {
 #[test]
 #[serial_test::serial]
 fn platform_check_snapshot_covers_files_and_coordinates() {
-    let fixture = MainnetConsentFixture::on_chain("acceptance-snapshot", Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain("acceptance-snapshot", Caip2::Testnet);
     let snapshot = || {
         platform::installation_state(
             fixture.home(),

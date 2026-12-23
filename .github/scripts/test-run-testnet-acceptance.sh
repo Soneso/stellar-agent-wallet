@@ -1945,7 +1945,7 @@ expect_features() {
   local mainnet_write="$1" crate="$2" want="$3" got
   local target=claim_testnet_acceptance
   [ "$crate" != stellar-agent-pool ] || target=pool_testnet_init
-  [ "$crate" != stellar-agent-approval-remote ] || target=mainnet_presence_browser_acceptance
+  [ "$crate" != stellar-agent-approval-remote ] || target=presence_browser_acceptance
   got=$(MAINNET_WRITE="$mainnet_write" suite_features "$crate" testnet-acceptance "$target")
   if [ "$got" = "$want" ]; then
     pass "(c) MAINNET_WRITE=$mainnet_write $crate builds with $want"
@@ -2459,7 +2459,7 @@ stellar-agent-smart-account smart_account_delegation_testnet_acceptance fixture
 stellar-agent-smart-account-acceptance smart_account_policy_observability_testnet_acceptance fixture
 stellar-agent-smart-account-acceptance smart_account_ergonomics_testnet_acceptance fixture
 stellar-agent-approval-remote operator_enroll_browser_acceptance fixture
-stellar-agent-approval-remote mainnet_presence_browser_acceptance fixture
+stellar-agent-approval-remote presence_browser_acceptance fixture
 stellar-agent-approval-remote remote_approval_browser_testnet_acceptance fixture
 stellar-agent-approval-remote rule_proposal_remote_browser_testnet_acceptance fixture
 stellar-agent-cli provider_preflight_testnet_acceptance no-keyring
@@ -2609,13 +2609,13 @@ trust_dirs=''
 for mainnet_write in on off; do
   want=operator-enroll-browser-acceptance
   [ "$mainnet_write" = on ] && want="mainnet-write,$want"
-  trust_case "$mainnet_write" mainnet_presence_browser_acceptance
+  trust_case "$mainnet_write" presence_browser_acceptance
   rc=$?
   IFS='|' read -r dir home < "$STUB/env"
   trust_dirs="$trust_dirs $dir"
   problems=''
   [ "$rc" -eq 0 ] || problems="$problems exit $rc;"
-  [[ "$(cat "$STUB/args")" == *"--no-default-features --features $want --test mainnet_presence_browser_acceptance "* ]] \
+  [[ "$(cat "$STUB/args")" == *"--no-default-features --features $want --test presence_browser_acceptance "* ]] \
     || problems="$problems features '$(cat "$STUB/args")';"
   [ "$home" = "$HOME" ] || problems="$problems cargo HOME '$home';"
   [ -z "${STELLAR_AGENT_BROWSER_TRUST_DIR+set}" ] || problems="$problems the trust variable leaked;"

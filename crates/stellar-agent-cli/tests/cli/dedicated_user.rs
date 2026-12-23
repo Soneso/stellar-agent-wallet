@@ -13,24 +13,24 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use stellar_agent_core::approval::{
     PendingApprovalStore,
-    mainnet_fixtures::{
-        MainnetConsentFixture, SIGNED_CERT_SPKI_SHA256, SIGNED_ORIGIN, policy_body_with_origin,
+    protected_fixtures::{
+        ProtectedConsentFixture, SIGNED_CERT_SPKI_SHA256, SIGNED_ORIGIN, policy_body_with_origin,
     },
 };
-use stellar_agent_core::profile::schema::{mainnet_enablement_entry_ref, policy_pin_entry_ref};
+use stellar_agent_core::profile::schema::{policy_pin_entry_ref, protections_enablement_entry_ref};
 
 use crate::support;
 
 const NAME: &str = "main";
 const PROTECTION_KEY: [u8; 32] = [9; 32];
 
-fn fixture() -> MainnetConsentFixture {
-    let fixture = MainnetConsentFixture::new(NAME);
+fn fixture() -> ProtectedConsentFixture {
+    let fixture = ProtectedConsentFixture::new(NAME);
     let profile = fixture.profile();
     let entries = [
         profile.policy_owner_key_id.clone(),
         profile.attestation_key_id.clone(),
-        mainnet_enablement_entry_ref(&profile.policy_window_state_key_id),
+        protections_enablement_entry_ref(&profile.policy_window_state_key_id),
         policy_pin_entry_ref(&profile.policy_window_state_key_id),
     ];
     let values: Vec<_> = entries
@@ -67,7 +67,7 @@ fn fixture() -> MainnetConsentFixture {
     fixture
 }
 
-fn command(fixture: &MainnetConsentFixture) -> Command {
+fn command(fixture: &ProtectedConsentFixture) -> Command {
     let mut command = stellar_agent_test_support::cli_child::cli_command(
         env!("CARGO_BIN_EXE_stellar-agent"),
         fixture.home(),
@@ -87,7 +87,7 @@ fn command(fixture: &MainnetConsentFixture) -> Command {
     command
 }
 
-fn tree_hash(fixture: &MainnetConsentFixture) -> Vec<u8> {
+fn tree_hash(fixture: &ProtectedConsentFixture) -> Vec<u8> {
     let mut hash = Sha256::new();
     for (path, entry) in support::tree(fixture.home()) {
         let path = path.as_os_str().as_encoded_bytes();
@@ -114,7 +114,7 @@ fn tree_hash(fixture: &MainnetConsentFixture) -> Vec<u8> {
 }
 
 fn stdin_command(
-    fixture: &MainnetConsentFixture,
+    fixture: &ProtectedConsentFixture,
     verb: &str,
     extra: &[&str],
     body: &str,
@@ -177,7 +177,7 @@ os.close(master)
 print(json.dumps({'code': child.wait(), **{k: v.decode() for k, v in streams.items()}}))
 "#;
 
-fn ceremony(fixture: &MainnetConsentFixture, args: &[&str]) -> serde_json::Value {
+fn ceremony(fixture: &ProtectedConsentFixture, args: &[&str]) -> serde_json::Value {
     let binary = command(fixture);
     let mut driver = Command::new("python3");
     driver

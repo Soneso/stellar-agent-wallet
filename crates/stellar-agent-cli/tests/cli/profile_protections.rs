@@ -488,7 +488,7 @@ fn approve_help_names_protected_remote_policy() {
 }
 
 #[test]
-fn enable_mainnet_rotate_help_names_identity_bindings() {
+fn enable_protections_rotate_help_names_identity_bindings() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let help = run_in(home.path(), &["profile", "enable-mainnet", "--help"]);
     let neutral = run_in(home.path(), &["profile", "enable-protections", "--help"]);

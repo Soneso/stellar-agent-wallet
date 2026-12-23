@@ -749,7 +749,7 @@ mod tests {
 
     /// The authorization refusal names the network code and no precondition.
     #[test]
-    fn mainnet_authorization_refused_display_is_fixed() {
+    fn protected_authorization_refused_display_is_fixed() {
         assert_eq!(
             Sep43Error::MainnetAuthorizationRefused.to_string(),
             "signing authorization refused (network.mainnet_authorization_refused)"

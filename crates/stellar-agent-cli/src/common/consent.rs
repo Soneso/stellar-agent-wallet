@@ -27,7 +27,7 @@ pub(crate) fn publication_completion(
     profile: &Profile,
     name: &str,
     nonce: &str,
-    policy: &stellar_agent_core::mainnet::verified_policy::VerifiedPolicy,
+    policy: &stellar_agent_core::protected::verified_policy::VerifiedPolicy,
     admission: stellar_agent_core::approval::presence_policy::PolicyAdmission,
 ) -> Result<stellar_agent_network::operation_entry::ConsentCompletion, WalletError> {
     let window = stellar_agent_network::policy_state::PersistedWindowStore::for_profile(name);
@@ -133,9 +133,9 @@ mod tests {
     #[serial_test::serial]
     #[allow(clippy::unwrap_used, reason = "test assertions")]
     fn publication_adapter_reaches_shared_refusal_and_releases_guards() {
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_network::operation_entry::consent_test_seam::{Stage, refuse_once};
-        let fixture = MainnetConsentFixture::new("completion-delegate");
+        let fixture = ProtectedConsentFixture::new("completion-delegate");
         let policy = fixture.current_policy();
         for canonical in [false, true] {
             let (entry, pending) = if canonical {

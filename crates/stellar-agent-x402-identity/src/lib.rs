@@ -54,7 +54,7 @@ pub mod gate;
 
 pub use error::IdentityError;
 pub use gate::{
-    MainnetCounterpartySession, MainnetIdentityInputs, resolve_and_verify_counterparty_authorized,
+    CheckedCounterpartySession, CheckedIdentityInputs, resolve_and_verify_counterparty_authorized,
 };
 pub use gate::{VerifiedCounterpartySession, resolve_and_verify_counterparty};
 

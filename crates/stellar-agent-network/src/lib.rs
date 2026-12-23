@@ -39,6 +39,7 @@ const _: () = assert!(
 pub mod account;
 pub mod audit_acquisition;
 pub mod builder;
+pub mod checked;
 pub mod client;
 pub mod clock;
 pub mod context;
@@ -52,7 +53,6 @@ pub mod idempotent_submit;
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod intent_view_test_helpers;
 pub mod keyring;
-pub mod mainnet;
 pub mod memo;
 pub mod operation_entry;
 pub mod operational;
@@ -104,7 +104,7 @@ pub use builder::{Asset, ClassicOpBuilder};
 pub(crate) use client::ObservedTransaction;
 pub use client::{PreparedSigningLedgerRead, StellarRpcClient, TransactionStatusView};
 pub use context::{
-    CheckedChain, CheckedWriteContext, Mainnet, MainnetEndpointFlags, MainnetWriteContext,
+    CheckedChain, CheckedEndpointFlags, CheckedWriteContext, Mainnet, MainnetWriteContext,
     NetworkContext, Testnet,
 };
 pub use endpoint_identity::{

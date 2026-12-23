@@ -6,7 +6,7 @@ use crate::{
     cross_check::ClassicInputs,
     fees::{classic_fee_source, default_classic_fee},
     policy_state::OperationTool,
-    policy_view::MainnetVerdict,
+    policy_view::ProtectedVerdict,
     submission_flow::accounting_audit_writer,
 };
 use stellar_agent_core::audit_log::PolicyDecision;
@@ -101,7 +101,7 @@ pub fn require_retained_witnessed_claim(
     let Some(intent) = preparation_intent(handle, profile, policy)? else {
         return Ok(());
     };
-    crate::mainnet::canonical::require_witnessed_claim(&intent, witness)
+    crate::checked::canonical::require_witnessed_claim(&intent, witness)
 }
 
 /// Tags a newly constructed pending entry before insertion and checks its clock arithmetic.
@@ -317,7 +317,7 @@ pub(crate) fn intent_for_consent(
     scope: &CanonicalUse<'_>,
 ) -> Result<Option<ClassicIntent>, WalletError> {
     use stellar_agent_core::approval::{
-        AttestationBinding, mainnet_consent_subject, subject::SubjectKind,
+        AttestationBinding, presence_consent_subject, subject::SubjectKind,
     };
     let invalid = || {
         WalletError::Approval(ApprovalFailure::WrongKind {
@@ -349,7 +349,7 @@ pub(crate) fn intent_for_consent(
     let intent = canonical_slot_intent(operation.intent(), scope).map_err(|_| invalid())?;
     let name = stellar_agent_core::profile::name::profile_name_for_approval(profile);
     let challenge =
-        mainnet_consent_subject(entry, &AttestationBinding::new(&name, scope.chain_id))?;
+        presence_consent_subject(entry, &AttestationBinding::new(&name, scope.chain_id))?;
     if entry.subject_kind != SubjectKind::IntentDigest
         || record.subject_kind != SubjectKind::IntentDigest
         || record.kind != intent.approved_kind()
@@ -388,7 +388,7 @@ pub struct RebuildInputs<'a> {
 ///
 /// `validation.business_id_required` without an id and
 /// `validation.business_id_invalid` for a malformed one.
-pub fn mainnet_business_id(raw: Option<&str>) -> Result<BusinessId, WalletError> {
+pub fn protected_business_id(raw: Option<&str>) -> Result<BusinessId, WalletError> {
     BusinessId::parse(raw.unwrap_or_default())
 }
 
@@ -443,7 +443,7 @@ pub struct Staging<'a> {
     /// The intent payload of the request.
     pub payload: IntentPayload,
     /// The policy's verdict on the candidate envelope.
-    pub verdict: MainnetVerdict,
+    pub verdict: ProtectedVerdict,
 }
 
 /// The envelopes a classic protected run continues with under its record.
@@ -747,7 +747,7 @@ pub fn bind_envelope(
     kind: OperationKind,
     candidate: &str,
     payload: IntentPayload,
-    verdict: MainnetVerdict,
+    verdict: ProtectedVerdict,
 ) -> Result<BoundEnvelope, WalletError> {
     if let Some(handle) = operation.resume {
         return Ok(BoundEnvelope::Sign(handle));
@@ -757,8 +757,8 @@ pub fn bind_envelope(
         intent: Box::new(intent),
         decision: verdict.audit_decision(),
         rule_ttl_ms: match verdict {
-            MainnetVerdict::RequireApproval { ttl_ms } => Some(ttl_ms),
-            MainnetVerdict::Allow => None,
+            ProtectedVerdict::RequireApproval { ttl_ms } => Some(ttl_ms),
+            ProtectedVerdict::Allow => None,
         },
     };
     Ok(

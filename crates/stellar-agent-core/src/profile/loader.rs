@@ -501,7 +501,7 @@ pub enum ProfileLoadError {
     /// profile file could not be read or validated directly from disk without
     /// environment or CLI overlays.
     #[error("profile chain and endpoint unreadable: {detail}")]
-    MainnetViewUnreadable {
+    EnablementViewUnreadable {
         /// Human-readable failure detail (path and cause; no secrets).
         detail: String,
     },
@@ -707,7 +707,7 @@ impl ProfileLoadError {
             | Self::InvalidCrossCheckThreshold { .. }
             | Self::MissingPolicySection { .. }
             | Self::SignerRefUnreadable { .. }
-            | Self::MainnetViewUnreadable { .. }
+            | Self::EnablementViewUnreadable { .. }
             | Self::Extraction { .. }
             | Self::TomlSyntax { .. }
             | Self::InvalidScanIdBound { .. }
@@ -1515,7 +1515,7 @@ pub fn read_signer_ref_on_disk(
 
 /// The enablement fields read directly from the profile file, without overlays.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OnDiskMainnetView {
+pub struct OnDiskEnablementView {
     /// The stored chain identity.
     pub chain_id: super::caip2::Caip2,
     /// The stored RPC endpoint.
@@ -1532,14 +1532,14 @@ pub struct OnDiskMainnetView {
 ///
 /// - [`ProfileLoadError::InvalidName`] for a name the loader refuses.
 /// - [`ProfileLoadError::NotFound`] when the profile file is absent.
-/// - [`ProfileLoadError::MainnetViewUnreadable`] on I/O or TOML parse
+/// - [`ProfileLoadError::EnablementViewUnreadable`] on I/O or TOML parse
 ///   failure, an invalid chain or RPC field, or an omitted mainnet RPC URL.
-pub fn read_mainnet_view_on_disk(
+pub fn read_enablement_view_on_disk(
     name: &str,
     dir: &Path,
-) -> Result<OnDiskMainnetView, ProfileLoadError> {
+) -> Result<OnDiskEnablementView, ProfileLoadError> {
     let path = stored_profile_path(name, dir)?;
-    let failure = |detail: String| ProfileLoadError::MainnetViewUnreadable { detail };
+    let failure = |detail: String| ProfileLoadError::EnablementViewUnreadable { detail };
     let raw = std::fs::read_to_string(&path)
         .map_err(|e| failure(format!("failed to read the profile file: {e}")))?;
     let doc: toml::Value = toml::from_str(&raw).map_err(|e| {
@@ -1567,7 +1567,7 @@ pub fn read_mainnet_view_on_disk(
         .get("oracle_provider_url")
         .and_then(toml::Value::as_str)
         .map(str::to_owned);
-    Ok(OnDiskMainnetView {
+    Ok(OnDiskEnablementView {
         chain_id,
         rpc_url,
         oracle_provider_url,
@@ -1658,7 +1658,7 @@ pub fn read_rpc_endpoints_on_disk(
     guard_name_for_load(name)?;
     ensure_no_deletion_record(name, dir)?;
     let path = dir.join(format!("{name}.toml"));
-    let failure = || ProfileLoadError::MainnetViewUnreadable {
+    let failure = || ProfileLoadError::EnablementViewUnreadable {
         detail: "the stored RPC endpoint configuration is unreadable".into(),
     };
     let raw = std::fs::read_to_string(path).map_err(|error| {
@@ -3204,13 +3204,13 @@ mod tests {
     /// The on-disk chain and endpoint reader reports its own error kind,
     /// naming the missing field and not the file path, which embeds the name.
     #[test]
-    fn mainnet_view_failure_names_the_field() {
+    fn protected_view_failure_names_the_field() {
         let (dir, name) = write_profile("chain_id = \"stellar:mainnet\"\n");
-        let error = read_mainnet_view_on_disk(&name, dir.path()).unwrap_err();
+        let error = read_enablement_view_on_disk(&name, dir.path()).unwrap_err();
         assert!(
             matches!(
                 &error,
-                ProfileLoadError::MainnetViewUnreadable { detail }
+                ProfileLoadError::EnablementViewUnreadable { detail }
                     if detail == "the profile file has no string 'rpc_url' key"
             ),
             "{error:?}"
@@ -3224,7 +3224,7 @@ mod tests {
         let body =
             "version = 3\nchain_id = \"stellar:testnet\"\nprotections = \"mainnet-equivalent\"\n";
         std::fs::write(&path, body).unwrap();
-        let omitted = read_mainnet_view_on_disk("scope", dir.path()).unwrap();
+        let omitted = read_enablement_view_on_disk("scope", dir.path()).unwrap();
         assert_eq!(
             omitted.rpc_url,
             super::super::caip2::Caip2::Testnet
@@ -3234,14 +3234,14 @@ mod tests {
         std::fs::write(&path, format!("{body}rpc_url = {:?}\n", omitted.rpc_url)).unwrap();
         assert_eq!(
             omitted,
-            read_mainnet_view_on_disk("scope", dir.path()).unwrap()
+            read_enablement_view_on_disk("scope", dir.path()).unwrap()
         );
         for invalid in [
             format!("{body}rpc_url = 12\n"),
             "chain_id = \"stellar:mainnet\"\n".into(),
         ] {
             std::fs::write(&path, invalid).unwrap();
-            assert!(read_mainnet_view_on_disk("scope", dir.path()).is_err());
+            assert!(read_enablement_view_on_disk("scope", dir.path()).is_err());
         }
     }
 
@@ -3249,15 +3249,15 @@ mod tests {
     /// the stored text is absent from the error, its Debug and the wallet
     /// error it converts to.
     #[test]
-    fn mainnet_view_refuses_an_unknown_chain_without_echoing_it() {
+    fn protected_view_refuses_an_unknown_chain_without_echoing_it() {
         let (dir, name) = write_profile(&format!(
             "chain_id = \"{CREDENTIAL_MARKER}\"\nrpc_url = \"https://rpc.example\"\n"
         ));
-        let error = read_mainnet_view_on_disk(&name, dir.path()).unwrap_err();
+        let error = read_enablement_view_on_disk(&name, dir.path()).unwrap_err();
         assert!(
             matches!(
                 &error,
-                ProfileLoadError::MainnetViewUnreadable { detail }
+                ProfileLoadError::EnablementViewUnreadable { detail }
                     if detail == "chain_id must be stellar:testnet or stellar:mainnet"
             ),
             "{error:?}"
@@ -3337,7 +3337,7 @@ mod tests {
             ProfileLoadError::SignerRefUnreadable {
                 detail: "missing [mcp_signer_default]".to_owned(),
             },
-            ProfileLoadError::MainnetViewUnreadable {
+            ProfileLoadError::EnablementViewUnreadable {
                 detail: "missing chain_id".to_owned(),
             },
             ProfileLoadError::InvalidScanIdBound { upper_bound: 0 },
@@ -4699,18 +4699,18 @@ mod tests {
             for (value, reason) in [
                 (sentinel::UNPARSEABLE, parse_failure(sentinel::UNPARSEABLE)),
                 (sentinel::FTP, EndpointUrlRejection::UnsupportedScheme),
-                (sentinel::HTTP, EndpointUrlRejection::MainnetRequiresHttps),
+                (sentinel::HTTP, EndpointUrlRejection::ProtectedRequiresHttps),
                 (
                     "http://127.0.0.1:8000",
-                    EndpointUrlRejection::MainnetRequiresHttps,
+                    EndpointUrlRejection::ProtectedRequiresHttps,
                 ),
                 (
                     "http://localhost:8000",
-                    EndpointUrlRejection::MainnetRequiresHttps,
+                    EndpointUrlRejection::ProtectedRequiresHttps,
                 ),
                 (
                     sentinel::HTTPS,
-                    EndpointUrlRejection::MainnetCredentialInUrl,
+                    EndpointUrlRejection::ProtectedCredentialInUrl,
                 ),
             ] {
                 rows.push((
@@ -6516,19 +6516,19 @@ mod tests {
                     ),
                     (
                         "http://SECRET_SENTINEL.example",
-                        protected.then_some(EndpointUrlRejection::MainnetRequiresHttps),
+                        protected.then_some(EndpointUrlRejection::ProtectedRequiresHttps),
                     ),
                     (
                         "http://user:SECRET_SENTINEL@example.com",
-                        protected.then_some(EndpointUrlRejection::MainnetRequiresHttps),
+                        protected.then_some(EndpointUrlRejection::ProtectedRequiresHttps),
                     ),
                     (
                         "https://SECRET_SENTINEL@example.com",
-                        protected.then_some(EndpointUrlRejection::MainnetCredentialInUrl),
+                        protected.then_some(EndpointUrlRejection::ProtectedCredentialInUrl),
                     ),
                     (
                         "https://:SECRET_SENTINEL@example.com",
-                        protected.then_some(EndpointUrlRejection::MainnetCredentialInUrl),
+                        protected.then_some(EndpointUrlRejection::ProtectedCredentialInUrl),
                     ),
                 ];
                 for (url, expected) in cases {
@@ -6574,8 +6574,8 @@ mod tests {
                             assert!(!format!("{error:?} {error}").contains("SECRET_SENTINEL"));
                             if matches!(
                                 reason,
-                                EndpointUrlRejection::MainnetRequiresHttps
-                                    | EndpointUrlRejection::MainnetCredentialInUrl
+                                EndpointUrlRejection::ProtectedRequiresHttps
+                                    | EndpointUrlRejection::ProtectedCredentialInUrl
                             ) {
                                 assert!(error.to_string().contains("protected profile"));
                                 assert!(!error.to_string().contains("mainnet"));
@@ -6587,11 +6587,11 @@ mod tests {
                         }
                         if field != "oracle_provider_url" {
                             let Err(err) = read_rpc_endpoints_on_disk(&name, dir.path()) else {
-                                panic!("expected MainnetViewUnreadable");
+                                panic!("expected EnablementViewUnreadable");
                             };
                             assert!(matches!(
                                 err,
-                                ProfileLoadError::MainnetViewUnreadable { .. }
+                                ProfileLoadError::EnablementViewUnreadable { .. }
                             ));
                             assert!(!format!("{err:?} {err}").contains("SECRET_SENTINEL"));
                         }
@@ -6939,7 +6939,7 @@ mod tests {
             if let Err(error) = result {
                 assert!(matches!(
                     error,
-                    ProfileLoadError::MainnetViewUnreadable { .. }
+                    ProfileLoadError::EnablementViewUnreadable { .. }
                 ));
                 assert!(!format!("{error:?} {error}").contains("SECRET_SENTINEL"));
             }
@@ -8536,7 +8536,10 @@ mod tests {
                         panic!("expected the endpoint rule, got {error:?}");
                     };
                     assert_eq!(source.field, url_field(role));
-                    assert_eq!(source.reason, EndpointUrlRejection::MainnetCredentialInUrl);
+                    assert_eq!(
+                        source.reason,
+                        EndpointUrlRejection::ProtectedCredentialInUrl
+                    );
                     let mut plain = provider_record(host, true);
                     if role == "primary" {
                         plain

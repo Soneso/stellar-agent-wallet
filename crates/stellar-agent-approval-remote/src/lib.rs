@@ -69,14 +69,14 @@ use axum_server::tls_rustls::RustlsConfig;
 type ServerHandle = axum_server::Handle<SocketAddr>;
 use stellar_agent_approval_ui::DecisionContext;
 use stellar_agent_approval_ui::presence::{
-    MainnetPresenceConfig, PresenceCompletion, SignedOriginMode, signed_origin_consent,
+    PresenceCompletion, PresenceConfig, SignedOriginMode, signed_origin_consent,
 };
 use stellar_agent_core::approval::ListenerIdentity;
 use stellar_agent_core::approval::error::ApprovalError;
 use stellar_agent_core::approval::operator_credentials::OperatorApprovalCredentialStore;
 use stellar_agent_core::approval::{
-    ApprovalContext, CurrentMainnetApprovalPolicy, MainnetApprovalAuthority,
-    RemoteApprovalAuthority, RemoteApprovalAuthorization,
+    ApprovalContext, CurrentPresencePolicy, PresenceApprovalAuthority, RemoteApprovalAuthority,
+    RemoteApprovalAuthorization,
 };
 use stellar_agent_core::profile::caip2::Caip2;
 use stellar_agent_core::{ApprovalFailure, WalletError};
@@ -121,7 +121,7 @@ pub struct RemoteServeConfig {
     /// that configured nothing serves pages with a plain title, no name, and
     /// no mark.
     page_identity: PageIdentity,
-    one_shot: Option<MainnetPresenceConfig>,
+    one_shot: Option<PresenceConfig>,
 }
 
 impl RemoteServeConfig {
@@ -164,7 +164,7 @@ impl RemoteServeConfig {
             Some((bind_addr, &remote.rp_id)),
             &authority,
             &decision_context.context,
-            decision_context.mainnet_authority.as_ref(),
+            decision_context.presence_authority.as_ref(),
         )?;
         validate_config(&remote.bind, &remote.rp_id)?;
         let current_profile = signed
@@ -196,7 +196,7 @@ impl RemoteServeConfig {
 
     /// Restricts this listener to one entry and returns presence to its command.
     #[must_use]
-    pub fn with_one_shot(mut self, config: MainnetPresenceConfig) -> Self {
+    pub fn with_one_shot(mut self, config: PresenceConfig) -> Self {
         self.one_shot = Some(config);
         self
     }
@@ -207,7 +207,7 @@ impl RemoteServeConfig {
 #[derive(Clone)]
 pub(crate) struct SignedListener {
     pub(crate) identity: ListenerIdentity,
-    pub(crate) authority: MainnetApprovalAuthority,
+    pub(crate) authority: PresenceApprovalAuthority,
 }
 
 /// Shared axum state for all handlers.
@@ -242,7 +242,7 @@ pub(crate) struct RemoteServeState {
 pub(crate) struct RemoteContext {
     pub(crate) context: stellar_agent_core::approval::ApprovalContext,
     pub(crate) store_path: std::path::PathBuf,
-    pub(crate) mainnet_authority: Option<stellar_agent_core::approval::MainnetApprovalAuthority>,
+    pub(crate) presence_authority: Option<stellar_agent_core::approval::PresenceApprovalAuthority>,
     pub(crate) decision: Option<std::sync::Arc<DecisionContext>>,
 }
 
@@ -251,7 +251,7 @@ impl From<DecisionContext> for RemoteContext {
         Self {
             context: context.context.clone(),
             store_path: context.store_path.clone(),
-            mainnet_authority: context.mainnet_authority.clone(),
+            presence_authority: context.presence_authority.clone(),
             decision: Some(std::sync::Arc::new(context)),
         }
     }
@@ -264,7 +264,7 @@ struct ListenerConfig {
     decision_context: RemoteContext,
     tls: ProvisionedTls,
     page_identity: PageIdentity,
-    one_shot: Option<MainnetPresenceConfig>,
+    one_shot: Option<PresenceConfig>,
 }
 
 /// Handle to a running remote-approval server.
@@ -347,7 +347,7 @@ pub enum RemoteServeStartError {
     Tls(#[from] TlsProvisionError),
     /// Protected remote consent requires a signed approval origin.
     #[error("{}", ApprovalFailure::MainnetRemoteUnsupported)]
-    MainnetPresenceUnsupported,
+    PresenceUnsupported,
     /// The TLS certificate/key could not be loaded into a `rustls`
     /// `ServerConfig`.
     #[error("remote-approval TLS config load failed: {detail}")]
@@ -415,14 +415,14 @@ fn check_context(
 }
 
 type SignedProfile = (
-    CurrentMainnetApprovalPolicy,
+    CurrentPresencePolicy,
     stellar_agent_core::policy::v1::approval_origin::ApprovalOrigin,
     SignedListener,
 );
 
 fn check_protected_authority(
     authority: &RemoteApprovalAuthority,
-    protected: &MainnetApprovalAuthority,
+    protected: &PresenceApprovalAuthority,
 ) -> Result<(), WalletError> {
     if protected.profile_name() != authority.profile_name()
         || authority.credentials_path()
@@ -435,7 +435,7 @@ fn check_protected_authority(
 }
 
 fn check_one_shot_scope(
-    one: &MainnetPresenceConfig,
+    one: &PresenceConfig,
     authority: &RemoteApprovalAuthority,
     store_path: &std::path::Path,
 ) -> Result<(), WalletError> {
@@ -449,12 +449,12 @@ fn admit_profile(
     requested: Option<(SocketAddr, &str)>,
     authority: &RemoteApprovalAuthority,
     context: &ApprovalContext,
-    protected: Option<&MainnetApprovalAuthority>,
+    protected: Option<&PresenceApprovalAuthority>,
 ) -> Result<(RemoteApprovalAuthorization, Option<SignedProfile>), RemoteServeStartError> {
     if context.chain_id == stellar_agent_core::approval::presence::MAINNET_CHAIN_ID
         && protected.is_none()
     {
-        return Err(RemoteServeStartError::MainnetPresenceUnsupported);
+        return Err(RemoteServeStartError::PresenceUnsupported);
     }
     context
         .chain_id
@@ -486,9 +486,9 @@ fn admit_profile(
         }
         let origin = current
             .policy()
-            .mainnet()
+            .protections()
             .and_then(|body| body.approval_origin.clone())
-            .ok_or(RemoteServeStartError::MainnetPresenceUnsupported)?;
+            .ok_or(RemoteServeStartError::PresenceUnsupported)?;
         let identity = ListenerIdentity::capture(current.policy())?;
         if remote.rp_id != origin.rp_id() || rp_id != origin.rp_id() {
             return Err(WalletError::Approval(ApprovalFailure::OriginProfileMismatch).into());
@@ -510,7 +510,7 @@ fn admit_profile(
 /// Checks live authority without advancing a pin or requiring the captured policy digest.
 pub(crate) fn current_listener_matches(
     state: &RemoteServeState,
-    current: &CurrentMainnetApprovalPolicy,
+    current: &CurrentPresencePolicy,
 ) -> bool {
     let Some(listener) = &state.listener else {
         return false;
@@ -525,7 +525,7 @@ pub(crate) fn current_listener_matches(
         && loaded.chain() == state.chain
         && loaded.profile() == current.profile()
         && loaded.rp_id() == state.rp_id.as_ref()
-        && current.policy().mainnet().is_some_and(|body| {
+        && current.policy().protections().is_some_and(|body| {
             body.approval_origin.as_ref().is_some_and(|origin| {
                 origin.as_str() == state.expected_origin.as_ref()
                     && origin.rp_id() == state.rp_id.as_ref()
@@ -569,14 +569,14 @@ pub async fn start_remote_serve(
 /// # Errors
 /// Returns policy, disabled-remote, TLS, bind, or presented-entry refusals.
 pub async fn start_remote_presence(
-    config: MainnetPresenceConfig,
+    config: PresenceConfig,
 ) -> Result<RemoteServeHandle, RemoteServeStartError> {
     let (config, loaded, current) = prepare_remote_presence(config).await?;
     start_admitted_listener(config, loaded, current).await
 }
 
 async fn prepare_remote_presence(
-    config: MainnetPresenceConfig,
+    config: PresenceConfig,
 ) -> Result<
     (
         ListenerConfig,
@@ -597,7 +597,7 @@ async fn prepare_remote_presence(
     let context = RemoteContext {
         context: config.context.clone(),
         store_path: config.store_path.clone(),
-        mainnet_authority: Some(config.authority.clone()),
+        presence_authority: Some(config.authority.clone()),
         decision: None,
     };
     Ok((
@@ -622,7 +622,7 @@ async fn start_listener(
         Some((config.bind_addr, &config.rp_id)),
         &config.authority,
         &config.decision_context.context,
-        config.decision_context.mainnet_authority.as_ref(),
+        config.decision_context.presence_authority.as_ref(),
     )?;
     start_admitted_listener(config, loaded, signed).await
 }
@@ -636,7 +636,7 @@ async fn start_admitted_listener(
     if let Some(one) = &config.one_shot {
         let (current, _, _) = signed
             .as_ref()
-            .ok_or(RemoteServeStartError::MainnetPresenceUnsupported)?;
+            .ok_or(RemoteServeStartError::PresenceUnsupported)?;
         check_context(&one.context, &config.authority, &loaded)?;
         check_one_shot_scope(one, &config.authority, &config.decision_context.store_path)?;
         one.context.check_policy(current)?;
@@ -843,7 +843,7 @@ fn layer_router(router: Router) -> Router {
 }
 
 #[cfg(test)]
-mod mainnet_presence_tests {
+mod presence_tests {
     #![allow(clippy::unwrap_used, reason = "startup refusal assertions")]
     use super::*;
 
@@ -864,10 +864,10 @@ mod mainnet_presence_tests {
     #[test]
     #[serial_test::serial]
     fn admission_returns_the_checked_policy_origin_and_identity() {
-        use stellar_agent_core::approval::mainnet_fixtures::{
-            MainnetConsentFixture, SIGNED_ORIGIN, SIGNED_RP_ID,
+        use stellar_agent_core::approval::protected_fixtures::{
+            ProtectedConsentFixture, SIGNED_ORIGIN, SIGNED_RP_ID,
         };
-        let mut fixture = MainnetConsentFixture::with_profile("admission", |profile| {
+        let mut fixture = ProtectedConsentFixture::with_profile("admission", |profile| {
             profile.remote_approval = Some(
                 serde_json::from_value(serde_json::json!({
                     "enabled": true, "bind": "127.0.0.1:0", "rp_id": SIGNED_RP_ID
@@ -908,7 +908,9 @@ mod mainnet_presence_tests {
     #[serial_test::serial]
     #[cfg(feature = "test-helpers")]
     async fn standalone_presence_keeps_admitted_settings() {
-        use stellar_agent_core::approval::mainnet_fixtures::{MainnetConsentFixture, SIGNED_RP_ID};
+        use stellar_agent_core::approval::protected_fixtures::{
+            ProtectedConsentFixture, SIGNED_RP_ID,
+        };
         let files = tempfile::tempdir().unwrap();
         let leaf = test_helpers::pinned_leaf(SIGNED_RP_ID, &rcgen::PKCS_ECDSA_P256_SHA256);
         let cert_path = files.path().join("cert.pem");
@@ -920,7 +922,7 @@ mod mainnet_presence_tests {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
-        let mut fixture = MainnetConsentFixture::with_profile("snapshot", |profile| {
+        let mut fixture = ProtectedConsentFixture::with_profile("snapshot", |profile| {
             profile.remote_approval = Some(
                 serde_json::from_value(serde_json::json!({
                     "enabled": true, "bind": "127.0.0.1:32123", "rp_id": SIGNED_RP_ID,
@@ -933,7 +935,7 @@ mod mainnet_presence_tests {
             &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
             &leaf.pin,
         );
-        let one = MainnetPresenceConfig {
+        let one = PresenceConfig {
             intent: None,
             entry: fixture.payment(600_000),
             context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
@@ -1073,9 +1075,9 @@ mod mainnet_presence_tests {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         let authority = RemoteApprovalAuthority::for_profile("scope").unwrap();
-        let protected = MainnetApprovalAuthority::for_profile("scope").unwrap();
+        let protected = PresenceApprovalAuthority::for_profile("scope").unwrap();
         check_protected_authority(&authority, &protected).unwrap();
-        let other = MainnetApprovalAuthority::for_profile("other").unwrap();
+        let other = PresenceApprovalAuthority::for_profile("other").unwrap();
         assert_eq!(
             check_protected_authority(&authority, &other)
                 .unwrap_err()
@@ -1100,9 +1102,9 @@ mod mainnet_presence_tests {
     #[serial_test::serial]
     fn one_shot_checks_authority_and_store() {
         let fixture =
-            stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::new("scope");
+            stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::new("scope");
         let authority = RemoteApprovalAuthority::for_profile(fixture.name()).unwrap();
-        let mut one = MainnetPresenceConfig {
+        let mut one = PresenceConfig {
             intent: None,
             entry: fixture.payment(600_000),
             context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
@@ -1111,7 +1113,7 @@ mod mainnet_presence_tests {
             page_identity: PageIdentity::neutral(),
         };
         check_one_shot_scope(&one, &authority, &fixture.store_path()).unwrap();
-        one.authority = MainnetApprovalAuthority::for_profile("other").unwrap();
+        one.authority = PresenceApprovalAuthority::for_profile("other").unwrap();
         assert_eq!(
             check_one_shot_scope(&one, &authority, &fixture.store_path())
                 .unwrap_err()
@@ -1129,8 +1131,8 @@ mod mainnet_presence_tests {
     }
 
     fn assert_origin_rp_refusal(stored_rp: &str, requested_rp: &str) {
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
-        let mut fixture = MainnetConsentFixture::with_profile("rp-refusal", |profile| {
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
+        let mut fixture = ProtectedConsentFixture::with_profile("rp-refusal", |profile| {
             profile.remote_approval = Some(
                 serde_json::from_value(serde_json::json!({
                     "enabled": true, "bind": "127.0.0.1:0", "rp_id": stored_rp
@@ -1161,7 +1163,7 @@ mod mainnet_presence_tests {
     fn admission_checks_stored_rp_against_origin() {
         assert_origin_rp_refusal(
             "foreign.example",
-            stellar_agent_core::approval::mainnet_fixtures::SIGNED_RP_ID,
+            stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID,
         );
     }
 
@@ -1169,7 +1171,7 @@ mod mainnet_presence_tests {
     #[serial_test::serial]
     fn admission_checks_requested_rp_against_origin() {
         assert_origin_rp_refusal(
-            stellar_agent_core::approval::mainnet_fixtures::SIGNED_RP_ID,
+            stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID,
             "foreign.example",
         );
     }
@@ -1250,9 +1252,10 @@ mod mainnet_presence_tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn mainnet_remote_refuses_before_bind() {
-        let fixture = stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::new(
-            "remote-refusal",
-        );
+        let fixture =
+            stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::new(
+                "remote-refusal",
+            );
         let context = DecisionContext::new(
             stellar_agent_core::approval::ApprovalContext::from_profile(
                 fixture.name(),
@@ -1280,7 +1283,7 @@ mod mainnet_presence_tests {
         );
         assert!(matches!(
             start_remote_serve(config).await,
-            Err(RemoteServeStartError::MainnetPresenceUnsupported)
+            Err(RemoteServeStartError::PresenceUnsupported)
         ));
     }
 }

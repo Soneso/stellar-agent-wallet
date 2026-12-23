@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::approval::attestation::{AttestedApprover, AttestedLifetime};
-use crate::approval::presence::MainnetPresenceReceipt;
+use crate::approval::presence::PresenceReceipt;
 use crate::audit_log::OutboxRowRef;
 
 /// The durable disposition; expiry is determined from the retained clocks.
@@ -22,7 +22,7 @@ pub struct ApprovalPayloadFacts {
     /// The retained attestation bytes.
     pub attestation: [u8; 32],
     /// The original WebAuthn receipt.
-    pub receipt: MainnetPresenceReceipt,
+    pub receipt: PresenceReceipt,
     /// The signed process identifier.
     pub process_uid: String,
     /// The original envelope subject for an intent challenge.
@@ -194,7 +194,7 @@ pub fn verify_durable_intent_approval(
     profile: &Profile,
     profile_name: &str,
     intent: &ClassicIntent,
-    decision: &MainnetDecision,
+    decision: &ProtectedDecision,
     policy: &VerifiedPolicy,
     now_ms: u64,
 ) -> Result<ApprovalWitness, WalletError> {
@@ -249,7 +249,7 @@ fn verify(
     profile: &Profile,
     profile_name: &str,
     expected: &ApprovalExpectation,
-    intent: Option<(&ClassicIntent, &MainnetDecision)>,
+    intent: Option<(&ClassicIntent, &ProtectedDecision)>,
     policy: &VerifiedPolicy,
     now: u64,
 ) -> Result<ApprovalWitness, WalletError> {
@@ -284,7 +284,7 @@ fn verify(
         credential_id_b64url: payload.receipt.credential_id_b64url(),
     };
     let scope = AttestationScope::pending_for_subject(
-        crate::approval::mainnet_attestation_version(subject_kind),
+        crate::approval::protected_attestation_version(subject_kind),
         AttestedLifetime::new(
             record.kind.kind_name(),
             record.created_at_ms,
@@ -342,7 +342,7 @@ fn verify(
         return Err(expired("the approval is outside its execution window"));
     }
     let current =
-        MainnetApprovalAuthority::for_profile(profile_name)?.load_current_compare_only()?;
+        PresenceApprovalAuthority::for_profile(profile_name)?.load_current_compare_only()?;
     super::verify_current_policy_identity(&current, profile.chain_id, policy)?;
     super::super::presence::verify_receipt_for_facts(
         facts,

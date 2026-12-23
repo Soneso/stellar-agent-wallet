@@ -8,14 +8,14 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use zeroize::Zeroizing;
 
 use super::attestation::{AttestationScope, AttestedApprover, AttestedLifetime};
-use super::presence::{MainnetPresenceReceipt, approval_view_subject};
+use super::presence::{PresenceReceipt, approval_view_subject};
 use super::subject::SubjectKind;
 use super::witness::{ApprovalDisposition, ApprovalFacts, ApprovedKind, intent_clocks};
 use super::{ApprovalError, ApprovalKind, AttestationBinding, PendingApproval};
 use crate::error::{ApprovalFailure, WalletError};
-use crate::mainnet::verified_policy::VerifiedPolicy;
 use crate::policy::v1::{PolicyStateStore, verified};
 use crate::profile::{caip2::Caip2, owner_key::OwnerKeyContext, schema::Profile};
+use crate::protected::verified_policy::VerifiedPolicy;
 
 /// The closed diagnostic reasons, ordered by the inspection boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -146,7 +146,7 @@ impl<'a> InspectionContext<'a> {
 }
 
 fn load_policy(name: &str, profile: &Profile) -> Option<VerifiedPolicy> {
-    let inputs = super::presence_policy::MainnetApprovalAuthority::for_profile(name)
+    let inputs = super::presence_policy::PresenceApprovalAuthority::for_profile(name)
         .ok()?
         .load_inputs()
         .ok()?;
@@ -157,12 +157,12 @@ fn load_policy(name: &str, profile: &Profile) -> Option<VerifiedPolicy> {
         verified::inspect_verified_policy(&inputs.policy_load(name), PolicyStateStore::new())
             .verified
             .ok()?;
-    crate::mainnet::enablement::verify_enablement_bindings(
+    crate::protected::enablement::verify_enablement_bindings(
         &policy,
         name,
         &inputs.profile,
         &inputs.profile_dir,
-        &crate::mainnet::enablement::read_enablement_nonce,
+        &crate::protected::enablement::read_enablement_nonce,
     )
     .ok()?;
     Some(policy)
@@ -213,7 +213,7 @@ struct Proof<'a> {
     expires: u64,
     version: u32,
     approver: AttestedApprover,
-    receipt: Option<&'a MainnetPresenceReceipt>,
+    receipt: Option<&'a PresenceReceipt>,
     attestation: [u8; 32],
 }
 
@@ -257,7 +257,8 @@ fn precheck<'a>(
                 .is_some_and(|r| !r.is_well_formed())
                 || matches!(
                     entry.attestation_version,
-                    super::MAINNET_ATTESTATION_VERSION | super::MAINNET_INTENT_ATTESTATION_VERSION
+                    super::PROTECTED_ATTESTATION_VERSION
+                        | super::PROTECTED_INTENT_ATTESTATION_VERSION
                 ) && entry.mainnet_presence.is_none()
             {
                 return Err(invalid());
@@ -269,8 +270,8 @@ fn precheck<'a>(
             if !matches!(
                 entry.attestation_version,
                 super::PENDING_ATTESTATION_VERSION
-                    | super::MAINNET_ATTESTATION_VERSION
-                    | super::MAINNET_INTENT_ATTESTATION_VERSION
+                    | super::PROTECTED_ATTESTATION_VERSION
+                    | super::PROTECTED_INTENT_ATTESTATION_VERSION
             ) {
                 return Err(Inspection::unavailable());
             }
@@ -323,7 +324,7 @@ fn precheck<'a>(
                 subject: record.subject,
                 created: record.created_at_ms,
                 expires: record.expires_at_ms,
-                version: super::mainnet_attestation_version(record.subject_kind),
+                version: super::protected_attestation_version(record.subject_kind),
                 approver: AttestedApprover::MainnetPasskey {
                     credential_id_b64url: payload.receipt.credential_id_b64url(),
                 },
@@ -343,9 +344,7 @@ fn inspect_proof(
 ) -> InspectionReason {
     use InspectionReason as R;
     let canonical = proof.subject_kind == SubjectKind::IntentDigest;
-    let consent = proof
-        .receipt
-        .map(MainnetPresenceReceipt::verified_at_unix_ms);
+    let consent = proof.receipt.map(PresenceReceipt::verified_at_unix_ms);
     let expiry = match entry {
         InspectionEntry::Durable(facts) => facts
             .record()
@@ -363,7 +362,7 @@ fn inspect_proof(
         if !receipt.names_policy(policy) {
             return R::PolicyResigned;
         }
-        if policy.mainnet().is_none_or(|body| {
+        if policy.protections().is_none_or(|body| {
             !body.approval_credentials.iter().any(|credential| {
                 credential.credential_id_b64url() == receipt.credential_id_b64url()
             })
@@ -379,7 +378,7 @@ fn inspect_proof(
         proof.subject_kind,
     );
     let Some(scope) = scope else {
-        return if proof.version != super::mainnet_attestation_version(proof.subject_kind)
+        return if proof.version != super::protected_attestation_version(proof.subject_kind)
             && proof.version != super::PENDING_ATTESTATION_VERSION
         {
             R::KindMismatch
@@ -436,8 +435,7 @@ fn inspect_proof(
             || record.expires_at_ms.checked_sub(record.created_at_ms) != Some(record.rule_ttl_ms)
             || record.consent.as_ref().is_none_or(|c| {
                 Some(c.consent_at_ms) != consent
-                    || proof.receipt.and_then(MainnetPresenceReceipt::digest)
-                        != Some(c.receipt_sha256)
+                    || proof.receipt.and_then(PresenceReceipt::digest) != Some(c.receipt_sha256)
             })
         {
             return R::AttestationInvalid;

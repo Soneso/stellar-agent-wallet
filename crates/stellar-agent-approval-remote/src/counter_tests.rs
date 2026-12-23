@@ -17,10 +17,10 @@ use std::sync::{
 };
 use stellar_agent_core::approval::{
     ApprovalContext, ListenerIdentity, RemoteApprovalAuthority,
-    mainnet_fixtures::{
-        MainnetConsentFixture, SIGNED_CERT_SPKI_SHA256, SIGNED_ORIGIN, SIGNED_RP_ID,
-    },
     operator_credentials::{OperatorApprovalCredentialStore, test_hooks},
+    protected_fixtures::{
+        ProtectedConsentFixture, SIGNED_CERT_SPKI_SHA256, SIGNED_ORIGIN, SIGNED_RP_ID,
+    },
 };
 use stellar_agent_core::policy::state_lock::{StateLockError, WindowStoreLock};
 use stellar_agent_test_support::webauthn::{
@@ -28,7 +28,7 @@ use stellar_agent_test_support::webauthn::{
 };
 use tower::ServiceExt as _;
 
-fn fixture() -> (MainnetConsentFixture, RemoteServeState) {
+fn fixture() -> (ProtectedConsentFixture, RemoteServeState) {
     let mut fixture = unsigned_fixture();
     fixture.sign_signed_origin_policy(&[&fixture_authenticator()], &SIGNED_CERT_SPKI_SHA256);
     let state = state_for(&fixture);
@@ -37,8 +37,8 @@ fn fixture() -> (MainnetConsentFixture, RemoteServeState) {
 
 /// The listener's profile under the fixture's first policy, which names no
 /// approval origin.
-fn unsigned_fixture() -> MainnetConsentFixture {
-    MainnetConsentFixture::with_profile("counter-login", |profile| {
+fn unsigned_fixture() -> ProtectedConsentFixture {
+    ProtectedConsentFixture::with_profile("counter-login", |profile| {
         profile.remote_approval = Some(
             serde_json::from_value(json!({
                 "enabled": true, "bind": "127.0.0.1:8443", "rp_id": SIGNED_RP_ID,
@@ -49,7 +49,7 @@ fn unsigned_fixture() -> MainnetConsentFixture {
 }
 
 /// The listener state of `fixture`'s current signed-origin policy.
-fn state_for(fixture: &MainnetConsentFixture) -> RemoteServeState {
+fn state_for(fixture: &ProtectedConsentFixture) -> RemoteServeState {
     let current = fixture.authority().load_current().unwrap();
     let authority = RemoteApprovalAuthority::for_profile(fixture.name()).unwrap();
     RemoteServeState {
@@ -68,7 +68,7 @@ fn state_for(fixture: &MainnetConsentFixture) -> RemoteServeState {
         ctx: Arc::new(crate::RemoteContext {
             context: ApprovalContext::from_profile(fixture.name(), current.profile()),
             store_path: fixture.store_path(),
-            mainnet_authority: Some(fixture.authority()),
+            presence_authority: Some(fixture.authority()),
             decision: None,
         }),
         login_challenges: Arc::new(Mutex::new(
@@ -322,7 +322,7 @@ async fn signed_login_lower_and_equal_counters_are_invalid() {
 /// A policy-state writer's acquisition of `fixture`'s window-state lock,
 /// with the writers' bounded retries.
 fn policy_writer(
-    fixture: &MainnetConsentFixture,
+    fixture: &ProtectedConsentFixture,
 ) -> impl Fn() -> Result<WindowStoreLock, StateLockError> + Clone + Send + 'static {
     let window =
         stellar_agent_core::profile::schema::default_policy_window_state_path_for(fixture.name());

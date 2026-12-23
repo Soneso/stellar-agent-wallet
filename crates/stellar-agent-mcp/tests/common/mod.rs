@@ -15,7 +15,7 @@ use stellar_agent_test_support::signed_envelope::{TESTNET_PASSPHRASE, get_networ
 #[allow(dead_code, clippy::expect_used, reason = "shared test fixture")]
 pub fn payment_recovery_policy(
     server: &stellar_agent_mcp::server::WalletServer,
-) -> stellar_agent_core::mainnet::verified_policy::VerifiedPolicy {
+) -> stellar_agent_core::protected::verified_policy::VerifiedPolicy {
     use stellar_agent_core::policy::v1::{
         PolicyStateStore,
         verified::{OwnerKeySource, PinMode, PolicyLoad, load_verified_policy},
@@ -33,7 +33,7 @@ pub fn payment_recovery_policy(
     let owner = ed25519_dalek::SigningKey::from_bytes(&[61; 32]);
     std::fs::write(
         &path,
-        stellar_agent_core::approval::mainnet_fixtures::signed_policy_text(&body, &owner),
+        stellar_agent_core::approval::protected_fixtures::signed_policy_text(&body, &owner),
     )
     .expect("signed fixture policy");
     load_verified_policy(

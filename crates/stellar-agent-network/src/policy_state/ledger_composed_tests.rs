@@ -146,7 +146,7 @@ mod composed {
         ) -> Vec<WindowEntry> {
             let routed = self.evaluate(l, snapshot, &self.routed, amount);
             let outer = self.evaluate(l, snapshot, &self.outer, amount);
-            crate::mainnet::holds::size_evaluated_holds(
+            crate::checked::holds::size_evaluated_holds(
                 &self.engine,
                 &l.profile,
                 (&self.routed, &routed),
@@ -232,7 +232,7 @@ mod composed {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn classified_union_reaches_real_mint_with_tighter_caps() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -339,7 +339,7 @@ mod composed {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn classified_union_keeps_outer_unlisted_and_distinct_windows() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -453,7 +453,7 @@ mod composed {
     /// its own clock: an end at or before that instant refuses, and an end
     /// past every other term changes nothing. An overflowing lifetime refuses.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn restriction_end_bounds_the_mint_on_its_own_clock() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -478,7 +478,7 @@ mod composed {
                     assert_eq!(l.record(minted.id).expires_ms, expires, "end {end}");
                 }
                 None => {
-                    assert_eq!(refusal(result), MainnetPrecondition::LifetimeInvalid);
+                    assert_eq!(refusal(result), CheckedPrecondition::LifetimeInvalid);
                     assert_eq!(std::fs::read(l.store.path()).ok(), before, "end {end}");
                 }
             }
@@ -488,7 +488,7 @@ mod composed {
         request.authorization_ttl_ms = u64::MAX;
         assert_eq!(
             refusal(l.mint(&request)),
-            MainnetPrecondition::LifetimeInvalid,
+            CheckedPrecondition::LifetimeInvalid,
             "an overflowing lifetime refuses"
         );
     }
@@ -498,7 +498,7 @@ mod composed {
     /// the composition keeps the tighter cap of 100, not the routed 200. A
     /// policy authority beyond that cap needs approval.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn unequal_unlisted_tables_compose_to_the_tighter_cap() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -510,7 +510,7 @@ mod composed {
             let size = |rules: &Rules, tool: &ToolDescriptor, amount| {
                 let snapshot = rules.snapshot(&l);
                 let evaluation = rules.evaluate(&l, &snapshot, tool, amount);
-                crate::mainnet::holds::size_evaluated_holds(
+                crate::checked::holds::size_evaluated_holds(
                     &rules.engine,
                     &l.profile,
                     (tool, &evaluation),
@@ -568,7 +568,7 @@ mod composed {
     /// over 40 spent its own admission needs 140 and refuses, and an outer
     /// evaluation sharing the key cannot collapse the debits into headroom.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn composed_repeated_debits_cannot_gain_headroom() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -600,7 +600,7 @@ mod composed {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn composed_mint_recovers_every_commit_boundary_once() {
         use super::super::super::store::{
@@ -652,7 +652,7 @@ mod composed {
             let before = l.bytes();
             assert_eq!(
                 refusal(reopened.mint_authorization(&l.profile, &request)),
-                MainnetPrecondition::DuplicateOpen,
+                CheckedPrecondition::DuplicateOpen,
                 "committed retry cannot mint twice"
             );
             assert_eq!(l.bytes(), before);
@@ -669,7 +669,7 @@ mod composed {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn composed_expiry_releases_only_unused_holds_and_keeps_epochs() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -763,7 +763,7 @@ mod composed {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn composed_epochs_refuse_missing_stale_retired_and_survive_reset() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -923,7 +923,7 @@ mod composed {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn composed_two_process_snapshots_admit_only_available_budget() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -979,7 +979,7 @@ mod composed {
     /// its commit: the loser refuses on the lock with unchanged bytes, then
     /// its retry reads the committed spend and refuses on the budget.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn composed_mint_contending_for_the_window_lock_refuses_then_rereads() {
         use super::super::super::store::{COMMIT_FAULT_AFTER_PREPARED, COMMIT_STEP_OBSERVER};
@@ -1035,7 +1035,7 @@ mod composed {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn composed_process_exit_recovers_complete_generation() {
         use super::super::super::store::{
@@ -1104,7 +1104,7 @@ mod composed {
             let before = l.bytes();
             assert_eq!(
                 refusal(reopened.mint_authorization(&l.profile, &request)),
-                MainnetPrecondition::DuplicateOpen,
+                CheckedPrecondition::DuplicateOpen,
                 "restart retry cannot debit twice"
             );
             assert_eq!(l.bytes(), before);

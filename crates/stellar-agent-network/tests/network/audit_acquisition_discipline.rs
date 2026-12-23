@@ -1099,7 +1099,7 @@ fn workspace_audit_acquisition_discipline_holds() {
     assert_eq!(
         tip_facts,
         vec![
-            "crates/stellar-agent-network/src/mainnet/audit_readiness.rs::audit_readiness"
+            "crates/stellar-agent-network/src/checked/audit_readiness.rs::audit_readiness"
                 .to_owned(),
         ],
         "AuditWriterRegistry::keyed_tip_facts production sites"
@@ -1120,7 +1120,7 @@ fn workspace_audit_acquisition_discipline_holds() {
         vec![
             "crates/stellar-agent-cli/src/commands/audit/bind_carriers.rs::bind_profile".to_owned(),
             "crates/stellar-agent-network/src/audit_acquisition.rs::keyed_access".to_owned(),
-            "crates/stellar-agent-network/src/mainnet/audit_readiness.rs::audit_readiness"
+            "crates/stellar-agent-network/src/checked/audit_readiness.rs::audit_readiness"
                 .to_owned(),
             "crates/stellar-agent-network/src/policy_state/approvals.rs::consent_evidence_outbox"
                 .to_owned(),

@@ -4,10 +4,9 @@ use super::{
     PolicyDocument, PolicyEngineV1, PolicyStateStore,
     canonical::canonical_bytes,
     loader::{load_signed_policy_text, read_policy_file},
-    mainnet_minimum,
+    protected_minimum,
 };
 use crate::{
-    mainnet::verified_policy::{MainnetBody, VerifiedPolicy},
     policy::{
         PolicyError,
         pin::{self, Pin, PinScope, PinState},
@@ -18,6 +17,7 @@ use crate::{
         loader::{ThresholdIdentityConflict, threshold_identity_conflict},
         schema::{MINIMUM_FLOOR, Profile},
     },
+    protected::verified_policy::{ProtectionsBody, VerifiedPolicy},
 };
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 use toml_edit::{DocumentMut, Item, TableLike};
@@ -176,7 +176,7 @@ pub fn check_signed_chain(
 fn parse_protections(
     doc: &DocumentMut,
     profile: &Profile,
-) -> Result<Option<MainnetBody>, PolicyError> {
+) -> Result<Option<ProtectionsBody>, PolicyError> {
     parse_protections_fields(doc, profile, false)
 }
 
@@ -184,7 +184,7 @@ fn parse_protections_fields(
     doc: &DocumentMut,
     profile: &Profile,
     allow_unbound: bool,
-) -> Result<Option<MainnetBody>, PolicyError> {
+) -> Result<Option<ProtectionsBody>, PolicyError> {
     let requirements = profile.protection_requirements();
     let expected = requirements.chain().caip2_str();
     let Some(item) = super::schema::protections_item(doc)? else {
@@ -250,7 +250,7 @@ fn parse_protections_fields(
     let approval_credentials =
         super::approval_credentials::parse_approval_credentials(table.get("approval_credentials"))?;
     Ok(bindings.map(
-        |(profile, endpoint_host, oracle_host, installation_nonce_sha256)| MainnetBody {
+        |(profile, endpoint_host, oracle_host, installation_nonce_sha256)| ProtectionsBody {
             approval_origin,
             approval_cert_spki_sha256,
             profile,
@@ -312,7 +312,7 @@ pub fn pin_provisioning_policy(
     check_protected_minimum(load, &signed.doc)?;
     validate_provisioning_body(&signed.doc, load.profile)?;
     let canonical = canonical_bytes(&signed.raw)?;
-    let digest = crate::mainnet::verified_policy::policy_digest(&canonical);
+    let digest = crate::protected::verified_policy::policy_digest(&canonical);
     let lock = acquire_state_lock(load.window_path, load.profile)?;
     let scope = PinScope::for_profile(load.window_path, load.profile);
     let state = pin::read(&lock, &scope).map_err(PolicyError::from)?;
@@ -372,7 +372,7 @@ pub fn advance_pin_to_signed(
         .parse::<DocumentMut>()
         .map_err(|e| PolicyError::toml_syntax(signed, &e))?;
     let sequence = sequence(&doc)?;
-    let digest = crate::mainnet::verified_policy::policy_digest(&canonical_bytes(signed)?);
+    let digest = crate::protected::verified_policy::policy_digest(&canonical_bytes(signed)?);
     if !advances(
         state,
         sequence,
@@ -645,7 +645,7 @@ fn advances(
 ) -> Result<bool, PolicyError> {
     match state {
         PinState::Absent => {
-            if crate::mainnet::enablement::has_enablement_nonce(profile).map_err(|_| {
+            if crate::protected::enablement::has_enablement_nonce(profile).map_err(|_| {
                 PolicyError::PinUnusable {
                     detail: "mainnet enablement unreadable".into(),
                 }
@@ -715,7 +715,7 @@ struct CheckedBody {
     sequence: i64,
     canonical: Vec<u8>,
     digest: [u8; 32],
-    protections: Option<MainnetBody>,
+    protections: Option<ProtectionsBody>,
     contract_transfer_max_fee_stroops: Option<u32>,
 }
 
@@ -750,11 +750,11 @@ fn read_signed(
 /// Applies the owner-source refusal and protected-policy minimum restrictions
 /// when `doc` requires them for `load.profile`.
 fn check_protected_minimum(load: &PolicyLoad<'_>, doc: &DocumentMut) -> Result<(), PolicyError> {
-    if mainnet_minimum::required(doc, load.profile) {
+    if protected_minimum::required(doc, load.profile) {
         if load.owner_source == OwnerKeySource::TestFile {
             return Err(PolicyError::TestOwnerKeyRefused);
         }
-        mainnet_minimum::validate(doc, load.profile, load.profile_name)?;
+        protected_minimum::validate(doc, load.profile, load.profile_name)?;
     }
     Ok(())
 }
@@ -771,7 +771,7 @@ fn check_body(load: &PolicyLoad<'_>, signed: &SignedPolicy) -> Result<CheckedBod
         0
     };
     let canonical = canonical_bytes(&signed.raw)?;
-    let digest = crate::mainnet::verified_policy::policy_digest(&canonical);
+    let digest = crate::protected::verified_policy::policy_digest(&canonical);
     Ok(CheckedBody {
         sequence,
         canonical,
@@ -1451,8 +1451,8 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         use crate::{
-            mainnet::enablement::{read_enablement_nonce, verify_enablement},
-            profile::{loader, name::ProfileNameSource, schema::mainnet_enablement_entry_ref},
+            profile::{loader, name::ProfileNameSource, schema::protections_enablement_entry_ref},
+            protected::enablement::{read_enablement_nonce, verify_enablement},
         };
         use sha2::Digest as _;
         let mut f = Fixture::new();
@@ -1483,7 +1483,7 @@ mod tests {
             &crate::hex::encode(&sha2::Sha256::digest(nonce.as_bytes())),
         );
         let verified = f.load(&raw, &f.old, PinMode::Advance).unwrap();
-        let coordinate = mainnet_enablement_entry_ref(&f.profile.policy_window_state_key_id);
+        let coordinate = protections_enablement_entry_ref(&f.profile.policy_window_state_key_id);
         keyring_core::Entry::new(&coordinate.service, &coordinate.account)
             .unwrap()
             .set_password(nonce)
@@ -1590,7 +1590,7 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let f = Fixture::new();
-        let coordinate = crate::profile::schema::mainnet_enablement_entry_ref(
+        let coordinate = crate::profile::schema::protections_enablement_entry_ref(
             &f.profile.policy_window_state_key_id,
         );
         for mode in [PinMode::Advance, PinMode::CompareOnly] {

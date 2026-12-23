@@ -4719,7 +4719,7 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_pair_gate_covers_every_unresolved_receipt() {
+    fn checked_pair_gate_covers_every_unresolved_receipt() {
         struct AllowAll;
         impl SequenceReleases for AllowAll {
             fn sequence_released(&self, _: &AttemptRef) -> bool {
@@ -5071,7 +5071,7 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_pair_gate_checks_every_claimant_and_release() {
+    fn checked_pair_gate_checks_every_claimant_and_release() {
         let all_statuses = [
             ReceiptStatus::Pending,
             ReceiptStatus::Ambiguous,
@@ -5184,7 +5184,7 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_pair_gate_preserves_replay_and_distinct_pairs() {
+    fn checked_pair_gate_preserves_replay_and_distinct_pairs() {
         let a_id = EnvelopeIdentity::LegacySigned(crate::hex::decode_hex32(HASH_A).unwrap());
         for policy in [PairExclusionPolicy::Ordinary, PairExclusionPolicy::Checked] {
             for state in ["pending", "ambiguous", "released"] {

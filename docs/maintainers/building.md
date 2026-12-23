@@ -556,10 +556,10 @@ two doctest rows, which need `--no-suites`.
    select `consolidation`, which runs `check-consolidation.py base` with the
    preflight base, and its self-test `test-check-consolidation.py --mutations`.
    They also select `serial-order` and its normal and `--mutations` self-tests.
-   In each test binary, shared serial keys follow `keyring` > `mainnet_clock` > `default`.
-   Every test body naming `ClassicRun` holds `mainnet_clock`; comments and literals do not count.
+   In each test binary, shared serial keys follow `keyring` > `clock` > `default`.
+   Every test body naming `ClassicRun` holds `clock`; comments and literals do not count.
    Other named keys retain a consistent order within the binary.
-   The checker also requires `mint_tests.rs` and both named mint tests, each holding `mainnet_clock`.
+   The checker also requires `mint_tests.rs` and both named mint tests, each holding `clock`.
 4. Three self-tests, each on a change to itself or to a file in its list:
    - `test-check-binary-marker.sh`: `check-binary-marker.sh`
    - `test-release-checks.sh`: `check-binary-marker.sh`,
@@ -1631,8 +1631,8 @@ legacy shares. Separate provider, platform and browser builds transfer their
 current-run artifacts to the corresponding credentialed execution jobs.
 
 The browser suites need a Chromium binary on `PATH` (or the `CHROME` env var).
-Among them, the mainnet consent browser suite
-`stellar-agent-approval-remote` / `mainnet_presence_browser_acceptance`
+Among them, the presence browser suite
+`stellar-agent-approval-remote` / `presence_browser_acceptance`
 (feature `operator-enroll-browser-acceptance`) enrolls an approval credential
 and drives the mainnet consent pages over loopback HTTP; like the
 operator-enroll suite, it needs no testnet. The driver reports each self-skip
@@ -1776,7 +1776,7 @@ producing a foreign-origin assertion, kept distinct from a foreign-RP
 
 The harness drives three distinct public surfaces without CLI TTY automation:
 
-- **Library enrollment**: `start_mainnet_approval_enroll` (local control) and
+- **Library enrollment**: `start_presence_approval_enroll` (local control) and
   `start_signed_enrollment` (signed remote origin) enroll fresh passkeys before
   initial owner signing; local or preexisting credential substitution refuses.
   Enrollment failure controls exercise cancellation, code exhaustion, expired
@@ -2649,9 +2649,10 @@ first-parent pair from the merge base to `HEAD`, then `HEAD` against a dirty
 tree. In a pair, no count except `doctest` rises. The pair rules cover the
 members of both trees, so a member that leaves the workspace or is renamed
 falls to zero in every class and keeps an all-zero row. A named identity that
-loses its last gate needs an `ungated` row or a `moved` row from it. A
-non-doctest gate on an ungated identity, or inside one, fails. A newly gated
-identity needs a
+loses its last gate needs an `ungated` row or a `moved` row from it. A `moved`
+row starts at an identity gated in the parent or at the target of an earlier
+`moved` row that the pair adds. A non-doctest gate on an ungated identity, or
+inside one, fails. A newly gated identity needs a
 `retained` row, added in that pair, of any change that the pair lands,
 unless a `moved` row names it as its target. A member's `doctest` count
 may fall only when the changes the pair lands declare
@@ -2733,7 +2734,14 @@ signature", naming the file and the function.
 
 In a pair, a donor row is never removed. A pair may land several change keys.
 A row changes, or is added, only when its owner or deleting change is among
-those keys, and never after its deleting change landed.
+those keys. After its deleting change landed, only a rename changes a row.
+A rename replaces `scope` paths and the identifiers in `absent`, `single`,
+`sequences`, `retain`, and `delegates_to`. Paths and identifiers each pair one
+to one across the rows of the pair. A rename leaves every other field and each
+list length equal. The production code of the parent defines each old name and
+that of the child none of them; each new name is the reverse. Git must find each
+Rust file at or under an old path, at least one, renamed to the same place under
+the new path.
 The pair that adds the first donor rows adds them freely.
 
 Each `[[scanner]]` row names a member `src/` or `tests/` file that reads Rust

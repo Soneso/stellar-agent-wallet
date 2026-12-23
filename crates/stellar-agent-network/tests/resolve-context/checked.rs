@@ -1,4 +1,4 @@
-use stellar_agent_network::mainnet::resolve::{
+use stellar_agent_network::checked::resolve::{
     TxSignRequest, resolve_canonical_tx_sign, resolve_tx_sign,
 };
 use stellar_agent_network::{CheckedWriteContext, Testnet};

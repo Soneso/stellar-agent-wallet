@@ -59,10 +59,6 @@ mod friendbot_existing_account;
 mod halt_check_discipline;
 #[path = "cli/keyring_classification_discipline.rs"]
 mod keyring_classification_discipline;
-#[path = "cli/mainnet_oracle_required.rs"]
-mod mainnet_oracle_required;
-#[path = "cli/mainnet_presence.rs"]
-mod mainnet_presence;
 #[path = "cli/mpp_authorize_preview_parity.rs"]
 mod mpp_authorize_preview_parity;
 #[path = "cli/mpp_first_run_vs_unavailable_state.rs"]
@@ -75,6 +71,8 @@ mod output_failure_exit_code;
 mod owner_key_older_form_cli;
 #[path = "cli/pool_init_lifecycle.rs"]
 mod pool_init_lifecycle;
+#[path = "cli/presence.rs"]
+mod presence;
 #[cfg(target_os = "linux")]
 #[path = "cli/process_hardening.rs"]
 mod process_hardening;
@@ -102,6 +100,8 @@ mod profile_reconciliation_discipline;
 mod profile_show_load_failure_codes;
 #[path = "cli/profile_show_profile_flag_equivalence.rs"]
 mod profile_show_profile_flag_equivalence;
+#[path = "cli/protected_oracle_required.rs"]
+mod protected_oracle_required;
 #[path = "cli/reconcile_pass_discipline.rs"]
 mod reconcile_pass_discipline;
 #[path = "cli/rejected_input.rs"]

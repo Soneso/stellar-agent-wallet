@@ -61,7 +61,7 @@
 //! both built from the operator's profile, and the crate builds no client.
 //! Auth-entry signing goes through `stellar_agent_sep43::sign_soroban_auth_entry`.
 //!
-//! [`create_payment_authorized`] and [`X402MainnetProofs::create_payment_with_timeout`]
+//! [`create_payment_authorized`] and [`X402CheckedProofs::create_payment_with_timeout`]
 //! accept a checked testnet context in both builds. A mainnet context requires
 //! `mainnet-write`. The library verifies that the primary RPC serves the
 //! context's chain before the first simulation.
@@ -84,7 +84,7 @@
 //! Consume the returned release authorization before releasing the payload.
 //! Withhold it at or after `AuthorizedPayment.send_by_ms`.
 //! When you withhold the payload, invalidate the release authorization with
-//! [`stellar_agent_network::mainnet::resolve::invalidate_unconsumed`].
+//! [`stellar_agent_network::checked::resolve::invalidate_unconsumed`].
 //!
 //! When the payment's value requires the cross-check witness, the oracle
 //! simulates the same unsigned envelope before anything is signed. Its answer
@@ -133,7 +133,7 @@ use stellar_agent_network::refuse_mainnet_write;
 use stellar_agent_network::signing::Signer;
 use stellar_agent_network::{
     CheckedChain, CheckedWriteContext, Mainnet,
-    mainnet::authorization::{Authorization, SignedSorobanIntent, X402Submit},
+    checked::authorization::{Authorization, SignedSorobanIntent, X402Submit},
 };
 use stellar_agent_network::{EndpointIdentity, PreSendBudget, StellarRpcClient};
 use stellar_agent_sep43::signing::sign_soroban_auth_entry;
@@ -238,7 +238,7 @@ pub struct AuthorizationToTransmit<'a> {
     pub operation: Option<stellar_agent_network::OperationAttempt>,
     /// This ID identifies the authorization used to sign the entries.
     /// Payments without a stored authorization carry `None`.
-    pub authorization_id: Option<stellar_agent_network::mainnet::AuthorizationId>,
+    pub authorization_id: Option<stellar_agent_network::checked::AuthorizationId>,
     /// SHA-256 over the XDR of the signed authorization entries.
     pub signed_entries_sha256: [u8; 32],
 }
@@ -455,21 +455,21 @@ pub fn intent_digest(
 /// This bundle holds the proofs and audit readiness for one payment.
 /// For an authenticated payment, pass the SEP-10 receipt for the same
 /// chain to [`Self::with_authenticated`].
-pub struct X402MainnetProofs<'a, C: CheckedChain = Mainnet> {
+pub struct X402CheckedProofs<'a, C: CheckedChain = Mainnet> {
     context: &'a CheckedWriteContext<C>,
-    policy: &'a stellar_agent_core::mainnet::verified_policy::VerifiedPolicy,
-    enablement: &'a stellar_agent_core::mainnet::enablement::EnablementRecord,
-    authority: &'a stellar_agent_network::mainnet::authority::MainnetAuthority<'a>,
+    policy: &'a stellar_agent_core::protected::verified_policy::VerifiedPolicy,
+    enablement: &'a stellar_agent_core::protected::enablement::EnablementRecord,
+    authority: &'a stellar_agent_network::checked::authority::ProtectedAuthority<'a>,
     signer: &'a stellar_agent_network::keyring::EnrolledSigner,
     keyring_handle: &'a stellar_agent_network::keyring::KeyringSignHandle,
-    audit: stellar_agent_network::mainnet::audit_readiness::AuditReadiness,
+    audit: stellar_agent_network::checked::audit_readiness::AuditReadiness,
     store: &'a stellar_agent_network::policy_state::PersistedWindowStore,
-    authenticated: Option<stellar_agent_network::mainnet::message::MessageUseReceipt<C>>,
+    authenticated: Option<stellar_agent_network::checked::message::MessageUseReceipt<C>>,
     operation: Option<stellar_agent_network::policy_state::OperationLink>,
     prior_observed_ledger: Option<u32>,
 }
 
-impl<'a, C: CheckedChain> X402MainnetProofs<'a, C> {
+impl<'a, C: CheckedChain> X402CheckedProofs<'a, C> {
     /// Binds one-use readiness to the startup and action proofs.
     #[must_use]
     #[allow(
@@ -478,12 +478,12 @@ impl<'a, C: CheckedChain> X402MainnetProofs<'a, C> {
     )]
     pub fn new(
         context: &'a CheckedWriteContext<C>,
-        policy: &'a stellar_agent_core::mainnet::verified_policy::VerifiedPolicy,
-        enablement: &'a stellar_agent_core::mainnet::enablement::EnablementRecord,
-        authority: &'a stellar_agent_network::mainnet::authority::MainnetAuthority<'a>,
+        policy: &'a stellar_agent_core::protected::verified_policy::VerifiedPolicy,
+        enablement: &'a stellar_agent_core::protected::enablement::EnablementRecord,
+        authority: &'a stellar_agent_network::checked::authority::ProtectedAuthority<'a>,
         signer: &'a stellar_agent_network::keyring::EnrolledSigner,
         keyring_handle: &'a stellar_agent_network::keyring::KeyringSignHandle,
-        audit: stellar_agent_network::mainnet::audit_readiness::AuditReadiness,
+        audit: stellar_agent_network::checked::audit_readiness::AuditReadiness,
         store: &'a stellar_agent_network::policy_state::PersistedWindowStore,
     ) -> Self {
         Self {
@@ -521,7 +521,7 @@ impl<'a, C: CheckedChain> X402MainnetProofs<'a, C> {
     #[must_use]
     pub fn with_authenticated(
         mut self,
-        receipt: stellar_agent_network::mainnet::message::MessageUseReceipt<C>,
+        receipt: stellar_agent_network::checked::message::MessageUseReceipt<C>,
     ) -> Self {
         self.authenticated = Some(receipt);
         self
@@ -574,13 +574,13 @@ impl<'a, C: CheckedChain> X402MainnetProofs<'a, C> {
         self,
         client: &'a StellarRpcClient,
         requirements: &PaymentRequirements,
-        consumer: stellar_agent_network::mainnet::MainnetConsumer,
+        consumer: stellar_agent_network::checked::CheckedConsumer,
         value: stellar_agent_core::cross_check::CrossCheckValue<'_>,
         identity_deadline: Instant,
         submit_timeout: Duration,
         before_transmit: impl FnOnce(&AuthorizationToTransmit<'_>) -> Result<(), X402Error>,
         before_sign: impl FnOnce(
-            stellar_agent_network::mainnet::AuthorizationId,
+            stellar_agent_network::checked::AuthorizationId,
             u64,
         )
             -> Result<Option<stellar_agent_network::OperationAttempt>, X402Error>
@@ -603,7 +603,7 @@ impl<'a, C: CheckedChain> X402MainnetProofs<'a, C> {
             submit_timeout,
             prior_observed_ledger,
             before_transmit,
-            MainnetMode {
+            CheckedMode {
                 proofs: self,
                 client,
                 witness: None,
@@ -623,7 +623,7 @@ impl<'a, C: CheckedChain> X402MainnetProofs<'a, C> {
 /// once and nothing is signed.
 pub type BeforeSign<'h> = Box<
     dyn FnOnce(
-            stellar_agent_network::mainnet::AuthorizationId,
+            stellar_agent_network::checked::AuthorizationId,
         ) -> Result<Option<stellar_agent_network::OperationAttempt>, X402Error>
         + Send
         + 'h,
@@ -660,7 +660,7 @@ pub struct AuthorizedPayment<C: CheckedChain = Mainnet> {
     /// signed payload must be withheld rather than released.
     ///
     /// This equals the authorization-capped bound enforced in memory during
-    /// signed transmission and, for [`X402MainnetProofs::create_payment_with_timeout`],
+    /// signed transmission and, for [`X402CheckedProofs::create_payment_with_timeout`],
     /// supplied to the `before_sign` persistence callback. Reading it never
     /// recomputes or extends the bound.
     pub send_by_ms: u64,
@@ -677,7 +677,7 @@ pub struct AuthorizedPayment<C: CheckedChain = Mainnet> {
 /// the returned submit authorization before releasing the payload.
 ///
 /// This function enforces the deadline in memory. To persist it across
-/// restarts, use [`X402MainnetProofs::create_payment_with_timeout`].
+/// restarts, use [`X402CheckedProofs::create_payment_with_timeout`].
 ///
 /// # Errors
 /// Returns validation, endpoint identity, shared readiness/clock, simulation,
@@ -685,8 +685,8 @@ pub struct AuthorizedPayment<C: CheckedChain = Mainnet> {
 /// A signed intent keeps its debit on later failure, even when it was never sent.
 pub async fn create_payment_authorized<C: CheckedChain>(
     requirements: &PaymentRequirements,
-    consumer: stellar_agent_network::mainnet::MainnetConsumer,
-    proofs: X402MainnetProofs<'_, C>,
+    consumer: stellar_agent_network::checked::CheckedConsumer,
+    proofs: X402CheckedProofs<'_, C>,
     value: stellar_agent_core::cross_check::CrossCheckValue<'_>,
     identity_deadline: Instant,
     before_transmit: impl FnOnce(&AuthorizationToTransmit<'_>) -> Result<(), X402Error>,
@@ -715,7 +715,7 @@ pub async fn create_payment_authorized<C: CheckedChain>(
         DEFAULT_POST_SIGN_TIMEOUT,
         prior_observed_ledger,
         before_transmit,
-        MainnetMode {
+        CheckedMode {
             proofs,
             client: &client,
             witness: None,
@@ -755,8 +755,8 @@ fn signing_failure_point(error: &stellar_agent_sep43::Sep43Error) -> FailurePoin
 
 fn invalidation_stage(
     point: FailurePoint,
-) -> Option<stellar_agent_network::mainnet::resolve::InvalidationStage> {
-    use stellar_agent_network::mainnet::resolve::InvalidationStage;
+) -> Option<stellar_agent_network::checked::resolve::InvalidationStage> {
+    use stellar_agent_network::checked::resolve::InvalidationStage;
     Some(match point {
         FailurePoint::Signing { unavailable: true } => InvalidationStage::SignerUnavailable,
         FailurePoint::Signing { unavailable: false } => InvalidationStage::SignRefused,
@@ -770,14 +770,14 @@ fn invalidation_stage(
 struct OpenAuthorization<'a, C: CheckedChain> {
     context: &'a CheckedWriteContext<C>,
     store: &'a stellar_agent_network::policy_state::PersistedWindowStore,
-    id: stellar_agent_network::mainnet::AuthorizationId,
+    id: stellar_agent_network::checked::AuthorizationId,
     point: FailurePoint,
 }
 
 impl<C: CheckedChain> Drop for OpenAuthorization<'_, C> {
     fn drop(&mut self) {
         if let Some(stage) = invalidation_stage(self.point) {
-            let _ = stellar_agent_network::mainnet::resolve::invalidate_unconsumed(
+            let _ = stellar_agent_network::checked::resolve::invalidate_unconsumed(
                 self.store,
                 self.context,
                 self.id,
@@ -1105,7 +1105,7 @@ trait PaymentMode {
         signed: &mut Self::Signed,
     ) -> (
         Option<stellar_agent_network::OperationAttempt>,
-        Option<stellar_agent_network::mainnet::AuthorizationId>,
+        Option<stellar_agent_network::checked::AuthorizationId>,
     );
 
     fn consume_and_expose(
@@ -1207,7 +1207,7 @@ impl PaymentMode for PreparedMode<'_, '_> {
         _signed: &mut Self::Signed,
     ) -> (
         Option<stellar_agent_network::OperationAttempt>,
-        Option<stellar_agent_network::mainnet::AuthorizationId>,
+        Option<stellar_agent_network::checked::AuthorizationId>,
     ) {
         (None, None)
     }
@@ -1238,15 +1238,15 @@ impl PaymentMode for PreparedMode<'_, '_> {
     }
 }
 
-struct MainnetMode<'a, 'h, C: CheckedChain> {
-    proofs: X402MainnetProofs<'a, C>,
+struct CheckedMode<'a, 'h, C: CheckedChain> {
+    proofs: X402CheckedProofs<'a, C>,
     client: &'a StellarRpcClient,
     witness: Option<CrossCheckWitness>,
-    consumer: stellar_agent_network::mainnet::MainnetConsumer,
+    consumer: stellar_agent_network::checked::CheckedConsumer,
     value: stellar_agent_core::cross_check::CrossCheckValue<'a>,
     before_sign: Box<
         dyn FnOnce(
-                stellar_agent_network::mainnet::AuthorizationId,
+                stellar_agent_network::checked::AuthorizationId,
                 u64,
             )
                 -> Result<Option<stellar_agent_network::OperationAttempt>, X402Error>
@@ -1256,19 +1256,19 @@ struct MainnetMode<'a, 'h, C: CheckedChain> {
     expose: BeforeExposure<'h>,
 }
 
-struct MainnetSigned<'a, 'h, C: CheckedChain> {
-    consumer: stellar_agent_network::mainnet::MainnetConsumer,
+struct CheckedSigned<'a, 'h, C: CheckedChain> {
+    consumer: stellar_agent_network::checked::CheckedConsumer,
     signed_intent: Authorization<C, SignedSorobanIntent>,
     open_intent: OpenAuthorization<'a, C>,
     expose: BeforeExposure<'h>,
     operation: Option<stellar_agent_network::OperationAttempt>,
 }
 
-impl<'a, 'h, C: CheckedChain> PaymentMode for MainnetMode<'a, 'h, C> {
+impl<'a, 'h, C: CheckedChain> PaymentMode for CheckedMode<'a, 'h, C> {
     const PROTECTED: bool = true;
-    type Signed = MainnetSigned<'a, 'h, C>;
+    type Signed = CheckedSigned<'a, 'h, C>;
     type Consumed = (
-        stellar_agent_network::mainnet::resolve::IntentUseReceipt<C>,
+        stellar_agent_network::checked::resolve::IntentUseReceipt<C>,
         OpenAuthorization<'a, C>,
     );
     type Minted = (Authorization<C, X402Submit>, OpenAuthorization<'a, C>);
@@ -1296,13 +1296,13 @@ impl<'a, 'h, C: CheckedChain> PaymentMode for MainnetMode<'a, 'h, C> {
         payer_strkey: &str,
         prep_deadline: Instant,
     ) -> Result<(CrossCheckOutcome, Option<u32>), X402Error> {
-        use stellar_agent_network::mainnet::resolve::x402_consumer_tool;
+        use stellar_agent_network::checked::resolve::x402_consumer_tool;
 
         let thresholds = stellar_agent_core::cross_check::ThresholdSet::from_profile_and_signed(
             self.proofs.context.profile(),
             self.proofs
                 .policy
-                .mainnet()
+                .protections()
                 .and_then(|body| body.cross_check_thresholds.as_ref()),
         );
         let bound_outcome = await_before_deadline(
@@ -1332,7 +1332,7 @@ impl<'a, 'h, C: CheckedChain> PaymentMode for MainnetMode<'a, 'h, C> {
         self,
         inputs: SignStepInputs<'_>,
     ) -> Result<(String, u64, Self::Signed), X402Error> {
-        use stellar_agent_network::mainnet::resolve::{
+        use stellar_agent_network::checked::resolve::{
             SorobanIntent, SorobanIntentRequest, resolve_soroban_intent,
         };
 
@@ -1438,7 +1438,7 @@ impl<'a, 'h, C: CheckedChain> PaymentMode for MainnetMode<'a, 'h, C> {
         Ok((
             signature,
             final_send_by_ms,
-            MainnetSigned {
+            CheckedSigned {
                 consumer,
                 signed_intent,
                 open_intent,
@@ -1452,7 +1452,7 @@ impl<'a, 'h, C: CheckedChain> PaymentMode for MainnetMode<'a, 'h, C> {
         signed: &mut Self::Signed,
     ) -> (
         Option<stellar_agent_network::OperationAttempt>,
-        Option<stellar_agent_network::mainnet::AuthorizationId>,
+        Option<stellar_agent_network::checked::AuthorizationId>,
     ) {
         (signed.operation.take(), Some(signed.open_intent.id))
     }
@@ -1463,7 +1463,7 @@ impl<'a, 'h, C: CheckedChain> PaymentMode for MainnetMode<'a, 'h, C> {
         network_id: [u8; 32],
         transmit: &AuthorizationToTransmit<'_>,
     ) -> Result<Self::Consumed, X402Error> {
-        use stellar_agent_network::mainnet::resolve::{SorobanIntent, consume_soroban_intent};
+        use stellar_agent_network::checked::resolve::{SorobanIntent, consume_soroban_intent};
 
         let intent = SorobanIntent {
             consumer: signed.consumer,
@@ -1489,7 +1489,7 @@ impl<'a, 'h, C: CheckedChain> PaymentMode for MainnetMode<'a, 'h, C> {
         transaction_xdr: &str,
         signed_entries: &[SorobanAuthorizationEntry],
     ) -> Result<Self::Minted, X402Error> {
-        use stellar_agent_network::mainnet::resolve::{
+        use stellar_agent_network::checked::resolve::{
             SorobanSubmitRequest, resolve_soroban_submit,
         };
 
@@ -3052,8 +3052,8 @@ mod tests {
         assert!(saw_pubkey && saw_signature, "both fields present");
     }
     #[test]
-    fn mainnet_failure_points_select_only_open_intent_stages() {
-        use stellar_agent_network::mainnet::resolve::InvalidationStage as S;
+    fn checked_failure_points_select_only_open_intent_stages() {
+        use stellar_agent_network::checked::resolve::InvalidationStage as S;
         assert!(matches!(
             invalidation_stage(FailurePoint::Signing { unavailable: true }),
             Some(S::SignerUnavailable)
@@ -3080,7 +3080,7 @@ mod tests {
 
     #[test]
     fn authorized_sign_refusals_classify_as_the_classic_path_does() {
-        use stellar_agent_network::mainnet::resolve::InvalidationStage as S;
+        use stellar_agent_network::checked::resolve::InvalidationStage as S;
         use stellar_agent_sep43::Sep43Error as E;
         let stage = |error: &E| invalidation_stage(signing_failure_point(error));
         assert!(matches!(
@@ -3345,7 +3345,7 @@ mod tests {
     /// or pre-SEP-10 ledger ahead of lagging primary reads refuses with
     /// `Margin` when fewer than six ledgers of headroom remain.
     #[tokio::test]
-    async fn mainnet_headroom_checks_refuse_when_oracle_leaves_too_little_headroom() {
+    async fn checked_headroom_checks_refuse_when_oracle_leaves_too_little_headroom() {
         let deadline = Instant::now() + Duration::from_secs(10);
         let lagging_primary = latest_ledger_server(1000).await;
         let client = StellarRpcClient::new(&lagging_primary.uri()).unwrap();

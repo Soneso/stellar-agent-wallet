@@ -2,7 +2,7 @@
 /// original image, including approval consumption and its debit.
 #[test]
 #[serial(keyring)]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn canonical_begin_approval_fault_matrix_reopens_without_split_state() {
     use super::super::store::{
@@ -98,7 +98,7 @@ fn canonical_begin_approval_fault_matrix_reopens_without_split_state() {
 
 #[test]
 #[serial(keyring)]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn canonical_begin_approval_lineage_limits_and_original_execution_end() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -142,13 +142,13 @@ fn canonical_begin_approval_lineage_limits_and_original_execution_end() {
                     "stale-predecessor" => assert!(matches!(
                         error,
                         WindowStoreError::AuthorizationRefused {
-                            precondition: MainnetPrecondition::PredecessorMismatch
+                            precondition: CheckedPrecondition::PredecessorMismatch
                         }
                     )),
                     _ => assert!(matches!(
                         error,
                         WindowStoreError::AuthorizationRefused {
-                            precondition: MainnetPrecondition::IntentDivergence
+                            precondition: CheckedPrecondition::IntentDivergence
                         }
                     )),
                 }
@@ -187,7 +187,7 @@ fn canonical_begin_approval_lineage_limits_and_original_execution_end() {
 
 #[test]
 #[serial(keyring)]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn canonical_begin_rechecks_a_concurrently_stricter_floor() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();

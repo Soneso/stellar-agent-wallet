@@ -9,7 +9,7 @@ use std::{
     process::Command,
 };
 use stellar_agent_core::{
-    approval::presence::{MAINNET_APPROVAL_RP_ID, MainnetApprovalCredential},
+    approval::presence::{PRESENCE_RP_ID, PresenceApprovalCredential},
     audit_log::{log_path_sha256, tip_anchor::AuditKeyringEntries},
     policy::v1::{presets, verified::OwnerKeySource},
     profile::{
@@ -18,7 +18,7 @@ use stellar_agent_core::{
         name::{ProfileNameSource, validate_path_component_ascii_safe},
         schema::{
             KeyringEntryRef, Profile, ProviderRole, RpcCredentialPlacement, generation_account,
-            mainnet_enablement_entry_ref, policy_pin_entry_ref, signer_identity_entry_ref,
+            policy_pin_entry_ref, protections_enablement_entry_ref, signer_identity_entry_ref,
         },
     },
 };
@@ -139,7 +139,7 @@ struct Export {
 pub(crate) struct Inputs {
     pub(crate) providers: Manifest,
     config: Configuration,
-    credential: Option<MainnetApprovalCredential>,
+    credential: Option<PresenceApprovalCredential>,
     preexisting_export_id: Option<String>,
     pin: Option<[u8; 32]>,
     pub(crate) binary: PathBuf,
@@ -147,7 +147,7 @@ pub(crate) struct Inputs {
     profile: Profile,
 }
 
-fn parse_approval_export(raw: &str) -> Result<MainnetApprovalCredential, Refusal> {
+fn parse_approval_export(raw: &str) -> Result<PresenceApprovalCredential, Refusal> {
     let value: serde_json::Value =
         serde_json::from_str(raw).map_err(|_| refused("approval_credential", "invalid"))?;
     let data = if let Some(data) = value.get("data") {
@@ -165,7 +165,7 @@ fn parse_approval_export(raw: &str) -> Result<MainnetApprovalCredential, Refusal
     };
     let export: Export =
         serde_json::from_value(data).map_err(|_| refused("approval_credential", "invalid"))?;
-    MainnetApprovalCredential::from_encoded(
+    PresenceApprovalCredential::from_encoded(
         &export.credential_id_b64url,
         &export.public_key_sec1_b64url,
     )
@@ -265,7 +265,7 @@ impl Inputs {
             (_, false) => (None, None),
         };
         match (config.origin_mode.as_str(), &config.approval_origin) {
-            ("local", None) if config.rp_id == MAINNET_APPROVAL_RP_ID => {}
+            ("local", None) if config.rp_id == PRESENCE_RP_ID => {}
             ("signed", Some(_)) => {}
             ("signed", None) => return Err(refused("approval_origin", "missing")),
             _ => return Err(refused("rp_id", "mode_mismatch")),
@@ -319,7 +319,7 @@ impl Inputs {
             Some(credential) => credential.clone(),
             None => {
                 let sample = stellar_agent_test_support::webauthn::fixture_authenticator();
-                MainnetApprovalCredential::from_encoded(
+                PresenceApprovalCredential::from_encoded(
                     &sample.credential_id_b64url(),
                     &sample.public_key_sec1_b64url(),
                 )
@@ -335,7 +335,7 @@ impl Inputs {
         .map_err(|_| refused("policy", "body_invalid"))?;
         stellar_agent_core::policy::v1::verified::validate_provisioning_body(&body, profile)
             .map_err(|_| refused("policy", "provisioning_invalid"))?;
-        stellar_agent_core::policy::v1::mainnet_minimum::validate(&body, profile, "acceptance")
+        stellar_agent_core::policy::v1::protected_minimum::validate(&body, profile, "acceptance")
             .map_err(|_| refused("policy", "minimum_unmet"))?;
         Ok(())
     }
@@ -366,13 +366,13 @@ impl Inputs {
         self.preexisting_export_id.as_deref()
     }
 
-    pub(crate) fn supplied_credential(&self) -> Option<&MainnetApprovalCredential> {
+    pub(crate) fn supplied_credential(&self) -> Option<&PresenceApprovalCredential> {
         self.credential.as_ref()
     }
 
     pub(crate) fn supply_credential(
         &mut self,
-        credential: MainnetApprovalCredential,
+        credential: PresenceApprovalCredential,
     ) -> Result<(), Refusal> {
         if self
             .preexisting_export_id
@@ -388,7 +388,7 @@ impl Inputs {
     /// Derives a separate local-control configuration with no signed remote origin.
     pub(crate) fn local_control_copy(
         &self,
-        credential: MainnetApprovalCredential,
+        credential: PresenceApprovalCredential,
     ) -> Result<Self, Refusal> {
         let config = Configuration {
             schema: self.config.schema,
@@ -398,7 +398,7 @@ impl Inputs {
             no_unlock_secret: self.config.no_unlock_secret,
             prefix: self.config.prefix.clone(),
             approval_export: None,
-            rp_id: MAINNET_APPROVAL_RP_ID.to_owned(),
+            rp_id: PRESENCE_RP_ID.to_owned(),
             origin_mode: "local".to_owned(),
             approval_origin: None,
             preset: self.config.preset.clone(),
@@ -555,7 +555,7 @@ impl Inputs {
     fn policy_body_with(
         &self,
         name: &str,
-        credential: &MainnetApprovalCredential,
+        credential: &PresenceApprovalCredential,
     ) -> Result<toml_edit::DocumentMut, Refusal> {
         let mut body: toml_edit::DocumentMut =
             presets::policy_body(name, Caip2::Testnet, &self.config.spending()?)
@@ -629,7 +629,7 @@ impl Inputs {
     fn configure_policy_with(
         &self,
         body: &mut toml_edit::DocumentMut,
-        credential: &MainnetApprovalCredential,
+        credential: &PresenceApprovalCredential,
     ) -> Result<(), Refusal> {
         body["protections"]["chain"] = toml_edit::value(Caip2::Testnet.caip2_str());
         let mut entries = toml_edit::Array::new();
@@ -1183,7 +1183,7 @@ pub(crate) fn coordinates(
         window.clone(),
         KeyringEntryRef::new(&window.service, generation_account(&window.account)),
         policy_pin_entry_ref(window),
-        mainnet_enablement_entry_ref(window),
+        protections_enablement_entry_ref(window),
     ];
     entries.extend(ROLES.map(|role| KeyringEntryRef::default_rpc_credential(name, role)));
     entries
@@ -2223,7 +2223,7 @@ pub(crate) fn verified_installation(profile: &Profile, name: &str) -> Result<(),
 pub(crate) fn verified_installation_policy(
     profile: &Profile,
     name: &str,
-) -> Result<stellar_agent_core::mainnet::verified_policy::VerifiedPolicy, Refusal> {
+) -> Result<stellar_agent_core::protected::verified_policy::VerifiedPolicy, Refusal> {
     let dir = loader::default_profile_dir().map_err(|_| refused("verification", "directory"))?;
     let owner = stellar_agent_core::profile::owner_key::read_enrolled_owner(profile)
         .map_err(|_| refused("verification", "owner_unreadable"))?
@@ -2281,7 +2281,7 @@ pub(crate) fn check_report(value: &serde_json::Value) -> Result<(), Refusal> {
         row["status"] != "passed"
             && !(row["status"] == "not_evaluated"
                 && row["detail"] == "no rule this requirement applies to"
-                && stellar_agent_core::policy::v1::mainnet_minimum::REQUIREMENTS
+                && stellar_agent_core::policy::v1::protected_minimum::REQUIREMENTS
                     .iter()
                     .any(|name| row["item"] == *name))
     }) {
@@ -2299,7 +2299,7 @@ pub(crate) async fn readiness(
     if client.url() != profile.rpc_url {
         return Err(refused("readiness", "endpoint_mismatch"));
     }
-    let audit = stellar_agent_network::mainnet::audit_readiness::audit_readiness(profile, name)
+    let audit = stellar_agent_network::checked::audit_readiness::audit_readiness(profile, name)
         .map_err(|_| refused("readiness", "audit_unavailable"))?;
     let facts = audit
         .fresh_facts()

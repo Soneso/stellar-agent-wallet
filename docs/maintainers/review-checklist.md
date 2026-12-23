@@ -199,7 +199,7 @@ Scope:
 - Re-sign invalidation: a policy re-sign at a higher sequence invalidates
   every consent, witness, and authorization issued under the earlier
   signature, also when the credentials are unchanged.
-  `mainnet_witness_reloads_current_policy` in
+  `protected_witness_reloads_current_policy` in
   `crates/stellar-agent-core/src/approval/witness.rs` proves it for a consent given before the re-sign.
 - The intent the consent page renders.
 - The remote listener's origin and certificate binding.

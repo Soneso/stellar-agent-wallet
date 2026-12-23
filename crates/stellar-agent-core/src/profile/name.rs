@@ -682,7 +682,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn mainnet_selection_flag_passes_for_both_chains_and_default_name() {
+    fn protected_selection_flag_passes_for_both_chains_and_default_name() {
         let storage_sandbox =
             stellar_agent_test_support::sandbox::StateSandbox::new().expect("fixture sandbox");
         let _storage_home =
@@ -704,7 +704,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn mainnet_selection_environment_refuses() {
+    fn protected_selection_environment_refuses() {
         let storage_sandbox =
             stellar_agent_test_support::sandbox::StateSandbox::new().expect("fixture sandbox");
         let _storage_home =
@@ -738,7 +738,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn mainnet_selection_default_refuses() {
+    fn protected_selection_default_refuses() {
         let storage_sandbox =
             stellar_agent_test_support::sandbox::StateSandbox::new().expect("fixture sandbox");
         let _storage_home =

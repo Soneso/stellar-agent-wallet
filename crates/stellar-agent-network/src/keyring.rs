@@ -1922,7 +1922,7 @@ impl EnrolledSigner {
     /// `lp(seed service)`, and `lp(seed account)`.
     #[must_use]
     pub(crate) fn fact_digest(&self) -> [u8; 32] {
-        use stellar_agent_core::mainnet::fact::{FACT_LABEL_SIGNER, FactDigest};
+        use stellar_agent_core::protected::fact::{FACT_LABEL_SIGNER, FactDigest};
         let mut digest = FactDigest::new(FACT_LABEL_SIGNER);
         digest
             .fixed(&self.public_key)
@@ -3129,7 +3129,7 @@ mod tests {
     /// Both payload kinds check the interval before and after the secret read.
     /// Interval failure skips the caller check; its guard otherwise spans signing.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn transaction_signing_rechecks_the_authorization_after_the_secret_read() {
         use crate::signing::software::KEY_ADDRESSES;

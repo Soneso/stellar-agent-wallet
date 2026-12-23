@@ -1,7 +1,7 @@
 // The minimal browser the page-script tests run in: a fresh VM context
 // with a fake DOM, a recorded sessionStorage, a recorded fetch, and a manual
 // clock, so a test observes exactly what a script stores, requests, and
-// navigates to. Shared by app_shared.test.mjs, mainnet-presence.test.mjs and
+// navigates to. Shared by app_shared.test.mjs, presence.test.mjs and
 // the WebAuthn bridge's glue.test.mjs.
 
 import { readFileSync } from "node:fs";

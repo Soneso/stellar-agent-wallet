@@ -9,7 +9,7 @@ mod tests {
         ConsentDeliveryV1, ConsentEvidenceEnforcementGuard, UnreadableSiblingProfile,
     };
 
-    fn initialize(fixture: &MainnetConsentFixture) {
+    fn initialize(fixture: &ProtectedConsentFixture) {
         let mut writer = AuditWriter::open(
             fixture.audit_path(),
             Some(

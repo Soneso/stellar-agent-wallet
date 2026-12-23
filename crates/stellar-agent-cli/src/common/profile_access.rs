@@ -546,7 +546,7 @@ pub(crate) fn protected_load_errors_for_test() -> Vec<ProfileAccessError> {
             name: "mainnet".to_owned(),
             source: EndpointUrlError {
                 field: "rpc_url",
-                reason: EndpointUrlRejection::MainnetRequiresHttps,
+                reason: EndpointUrlRejection::ProtectedRequiresHttps,
             },
         }),
         ProfileAccessError::Load(

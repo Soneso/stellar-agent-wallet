@@ -51,7 +51,7 @@ fn recipient_lists(body: &str, tools: &[&str], edit: impl Fn(&mut InlineTable)) 
 }
 
 fn all_recipient_lists(body: &str, edit: impl Fn(&mut InlineTable)) -> String {
-    recipient_lists(body, MAINNET_VALUE_OUT_TOOLS, edit)
+    recipient_lists(body, PROTECTED_VALUE_OUT_TOOLS, edit)
 }
 
 fn first_rule(body: &str, tool: &str, chain: &str, decision: &str) -> String {
@@ -138,7 +138,7 @@ fn payment_recipient_updates_every_effective_list() {
     let added = addition(&body, &account(7), &[]);
     for rule in read_rules(&doc(&added.body))
         .iter()
-        .filter(|rule| MAINNET_VALUE_OUT_TOOLS.contains(&rule.tool))
+        .filter(|rule| PROTECTED_VALUE_OUT_TOOLS.contains(&rule.tool))
     {
         for list in rule.of_kind("counterparty_allowlist") {
             assert!(
@@ -692,7 +692,7 @@ fn explicit_tool_refuses_non_payment_consumer() {
     let text = recipient_refusal(
         &body,
         &account(7),
-        MAINNET_VALUE_OUT_TOOLS,
+        PROTECTED_VALUE_OUT_TOOLS,
         "profile.policy_counterparty_ambiguous",
     );
     assert!(text.contains("non-payment tools"));
@@ -703,10 +703,10 @@ fn explicit_tool_refuses_non_payment_consumer() {
 #[test]
 fn wildcard_scope_refuses_even_when_known_consumers_are_selected() {
     let mut body = first_rule(&recipient_body(), "*", "*", "allow");
-    for tool in MAINNET_READ_ONLY_TOOLS
+    for tool in PROTECTED_READ_ONLY_TOOLS
         .iter()
-        .chain(MAINNET_TRUSTLINE_TOOLS)
-        .chain(MAINNET_CLAIM_TOOLS)
+        .chain(PROTECTED_TRUSTLINE_TOOLS)
+        .chain(PROTECTED_CLAIM_TOOLS)
     {
         body = first_rule(&body, tool, "*", "allow");
     }
@@ -717,11 +717,11 @@ fn wildcard_scope_refuses_even_when_known_consumers_are_selected() {
     let wildcard = rules.iter().position(|tool| tool == "*").unwrap();
     let added = addition(&body, &account(7), &[]);
     assert_eq!(added.scope[0].rule, wildcard);
-    assert_eq!(added.scope[0].tools, MAINNET_VALUE_OUT_TOOLS);
+    assert_eq!(added.scope[0].tools, PROTECTED_VALUE_OUT_TOOLS);
     let text = recipient_refusal(
         &body,
         &account(7),
-        MAINNET_VALUE_OUT_TOOLS,
+        PROTECTED_VALUE_OUT_TOOLS,
         "profile.policy_counterparty_ambiguous",
     );
     assert!(text.contains("every tool without an earlier match"));
@@ -734,11 +734,11 @@ fn wildcard_scope_names_non_payment_tools() {
         &account(7),
         &[],
     );
-    let expected: Vec<_> = MAINNET_READ_ONLY_TOOLS
+    let expected: Vec<_> = PROTECTED_READ_ONLY_TOOLS
         .iter()
-        .chain(MAINNET_VALUE_OUT_TOOLS)
-        .chain(MAINNET_TRUSTLINE_TOOLS)
-        .chain(MAINNET_CLAIM_TOOLS)
+        .chain(PROTECTED_VALUE_OUT_TOOLS)
+        .chain(PROTECTED_TRUSTLINE_TOOLS)
+        .chain(PROTECTED_CLAIM_TOOLS)
         .map(|s| (*s).to_owned())
         .collect();
     assert_eq!(
@@ -945,8 +945,8 @@ fn edited_body_loads_and_meets_minimum() {
     );
     let added = addition(&body, &account(7), &[]);
     validate_unsigned_policy(&added.body, PROFILE, MAINNET_PASSPHRASE).unwrap();
-    let before = mainnet_minimum::evaluate(&doc(&body), &mainnet_profile(), PROFILE);
-    let after = mainnet_minimum::evaluate(&doc(&added.body), &mainnet_profile(), PROFILE);
+    let before = protected_minimum::evaluate(&doc(&body), &mainnet_profile(), PROFILE);
+    let after = protected_minimum::evaluate(&doc(&added.body), &mainnet_profile(), PROFILE);
     for (before, after) in before.iter().zip(after) {
         assert_eq!(before.status, after.status);
     }

@@ -77,8 +77,8 @@ pub mod error;
 pub mod operator_enroll;
 pub mod presence;
 pub use presence::{
-    ConsentSessionGate, MainnetPresenceConfig, MainnetPresenceHandle, PresenceCompletion,
-    SignedOriginConsent, SignedOriginMode, signed_origin_consent, start_mainnet_presence,
+    ConsentSessionGate, PresenceCompletion, PresenceConfig, PresenceHandle, SignedOriginConsent,
+    SignedOriginMode, signed_origin_consent, start_presence,
 };
 
 mod auth;
@@ -366,7 +366,7 @@ pub async fn start_serve(config: ServeConfig) -> Result<ServeHandle, ServeStartE
     if protected {
         presence::local_policy(
             &config.context.context,
-            config.context.mainnet_authority.as_ref(),
+            config.context.presence_authority.as_ref(),
         )?;
     }
     let (listeners, local_addr) = if protected {

@@ -1480,7 +1480,7 @@ fn soroban(source: [u8; 32], fee: u32, resource_fee: i64, operation: Operation) 
 }
 
 /// A verified policy whose signed contract transfer fee cap is zero.
-fn zero_cap_policy(fx: &Fixture) -> stellar_agent_core::mainnet::verified_policy::VerifiedPolicy {
+fn zero_cap_policy(fx: &Fixture) -> stellar_agent_core::protected::verified_policy::VerifiedPolicy {
     signed_policy(
         fx,
         "version = 1\nscope = \"profile:*\"\ncontract_transfer_max_fee_stroops = 0\n",
@@ -1491,7 +1491,7 @@ fn zero_cap_policy(fx: &Fixture) -> stellar_agent_core::mainnet::verified_policy
 fn signed_policy(
     fx: &Fixture,
     body: &str,
-) -> stellar_agent_core::mainnet::verified_policy::VerifiedPolicy {
+) -> stellar_agent_core::protected::verified_policy::VerifiedPolicy {
     use stellar_agent_core::policy::v1::canonical::canonical_bytes;
     use stellar_agent_core::policy::v1::signature::{digest, sign};
     use stellar_agent_core::policy::v1::verified::{
@@ -1577,7 +1577,7 @@ fn signed_protected_policy(
     profile: &Profile,
     classic_cap: u32,
     contract_cap: Option<u32>,
-) -> stellar_agent_core::mainnet::verified_policy::VerifiedPolicy {
+) -> stellar_agent_core::protected::verified_policy::VerifiedPolicy {
     use stellar_agent_core::policy::v1::canonical::canonical_bytes;
     use stellar_agent_core::policy::v1::signature::{digest, sign};
     use stellar_agent_core::policy::v1::verified::{
@@ -5029,7 +5029,7 @@ async fn source_selection_survives_admission_crash() {
 /// signer sets are read again: a newly listed stranger's 100 counts.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn selected_usage_keeps_existing_expiry() {
     let rules = || pay_rule(vec![per_day(10 * i128::from(XLM))]);

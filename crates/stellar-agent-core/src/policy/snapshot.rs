@@ -60,10 +60,6 @@ pub struct PolicyEvaluationInputs<'a> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
-    use crate::mainnet::decision::{
-        EvaluationScope, MainnetEvaluationRequest, evaluate_mainnet_in_snapshot,
-    };
-    use crate::mainnet::verified_policy::VerifiedPolicy;
     use crate::policy::v1::criteria::per_period_cap::Window;
     use crate::policy::v1::criteria::state_store::StateKey;
     use crate::policy::v1::criteria::{
@@ -71,6 +67,10 @@ mod tests {
     };
     use crate::policy::v1::{PolicyDocument, PolicyEngineV1, PolicyRule, RuleMatch, ScopeId};
     use crate::policy::{Decision, McpToolRegistration, PolicyEngine, ToolValueKind};
+    use crate::protected::decision::{
+        EvaluationScope, ProtectedEvaluationRequest, evaluate_protected_in_snapshot,
+    };
+    use crate::protected::verified_policy::VerifiedPolicy;
     use std::sync::{Arc, Barrier};
 
     #[test]
@@ -88,7 +88,7 @@ mod tests {
             value_kind: ToolValueKind::MovesValue,
         });
         let args = serde_json::json!({"asset": "native", "amount_stroops": "10"});
-        let epoch = crate::mainnet::verified_policy::policy_digest(b"snapshot");
+        let epoch = crate::protected::verified_policy::policy_digest(b"snapshot");
         for kind in ["count", "amount", "exposure", "epoch"] {
             let key = StateKey::new(
                 "frame",
@@ -161,11 +161,11 @@ mod tests {
             );
             assert_eq!(policy.contract_transfer_max_fee_stroops(), None);
             let evaluate = |snapshot: &PolicyEvaluationSnapshot| {
-                evaluate_mainnet_in_snapshot(
+                evaluate_protected_in_snapshot(
                     &policy,
                     EvaluationScope::Classic,
                     snapshot,
-                    MainnetEvaluationRequest {
+                    ProtectedEvaluationRequest {
                         chain_id: "stellar:testnet",
                         tool: &tool,
                         args: &args,
