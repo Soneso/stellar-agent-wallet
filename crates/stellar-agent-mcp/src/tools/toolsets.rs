@@ -394,7 +394,7 @@ impl WalletServer {
             return Ok(refusal);
         }
         let protected_payment = if is_payment {
-            match self.payment_admission() {
+            match self.payment_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay) {
                 Ok(guard) => guard.is_some(),
                 Err(result) => return Ok(result),
             }

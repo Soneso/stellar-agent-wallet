@@ -1267,17 +1267,17 @@ const MOVES_VALUE_COMMIT_HANDLER_SOURCES: &[(&str, &str, &str)] = &[
     ),
     (
         "stellar_create_account_commit",
-        include_str!("../../src/tools/create_account.rs"),
+        include_str!("../../src/tools/pay.rs"),
         ".write_audit()",
     ),
     (
         "stellar_claim_commit",
-        include_str!("../../src/tools/claim.rs"),
+        include_str!("../../src/tools/pay.rs"),
         ".write_audit()",
     ),
     (
         "stellar_trustline_commit",
-        include_str!("../../src/tools/trustline.rs"),
+        include_str!("../../src/tools/pay.rs"),
         ".write_audit()",
     ),
     (
@@ -1393,7 +1393,7 @@ fn every_moves_value_commit_handler_calls_require_value_audit_writer() {
     }
 }
 
-/// The server's `write_audit`, which the four classic commit handlers call,
+/// The server's `write_audit`, which the classic commit paths call,
 /// acquires the anchored audit readiness on a mainnet write and the keyed
 /// `require_value_audit_writer` pre-flight on every other write.
 #[test]
@@ -1457,15 +1457,14 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
         ],
     );
     assert_calls_in_order(
-        "canonical_commit.rs",
-        include_str!("../../src/tools/canonical_commit.rs"),
-        "async fn canonical_commit_on<",
+        "payment.rs",
+        include_str!("../../../stellar-agent-network/src/payment.rs"),
+        "pub async fn commit<",
         &[
             "build_canonical_provisional(",
-            "mainnet_authority(",
+            "authorize(",
             "finalize_canonical(",
-            ".write_audit()",
-            "sign_and_submit_classic(",
+            "execute(decision, candidate)",
         ],
     );
     let pay = include_str!("../../src/tools/pay.rs");
@@ -1473,18 +1472,32 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
         "pay.rs",
         pay,
         "pub(super) async fn stellar_pay_commit_impl(",
+        &["self.commit_on_chain(", "CommitAction::Pay("],
+    );
+    assert_calls_in_order(
+        "claim.rs",
+        include_str!("../../src/tools/claim.rs"),
+        "async fn stellar_claim_commit(",
+        &["self.commit_on_chain(", "CommitAction::Claim("],
+    );
+    assert_calls_in_order(
+        "create_account.rs",
+        include_str!("../../src/tools/create_account.rs"),
+        "async fn stellar_create_account_commit(",
+        &["self.commit_on_chain(", "CommitAction::Create("],
+    );
+    assert_calls_in_order(
+        "trustline.rs",
+        include_str!("../../src/tools/trustline.rs"),
+        "async fn stellar_trustline_commit(",
+        &["self.commit_on_chain(", "CommitAction::Trustline("],
+    );
+    assert_calls_in_order(
+        "pay.rs",
+        pay,
+        "pub(super) async fn commit_on_chain(",
         &["self.commit_payment(testnet", "self.commit_payment(mainnet"],
     );
-    for read in ["mainnet_authority(", "verify_attestation_gate("] {
-        assert_called_between(
-            "pay.rs",
-            pay,
-            "async fn commit_payment<",
-            read,
-            ".write_audit()",
-            "sign_and_submit_classic(",
-        );
-    }
     assert_called_between(
         "pay.rs",
         pay,
@@ -1680,12 +1693,22 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
         "require_value_audit_writer(",
         "enrolled_keyring_signer(",
     );
-    for (file, source, function) in [
-        (
+    let pay = include_str!("../../src/tools/pay.rs");
+    // The mainnet wrapper, then the testnet gate, read the approval
+    // before the writer is acquired.
+    for read in ["mainnet_authority(", "verify_attestation_gate("] {
+        assert_called_between(
             "pay.rs",
-            include_str!("../../src/tools/pay.rs"),
+            pay,
             "async fn commit_payment<",
-        ),
+            read,
+            ".write_audit()",
+            "sign_and_submit_classic(",
+        );
+    }
+    // The commit handlers that share this path acquire no signer either.
+    for (file, source, function) in [
+        ("pay.rs", pay, "async fn commit_payment<"),
         (
             "claim.rs",
             include_str!("../../src/tools/claim.rs"),
@@ -1702,18 +1725,6 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
             "async fn stellar_trustline_commit(",
         ),
     ] {
-        // The mainnet wrapper, then the testnet gate, read the approval
-        // before the writer is acquired.
-        for read in ["mainnet_authority(", "verify_attestation_gate("] {
-            assert_called_between(
-                file,
-                source,
-                function,
-                read,
-                ".write_audit()",
-                "sign_and_submit_classic(",
-            );
-        }
         assert_not_called(
             file,
             source,

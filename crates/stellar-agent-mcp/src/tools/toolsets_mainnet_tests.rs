@@ -3748,9 +3748,8 @@ async fn public_commit_queue_opens_the_durable_record_proof_delivery_reads() {
         )
         .unwrap();
         // A direct preparation opens a canonical record, so the approval is
-        // the consent to its stored intent (business_entry.rs:509-514), which
-        // the commit verifies with the intent and its decision
-        // (canonical_commit.rs:249-262).
+        // the consent to its stored intent, which the commit verifies with the
+        // intent and its decision.
         let policy = run.f.server.current_mainnet_policy().unwrap();
         let id = stellar_agent_network::policy_state::BusinessId::parse(
             args["business_id"].as_str().unwrap(),

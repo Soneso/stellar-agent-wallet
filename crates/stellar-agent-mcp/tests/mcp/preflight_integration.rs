@@ -7,13 +7,7 @@
 //! available = balance - (2 + subentry_count) * BASE_RESERVE_STROOPS
 //! ```
 //!
-//! for `stellar_create_account`:
-//!
-//! ```text
-//! required = starting_balance + BASE_RESERVE_STROOPS (recipient) + fee
-//! ```
-//!
-//! for `stellar_pay` (native):
+//! for `stellar_create_account` (the starting balance) and `stellar_pay` (native):
 //!
 //! ```text
 //! required = amount + fee
@@ -210,36 +204,27 @@ fn tx_fee_from_envelope_xdr(envelope_xdr: &str) -> u32 {
 // create_account pre-flight — subentry-count matrix
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Computes the minimum balance to pass the create_account pre-flight for a
-/// given `subentry_count`.
+/// The least source balance with which a native payment or an account creation
+/// of `amount` passes the pre-flight at `subentry_count`.
 ///
 /// ```text
 /// available = balance - (2 + subentry_count) * BASE_RESERVE_STROOPS
-/// required  = starting_balance + BASE_RESERVE_STROOPS + fee
+/// required  = amount + fee
 /// passes when available >= required
 /// i.e. balance >= required + (2 + subentry_count) * BASE_RESERVE_STROOPS
 /// ```
-fn create_account_min_balance(subentry_count: u32, starting_balance: i64, fee: i64) -> i64 {
+fn native_min_balance(subentry_count: u32, amount: i64, fee: i64) -> i64 {
     let source_reserves = (i64::from(subentry_count) + 2).saturating_mul(BASE_RESERVE_STROOPS);
-    let required = starting_balance
-        .saturating_add(BASE_RESERVE_STROOPS)
-        .saturating_add(fee);
+    let required = amount.saturating_add(fee);
     required.saturating_add(source_reserves)
 }
 
 async fn run_create_account_preflight(
-    mock_server: &MockServer,
-    subentry_count: u32,
-    balance_stroops: i64,
-) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
-    run_create_account_preflight_for("single", mock_server, subentry_count, balance_stroops).await
-}
-
-async fn run_create_account_preflight_for(
     case: &str,
     mock_server: &MockServer,
     subentry_count: u32,
     balance_stroops: i64,
+    starting_balance: &str,
 ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
     use base64::Engine;
     use keyring_core::Entry;
@@ -283,8 +268,7 @@ async fn run_create_account_preflight_for(
             chain_id: "stellar:testnet".to_owned(),
             source: SOURCE_G.to_owned(),
             destination: DEST_G.to_owned(),
-            // 1 XLM starting balance = 10_000_000 stroops.
-            starting_balance: serde_json::from_str(r#""1 XLM""#)
+            starting_balance: serde_json::from_value(starting_balance.into())
                 .unwrap_or_else(|e| panic!("case {case}: starting_balance parse failed: {e}")),
             classic_base: None,
             business_id: None,
@@ -336,12 +320,13 @@ async fn create_account_preflight_subentry_matrix() {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let mock_server = MockServer::start().await;
-        let min_balance = create_account_min_balance(subentry_count, starting_balance, fee);
-        let result = run_create_account_preflight_for(
+        let min_balance = native_min_balance(subentry_count, starting_balance, fee);
+        let result = run_create_account_preflight(
             case,
             &mock_server,
             subentry_count,
             min_balance + delta,
+            "1 XLM",
         )
         .await;
         match expected_error {
@@ -601,28 +586,35 @@ async fn create_account_preflight_subentry_u32_max_returns_insufficient_balance(
     let mock_server = MockServer::start().await;
     // balance = 1 stroop; reserves for u32::MAX subentries are astronomically
     // higher, so saturating_sub(reserves) = 0 < required.
-    let result = run_create_account_preflight(&mock_server, u32::MAX, 1).await;
+    let result = run_create_account_preflight("single", &mock_server, u32::MAX, 1, "1 XLM").await;
     assert_tool_error(result, "ledger.insufficient_balance");
+}
+
+/// A starting balance that leaves no room for the fee in the amount type is an
+/// internal protocol error, whatever the source holds.
+#[tokio::test]
+#[serial]
+async fn create_account_preflight_overflow_is_an_internal_error() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let mock_server = MockServer::start().await;
+    let error = run_create_account_preflight(
+        "overflow",
+        &mock_server,
+        0,
+        i64::MAX,
+        "922337203685.4775807 XLM",
+    )
+    .await
+    .expect_err("a protocol error");
+    assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+    assert_eq!(error.message, "internal_error: amount + fee overflow i64");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // stellar_pay native — subentry matrix (mirrors create_account matrix)
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Computes the minimum balance to pass the stellar_pay native pre-flight for a
-/// given `subentry_count`.
-///
-/// ```text
-/// available = balance - (2 + subentry_count) * BASE_RESERVE_STROOPS
-/// required  = amount + fee
-/// passes when available >= required
-/// i.e. balance >= required + (2 + subentry_count) * BASE_RESERVE_STROOPS
-/// ```
-fn pay_native_min_balance(subentry_count: u32, amount: i64, fee: i64) -> i64 {
-    let source_reserves = (i64::from(subentry_count) + 2).saturating_mul(BASE_RESERVE_STROOPS);
-    let required = amount.saturating_add(fee);
-    required.saturating_add(source_reserves)
-}
 
 async fn run_pay_native_preflight(
     case: &str,
@@ -862,7 +854,7 @@ async fn pay_native_preflight_subentry_matrix() {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let mock_server = MockServer::start().await;
-        let min_balance = pay_native_min_balance(subentry_count, amount, FEE_STROOPS);
+        let min_balance = native_min_balance(subentry_count, amount, FEE_STROOPS);
         let result = run_pay_native_preflight(
             case,
             &mock_server,

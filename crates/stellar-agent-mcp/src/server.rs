@@ -706,7 +706,7 @@ pub struct WalletServer {
     ///
     /// Populated by confirmed-submit sites, consulted by build-time
     /// `fetch_account` calls via
-    /// `sequence_floor::fetch_account_with_sequence_catchup` to wait out
+    /// `stellar_agent_network::sequence_floor` to wait out
     /// avoidable read-after-write propagation lag. `TokioMutex` for the same
     /// reason as [`Self::replay_window`]. The lock is held only for a brief,
     /// non-blocking map read or write, never across a network `.await`.
@@ -1595,8 +1595,9 @@ impl ServerHandler for WalletServer {
              testnet-only, destructive); \
              stellar_create_account (simulate step: build CreateAccount envelope \
              and mint nonce, returns envelope_xdr+nonce+expires_at_unix_ms); \
-             stellar_create_account_commit (commit step: verify nonce, re-check \
-             envelope, sign via keyring, submit; destructive, and on mainnet \
+             stellar_create_account_commit (commit step: re-check envelope, \
+             verify nonce except for a stored mainnet intent, sign via keyring, \
+             submit; destructive, and on mainnet \
              only under the configured mainnet authorization); \
              stellar_pay (simulate step: build Payment envelope for native or \
              non-native assets, runs SEP-29 memo-required check, mints nonce); \
@@ -1701,17 +1702,14 @@ impl ServerHandler for WalletServer {
              smart-account submit, destructive); \
              stellar_dex_quote (on-chain Soroswap get_amounts_out quote, \
              read-only); \
-             stellar_trustline (simulate step: build ChangeTrust envelope, run the \
-             issuer clawback-flag gate, mint nonce); \
-             stellar_trustline_commit (commit step: verify nonce, re-check \
-             envelope, sign via keyring, submit, destructive); \
-             stellar_claim (simulate step: fetch the claimable-balance entry, \
-             render a typed preview, run the claim guards (claimant, predicate, \
-             trustline, fee affordability), build a ClaimClaimableBalance \
-             envelope, mint nonce); \
-             stellar_claim_commit (commit step: verify nonce, re-fetch and \
-             re-check the entry, re-check envelope, sign via keyring, submit, \
-             destructive); \
+             stellar_trustline (simulate step: check issuer consent and fee balance, \
+             build ChangeTrust envelope, mint nonce); \
+             stellar_trustline_commit (commit step: recheck issuer and envelope, \
+             verify any required nonce, sign via keyring, submit, destructive); \
+             stellar_claim (simulate step: read the balance and source, preview the claim, \
+             select the fee, check policy and claim guards, build the envelope and mint a nonce); \
+             stellar_claim_commit (commit step: recheck the balance, policy and guards, \
+             verify the envelope and any required nonce, sign via keyring and submit, destructive); \
              stellar_toolset_list (enumerate installed toolsets and their invocable \
              actions, read-only); \
              stellar_toolset_invoke (invoke a named action of an installed toolset, \
@@ -3169,6 +3167,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn selected_enabled_profiles_preserve_read_only_startup() {
         selected_profiles_startup(false, None).await;
@@ -3187,7 +3186,7 @@ pub(crate) mod tests {
 
         // A group is its error code, whether it sends no request, and its members.
         // `tool:action` names an action routed through the toolset dispatcher.
-        let groups: [(Option<&str>, bool, &[&str]); 4] = [
+        let groups: [(Option<&str>, bool, &[&str]); 3] = [
             // The route refuses by itself.
             (
                 Some("profile.protected_writes_unavailable"),
@@ -3218,6 +3217,12 @@ pub(crate) mod tests {
                 Some("network.mainnet_write_forbidden"),
                 true,
                 &[
+                    "stellar_claim",
+                    "stellar_claim_commit",
+                    "stellar_create_account",
+                    "stellar_create_account_commit",
+                    "stellar_trustline",
+                    "stellar_trustline_commit",
                     "stellar_pay",
                     "stellar_pay_commit",
                     "stellar_sep24_interactive_url",
@@ -3225,19 +3230,6 @@ pub(crate) mod tests {
                     "stellar_toolset_invoke:stellar_pay_commit",
                     "stellar_x402_authenticated_payment",
                     "stellar_x402_create_payment",
-                ],
-            ),
-            // The route has no support yet and can send requests before it refuses.
-            (
-                Some("network.mainnet_write_forbidden"),
-                false,
-                &[
-                    "stellar_claim",
-                    "stellar_claim_commit",
-                    "stellar_create_account",
-                    "stellar_create_account_commit",
-                    "stellar_trustline",
-                    "stellar_trustline_commit",
                 ],
             ),
             // A lookup without a record to settle answers.
@@ -3767,6 +3759,7 @@ pub(crate) mod tests {
                 body = document.to_string();
             }
             body.push_str(&format!("\n[[rules]]\nmatch = {{ chain = \"{chain}\", tool = \"stellar_sep43_get_network\" }}\ncriteria = []\ndecision = \"allow\"\n"));
+            let issuer = stellar_agent_test_support::signed_envelope::account_id_for_seed([7; 32]);
             let rpc = if !mainnet && enabled && identity_written && !count_rpc {
                 body = body.replace("max_calls = 10", "max_calls = 20");
                 let rule = body
@@ -3785,6 +3778,35 @@ pub(crate) mod tests {
                 for tool in X402_TOOLS.into_iter().chain(["stellar_pay_commit"]) {
                     let rule = rule.replace("stellar_pay", tool);
                     body.push_str(&format!("\n[[rules]]{rule}decision = \"allow\"\n"));
+                }
+                for tool in ["stellar_create_account", "stellar_create_account_commit"] {
+                    let rule = rule
+                        .replace("stellar_pay", tool)
+                        .replace("max_stroops = \"100\"", "max_stroops = \"10000000\"")
+                        .replace("max_stroops = \"200\"", "max_stroops = \"100000000\"");
+                    body.push_str(&format!("\n[[rules]]{rule}decision = \"allow\"\n"));
+                }
+                for tool in [
+                    "stellar_claim",
+                    "stellar_claim_commit",
+                    "stellar_trustline",
+                    "stellar_trustline_commit",
+                ] {
+                    let assets = if tool.starts_with("stellar_trustline") {
+                        format!(r#"{{kind = "asset_allowlist", assets = ["USD:{issuer}"]}}, "#)
+                    } else {
+                        String::new()
+                    };
+                    body.push_str(&format!(
+                        r#"
+[[rules]]
+match = {{ chain = "{chain}", tool = "{tool}" }}
+criteria = [{assets}{{ kind = "minimum_reserve", margin_stroops = 1 }}, {{kind = "rate_limit", window = "1d", max_calls = 100}}]
+decision = "require_approval"
+ttl_secs = 3600
+reason = "operator review"
+"#
+                    ));
                 }
                 body = body.replacen(
                     "criteria = [",
@@ -3939,6 +3961,12 @@ pub(crate) mod tests {
                         tool,
                         "stellar_pay"
                             | "stellar_pay_commit"
+                            | "stellar_claim"
+                            | "stellar_claim_commit"
+                            | "stellar_trustline"
+                            | "stellar_trustline_commit"
+                            | "stellar_create_account"
+                            | "stellar_create_account_commit"
                             | "stellar_toolset_invoke"
                             | "stellar_x402_create_payment"
                             | "stellar_x402_authenticated_payment"
@@ -4258,7 +4286,16 @@ pub(crate) mod tests {
                     use wiremock::{Mock, Respond, matchers::body_partial_json};
                     // Leave 160 stroops after reserve, enough for the debit and 100 but not 200.
                     let balance = 2 * stellar_agent_core::BASE_RESERVE_STROOPS + 160;
-                    let entries = KeyedLedgerEntriesResponder::new().with_entry(serde_json::json!({
+                    let (key, xdr) = crate::tools::claim::tests::claimable_balance_ledger(
+                        [0xcd; 32],
+                        &account,
+                        stellar_xdr::ClaimPredicate::Unconditional,
+                    );
+                    let entries = KeyedLedgerEntriesResponder::new()
+                        .with_entry(serde_json::json!({"key":xdr_fixtures::account_ledger_key_xdr(&issuer),"xdr":xdr_fixtures::account_entry_xdr_with_balance(&issuer,balance),"lastModifiedLedgerSeq":1}))
+                        .with_entry(serde_json::json!({"key":xdr_fixtures::trustline_ledger_key_xdr(&account,"USD",&issuer),"xdr":xdr_fixtures::trustline_entry_xdr(&account,"USD",&issuer,0),"lastModifiedLedgerSeq":1}))
+                        .with_entry(serde_json::json!({"key":key,"xdr":xdr,"lastModifiedLedgerSeq":1}))
+                        .with_entry(serde_json::json!({
                         "key": xdr_fixtures::account_ledger_key_xdr(&account),
                         "xdr": xdr_fixtures::account_entry_xdr_with_seq(&account, balance, 0, 1),
                         "lastModifiedLedgerSeq": 1
@@ -4322,28 +4359,30 @@ pub(crate) mod tests {
                         conflict["error"]["code"], "operation.business_id_conflict",
                         "{conflict}"
                     );
+                    use stellar_agent_core::approval::intent::ClassicIntent;
                     use stellar_agent_network::{
                         operation_entry::{
                             Preparation, intent_envelope, operation_refusal, preparation_intent,
                         },
                         policy_state::{BusinessId, LookupOutcome, OperationKind, OperationTool},
                     };
-                    let original = BusinessId::parse("protected-prepare").unwrap();
-                    let Some(LookupOutcome::Resumable(handle)) = server
-                        .operation_step(|recorder| {
-                            recorder.lookup(&original).map_err(operation_refusal)
-                        })
-                        .unwrap()
-                    else {
-                        unreachable!("expected a waiting payment")
-                    };
-                    let intent =
+                    let intent_for = |name: &str| {
+                        let original = BusinessId::parse(name).unwrap();
+                        let Some(LookupOutcome::Resumable(handle)) = server
+                            .operation_step(|recorder| {
+                                recorder.lookup(&original).map_err(operation_refusal)
+                            })
+                            .unwrap()
+                        else {
+                            unreachable!("expected a waiting operation")
+                        };
                         preparation_intent(&handle, server.security_profile(), guard.policy)
                             .unwrap()
-                            .unwrap();
-                    let envelope = |fee| {
+                            .unwrap()
+                    };
+                    let envelope = |intent: &ClassicIntent, fee| {
                         intent_envelope(
-                            &intent,
+                            intent,
                             profile.network_passphrase.as_str(),
                             2,
                             fee,
@@ -4351,84 +4390,369 @@ pub(crate) mod tests {
                         )
                         .unwrap()
                     };
-                    let open =
-                        |server: &WalletServer, id: &str, preparation: Preparation, xdr: &str| {
-                            server
-                                .operation_step(|recorder| {
-                                    preparation.open(
-                                        recorder,
-                                        BusinessId::parse(id).unwrap(),
-                                        OperationTool::StellarPay,
-                                        OperationKind::Pay,
-                                        xdr,
-                                    )
-                                })
-                                .unwrap();
-                        };
-                    let inbox = server.resolve_approval_dir().unwrap().join("operator.toml");
-                    let approvals = stellar_agent_network::policy_state::ApprovalStatus::new(
-                        &server.window_store,
-                        server.security_profile(),
-                    );
-                    let mut request = args;
-                    for (id, fee, code) in [
-                        (
-                            "legacy-reserve",
-                            200,
-                            "policy.deny.minimum_reserve_breached",
-                        ),
-                        ("legacy-cap", 501, "fees.percentile_exceeds_cap"),
-                        ("race", 501, "fees.percentile_exceeds_cap"),
-                    ] {
-                        let xdr = envelope(fee);
-                        if id == "race" {
-                            // Source lookup is after the id miss and before this candidate opens.
+                    let open = |server: &WalletServer,
+                                id: &str,
+                                (tool, kind),
+                                preparation: Preparation,
+                                xdr: &str| {
+                        server
+                            .operation_step(|recorder| {
+                                preparation.open(
+                                    recorder,
+                                    BusinessId::parse(id).unwrap(),
+                                    tool,
+                                    kind,
+                                    xdr,
+                                )
+                            })
+                            .unwrap();
+                    };
+                    let race =
+                        |id: String,
+                         action,
+                         intent,
+                         xdr: String,
+                         entries: &KeyedLedgerEntriesResponder| {
+                            // Ledger lookup is after the id miss and before this candidate opens.
                             let other = server.clone();
                             let winner = Preparation::Canonical {
-                                intent: Box::new(intent.clone()),
+                                intent: Box::new(intent),
                                 decision: stellar_agent_core::audit_log::PolicyDecision::Allow,
                                 rule_ttl_ms: None,
                             };
                             let entries = entries.clone();
                             ledger_read()
                                 .respond_with(move |req: &wiremock::Request| {
-                                    open(&other, id, winner.clone(), &xdr);
+                                    open(&other, &id, action, winner.clone(), &xdr);
                                     entries.respond(req)
                                 })
                                 .with_priority(1)
                                 .up_to_n_times(1)
                                 .expect(1)
-                                .mount(rpc)
-                                .await;
-                        } else {
-                            open(
-                                &server,
-                                id,
-                                Preparation::Envelope(*intent.digest().as_bytes()),
-                                &xdr,
+                        };
+                    let inbox = server.resolve_approval_dir().unwrap().join("operator.toml");
+                    let approvals = stellar_agent_network::policy_state::ApprovalStatus::new(
+                        &server.window_store,
+                        server.security_profile(),
+                    );
+                    let operations = stellar_agent_network::policy_state::OperationStatus::new(
+                        &server.window_store,
+                        server.security_profile(),
+                    );
+                    // The fee of the stored or winning envelope decides policy and cap.
+                    let cases = [
+                        ("cap", 501, "fees.percentile_exceeds_cap"),
+                        ("reserve", 200, "policy.deny.minimum_reserve_breached"),
+                        ("race", 501, "fees.percentile_exceeds_cap"),
+                        ("balance", 158, "ledger.insufficient_balance"),
+                    ];
+                    let stored_fee =
+                        async |action,
+                               tool: &str,
+                               mut request: Value,
+                               cases: &[(&str, u32, &str)],
+                               entries: &KeyedLedgerEntriesResponder| {
+                            let prepared = request["business_id"].clone();
+                            let intent = intent_for(prepared.as_str().unwrap());
+                            let issued = server.prepared_payments.lock().await.len();
+                            for &(name, fee, code) in cases {
+                                let id = format!("{tool}-{name}");
+                                let xdr = envelope(&intent, fee);
+                                request["business_id"] = id.clone().into();
+                                if name == "race" {
+                                    race(id.clone(), action, intent.clone(), xdr, entries)
+                                        .mount(rpc)
+                                        .await;
+                                } else {
+                                    open(
+                                        &server,
+                                        &id,
+                                        action,
+                                        Preparation::Envelope(*intent.digest().as_bytes()),
+                                        &xdr,
+                                    );
+                                }
+                                let pending = std::fs::read(&inbox).unwrap();
+                                let durable = approvals.states_by_nonce().unwrap();
+                                let business_id = BusinessId::parse(&id).unwrap();
+                                let stored = operations.view(&business_id).unwrap();
+                                let refused =
+                                    value(&call_direct(&server, tool, request.clone()).await);
+                                assert_eq!(refused["error"]["code"], code, "{id}: {refused}");
+                                if fee > 500 {
+                                    assert!(
+                                        refused["error"]["message"]
+                                            .as_str()
+                                            .unwrap()
+                                            .contains("envelope")
+                                    );
+                                }
+                                if name == "balance" {
+                                    // The need holds the stored bid, not the 100 of the call.
+                                    assert_eq!(
+                                        refused["error"]["message"],
+                                        "insufficient balance: have 10000155 XLM, need 10000158 XLM"
+                                    );
+                                }
+                                // The race opens its record during the call.
+                                if name != "race" {
+                                    assert_eq!(
+                                        operations.view(&business_id).unwrap(),
+                                        stored,
+                                        "{id}"
+                                    );
+                                }
+                                assert_eq!(server.prepared_payments.lock().await.len(), issued);
+                                assert_eq!(approvals.states_by_nonce().unwrap(), durable, "{id}");
+                                assert!(
+                                    std::fs::read(&inbox).unwrap() == pending,
+                                    "{id}: inbox changed"
+                                );
+                            }
+                            request.as_object_mut().unwrap().remove("fee");
+                            let commit = format!("{tool}_commit");
+                            request["business_id"] = prepared;
+                            let refused = value(&call_direct(&server, &commit, request).await);
+                            assert_eq!(
+                                refused["error"]["code"], "policy.approval_required",
+                                "{commit}: {refused}"
                             );
-                        }
-                        request["business_id"] = id.into();
-                        let pending = std::fs::read(&inbox).unwrap();
-                        let durable = approvals.states_by_nonce().unwrap();
-                        let refused =
-                            value(&call_direct(&server, "stellar_pay", request.clone()).await);
-                        assert_eq!(refused["error"]["code"], code, "{id}: {refused}");
-                        if fee > 500 {
-                            assert!(
-                                refused["error"]["message"]
-                                    .as_str()
-                                    .unwrap()
-                                    .contains("envelope")
-                            );
-                        }
-                        assert_eq!(server.prepared_payments.lock().await.len(), issued);
-                        assert_eq!(approvals.states_by_nonce().unwrap(), durable, "{id}");
-                        assert!(
-                            std::fs::read(&inbox).unwrap() == pending,
-                            "{id}: inbox changed"
+                        };
+                    let pay = (OperationTool::StellarPay, OperationKind::Pay);
+                    stored_fee(pay, "stellar_pay", args, &cases[..3], &entries).await;
+                    let mut line = serde_json::json!({"chain_id":chain,"from":account.as_str(),
+                        "asset":format!("USD:{issuer}"),"limit_stroops":"0","business_id":"protected-line","fee":"auto:p10"});
+                    let first =
+                        value(&call_direct(&server, "stellar_trustline", line.clone()).await);
+                    assert_eq!(first["ok"], true, "{first}");
+                    line["fee"] = "auto:p99".into();
+                    let retry =
+                        value(&call_direct(&server, "stellar_trustline", line.clone()).await);
+                    assert_eq!(retry["data"]["simulation"]["fee_stroops"], "100", "{retry}");
+                    assert_eq!(
+                        retry["data"]["simulation"]["selected_fee_percentile"],
+                        "p99"
+                    );
+                    assert_eq!(retry["data"]["approval"], first["data"]["approval"]);
+                    assert_eq!(retry["data"]["envelope_xdr"], first["data"]["envelope_xdr"]);
+                    let intent = intent_for("protected-line");
+                    let legacy = envelope(&intent, 200);
+                    for (id, xdr, record, expected) in [
+                        (
+                            "line-over-cap",
+                            envelope(&intent, 501),
+                            Preparation::Canonical {
+                                intent: Box::new(intent.clone()),
+                                decision: stellar_agent_core::audit_log::PolicyDecision::Allow,
+                                rule_ttl_ms: None,
+                            },
+                            "fees.percentile_exceeds_cap",
+                        ),
+                        (
+                            "legacy-line",
+                            legacy.clone(),
+                            Preparation::Envelope(*intent.digest().as_bytes()),
+                            "policy.deny.minimum_reserve_breached",
+                        ),
+                    ] {
+                        open(
+                            &server,
+                            id,
+                            (OperationTool::StellarTrustline, OperationKind::Trustline),
+                            record,
+                            &xdr,
                         );
+                        line["business_id"] = id.into();
+                        line["fee"] = "auto:p10".into();
+                        let refused =
+                            value(&call_direct(&server, "stellar_trustline", line.clone()).await);
+                        assert_eq!(refused["error"]["code"], expected, "{refused}");
                     }
+                    for (args, expected) in [
+                        (
+                            serde_json::json!({"chain_id":chain,"from":account.as_str(),"business_id":"protected-line"}),
+                            "policy.approval_required",
+                        ),
+                        (
+                            serde_json::json!({"chain_id":chain,"from":account.as_str(),"business_id":"legacy-line","envelope_xdr":legacy,"nonce":"invalid","expires_at_unix_ms":1}),
+                            "policy.deny.minimum_reserve_breached",
+                        ),
+                    ] {
+                        let denied =
+                            value(&call_direct(&server, "stellar_trustline_commit", args).await);
+                        assert_eq!(denied["error"]["code"], expected, "{denied}");
+                    }
+                    let hash = "cd".repeat(32);
+                    let mut claim = serde_json::json!({
+                        "chain_id": chain, "source_account": account.as_str(),
+                        "balance_id": hash, "business_id": "protected-claim", "fee": "auto:p10"
+                    });
+                    let first = value(&call_direct(&server, "stellar_claim", claim.clone()).await);
+                    assert_eq!(first["ok"], true, "{first}");
+                    let approved = &first["data"]["approval"];
+                    assert_eq!(
+                        approved["summary"]["simulated_fee_stroops"], "100",
+                        "{first}"
+                    );
+                    claim["fee"] = "auto:p99".into();
+                    let retry = value(&call_direct(&server, "stellar_claim", claim.clone()).await);
+                    assert_eq!(retry["data"]["approval"], *approved, "{retry}");
+                    assert_eq!(retry["data"]["envelope_xdr"], first["data"]["envelope_xdr"]);
+                    let intent = intent_for("protected-claim");
+                    let xdr = envelope(&intent, 501);
+                    race(
+                        "claim-race".to_owned(),
+                        (OperationTool::StellarClaim, OperationKind::Claim),
+                        intent,
+                        xdr,
+                        &entries,
+                    )
+                    .mount(rpc)
+                    .await;
+                    let mut loser = claim.clone();
+                    loser["business_id"] = "claim-race".into();
+                    loser["fee"] = "auto:p10".into();
+                    let refused = value(&call_direct(&server, "stellar_claim", loser).await);
+                    assert_eq!(
+                        refused["error"]["code"], "fees.percentile_exceeds_cap",
+                        "{refused}"
+                    );
+
+                    claim["fee"] = "151".into();
+                    claim["business_id"] = "claim-explicit".into();
+                    let explicit =
+                        value(&call_direct(&server, "stellar_claim", claim.clone()).await);
+                    assert_eq!(
+                        explicit["data"]["approval"]["summary"]["simulated_fee_stroops"], "151",
+                        "{explicit}"
+                    );
+                    claim["business_id"] = "protected-claim".into();
+                    // Both commit routes require approval even when the predicate has expired.
+                    let (key, xdr) = crate::tools::claim::tests::claimable_balance_ledger(
+                        [0xcd; 32],
+                        &account,
+                        stellar_xdr::ClaimPredicate::BeforeAbsoluteTime(1),
+                    );
+                    ledger_read()
+                        .and(body_partial_json(
+                            serde_json::json!({"params":{"keys":[key]}}),
+                        ))
+                        .respond_with(KeyedLedgerEntriesResponder::new().with_entry(
+                            serde_json::json!({"key":key,"xdr":xdr,"lastModifiedLedgerSeq":1}),
+                        ))
+                        .with_priority(1)
+                        .expect(2)
+                        .mount(rpc)
+                        .await;
+                    claim.as_object_mut().unwrap().remove("fee");
+                    let canonical =
+                        value(&call_direct(&server, "stellar_claim_commit", claim).await);
+                    // A legacy record takes the presented route under the same guard.
+                    let mut builder = stellar_agent_network::ClassicOpBuilder::new(
+                        account.as_str(),
+                        1,
+                        profile.network_passphrase.as_str(),
+                        137,
+                    );
+                    builder.claim_claimable_balance(&hash).unwrap();
+                    builder.with_time_bounds(
+                        0,
+                        stellar_agent_network::clock::now_ms().unwrap() / 1000 + 120,
+                    );
+                    let xdr = builder.build().unwrap();
+                    let identity = stellar_agent_network::operation_entry::commit_identities(
+                        server.security_profile(),
+                        guard.policy,
+                        OperationKind::Claim,
+                        &xdr,
+                    )[0];
+                    server
+                        .operation_step(|recorder| {
+                            Preparation::Envelope(identity).open(
+                                recorder,
+                                BusinessId::parse("legacy-claim").unwrap(),
+                                OperationTool::StellarClaim,
+                                OperationKind::Claim,
+                                &xdr,
+                            )
+                        })
+                        .unwrap();
+                    let presented = serde_json::json!({
+                        "chain_id": chain, "business_id":"legacy-claim", "envelope_xdr": xdr,
+                        "nonce": first["data"]["nonce"], "expires_at_unix_ms": first["data"]["expires_at_unix_ms"]
+                    });
+                    let legacy =
+                        value(&call_direct(&server, "stellar_claim_commit", presented).await);
+                    assert_eq!(
+                        [&canonical["error"]["code"], &legacy["error"]["code"]],
+                        ["policy.approval_required"; 2],
+                        "{canonical} {legacy}"
+                    );
+                    // The store holds 16 waiting operations. End those above.
+                    let later = stellar_agent_network::clock::now_ms().unwrap() + 86_400_000;
+                    let clock = stellar_agent_network::clock::set_now_ms_for_test(later);
+                    server
+                        .operation_step(|recorder| {
+                            recorder.expire_due(later).map_err(operation_refusal)
+                        })
+                        .unwrap();
+                    drop(clock);
+                    // A creation of 1 XLM leaves the same 160 stroops as the payment. Selling
+                    // liabilities hold 5 of them, which the reserve policy does not subtract.
+                    use stellar_xdr::{
+                        AccountEntryExt, AccountEntryExtensionV1, AccountEntryExtensionV1Ext,
+                        LedgerEntryData, Liabilities, Limits, ReadXdr as _, WriteXdr as _,
+                    };
+                    let xdr = xdr_fixtures::account_entry_xdr_with_seq(
+                        &account,
+                        balance + 10_000_000,
+                        0,
+                        1,
+                    );
+                    let Ok(LedgerEntryData::Account(mut source)) =
+                        LedgerEntryData::from_xdr_base64(xdr, Limits::none())
+                    else {
+                        unreachable!("expected an account entry")
+                    };
+                    source.ext = AccountEntryExt::V1(AccountEntryExtensionV1 {
+                        liabilities: Liabilities {
+                            buying: 0,
+                            selling: 5,
+                        },
+                        ext: AccountEntryExtensionV1Ext::V0,
+                    });
+                    let funded = KeyedLedgerEntriesResponder::new().with_entry(serde_json::json!({
+                        "key": xdr_fixtures::account_ledger_key_xdr(&account),
+                        "xdr": LedgerEntryData::Account(source).to_xdr_base64(Limits::none()).unwrap(),
+                        "lastModifiedLedgerSeq": 1
+                    }));
+                    ledger_read()
+                        .respond_with(funded.clone())
+                        .with_priority(2)
+                        .mount(rpc)
+                        .await;
+                    let tool = "stellar_create_account";
+                    let mut create = serde_json::json!({
+                        "chain_id": chain, "source": account.as_str(),
+                        "destination":"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+                        "starting_balance": "1 XLM", "business_id": "protected-create", "fee": "auto:p10"
+                    });
+                    let first = value(&call_direct(&server, tool, create.clone()).await);
+                    assert_eq!(first["data"]["simulation"]["fee_stroops"], "100", "{first}");
+                    create["fee"] = "auto:p99".into();
+                    let retry = value(&call_direct(&server, tool, create.clone()).await);
+                    assert_eq!(retry["data"]["envelope_xdr"], first["data"]["envelope_xdr"]);
+                    assert_eq!(
+                        retry["data"]["approval"], first["data"]["approval"],
+                        "{retry}"
+                    );
+                    assert_eq!(retry["data"]["simulation"]["fee_stroops"], "100", "{retry}");
+                    create["fee"] = "auto:p10".into();
+                    let action = (
+                        OperationTool::StellarCreateAccount,
+                        OperationKind::CreateAccount,
+                    );
+                    stored_fee(action, tool, create, &cases, &funded).await;
                 }
                 let mut overlay = profile.clone();
                 overlay.secondary_rpc_url = Some("https://override.example.invalid".into());

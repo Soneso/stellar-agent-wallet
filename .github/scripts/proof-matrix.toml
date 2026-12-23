@@ -627,23 +627,22 @@ tests = [
 ]
 
 [[claim]]
-id = "sizing.trustline_fee_stage"
+id = "sizing.trustline_standard_fee_precedes_source"
 family = "sizing"
-statement = "The trustline envelope fee selector chooses one signed check, standard Early or protected Late, with protection-selected cap evidence in both builds. The public standard fee refusal precedes source validation."
+statement = "On a standard profile, a trustline commit that presents an envelope with a fee above the cap refuses the fee before it checks an invalid source, and the replay window stays empty."
 applies = ["commit"]
 
 [[cell]]
-claim = "sizing.trustline_fee_stage"
+claim = "sizing.trustline_standard_fee_precedes_source"
 rows = ["mcp.trustline_commit"]
 tests = [
-  { package = "stellar-agent-mcp", target = "lib", name = "tools::trustline::tests::protection_bounds::trustline_protected_fee_gate_is_mandatory_at_selected_stage" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::trustline::tests::protection_bounds::trustline_standard_fee_precedes_source_and_policy" },
 ]
 
 [[cell]]
-claim = "sizing.trustline_fee_stage"
+claim = "sizing.trustline_standard_fee_precedes_source"
 rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.toolset_pay_commit"]
-not_applicable = "These rows rebuild payment, create-account, or claim operations; only trustline has the Early/Late fee-stage selector."
+not_applicable = "These commits check the source and the policy before the fee of a presented envelope. The fee cap still refuses before the nonce is spent and the signing key loads."
 
 # Endpoint evidence preserves all prepare and feature-off applicability below.
 # Protected-testnet public writes stop at admission; helper tests assert the
@@ -2927,7 +2926,7 @@ tests = [
 [[claim]]
 id = "sizing.protected_classic_fee_caps"
 family = "sizing"
-statement = "protected profiles require a stored classic fee cap for unsigned preparation and a signed classic fee cap for signed writes, commits, and wide SEP-43 fees in both builds; protected-testnet runtime writes remain latched"
+statement = "protected profiles require a stored classic fee cap for a build-only command and a signed classic fee cap for MCP preparations, signed writes, commits, and wide SEP-43 fees in both builds; protected-testnet runtime writes remain latched"
 applies = ["prepare", "commit", "verb"]
 builds = "both"
 
@@ -2937,19 +2936,33 @@ rows = ["mcp.pay", "mcp.create_account", "mcp.claim", "mcp.trustline", "mcp.tool
 tests = [
   { package = "stellar-agent-core", target = "lib", name = "error::tests::fee_cap_texts_name_the_fee_source", builds = "both" },
   { package = "stellar-agent-network", target = "lib", name = "fees::tests::protected_classic_cap_matrix", builds = "both" },
-  { package = "stellar-agent-mcp", target = "lib", name = "tools::sep43_effects::tests::unsigned_preparation_keeps_stored_cap_check", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "fees::tests::protected_signed_cap_fallback_contract", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "server::tests::selected_enabled_profiles_preserve_read_only_startup", builds = "both" },
 ]
 
 [[cell]]
 claim = "sizing.protected_classic_fee_caps"
-rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit", "mcp.toolset_pay_commit"]
+rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit"]
 tests = [
   { package = "stellar-agent-core", target = "lib", name = "error::tests::fee_cap_texts_name_the_fee_source", builds = "both" },
   { package = "stellar-agent-network", target = "lib", name = "fees::tests::protected_classic_cap_matrix", builds = "both" },
   { package = "stellar-agent-network", target = "lib", name = "fees::tests::protected_signed_cap_fallback_contract", builds = "both" },
   { package = "stellar-agent-network", target = "test:network", name = "policy_engine::signed_fee_cap_precedence", builds = "both" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::sep43_effects::tests::sep43_wide_fee_requires_cap", builds = "both" },
-  { package = "stellar-agent-mcp", target = "lib", name = "tools::sep43_effects::tests::unsigned_preparation_keeps_stored_cap_check", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "server::tests::selected_enabled_profiles_preserve_read_only_startup", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::tests::mainnet::mainnet_classic_commits_refuse_signed_fee_and_rebuild_changes", builds = "feature-on" },
+]
+
+[[cell]]
+claim = "sizing.protected_classic_fee_caps"
+rows = ["mcp.toolset_pay_commit"]
+tests = [
+  { package = "stellar-agent-core", target = "lib", name = "error::tests::fee_cap_texts_name_the_fee_source", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "fees::tests::protected_classic_cap_matrix", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "fees::tests::protected_signed_cap_fallback_contract", builds = "both" },
+  { package = "stellar-agent-network", target = "test:network", name = "policy_engine::signed_fee_cap_precedence", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::sep43_effects::tests::sep43_wide_fee_requires_cap", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "server::tests::selected_enabled_profiles_preserve_read_only_startup", builds = "both" },
 ]
 
 [[cell]]

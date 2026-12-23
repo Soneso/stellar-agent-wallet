@@ -376,28 +376,6 @@ fn sign_failure_stage(
     }
 }
 
-impl crate::server::WalletServer {
-    /// Refuse a missing enrollment before spending the protocol nonce.
-    /// Submission rechecks after the replay wait and late endpoint probe
-    /// so a revocation during either wait still blocks signing.
-    pub(super) fn nonce_execution<'a>(
-        &self,
-        guard: Option<&crate::server::ClassicWriteGuard<'a>>,
-    ) -> Result<Option<crate::server::MainnetWriteGuard<'a>>, CallToolResult> {
-        guard
-            .map(|guard| {
-                self.mainnet_enrolled_signer(guard)
-                    .map_err(|error| submission_error_result(&error, ""))?;
-                guard.execution()
-            })
-            .transpose()
-    }
-}
-
-/// The `consume` type of a caller that has no nonce to spend at the signature.
-pub(super) type NoConsume =
-    fn(Option<&ToolsetRestriction>) -> std::future::Ready<Result<(), CallToolResult>>;
-
 /// Signs and submits the approved bytes under the same client and consumer.
 ///
 /// Under a guard with an operation record, the record's next attempt is
@@ -416,7 +394,7 @@ pub(super) type NoConsume =
 /// runs after every check here that needs no signature and before the
 /// authorization or the signature, so an earlier refusal leaves the nonce
 /// usable. The enrollment is then read again, since the replay store can wait.
-/// A caller without a nonce to spend here passes [`NoConsume`] and has one read.
+/// A caller without a nonce to spend here passes `None` and has one read.
 /// The mint repeats the authority, policy and ledger checks later.
 #[allow(
     clippy::too_many_arguments,
@@ -2021,40 +1999,45 @@ mod tests {
         let writer = Arc::clone(readiness.writer());
         let (capture, _capture) =
             stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent"));
-        let submitted = sign_and_submit_classic(
-            &server,
-            Some(&guard),
-            Some(&MainnetAuthority::from_decision(&decision, None).unwrap()),
-            Some(readiness),
-            MainnetConsumer::McpPay,
-            &context.primary_client().unwrap(),
-            envelope.envelope_xdr(),
-            envelope.source(),
-            CommitRecord {
-                profile,
-                profile_name: NAME.to_owned(),
-                tool: "stellar_pay_commit",
-                policy_decision: stellar_agent_core::audit_log::PolicyDecision::Allow,
-                chain_id: Caip2::Testnet.caip2_str().to_owned(),
-                legs: Vec::new(),
-                engine: server.policy_engine.as_ref(),
-                registry: &server.tool_registry,
-                value_class: ValueClass::ReadOnly,
-                audit: writer,
-                nonce_id: None,
-                approval_nonce: None,
-                approval_dir: None,
-                now_ms,
-                provenance: Some(decision.provenance()),
-            },
-            None,
-            None,
-            Some(&operation),
-            None,
-            None::<NoConsume>,
-        )
-        .await
-        .unwrap_or_else(|refusal| panic!("{refusal:?} {:?}", capture.seen()));
+        let submitted =
+            sign_and_submit_classic(
+                &server,
+                Some(&guard),
+                Some(&MainnetAuthority::from_decision(&decision, None).unwrap()),
+                Some(readiness),
+                MainnetConsumer::McpPay,
+                &context.primary_client().unwrap(),
+                envelope.envelope_xdr(),
+                envelope.source(),
+                CommitRecord {
+                    profile,
+                    profile_name: NAME.to_owned(),
+                    tool: "stellar_pay_commit",
+                    policy_decision: stellar_agent_core::audit_log::PolicyDecision::Allow,
+                    chain_id: Caip2::Testnet.caip2_str().to_owned(),
+                    legs: Vec::new(),
+                    engine: server.policy_engine.as_ref(),
+                    registry: &server.tool_registry,
+                    value_class: ValueClass::ReadOnly,
+                    audit: writer,
+                    nonce_id: None,
+                    approval_nonce: None,
+                    approval_dir: None,
+                    now_ms,
+                    provenance: Some(decision.provenance()),
+                },
+                None,
+                None,
+                Some(&operation),
+                None,
+                None::<
+                    fn(
+                        Option<&ToolsetRestriction>,
+                    ) -> std::future::Ready<Result<(), CallToolResult>>,
+                >,
+            )
+            .await
+            .unwrap_or_else(|refusal| panic!("{refusal:?} {:?}", capture.seen()));
         assert_eq!(submitted.tx_hash, envelope.tx_hash_hex());
         assert_pre_exposure_ledger(&server);
         assert_eq!(

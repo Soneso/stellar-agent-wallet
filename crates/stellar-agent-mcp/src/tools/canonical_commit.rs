@@ -1,6 +1,5 @@
-//! The commit of a canonical account creation, trustline or claim, and the
-//! lookup of every canonical classic operation. A payment commits through the
-//! payment workflow of `stellar-agent-network`.
+//! The lookup of a canonical classic operation and the check of a toolset
+//! candidate. The payment workflow of `stellar-agent-network` commits them.
 //!
 //! A canonical preparation stores the lasting intent under its business id.
 //! The commit looks the id up, rebuilds the envelope from the stored intent
@@ -12,16 +11,12 @@
 //! bounded by the record's execution end. A commit needs no process nonce and
 //! can continue after a restart.
 
-use rmcp::model::{CallToolResult, Content};
-use serde_json::json;
+use rmcp::model::CallToolResult;
 use stellar_agent_core::approval::ClassicIntent;
-use stellar_agent_network::cross_check::{AccountObservation, ClassicInputs};
-use stellar_agent_network::fees::ClassicFeeChoice;
-use stellar_agent_network::mainnet::MainnetConsumer;
-use stellar_agent_network::policy_state::{BusinessId, FloorSource, OperationHandle};
+use stellar_agent_network::policy_state::{BusinessId, OperationHandle};
 
 use crate::server::{ClassicWriteGuard, WalletServer};
-use crate::tools::common::{DispatchOutcome, SuppliedProof, ledger_err_result};
+use crate::tools::common::ledger_err_result;
 
 /// A canonical operation a commit continues, with its validated stored intent.
 #[derive(Debug)]
@@ -32,35 +27,6 @@ pub(super) struct CanonicalTarget {
     pub(super) handle: OperationHandle,
     /// The stored intent the envelope is rebuilt from.
     pub(super) intent: ClassicIntent,
-}
-
-/// The facts of one tool's canonical commit.
-pub(super) struct CanonicalCommit<'a> {
-    /// The mainnet consumer the signing runs under.
-    pub(super) consumer: MainnetConsumer,
-    /// The preparation tool, whose decision the commit's stricter one joins.
-    pub(super) prepare_tool: &'static str,
-    /// The commit tool.
-    pub(super) commit_tool: &'static str,
-    /// The call's chain id.
-    pub(super) chain_id: &'a str,
-    /// The call's approval proof.
-    pub(super) proof: SuppliedProof,
-    /// The oracle observations of the operation; the rebuild replaces the
-    /// source observation with its own read.
-    pub(super) witness_inputs: ClassicInputs,
-}
-
-/// The source observation a commit hands to the rebuild, which replaces it
-/// with the account it reads.
-pub(super) fn placeholder_source(intent: &ClassicIntent) -> AccountObservation {
-    AccountObservation {
-        account_id: intent.base().source().to_owned(),
-        sequence: 0,
-        native_balance: 0,
-        subentry_count: 0,
-        flags: None,
-    }
 }
 
 /// Checks the clipped toolset candidate before any lease or nonce use.
@@ -147,320 +113,6 @@ impl WalletServer {
         }
         Ok((client, target, deadline))
     }
-
-    /// Commits `target` under `guard` through `client`, the endpoint the
-    /// call probed.
-    ///
-    /// The envelope is rebuilt from the stored intent. The fee per operation
-    /// is the one of the prepared envelope the record stores; a fee above the
-    /// current caps refuses as on the envelope route, and the refusals of the
-    /// fee check and of the rebuild name the envelope as the fee's source. The
-    /// policy gate evaluates the rebuilt envelope's arguments with the source
-    /// read before the rebuild, which requests a trustline intent's trustline
-    /// as the envelope route does. A matched balance floor on the commit or
-    /// preparation rule supplies one observed source view to those
-    /// evaluations; the stricter of the two decisions governs. A
-    /// proof must be the consent to the stored intent. The signed deadline is
-    /// the earlier of 120 seconds after the rebuild and the last whole second
-    /// strictly before the authority's end, which for a successor is also
-    /// bounded by the record's execution end. The authorization is minted
-    /// inside the attempt's begin.
-    ///
-    /// # Errors
-    ///
-    /// The call's whole answer as a tool result: the rebuild's endpoint, fee
-    /// and oracle refusals, the policy and authority refusals, and the
-    /// submission's refusals. After the preceding source and fee
-    /// checks pass, a rebuilt field differing from stored intent renders
-    /// `simulation.divergence`.
-    pub(super) async fn canonical_commit(
-        &self,
-        guard: &ClassicWriteGuard<'_>,
-        client: &stellar_agent_network::StellarRpcClient,
-        target: &CanonicalTarget,
-        readiness_deadline: tokio::time::Instant,
-        commit: CanonicalCommit<'_>,
-    ) -> Result<CallToolResult, rmcp::ErrorData> {
-        use crate::server::WriteContext;
-        match guard.context() {
-            WriteContext::Mainnet(context) => {
-                self.canonical_commit_on(guard, context, client, target, readiness_deadline, commit)
-                    .await
-            }
-            WriteContext::Testnet(context) => {
-                self.canonical_commit_on(guard, context, client, target, readiness_deadline, commit)
-                    .await
-            }
-        }
-    }
-
-    async fn canonical_commit_on<C: stellar_agent_network::CheckedChain>(
-        &self,
-        guard: &ClassicWriteGuard<'_>,
-        context: &stellar_agent_network::CheckedWriteContext<C>,
-        client: &stellar_agent_network::StellarRpcClient,
-        target: &CanonicalTarget,
-        readiness_deadline: tokio::time::Instant,
-        commit: CanonicalCommit<'_>,
-    ) -> Result<CallToolResult, rmcp::ErrorData> {
-        let profile = self.security_profile();
-        let intent = &target.intent;
-        // The rebuild pays the fee per operation of the prepared envelope the
-        // record stores, which the current caps still bound as on the
-        // envelope route.
-        let prepared_fee = match stellar_agent_network::operation_entry::envelope_facts(
-            target.handle.envelope_xdr().unwrap_or_default(),
-        ) {
-            Ok(facts) => facts.fee_per_op_stroops,
-            Err(error) => return Ok(ledger_err_result(&error)),
-        };
-        if let Err(error) =
-            self.check_write_fee(prepared_fee, stellar_agent_core::error::FeeSource::Envelope)
-        {
-            return Ok(ledger_err_result(&error));
-        }
-        let fee_cap = match stellar_agent_network::operation_entry::fee_bound(
-            profile.classic_max_fee_per_op_stroops,
-            self.signed_classic_fee_cap(),
-            ClassicFeeChoice::ProfileDefault,
-        ) {
-            Ok(cap) => cap,
-            Err(error) => return Ok(ledger_err_result(&error)),
-        };
-        // A trustline intent requests its trustline in every source read, so
-        // the gate counts no reserve for one the account already holds.
-        let requested = match intent.payload() {
-            stellar_agent_core::approval::IntentPayload::Trustline { issuer, code, .. } => {
-                stellar_agent_network::Asset::trustline_request(code, issuer)
-            }
-            _ => Vec::new(),
-        };
-        // The rebuild reads the source once the endpoint shows the sequence
-        // this process last confirmed for it, as the envelope route reads it.
-        // Policy uses this read unless a matched floor supplies another observed view.
-        let report =
-            match stellar_agent_network::operational::operational_check(client, readiness_deadline)
-                .await
-            {
-                Ok(report) => report,
-                Err(error) => return Ok(crate::tools::common::endpoint_refusal_result(&error)),
-            };
-        let source_view = match crate::sequence_floor::fetch_account_with_sequence_catchup_within(
-            &self.sequence_floor,
-            client,
-            intent.base().source(),
-            &requested,
-            readiness_deadline,
-        )
-        .await
-        {
-            Ok(view) => view,
-            Err(error) => return Ok(crate::tools::common::endpoint_refusal_result(&error)),
-        };
-        let thresholds = self.mainnet_thresholds(context.profile());
-        let rebuild_request = stellar_agent_network::operation_entry::CanonicalRebuildRequest {
-            policy: guard.policy,
-            client,
-            deadline: readiness_deadline,
-            intent: target.handle.intent(),
-            fee_choice: ClassicFeeChoice::ProfileDefault,
-            default_fee_per_op_stroops: prepared_fee,
-            default_fee_source: stellar_agent_core::error::FeeSource::Envelope,
-            fee_cap_stroops: fee_cap,
-            witness_inputs: commit.witness_inputs.clone(),
-            thresholds: &thresholds,
-            tool: commit.commit_tool,
-            authority_end_ms: u64::MAX,
-        };
-        let rebuilt = match stellar_agent_network::operation_entry::build_canonical_provisional(
-            context,
-            &rebuild_request,
-            source_view.clone(),
-            report,
-        )
-        .await
-        {
-            Ok(rebuilt) => rebuilt,
-            Err(error) => return Ok(crate::tools::common::endpoint_refusal_result(&error)),
-        };
-        let envelope = rebuilt.unsigned_envelope_b64();
-        // The builder's output decodes; the gate reads its arguments.
-        let mut args = stellar_agent_core::envelope_decode::decode_authoritative_args(
-            envelope,
-            commit.commit_tool,
-        )
-        .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
-        args["chain_id"] = serde_json::Value::String(commit.chain_id.to_owned());
-        let floor = match self
-            .classic_floor_source_requesting(
-                client,
-                &rebuilt.account().account_id,
-                &requested,
-                &[commit.commit_tool, commit.prepare_tool],
-            )
-            .await
-        {
-            Ok(floor) => floor,
-            Err(error) => return error.into_result(),
-        };
-        let adapter = crate::policy_adapter::AccountViewAdapter::new(&source_view);
-        let view = FloorSource::view_or(floor.as_ref(), &adapter);
-        let outcome = match self
-            .dispatch_gate_with_views(commit.commit_tool, &args, commit.chain_id, Some(view), None)
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(error) => return error.into_result(),
-        };
-        let outcome = match self
-            .commit_governing_outcome(
-                outcome,
-                commit.prepare_tool,
-                &args,
-                commit.chain_id,
-                Some(view),
-                None,
-            )
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(error) => return error.into_result(),
-        };
-        let mut witness = None;
-        let expected = stellar_agent_core::approval::witness::ApprovalExpectation {
-            kind: intent.approved_kind(),
-            subject: *intent.digest().as_bytes(),
-        };
-        let authority = match crate::tools::common::mainnet_authority(
-            self,
-            &outcome,
-            expected,
-            Some(intent),
-            &commit.proof,
-            Some(target.handle.id()),
-            commit.commit_tool,
-            &mut witness,
-        )
-        .await
-        {
-            Ok(authority) => authority,
-            Err(refusal) => {
-                return Ok(crate::tools::common::authority_refusal_result(
-                    self, refusal,
-                ));
-            }
-        };
-        // The signed deadline is the earlier of 120 seconds after the rebuild
-        // and the last whole second strictly before the authority's end: an
-        // approval's execution end, or a policy decision's governing end. The
-        // authority holds strictly before its end, and a ledger closing at
-        // the deadline can include the transaction. A later deadline is
-        // re-encoded under that end before the one witness.
-        // A successor also stays inside the record's execution window, which
-        // the first attempt's authority set.
-        let authority_end_ms = match &authority {
-            stellar_agent_network::mainnet::authority::MainnetAuthority::Approval(approval) => {
-                approval.expires_at_ms()
-            }
-            stellar_agent_network::mainnet::authority::MainnetAuthority::Policy(policy) => {
-                policy.governing_until_ms()
-            }
-        }
-        .min(target.handle.execution_expires_at_ms().unwrap_or(u64::MAX));
-        let rebuilt = match stellar_agent_network::operation_entry::finalize_canonical(
-            context,
-            &rebuild_request,
-            rebuilt,
-            authority_end_ms,
-        )
-        .await
-        {
-            Ok(rebuilt) => rebuilt,
-            Err(error) => return Ok(crate::tools::common::endpoint_refusal_result(&error)),
-        };
-        let envelope = rebuilt.unsigned_envelope_b64.as_str();
-        let effects = match &outcome {
-            DispatchOutcome::Allow(allowed) => allowed.value_effects.clone(),
-            DispatchOutcome::RequireApproval(approval) => approval.value_effects.clone(),
-        };
-        let legs = effects
-            .as_ref()
-            .map_or(&[][..], |effects| effects.legs())
-            .iter()
-            .map(Into::into)
-            .collect();
-        let (audit_writer, readiness) = match self.write_audit() {
-            Ok(write) => write,
-            Err(error) => return Ok(ledger_err_result(&error)),
-        };
-        let now_ms = match stellar_agent_core::timefmt::now_unix_ms() {
-            Ok(now) => now,
-            Err(error) => {
-                return Ok(ledger_err_result(
-                    &stellar_agent_core::error::WalletError::WalletState(
-                        stellar_agent_core::error::WalletStateError::clock_error(&error),
-                    ),
-                ));
-            }
-        };
-        let execution = match guard.execution() {
-            Ok(guard) => guard,
-            Err(result) => return Ok(result),
-        };
-        let floor_hook = crate::sequence_floor::hook(&self.sequence_floor);
-        let submitted = crate::tools::submission_record::sign_and_submit_classic(
-            self,
-            Some(&execution),
-            Some(&authority),
-            readiness,
-            commit.consumer,
-            client,
-            envelope,
-            intent.base().source(),
-            crate::tools::submission_record::CommitRecord {
-                policy_decision: outcome.audit_decision(),
-                profile,
-                profile_name: self.profile_name_for_approval(),
-                tool: commit.commit_tool,
-                chain_id: commit.chain_id.to_owned(),
-                legs,
-                engine: self.policy_engine.as_ref(),
-                registry: &self.tool_registry,
-                value_class: effects.map_or(
-                    stellar_agent_core::policy::v1::ValueClass::ReadOnly,
-                    stellar_agent_core::policy::v1::ValueClass::Value,
-                ),
-                audit: std::sync::Arc::clone(&audit_writer),
-                nonce_id: None,
-                approval_nonce: commit.proof.nonce.clone(),
-                approval_dir: self.resolve_approval_dir().ok(),
-                now_ms,
-                provenance: outcome
-                    .mainnet_decision()
-                    .map(stellar_agent_core::mainnet::decision::MainnetDecision::provenance),
-            },
-            rebuilt.cross_check.witness(),
-            Some(&floor_hook),
-            Some(&target.handle),
-            None,
-            None::<crate::tools::submission_record::NoConsume>,
-        )
-        .await;
-        let result = match submitted {
-            Ok(result) => result,
-            Err(result) => return Ok(result),
-        };
-        let mut view = json!({
-            "tx_hash": result.tx_hash,
-            "ledger": result.ledger,
-            "cross_check": rebuilt.cross_check.view(),
-        });
-        crate::tools::business_entry::echo_business_id(&mut view, Some(&target.business_id));
-        let json = stellar_agent_core::envelope::Envelope::ok(view)
-            .to_json_pretty()
-            .unwrap_or_else(|_| String::from("{}"));
-        Ok(CallToolResult::success(vec![Content::text(json)]))
-    }
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
@@ -481,6 +133,7 @@ pub(super) mod candidate_hook {
 mod tests {
     #![allow(clippy::unwrap_used, reason = "test fixtures and assertions")]
     use super::*;
+    use stellar_agent_network::fees::ClassicFeeChoice;
     const NOW: u64 = 1_000_999;
 
     fn candidate(max_time: u64) -> (ClassicIntent, String) {

@@ -252,15 +252,11 @@ the full transaction hash the message redacts. No other code carries `details`.
 See "Unresolved submissions" below.
 
 The four classic MCP commits obtain a witness after their policy and fee checks
-and before the audit pre-flight. The nonce follows, in one of these orders:
-
-- A payment finds its submission record and checks the signer, then consumes the
-  nonce, reads the enrollment again and signs. On a protected profile the endpoint's
-  readiness, the enrollment, the receipts and the spending window come before the
-  nonce, and the key loads at the signature. On standard testnet the key loads
-  before the nonce.
-- The other three commits check the enrollment on a protected profile, consume the
-  nonce, then find the record and load the signer.
+and before the audit pre-flight. They then find the submission record, check the
+signer, consume the nonce, read the enrollment again and sign. On a protected
+profile the endpoint's readiness, the enrollment, the receipts and the spending
+window come before the nonce, and the key loads at the signature. On standard
+testnet the key loads before the nonce.
 
 Canonical direct and toolset commits obtain one witness over the final rebuilt
 envelope after policy, fee and deadline selection, before the audit pre-flight. A toolset continuation authenticates its original
@@ -273,9 +269,9 @@ Disagreements refuse `simulation.divergence`. Credential failures keep
 read (`auth.keyring_*`). A refusal before nonce consumption leaves the nonce
 usable. A later refusal, such as one of the resolver or of the second enrollment
 read, leaves it spent.
-The nonce expiry is checked against a clock read after the audit pre-flight. A
-payment reads that clock after the signer check, before it waits for the replay
-window. A nonce that expires while the oracle answers refuses `nonce.expired`.
+The nonce expiry is checked against a clock read after the audit pre-flight and the
+signer check, before the wait for the replay window. A nonce that expires while the
+oracle answers refuses `nonce.expired`.
 
 ### Cross-check status and reason
 
@@ -289,7 +285,8 @@ comparison supplies an oracle witness.
 
 `stellar_trustline_commit` reads the issuer again and verifies the stored
 clawback opt-in for that trustline. An absent issuer refuses `trustline.gate_refused`.
-Other issuer read errors keep their own codes and scrubbed messages.
+Both tools read the issuer under the same deadline as the holder. A timeout
+returns `network.endpoint_not_ready`. Other issuer read errors keep their own codes and scrubbed messages.
 Clawback without a current, verified opt-in refuses
 `trustline.clawback_opt_in_required`, including when the issuer enables clawback
 after prepare. Nothing is signed and no new approval is minted.
@@ -453,10 +450,14 @@ table needs no approval credentials to start, and serves no mainnet write; see
 Freshness compares current policy and enablement facts without advancing the pin.
 Admission and freshness recheck build and halt before verification reads.
 Settlement and current-policy queries retain their missing-evidence fallbacks.
-On mainnet, direct and toolset payments check freshness before parsing the asset and amount, including during preparation.
+On protected profiles, direct payments, toolset payments, claims and trustline changes check freshness before parsing transaction arguments, including during preparation.
 Mainnet classic commits check the chain before lookup or endpoint requests, even if the business id is missing or invalid.
 Mainnet classic commits verify signer enrollment before spending a protocol nonce.
 Empty memo text counts as absent for the destination memo check.
+A compacted canonical trustline change requires the original envelope to compare
+the holder, asset, limit and fee bound with the retained digest. A missing envelope
+or a mismatch returns `operation.business_id_conflict`. Check `stellar_transaction_status`
+before using another id.
 A compacted payment retains a digest of its terms.
 The original envelope can supply an explicit fee. A changed policy or fee cap can prevent a match even with the envelope.
 A compacted payment that cannot be matched returns `operation.business_id_conflict` and may already have paid.
@@ -556,10 +557,11 @@ The enabled-policy minimum requires the signed field. The resolver independently
 evaluates effective fees and thresholds for the bound action.
 See [fee precedence](profiles-and-keys.md#thresholds-and-fees).
 
-Trustline envelope commits select exactly one signed fee check from effective protection.
-Standard checks precede source reads; protected checks follow policy and attestation,
-before nonce parsing, rebuilding, issuer checks, and audit preflight.
-Pay and create-account check fees before rebuilding; claim checks after equality.
+Trustline envelope commits check the fee cap after policy and attestation,
+before rebuilding the envelope and checking the issuer.
+Standard profiles also check the cap before reading the source account.
+Pay, create-account and claim check the envelope fee before rebuilding.
+Claim checks the cap after policy, claimant, predicate and trustline checks.
 These library checks preserve the protected-testnet public write latch.
 
 How `RequireApproval` is satisfied depends on tool shape:
@@ -690,9 +692,9 @@ A missing id returns `validation.business_id_required` and a malformed one
 stored operation and does no new work. Its `data` holds `status: "replayed"`,
 `business_id`, `operation` (`id`, `state`, `tx_hash`, `ledger`, `error_code`)
 and `next` (`none`, `wait`, `approve` or `retry`). An eligible waiting record
-returns its stored envelope. On a retry, `stellar_pay` checks the stored fee against
-the current cap and uses that fee for policy and balance checks. A fresh bid
-still supplies the selection label and can fail during selection.
+returns its stored envelope. On a retry, the four classic preparation tools check the stored fee against
+the current cap and use that fee for policy and balance checks. A fresh bid
+still supplies the selection label of every tool but `stellar_claim` and can fail during selection.
 If the stored fee exceeds the cap, let the record's window end, then prepare
 under a new `business_id` with a fee within the cap.
 A preparation retried before its retained approval interval starts leaves the inbox unchanged.
@@ -702,7 +704,7 @@ If its linked approval is gone, it returns
 `approval.not_found` and asks to prepare again under a new `business_id`.
 Another intent under the same id returns
 `operation.business_id_conflict`, and so does a commit of an envelope the id's
-record does not bind. For older envelope records, a payment, account creation or
+record does not bind. For older envelope records, a payment, account creation, claim or
 trustline commit with changed arguments and the original envelope returns
 `simulation.divergence` instead of replaying the operation.
 For resumed canonical toolset payments, a matching live consumed preparation first refuses with `nonce.replayed`.
@@ -788,13 +790,19 @@ destination read with that read's own code.
 
 Simulate: `chain_id`, `source` (G-strkey funding account), `destination`
 (G-strkey new account, must not yet exist), `starting_balance` (decimal + unit,
-e.g. `"1 XLM"`), optional `fee`, and `business_id` on mainnet.
+at least two base reserves, `"1 XLM"`), optional `fee`, and `business_id` on mainnet.
+A smaller starting balance refuses with `validation.starting_balance_below_reserve` before any request.
 
 Commit: repeats `chain_id`, `source`, `destination`, `starting_balance`, plus the
 same binding triple (`nonce`, `expires_at_unix_ms`, `envelope_xdr`), the
 optional `approval_nonce` / `approval_attestation` pair, and `business_id` as
 `stellar_pay_commit`. A mainnet commit of an intent stored under `business_id`
-omits the binding triple.
+omits the binding triple. A `source` that differs from the presented envelope
+returns `simulation.divergence` before any request. A compacted stored intent
+replays only for a call with its envelope and terms, without a nonce; any other
+call refuses with `operation.business_id_conflict`. An operation that stores an
+envelope needs the whole triple: changed terms refuse with
+`simulation.divergence`, another envelope with `operation.business_id_conflict`. Check `stellar_transaction_status` before using a new ID.
 
 ### stellar_balances arguments
 
@@ -841,7 +849,7 @@ A v1 rule set that names tools explicitly must include `stellar_transaction_stat
 
 | Tool | Purpose | Gating |
 | --- | --- | --- |
-| `stellar_trustline` | Build the ChangeTrust envelope, run the issuer clawback-flag gate, mint a single-use nonce. | No signing; no submission. Mints the nonce the commit step consumes. An approval block includes `profile` and `chain_id`. The pending record names the trustline holder, asset, issuer, and limit. |
+| `stellar_trustline` | Check issuer consent and available XLM, build the ChangeTrust envelope and mint a single-use nonce. | No signing; no submission. Only an envelope commit consumes the nonce. An approval block includes `profile` and `chain_id`. The pending record names the trustline holder, asset, issuer, and limit. |
 | `stellar_trustline_commit` | Recheck issuer, witness, sign, submit. | Signs and submits. Two-phase verb; approval spine. |
 
 ### stellar_trustline (simulate) arguments
@@ -866,7 +874,7 @@ envelope from that intent.
 
 | Tool | Purpose | Gating |
 | --- | --- | --- |
-| `stellar_claim` | Fetch the on-chain claimable-balance entry, render a typed preview, enforce the claim guards (claimant, predicate, trustline, fee affordability), build the `ClaimClaimableBalance` envelope, mint a single-use nonce. | No signing; no submission. Mints the nonce the commit step consumes. An approval block includes `profile` and `chain_id`. |
+| `stellar_claim` | Read the balance and source, preview the claim, select the fee, check policy and eligibility, build the `ClaimClaimableBalance` envelope and mint a nonce. | Preparation never signs or submits. Only an envelope commit consumes this nonce. An approval block includes `profile` and `chain_id`. |
 | `stellar_claim_commit` | Recheck record, witness, sign, submit. | Signs and submits. Two-phase verb; approval spine. |
 
 ### stellar_claim (simulate) arguments
@@ -876,7 +884,8 @@ envelope from that intent.
 | `chain_id` | string | yes | CAIP-2; must match profile. |
 | `balance_id` | string | yes | A `B...` strkey, a canonical 72-hex id, or a bare 64-hex hash. |
 | `source_account` | string | no | G-strkey of the claiming account. Defaults to the profile's default MCP signer account when omitted. |
-| `business_id` | string | on mainnet | Names the operation; see [Business ids](#business-ids). The id names the balance and the claimant, so a retry answers with the stored claim after the balance left or its predicate expired. |
+| `fee` | string | no | Per-operation stroops, `auto` or `auto:pNN`. Defaults to the profile bid. |
+| `business_id` | string | on mainnet | Names the operation. See [Business ids](#business-ids). A matching retry can replay a retained claim after the balance leaves or its predicate expires. |
 
 Returns `{ envelope_xdr, nonce, expires_at_unix_ms, preview, operational }`,
 with `operational` as for `stellar_pay`. `preview`
@@ -887,20 +896,23 @@ verdict. When policy requires approval for `stellar_claim` or
 `stellar_claim_commit`, the response includes an `approval` block with
 `approval_nonce` and `expires_at_unix_ms`.
 
-Claim guards enforced before the nonce is minted, in order: claimant
+After preview, fee selection and policy, the wallet checks claimant
 membership (`claim.not_claimant`), predicate satisfaction
 (`claim.predicate_not_satisfied`), non-native trustline state
 (`claim.trustline_missing` / `claim.trustline_not_authorized` /
-`claim.trustline_limit`), and native-XLM fee affordability
+`claim.trustline_limit`), the fee cap (`fees.percentile_exceeds_cap`) and native-XLM fee affordability
 (`ledger.insufficient_balance`: claiming credits the account, so only the fee
 is checked, never the claimed amount). The trustline must have room for the
 claim after subtracting its balance and buying liabilities from its limit.
 
 ### stellar_claim_commit arguments
 
-Repeats the simulate arguments (`chain_id`, `balance_id`, `source_account`, with the
-same values as simulate) plus the binding triple and the optional approval
-pair:
+Repeat `chain_id`. For a stored intent, repeat `balance_id` and the claiming
+account (which defaults to the profile signer). The balance ID remains required
+when the call also presents the triple. A compacted canonical claim refuses with
+`operation.business_id_conflict`. Check `stellar_transaction_status` before using a new ID.
+For an envelope commit, `balance_id` and `source_account` are optional.
+A different balance or account returns `simulation.divergence`.
 
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |

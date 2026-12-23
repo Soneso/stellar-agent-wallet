@@ -685,19 +685,6 @@ pub(super) fn validate_plain_account(
 
 pub(crate) use stellar_agent_network::CLASSIC_SINGLE_OPERATION_COUNT;
 
-/// Computes the total classic transaction fee from per-operation fee semantics.
-///
-/// Stellar builders accept a per-operation base fee; the XDR `Transaction.fee`
-/// field and MCP wire summaries represent the total transaction fee.
-pub(super) fn total_classic_fee_stroops(
-    per_op_stroops: u32,
-    operation_count: u32,
-) -> Result<u32, ErrorData> {
-    per_op_stroops
-        .checked_mul(operation_count)
-        .ok_or_else(|| ErrorData::internal_error("internal_error: classic fee overflow", None))
-}
-
 /// Extracts the per-operation fee from authoritative single-operation classic
 /// commit arguments produced by `decode_authoritative_args`.
 ///
@@ -889,53 +876,6 @@ impl<'a> ClassicCommit<'a> {
             ));
         }
         Ok(rebuilt)
-    }
-}
-
-/// Shared builder and assembly helper for unsigned classic preparation envelopes.
-/// Fresh bounds follow the security profile while stored envelopes keep their bytes.
-/// The server context supplies the network passphrase for the unsigned envelope.
-pub(super) struct ClassicPreparationBuilder<'a> {
-    pub server: &'a WalletServer,
-    pub source: &'a str,
-    pub sequence: i64,
-    pub fee: u32,
-}
-
-impl ClassicPreparationBuilder<'_> {
-    /// Builds a [`stellar_agent_network::ClassicOpBuilder`] with the caller's
-    /// operation and the profile's protection deadline.
-    pub fn builder(
-        &self,
-        add_op: impl FnOnce(&mut stellar_agent_network::ClassicOpBuilder) -> Result<(), ErrorData>,
-    ) -> Result<stellar_agent_network::ClassicOpBuilder, ErrorData> {
-        let mut builder = stellar_agent_network::ClassicOpBuilder::new(
-            self.source,
-            self.sequence,
-            self.server.context.network_passphrase(),
-            self.fee,
-        );
-        add_op(&mut builder)?;
-        builder
-            .with_protection_deadline(self.server.security_profile().protection_requirements())
-            .map_err(|err| {
-                ErrorData::internal_error(format!("envelope_build_error: {err}"), None)
-            })?;
-        Ok(builder)
-    }
-
-    /// Returns `stored` unchanged, or builds a fresh envelope with `add_op`.
-    pub fn assemble(
-        &self,
-        stored: Option<&str>,
-        add_op: impl FnOnce(&mut stellar_agent_network::ClassicOpBuilder) -> Result<(), ErrorData>,
-    ) -> Result<String, ErrorData> {
-        match stored {
-            Some(stored) => Ok(stored.to_owned()),
-            None => self.builder(add_op)?.build().map_err(|err| {
-                ErrorData::internal_error(format!("envelope_build_error: {err}"), None)
-            }),
-        }
     }
 }
 
@@ -3357,30 +3297,15 @@ impl WalletServer {
     /// The observed source facts of the classic evaluations of `tools`:
     /// `Some` when the server evaluates under a verified policy whose
     /// first rule matching one of the supplied tools carries a balance
-    /// floor. One preparation or commit passes the same facts to each of its
-    /// evaluations.
+    /// floor. The account read also requests the trustlines of
+    /// `trustline_assets`. One preparation or commit passes the same facts to
+    /// each of its evaluations.
     ///
     /// # Errors
     ///
     /// The readiness, account read, and native exposure refusals of
     /// [`stellar_agent_network::policy_state::FloorSource::read`], as business
     /// results.
-    pub(super) async fn classic_floor_source(
-        &self,
-        client: &stellar_agent_network::StellarRpcClient,
-        source: &str,
-        tools: &[&'static str],
-    ) -> Result<Option<stellar_agent_network::policy_state::FloorSource>, ToolError> {
-        self.classic_floor_source_requesting(client, source, &[], tools)
-            .await
-    }
-
-    /// [`Self::classic_floor_source`] whose account read also requests the
-    /// trustlines of `trustline_assets`.
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`Self::classic_floor_source`].
     pub(super) async fn classic_floor_source_requesting(
         &self,
         client: &stellar_agent_network::StellarRpcClient,
@@ -3416,39 +3341,6 @@ impl WalletServer {
                     .unwrap_or_else(|| ledger_err_result(&wallet_error)),
             )
         })
-    }
-
-    pub(super) async fn classic_commit_floor_source(
-        &self,
-        client: &stellar_agent_network::StellarRpcClient,
-        source: &str,
-        commit_tool: &'static str,
-        prepare_tool: &'static str,
-    ) -> Result<Option<stellar_agent_network::policy_state::FloorSource>, ToolError> {
-        self.classic_commit_floor_source_requesting(client, source, &[], commit_tool, prepare_tool)
-            .await
-    }
-
-    pub(super) async fn classic_commit_floor_source_requesting(
-        &self,
-        client: &stellar_agent_network::StellarRpcClient,
-        source: &str,
-        trustline_assets: &[stellar_agent_network::Asset],
-        commit_tool: &'static str,
-        prepare_tool: &'static str,
-    ) -> Result<Option<stellar_agent_network::policy_state::FloorSource>, ToolError> {
-        if self.protected() {
-            self.classic_floor_source_requesting(
-                client,
-                source,
-                trustline_assets,
-                &[commit_tool, prepare_tool],
-            )
-            .await
-        } else {
-            self.classic_floor_source_requesting(client, source, trustline_assets, &[commit_tool])
-                .await
-        }
     }
 
     /// Evaluates the paired commit before an admitted preparation persists approval.
@@ -5126,40 +5018,6 @@ fn live_rejection(server: &WalletServer, nonce: &str) -> Option<rmcp::model::Cal
 }
 
 impl WalletServer {
-    /// Selects and caps the fee shared by policy evaluation and the envelope.
-    pub(super) async fn resolve_classic_policy_fee(
-        &self,
-        client: &stellar_agent_network::StellarRpcClient,
-        raw: Option<&str>,
-    ) -> Result<stellar_agent_network::fees::ClassicFeeSelection, ToolError> {
-        use stellar_agent_network::payment::{PreparationError, resolve_preparation_fee};
-        let choice =
-            stellar_agent_network::parse_classic_fee_choice(raw).map_err(PreparationError::Fee)?;
-        resolve_preparation_fee(
-            client,
-            self.security_profile(),
-            self.signed_classic_fee_cap(),
-            choice,
-            "fee",
-            None,
-        )
-        .await
-        .map_err(Into::into)
-    }
-
-    pub(super) fn check_write_fee(
-        &self,
-        fee: u32,
-        source: stellar_agent_core::error::FeeSource,
-    ) -> Result<(), stellar_agent_core::WalletError> {
-        stellar_agent_network::fees::check_classic_fee_cap_signed(
-            fee,
-            source,
-            self.security_profile(),
-            self.signed_classic_fee_cap(),
-        )
-    }
-
     /// The classic per-operation fee cap of the verified policy's protection metadata.
     pub(super) fn signed_classic_fee_cap(&self) -> Option<u32> {
         self.verified_policy
@@ -6846,49 +6704,27 @@ pub(crate) mod tests {
                 ("stellar_create_account", "stellar_create_account_commit"),
                 ("stellar_trustline", "stellar_trustline_commit"),
             ] {
-                for tool_name in [prepare, commit] {
-                    let result = if tool_name == commit {
-                        server
-                            .classic_commit_floor_source_requesting(
-                                &f.client,
-                                SOURCE,
-                                &f.assets(),
-                                commit,
-                                prepare,
-                            )
-                            .await
-                    } else {
-                        server
-                            .classic_floor_source_requesting(
-                                &f.client,
-                                SOURCE,
-                                &f.assets(),
-                                &[prepare, commit],
-                            )
-                            .await
-                    };
+                for tools in [&[prepare, commit][..], &[commit]] {
+                    let result = server
+                        .classic_floor_source_requesting(&f.client, SOURCE, &f.assets(), tools)
+                        .await;
                     if case == "covered" {
                         f.assert_floor_boundaries(&result.unwrap().unwrap());
                     } else {
                         let Err(ToolError::Business(error)) = result else {
-                            panic!(
-                                "a failed floor read must stop the delegate: {case} {tool_name}"
-                            );
+                            panic!("a failed floor read must stop the delegate: {case} {tools:?}");
                         };
                         let wire: serde_json::Value =
                             serde_json::from_str(&error.content[0].as_text().unwrap().text)
                                 .unwrap();
-                        assert_eq!(
-                            wire["error"]["code"], expected,
-                            "{case} {tool_name}: {wire}"
-                        );
+                        assert_eq!(wire["error"]["code"], expected, "{case} {tools:?}: {wire}");
                         if case == "missing-coverage" {
-                            assert!(f.window_exists(), "{tool_name}");
+                            assert!(f.window_exists(), "{tools:?}");
                             assert_eq!(
                                 wire["error"]["message"],
                                 "policy denied this operation: \"AccountUnread\"; \
                                  the operation can be repeated after 300 seconds",
-                                "{tool_name}"
+                                "{tools:?}"
                             );
                         }
                     }
@@ -6940,7 +6776,7 @@ pub(crate) mod tests {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub(crate) enum FloorCase {
             /// The endpoint reports unhealthy once the handler's account read has
-            /// run, failing `classic_floor_source` / `classic_commit_floor_source`
+            /// run, failing `classic_floor_source_requesting`
             /// with `network.endpoint_not_ready`.
             ReadUnhealthy,
             /// The endpoint stays healthy and covered, and the source balance
@@ -15319,7 +15155,10 @@ pub(crate) mod tests {
             }
 
             /// The run's envelope changed by `change`.
-            fn crafted_xdr(&self, change: impl FnOnce(&mut stellar_xdr::Transaction)) -> String {
+            pub(in crate::tools) fn crafted_xdr(
+                &self,
+                change: impl FnOnce(&mut stellar_xdr::Transaction),
+            ) -> String {
                 use stellar_xdr::{Limits, ReadXdr as _, TransactionEnvelope, WriteXdr as _};
                 let TransactionEnvelope::Tx(mut envelope) = TransactionEnvelope::from_xdr_base64(
                     self.args["envelope_xdr"].as_str().unwrap(),
@@ -17797,22 +17636,6 @@ pub(crate) mod tests {
                         );
                     }
                 }
-                if tool == Tool::Claim {
-                    // The claim commit reads its balance and source from the
-                    // approved envelope only; the arguments do not steer it.
-                    let mut chain = mismatched.clone();
-                    chain["chain_id"] = serde_json::json!("stellar:testnet");
-                    let error = run.commit_raw(chain).await.unwrap_err();
-                    assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-                    let result = run.commit_with(mismatched).await;
-                    assert_eq!(result["ok"], true, "{result}");
-                    assert_approved_bytes_sent(
-                        run.args["envelope_xdr"].as_str().unwrap(),
-                        &run.control.sent()[0],
-                        false,
-                    );
-                    continue;
-                }
                 assert_refused_before_mint(
                     &run,
                     &run.commit_with(mismatched).await,
@@ -18859,6 +18682,16 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn mainnet_classic_preparations_read_the_floor_source() {
             preparation_floor_matrix(&[Tool::Claim, Tool::CreateAccount, Tool::Trustline]).await;
+            // Policy refuses a creation the source could not afford either.
+            let (f, _control, _primary) = routed_prepare_fixture(|raw| raw).await;
+            let mut args = Tool::CreateAccount.prepare_args(&f);
+            args["starting_balance"] = "20000 XLM".into();
+            let denied = wire(&Tool::CreateAccount.prepare(&f.server, &args).await);
+            assert_eq!(
+                denied["error"]["code"], "policy.deny.per_tx_cap_exceeded",
+                "{denied}"
+            );
+            drop(f);
             // Each commit reads its own floor source: a floor on the commit
             // name at the balance less one action's debit and fee passes
             // both preparations, and the second commit counts the first
@@ -18874,10 +18707,8 @@ pub(crate) mod tests {
                     with_floor(&raw, tool.commit_name(), BALANCE - spent)
                 })
                 .await;
-                // The second preparation signs another envelope, so its
-                // commit could submit; a claim has no argument to change,
-                // and its repeat refuses as already submitted before any
-                // send, so only its code is asserted.
+                // Only the claim repeats identical terms here. Its repeat
+                // refuses as already submitted, so only its code is asserted.
                 let second = run
                     .prepare_variant(|args| match tool {
                         Tool::CreateAccount => args["starting_balance"] = "2 XLM".into(),
@@ -19391,9 +19222,21 @@ pub(crate) mod tests {
             const BALANCE: i64 = 100_000_000_000;
             for &tool in tools {
                 for name in [tool.prepare_name(), tool.commit_name()] {
-                    for (min_stroops, code) in [
-                        (BALANCE, serde_json::json!("account.floor_refused")),
-                        (1, Value::Null),
+                    // A claim checks its cap after its own rule, so it reads the floor first.
+                    let (capped, checks) = match tool {
+                        Tool::Claim if name == tool.prepare_name() => ("account.floor_refused", 2),
+                        Tool::Claim => ("fees.percentile_exceeds_cap", 2),
+                        _ => ("fees.percentile_exceeds_cap", 1),
+                    };
+                    for (min_stroops, fee, code, checks) in [
+                        (
+                            BALANCE,
+                            "100",
+                            serde_json::json!("account.floor_refused"),
+                            2,
+                        ),
+                        (1, "100", Value::Null, 2),
+                        (BALANCE, "501", serde_json::json!(capped), checks),
                     ] {
                         let primary = wiremock::MockServer::start().await;
                         let oracle = wiremock::MockServer::start().await;
@@ -19406,12 +19249,14 @@ pub(crate) mod tests {
                         let control = mount_rpc(&f, &primary).await;
                         let _oracle_control = mount_rpc(&f, &oracle).await;
                         cover_native_history(&f);
-                        let result = wire(&tool.prepare(&f.server, &tool.prepare_args(&f)).await);
-                        assert_eq!(result["error"]["code"], code, "{name}: {result}");
+                        let mut args = tool.prepare_args(&f);
+                        args["fee"] = fee.into();
+                        let result = wire(&tool.prepare(&f.server, &args).await);
+                        assert_eq!(result["error"]["code"], code, "{name} {fee}: {result}");
                         assert_eq!(
                             control.count("getHealth"),
-                            2,
-                            "{name}: one readiness check for the build and one for the floor read"
+                            checks,
+                            "{name} {fee}: one readiness check for the build and one for a floor read"
                         );
                         assert!(authorizations(&f).is_empty(), "{name}");
                         assert_eq!(control.count("sendTransaction"), 0, "{name}");
@@ -19527,9 +19372,7 @@ pub(crate) mod tests {
                         "fee_nonce",
                         "fee_approval",
                     ] {
-                        if (conflict == "fee_nonce" && tool != Tool::Trustline)
-                            || (conflict == "fee_approval" && allow)
-                        {
+                        if conflict == "fee_approval" && allow {
                             continue;
                         }
                         let mut run = if allow {
@@ -19557,10 +19400,7 @@ pub(crate) mod tests {
                         }
                         let expected = match (tool, conflict) {
                             (_, "fee_approval") => "policy.approval_required",
-                            (_, "sequence") | (Tool::Claim, "fee_sequence") => {
-                                "simulation.divergence"
-                            }
-                            (Tool::Claim, "fee_missing") => "simulation.deadline_invalid",
+                            (_, "sequence") => "simulation.divergence",
                             _ => "fees.percentile_exceeds_cap",
                         };
                         let result = run.commit().await;
@@ -19920,8 +19760,8 @@ pub(crate) mod tests {
             }
         }
 
-        /// The enrollment is read once at the signature, and once more when a
-        /// nonce was spent: before it by the other tools, after it by a payment.
+        /// A stored commit reads the enrollment once. A commit that consumes a
+        /// nonce reads it on both sides of the consumption.
         #[tokio::test]
         #[serial_test::serial(keyring)]
         #[serial_test::serial(mainnet_clock)]
@@ -19936,8 +19776,41 @@ pub(crate) mod tests {
                     observe(&run.f.on_identity_read, move || {
                         counted.fetch_add(1, Ordering::SeqCst);
                     });
+                    let accounts = || {
+                        use stellar_xdr::{LedgerKey, Limits, ReadXdr as _};
+                        run.control
+                            .ledger_keys
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter_map(|key| {
+                                match LedgerKey::from_xdr_base64(key, Limits::none()).unwrap() {
+                                    LedgerKey::Account(a) => Some(a.account_id.to_string()),
+                                    _ => None,
+                                }
+                            })
+                            .take(2)
+                            .collect::<Vec<_>>()
+                    };
+                    let issuer =
+                        stellar_agent_test_support::signed_envelope::account_id_for_seed([7; 32]);
+                    let holder = run.f.envelope.source().to_owned();
+                    if matches!(tool, Tool::Trustline) {
+                        assert_eq!(accounts(), [issuer.clone(), holder.clone()]);
+                        run.control.ledger_keys.lock().unwrap().clear();
+                    }
                     let result = run.commit().await;
                     assert_eq!(result["ok"], true, "{tool:?} {envelope}: {result}");
+                    if matches!(tool, Tool::Trustline) {
+                        assert_eq!(
+                            accounts(),
+                            if envelope {
+                                [holder, issuer]
+                            } else {
+                                [issuer, holder]
+                            }
+                        );
+                    }
                     assert_eq!(
                         reads.load(Ordering::SeqCst),
                         1 + u32::from(envelope),
@@ -23932,6 +23805,7 @@ pub(super) mod restricted_nonce_tests {
                 "stellar_claim",
                 server
                     .call_stellar_claim(crate::server::StellarClaimArgs {
+                        classic_base: None,
                         chain_id: chain_id.to_owned(),
                         balance_id: balance_id.clone(),
                         source_account: Some(source.clone()),
@@ -24021,7 +23895,7 @@ pub(super) mod restricted_nonce_tests {
                 server
                     .call_stellar_claim_commit(crate::server::StellarClaimCommitArgs {
                         chain_id: chain_id.to_owned(),
-                        balance_id: balance_id.clone(),
+                        balance_id: Some(balance_id.clone()),
                         source_account: Some(source.clone()),
                         nonce: Some("nonce".to_owned()),
                         expires_at_unix_ms: Some(u64::MAX),
@@ -24038,7 +23912,7 @@ pub(super) mod restricted_nonce_tests {
                 server
                     .call_stellar_claim_commit(crate::server::StellarClaimCommitArgs {
                         chain_id: chain_id.to_owned(),
-                        balance_id: balance_id.clone(),
+                        balance_id: Some(balance_id.clone()),
                         source_account: Some(source.clone()),
                         nonce: None,
                         expires_at_unix_ms: None,
@@ -24676,6 +24550,7 @@ pub(super) mod restricted_nonce_tests {
             serde_json::from_str(&prep_pay.content[0].as_text().unwrap().text).unwrap();
         let prep_claim = server
             .call_stellar_claim(crate::server::StellarClaimArgs {
+                classic_base: None,
                 chain_id: "stellar:testnet".to_owned(),
                 balance_id: balance_id.clone(),
                 source_account: Some(source.clone()),
@@ -24802,7 +24677,7 @@ pub(super) mod restricted_nonce_tests {
                 server
                     .call_stellar_claim_commit(crate::server::StellarClaimCommitArgs {
                         chain_id: "stellar:testnet".to_owned(),
-                        balance_id: balance_id.clone(),
+                        balance_id: Some(balance_id.clone()),
                         source_account: Some(source.clone()),
                         nonce: Some(
                             prep_claim_json["data"]["nonce"]

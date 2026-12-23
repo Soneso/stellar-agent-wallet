@@ -151,6 +151,28 @@ fn refusal(error: &WalletError) -> CallToolResult {
     crate::tools::common::ledger_err_result(error)
 }
 
+fn closed_operation(error: &WalletError, kind: OperationKind) -> CallToolResult {
+    let outcome = if kind == OperationKind::Pay {
+        " and may have paid"
+    } else {
+        ""
+    };
+    let comparison = if matches!(
+        kind,
+        OperationKind::Trustline | OperationKind::CreateAccount
+    ) {
+        "Supply the original envelope to compare its terms with the retained digest."
+    } else {
+        "Its terms can no longer be compared with this call."
+    };
+    super::common::business_error_result(
+        error.code(),
+        format!(
+            "An operation with this business_id is already closed{outcome}. {comparison} Ask stellar_transaction_status for this business_id before using a new one."
+        ),
+    )
+}
+
 fn classic_refusal(error: &WalletError, payment: bool) -> CallToolResult {
     if payment
         && matches!(
@@ -158,10 +180,7 @@ fn classic_refusal(error: &WalletError, payment: bool) -> CallToolResult {
             WalletError::Validation(ValidationError::CompactedOperationConflict)
         )
     {
-        return super::common::business_error_result(
-            error.code(),
-            "An operation with this business_id is already closed and may have paid. Its terms can no longer be compared with this call. Ask stellar_transaction_status for this business_id before using a new one.",
-        );
+        return closed_operation(error, OperationKind::Pay);
     }
     refusal(error)
 }
@@ -1382,10 +1401,7 @@ impl WalletServer {
             if matches_compacted(view.intent_digest) {
                 replay_result(view)
             } else {
-                classic_refusal(
-                    &ValidationError::CompactedOperationConflict.into(),
-                    kind == OperationKind::Pay,
-                )
+                closed_operation(&ValidationError::CompactedOperationConflict.into(), kind)
             }
         };
         if let Some(view) = tombstone {

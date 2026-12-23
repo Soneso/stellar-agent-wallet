@@ -2279,7 +2279,7 @@ With a submission recorder present, a timeout, poll failure, unexpected status, 
 
 A standalone identity check, the one a command or tool runs before its first read, runs under its own deadline. On CLI `pay`, `claim`, sponsored `accounts create`, and `trustline`, the identity check and each readiness check (including mainnet's post-consent pre-mint readiness check) get a fresh `PRE_SEND_BUDGET` (30 s) from their start. Their mainnet resolver probes also get fresh budgets (and `FloorSource::read` inside the resolver starts its own fresh 30 s deadline). A standalone command or tool probe timeout returns `network.endpoint_identity_unavailable`; a mainnet authorization resolver probe timeout returns `network.mainnet_authorization_refused`. Before authorization resolution, a readiness check or account read that exceeds its readiness deadline returns `network.endpoint_not_ready`. The mainnet authorization resolver maps failed floor readiness or account reads to `network.mainnet_authorization_refused`.
 
-Without `mainnet-write`, the four classic MCP prepares, their commits, and both x402 payment tools refuse a mainnet profile at entry, before any endpoint request. Otherwise, each classic MCP prepare shares one 30-second deadline between its probe, readiness check, and source-account reads with sequence catch-up. Payment starts it at call entry; create-account, claim, and trustline start it just before the probe. Payment's destination and memo reads, claim's balance-entry and separate trustline reads, trustline's issuer read, and every prepare's fee selection are outside that deadline. Trustline's requested source trustline shares the source-account deadline. Each classic commit runs its entry identity probe before operation lookup under a fixed 30-second budget; after operation lookup, entry operational readiness and the source-account read with sequence catch-up (including `stellar_trustline_commit`'s requested trustline) share that same 30-second entry deadline on both supplied-envelope and canonical routes, while other ancillary reads are outside it. Mainnet classic commits also enforce a fresh readiness check immediately before signing, followed by post-mint oracle observation bounded to `min(2 s, remaining_authority / 2)`. Testnet classic commits run neither, so their last readiness check is the entry check after operation lookup. Both x402 tools thread one lazily started early 30-second readiness deadline through W-payee eligibility, payer preparation, and execution entry. On mainnet, a matching `balance_floor` rule for a payee other than W runs payer preparation first, so the payment's first request is `getHealth`, not `getNetwork`. Library preparation (identity, readiness, unsigned simulation, witness, later readiness, and pre-mint headroom read) ends at the earlier of 30 seconds after its start and the deadline the tool passes, independent of `submit_timeout_seconds`; mainnet `stellar_x402_create_payment` passes the shared early deadline. On testnet and mainnet, a matched classic balance-floor rule gets its own deadline for readiness and its observed operating-account read. There is no single timer for all work before signing, and ancillary reads are not all timed.
+Without `mainnet-write`, the four classic MCP prepares, their commits, and both x402 payment tools refuse a mainnet profile at entry, before any endpoint request. Otherwise, each classic MCP prepare shares one 30-second deadline between its probe, readiness check, and source-account reads with sequence catch-up. Payment starts it at call entry; create-account, claim, and trustline start it just before the probe. Payment's destination and memo reads, claim's balance-entry and separate trustline reads, and every prepare's fee selection are outside that deadline. The issuer and requested source trustline share the source-account deadline. Each classic commit runs its entry identity probe before operation lookup under a fixed 30-second budget; after operation lookup, entry operational readiness and the source-account read with sequence catch-up (including `stellar_trustline_commit`'s issuer and requested trustline) share that same 30-second entry deadline on both supplied-envelope and canonical routes, while other ancillary reads are outside it. Mainnet classic commits also enforce a fresh readiness check immediately before signing, followed by post-mint oracle observation bounded to `min(2 s, remaining_authority / 2)`. Testnet classic commits run neither, so their last readiness check is the entry check after operation lookup. Both x402 tools thread one lazily started early 30-second readiness deadline through W-payee eligibility, payer preparation, and execution entry. On mainnet, a matching `balance_floor` rule for a payee other than W runs payer preparation first, so the payment's first request is `getHealth`, not `getNetwork`. Library preparation (identity, readiness, unsigned simulation, witness, later readiness, and pre-mint headroom read) ends at the earlier of 30 seconds after its start and the deadline the tool passes, independent of `submit_timeout_seconds`; mainnet `stellar_x402_create_payment` passes the shared early deadline. On testnet and mainnet, a matched classic balance-floor rule gets its own deadline for readiness and its observed operating-account read. There is no single timer for all work before signing, and ancillary reads are not all timed.
 
 Inside submission, identity and signer-set reads share a fresh 30-second pre-send budget. Exhaustion returns `network.pre_send_timeout` before transaction submission. On authorized submission, an earlier signed send-by deadline ends that budget first with `network.mainnet_authorization_refused`. `pool init` keeps `--timeout-seconds` for its check. On the four classic actions, `--timeout-seconds` and the profile's `submit_timeout_seconds` bound only send and confirmation; on x402, `submit_timeout_seconds` bounds signed re-simulation alongside the fixed `send_by_ms`; the CLI flag falls back to the profile setting, then 60 s.
 
@@ -3030,7 +3030,10 @@ envelope, or none, refuses with `operation.business_id_conflict`. A tombstone
 answers only when it holds an envelope slot whose digest is the identity of the
 intent the supplied envelope decodes to. That identity is computed under the
 current policy, with the envelope's fee or the cap bound as the fee bound. Any
-other tombstone refuses with that conflict. Before returning a replay, MCP rebuilds
+other tombstone refuses with that conflict. A claim checks any supplied source
+and balance ID against the decoded envelope before lookup. A mismatch returns
+`simulation.divergence`. An account creation checks its source the same way, before
+the endpoint probe. Before returning a replay, MCP rebuilds
 payments, account creations and trustlines from caller terms using the envelope's
 sequence, fee and original bounds. An expired deadline is valid for comparison.
 A difference returns `simulation.divergence`. This read takes no lock and writes
@@ -3044,11 +3047,12 @@ when the call presents all three fields. A call that omits one answers the
 fixed argument refusal for an envelope record, and for a missing, malformed
 or unknown id or an unreadable window the id's own refusal. A present value,
 empty or zero included, keeps its own refusal. A payment through a toolset selects the same record kind and requires its
-original invocation proof. On a canonical record, endpoint probing precedes
-target lookup and retained-state answers.
-A matching live preparation already consumed returns `nonce.replayed` when its canonical operation resumes, before envelope binding and queueing.
+original invocation proof. A canonical claim requires the balance ID even with
+all three fields. On a canonical record, endpoint probing precedes target lookup
+and retained-state answers.
+For toolset payments, a matching live preparation already consumed returns `nonce.replayed` when its canonical operation resumes, before envelope binding and queueing.
 An unreadable clock for a matching consumed preparation returns `wallet.clock_error` without queueing or consuming the nonce.
-Every other resumable record must bind the presented envelope, or the call refuses with
+Every other resumable toolset payment must bind the presented envelope, or the call refuses with
 `operation.business_id_conflict` and sends nothing. Consent binds stored intent,
 and one open attempt holds across both routes. After the argument checks and the endpoint
 probe, the canonical route looks the id up under the recorder. The commit's
@@ -3061,6 +3065,12 @@ matching record that does no further work answers with its stored state.
 After compaction the canonical payment compares the caller's terms under the current policy with the retained digest.
 It tries the current fee cap and, when available, the fee in the envelope.
 An unmatched digest can reflect a changed policy or cap. MCP warns that the operation may have paid and directs the caller to `stellar_transaction_status`.
+A compacted canonical trustline change also checks the holder and compares the intent digest under the current policy.
+A missing or mismatched envelope returns `operation.business_id_conflict`.
+A compacted canonical claim lacks the asset and amount needed to compare its intent.
+It refuses with `operation.business_id_conflict` and directs the caller to `stellar_transaction_status`.
+A compacted canonical account creation compares the supplied envelope's identity with the retained digest, and the caller's terms with that envelope.
+Without an envelope, or on a difference, it refuses with the same code and direction.
 A payment also reads the destination's base account for the policy's identity
 criteria and the oracle witness, with the memo requirement and the source
 trustline. The route builds through `build_canonical_provisional` using its
@@ -3075,8 +3085,9 @@ MCP toolset payments also clip it to the grant's end.
 Signing authority expires at its end; a ledger closing exactly at the envelope's `maxTime` may still include the transaction.
 The transaction deadline therefore precedes the authority end.
 Expiry alone permits no retry; [status recovery](../cli-reference/stellar-ops.md#stellar-agent-tx-status-hash-flags) must prove non-inclusion and update the receipt first.
-The
-policy gate evaluates the rebuilt envelope's arguments with a source read
+Both claim routes read the balance before the source and evaluate policy and proof before eligibility.
+A canonical claim uses the prepared envelope for policy and rebuilds after the guards.
+For payments, trustlines and account creation the policy gate evaluates the rebuilt envelope's arguments with a source read
 that requests a trustline intent's trustline, so removing a held trustline
 adds no reserve; a payment's source read requests none, as on the envelope
 route. A proof verifies

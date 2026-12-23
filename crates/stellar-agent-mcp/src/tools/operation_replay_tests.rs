@@ -1184,6 +1184,7 @@ async fn a_commit_of_an_envelope_a_retained_record_does_not_bind_conflicts() {
             Tool::CreateAccount => vec![
                 ("destination", json!(other)),
                 ("starting_balance", json!("2 XLM")),
+                ("source", json!(other)),
             ],
             Tool::Trustline => vec![("from", json!(other))],
             Tool::Claim => vec![],
@@ -1197,7 +1198,13 @@ async fn a_commit_of_an_envelope_a_retained_record_does_not_bind_conflicts() {
                 result["error"]["code"], "simulation.divergence",
                 "{tool:?} {field}: {result}"
             );
-            assert_eq!(run.control.methods(), BEFORE_LOOKUP);
+            // The source is compared with the envelope before the first request.
+            let asked: &[&str] = if field == "source" {
+                &[]
+            } else {
+                &BEFORE_LOOKUP
+            };
+            assert_eq!(run.control.methods(), asked, "{tool:?} {field}");
             assert_eq!(Effects::of(&run.f), before);
         }
         assert_foreign_envelope_conflicts(&run, &format!("{tool:?}")).await;
@@ -1310,15 +1317,15 @@ async fn compacted_run(
     (run, clock)
 }
 
+/// The conflict of a compacted payment.
+const CLOSED_PAYMENT: &str = "An operation with this business_id is already closed and may have paid. Its terms can no longer be compared with this call. Ask stellar_transaction_status for this business_id before using a new one.";
+
 pub(super) fn assert_closed_payment(result: &Value) {
     assert_eq!(
         result["error"]["code"], "operation.business_id_conflict",
         "{result}"
     );
-    assert_eq!(
-        result["error"]["message"],
-        "An operation with this business_id is already closed and may have paid. Its terms can no longer be compared with this call. Ask stellar_transaction_status for this business_id before using a new one."
-    );
+    assert_eq!(result["error"]["message"], CLOSED_PAYMENT);
 }
 
 /// A commit under the business id of a tombstone, with other request facts in
@@ -1342,8 +1349,13 @@ async fn a_commit_of_other_facts_under_a_tombstone_conflicts() {
             result["error"]["code"], "operation.business_id_conflict",
             "{tool:?}: {result}"
         );
-        if matches!(tool, Tool::Pay) {
-            assert_closed_payment(&result);
+        match tool {
+            Tool::Pay => assert_closed_payment(&result),
+            Tool::CreateAccount => assert_eq!(
+                result["error"]["message"],
+                stellar_agent_core::error::ValidationError::OperationBusinessIdConflict.to_string()
+            ),
+            _ => {}
         }
         assert_eq!(run.control.methods(), BEFORE_LOOKUP, "{tool:?}");
         assert_eq!(Effects::of(&run.f), before, "{tool:?}");
@@ -1351,9 +1363,9 @@ async fn a_commit_of_other_facts_under_a_tombstone_conflicts() {
 }
 
 /// A commit retried under the business id of a tombstone whose slot kind is
-/// not `Envelope` refuses with `operation.business_id_conflict`. The
-/// tombstone's digest is the envelope's identity, yet only an envelope
-/// tombstone answers a classic commit. Nothing is read past the probe and
+/// not `Envelope` refuses with `operation.business_id_conflict`. A canonical
+/// trustline answers when its envelope names the operation, a canonical account
+/// creation when its arguments do too. Nothing is read past the probe and
 /// nothing mints.
 #[tokio::test]
 #[serial_test::serial(keyring)]
@@ -1370,7 +1382,9 @@ async fn a_commit_under_a_tombstone_of_another_slot_kind_conflicts() {
             Err("the slot-kind step appends no audit row".to_owned())
         }
     }
-    for tool in Tool::ALL {
+    for (tool, slot) in Tool::ALL.into_iter().map(|t| (t, SlotKind::X402)).chain(
+        [Tool::Claim, Tool::Trustline, Tool::CreateAccount].map(|t| (t, SlotKind::Canonical)),
+    ) {
         let id = fresh_business_id();
         let (run, _clock) = compacted_run(tool, &id, None).await;
         let id = run.args["business_id"].as_str().unwrap().to_owned();
@@ -1381,17 +1395,73 @@ async fn a_commit_under_a_tombstone_of_another_slot_kind_conflicts() {
             &mut audit,
             "slot-kind",
         )
-        .set_tombstone_slot_kind_for_test(&BusinessId::parse(&id).unwrap(), SlotKind::X402)
+        .set_tombstone_slot_kind_for_test(&BusinessId::parse(&id).unwrap(), slot)
         .unwrap();
         assert!(stored, "{tool:?}: the tombstone exists");
+        let other = stellar_agent_test_support::signed_envelope::account_id_for_seed([9; 32]);
+        let change = |field: &str, value| {
+            let mut args = run.args.clone();
+            args[field] = value;
+            args
+        };
+        let creation = tool == Tool::CreateAccount && slot == SlotKind::Canonical;
+        let line = tool == Tool::Trustline && slot == SlotKind::Canonical;
+        let calls = if creation {
+            // Terms and envelope agree with each other, not with the record.
+            let mut consistent = run.crafted(|tx| {
+                let mut operations = tx.operations.to_vec();
+                if let stellar_xdr::OperationBody::CreateAccount(op) = &mut operations[0].body {
+                    op.starting_balance = 20_000_000;
+                }
+                tx.operations = operations.try_into().unwrap();
+            });
+            consistent["starting_balance"] = json!("2 XLM");
+            vec![
+                change("envelope_xdr", Value::Null),
+                change("source", json!(other)),
+                change("destination", json!(other)),
+                change("starting_balance", json!("2 XLM")),
+                consistent,
+            ]
+        } else if line {
+            let memo = run.crafted_xdr(|tx| tx.memo = stellar_xdr::Memo::Id(7));
+            vec![
+                change("envelope_xdr", Value::Null),
+                change("envelope_xdr", json!("invalid")),
+                change("envelope_xdr", json!(memo)),
+                change("from", json!(other)),
+            ]
+        } else {
+            vec![run.args.clone()]
+        };
+        // `crafted` writes the audit row of its own approval.
         let before = Effects::of(&run.f);
-        let result = run.commit().await;
-        assert_eq!(result["ok"], false, "{tool:?}: {result}");
-        assert_eq!(
-            result["error"]["code"], "operation.business_id_conflict",
-            "{tool:?}: {result}"
-        );
-        assert_eq!(run.control.methods(), BEFORE_LOOKUP, "{tool:?}");
+        for args in calls {
+            let result = run.commit_with(args).await;
+            assert_eq!(result["ok"], false, "{tool:?}: {result}");
+            assert_eq!(
+                result["error"]["code"], "operation.business_id_conflict",
+                "{tool:?}: {result}"
+            );
+            let message = match (tool, slot) {
+                (Tool::Pay, _) => CLOSED_PAYMENT,
+                (_, SlotKind::X402) => {
+                    "business_id names a retained operation with another intent; choose another business_id"
+                }
+                (Tool::Claim, _) => {
+                    "An operation with this business_id is already closed. Its terms can no longer be compared with this call. Ask stellar_transaction_status for this business_id before using a new one."
+                }
+                (Tool::Trustline | Tool::CreateAccount, _) => {
+                    "An operation with this business_id is already closed. Supply the original envelope to compare its terms with the retained digest. Ask stellar_transaction_status for this business_id before using a new one."
+                }
+            };
+            assert_eq!(result["error"]["message"], message, "{tool:?} {slot:?}");
+            assert_eq!(run.control.methods(), BEFORE_LOOKUP, "{tool:?}");
+        }
+        if creation || line {
+            let replay = run.commit().await;
+            assert_eq!(replay["data"]["status"], "replayed", "{replay}");
+        }
         assert_eq!(Effects::of(&run.f), before, "{tool:?}");
     }
 }
@@ -1426,7 +1496,7 @@ async fn a_commit_retried_under_its_tombstone_replays() {
 /// A commit retried under the business id of a tombstone whose preparation
 /// named an explicit fee answers with the stored operation. The explicit fee
 /// differs from the cap bound, so only the identity under the envelope's own
-/// fee per operation matches the tombstone. A claim names no fee.
+/// fee per operation matches the tombstone.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(mainnet_clock)]
@@ -1434,7 +1504,7 @@ async fn a_commit_retried_under_its_tombstone_replays() {
 async fn a_commit_retried_under_a_tombstone_of_an_explicit_fee_replays() {
     use stellar_agent_network::fees::ClassicFeeChoice;
     const FEE: &str = "137";
-    for tool in [Tool::Pay, Tool::CreateAccount, Tool::Trustline] {
+    for tool in Tool::ALL {
         let id = fresh_business_id();
         let (run, _clock) = compacted_run(tool, &id, Some(FEE)).await;
         let profile = run.f.server.security_profile();

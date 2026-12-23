@@ -1,5 +1,5 @@
-//! In-process per-source-account confirmed-sequence floor, and the bounded
-//! catch-up poll built on top of it.
+//! In-process per-source-account confirmed-sequence floor, which the bounded
+//! catch-up poll of `stellar_agent_network::sequence_floor` reads.
 //!
 //! The MCP server is long-lived and serves every dispatch for a given source
 //! account from the same process. Each CONFIRMED submit already knows the
@@ -11,7 +11,8 @@
 //! immediately handing a stale sequence to the transaction builder.
 //!
 //! This is a read-side latency optimisation, not a correctness mechanism:
-//! [`fetch_account_with_sequence_catchup_within`] never fabricates a sequence number
+//! [`fetch_account_with_sequence_catchup_within`](stellar_agent_network::sequence_floor::fetch_account_with_sequence_catchup_within)
+//! never fabricates a sequence number
 //! and never blocks indefinitely. If the node has not caught up within the
 //! bounded window, the caller proceeds with the fetched value exactly as it
 //! would without this module, and the eventual submit fails with
@@ -27,11 +28,11 @@
 //!
 //! # DeFi adapter submit paths
 //!
-//! The classic commit verbs below thread [`SequenceFloorTracker`] directly.
+//! The classic verbs pass [`hook`] to the payment workflow.
 //! The DeFi adapter submit paths (`stellar_dex_trade`,
 //! `stellar_defindex_vault_*`) delegate build and submit to their adapter
 //! crates via `DefiAdapterCtx`, which never sees this tracker's concrete
-//! type. Those call sites instead thread [`hook`]'s
+//! type. Those call sites thread [`hook`]'s
 //! `stellar_agent_network::SequenceFloorHook` object into
 //! `DefiAdapterCtx::sequence_floor`, which reaches the adapter's own
 //! `submit_signed_invoke` call through `SubmitInvokeArgs::sequence_floor`.
@@ -40,11 +41,7 @@
 //! one shared floor.
 
 use std::collections::{HashMap, VecDeque};
-#[cfg(test)]
-use std::time::Duration;
 
-use stellar_agent_core::error::WalletError;
-use stellar_agent_network::{AccountView, Asset, StellarRpcClient};
 use tokio::sync::Mutex as TokioMutex;
 
 /// Maximum distinct source accounts tracked at once.
@@ -56,15 +53,6 @@ use tokio::sync::Mutex as TokioMutex;
 /// sequence, so the simpler FIFO policy is preferred over the bookkeeping an
 /// LRU would add for no correctness benefit.
 const MAX_TRACKED_ACCOUNTS: usize = 4_096;
-
-/// Bound on catch-up polls once a build-time fetch observes a sequence below
-/// the tracked floor.
-#[cfg(test)]
-const CATCHUP_MAX_POLLS: u32 = 5;
-
-/// Delay between catch-up polls (5 polls × 2s ≈ 10s total re-poll window).
-#[cfg(test)]
-const CATCHUP_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Tracks, per source account (G-strkey), the highest sequence number known
 /// to have been consumed by a CONFIRMED submit in this process's lifetime.
@@ -122,91 +110,6 @@ impl SequenceFloorTracker {
     pub(crate) fn len(&self) -> usize {
         self.floors.len()
     }
-}
-
-/// Fetches `account_id`'s current account state, then — if the returned
-/// sequence number is BELOW the tracker's recorded floor for that account —
-/// re-polls up to [`CATCHUP_MAX_POLLS`] times at [`CATCHUP_POLL_INTERVAL`]
-/// before giving up and returning the last-fetched value as-is.
-///
-/// A `None` floor (no confirmed submit recorded for this account in this
-/// process) skips the catch-up entirely — there is nothing to catch up to.
-///
-/// # Errors
-///
-/// Propagates any [`WalletError`] `fetch_account` returns.
-#[cfg(test)]
-pub(crate) async fn fetch_account_with_sequence_catchup(
-    tracker: &TokioMutex<SequenceFloorTracker>,
-    client: &StellarRpcClient,
-    account_id: &str,
-    trustline_assets: &[Asset],
-) -> Result<AccountView, WalletError> {
-    fetch_account_with_sequence_catchup_using(
-        tracker,
-        client,
-        account_id,
-        trustline_assets,
-        CATCHUP_MAX_POLLS,
-        CATCHUP_POLL_INTERVAL,
-    )
-    .await
-}
-
-/// Fetches `account_id`'s current account state with sequence catch-up under
-/// the `deadline` shared with the endpoint's operational check.
-///
-/// Every account read runs under `deadline`, and the catch-up window ends at
-/// `deadline` as it ends after the last poll.
-///
-/// # Errors
-///
-/// `network.endpoint_not_ready` when an account read is still running at
-/// `deadline`; any other [`WalletError`] `fetch_account` returns.
-pub(crate) async fn fetch_account_with_sequence_catchup_within(
-    tracker: &TokioMutex<SequenceFloorTracker>,
-    client: &StellarRpcClient,
-    account_id: &str,
-    trustline_assets: &[Asset],
-    deadline: tokio::time::Instant,
-) -> Result<AccountView, WalletError> {
-    let hook = TrackerHook(tracker);
-    stellar_agent_network::sequence_floor::fetch_account_with_sequence_catchup_within(
-        Some(&hook),
-        client,
-        account_id,
-        trustline_assets,
-        deadline,
-    )
-    .await
-}
-
-/// Sequence catch-up with caller-supplied poll count and interval for unit
-/// tests that inject millisecond-scale timing without real multi-second sleeps.
-///
-/// Delegates to `stellar_agent_network::sequence_floor`'s shared catch-up
-/// loop via [`TrackerHook`] — the SAME implementation the DeFi adapter submit
-/// paths use through `DefiAdapterCtx::sequence_floor`, so both surfaces share
-/// one poll algorithm.
-#[cfg(test)]
-async fn fetch_account_with_sequence_catchup_using(
-    tracker: &TokioMutex<SequenceFloorTracker>,
-    client: &StellarRpcClient,
-    account_id: &str,
-    trustline_assets: &[Asset],
-    max_polls: u32,
-    poll_interval: Duration,
-) -> Result<AccountView, WalletError> {
-    let hook = TrackerHook(tracker);
-    stellar_agent_network::sequence_floor::fetch_account_with_sequence_catchup_using(
-        Some(&hook),
-        client,
-        account_id,
-        trustline_assets,
-        max_polls,
-        poll_interval,
-    )
-    .await
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -324,151 +227,5 @@ mod tests {
         t.record_confirmed("GABC", 3);
         assert_eq!(t.len(), 1);
         assert_eq!(t.floor("GABC"), Some(3));
-    }
-
-    // ── fetch_account_with_sequence_catchup: wiremock RPC ─────────────────────
-
-    /// Mounts a `getLedgerEntries` mock reporting `address` at `seq_num`,
-    /// matching at most `times` requests before wiremock stops honouring it —
-    /// so a SECOND call with a different `seq_num` and an unlimited `times`
-    /// takes over from the caller-chosen point onward (the standard
-    /// wiremock-rs "response changes after N calls" pattern; matching by
-    /// registration order alone is not reliable when two mocks could both
-    /// match the same request).
-    async fn mount_account_at_sequence(
-        mock_server: &wiremock::MockServer,
-        address: &str,
-        seq_num: i64,
-        times: u64,
-    ) {
-        use stellar_agent_test_support::EchoIdResponder;
-        use stellar_agent_test_support::xdr_fixtures::{
-            account_entry_xdr_with_seq, account_ledger_key_xdr,
-        };
-        use wiremock::Mock;
-        use wiremock::matchers::{method, path};
-
-        Mock::given(method("POST"))
-            .and(path("/"))
-            .respond_with(EchoIdResponder::new(serde_json::json!({
-                "entries": [
-                    {
-                        "key": account_ledger_key_xdr(address),
-                        "xdr": account_entry_xdr_with_seq(address, 100_000_000_000, 0, seq_num),
-                        "lastModifiedLedgerSeq": 100
-                    }
-                ],
-                "latestLedger": 100
-            })))
-            .up_to_n_times(times)
-            .mount(mock_server)
-            .await;
-    }
-
-    const CATCHUP_TEST_ADDRESS: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
-
-    /// No floor recorded for the account: the fetched value is returned
-    /// as-is, with no catch-up polling at all.
-    #[tokio::test(flavor = "current_thread")]
-    async fn no_floor_recorded_skips_catchup() {
-        let mock_server = wiremock::MockServer::start().await;
-        mount_account_at_sequence(&mock_server, CATCHUP_TEST_ADDRESS, 41, u64::MAX).await;
-        let client = StellarRpcClient::new(&mock_server.uri()).expect("valid mock URL");
-        let tracker = TokioMutex::new(SequenceFloorTracker::new());
-
-        let account =
-            fetch_account_with_sequence_catchup(&tracker, &client, CATCHUP_TEST_ADDRESS, &[])
-                .await
-                .expect("fetch must succeed");
-
-        assert_eq!(account.sequence_number, 41);
-    }
-
-    /// The fetched sequence already meets the tracked floor: returned
-    /// immediately, no catch-up polling.
-    #[tokio::test(flavor = "current_thread")]
-    async fn sequence_at_or_above_floor_returns_immediately() {
-        let mock_server = wiremock::MockServer::start().await;
-        mount_account_at_sequence(&mock_server, CATCHUP_TEST_ADDRESS, 50, u64::MAX).await;
-        let client = StellarRpcClient::new(&mock_server.uri()).expect("valid mock URL");
-        let tracker = TokioMutex::new(SequenceFloorTracker::new());
-        tracker
-            .lock()
-            .await
-            .record_confirmed(CATCHUP_TEST_ADDRESS, 50);
-
-        let account =
-            fetch_account_with_sequence_catchup(&tracker, &client, CATCHUP_TEST_ADDRESS, &[])
-                .await
-                .expect("fetch must succeed");
-
-        assert_eq!(account.sequence_number, 50);
-    }
-
-    /// A stale first fetch that catches up to the floor WITHIN the bounded
-    /// window is returned at the caught-up value, not the initial stale one.
-    #[tokio::test(flavor = "current_thread")]
-    async fn catches_up_within_the_bounded_window() {
-        let mock_server = wiremock::MockServer::start().await;
-        // First response: stale (below the floor of 50); expires after the
-        // one initial fetch.
-        mount_account_at_sequence(&mock_server, CATCHUP_TEST_ADDRESS, 40, 1).await;
-        let client = StellarRpcClient::new(&mock_server.uri()).expect("valid mock URL");
-        let tracker = TokioMutex::new(SequenceFloorTracker::new());
-        tracker
-            .lock()
-            .await
-            .record_confirmed(CATCHUP_TEST_ADDRESS, 50);
-
-        // Takes over once the first mock is exhausted: every catch-up poll
-        // from here on reports the caught-up sequence.
-        mount_account_at_sequence(&mock_server, CATCHUP_TEST_ADDRESS, 50, u64::MAX).await;
-
-        let account = fetch_account_with_sequence_catchup_using(
-            &tracker,
-            &client,
-            CATCHUP_TEST_ADDRESS,
-            &[],
-            CATCHUP_MAX_POLLS,
-            Duration::from_millis(1),
-        )
-        .await
-        .expect("fetch must succeed");
-
-        assert_eq!(
-            account.sequence_number, 50,
-            "must return the caught-up sequence, not the initial stale one"
-        );
-    }
-
-    /// A sequence that NEVER catches up within the bounded window is
-    /// returned as-is (still stale) — the mitigation never fabricates a
-    /// sequence and never blocks indefinitely.
-    #[tokio::test(flavor = "current_thread")]
-    async fn proceeds_with_stale_value_after_window_exhausted() {
-        let mock_server = wiremock::MockServer::start().await;
-        mount_account_at_sequence(&mock_server, CATCHUP_TEST_ADDRESS, 40, u64::MAX).await;
-        let client = StellarRpcClient::new(&mock_server.uri()).expect("valid mock URL");
-        let tracker = TokioMutex::new(SequenceFloorTracker::new());
-        tracker
-            .lock()
-            .await
-            .record_confirmed(CATCHUP_TEST_ADDRESS, 50);
-
-        let account = fetch_account_with_sequence_catchup_using(
-            &tracker,
-            &client,
-            CATCHUP_TEST_ADDRESS,
-            &[],
-            CATCHUP_MAX_POLLS,
-            Duration::from_millis(1),
-        )
-        .await
-        .expect("fetch must succeed even though it never catches up");
-
-        assert_eq!(
-            account.sequence_number, 40,
-            "must proceed with the fetched (stale) value rather than block indefinitely or invent a sequence"
-        );
     }
 }

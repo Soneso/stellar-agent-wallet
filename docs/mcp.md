@@ -446,8 +446,8 @@ sign a fresh candidate from the stored intent under the exact grant.
 
 A retried mainnet preparation, and a commit of an operation recorded with its
 exact envelope, use the retained envelope, including the original sequence.
-On resume, `stellar_pay` uses the stored fee for the cap, policy and balance checks.
-Fee selection still runs and supplies the percentile label. A selection error
+On resume, the four classic preparation tools use the stored fee for the cap, policy and balance checks.
+Fee selection still runs and supplies the percentile label of every tool but `stellar_claim`. A selection error
 still refuses the call. A high automatic bid alone cannot block a lower stored fee.
 After `auto`, an explicit fee equal to the effective cap resumes at the stored
 fee with the label `explicit`. Any other explicit fee conflicts with that ID.
@@ -703,14 +703,23 @@ table needs no approval credentials to start, and serves no mainnet write; see
 Freshness compares current policy and enablement facts without advancing the pin.
 Admission and each freshness check apply build and halt refusal before verification
 reads. Settlement and current-policy queries preserve their missing-evidence fallbacks.
-On mainnet, direct and toolset payments check freshness before parsing the asset and amount, including during preparation.
+On protected profiles, the classic tools and toolset payments check freshness before validating transaction arguments, including during preparation.
+An account creation parses its starting balance with the call. Freshness comes next, before the addresses, the minimum and the business id.
 Mainnet classic commits check the chain before lookup or endpoint requests, even if the business id is missing or invalid.
 Mainnet classic commits verify signer enrollment before spending a protocol nonce.
 Empty memo text counts as absent for the destination memo check.
+A compacted canonical trustline change requires the original envelope to compare
+the holder, asset, limit and fee bound with the retained digest. A missing envelope
+or a mismatch returns `operation.business_id_conflict`. Check `stellar_transaction_status`
+before using another id.
 A compacted payment retains a digest of its terms.
 The original envelope can supply an explicit fee. A changed policy or fee cap can prevent a match even with the envelope.
 A compacted payment that cannot be matched returns `operation.business_id_conflict` and may already have paid.
-Check `stellar_transaction_status` with that `business_id` before using a new one.
+A compacted canonical claim has lost the asset and amount needed for comparison.
+It returns `operation.business_id_conflict` and says the operation is already closed.
+A compacted canonical account creation needs its original envelope and terms.
+Otherwise it returns the same code and asks for the original envelope.
+In each case, check `stellar_transaction_status` with that `business_id` before using a new one.
 Both x402 mainnet entries check freshness before opening an operation; their
 later approval and authority checkpoints remain in place.
 A changed binding reports `network.mainnet_write_forbidden` with
@@ -829,16 +838,16 @@ it just before their probe. The following reads are outside that deadline:
 | `stellar_pay` | Destination account, fee selection, and SEP-29 memo requirement. |
 | `stellar_create_account` | Fee selection. |
 | `stellar_claim` | Claimable-balance entry, fee selection, and separate source trustline check. |
-| `stellar_trustline` | Issuer account and fee selection. The source's requested trustline shares the source-account deadline. |
+| `stellar_trustline` | Fee selection. The issuer and the requested trustline share the source-account deadline. |
 
 Each classic commit runs its entry identity probe before operation lookup under
 a fixed 30-second pre-send budget, independent of `submit_timeout_seconds`.
 Operation lookup runs next (so retained replays answer after the identity probe
 without needing operational readiness). Entry operational readiness runs after
 operation lookup, and the source-account read with sequence catch-up (including
-the requested trustline on `stellar_trustline_commit`) shares that same
-30-second entry deadline on both supplied-envelope and canonical routes; only
-other ancillary reads are outside that entry budget. Immediately before signing,
+the requested trustline) shares that same
+30-second entry deadline on both supplied-envelope and canonical routes.
+The issuer read shares this deadline. Other ancillary reads remain outside it. Immediately before signing,
 mainnet classic commits enforce a fresh operational readiness check and pass that
 checked report to post-mint submission observation, whose optional oracle read
 is bounded to the earlier of two seconds and half the remaining authority
@@ -917,10 +926,11 @@ presented envelope before anything is signed or sent; a
 mainnet commit of a stored intent checks the fee of the envelope its
 preparation returned. A fee
 above the cap returns `fees.percentile_exceeds_cap`.
-Trustline envelope commits check fees before source reads on standard profiles.
-Protected trustline checks follow successful policy and attestation, before nonce
-parsing, rebuilding, issuer checks, and audit preflight, even without a mainnet context.
-Pay and create-account check fees before rebuilding; claim checks after equality.
+Trustline envelope commits check the fee cap after policy and attestation,
+before rebuilding the envelope and checking the issuer.
+Standard profiles also check the cap before reading the source account.
+Pay, create-account and claim check the envelope fee before rebuilding.
+Claim checks the cap after policy, claimant, predicate and trustline checks.
 The protected-testnet public write latch remains in place.
 The message names where
 the fee came from: an auto-selected fee and its percentile, an explicit
@@ -1167,15 +1177,11 @@ supplied. `stellar_dex_quote` requires a `chain_id` but never matches it
 against the profile; it selects the router from it.
 
 The four classic MCP commits obtain a witness after their policy and fee checks
-and before the audit pre-flight. The nonce follows, in one of these orders:
-
-- A payment finds its submission record and checks the signer, then consumes the
-  nonce, reads the enrollment again and signs. On a protected profile the endpoint's
-  readiness, the enrollment, the receipts and the spending window come before the
-  nonce, and the key loads at the signature. On standard testnet the key loads
-  before the nonce.
-- The other three commits check the enrollment on a protected profile, consume the
-  nonce, then find the record and load the signer.
+and before the audit pre-flight. They then find the submission record, check the
+signer, consume the nonce, read the enrollment again and sign. On a protected
+profile the endpoint's readiness, the enrollment, the receipts and the spending
+window come before the nonce, and the key loads at the signature. On standard
+testnet the key loads before the nonce.
 
 Canonical direct and toolset commits obtain one witness over the final rebuilt
 envelope after policy, fee and deadline selection, before the audit pre-flight. A toolset continuation authenticates its original
@@ -1188,9 +1194,9 @@ Disagreements refuse `simulation.divergence`. Credential failures keep
 read (`auth.keyring_*`). A refusal before nonce consumption leaves the nonce
 usable. A later refusal, such as one of the resolver or of the second enrollment
 read, leaves it spent.
-The nonce expiry is checked against a clock read after the audit pre-flight. A
-payment reads that clock after the signer check, before it waits for the replay
-window. A nonce that expires while the oracle answers refuses `nonce.expired`.
+The nonce expiry is checked against a clock read after the audit pre-flight and the
+signer check, before the wait for the replay window. A nonce that expires while the
+oracle answers refuses `nonce.expired`.
 
 ### Cross-check status and reason
 
@@ -1234,7 +1240,7 @@ envelope.
 | `stellar_pay_commit` | Re-check the envelope, verify the nonce, sign from the keyring, submit. Mainnet commits of stored intent rebuild the signing envelope. Direct commits need no nonce; toolset commits verify the original invocation proof and retain the grant lease. | Signs and submits. Two-phase verb; approval spine. |
 | `stellar_create_account` | Simulate account creation: build the CreateAccount envelope, mint a single-use nonce. | No signing; no submission. Not annotated read-only (mints the single-use nonce the commit step consumes). |
 | `stellar_create_account_commit` | Re-check the envelope, verify the nonce, sign, submit. A mainnet commit of an intent stored under `business_id` rebuilds the envelope from that intent without the nonce. | Signs and submits. Two-phase verb; approval spine. |
-| `stellar_claim` | Simulate claiming a claimable balance by ID: fetch the entry, run the claimant / predicate / trustline guards, render the typed preview, mint a single-use nonce. | No signing; no submission. Not annotated read-only (mints the single-use nonce the commit step consumes). |
+| `stellar_claim` | Simulate claiming a claimable balance by ID: read the entry and source, preview, select the fee, check policy and claim eligibility, then mint a single-use nonce. | No signing; no submission. Not annotated read-only (mints the single-use nonce the commit step consumes). |
 | `stellar_claim_commit` | Recheck record, witness, sign, submit. A mainnet commit of an intent stored under `business_id` rebuilds the envelope from that intent without the nonce. | Signs and submits. Two-phase verb; approval spine. |
 | `stellar_balances` | Fetch native XLM balance and optional trustline balances for an account. | Read-only. |
 | `stellar_friendbot` | Fund a testnet account via Friendbot. HTTP 400 containing `already funded` or `createAccountAlreadyExist`, ignoring ASCII case, returns `network.friendbot_account_already_funded`. Check the balance of an account created by an earlier attempt. | Mutating, testnet-only; gated. |
@@ -1245,6 +1251,17 @@ At most 100 raw asset entries are accepted, including duplicates.
 After admission, invalid accounts, excess entries, and invalid assets return protocol `invalid_params` in that order; fetch failures return tool-error envelopes. Account reads accept each requested ledger key at most once. Native trustline entries, substituted accounts or assets, and unrequested, duplicate, or conflicting entries return `network.rpc_response_malformed`.
 Policy Deny can refuse a read. RequireApproval proceeds without publishing an approval.
 Toolset balances uses the same handler on admitted testnet routes; mainnet toolset balances retains its read-route refusal.
+
+`stellar_create_account` refuses a starting balance below two base reserves (1 XLM), with
+`validation.starting_balance_below_reserve` before any request. The source must hold the
+starting balance and the fee above its own reserve, or the call refuses with
+`ledger.insufficient_balance`.
+
+`stellar_claim` accepts the same optional `fee` as `stellar_pay` and defaults to the profile bid.
+An envelope commit may omit `balance_id` and `source_account`. A supplied value
+that differs from the envelope returns `simulation.divergence`.
+A stored intent requires the balance ID even if the caller also passes the envelope and nonce.
+For a closed claim whose terms cannot be compared, check `stellar_transaction_status` before choosing a new business ID.
 
 `stellar_claim_commit` witnesses the source account and complete fresh
 claimable-balance record and the current issued-asset trustline.
@@ -1364,10 +1381,13 @@ envelope or consumes the nonce. A commit of an envelope that the id's record
 does not bind refuses there with `operation.business_id_conflict`.
 For resumed canonical toolset payments, a matching live consumed preparation first refuses with `nonce.replayed`.
 A matching retry returns the stored state. For an older envelope record,
-a payment, account creation or trustline commit compares the supplied terms
+a payment, account creation, claim or trustline commit compares the supplied terms
 with the envelope before replay. A difference returns `simulation.divergence`.
-A claim names its balance id and claimant. A retry answers with the stored claim after the balance left the ledger or its
-predicate expired, and another balance under the id refuses as a conflict.
+A retained claim names its balance ID and claimant. A matching retry can replay
+even after the balance leaves the ledger or its predicate expires. A compacted
+canonical claim lacks the asset and amount needed to match its digest.
+An envelope commit of an account creation compares `source` with the envelope before any request, a retry included.
+A difference returns `simulation.divergence`.
 
 A replay is a success result:
 
@@ -1411,7 +1431,7 @@ Without an id the result is unchanged.
 
 | Tool | Purpose | Gating |
 | --- | --- | --- |
-| `stellar_trustline` | Simulate a trustline change: build the ChangeTrust envelope, run the issuer clawback-flag gate, mint a single-use nonce. | No signing; no submission. Not annotated read-only (mints the single-use nonce the commit step consumes). |
+| `stellar_trustline` | Simulate a trustline change: check issuer consent and available XLM, build the ChangeTrust envelope and mint a single-use nonce. | No signing; no submission. Not annotated read-only (mints a nonce for an envelope commit). |
 | `stellar_trustline_commit` | Recheck issuer, witness, sign, submit. A mainnet commit of an intent stored under `business_id` rebuilds the envelope from that intent without the nonce. | Signs and submits. Two-phase verb; approval spine. |
 
 Both trustline tools take `business_id` as described under
@@ -1419,7 +1439,8 @@ Both trustline tools take `business_id` as described under
 
 `stellar_trustline_commit` reads the issuer again and verifies the stored
 clawback opt-in for that trustline. An absent issuer refuses `trustline.gate_refused`.
-Other issuer read errors keep their own codes and scrubbed messages.
+Both tools read the issuer under the same deadline as the holder. A timeout
+returns `network.endpoint_not_ready`. Other issuer read errors keep their own codes and scrubbed messages.
 Clawback without a current, verified opt-in refuses
 `trustline.clawback_opt_in_required`, including when the issuer enables clawback
 after prepare. Nothing is signed and no new approval is minted.

@@ -17,15 +17,13 @@
 //!    `G_REAL_DEST` while caller args supply `destination = G_ATTACKER` →
 //!    the policy engine sees `G_REAL_DEST` from the XDR, not `G_ATTACKER`.
 //!    An engine that records what it evaluates shows the destination it saw,
-//!    and the call proceeds to the nonce step, which fails with
-//!    `nonce.expired` because the nonce ("dGVzdA") is a trivially-invalid
-//!    stub.
+//!    and the call proceeds to the rebuild, which refuses.
 //!
 //! 3. Caller supplies `starting_balance = "999 XLM"` while the XDR encodes
 //!    `starting_balance = 1 XLM` (10_000_000 stroops) → the policy engine
 //!    receives the XDR-authoritative `starting_balance_stroops = 10_000_000`,
 //!    not the attacker-inflated caller value. The recording engine shows the
-//!    balance it saw; the outcome is again `nonce.expired`.
+//!    balance it saw; the rebuild refuses again.
 //!
 //! # Keyring isolation
 //!
@@ -232,13 +230,9 @@ async fn create_account_commit_with_payment_xdr_returns_simulation_divergence() 
 //
 // With authoritative args re-derivation, the policy engine receives the XDR-
 // encoded `G_REAL_DEST` as `destination`, not the caller-supplied `G_ATTACKER`.
-// The testnet `NoopPolicyEngine` returns Allow for non-mainnet destructive
-// tools.  The call proceeds past the policy gate to the nonce verification
-// step, which fails with `nonce.expired` because the nonce ("dGVzdA") is a
-// trivially-invalid stub — NOT `policy.engine_required` or a `policy.deny`.
-//
-// This confirms the args flow through re-derivation (if they weren't, the
-// behaviour might differ on mainnet where the policy engine rejects).
+// An engine that allows and records what it evaluates shows the destination
+// the gate evaluated. The call then proceeds past the gate to the rebuild,
+// which refuses the caller's destination with `simulation.divergence`.
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -258,7 +252,7 @@ async fn create_account_commit_policy_engine_sees_xdr_destination_not_caller_des
         source: SOURCE_G.to_owned(),
         destination: G_ATTACKER.to_owned(), // attacker-controlled field
         starting_balance: serde_json::from_str(r#""1 XLM""#).unwrap(),
-        nonce: Some("dGVzdA".to_owned()), // invalid stub → nonce.expired after policy gate
+        nonce: Some("dGVzdA".to_owned()),
         expires_at_unix_ms: Some(u64::MAX),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
@@ -269,12 +263,13 @@ async fn create_account_commit_policy_engine_sees_xdr_destination_not_caller_des
     let result = server
         .call_stellar_create_account_commit(args)
         .await
-        .expect("the nonce refusal is a tool result, not a protocol error");
+        .expect("the rebuild's refusal is a tool result, not a protocol error");
     let (code, _message, text) = crate::common::assert_business_envelope(&result);
     assert_eq!(
-        code, "nonce.expired",
-        "the call passes the gate and fails at the nonce step: {text}"
+        code, "simulation.divergence",
+        "the call passes the gate and fails at the rebuild: {text}"
     );
+    assert!(text.contains("re-built envelope"), "{text}");
     let evaluated = engine.arguments_for("stellar_create_account_commit");
     assert_eq!(
         evaluated.len(),
@@ -295,9 +290,8 @@ async fn create_account_commit_policy_engine_sees_xdr_destination_not_caller_des
 // the policy engine receives `starting_balance_stroops = 10_000_000` (the
 // XDR-encoded value), not the attacker-inflated 9_990_000_000.
 //
-// The testnet NoopPolicyEngine allows any amount on testnet, so the call
-// proceeds to nonce verification and fails with `nonce.expired` — NOT a policy
-// cap denial or `simulation.divergence`.
+// The recording engine allows any amount, so the call proceeds to the rebuild,
+// which refuses the caller's balance with `simulation.divergence`.
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -318,7 +312,7 @@ async fn create_account_commit_policy_engine_sees_xdr_balance_not_caller_balance
         source: SOURCE_G.to_owned(),
         destination: G_REAL_DEST.to_owned(),
         starting_balance: serde_json::from_str(r#""999 XLM""#).unwrap(), // attacker-inflated
-        nonce: Some("dGVzdA".to_owned()), // invalid stub → nonce.expired after policy gate
+        nonce: Some("dGVzdA".to_owned()),
         expires_at_unix_ms: Some(u64::MAX),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
@@ -329,12 +323,13 @@ async fn create_account_commit_policy_engine_sees_xdr_balance_not_caller_balance
     let result = server
         .call_stellar_create_account_commit(args)
         .await
-        .expect("the nonce refusal is a tool result, not a protocol error");
+        .expect("the rebuild's refusal is a tool result, not a protocol error");
     let (code, _message, text) = crate::common::assert_business_envelope(&result);
     assert_eq!(
-        code, "nonce.expired",
-        "the call passes the gate and fails at the nonce step: {text}"
+        code, "simulation.divergence",
+        "the call passes the gate and fails at the rebuild: {text}"
     );
+    assert!(text.contains("re-built envelope"), "{text}");
     let evaluated = engine.arguments_for("stellar_create_account_commit");
     assert_eq!(
         evaluated.len(),
