@@ -7000,10 +7000,10 @@ mod tests {
             .unwrap();
             match fault {
                 ReanchorFault::StoreWritesFrom(_) => {}
-                ReanchorFault::QuarantineRefused => repair.set_appends_before_fault(Some(0)),
+                ReanchorFault::QuarantineRefused => repair.refuse_appends_for_test(0, usize::MAX),
                 ReanchorFault::QuarantineSync => repair.set_fail_sync_after_entry_write(true),
                 ReanchorFault::SidecarRepair => repair.set_fail_root_sidecar_repair(true),
-                ReanchorFault::AcknowledgementRow => repair.set_appends_before_fault(Some(1)),
+                ReanchorFault::AcknowledgementRow => repair.refuse_appends_for_test(1, usize::MAX),
             }
             let interrupted = repair.reanchor_acknowledging(&acknowledged);
             drop(repair);

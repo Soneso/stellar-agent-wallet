@@ -907,9 +907,8 @@ impl SignersManager {
     /// A completed pair writes `[SaSignerRemovedV2, SaContextRulePinsUpdatedV2,
     /// SaSignerAddedV2, SaVerifierMigrated]`; the pins row is written only
     /// for a rule with a pin record that does not already name the
-    /// destination alone. The pins row and `SaVerifierMigrated` are logged
-    /// and skipped when the audit log refuses them; the two state rows are
-    /// required.
+    /// destination alone. `SaVerifierMigrated` is logged and skipped when the
+    /// audit log refuses it; the two state rows and the pins row are required.
     ///
     /// # Pin record
     ///
@@ -919,7 +918,8 @@ impl SignersManager {
     /// required it in the allowlist and refused a mutable one, which
     /// includes every external reference. It runs as soon as the removal
     /// was sent and before the add, so a pair that stops after the send
-    /// leaves a record that already names the destination. A rule without a
+    /// leaves a record that already names the destination, unless the write
+    /// failed. A rule without a
     /// pin record stays unpinned, and a record that already names the
     /// destination alone, compared in all 32 bytes, is not rewritten.
     ///
@@ -928,12 +928,13 @@ impl SignersManager {
     /// A failure after the removal was sent returns the add that completes
     /// the pair as [`PendingAddStep`] data. That is the case when the
     /// removal confirmed and a later step before the add's confirmation
-    /// failed, and when the removal's outcome is unknown
+    /// failed, a refused pins row included, and when the removal's outcome is
+    /// unknown
     /// ([`SaError::SubmissionUnresolved`], `remove_confirmed: false`). An
     /// add whose outcome is unknown sets `add_tx_hash`. Once the add
     /// confirmed, a failure to validate or record its state returns no
-    /// pending add: the add is on chain, and
-    /// `signers refresh --accept-divergence` records the chain state. A
+    /// pending add: the add is on chain, and `signers refresh` records the
+    /// chain state (see [`crate::error::signer_refresh_review`]). A
     /// failure before the removal was sent returns no pending add and
     /// leaves the rule unchanged.
     ///
@@ -959,6 +960,10 @@ impl SignersManager {
     ///   [`SaError::ThresholdUnreachable`]: the removal's preconditions.
     /// - [`SaError::BaselineWriteFailed`]: a confirmed step's state was not
     ///   observed (stage `observe`) or not recorded (stage `write`).
+    /// - [`SaError::PinRecordWriteFailed`] with the removal's hash: the
+    ///   removal confirmed and was recorded, and the pin record was not
+    ///   repointed. The add is not sent, since it would append a second pin
+    ///   to the previous record.
     /// - [`SaError::AuditLog`] / [`SaError::NetworkRpcDivergence`]: a
     ///   comparison met an audit-log integrity error or endpoints that
     ///   disagree.
@@ -1085,10 +1090,13 @@ impl SignersManager {
                         tx_hash: Some(tx_hash),
                         ..
                     } => {
-                        self.repoint_migrated_pins(
+                        // The unknown outcome stays the pair's error; a
+                        // refused repoint is a warning in the log.
+                        let _ = self.repoint_migrated_pins(
                             rule_id,
                             &smart_account_redacted,
                             to_hash,
+                            None,
                             request_id,
                         );
                         Some(pending(tx_hash, false))
@@ -1125,8 +1133,17 @@ impl SignersManager {
             .await;
         // The removal is on chain: the record names the destination whatever
         // its recording returned.
-        self.repoint_migrated_pins(rule_id, &smart_account_redacted, to_hash, request_id);
+        let repointed = self.repoint_migrated_pins(
+            rule_id,
+            &smart_account_redacted,
+            to_hash,
+            Some(&removed),
+            request_id,
+        );
         recorded.map_err(stopped)?;
+        // A record that can still pin the source stops the pair: the add
+        // would append the destination as a second pin.
+        repointed.map_err(stopped)?;
 
         // The add's comparison, against the removal's state row.
         let compared_add = [self
@@ -1269,17 +1286,21 @@ impl SignersManager {
     /// of a migration pair; see "Pin record" on
     /// [`Self::migrate_signer_pair`].
     ///
-    /// Every caller holds the rule's lock. The pair's removal was sent, so a
-    /// record that cannot be read or written is logged and the rule keeps
-    /// its previous record, which the drift check compares against the live
-    /// verifier set.
+    /// Every caller holds the rule's lock. The pair's removal was sent;
+    /// `submitted` is its confirmation, `None` while its outcome is unknown.
+    ///
+    /// # Errors
+    ///
+    /// [`SaError::PinRecordWriteFailed`], logged here, when the record cannot
+    /// be read or its write fails. `rules verify-pins` shows the record then.
     fn repoint_migrated_pins(
         &self,
         rule_id: u32,
         smart_account_redacted: &str,
         to_hash: WasmHashPin,
+        submitted: Option<&crate::submit::SubmitInvokeResult>,
         request_id: &str,
-    ) {
+    ) -> Result<(), SaError> {
         match crate::managers::verifiers::read_pinned_hashes_for_rule(
             self,
             rule_id,
@@ -1296,7 +1317,7 @@ impl SignersManager {
                         "migrate_signer_pair: the pin record already names the destination; \
                          no pin update is written"
                     );
-                    return;
+                    return Ok(());
                 }
                 let mut update = PlannedPinUpdate::unchanged(record);
                 update.record.pinned_verifier_hashes = vec![to_hash];
@@ -1306,21 +1327,34 @@ impl SignersManager {
                     smart_account_redacted,
                     Some(update),
                     PinsUpdateReason::VerifierMigrated,
+                    submitted,
                     request_id,
-                );
+                )
             }
-            Ok(None) => debug!(
-                rule_id,
-                request_id,
-                "migrate_signer_pair: the rule has no pin record; no pin update is written"
-            ),
-            Err(e) => warn!(
-                rule_id,
-                error = %e,
-                request_id,
-                "migrate_signer_pair: the pin record is unreadable after the removal was sent; \
-                 SaContextRulePinsUpdatedV2 row not written"
-            ),
+            Ok(None) => {
+                debug!(
+                    rule_id,
+                    request_id,
+                    "migrate_signer_pair: the rule has no pin record; no pin update is written"
+                );
+                Ok(())
+            }
+            Err(e) => {
+                warn!(
+                    rule_id,
+                    error = %e,
+                    request_id,
+                    "migrate_signer_pair: the pin record is unreadable after the removal was \
+                     sent; SaContextRulePinsUpdatedV2 row not written"
+                );
+                Err(pin_record_write_failed(
+                    rule_id,
+                    smart_account_redacted,
+                    submitted,
+                    baseline_observe_reason(&e),
+                    request_id,
+                ))
+            }
         }
     }
 
@@ -1390,6 +1424,8 @@ impl SignersManager {
     ///   rule's pin record.
     /// - [`SaError::PinnedPolicyAbsent`]: the rule's pin record holds policy
     ///   pins while the rule has no policy on chain.
+    /// - [`SaError::PolicyPinMissing`]: the rule holds a policy on chain while
+    ///   its pin record pins none.
     /// - [`SaError::PinCheckUnavailable`]: the drift check could not run,
     ///   including an audit-log integrity error or an endpoint divergence it
     ///   met.
@@ -1477,6 +1513,7 @@ impl SignersManager {
             inner,
             SaError::PolicyHashDrift { .. }
                 | SaError::PinnedPolicyAbsent { .. }
+                | SaError::PolicyPinMissing { .. }
                 | SaError::PinCheckUnavailable { .. }
                 | SaError::AuthEntryConstructionFailed { .. }
                 | SaError::SubmissionUnresolved { .. }
@@ -1862,7 +1899,9 @@ impl SignersManager {
     /// - [`SaError::MultiplePinnedHashesUnsupported`] (kind `verifier`): the
     ///   live verifiers' pins differ in hash or executable reference.
     /// - [`SaError::BaselineWriteFailed`] (stage `write`): the baseline row
-    ///   was not written.
+    ///   was not written, and no pin row was attempted.
+    /// - [`SaError::PinRecordWriteFailed`] (no transaction hash): the baseline
+    ///   row was written, and a row of the verifier reconciliation was not.
     /// - [`SaError::AuditLog`]: audit-log integrity violation.
     /// - The observation errors of [`Self::list_signers`].
     ///
@@ -1989,8 +2028,9 @@ impl SignersManager {
             &smart_account_redacted,
             pin_update,
             PinsUpdateReason::BaselineRefreshed,
+            None,
             &request_id,
-        );
+        )?;
 
         info!(
             profile = %self.profile_name,
@@ -2308,7 +2348,8 @@ impl SignersManager {
     ///   [`SaError::ContractInstanceUnsupported`]: a new verifier of a pinned
     ///   rule was refused under "Pin record".
     /// - [`SaError::VerifierHashDrift`] / [`SaError::PolicyHashDrift`] /
-    ///   [`SaError::PinnedPolicyAbsent`] / [`SaError::PinCheckUnavailable`]:
+    ///   [`SaError::PinnedPolicyAbsent`] / [`SaError::PolicyPinMissing`] /
+    ///   [`SaError::PinCheckUnavailable`]:
     ///   the pinned-hash drift check of the rule refused before signing.
     /// - [`SaError::ContextRuleCapsExceeded`]: signer count would exceed `MAX_SIGNERS`.
     /// - [`SaError::ThresholdUnreachable`]: threshold invariant violated.
@@ -2323,6 +2364,8 @@ impl SignersManager {
     /// - [`SaError::BaselineWriteFailed`]: the transaction confirmed and its
     ///   resulting state was not observed (stage `observe`) or not recorded
     ///   (stage `write`).
+    /// - [`SaError::PinRecordWriteFailed`]: the transaction confirmed and its
+    ///   state was recorded, and a row of its pin record was not written.
     /// - [`SaError::DeploymentFailed`]: submission or on-chain rejection.
     /// - [`SaError::AuthEntryConstructionFailed`]: XDR or RPC construction
     ///   failure, or `new_signer` is not a signer the wallet can decode.
@@ -2728,9 +2771,9 @@ impl SignersManager {
     /// `Err` when the entry returned before a confirmation; nothing was
     /// recorded. `Ok` once the transaction confirmed. Then `parsed` is the
     /// policy id, `None` only when the return value is not a `u32`.
-    /// `recorded` is the outcome of the threshold recording of step 5,
-    /// `Ok(())` for any other policy, or the stage-`observe` refusal of a
-    /// return value that is not a `u32`.
+    /// `recorded` is the refusal of the threshold recording of step 5 or of a
+    /// return value that is not a `u32`, otherwise the outcome of the rows of
+    /// step 6.
     ///
     /// # Errors
     ///
@@ -2746,8 +2789,9 @@ impl SignersManager {
     /// - [`SaError::AuthEntryConstructionFailed`] when the budget elapses.
     /// - The errors of `submit`.
     /// - After confirmation, `recorded` carries
-    ///   [`SaError::BaselineWriteFailed`] (stage `observe` or `write`) or
-    ///   [`SaError::SignerSetDiverged`] with the transaction hash.
+    ///   [`SaError::BaselineWriteFailed`] (stage `observe` or `write`),
+    ///   [`SaError::SignerSetDiverged`] or [`SaError::PinRecordWriteFailed`]
+    ///   with the transaction hash.
     #[allow(
         clippy::too_many_arguments,
         reason = "the account identity, the rule and its auth rules, the policy and its \
@@ -2828,7 +2872,7 @@ impl SignersManager {
         ];
         let rule_locks = borrowed(&guards, &compared);
         let submitted = submit(LockedSubmission::new(&rule_locks), invoke_args).await?;
-        let outcome = match extract_u32_return(&submitted.return_val, "add_policy") {
+        let mut outcome = match extract_u32_return(&submitted.return_val, "add_policy") {
             Err(cause) => PolicyAttachOutcome::UnparsedReturn(observe_failed_after(
                 rule_id,
                 smart_account_redacted,
@@ -2867,13 +2911,20 @@ impl SignersManager {
                 }
             }
         };
-        self.write_pin_rows(
+        let pinned = self.write_pin_rows(
             rule_id,
             smart_account_redacted,
             pin_update,
             PinsUpdateReason::PolicyAdded,
+            Some(&submitted),
             request_id,
         );
+        // A refusal of the recording stays: it says more about the chain.
+        if let PolicyAttachOutcome::Recorded { recorded, .. } = &mut outcome
+            && recorded.is_ok()
+        {
+            *recorded = pinned;
+        }
         Ok(ConfirmedPolicyAttach { submitted, outcome })
     }
 
@@ -2939,7 +2990,8 @@ impl SignersManager {
     ///
     /// `Err` when the entry returned before a confirmation; nothing was
     /// recorded. `Ok` once the transaction confirmed, with `recorded` the
-    /// outcome of the threshold recording, `Ok(())` for any other policy.
+    /// refusal of the threshold recording, otherwise the outcome of the pins
+    /// row.
     ///
     /// # Errors
     ///
@@ -2952,8 +3004,9 @@ impl SignersManager {
     ///   [`SaError::AuthEntryConstructionFailed`] when the budget elapses.
     /// - The rule read errors and the errors of `submit`.
     /// - After confirmation, `recorded` carries
-    ///   [`SaError::BaselineWriteFailed`] (stage `observe` or `write`) or
-    ///   [`SaError::SignerSetDiverged`] with the transaction hash.
+    ///   [`SaError::BaselineWriteFailed`] (stage `observe` or `write`),
+    ///   [`SaError::SignerSetDiverged`] or [`SaError::PinRecordWriteFailed`]
+    ///   with the transaction hash.
     #[allow(
         clippy::too_many_arguments,
         reason = "the account identity, the rule and its auth rules, the policy id, the source \
@@ -3073,17 +3126,19 @@ impl SignersManager {
         } else {
             Ok(())
         };
-        self.write_pin_rows(
+        let pinned = self.write_pin_rows(
             rule_id,
             smart_account_redacted,
             pin_record.map(PlannedPinUpdate::unchanged),
             PinsUpdateReason::PolicyRemoved,
+            Some(&submitted),
             request_id,
         );
         Ok(ConfirmedThresholdChange {
             submitted,
             parsed: (),
-            recorded,
+            // A refusal of the recording stays: it says more about the chain.
+            recorded: recorded.and(pinned),
         })
     }
 
@@ -3231,17 +3286,19 @@ impl SignersManager {
                 request_id,
             )
             .await;
-        self.write_pin_rows(
+        let pinned = self.write_pin_rows(
             rule_id,
             smart_account_redacted,
             pin_record.map(PlannedPinUpdate::unchanged),
             PinsUpdateReason::PolicyRemoved,
+            Some(&submitted),
             request_id,
         );
         Ok(ConfirmedThresholdChange {
             submitted,
             parsed: (),
-            recorded,
+            // A refusal of the recording stays: it says more about the chain.
+            recorded: recorded.and(pinned),
         })
     }
 
@@ -5009,7 +5066,8 @@ impl SignersManager {
     ///   [`SaError::ContractInstanceUnsupported`]: a new verifier of a pinned
     ///   rule was refused under "Pin record".
     /// - [`SaError::VerifierHashDrift`] / [`SaError::PolicyHashDrift`] /
-    ///   [`SaError::PinnedPolicyAbsent`] / [`SaError::PinCheckUnavailable`]:
+    ///   [`SaError::PinnedPolicyAbsent`] / [`SaError::PolicyPinMissing`] /
+    ///   [`SaError::PinCheckUnavailable`]:
     ///   the pinned-hash drift check of the rule refused before signing.
     #[allow(
         clippy::too_many_arguments,
@@ -6494,9 +6552,13 @@ impl SignersManager {
     /// `build` receives the locked writer, so a row that anchors the chain
     /// tip reads it inside the same critical section as the write. A
     /// poisoned writer lock marks the manager's audit writer degraded and
-    /// returns [`BaselineWriteError::Poisoned`]; a failed write returns
-    /// [`BaselineWriteError::Write`]. Nothing is written in either case.
-    fn write_state_row(
+    /// returns [`BaselineWriteError::Poisoned`] with nothing written. A
+    /// failed write returns [`BaselineWriteError::Write`]; when it failed
+    /// after the row reached the file, the row stays. A later open of the log
+    /// accepts it, unless this writer refused another row behind it: on an
+    /// anchored log the anchor then names the refused state, the open refuses
+    /// with a tip-anchor mismatch, and `audit reanchor` comes first.
+    pub(super) fn write_state_row(
         &self,
         build: impl FnOnce(&AuditWriter) -> AuditEntry,
     ) -> Result<(), BaselineWriteError> {
@@ -6566,7 +6628,8 @@ impl SignersManager {
     ///   log usually refuses them as well.
     ///
     /// Returns the added ids, or the refusal of the outcome or of a state
-    /// row write.
+    /// row write. A pin row that is not written is a warning beside such a
+    /// refusal, and [`SaError::PinRecordWriteFailed`] otherwise.
     fn record_confirmed_add<Ids: AsRef<[u32]>>(
         &self,
         verb: &str,
@@ -6600,16 +6663,18 @@ impl SignersManager {
                         },
                     )?;
                 }
-                Ok(added_ids)
+                Ok((added_ids, mutation.submitted))
             });
-        self.write_pin_rows(
+        let pinned = self.write_pin_rows(
             rule_id,
             smart_account_redacted,
             confirmed.pin_update,
             PinsUpdateReason::SignerAdded,
+            recorded.as_ref().ok().map(|(_, submitted)| submitted),
             request_id,
         );
-        recorded
+        let (added_ids, _) = recorded?;
+        pinned.map(|()| added_ids)
     }
 
     /// Writes the pin rows a wallet mutation of rule `rule_id` planned: the
@@ -6619,25 +6684,32 @@ impl SignersManager {
     /// Every caller holds the rule's lock, from the read of the record it
     /// planned from through this write, so no other wallet verb on the rule
     /// writes a pin row in between.
+    ///
+    /// # Errors
+    ///
+    /// [`SaError::PinRecordWriteFailed`] with the reason of the first row that
+    /// was not written; every row is attempted. `submitted` is the confirmed
+    /// change the rows record, `None` when nothing was submitted.
     fn write_pin_rows(
         &self,
         rule_id: u32,
         smart_account_redacted: &str,
         pin_update: Option<PlannedPinUpdate>,
         reason: PinsUpdateReason,
+        submitted: Option<&crate::submit::SubmitInvokeResult>,
         request_id: &str,
-    ) {
+    ) -> Result<(), SaError> {
         let Some(update) = pin_update else {
-            return;
+            return Ok(());
         };
-        crate::managers::verifiers::write_pending_override_rows(
+        let overrides = crate::managers::verifiers::write_pending_override_rows(
             self,
             smart_account_redacted,
             rule_id,
             request_id,
             &update.pending_overrides,
         );
-        crate::managers::verifiers::write_pins_updated_row(
+        let pins = crate::managers::verifiers::write_pins_updated_row(
             self,
             smart_account_redacted,
             rule_id,
@@ -6645,6 +6717,15 @@ impl SignersManager {
             &update.record,
             request_id,
         );
+        overrides.and(pins).map_err(|e| {
+            pin_record_write_failed(
+                rule_id,
+                smart_account_redacted,
+                submitted,
+                baseline_write_reason(&e.to_string()),
+                request_id,
+            )
+        })
     }
 
     /// Fetches the on-chain `ContextRule` via the primary RPC (simulate read-only).
@@ -7721,15 +7802,15 @@ pub(super) struct ConfirmedThresholdChange<T> {
     /// id, `None` only when the return value is not a `u32`; nothing for a
     /// detach.
     pub(super) parsed: T,
-    /// The outcome of the observation, the validation and the threshold row
-    /// after confirmation; `Ok(())` for a policy other than the
-    /// simple-threshold policy.
+    /// The refusal of the observation, the validation or the threshold row of
+    /// the simple-threshold policy after confirmation, otherwise the outcome
+    /// of the pin rows.
     pub(super) recorded: Result<(), SaError>,
 }
 
 /// Why an audit row was not written.
 #[derive(Debug, thiserror::Error)]
-enum BaselineWriteError {
+pub(super) enum BaselineWriteError {
     /// The audit-log writer lock is poisoned.
     #[error("the audit-log writer lock is poisoned")]
     Poisoned,
@@ -8003,6 +8084,31 @@ fn snapshot_of_rule(
         redacted_reason: format!("get_context_rule: the observed signer set is malformed: {e}"),
     })?;
     Ok(snapshot)
+}
+
+/// The [`SaError::PinRecordWriteFailed`] of a pin or override row of rule
+/// `rule_id` that was not written because of `reason`, a bounded text.
+///
+/// `submitted` is the confirmed change the row records, which the error names
+/// and whose signed request it carries. `None` when nothing was submitted.
+pub(super) fn pin_record_write_failed(
+    rule_id: u32,
+    smart_account_redacted: &str,
+    submitted: Option<&crate::submit::SubmitInvokeResult>,
+    reason: String,
+    request_id: &str,
+) -> SaError {
+    let error = SaError::PinRecordWriteFailed {
+        rule_id,
+        smart_account_redacted: RedactedStrkey::from_already_redacted(smart_account_redacted),
+        tx_hash: submitted.map(|submitted| submitted.tx_hash.clone()),
+        reason,
+        request_id: request_id.to_owned(),
+    };
+    match submitted {
+        Some(submitted) => submitted.confirmed_error(error),
+        None => error,
+    }
 }
 
 /// The [`SaError::BaselineWriteFailed`] at stage `observe` of a confirmed

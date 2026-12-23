@@ -600,7 +600,9 @@ pub enum CredentialsError {
     /// whose pin record holds policy pins while the rule has no policy on
     /// chain. It carries `SaError::PinnedVerifierAbsent` too, the refusal of
     /// a rule holding a live `External` signer whose pin record pins no
-    /// verifier, and `SaError::WasmPinIncomplete`, the refusal of a rule
+    /// verifier, `SaError::PolicyPinMissing`, the refusal of a rule holding a
+    /// live policy whose pin record pins no policy, and
+    /// `SaError::WasmPinIncomplete`, the refusal of a rule
     /// whose pin record holds eight-byte hash prefixes. It carries
     /// `SaError::NetworkRpcDivergence` when the RPCs disagree before the
     /// drift check runs, and `SaError::AuditLog` on an audit-log integrity
@@ -2886,6 +2888,7 @@ async fn check_passkey_rules(
 /// (infrastructure failures: `NetworkRpcDivergence`, `DeploymentFailed`,
 /// `MultiplePinnedHashesUnsupported`, `AuditLog`) emit no drift row. Neither
 /// do `PinnedVerifierAbsent` from `verify_pinned_verifier_against_chain`,
+/// `PolicyPinMissing` from `verify_pinned_policy_against_chain`,
 /// `PinnedPolicyAbsent` from `verify_policy_pins_present`, and
 /// `WasmPinIncomplete` from any reader of a pin record of eight-byte
 /// prefixes. Wrapping them in
@@ -5304,6 +5307,31 @@ registered_at_unix_ms = 1700000000000
                 }
             ),
             "inner source must be PinnedPolicyAbsent: {source:?}"
+        );
+    }
+
+    /// A live policy the pin record does not pin writes no drift row: it
+    /// routes to `DriftCheckUnavailable` like the absent-policy refusal.
+    #[test]
+    fn drift_err_route_policy_pin_missing_routes_to_drift_check_unavailable() {
+        use stellar_agent_core::observability::RedactedStrkey;
+
+        let sa_err = crate::SaError::PolicyPinMissing {
+            rule_id: 4,
+            policy_redacted: RedactedStrkey::from_already_redacted("CBBBB...BBBBB"),
+            smart_account_redacted: RedactedStrkey::from_already_redacted("CAAAA...AAAAA"),
+            request_id: "req-id-policy-pin".to_owned(),
+        };
+        let result = drift_err_route(sa_err);
+        let CredentialsError::DriftCheckUnavailable { ref source } = result else {
+            panic!("PolicyPinMissing must route to DriftCheckUnavailable: {result:?}");
+        };
+        assert!(
+            matches!(
+                source.as_ref(),
+                crate::SaError::PolicyPinMissing { rule_id: 4, .. }
+            ),
+            "inner source must be PolicyPinMissing: {source:?}"
         );
     }
 

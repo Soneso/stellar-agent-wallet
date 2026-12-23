@@ -242,8 +242,10 @@ pub struct Ed25519RuleSigner<'a> {
 /// - a rule with no policy on chain whose pin record holds policy pins
 ///   refuses with [`SaError::PinnedPolicyAbsent`]. A rule with a live
 ///   `External` signer whose pin record pins no verifier refuses with
-///   [`SaError::PinnedVerifierAbsent`]. A rule whose pin record holds
-///   eight-byte hash prefixes refuses with [`SaError::WasmPinIncomplete`].
+///   [`SaError::PinnedVerifierAbsent`], and one with a live policy whose pin
+///   record pins no policy with [`SaError::PolicyPinMissing`]. A rule whose
+///   pin record holds eight-byte hash prefixes refuses with
+///   [`SaError::WasmPinIncomplete`].
 ///   None of them writes a drift row;
 /// - any other failure of the address fetch or of a check (RPC failure or
 ///   divergence, audit-log integrity error, a record with more than one
@@ -2685,7 +2687,8 @@ async fn run_rule_checks(
 ///
 /// - [`SaError::VerifierHashDrift`] / [`SaError::PolicyHashDrift`] /
 ///   [`SaError::PinnedPolicyAbsent`] / [`SaError::PinnedVerifierAbsent`] /
-///   [`SaError::WasmPinIncomplete`] unchanged from the check.
+///   [`SaError::PolicyPinMissing`] / [`SaError::WasmPinIncomplete`] unchanged
+///   from the check.
 /// - [`SaError::VerifierWasmRevoked`] / [`SaError::VerifierWasmRetired`]
 ///   unchanged from the status gate, with no drift row.
 /// - [`SaError::PinCheckUnavailable`] for every other failure, including the
@@ -2725,6 +2728,7 @@ async fn run_pin_check(
                 | SaError::PolicyHashDrift { .. }
                 | SaError::PinnedPolicyAbsent { .. }
                 | SaError::PinnedVerifierAbsent { .. }
+                | SaError::PolicyPinMissing { .. }
                 | SaError::WasmPinIncomplete { .. }
                 | SaError::VerifierWasmRevoked { .. }
                 | SaError::VerifierWasmRetired { .. }),

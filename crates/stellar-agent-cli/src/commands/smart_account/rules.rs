@@ -586,8 +586,9 @@ struct CreateArgs {
     /// multicall`, the rule and signer write verbs, and `smart-account
     /// migrate-verifier` for the rule's policies. A rule whose record holds
     /// policy pins while the rule has no policy on chain refuses with
-    /// `sa.pinned_policy_absent`. A rule holding an `External` signer while
-    /// its record pins no verifier refuses with `sa.pinned_verifier_absent`,
+    /// `sa.pinned_policy_absent`, and a rule with a live policy whose record
+    /// pins none with `sa.policy_pin_missing`. A rule holding an `External`
+    /// signer while its record pins no verifier refuses with `sa.pinned_verifier_absent`,
     /// a rule whose record holds eight-byte hash prefixes with
     /// `sa.wasm_pin_incomplete`, and a check that cannot run with
     /// `sa.pin_check_unavailable`.

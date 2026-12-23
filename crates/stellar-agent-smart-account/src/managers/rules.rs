@@ -61,11 +61,12 @@ use stellar_xdr::{
 use tracing::warn;
 
 use crate::SaError;
+use crate::error::baseline_write_reason;
 use crate::managers::signers::{
-    BorrowedRuleLocks, ConfirmedPolicyAttach, ConfirmedThresholdChange, PinOverrides,
-    PolicyAttachOutcome, ReadOnlySimulateErrors, SignersManager, V1Handling,
+    BaselineWriteError, BorrowedRuleLocks, ConfirmedPolicyAttach, ConfirmedThresholdChange,
+    PinOverrides, PolicyAttachOutcome, ReadOnlySimulateErrors, SignersManager, V1Handling,
     decode_context_rule_counts, encode_delegated_signer_scval, encode_external_signer_scval,
-    simulate_read_only_at_ledger_with_client,
+    pin_record_write_failed, simulate_read_only_at_ledger_with_client,
 };
 use crate::managers::verifiers::{PinnedKind, pin_referenced_contracts, scaddress_cache_key};
 use crate::signers::THRESHOLD_POLICY_WASM_HASHES;
@@ -458,15 +459,19 @@ pub enum PinStatus {
     /// corresponds to `SaError::VerifierHashDrift` / `PolicyHashDrift`; or,
     /// for the policy half, the pin record holds policy pins while the rule
     /// has no policy on chain, which corresponds to
-    /// `SaError::PinnedPolicyAbsent` (the observed list is then empty).
+    /// `SaError::PinnedPolicyAbsent` (the observed list is then empty); or a
+    /// live contract the pin record does not pin, which corresponds to
+    /// `SaError::PinnedVerifierAbsent` / `PolicyPinMissing`.
     Drift,
     /// Infrastructure error prevented comparison; no drift audit row emitted.
     Unavailable,
-    /// No `SaContextRuleCreated` audit row found for this rule; the rule was
-    /// installed before wasm-hash pinning was enabled, or via a non-wallet path.
+    /// The audit log holds no pin record for this rule, whether or not the
+    /// rule holds a verifier or a policy: the rule was installed outside the
+    /// wallet or before it pinned hashes, or its created row was not written
+    /// ([`SaError::PinRecordWriteFailed`]).
     NoPin,
-    /// The on-chain rule has no verifier or policy contracts
-    /// (Delegated-only rule, no contract to check).
+    /// The rule has a pin record, and this half has nothing to compare: the
+    /// rule holds no verifier, or it holds no policy and its record pins none.
     NoContracts,
 }
 
@@ -615,13 +620,18 @@ impl ContextRuleManager {
 
     // ─── Audit-emission helper ────────────────────────────────────────────────
 
-    /// Writes `entry` to the first available audit writer.
+    /// Writes `entry` to the first available audit writer. A caller whose row
+    /// is not required discards the result: a failure is already logged.
+    ///
+    /// # Errors
+    ///
+    /// The error of [`dispatch_audit_emission`].
     fn write_audit_entry(
         &self,
         per_method: Option<&mut AuditWriter>,
         entry: AuditEntry,
         op_label: &'static str,
-    ) {
+    ) -> Result<(), BaselineWriteError> {
         // Distribute a health handle when a signers_manager is wired (production
         // path); `None` in test / builder paths where signers_manager is absent.
         let health = self.signers_manager.as_ref().map(|sm| sm.health_handle());
@@ -631,7 +641,7 @@ impl ContextRuleManager {
             entry,
             op_label,
             health.as_ref(),
-        );
+        )
     }
 
     /// Writes the `SaRawInvocation` row of a refused or failed call: `err`'s
@@ -654,7 +664,7 @@ impl ContextRuleManager {
             &self.chain_id,
             request_id,
         );
-        self.write_audit_entry(per_method, raw, op_label);
+        let _ = self.write_audit_entry(per_method, raw, op_label);
     }
 
     /// Writes the `SaRawInvocation` row for a metadata update (`update_name`
@@ -695,9 +705,9 @@ impl ContextRuleManager {
                     &self.chain_id,
                     request_id,
                 );
-                self.write_audit_entry(audit_writer.as_deref_mut(), raw, op_label);
+                let _ = self.write_audit_entry(audit_writer.as_deref_mut(), raw, op_label);
                 let typed = build_typed(smart_account_redacted);
-                self.write_audit_entry(audit_writer.as_deref_mut(), typed, op_label);
+                let _ = self.write_audit_entry(audit_writer.as_deref_mut(), typed, op_label);
             }
             Err(err) => self.write_failure_row(
                 audit_writer.as_deref_mut(),
@@ -944,7 +954,7 @@ impl ContextRuleManager {
     /// # Statuses after confirmation
     ///
     /// Match these errors through [`SaError::inner`]. The rule exists on chain
-    /// without a baseline in each case.
+    /// in each case, without a baseline except in the last one.
     ///
     /// - [`SaError::InstallStateMismatch`] without a rule id: the return
     ///   value did not carry the new rule's id, so no override row and no
@@ -954,6 +964,11 @@ impl ContextRuleManager {
     /// - [`SaError::BaselineWriteFailed`] with the transaction hash: the rule
     ///   was not observed (stage `observe`) or its baseline row was not
     ///   written (stage `write`).
+    /// - [`SaError::PinRecordWriteFailed`] with the transaction hash: the rule
+    ///   is baselined, and its `SaContextRuleCreated` row or an override row
+    ///   was not written. Without the created row the rule has no pin record,
+    ///   and later signatures under it do not compare its code. A refused row
+    ///   beside one of the errors above is a warning in the log.
     ///
     /// # Errors
     ///
@@ -963,7 +978,8 @@ impl ContextRuleManager {
     /// - [`SaError::SignersManagerNotConfigured`]: no signers manager is
     ///   configured.
     /// - [`SaError::VerifierHashDrift`] / [`SaError::PolicyHashDrift`] /
-    ///   [`SaError::PinnedPolicyAbsent`] / [`SaError::PinCheckUnavailable`]:
+    ///   [`SaError::PinnedPolicyAbsent`] / [`SaError::PolicyPinMissing`] /
+    ///   [`SaError::PinCheckUnavailable`]:
     ///   the pinned-hash drift check of a non-zero rule in `auth_rule_ids`
     ///   refused before signing.
     /// - [`SaError::SignerSetDiverged`] / [`SaError::SignerSetMissingBaseline`] /
@@ -993,6 +1009,8 @@ impl ContextRuleManager {
     /// - [`SaError::InstallStateMismatch`] / [`SaError::BaselineWriteFailed`]:
     ///   the install confirmed and was not baselined; see "Statuses after
     ///   confirmation".
+    /// - [`SaError::PinRecordWriteFailed`]: the install confirmed and a row of
+    ///   its pin record was not written; see "Statuses after confirmation".
     #[allow(
         clippy::too_many_arguments,
         reason = "irreducible auth-+rule-+signer-+observability+pin-flags arg set"
@@ -1149,7 +1167,7 @@ impl ContextRuleManager {
 
         // The rule is on chain: its pin record is written whatever the
         // baseline step returns.
-        crate::managers::verifiers::write_pending_override_rows(
+        let overrides = crate::managers::verifiers::write_pending_override_rows(
             sm,
             &smart_account_redacted,
             rule_id,
@@ -1163,7 +1181,7 @@ impl ContextRuleManager {
             &self.chain_id,
             &request_id,
         );
-        self.write_audit_entry(
+        let created = self.write_audit_entry(
             audit_writer.as_deref_mut(),
             created,
             "install_rule: SaContextRuleCreated",
@@ -1192,6 +1210,24 @@ impl ContextRuleManager {
             );
             return Err(e);
         }
+        if let Err(e) = overrides.and(created) {
+            let e = pin_record_write_failed(
+                rule_id,
+                &smart_account_redacted,
+                Some(&submitted),
+                baseline_write_reason(&e.to_string()),
+                &request_id,
+            );
+            self.write_failure_row(
+                audit_writer.as_deref_mut(),
+                &smart_account_redacted,
+                &e,
+                auth_rule_ids_count,
+                &request_id,
+                "install_rule: SaRawInvocation (pin record)",
+            );
+            return Err(e);
+        }
 
         let raw = AuditEntry::new_sa_raw_invocation(
             &smart_account_redacted,
@@ -1202,7 +1238,7 @@ impl ContextRuleManager {
             &self.chain_id,
             &request_id,
         );
-        self.write_audit_entry(
+        let _ = self.write_audit_entry(
             audit_writer.as_deref_mut(),
             raw,
             "install_rule: SaRawInvocation",
@@ -1621,7 +1657,7 @@ impl ContextRuleManager {
                     &self.chain_id,
                     &request_id,
                 );
-                self.write_audit_entry(
+                let _ = self.write_audit_entry(
                     audit_writer.as_deref_mut(),
                     deleted,
                     "delete_rule: SaContextRuleDeleted",
@@ -1635,7 +1671,7 @@ impl ContextRuleManager {
                     &self.chain_id,
                     &request_id,
                 );
-                self.write_audit_entry(
+                let _ = self.write_audit_entry(
                     audit_writer.as_deref_mut(),
                     raw,
                     "delete_rule: SaRawInvocation",
@@ -1813,7 +1849,7 @@ impl ContextRuleManager {
     ///   rule was refused under "Pin record", or its executable could not be
     ///   observed.
     /// - [`SaError::VerifierHashDrift`] / [`SaError::PolicyHashDrift`] /
-    ///   [`SaError::PinnedPolicyAbsent`] /
+    ///   [`SaError::PinnedPolicyAbsent`] / [`SaError::PolicyPinMissing`] /
     ///   [`SaError::PinnedVerifierAbsent`] / [`SaError::PinCheckUnavailable`]:
     ///   the pinned-hash drift check of a non-zero rule in `auth_rule_ids`
     ///   refused before signing.
@@ -1828,6 +1864,8 @@ impl ContextRuleManager {
     ///   with the transaction hash: the simple-threshold attach confirmed and
     ///   its threshold was not recorded, or (stage `observe`) any attach
     ///   confirmed with a return value that carries no policy id.
+    /// - [`SaError::PinRecordWriteFailed`] with the transaction hash: the
+    ///   attach confirmed and a row of the pin record was not written.
     /// - [`SaError::NetworkRpcDivergence`]: the two endpoints disagree on the
     ///   policy's executable.
     /// - [`SaError::AuthEntryConstructionFailed`]: transport/XDR failure, or
@@ -1932,7 +1970,7 @@ impl ContextRuleManager {
                         &self.chain_id,
                         &request_id,
                     );
-                    self.write_audit_entry(
+                    let _ = self.write_audit_entry(
                         audit_writer.as_deref_mut(),
                         policy_added,
                         "add_policy: SaPolicyAdded",
@@ -1949,7 +1987,7 @@ impl ContextRuleManager {
                             &self.chain_id,
                             &request_id,
                         );
-                        self.write_audit_entry(
+                        let _ = self.write_audit_entry(
                             audit_writer.as_deref_mut(),
                             raw,
                             "add_policy: SaRawInvocation",
@@ -2172,7 +2210,7 @@ impl ContextRuleManager {
     /// - [`SaError::SignersManagerNotConfigured`]: no signers manager is
     ///   configured; the refusal names `rule_id`.
     /// - [`SaError::VerifierHashDrift`] / [`SaError::PolicyHashDrift`] /
-    ///   [`SaError::PinnedPolicyAbsent`] /
+    ///   [`SaError::PinnedPolicyAbsent`] / [`SaError::PolicyPinMissing`] /
     ///   [`SaError::PinnedVerifierAbsent`] / [`SaError::PinCheckUnavailable`]:
     ///   the pinned-hash drift check of a non-zero rule in `auth_rule_ids`
     ///   refused before signing.
@@ -2190,6 +2228,8 @@ impl ContextRuleManager {
     /// - [`SaError::BaselineWriteFailed`] / [`SaError::SignerSetDiverged`]
     ///   with the transaction hash: the simple-threshold detach confirmed and
     ///   its threshold change was not recorded.
+    /// - [`SaError::PinRecordWriteFailed`] with the transaction hash: the
+    ///   detach confirmed and the pins row was not written.
     /// - [`SaError::AuthEntryConstructionFailed`]: transport/XDR failure, or
     ///   at stage `rule_lock` a rule's lock not acquired within the signers
     ///   manager's timeout.
@@ -2273,7 +2313,7 @@ impl ContextRuleManager {
                     &self.chain_id,
                     &request_id,
                 );
-                self.write_audit_entry(
+                let _ = self.write_audit_entry(
                     audit_writer.as_deref_mut(),
                     policy_removed,
                     "remove_policy: SaPolicyRemoved",
@@ -2289,7 +2329,7 @@ impl ContextRuleManager {
                             &self.chain_id,
                             &request_id,
                         );
-                        self.write_audit_entry(
+                        let _ = self.write_audit_entry(
                             audit_writer.as_deref_mut(),
                             raw,
                             "remove_policy: SaRawInvocation",
@@ -2868,14 +2908,16 @@ impl ContextRuleManager {
     ///   row was emitted. For the policy half also: the rule has no policy on
     ///   chain while its pin record holds policy pins
     ///   (`SaError::PinnedPolicyAbsent`, no audit row); the observed policy
-    ///   list is then empty.
+    ///   list is then empty. A live contract while the record pins none of
+    ///   its kind (`SaError::PinnedVerifierAbsent` / `PolicyPinMissing`) is
+    ///   drift too, with no audit row and no observed hash.
     /// - `"unavailable"`: any other `SaError` (infrastructure failure; no
     ///   drift audit row emitted).
-    /// - `"no_pin"`: no pin row exists for this rule (the rule was
-    ///   installed through a non-wallet path).
-    /// - `"no_contracts"`: the on-chain rule has no verifier / policy
-    ///   contracts (Delegated-only rule) and, for the policy half, the pin
-    ///   record holds no policy pin.
+    /// - `"no_pin"`, for both halves: the rule has no pin record, whether or
+    ///   not it holds a verifier or a policy.
+    /// - `"no_contracts"`: the rule has a pin record and no verifier / policy
+    ///   contract on chain; for the policy half, the record also holds no
+    ///   policy pin.
     ///
     /// # Source account
     ///
@@ -2931,18 +2973,14 @@ impl ContextRuleManager {
         ) {
             Ok(Some(r)) => r,
             Ok(None) => {
-                // No pin record: rule installed before wasm-hash pinning was enabled, or via non-wallet path.
-                let no_contracts = verifier_addrs.is_empty() && policy_addrs.is_empty();
-                let status = if no_contracts {
-                    PinStatus::NoContracts
-                } else {
-                    PinStatus::NoPin
-                };
+                // Without a record a later signature compares no code, also
+                // for a contract the rule gains later, so an empty rule is
+                // reported as unpinned too.
                 return Ok(VerifyPinsResult {
                     smart_account: smart_account_strkey,
                     rule_id,
-                    verifier_pin_status: status.clone(),
-                    policy_pin_status: status,
+                    verifier_pin_status: PinStatus::NoPin,
+                    policy_pin_status: PinStatus::NoPin,
                     pinned_verifier_hashes: vec![],
                     pinned_policy_hashes: vec![],
                     observed_verifier_hashes: vec![],
@@ -5956,51 +5994,53 @@ pub(crate) async fn check_rule_not_expired_standalone(
 const AUTH_DIGEST_PREFIX_OK: &str = "sa_ok___";
 
 /// Writes `entry` to `per_method` if present, else to `fallback` if present.
+/// Without either, nothing is written and the call succeeds.
 ///
-/// All write failures are warn-logged but never propagated. The fallback lock
-/// scope is strictly synchronous and is never held across `.await`, mirroring
-/// the pattern in `SignersManager` at
+/// The fallback lock scope is strictly synchronous and is never held across
+/// `.await`, mirroring the pattern in `SignersManager` at
 /// `crates/stellar-agent-smart-account/src/managers/signers.rs`.
 ///
-/// On mutex poison (`Err(_poison)` from `fallback.lock()`), marks the session
-/// degraded via `health` (if `Some`) and warns, then returns without writing.
+/// # Errors
+///
+/// The error of the chosen writer, warn-logged here:
+/// [`BaselineWriteError::Write`] when it refused the row, and
+/// [`BaselineWriteError::Poisoned`] when the fallback's lock is poisoned,
+/// which also marks the session degraded via `health` (if `Some`).
 fn dispatch_audit_emission(
     per_method: Option<&mut AuditWriter>,
     fallback: Option<&Arc<Mutex<AuditWriter>>>,
     entry: AuditEntry,
     op_label: &'static str,
     health: Option<&AuditWriterHealthHandle>,
-) {
+) -> Result<(), BaselineWriteError> {
     match per_method {
-        Some(writer) => {
-            if let Err(e) = writer.write_entry(entry) {
-                warn!(error = %e, op = %op_label, "audit write failed (per-method writer)");
-            }
-        }
+        Some(writer) => writer.write_entry(entry).map_err(|e| {
+            warn!(error = %e, op = %op_label, "audit write failed (per-method writer)");
+            BaselineWriteError::Write(e)
+        }),
         None => {
-            if let Some(arc) = fallback {
-                match arc.lock() {
-                    Ok(mut guard) => {
-                        if let Err(e) = guard.write_entry(entry) {
-                            warn!(
-                                error = %e,
-                                op = %op_label,
-                                "audit write failed (self.audit_writer fallback)"
-                            );
-                        }
-                    }
-                    Err(_poison) => {
-                        if let Some(h) = health {
-                            h.mark_degraded();
-                        }
-                        warn!(
-                            target: "stellar_agent::audit",
-                            op = %op_label,
-                            "audit-writer mutex poisoned; audit row dropped"
-                        );
-                    }
+            let Some(arc) = fallback else {
+                return Ok(());
+            };
+            let Ok(mut guard) = arc.lock() else {
+                if let Some(h) = health {
+                    h.mark_degraded();
                 }
-            }
+                warn!(
+                    target: "stellar_agent::audit",
+                    op = %op_label,
+                    "audit-writer mutex poisoned; audit row dropped"
+                );
+                return Err(BaselineWriteError::Poisoned);
+            };
+            guard.write_entry(entry).map_err(|e| {
+                warn!(
+                    error = %e,
+                    op = %op_label,
+                    "audit write failed (self.audit_writer fallback)"
+                );
+                BaselineWriteError::Write(e)
+            })
         }
     }
 }
@@ -6102,10 +6142,11 @@ pub(crate) fn sa_error_to_invocation_result(
         // Multi-hash guard fires before any signing attempt; signing aborted
         // fail-closed.
         | SaError::MultiplePinnedHashesUnsupported { .. }
-        // Policy pins with no policy on chain, and a live verifier the pin
-        // record does not pin, refuse before any signing attempt.
+        // Policy pins with no policy on chain, and a live verifier or policy
+        // the pin record does not pin, refuse before any signing attempt.
         | SaError::PinnedPolicyAbsent { .. }
         | SaError::PinnedVerifierAbsent { .. }
+        | SaError::PolicyPinMissing { .. }
         // A selected pin record of eight-byte prefixes refuses before any
         // signing attempt.
         | SaError::WasmPinIncomplete { .. }
@@ -6149,10 +6190,11 @@ pub(crate) fn sa_error_to_invocation_result(
             None => SaInvocationResult::PreSubmissionRefused,
             Some(_) => SaInvocationResult::PostSubmitVerificationFailed,
         },
-        // BaselineWriteFailed: with a transaction hash a signer mutation
-        // confirmed and its resulting state was not recorded; without one a
-        // read-only verb sent nothing.
-        SaError::BaselineWriteFailed { tx_hash, .. } => match tx_hash {
+        // With a transaction hash a change confirmed, and the audit log did
+        // not confirm its resulting state or a row of its pin record; without
+        // one a read-only verb sent nothing.
+        SaError::BaselineWriteFailed { tx_hash, .. }
+        | SaError::PinRecordWriteFailed { tx_hash, .. } => match tx_hash {
             None => SaInvocationResult::PreSubmissionRefused,
             Some(_) => SaInvocationResult::PostSubmitVerificationFailed,
         },
@@ -6295,8 +6337,9 @@ struct KindPinReport {
 ///
 /// Each address is checked against the rule's pin record through the kind's
 /// check function. The kind's drift refusal sets `Drift` and records the
-/// observed hash. A live verifier the record does not pin
-/// ([`SaError::PinnedVerifierAbsent`]) sets `Drift` with no observed hash.
+/// observed hash. A live verifier or policy the record does not pin
+/// ([`SaError::PinnedVerifierAbsent`], [`SaError::PolicyPinMissing`]) sets
+/// `Drift` with no observed hash.
 /// Any other refusal sets `Unavailable` and records its wire code if none is
 /// recorded yet. With no address, a verifier half is `NoContracts`; a policy
 /// half is `NoContracts` when the pin record holds no policy pin, `Drift`
@@ -6406,9 +6449,10 @@ async fn verify_kind_pins(
                     .observed_executable
                     .push(executable.and_then(non_wasm_executable_summary));
             }
-            // A live verifier the record does not pin is drift with no
-            // observed hash: the check refused before reading the verifier.
-            (PinnedKind::Verifier, Err(SaError::PinnedVerifierAbsent { .. })) => {
+            // A live verifier or policy the record does not pin is drift with
+            // no observed hash: the check refused before reading the contract.
+            (PinnedKind::Verifier, Err(SaError::PinnedVerifierAbsent { .. }))
+            | (PinnedKind::Policy, Err(SaError::PolicyPinMissing { .. })) => {
                 report.status = PinStatus::Drift;
             }
             (_, Err(e)) => {
@@ -8443,6 +8487,13 @@ mod tests {
             reason: "audit writer poisoned".to_owned(),
             request_id: "req".to_owned(),
         };
+        let pin_record_write_failed = |tx_hash: Option<String>| SaError::PinRecordWriteFailed {
+            rule_id: 1,
+            smart_account_redacted: redacted(),
+            tx_hash,
+            reason: "audit writer poisoned".to_owned(),
+            request_id: "req".to_owned(),
+        };
         let schedule_failed =
             |failure_reason: TimelockScheduleFailureReason| SaError::TimelockScheduleFailed {
                 failure_reason,
@@ -8632,6 +8683,26 @@ mod tests {
                 "baseline_write_failed_with_tx_hash",
                 baseline_write_failed(Some("cd".repeat(32))).after_signed_request(Some(456)),
                 SaInvocationResult::PostSubmitVerificationFailed,
+            ),
+            (
+                "pin_record_write_failed_no_tx_hash",
+                pin_record_write_failed(None),
+                SaInvocationResult::PreSubmissionRefused,
+            ),
+            (
+                "pin_record_write_failed_with_tx_hash",
+                pin_record_write_failed(Some("cd".repeat(32))).after_signed_request(Some(456)),
+                SaInvocationResult::PostSubmitVerificationFailed,
+            ),
+            (
+                "policy_pin_missing",
+                SaError::PolicyPinMissing {
+                    rule_id: 1,
+                    policy_redacted: redacted(),
+                    smart_account_redacted: redacted(),
+                    request_id: "req".to_owned(),
+                },
+                SaInvocationResult::PreSubmissionRefused,
             ),
             (
                 "timelock_schedule_simulation_failed",
@@ -11586,12 +11657,16 @@ mod tests {
         );
 
         // Call dispatch_audit_emission; must not panic.
-        dispatch_audit_emission(
+        let written = dispatch_audit_emission(
             None,            // no per-method writer
             Some(&fallback), // poisoned fallback
             entry,
             "test_poison",
             Some(&handle),
+        );
+        assert!(
+            matches!(written, Err(BaselineWriteError::Poisoned)),
+            "the refused row is returned: {written:?}"
         );
 
         // The health latch must flip to degraded.
@@ -11603,6 +11678,22 @@ mod tests {
             handle.is_degraded(),
             "handle must also observe degraded (shared Arc)"
         );
+    }
+
+    /// A manager without an audit log writes no row, and that is not a
+    /// failure.
+    #[test]
+    fn dispatch_audit_emission_without_a_writer_succeeds() {
+        let entry = AuditEntry::new_sa_raw_invocation(
+            "GABCD…12345",
+            "sa.ok",
+            None,
+            0,
+            stellar_agent_core::audit_log::schema::SaInvocationResult::Success,
+            "stellar:testnet",
+            "test-req-id",
+        );
+        assert!(dispatch_audit_emission(None, None, entry, "test_no_writer", None).is_ok());
     }
 
     #[test]

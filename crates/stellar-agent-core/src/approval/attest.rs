@@ -3797,7 +3797,7 @@ mod tests {
                 .insert(entry.clone(), timefmt::now_unix_ms().unwrap())
                 .unwrap();
             let mut writer = test_audit_writer(&dir);
-            writer.set_appends_before_fault(Some(0));
+            writer.refuse_appends_for_test(0, usize::MAX);
             let mut grant_persisted = false;
             let err = attest_and_persist(
                 &mut store,
@@ -4632,7 +4632,7 @@ mod tests {
             )
             .unwrap();
             if field != "matching" {
-                writer.set_appends_before_fault(Some(0));
+                writer.refuse_appends_for_test(0, usize::MAX);
                 assert!(
                     writer.prepare_entry().is_err(),
                     "the audit preparation must refuse"

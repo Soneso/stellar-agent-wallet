@@ -111,8 +111,8 @@ use crate::managers::rules::{
     xdr_scaddress_to_strkey_or_sentinel,
 };
 use crate::managers::signers::{
-    ObservedExecutable, SignersManager, fetch_observed_executable, policy_hash_allowlisted,
-    verifier_hash_allowlisted,
+    BaselineWriteError, ObservedExecutable, SignersManager, fetch_observed_executable,
+    policy_hash_allowlisted, verifier_hash_allowlisted,
 };
 use crate::{AdminOrOwnerKey, SaError};
 
@@ -629,10 +629,10 @@ impl PlannedPinUpdate {
 /// Writes `record` as the `SaContextRulePinsUpdatedV2` row of rule `rule_id`,
 /// every hash in full, through the manager's audit writer.
 ///
-/// Runs after the mutation confirmed on-chain, so a failed write cannot undo
-/// it: the failure is logged, and a poisoned writer marks the session
-/// degraded. The rule then keeps its previous pin record, which the drift
-/// check compares against the new live verifier or policy set and refuses on.
+/// # Errors
+///
+/// The error of [`SignersManager::write_state_row`], logged here. The record
+/// can then be the previous one or `record`.
 pub(super) fn write_pins_updated_row(
     signers_manager: &SignersManager,
     smart_account_redacted: &str,
@@ -640,89 +640,73 @@ pub(super) fn write_pins_updated_row(
     reason: PinsUpdateReason,
     record: &PinnedHashesRecord,
     request_id: &str,
-) {
-    let entry = AuditEntry::new_sa_context_rule_pins_updated_v2(
-        smart_account_redacted,
-        rule_id,
-        reason,
-        signers_manager.chain_id(),
-        request_id,
-        record.pinned_verifier_hashes.clone(),
-        record.pinned_policy_hashes.clone(),
-        record.mutable_override,
-        record.unknown_override,
-        record.pinned_verifier_executable_refs.clone(),
-        record.pinned_policy_executable_refs.clone(),
-    );
-    let writer_arc = signers_manager.audit_writer();
-    match writer_arc.lock() {
-        Ok(mut writer) => {
-            if let Err(e) = writer.write_entry(entry) {
-                warn!(
-                    error = %e,
-                    rule_id,
-                    reason = %reason,
-                    "SaContextRulePinsUpdated audit write failed; the rule keeps its \
-                     previous pin record"
-                );
-            }
-        }
-        Err(_poison) => {
-            signers_manager.mark_audit_writer_degraded();
+) -> Result<(), BaselineWriteError> {
+    signers_manager
+        .write_state_row(|_| {
+            AuditEntry::new_sa_context_rule_pins_updated_v2(
+                smart_account_redacted,
+                rule_id,
+                reason,
+                signers_manager.chain_id(),
+                request_id,
+                record.pinned_verifier_hashes.clone(),
+                record.pinned_policy_hashes.clone(),
+                record.mutable_override,
+                record.unknown_override,
+                record.pinned_verifier_executable_refs.clone(),
+                record.pinned_policy_executable_refs.clone(),
+            )
+        })
+        .inspect_err(|e| {
             warn!(
                 target: "stellar_agent::audit",
+                error = %e,
                 rule_id,
                 reason = %reason,
-                "audit-writer mutex poisoned; SaContextRulePinsUpdated row dropped"
+                request_id,
+                "SaContextRulePinsUpdated row not confirmed; check the record with rules verify-pins"
             );
-        }
-    }
+        })
 }
 
 /// Writes one override row per entry of `pending`, in order, for rule
 /// `rule_id` through the manager's audit writer, each acknowledged now with
-/// the manager's chain id and `request_id`.
+/// the manager's chain id and `request_id`. Every row is attempted.
 ///
-/// Runs after the operation that applied the overrides confirmed on-chain,
-/// so a failed write cannot undo it: the failure is logged with the rule id,
-/// and a poisoned writer marks the session degraded.
+/// # Errors
+///
+/// The first error of [`SignersManager::write_state_row`]; each one is logged
+/// here with the rule id.
 pub(super) fn write_pending_override_rows(
     signers_manager: &SignersManager,
     smart_account_redacted: &str,
     rule_id: u32,
     request_id: &str,
     pending: &[PendingOverride],
-) {
-    if pending.is_empty() {
-        return;
-    }
-    let writer_arc = signers_manager.audit_writer();
-    let Ok(mut writer) = writer_arc.lock() else {
-        signers_manager.mark_audit_writer_degraded();
-        warn!(
-            target: "stellar_agent::audit",
-            rule_id,
-            count = pending.len(),
-            "audit-writer mutex poisoned; override rows dropped"
-        );
-        return;
-    };
+) -> Result<(), BaselineWriteError> {
+    let mut outcome = Ok(());
     for pending_override in pending {
-        let entry = pending_override.audit_entry(
-            smart_account_redacted,
-            rule_id,
-            signers_manager.chain_id(),
-            request_id,
-        );
-        if let Err(e) = writer.write_entry(entry) {
+        let written = signers_manager.write_state_row(|_| {
+            pending_override.audit_entry(
+                smart_account_redacted,
+                rule_id,
+                signers_manager.chain_id(),
+                request_id,
+            )
+        });
+        if let Err(e) = &written {
             warn!(
+                target: "stellar_agent::audit",
                 error = %e,
                 rule_id,
                 contract_kind = %pending_override.contract_kind,
-                "override audit write failed after the operation confirmed"
+                request_id,
+                "override row not written after the operation confirmed"
             );
         }
+        outcome = outcome.and(written);
     }
+    outcome
 }
 
 // ── Private helpers for pin_referenced_contracts ──────────────────────────────
@@ -1451,7 +1435,9 @@ pub(crate) async fn verify_pinned_verifier_against_chain(
 ///
 /// # Returns / Errors
 ///
-/// Same as [`verify_pinned_verifier_against_chain`] with `Policy*` variants.
+/// Same as [`verify_pinned_verifier_against_chain`] with `Policy*` variants,
+/// and [`SaError::PolicyPinMissing`] when the rule has a pin record that pins
+/// no policy. A rule without a pin record is not checked.
 ///
 /// Emits [`EventKind::SaPolicyHashDrift`] on the drift path.
 ///
@@ -1481,13 +1467,22 @@ pub(crate) async fn verify_pinned_policy_against_chain(
     let policy_hashes = &record.pinned_policy_hashes;
 
     if policy_hashes.is_empty() {
-        debug!(
+        // The rule holds a live policy, since this check runs once per live
+        // policy, and the record pins none: unchecked code would decide the
+        // signature.
+        warn!(
             rule_id,
+            smart_account_redacted,
             policy_redacted = %policy_redacted,
-            "verify_pinned_policy_against_chain: no pinned policy hashes for rule_id; \
-             drift-detection skipped"
+            "verify_pinned_policy_against_chain: the pin record pins no policy while the rule \
+             holds one; aborting signing"
         );
-        return Ok(());
+        return Err(SaError::PolicyPinMissing {
+            rule_id,
+            policy_redacted: RedactedStrkey::from_already_redacted(policy_redacted),
+            smart_account_redacted: RedactedStrkey::from_already_redacted(smart_account_redacted),
+            request_id: request_id.to_owned(),
+        });
     }
 
     // Multi-policy indexing guard (parallel to verifier path above).
@@ -3035,7 +3030,8 @@ mod tests {
                 PinsUpdateReason::SignerAdded,
                 &update.record,
                 "probe",
-            );
+            )
+            .unwrap();
             let Some(ContextRulePinRecord::Complete(updated)) = reader
                 .find_latest_context_rule_pinned_hashes(6, "CAAAA...ABSC4")
                 .unwrap()
@@ -3151,7 +3147,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (manager, audit_path) = manager_with_log(&directory);
 
-        write_pending_override_rows(&manager, "CAAAA...ABSC4", 7, "req-7", &pending_overrides());
+        write_pending_override_rows(&manager, "CAAAA...ABSC4", 7, "req-7", &pending_overrides())
+            .unwrap();
 
         let rows: Vec<AuditEntry> = std::fs::read_to_string(&audit_path)
             .unwrap()
@@ -3188,27 +3185,89 @@ mod tests {
         ));
     }
 
-    /// A poisoned audit writer drops the rows and marks the session
-    /// degraded; the confirmed operation is not failed.
+    /// Each row writer drops its rows on a poisoned audit writer, returns
+    /// that as its error and marks the session degraded by itself.
     #[test]
-    fn pending_override_rows_on_a_poisoned_writer_mark_the_session_degraded() {
+    fn each_pin_row_writer_on_a_poisoned_writer_marks_the_session_degraded() {
+        type RowWriter<'a> = &'a dyn Fn(&SignersManager) -> Result<(), BaselineWriteError>;
+        let write_overrides = |manager: &SignersManager| {
+            write_pending_override_rows(manager, "CAAAA...ABSC4", 7, "req-7", &pending_overrides())
+        };
+        let write_pins = |manager: &SignersManager| {
+            write_pins_updated_row(
+                manager,
+                "CAAAA...ABSC4",
+                7,
+                PinsUpdateReason::SignerAdded,
+                &PinnedHashesRecord::default(),
+                "req-7",
+            )
+        };
+        let writers: [RowWriter<'_>; 2] = [&write_overrides, &write_pins];
+        for write in writers {
+            let directory = tempfile::tempdir().unwrap();
+            let (manager, audit_path) = manager_with_log(&directory);
+            let writer = manager.audit_writer();
+            let _ = std::panic::catch_unwind(|| {
+                let _guard = writer.lock().unwrap();
+                panic!("intentional poison");
+            });
+            assert!(manager.audit_writer().is_poisoned());
+            assert!(!manager.audit_writer_degraded());
+
+            let written = write(&manager);
+
+            assert!(
+                matches!(written, Err(BaselineWriteError::Poisoned)),
+                "{written:?}"
+            );
+            assert!(manager.audit_writer_degraded());
+            assert!(
+                std::fs::read_to_string(&audit_path)
+                    .unwrap_or_default()
+                    .is_empty()
+            );
+        }
+    }
+
+    /// A refused override row does not stop the next one, and its error is
+    /// returned.
+    #[test]
+    fn a_refused_override_row_is_returned_and_the_next_row_is_written() {
+        use stellar_agent_core::audit_log::schema::EventKind;
+
         let directory = tempfile::tempdir().unwrap();
         let (manager, audit_path) = manager_with_log(&directory);
-        let writer = manager.audit_writer();
-        let _ = std::panic::catch_unwind(|| {
-            let _guard = writer.lock().unwrap();
-            panic!("intentional poison");
-        });
-        assert!(manager.audit_writer().is_poisoned());
+        manager
+            .audit_writer()
+            .lock()
+            .unwrap()
+            .refuse_appends_for_test(0, 1);
 
-        write_pending_override_rows(&manager, "CAAAA...ABSC4", 7, "req-7", &pending_overrides());
-
-        assert!(manager.audit_writer_degraded());
-        assert!(
-            std::fs::read_to_string(&audit_path)
-                .unwrap_or_default()
-                .is_empty()
+        let written = write_pending_override_rows(
+            &manager,
+            "CAAAA...ABSC4",
+            7,
+            "req-7",
+            &pending_overrides(),
         );
+
+        assert!(
+            matches!(written, Err(BaselineWriteError::Write(_))),
+            "{written:?}"
+        );
+        assert!(!manager.audit_writer_degraded());
+        let rows = stellar_agent_core::audit_log::test_helpers::verified_audit_entries_from_path(
+            &audit_path,
+        );
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(matches!(
+            rows[0].event_kind,
+            EventKind::SaMutableContractOverride {
+                rule_id: Some(7),
+                ..
+            }
+        ));
     }
 
     /// `inspect_storage_for_admin_key` returns `Immutable` when the instance

@@ -167,11 +167,12 @@ fn account_bytes(g: &str) -> [u8; 32] {
 
 /// With no source, the rule read simulates from the sentinel with sequence
 /// number 1 (the sentinel's sequence `0` plus one) and looks up no account.
-/// An explicit source is looked up once and simulates from that account.
+/// An explicit source is looked up once and simulates from that account. The
+/// rule holds no contract and has no pin record, which reports `no_pin`.
 #[tokio::test]
 #[serial]
 #[allow(clippy::expect_used, reason = "test asserts successful fixture path")]
-async fn verify_rule_wasm_pins_returns_no_contracts_when_rule_has_no_external_contracts() {
+async fn verify_rule_wasm_pins_returns_no_pin_without_contracts_and_without_audit_pin() {
     assert!(stellar_agent_test_support::keyring_mock::install().is_ok());
     let rule_id = 31;
     for source in [None, Some(EXPLICIT_SOURCE_G)] {
@@ -179,12 +180,12 @@ async fn verify_rule_wasm_pins_returns_no_contracts_when_rule_has_no_external_co
             manager_with_rule(rule_id, vec![], EXPLICIT_SOURCE_G).await;
 
         let result = manager
-            .verify_rule_wasm_pins(zero_sc_address(), rule_id, source, "req-no-contracts")
+            .verify_rule_wasm_pins(zero_sc_address(), rule_id, source, "req-no-record")
             .await
             .expect("verify_rule_wasm_pins must return a result");
 
-        assert_eq!(result.verifier_pin_status, PinStatus::NoContracts);
-        assert_eq!(result.policy_pin_status, PinStatus::NoContracts);
+        assert_eq!(result.verifier_pin_status, PinStatus::NoPin);
+        assert_eq!(result.policy_pin_status, PinStatus::NoPin);
         assert!(result.pinned_verifier_hashes.is_empty());
         assert!(result.pinned_policy_hashes.is_empty());
 
