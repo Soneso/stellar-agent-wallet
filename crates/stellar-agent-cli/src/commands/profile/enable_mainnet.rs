@@ -775,7 +775,7 @@ fn next_steps(name: &str, profile: &Profile, body: &toml_edit::DocumentMut) -> V
     next.push(format!(
         "stellar-agent profile sign-policy --profile {name} --secret-env OWNER_SEED"
     ));
-    if profile.chain_id.is_mainnet() && !cfg!(feature = "mainnet-write") {
+    if profile.chain_id.is_mainnet() && !stellar_agent_core::build_info::MAINNET_WRITE {
         next.push("Mainnet writes require a build with mainnet-write enabled.".into());
     }
     next

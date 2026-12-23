@@ -704,29 +704,6 @@ pub(super) fn policy_denial_result(err: &WalletError) -> Option<CallToolResult> 
     ))
 }
 
-/// Reads an unresolved submission out of a DeFi adapter error, or `None`.
-fn unresolved_from_defi(
-    error: &stellar_agent_defi::adapter::DefiAdapterError,
-) -> Option<UnresolvedSubmission<'_>> {
-    match error {
-        stellar_agent_defi::adapter::DefiAdapterError::SubmissionUnresolved {
-            wire_code,
-            message,
-            tx_hash,
-            envelope_hash,
-            timeout_seconds,
-        } => Some(UnresolvedSubmission {
-            request: None,
-            wire_code,
-            message,
-            tx_hash: tx_hash.as_deref(),
-            envelope_hash: envelope_hash.as_deref(),
-            timeout_seconds: *timeout_seconds,
-        }),
-        _ => None,
-    }
-}
-
 /// Renders a DeFi submit failure as a tool result.
 ///
 /// A policy denial renders as the dispatch gate renders one. A mainnet refusal
@@ -752,7 +729,7 @@ pub(super) fn defi_submit_error_result(
         DefiAdapterError::SigningRefusal { wire_code, message } => {
             Envelope::err_raw(*wire_code, message.clone())
         }
-        _ => match unresolved_from_defi(inner) {
+        _ => match UnresolvedSubmission::from_defi(inner) {
             Some(unresolved) => unresolved.envelope(RECONCILE_TOOL),
             None => Envelope::err_raw(fallback_code, inner.to_string()),
         },

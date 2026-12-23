@@ -147,7 +147,8 @@ enum Commands {
     /// Enforces SEP-29 memo-required destinations. On mainnet only the full
     /// pipeline runs, under the mainnet authorization; the staged modes, and
     /// every mainnet run of a build without `mainnet-write`, refuse with
-    /// `network.mainnet_write_forbidden` before any RPC call.
+    /// `network.mainnet_write_forbidden` before any RPC call. Protected testnet
+    /// refuses the staged modes with `profile.protected_writes_unavailable`.
     /// Supports three-stage pipeline: `--build-only`, `--sign-only <xdr>`,
     /// `--submit-only <xdr>`. Default: build → sign → submit atomically.
     Pay(Box<commands::pay::PayArgs>),

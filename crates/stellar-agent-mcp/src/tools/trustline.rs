@@ -649,7 +649,7 @@ impl WalletServer {
         // The probe, readiness, issuer and holder share one deadline.
         let deadline = stellar_agent_network::operational::readiness_deadline();
         if let Err(e) = self.probe_write_endpoint(&client, deadline).await {
-            return Ok(crate::tools::common::endpoint_refusal_result(&e));
+            return Ok(crate::tools::common::wallet_error_result(&e));
         }
 
         // ── Business id ───────────────────────────────────────────────────────

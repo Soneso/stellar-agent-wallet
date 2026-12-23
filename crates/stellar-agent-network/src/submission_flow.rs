@@ -891,6 +891,30 @@ pub struct UnresolvedSubmission<'a> {
     pub timeout_seconds: Option<u64>,
 }
 
+impl<'a> UnresolvedSubmission<'a> {
+    /// Reads an unresolved submission out of a DeFi adapter error, or `None`.
+    #[must_use]
+    pub fn from_defi(error: &'a stellar_agent_core::error::DefiAdapterError) -> Option<Self> {
+        match error {
+            stellar_agent_core::error::DefiAdapterError::SubmissionUnresolved {
+                wire_code,
+                message,
+                tx_hash,
+                envelope_hash,
+                timeout_seconds,
+            } => Some(Self {
+                request: None,
+                wire_code,
+                message,
+                tx_hash: tx_hash.as_deref(),
+                envelope_hash: envelope_hash.as_deref(),
+                timeout_seconds: *timeout_seconds,
+            }),
+            _ => None,
+        }
+    }
+}
+
 impl UnresolvedSubmission<'_> {
     /// The `details` object the recovery protocol reads, or `None`.
     ///

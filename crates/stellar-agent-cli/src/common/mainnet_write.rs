@@ -1791,6 +1791,22 @@ mod tests {
             ),
             "network.mainnet_write_forbidden"
         );
+
+        // A signed policy without its protections table does not verify here,
+        // so the refusal names the table and no enablement step.
+        let mut body: toml_edit::DocumentMut = fixture.policy_body(3, &[]).parse().unwrap();
+        body.remove("mainnet");
+        fixture.write_signed(&body.to_string());
+        let refused = load(ProfileNameSource::Flag).err().unwrap().error.unwrap();
+        assert_eq!(refused.code, CODE);
+        assert!(
+            refused.message.contains(
+                "(policy.protections_chain_mismatch: the protections table must carry chain = \
+                 \"stellar:testnet\"); pay refuses"
+            ),
+            "{}",
+            refused.message
+        );
     }
 
     /// Protected testnet runs the one execution body in both builds. Policy

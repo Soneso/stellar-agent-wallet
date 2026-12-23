@@ -364,29 +364,6 @@ pub(super) fn unresolved_from_sa(
     }
 }
 
-/// Reads an unresolved submission out of a DeFi adapter error, or `None`.
-fn unresolved_from_defi(
-    error: &stellar_agent_defi::adapter::DefiAdapterError,
-) -> Option<UnresolvedSubmission<'_>> {
-    match error {
-        stellar_agent_defi::adapter::DefiAdapterError::SubmissionUnresolved {
-            wire_code,
-            message,
-            tx_hash,
-            envelope_hash,
-            timeout_seconds,
-        } => Some(UnresolvedSubmission {
-            request: None,
-            wire_code,
-            message,
-            tx_hash: tx_hash.as_deref(),
-            envelope_hash: envelope_hash.as_deref(),
-            timeout_seconds: *timeout_seconds,
-        }),
-        _ => None,
-    }
-}
-
 /// Renders a DeFi submit failure and returns the process exit code.
 ///
 /// A policy denial renders as this binary's gate denials do, under `verb`. A
@@ -437,7 +414,7 @@ fn defi_submit_error_envelope(
     {
         return Envelope::<()>::err_raw(*wire_code, message.clone());
     }
-    match unresolved_from_defi(error) {
+    match UnresolvedSubmission::from_defi(error) {
         Some(unresolved) => unresolved.envelope(RECONCILE_VERB),
         None => Envelope::<()>::err_raw(fallback_code, error.to_string()),
     }
@@ -1129,7 +1106,7 @@ mod tests {
         let error = stellar_agent_defi::adapter::DefiAdapterError::Network {
             reason: "endpoint unreachable".to_owned(),
         };
-        assert!(unresolved_from_defi(&error).is_none());
+        assert!(UnresolvedSubmission::from_defi(&error).is_none());
     }
 
     /// A timeout carries the window it ran out of.
@@ -1142,7 +1119,7 @@ mod tests {
             envelope_hash: None,
             timeout_seconds: Some(45),
         };
-        let unresolved = unresolved_from_defi(&error).expect("an unresolved submission");
+        let unresolved = UnresolvedSubmission::from_defi(&error).expect("an unresolved submission");
         let envelope = unresolved.envelope(RECONCILE_VERB);
         let details = envelope.error.as_ref().unwrap().details.as_ref().unwrap();
         assert_eq!(details["timeout_seconds"], 45);
@@ -1770,7 +1747,7 @@ mod tests {
             envelope_hash: None,
             timeout_seconds: None,
         };
-        let unresolved = unresolved_from_defi(&error).expect("an unresolved submission");
+        let unresolved = UnresolvedSubmission::from_defi(&error).expect("an unresolved submission");
         let envelope = unresolved.envelope(RECONCILE_VERB);
         let rendered = envelope.error.as_ref().unwrap();
         assert_eq!(rendered.code, "submission.record_unavailable");

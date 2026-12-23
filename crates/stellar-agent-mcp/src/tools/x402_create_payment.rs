@@ -575,7 +575,7 @@ impl WalletServer {
             tool,
         ) {
             Ok(cross_check) => cross_check,
-            Err(err) => return Ok(crate::tools::common::endpoint_refusal_result(&err)),
+            Err(err) => return Ok(crate::tools::common::wallet_error_result(&err)),
         };
 
         // ── Load signer from keyring ──────────────────────────────────────────
@@ -620,7 +620,7 @@ impl WalletServer {
         // this payment goes through this client.
         let client = match primary.get() {
             Ok(client) => client,
-            Err(err) => return Ok(crate::tools::common::endpoint_refusal_result(&err)),
+            Err(err) => return Ok(crate::tools::common::wallet_error_result(&err)),
         };
 
         // Enforce primary identity, W-payee protocol, and operational readiness
@@ -883,7 +883,7 @@ impl WalletServer {
         }
         let signer = match self.mainnet_enrolled_signer(&guard) {
             Ok(signer) => signer,
-            Err(error) => return Ok(crate::tools::common::endpoint_refusal_result(&error)),
+            Err(error) => return Ok(crate::tools::common::wallet_error_result(&error)),
         };
         let payer = stellar_strkey::ed25519::PublicKey(signer.public_key())
             .to_string()
@@ -1055,7 +1055,7 @@ impl WalletServer {
                 }
                 let client = match primary.get() {
                     Ok(client) => client,
-                    Err(error) => return Ok(crate::tools::common::endpoint_refusal_result(&error)),
+                    Err(error) => return Ok(crate::tools::common::wallet_error_result(&error)),
                 };
                 let report = match crate::tools::common::check_x402_entry_ready(
                     self,
@@ -1078,7 +1078,7 @@ impl WalletServer {
                 };
                 let audit = match audit_readiness(profile, name) {
                     Ok(readiness) => readiness,
-                    Err(error) => return Ok(crate::tools::common::endpoint_refusal_result(&error)),
+                    Err(error) => return Ok(crate::tools::common::wallet_error_result(&error)),
                 };
                 let inputs = stellar_agent_x402_identity::MainnetIdentityInputs {
                     approval_operation: Some(entry.id()),
@@ -1113,9 +1113,9 @@ impl WalletServer {
         let readiness = match audit_readiness(profile, name) {
             Ok(readiness) => readiness,
             Err(error) => {
-                return Ok(after_identity(
-                    crate::tools::common::endpoint_refusal_result(&error),
-                ));
+                return Ok(after_identity(crate::tools::common::wallet_error_result(
+                    &error,
+                )));
             }
         };
         let handle = match stellar_agent_network::keyring::lazy_signer_from_keyring(
@@ -1124,9 +1124,9 @@ impl WalletServer {
         ) {
             Ok(handle) => handle,
             Err(error) => {
-                return Ok(after_identity(
-                    crate::tools::common::endpoint_refusal_result(&error),
-                ));
+                return Ok(after_identity(crate::tools::common::wallet_error_result(
+                    &error,
+                )));
             }
         };
         let asset = match x402_canonical_asset(&requirements) {
@@ -1150,9 +1150,9 @@ impl WalletServer {
         let client = match primary.get() {
             Ok(client) => client,
             Err(error) => {
-                return Ok(after_identity(
-                    crate::tools::common::endpoint_refusal_result(&error),
-                ));
+                return Ok(after_identity(crate::tools::common::wallet_error_result(
+                    &error,
+                )));
             }
         };
         // The resolver refuses the consumer of an authenticated payment without
@@ -2258,7 +2258,7 @@ impl<'a> X402AuthorizationAudit<'a> {
                         refusal.signed_request_message(),
                         Some(request),
                     ),
-                    None => crate::tools::common::endpoint_refusal_result(refusal),
+                    None => crate::tools::common::wallet_error_result(refusal),
                 };
             }
             X402Error::MuxedContractProtocolUnsupported { .. }

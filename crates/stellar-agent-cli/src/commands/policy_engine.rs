@@ -441,8 +441,9 @@ pub(crate) use stellar_agent_network::policy_view::{
 ///   failure: `policy.engine_unavailable` for pay, claim and accounts create,
 ///   `trustline.policy_engine_unavailable` for trustline.
 /// - `network.mainnet_write_forbidden` naming the next ceremony step when the
-///   verified policy has no `[protections]` or `[mainnet]` table or no
-///   enablement was built.
+///   verified policy of a mainnet profile has no `[protections]` or `[mainnet]`
+///   table. On protected testnet that policy does not verify, so it refuses with
+///   `engine_code`.
 pub(crate) fn load_mainnet_policy_engine<C: CheckedChain>(
     verb: &'static str,
     engine_code: &'static str,
@@ -494,7 +495,7 @@ pub(crate) fn reload_mainnet_policy_engine<C: CheckedChain>(
         _ => Err(Envelope::<()>::err_raw(
             MAINNET_WRITE_FORBIDDEN,
             format!(
-                "the signed policy changed after {verb} verified the mainnet enablement; run \
+                "the signed policy changed after {verb} verified the profile's enablement; run \
                  {verb} again"
             ),
         )),
@@ -635,48 +636,40 @@ pub(super) fn settlement_enablement(
 }
 
 /// Requires a built engine to carry a verified policy with a `[protections]` or
-/// `[mainnet]` table and an enablement, and returns that table with the policy.
+/// `[mainnet]` table, and returns that table and the enablement with the policy.
+/// The builder verifies the enablement of every selected policy with a table.
 ///
 /// # Errors
 ///
-/// `network.mainnet_write_forbidden` with the message naming the missing
-/// precondition and the ceremony step that supplies it.
+/// `network.mainnet_write_forbidden` with the message naming the table and the
+/// ceremony step that supplies it. Only a mainnet policy verifies without the
+/// table.
 fn mainnet_policy_from(
     built: BuiltPolicyEngine,
     verb: &str,
 ) -> Result<MainnetPolicy, Envelope<()>> {
-    let BuiltPolicyEngine {
-        engine: _,
-        verified,
-        enablement,
-        policy_path: _,
-    } = built;
-    let Some((verified, body)) = verified.and_then(|verified| {
-        let body = verified.mainnet()?.clone();
-        Some((verified, body))
-    }) else {
-        return Err(Envelope::<()>::err_raw(
-            MAINNET_WRITE_FORBIDDEN,
-            format!(
-                "{verb} on mainnet requires a signed policy with a [mainnet] table; run profile \
-                 enable-mainnet, complete the [mainnet] table, then run profile sign-policy"
-            ),
-        ));
-    };
-    let Some(enablement) = enablement else {
-        return Err(Envelope::<()>::err_raw(
-            MAINNET_WRITE_FORBIDDEN,
-            format!(
-                "{verb} on mainnet requires the profile's mainnet enablement; run profile \
-                 enable-mainnet, then profile sign-policy"
-            ),
-        ));
-    };
-    Ok(MainnetPolicy {
-        verified,
-        body,
-        enablement,
-    })
+    built
+        .verified
+        .zip(built.enablement)
+        .and_then(|(verified, enablement)| {
+            let body = verified.mainnet()?.clone();
+            Some(MainnetPolicy {
+                verified,
+                body,
+                enablement,
+            })
+        })
+        .ok_or_else(|| {
+            Envelope::<()>::err_raw(
+                MAINNET_WRITE_FORBIDDEN,
+                format!(
+                    "{verb} on mainnet requires a signed policy with a [protections] or \
+                     [mainnet] table; run profile enable-mainnet (a first enablement needs a \
+                     signed version 2 policy, an existing one needs --rotate), complete the \
+                     [mainnet] table that it adds, then run profile sign-policy"
+                ),
+            )
+        })
 }
 
 /// The wire code of a refused mainnet write.
@@ -4169,39 +4162,6 @@ decision = "allow"
         }
     }
 
-    /// A verified policy with a `[mainnet]` table but no enablement refuses
-    /// with the message naming the enablement.
-    #[cfg(feature = "mainnet-write")]
-    #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial]
-    async fn a_mainnet_policy_without_its_enablement_refuses() {
-        let fixture =
-            crate::common::mainnet_write_fixture::Spec::new("mainnet-policy-no-enablement")
-                .build()
-                .await;
-        let profile = fixture.profile();
-        let owner = resolve_owner_key("pay", &profile).unwrap();
-        let built = stellar_agent_network::policy_engine::build_policy_engine(
-            &profile,
-            None,
-            fixture.name,
-            None,
-            owner.public_key,
-            owner.source,
-        )
-        .unwrap();
-        assert!(built.verified.as_ref().unwrap().mainnet().is_some());
-        assert!(built.enablement.is_none());
-        let envelope = mainnet_policy_from(built, "pay").err().unwrap();
-        let error = envelope.error.unwrap();
-        assert_eq!(error.code, "network.mainnet_write_forbidden");
-        assert_eq!(
-            error.message,
-            "pay on mainnet requires the profile's mainnet enablement; run profile \
-             enable-mainnet, then profile sign-policy"
-        );
-    }
-
     /// The reload after a verb's reconcile pass keeps the enablement the
     /// verb verified and takes a freshly hydrated engine of the same signed
     /// policy; a policy whose facts differ from the verified one refuses.
@@ -4280,7 +4240,7 @@ decision = "allow"
         assert_eq!(error.code, "network.mainnet_write_forbidden");
         assert_eq!(
             error.message,
-            "the signed policy changed after pay verified the mainnet enablement; run pay again"
+            "the signed policy changed after pay verified the profile's enablement; run pay again"
         );
     }
 

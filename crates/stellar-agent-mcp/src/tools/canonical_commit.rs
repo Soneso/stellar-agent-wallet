@@ -94,7 +94,7 @@ impl WalletServer {
         };
         let deadline = stellar_agent_network::operational::readiness_deadline();
         if let Err(error) = self.probe_write_endpoint(&client, deadline).await {
-            return Err(Ok(crate::tools::common::endpoint_refusal_result(&error)));
+            return Err(Ok(crate::tools::common::wallet_error_result(&error)));
         }
         let target = self
             .canonical_commit_target(
@@ -111,7 +111,7 @@ impl WalletServer {
         if let Err(error) =
             stellar_agent_network::operational::operational_check(&client, deadline).await
         {
-            return Err(Ok(crate::tools::common::endpoint_refusal_result(&error)));
+            return Err(Ok(crate::tools::common::wallet_error_result(&error)));
         }
         Ok((client, target, deadline))
     }
