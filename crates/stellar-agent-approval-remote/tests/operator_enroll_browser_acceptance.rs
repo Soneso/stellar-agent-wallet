@@ -1291,7 +1291,7 @@ async fn signed_origin_enrollment_browser_trusts_only_the_test_authority() {
     );
     let origin = fixture
         .current_policy()
-        .mainnet()
+        .protections()
         .expect("mainnet policy")
         .approval_origin
         .clone()
@@ -1332,7 +1332,7 @@ async fn signed_origin_enrollment_browser_exports_policy_credential() {
     use stellar_agent_approval_remote::enroll_listener::{
         SignedEnrollmentConfig, start_signed_enrollment,
     };
-    use stellar_agent_core::approval::mainnet_fixtures::SIGNED_RP_ID;
+    use stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID;
 
     let trust = trusted_browser::BrowserTrust::from_runner();
     let pin = trust.trusted_pin();
@@ -1346,7 +1346,7 @@ async fn signed_origin_enrollment_browser_exports_policy_credential() {
     );
     let origin = fixture
         .current_policy()
-        .mainnet()
+        .protections()
         .expect("mainnet policy")
         .approval_origin
         .clone()
@@ -1423,7 +1423,7 @@ async fn signed_origin_enrollment_browser_exports_policy_credential() {
     );
     let admitted = fixture.current_policy();
     let entries = &admitted
-        .mainnet()
+        .protections()
         .expect("mainnet policy")
         .approval_credentials;
     assert_eq!(entries.len(), 1, "the owner's signature admits the entry");

@@ -1699,7 +1699,7 @@ mod tests {
     use tempfile::TempDir;
 
     fn park(
-        fixture: &stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture,
+        fixture: &stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture,
         entry: &PendingApproval,
     ) -> stellar_agent_network::policy_state::WireApproval {
         let mut pending = PendingApprovalStore::open(fixture.store_path()).unwrap();
@@ -1713,10 +1713,10 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn approve_local_protected_testnet_uses_presence_in_both_builds() {
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::caip2::Caip2;
         for (operator, name) in [(false, "local-cli-private"), (true, "local-cli-operator")] {
-            let fixture = MainnetConsentFixture::on_chain(name, Caip2::Testnet);
+            let fixture = ProtectedConsentFixture::on_chain(name, Caip2::Testnet);
             let _unpublished = stellar_agent_network::policy_state::approvals::ConsentEvidenceDisableGuard::every_kind(fixture.name());
             let key = &fixture.profile().audit_log_hash_chain_key_id;
             stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account)
@@ -1766,7 +1766,7 @@ mod tests {
         use crate::common::mainnet_presence::driver;
         use sha2::Digest as _;
         use std::path::PathBuf;
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::approval::witness::ApprovedKind;
         use stellar_agent_network::policy_state::store::commit_faults::{
             COMMIT_FAULT_AFTER_COUNTER, COMMIT_FAULT_AFTER_PREPARED, arm_accounting_fault,
@@ -1790,8 +1790,8 @@ mod tests {
         /// kind's enforcement.
         fn fixture(
             name: &str,
-        ) -> crate::common::unenforced_fixture::Unenforced<MainnetConsentFixture> {
-            let fixture = MainnetConsentFixture::new(name);
+        ) -> crate::common::unenforced_fixture::Unenforced<ProtectedConsentFixture> {
+            let fixture = ProtectedConsentFixture::new(name);
             let key = &fixture.profile().audit_log_hash_chain_key_id;
             stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account)
                 .unwrap();
@@ -1799,7 +1799,7 @@ mod tests {
             crate::common::unenforced_fixture::Unenforced::new(fixture, &name)
         }
 
-        fn record(fixture: &MainnetConsentFixture, nonce: &str) -> WireApproval {
+        fn record(fixture: &ProtectedConsentFixture, nonce: &str) -> WireApproval {
             ApprovalStatus::new(
                 &PersistedWindowStore::for_profile(fixture.name()),
                 fixture.profile(),
@@ -1810,7 +1810,7 @@ mod tests {
             .record
         }
 
-        fn stored(fixture: &MainnetConsentFixture, nonce: &str) -> PendingApproval {
+        fn stored(fixture: &ProtectedConsentFixture, nonce: &str) -> PendingApproval {
             PendingApprovalStore::open(fixture.store_path())
                 .unwrap()
                 .get(nonce)
@@ -2202,7 +2202,7 @@ mod tests {
             assert_eq!(consent_rows(fixture.profile()).len(), 1);
         }
 
-        fn edit_record(fixture: &MainnetConsentFixture, edit: impl FnOnce(&mut WireApproval)) {
+        fn edit_record(fixture: &ProtectedConsentFixture, edit: impl FnOnce(&mut WireApproval)) {
             use hmac::{KeyInit as _, Mac as _};
 
             let window = PersistedWindowStore::for_profile(fixture.name());
@@ -3041,9 +3041,10 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn mainnet_browser_open_and_no_browser_refusal() {
-        let fixture = stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::new(
-            "browser-refusal",
-        );
+        let fixture =
+            stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::new(
+                "browser-refusal",
+            );
         // The uninitialized log serves the browser refusal, not a published
         // consent.
         let _unpublished =
@@ -3106,9 +3107,10 @@ mod tests {
     #[serial]
     async fn mainnet_approval_refuses_a_refused_destination_before_presence() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        let fixture = stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::new(
-            "approve-bad-destination",
-        );
+        let fixture =
+            stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::new(
+                "approve-bad-destination",
+            );
         let entry = fixture.payment(DEFAULT_TTL_MS);
         let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
         store
@@ -3117,7 +3119,7 @@ mod tests {
         drop(store);
         corrupt_stored_summary(
             &fixture.store_path(),
-            stellar_agent_core::approval::mainnet_fixtures::ALLOWED_DESTINATION,
+            stellar_agent_core::approval::protected_fixtures::ALLOWED_DESTINATION,
         );
         let stored = std::fs::read(fixture.store_path()).unwrap();
         let audit = std::fs::read(fixture.audit_path()).unwrap_or_default();
@@ -5330,7 +5332,7 @@ mod tests {
     #[serial]
     async fn protected_testnet_dispatch_records_software_passkey_consent() {
         use crate::common::mainnet_presence::driver;
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::approval::witness::ApprovedKind;
         for kind in [
             ApprovedKind::Payment,
@@ -5338,7 +5340,7 @@ mod tests {
             ApprovedKind::Trustline,
             ApprovedKind::X402Payment,
         ] {
-            let fixture = MainnetConsentFixture::on_chain(
+            let fixture = ProtectedConsentFixture::on_chain(
                 &format!("cli-software-{}", kind.tag()),
                 stellar_agent_core::profile::caip2::Caip2::Testnet,
             );
@@ -5393,10 +5395,10 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn protected_operator_parse_refusal_precedes_presence_state() {
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::caip2::Caip2;
         for chain in [Caip2::Mainnet, Caip2::Testnet] {
-            let fixture = MainnetConsentFixture::on_chain("run-order", chain);
+            let fixture = ProtectedConsentFixture::on_chain("run-order", chain);
             std::fs::write(fixture.policy_path(), "this is not TOML").unwrap();
             let before = crate::common::test_support::tree(fixture.home());
             crate::common::render::take_rendered_for_test();
@@ -5434,8 +5436,8 @@ mod tests {
             assert!(!stderr.contains(crate::common::mainnet_confirm::CONSENT_LINE));
             return;
         }
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
-        let mut fixture = MainnetConsentFixture::on_chain(
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
+        let mut fixture = ProtectedConsentFixture::on_chain(
             "remote-refusal",
             stellar_agent_core::profile::caip2::Caip2::Testnet,
         );

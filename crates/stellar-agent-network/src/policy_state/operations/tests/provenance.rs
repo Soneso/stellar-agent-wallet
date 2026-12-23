@@ -83,7 +83,7 @@ pub(super) fn testnet_fx(setting: ProtectionSetting) -> Fx {
 #[serial(mainnet_clock)]
 #[serial]
 fn testnet_accounting_refusals_preserve_committed_state() {
-    use crate::mainnet::types::{AuditFacts, RecomputedFacts};
+    use crate::checked::types::{AuditFacts, RecomputedFacts};
     use crate::policy_state::ledger::{ConsumeExpect, SubmissionBinding};
     for setting in [
         ProtectionSetting::Standard,
@@ -126,7 +126,7 @@ fn testnet_accounting_refusals_preserve_committed_state() {
                 assert!(matches!(
                     fx.begin_mint(&handle, &wrong),
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::ChainMismatch
+                        precondition: CheckedPrecondition::ChainMismatch
                     })
                 ));
                 assert_eq!(file_bytes(&fx), before);
@@ -301,7 +301,7 @@ fn testnet_attempt_faults_preserve_committed_state() {
                 assert!(matches!(
                     result,
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::ChainMismatch
+                        precondition: CheckedPrecondition::ChainMismatch
                     })
                 ));
             }
@@ -309,7 +309,7 @@ fn testnet_attempt_faults_preserve_committed_state() {
                 assert!(matches!(
                     result,
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::PolicyPinMismatch
+                        precondition: CheckedPrecondition::PolicyPinMismatch
                     })
                 ));
             }
@@ -360,7 +360,7 @@ fn open_linked_auth(op: OperationId, attempt_index: u32, now: u64) -> WireAuthor
         profile: "ops".to_owned(),
         chain: Caip2::Testnet,
         domain: AuthorizationDomain::Transaction,
-        consumer: MainnetConsumer::CliPay,
+        consumer: CheckedConsumer::CliPay,
         content_digest: binding.content_digest(),
         binding,
         state: AuthorizationState::Open,

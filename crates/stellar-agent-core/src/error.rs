@@ -1184,7 +1184,7 @@ pub enum ValidationError {
     #[error("{}", gap.text())]
     MainnetOracleRequired {
         /// What the profile lacks.
-        gap: MainnetOracleGap,
+        gap: ProtectedOracleGap,
     },
     /// The amount was specified without explicit units (e.g. `"100"` instead
     /// of `"100 XLM"` or `"100.0000000"`).
@@ -2620,7 +2620,7 @@ pub enum ValidationError {
 /// Carried by [`ValidationError::MainnetOracleRequired`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum MainnetOracleGap {
+pub enum ProtectedOracleGap {
     /// The profile sets no `oracle_provider_url`.
     UrlMissing,
     /// The profile sets `oracle_provider_url` but holds no
@@ -2628,7 +2628,7 @@ pub enum MainnetOracleGap {
     RecordMissing,
 }
 
-impl MainnetOracleGap {
+impl ProtectedOracleGap {
     /// The refusal text: what is missing and how to supply it.
     #[must_use]
     pub const fn text(self) -> &'static str {
@@ -4905,13 +4905,13 @@ mod tests {
             ),
             (
                 ValidationError::MainnetOracleRequired {
-                    gap: MainnetOracleGap::UrlMissing,
+                    gap: ProtectedOracleGap::UrlMissing,
                 },
                 "profile.mainnet_oracle_required",
             ),
             (
                 ValidationError::MainnetOracleRequired {
-                    gap: MainnetOracleGap::RecordMissing,
+                    gap: ProtectedOracleGap::RecordMissing,
                 },
                 "profile.mainnet_oracle_required",
             ),
@@ -5960,7 +5960,7 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_secret_env_refused_is_chain_and_flag_neutral() {
+    fn protected_secret_env_refused_is_chain_and_flag_neutral() {
         let err = WalletError::Validation(ValidationError::MainnetSecretEnvRefused);
         assert_eq!(err.code(), "validation.mainnet_secret_env_refused");
         assert_eq!(

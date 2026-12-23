@@ -47,12 +47,12 @@ use stellar_agent_core::policy::PolicyError;
 use stellar_agent_core::policy::pin::{self, PinScope, PinState};
 use stellar_agent_core::policy::v1::canonical::canonical_bytes;
 use stellar_agent_core::policy::v1::loader::load_signed_policy_text;
-use stellar_agent_core::policy::v1::mainnet_minimum::MAINNET_VALUE_OUT_TOOLS;
 use stellar_agent_core::policy::v1::presets::{
     AuthorityStatus, RecipientAddition, RecipientEdit, RecipientForm, RecipientListed,
     RecipientRefusal, RuleScope, SpendingSummary, add_payment_recipient, classify_recipient,
     summarize_for_profile,
 };
+use stellar_agent_core::policy::v1::protected_minimum::PROTECTED_VALUE_OUT_TOOLS;
 use stellar_agent_core::policy::v1::signature::digest;
 use stellar_agent_core::policy::v1::validate_unsigned_policy_document;
 use stellar_agent_core::profile::ResolvedProfileName;
@@ -118,7 +118,7 @@ pub(super) struct AddCounterpartyArgs {
     #[arg(
         long = "tool",
         value_name = "TOOL",
-        value_parser = clap::builder::PossibleValuesParser::new(MAINNET_VALUE_OUT_TOOLS.iter().copied())
+        value_parser = clap::builder::PossibleValuesParser::new(PROTECTED_VALUE_OUT_TOOLS.iter().copied())
     )]
     tools: Vec<String>,
 }
@@ -1546,7 +1546,7 @@ mod tests {
                 tool,
             ])
         };
-        for tool in MAINNET_VALUE_OUT_TOOLS {
+        for tool in PROTECTED_VALUE_OUT_TOOLS {
             assert!(parse(tool).is_ok(), "{tool}");
         }
         for tool in ["stellar_balances", "stellar_trustline", "*", ""] {
@@ -1754,7 +1754,7 @@ mod tests {
         assert_eq!(data["ungated_tools"], serde_json::json!([]));
         assert_eq!(
             data["denied_tools"],
-            serde_json::json!(&MAINNET_VALUE_OUT_TOOLS[1..])
+            serde_json::json!(&PROTECTED_VALUE_OUT_TOOLS[1..])
         );
         assert_eq!(data["owner_address"], seed_material(OWNER).2);
         assert_eq!(data["previous_sequence"], 1);

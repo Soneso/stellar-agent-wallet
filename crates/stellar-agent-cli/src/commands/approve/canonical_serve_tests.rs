@@ -8,7 +8,7 @@ use stellar_agent_approval_ui::decision::{
 };
 use stellar_agent_core::approval::{
     ApprovalContext, MemoFact, PendingApprovalStore, PresenceListener, approval_view_digest,
-    issue_mainnet_intent_presence, mainnet_fixtures::MainnetConsentFixture,
+    issue_mainnet_intent_presence, protected_fixtures::ProtectedConsentFixture,
     verify_mainnet_presence,
 };
 use stellar_agent_network::policy_state::{ApprovalStatus, PersistedWindowStore, RowProvenance};
@@ -24,7 +24,7 @@ fn canonical_installed_provider_and_completion_use_authenticated_records() {
             if signed {
                 fixture.sign_signed_origin_policy(
                     &[&credential],
-                    &stellar_agent_core::approval::mainnet_fixtures::SIGNED_CERT_SPKI_SHA256,
+                    &stellar_agent_core::approval::protected_fixtures::SIGNED_CERT_SPKI_SHA256,
                 );
             }
             let (intent, summary, handle) = staged(&fixture, &context, kind, MemoFact::None, 0);
@@ -55,7 +55,7 @@ fn canonical_installed_provider_and_completion_use_authenticated_records() {
             let approval_context = ApprovalContext::from_profile(fixture.name(), fixture.profile());
             let listener =
                 stellar_agent_core::approval::ListenerIdentity::capture(current.policy()).ok();
-            let origin = MainnetConsentFixture::origin();
+            let origin = ProtectedConsentFixture::origin();
             let pending = issue_mainnet_intent_presence(
                 &entry,
                 &approval_context.binding(),
@@ -70,10 +70,10 @@ fn canonical_installed_provider_and_completion_use_authenticated_records() {
                 std::time::Instant::now(),
             )
             .unwrap();
-            let assertion = MainnetConsentFixture::sign_issued(&credential, &pending);
+            let assertion = ProtectedConsentFixture::sign_issued(&credential, &pending);
             let presence = verify_mainnet_presence(
                 pending,
-                MainnetConsentFixture::input(&assertion),
+                ProtectedConsentFixture::input(&assertion),
                 stellar_agent_core::timefmt::now_unix_ms().unwrap(),
                 std::time::Instant::now(),
             )

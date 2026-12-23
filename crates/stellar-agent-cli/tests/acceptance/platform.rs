@@ -18,7 +18,7 @@ use stellar_agent_core::{
         name::{ProfileNameSource, validate_path_component_ascii_safe},
         schema::{
             KeyringEntryRef, Profile, ProviderRole, RpcCredentialPlacement, generation_account,
-            mainnet_enablement_entry_ref, policy_pin_entry_ref, signer_identity_entry_ref,
+            policy_pin_entry_ref, protections_enablement_entry_ref, signer_identity_entry_ref,
         },
     },
 };
@@ -335,7 +335,7 @@ impl Inputs {
         .map_err(|_| refused("policy", "body_invalid"))?;
         stellar_agent_core::policy::v1::verified::validate_provisioning_body(&body, profile)
             .map_err(|_| refused("policy", "provisioning_invalid"))?;
-        stellar_agent_core::policy::v1::mainnet_minimum::validate(&body, profile, "acceptance")
+        stellar_agent_core::policy::v1::protected_minimum::validate(&body, profile, "acceptance")
             .map_err(|_| refused("policy", "minimum_unmet"))?;
         Ok(())
     }
@@ -1183,7 +1183,7 @@ pub(crate) fn coordinates(
         window.clone(),
         KeyringEntryRef::new(&window.service, generation_account(&window.account)),
         policy_pin_entry_ref(window),
-        mainnet_enablement_entry_ref(window),
+        protections_enablement_entry_ref(window),
     ];
     entries.extend(ROLES.map(|role| KeyringEntryRef::default_rpc_credential(name, role)));
     entries
@@ -2223,7 +2223,7 @@ pub(crate) fn verified_installation(profile: &Profile, name: &str) -> Result<(),
 pub(crate) fn verified_installation_policy(
     profile: &Profile,
     name: &str,
-) -> Result<stellar_agent_core::mainnet::verified_policy::VerifiedPolicy, Refusal> {
+) -> Result<stellar_agent_core::protected::verified_policy::VerifiedPolicy, Refusal> {
     let dir = loader::default_profile_dir().map_err(|_| refused("verification", "directory"))?;
     let owner = stellar_agent_core::profile::owner_key::read_enrolled_owner(profile)
         .map_err(|_| refused("verification", "owner_unreadable"))?
@@ -2281,7 +2281,7 @@ pub(crate) fn check_report(value: &serde_json::Value) -> Result<(), Refusal> {
         row["status"] != "passed"
             && !(row["status"] == "not_evaluated"
                 && row["detail"] == "no rule this requirement applies to"
-                && stellar_agent_core::policy::v1::mainnet_minimum::REQUIREMENTS
+                && stellar_agent_core::policy::v1::protected_minimum::REQUIREMENTS
                     .iter()
                     .any(|name| row["item"] == *name))
     }) {
@@ -2299,7 +2299,7 @@ pub(crate) async fn readiness(
     if client.url() != profile.rpc_url {
         return Err(refused("readiness", "endpoint_mismatch"));
     }
-    let audit = stellar_agent_network::mainnet::audit_readiness::audit_readiness(profile, name)
+    let audit = stellar_agent_network::checked::audit_readiness::audit_readiness(profile, name)
         .map_err(|_| refused("readiness", "audit_unavailable"))?;
     let facts = audit
         .fresh_facts()

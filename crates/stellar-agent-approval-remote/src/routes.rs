@@ -308,7 +308,7 @@ fn listed_credential(
     if !crate::current_listener_matches(state, current) {
         return None;
     }
-    let body = current.policy().mainnet()?;
+    let body = current.policy().protections()?;
     body.approval_credentials
         .iter()
         .find(|credential| credential.credential_id_b64url() == id)
@@ -3367,8 +3367,8 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn signed_live_scope_and_login_gate() {
-        use stellar_agent_core::approval::mainnet_fixtures::{
-            MainnetConsentFixture, SIGNED_ORIGIN, SIGNED_RP_ID,
+        use stellar_agent_core::approval::protected_fixtures::{
+            ProtectedConsentFixture, SIGNED_ORIGIN, SIGNED_RP_ID,
         };
         use stellar_agent_core::approval::{
             ApprovalContext, ListenerIdentity, RemoteApprovalAuthority,
@@ -3387,7 +3387,7 @@ mod tests {
                 let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
                 let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
                 let fx = fixture("signed-live");
-                let mut signed = MainnetConsentFixture::on_chain("signed-live", chain);
+                let mut signed = ProtectedConsentFixture::on_chain("signed-live", chain);
                 let mut profile = signed.profile().clone();
                 profile.remote_approval = Some(
                     serde_json::from_value(json!({

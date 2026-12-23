@@ -27,7 +27,7 @@ use stellar_agent_core::approval::store::PendingApproval;
 use stellar_agent_core::approval::user_id::process_uid_for_attestation;
 use stellar_agent_core::envelope_decode::decode_authoritative_args;
 use stellar_agent_core::timefmt::now_unix_ms;
-use stellar_agent_network::mainnet::MainnetConsumer;
+use stellar_agent_network::checked::CheckedConsumer;
 use stellar_agent_network::payment::{Operation, PayPreparation};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -341,7 +341,7 @@ impl WalletServer {
         if let Some(result) = self.write_entry_refusal("stellar_claim", None) {
             return Ok(result);
         }
-        if let Err(result) = self.payment_admission(MainnetConsumer::McpClaim) {
+        if let Err(result) = self.payment_admission(CheckedConsumer::McpClaim) {
             return Ok(result);
         }
         let source = args
@@ -571,7 +571,7 @@ impl WalletServer {
         if let Some(result) = self.write_entry_refusal("stellar_claim_commit", None) {
             return Ok(result);
         }
-        let mainnet = match self.payment_admission(MainnetConsumer::McpClaim) {
+        let mainnet = match self.payment_admission(CheckedConsumer::McpClaim) {
             Ok(guard) => guard,
             Err(result) => return Ok(result),
         };

@@ -23,14 +23,14 @@ impl IntentLookup for Lookup {
 }
 
 fn canonical_entry(
-    fixture: &MainnetConsentFixture,
+    fixture: &ProtectedConsentFixture,
     kind: usize,
 ) -> (PendingApproval, ClassicIntent) {
     use stellar_agent_core::approval::fixtures;
     let (mut entry, payment) = fixture.intent_payment(120_000);
     let source = payment.base().source().to_owned();
     let destination =
-        stellar_agent_core::approval::mainnet_fixtures::ALLOWED_DESTINATION.to_owned();
+        stellar_agent_core::approval::protected_fixtures::ALLOWED_DESTINATION.to_owned();
     let uid = entry.process_uid.clone();
     let payload = match kind {
         0 => payment.payload().clone(),
@@ -115,7 +115,7 @@ fn canonical_entry(
 }
 
 struct Routes {
-    fixture: MainnetConsentFixture,
+    fixture: ProtectedConsentFixture,
     entry: PendingApproval,
     intent: ClassicIntent,
     lookup: Arc<Lookup>,
@@ -143,7 +143,7 @@ impl Routes {
         kind: usize,
         chain: stellar_agent_core::profile::caip2::Caip2,
     ) -> Self {
-        let mut fixture = MainnetConsentFixture::on_chain("canonical-routes", chain);
+        let mut fixture = ProtectedConsentFixture::on_chain("canonical-routes", chain);
         if signed {
             fixture
                 .sign_signed_origin_policy(&[&fixture_authenticator()], &SIGNED_CERT_SPKI_SHA256);
@@ -196,7 +196,7 @@ impl Routes {
                 authority: fixture.authority(),
                 store_path: fixture.store_path(),
                 identity: Arc::new(PageIdentity::neutral()),
-                origin: MainnetConsentFixture::origin(),
+                origin: ProtectedConsentFixture::origin(),
                 site: Site::Loopback,
                 challenges: Mutex::new(HashMap::new()),
                 mode: if one_shot {
@@ -270,7 +270,7 @@ impl Routes {
         let origin = if self.signed {
             SIGNED_ORIGIN.to_owned()
         } else {
-            MainnetConsentFixture::origin()
+            ProtectedConsentFixture::origin()
         };
         let assertion = fixture_authenticator().assert(
             challenge,
@@ -305,7 +305,7 @@ async fn canonical_routes_share_stored_intent_and_recover() {
             stellar_agent_core::approval::attest_and_persist(
                 &mut PendingApprovalStore::open(path).unwrap(),
                 &entry,
-                &stellar_agent_core::approval::mainnet_fixtures::ATTESTATION_KEY,
+                &stellar_agent_core::approval::protected_fixtures::ATTESTATION_KEY,
                 &binding,
                 stellar_agent_core::approval::Surface::Serve,
                 stellar_agent_core::approval::ConsentAudit::Writer(&mut writer.lock().unwrap()),
@@ -411,7 +411,7 @@ async fn canonical_routes_share_stored_intent_and_recover() {
                     stellar_agent_core::approval::attest_and_persist(
                         &mut store,
                         &h.entry,
-                        &stellar_agent_core::approval::mainnet_fixtures::ATTESTATION_KEY,
+                        &stellar_agent_core::approval::protected_fixtures::ATTESTATION_KEY,
                         &h.fixture.binding(),
                         stellar_agent_core::approval::Surface::Cli,
                         stellar_agent_core::approval::ConsentAudit::Writer(
@@ -553,7 +553,7 @@ async fn canonical_routes_refuse_missing_and_changed_intent() {
                     let payload = if changed == "amount" {
                         IntentPayload::Pay {
                             destination:
-                                stellar_agent_core::approval::mainnet_fixtures::ALLOWED_DESTINATION
+                                stellar_agent_core::approval::protected_fixtures::ALLOWED_DESTINATION
                                     .into(),
                             asset: IntentAsset::Native,
                             amount_stroops: 11,

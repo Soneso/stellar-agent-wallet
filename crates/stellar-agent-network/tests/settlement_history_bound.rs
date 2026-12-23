@@ -219,7 +219,7 @@ mod authorized {
     use stellar_agent_core::audit_log::test_helpers::append_forged_entry;
     use stellar_agent_core::error::WalletError;
     use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
-    use stellar_agent_network::mainnet::test_support::{
+    use stellar_agent_network::checked::test_support::{
         AuthorizedSubmissionFixture, FixtureEnvelope,
     };
     use stellar_agent_network::{
@@ -309,7 +309,7 @@ mod authorized {
             MAINNET_PASSPHRASE,
             None,
             recorder,
-            stellar_agent_network::mainnet::MainnetConsumer::CliPay,
+            stellar_agent_network::checked::CheckedConsumer::CliPay,
             grant,
         )
         .await
@@ -364,7 +364,7 @@ mod authorized {
         fx: &AuthorizedSubmissionFixture,
         server: &MockServer,
         result: Result<SubmissionResult, WalletError>,
-        fresh: stellar_agent_network::mainnet::AuthorizationId,
+        fresh: stellar_agent_network::checked::AuthorizationId,
         sends_before: usize,
         bytes_before: &[(PathBuf, Vec<u8>)],
     ) {

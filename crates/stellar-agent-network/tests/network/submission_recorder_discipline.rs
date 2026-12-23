@@ -564,8 +564,8 @@ impl<'ast> Visit<'ast> for PresendAdapter<'_> {
                         "decode_intent_hash",
                         "presend_refusal_code",
                         "AuthorizedPathError::Refused",
-                        "crate::mainnet::digest::content_digest",
-                        "crate::mainnet::digest::entries_digest",
+                        "crate::checked::digest::content_digest",
+                        "crate::checked::digest::entries_digest",
                         "AuthorizationConsumed::new",
                     ]
                     .contains(&name.as_str()),

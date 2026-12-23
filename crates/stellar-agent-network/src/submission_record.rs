@@ -117,9 +117,9 @@ use stellar_agent_core::profile::receipt::{
 };
 use stellar_agent_core::profile::schema::Profile;
 
-use crate::mainnet::consumed::AuthorizationConsumed;
-use crate::mainnet::refusal::AuthorizedPathError;
-use crate::mainnet::{AuditFacts, AuthorizationDomain, MainnetPrecondition, RecomputedFacts};
+use crate::checked::consumed::AuthorizationConsumed;
+use crate::checked::refusal::AuthorizedPathError;
+use crate::checked::{AuditFacts, AuthorizationDomain, CheckedPrecondition, RecomputedFacts};
 use crate::policy_state::{
     CommittedBatch, ConsumptionBinding, ConsumptionExposure, ExposureIdentity, OperationId,
     OperationRecorder, OperationResult, OperationState, PersistedWindowStore, SubmissionBinding,
@@ -552,7 +552,7 @@ pub struct WalletSubmissionRecorder<'a> {
     witness: Option<stellar_agent_core::audit_log::CrossCheckRecord>,
     /// The authorization this recorder was built from; `None` for a recorder
     /// built without one, which carries no operation attempt.
-    pub(crate) authorization: Option<crate::mainnet::AuthorizationId>,
+    pub(crate) authorization: Option<crate::checked::AuthorizationId>,
     pub(crate) profile: &'a Profile,
     pub(crate) profile_name: String,
     tool: &'static str,
@@ -571,7 +571,7 @@ pub struct WalletSubmissionRecorder<'a> {
     /// The envelope hash whose approval consumption a restricted submission
     /// owes, recorded by its outcome; `None` when consumption is not deferred.
     owed_approval: Option<std::sync::Mutex<Option<String>>>,
-    provenance: Option<stellar_agent_core::mainnet::decision::MainnetProvenance>,
+    provenance: Option<stellar_agent_core::protected::decision::ProtectedProvenance>,
     pub(crate) operation: Option<OperationAttempt>,
     pre_exposure_ledger: Option<u32>,
     observation: Option<crate::policy_state::WindowObservation>,
@@ -618,7 +618,7 @@ impl<'a> WalletSubmissionRecorder<'a> {
     #[must_use]
     pub fn with_provenance(
         mut self,
-        provenance: stellar_agent_core::mainnet::decision::MainnetProvenance,
+        provenance: stellar_agent_core::protected::decision::ProtectedProvenance,
     ) -> Self {
         self.provenance = Some(provenance);
         self
@@ -724,9 +724,9 @@ impl<'a> WalletSubmissionRecorder<'a> {
         chain_id: Option<String>,
         policy_decision: PolicyDecision,
         legs: Vec<ValueLegRecord>,
-        authorization: &crate::mainnet::authorization::Authorization<
+        authorization: &crate::checked::authorization::Authorization<
             C,
-            crate::mainnet::authorization::Transaction,
+            crate::checked::authorization::Transaction,
         >,
         receipts: ReceiptStore,
         window: PersistedWindowStore,
@@ -1598,7 +1598,7 @@ impl WalletSubmissionRecorder<'_> {
                     &expect(audit),
                 ),
                 Ok(None) => Err((
-                    AuthorizedPathError::Refused(MainnetPrecondition::AuditNotAnchored),
+                    AuthorizedPathError::Refused(CheckedPrecondition::AuditNotAnchored),
                     UnwoundAfter::PendingRow,
                     None,
                 )),
@@ -1718,7 +1718,7 @@ impl WalletSubmissionRecorder<'_> {
         &self,
         intent: &SubmissionIntent,
         writer: &AuditWriterHandle,
-        authorization_id: crate::mainnet::AuthorizationId,
+        authorization_id: crate::checked::AuthorizationId,
         envelope_hash: [u8; 32],
         tx_hash: [u8; 32],
         expect: &crate::policy_state::ConsumeExpect,
@@ -1838,7 +1838,7 @@ fn signing_reservation_refusal(
 /// of them refuse the send.
 fn reservation_refusal(error: WindowStoreError, intent: &SubmissionIntent) -> WalletError {
     if let Some(error) = error.chain_validation_error().or_else(|| {
-        crate::mainnet::TotalEpochRefusal::from_store(&error)
+        crate::checked::TotalEpochRefusal::from_store(&error)
             .map(|refusal| refusal.validation_error())
     }) {
         return WalletError::Validation(error);
@@ -1857,7 +1857,7 @@ fn reservation_refusal(error: WindowStoreError, intent: &SubmissionIntent) -> Wa
 enum ConsumptionRefusal {
     /// The ledger refused a precondition; reported as the generic mainnet
     /// refusal, with the precondition logged.
-    Precondition(MainnetPrecondition),
+    Precondition(CheckedPrecondition),
     /// Audit append and exposure state refusals keep their operation codes,
     /// duplicate consumptions report already submitted, and other errors are
     /// reported as `pre_send` reports a reservation refusal.
@@ -1947,7 +1947,7 @@ enum AccountingAction<'a> {
     },
     Consume {
         writer: &'a AuditWriterHandle,
-        authorization_id: crate::mainnet::AuthorizationId,
+        authorization_id: crate::checked::AuthorizationId,
         envelope_hash: [u8; 32],
         tx_hash: [u8; 32],
         expect: &'a dyn Fn(AuditFacts) -> crate::policy_state::ConsumeExpect,
@@ -2186,7 +2186,7 @@ impl WalletSubmissionRecorder<'_> {
         let intent = projected.as_ref();
         let checked = (|| {
             let writer = self.audit.as_ref().ok_or(AuthorizedPathError::Refused(
-                MainnetPrecondition::AuditNotAnchored,
+                CheckedPrecondition::AuditNotAnchored,
             ))?;
             Ok::<_, AuthorizedPathError>((
                 writer,
@@ -2197,12 +2197,12 @@ impl WalletSubmissionRecorder<'_> {
         .inspect_err(|error| self.end_unsent_attempt(presend_refusal_code(error)))?;
         let (writer, envelope_hash, tx_hash) = checked;
         let content_digest =
-            crate::mainnet::digest::content_digest(AuthorizationDomain::Transaction, &tx_hash);
+            crate::checked::digest::content_digest(AuthorizationDomain::Transaction, &tx_hash);
         let authorization_id = authorization.id();
         let expect = |audit| {
             authorization.consume_expect(&RecomputedFacts {
                 content_digest,
-                entries_digest: crate::mainnet::digest::entries_digest(authorization.entries()),
+                entries_digest: crate::checked::digest::entries_digest(authorization.entries()),
                 audit,
             })
         };
@@ -3337,11 +3337,11 @@ mod tests {
                 self.minted.bindings_digest,
                 self.recorded,
                 &RecomputedFacts {
-                    content_digest: crate::mainnet::digest::content_digest(
+                    content_digest: crate::checked::digest::content_digest(
                         AuthorizationDomain::Transaction,
                         &digest_override.unwrap_or(self.tx_hash),
                     ),
-                    entries_digest: crate::mainnet::digest::entries_digest(&self.request.holds),
+                    entries_digest: crate::checked::digest::entries_digest(&self.request.holds),
                     audit,
                 },
             )
@@ -3501,7 +3501,7 @@ mod tests {
     #[serial_test::serial(keyring, mainnet_clock)]
     #[serial_test::serial]
     fn binding_a_prepared_recorder_carries_every_fact() {
-        use crate::mainnet::authorization::tests::typed_header::{
+        use crate::checked::authorization::tests::typed_header::{
             inputs, transaction_authorization,
         };
         use crate::policy_state::{SubmissionObservation, WindowObservation};
@@ -4044,11 +4044,11 @@ mod tests {
             } else {
                 let refusal = result.unwrap_err();
                 let expected = match case {
-                    "chain" => Some(MainnetPrecondition::ChainMismatch),
-                    "pin" => Some(MainnetPrecondition::PolicyPinMismatch),
-                    "digest" => Some(MainnetPrecondition::ContentDigest),
-                    "binding" => Some(MainnetPrecondition::BindingMismatch),
-                    "tip" => Some(MainnetPrecondition::AuditNotAnchored),
+                    "chain" => Some(CheckedPrecondition::ChainMismatch),
+                    "pin" => Some(CheckedPrecondition::PolicyPinMismatch),
+                    "digest" => Some(CheckedPrecondition::ContentDigest),
+                    "binding" => Some(CheckedPrecondition::BindingMismatch),
+                    "tip" => Some(CheckedPrecondition::AuditNotAnchored),
                     _ => None,
                 };
                 if let Some(expected) = expected {
@@ -4678,11 +4678,11 @@ mod tests {
         assert!(matches!(
             consumption_refusal(
                 WindowStoreError::AuthorizationRefused {
-                    precondition: MainnetPrecondition::NotOpen,
+                    precondition: CheckedPrecondition::NotOpen,
                 },
                 &intent
             ),
-            ConsumptionRefusal::Precondition(MainnetPrecondition::NotOpen)
+            ConsumptionRefusal::Precondition(CheckedPrecondition::NotOpen)
         ));
     }
 
@@ -6217,8 +6217,8 @@ mod tests {
     }
 
     /// The provenance the recorder tests attach, and its pending-row form.
-    fn test_provenance() -> stellar_agent_core::mainnet::decision::MainnetProvenance {
-        stellar_agent_core::mainnet::decision::MainnetProvenance {
+    fn test_provenance() -> stellar_agent_core::protected::decision::ProtectedProvenance {
+        stellar_agent_core::protected::decision::ProtectedProvenance {
             policy_digest: [3; 32],
             policy_sequence: 4,
             rule_index: 2,
@@ -9158,9 +9158,9 @@ mod tests {
         use stellar_agent_test_support::signed_envelope::SignedTestEnvelope;
 
         use super::*;
-        use crate::mainnet::AuthorizationId;
-        use crate::mainnet::authorization::MainnetTxSignAuthorization;
-        use crate::mainnet::fixtures::{self, LedgerFixture, keyed_writer, tip_facts};
+        use crate::checked::AuthorizationId;
+        use crate::checked::authorization::MainnetTxSignAuthorization;
+        use crate::checked::fixtures::{self, LedgerFixture, keyed_writer, tip_facts};
         use crate::policy_state::DomainBinding;
 
         const NOW: u64 = 1_800_000_000_000;
@@ -9308,7 +9308,7 @@ mod tests {
                 matches!(err, WindowStoreError::DuplicateSequence { tx_hash } if tx_hash == expected),
                 "expected DuplicateSequence({blocking_tx_hash}), got {err:?}"
             );
-            let mapped: WalletError = crate::mainnet::MainnetAuthorizationError::from_store(&err)
+            let mapped: WalletError = crate::checked::CheckedAuthorizationError::from_store(&err)
                 .unwrap()
                 .into();
             assert_eq!(mapped.code(), "submission.tx_already_submitted");
@@ -9355,7 +9355,7 @@ mod tests {
 
         fn refused(
             result: Result<AuthorizationConsumed, AuthorizedPathError>,
-        ) -> MainnetPrecondition {
+        ) -> CheckedPrecondition {
             match result {
                 Err(AuthorizedPathError::Refused(precondition)) => precondition,
                 other => panic!("expected a refusal, got {other:?}"),
@@ -9578,7 +9578,7 @@ mod tests {
             assert_eq!(*proof.envelope_hash(), envelope_hash);
             assert_eq!(
                 *proof.content_digest(),
-                crate::mainnet::digest::content_digest(AuthorizationDomain::Transaction, &tx_hash)
+                crate::checked::digest::content_digest(AuthorizationDomain::Transaction, &tx_hash)
             );
             assert_eq!(proof.authorization_id(), id);
             assert!(!fx.is_open(id), "the record is used");
@@ -9815,7 +9815,7 @@ mod tests {
                     context,
                     client: &crate::StellarRpcClient::new(&server.uri()).unwrap(),
                     oracle: None,
-                    consumer: crate::mainnet::MainnetConsumer::CliPay,
+                    consumer: crate::checked::CheckedConsumer::CliPay,
                     timeout: std::time::Duration::from_secs(1),
                     unsigned_xdr: "not an envelope",
                     signer: &signer,
@@ -9825,7 +9825,7 @@ mod tests {
                 };
             let failure =
                 crate::submission_flow::sign_and_submit_authorized(request, authorization, |_| {
-                    crate::mainnet::resolve::InvalidationStage::SignRefused
+                    crate::checked::resolve::InvalidationStage::SignRefused
                 })
                 .await
                 .unwrap_err();
@@ -10887,7 +10887,7 @@ mod tests {
                 fx.recorder(vec![], Some(Arc::clone(&fx.writer)))
                     .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
             };
-            assert_eq!(refused(result), MainnetPrecondition::AuditNotAnchored);
+            assert_eq!(refused(result), CheckedPrecondition::AuditNotAnchored);
             assert!(fx.is_open(id));
             assert!(receipt(&fx, &sub.intent).is_none());
             assert_eq!(
@@ -11340,7 +11340,7 @@ mod tests {
                     fx.recorder(holds, None)
                         .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
                 ),
-                MainnetPrecondition::AuditNotAnchored
+                CheckedPrecondition::AuditNotAnchored
             );
             assert!(fx.is_open(id));
             assert!(receipt(&fx, &sub.intent).is_none());
@@ -11654,7 +11654,7 @@ mod tests {
                     recorder
                         .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
                 ),
-                MainnetPrecondition::EntriesDigest
+                CheckedPrecondition::EntriesDigest
             );
             assert!(fx.is_open(id));
             assert_eq!(reservations(&fx), 0);
@@ -11834,11 +11834,11 @@ mod tests {
                 let id = authorization.id();
                 let tx_hash = decode_intent_hash(&sub.intent.tx_hash).unwrap();
                 let expect = authorization.consume_expect(&RecomputedFacts {
-                    content_digest: crate::mainnet::digest::content_digest(
+                    content_digest: crate::checked::digest::content_digest(
                         AuthorizationDomain::Transaction,
                         &tx_hash,
                     ),
-                    entries_digest: crate::mainnet::digest::entries_digest(authorization.entries()),
+                    entries_digest: crate::checked::digest::entries_digest(authorization.entries()),
                     audit: covered_audit_facts(tip_facts(&fx.writer)).unwrap(),
                 });
                 let mut binding = SubmissionBinding {
@@ -11887,7 +11887,7 @@ mod tests {
                         &ConsumptionBinding::Transaction(binding)
                     ),
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::NotOpen
+                        precondition: CheckedPrecondition::NotOpen
                     })
                 ));
                 assert_eq!(
@@ -11917,7 +11917,7 @@ mod tests {
                     fx.recorder(holds, Some(other))
                         .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
                 ),
-                MainnetPrecondition::AuditLogPath
+                CheckedPrecondition::AuditLogPath
             );
             assert!(fx.is_open(id));
             assert_eq!(reservations(&fx), 0);
@@ -11946,7 +11946,7 @@ mod tests {
                     fx.recorder(holds, Some(Arc::clone(&fx.writer)))
                         .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
                 ),
-                MainnetPrecondition::AuditSegment
+                CheckedPrecondition::AuditSegment
             );
             assert!(fx.is_open(id));
         }
@@ -13035,7 +13035,7 @@ mod tests {
         #[tokio::test]
         #[serial(mainnet_clock)]
         #[serial]
-        async fn mainnet_pair_gate_covers_every_unresolved_receipt() {
+        async fn checked_pair_gate_covers_every_unresolved_receipt() {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
             let sub_a = submission();
@@ -13123,7 +13123,7 @@ mod tests {
         #[tokio::test]
         #[serial(mainnet_clock)]
         #[serial]
-        async fn mainnet_pair_gate_preserves_replay_and_distinct_pairs() {
+        async fn checked_pair_gate_preserves_replay_and_distinct_pairs() {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
             let fx = LedgerFixture::new("pair-replay-and-distinct", NOW);
@@ -13232,7 +13232,7 @@ mod tests {
         #[tokio::test]
         #[serial(mainnet_clock)]
         #[serial]
-        async fn mainnet_pair_gate_storage_refusal_precedes_signature() {
+        async fn checked_pair_gate_storage_refusal_precedes_signature() {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
             let fx = LedgerFixture::new("storage-fault-pair-gate", NOW);

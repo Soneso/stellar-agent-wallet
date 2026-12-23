@@ -2346,7 +2346,7 @@ impl AuditEntry {
     #[must_use]
     pub fn with_provenance(
         mut self,
-        provenance: &crate::mainnet::decision::MainnetProvenance,
+        provenance: &crate::protected::decision::ProtectedProvenance,
     ) -> Self {
         match &mut self.event_kind {
             EventKind::ValueActionPending {
@@ -8695,7 +8695,7 @@ mod tests {
     /// leaves every other row kind unchanged.
     #[test]
     fn with_provenance_records_the_policy_provenance() {
-        let provenance = crate::mainnet::decision::MainnetProvenance {
+        let provenance = crate::protected::decision::ProtectedProvenance {
             policy_digest: [0xab; 32],
             policy_sequence: 12,
             rule_index: 3,

@@ -94,8 +94,8 @@ fn init_platform_keyring_store_dispatches_to_headless_env_backend() {
 #[serial]
 fn the_requested_backend_is_the_active_backend_and_only_the_platform_serves_protected_profiles() {
     use stellar_agent_core::profile::{ProtectionSetting, schema::Profile};
+    use stellar_agent_network::checked::audit_readiness::require_platform_keyring;
     use stellar_agent_network::keyring::{KeyringBackend, active_keyring_backend};
-    use stellar_agent_network::mainnet::audit_readiness::require_platform_keyring;
 
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
@@ -254,7 +254,7 @@ mod keyring_policy_discipline {
     use syn::visit::{self, Visit};
     use syn::{Attribute, Expr, ImplItemFn, Item, ItemFn, Meta, Path, Stmt, UnOp};
 
-    const AUDIT_READINESS_SOURCE: &str = include_str!("../../src/mainnet/audit_readiness.rs");
+    const AUDIT_READINESS_SOURCE: &str = include_str!("../../src/checked/audit_readiness.rs");
     const ENABLE_MAINNET_SOURCE: &str =
         include_str!("../../../stellar-agent-cli/src/commands/profile/enable_mainnet.rs");
 
@@ -756,7 +756,7 @@ mod keyring_policy_discipline {
         "#;
         let valid_enable = r#"
             fn check_mainnet_and_keyring_backend(profile: &Profile) -> Result<(), Failure> {
-                stellar_agent_network::mainnet::audit_readiness::require_platform_keyring(
+                stellar_agent_network::checked::audit_readiness::require_platform_keyring(
                     profile.protection_requirements(),
                 )?;
                 Ok(())

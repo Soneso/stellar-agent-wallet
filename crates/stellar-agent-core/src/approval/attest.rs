@@ -75,7 +75,7 @@ use super::publication::{ConsentPublicationV1, PublicationFacts};
 use super::store::{ApprovalKind, PendingApproval, PendingApprovalStore};
 use super::subject::{SubjectKind, approval_subject_classic};
 use super::user_id::ApproverIdentity;
-use crate::mainnet::verified_policy::VerifiedPolicy;
+use crate::protected::verified_policy::VerifiedPolicy;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Surface
@@ -716,7 +716,7 @@ fn persist_consent<const STRICT: bool>(
             .record_rule_proposal_attestation_at(&entry.approval_nonce, blob, approver, now)
             .map_err(|e| record_error(&e))?,
         AttestationPersistence::Protected(receipt) => store
-            .record_mainnet_attestation_at(
+            .record_protected_attestation_at(
                 &entry.approval_nonce,
                 blob,
                 approver,
@@ -1415,7 +1415,7 @@ pub(super) fn refuse_unless_still_pending(
     clippy::too_many_arguments,
     reason = "the store, entry, key, binding, sink, tool, policy and proof are each explicit"
 )]
-pub fn attest_mainnet_confirmation(
+pub fn attest_protected_confirmation(
     store: &mut PendingApprovalStore,
     entry: &PendingApproval,
     key_bytes: &[u8],
@@ -1425,7 +1425,7 @@ pub fn attest_mainnet_confirmation(
     policy: &VerifiedPolicy,
     presence: VerifiedMainnetPresence,
 ) -> Result<(), WalletError> {
-    attest_mainnet_confirmation_impl::<false>(
+    attest_protected_confirmation_impl::<false>(
         store, entry, key_bytes, binding, audit, gated_tool, policy, presence, None,
     )
     .map(|_| ())
@@ -1436,14 +1436,14 @@ pub fn attest_mainnet_confirmation(
 /// Durable producers retain the reference for delivery enforcement by consumers.
 ///
 /// # Errors
-/// Returns the refusals of [`attest_mainnet_confirmation`].
+/// Returns the refusals of [`attest_protected_confirmation`].
 /// Direct rows also refuse if their tip anchor cannot be made current.
 #[cfg(test)]
 #[allow(
     clippy::too_many_arguments,
     reason = "the store, entry, key, binding, sink, tool, policy and proof are each explicit"
 )]
-pub(crate) fn attest_mainnet_confirmation_with_row(
+pub(crate) fn attest_protected_confirmation_with_row(
     store: &mut PendingApprovalStore,
     entry: &PendingApproval,
     key_bytes: &[u8],
@@ -1453,7 +1453,7 @@ pub(crate) fn attest_mainnet_confirmation_with_row(
     policy: &VerifiedPolicy,
     presence: VerifiedMainnetPresence,
 ) -> Result<Option<OutboxRowRef>, WalletError> {
-    attest_mainnet_confirmation_impl::<true>(
+    attest_protected_confirmation_impl::<true>(
         store, entry, key_bytes, binding, audit, gated_tool, policy, presence, None,
     )
 }
@@ -1462,13 +1462,13 @@ pub(crate) fn attest_mainnet_confirmation_with_row(
 /// The caller acquires admission before opening the pending store.
 ///
 /// # Errors
-/// Returns the refusals of [`attest_mainnet_confirmation`]. Direct rows also
+/// Returns the refusals of [`attest_protected_confirmation`]. Direct rows also
 /// refuse if their tip anchor cannot be made current.
 #[allow(
     clippy::too_many_arguments,
     reason = "the attester inputs and held admission are explicit"
 )]
-pub fn attest_mainnet_confirmation_admitted_with_row(
+pub fn attest_protected_confirmation_admitted_with_row(
     store: &mut PendingApprovalStore,
     entry: &PendingApproval,
     key_bytes: &[u8],
@@ -1479,7 +1479,7 @@ pub fn attest_mainnet_confirmation_admitted_with_row(
     presence: VerifiedMainnetPresence,
     admission: &super::presence_policy::PolicyAdmission,
 ) -> Result<Option<OutboxRowRef>, WalletError> {
-    attest_mainnet_confirmation_impl::<true>(
+    attest_protected_confirmation_impl::<true>(
         store,
         entry,
         key_bytes,
@@ -1496,7 +1496,7 @@ pub fn attest_mainnet_confirmation_admitted_with_row(
     clippy::too_many_arguments,
     reason = "the shared implementation keeps the attester inputs explicit"
 )]
-fn attest_mainnet_confirmation_impl<const STRICT: bool>(
+fn attest_protected_confirmation_impl<const STRICT: bool>(
     store: &mut PendingApprovalStore,
     entry: &PendingApproval,
     key_bytes: &[u8],
@@ -3251,10 +3251,10 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn protected_consent_preserves_v5_blob_and_seal_policy() {
-        use crate::approval::mainnet_fixtures::{ATTESTATION_KEY, MainnetConsentFixture};
+        use crate::approval::protected_fixtures::{ATTESTATION_KEY, ProtectedConsentFixture};
         use crate::approval::witness::ApprovedKind;
         use crate::audit_log::{KeyedAuditAccess, tip_anchor::InMemoryTipAnchorStore};
-        let fixture = MainnetConsentFixture::new("protected-bytes");
+        let fixture = ProtectedConsentFixture::new("protected-bytes");
         let policy = fixture.current_policy();
         let mut entries: Vec<_> = [
             ApprovedKind::Payment,
@@ -3374,13 +3374,13 @@ mod tests {
     }
 
     fn protected_row_clock_case(case: &str) {
-        use crate::approval::mainnet_fixtures::{ATTESTATION_KEY, MainnetConsentFixture};
         use crate::approval::presence::{issue_mainnet_presence, verify_mainnet_presence};
+        use crate::approval::protected_fixtures::{ATTESTATION_KEY, ProtectedConsentFixture};
         use std::sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
         };
-        let fixture = MainnetConsentFixture::new("row-clock");
+        let fixture = ProtectedConsentFixture::new("row-clock");
         let policy = fixture.current_policy();
         let entry = fixture.payment(DEFAULT_TTL_MS);
         let issued = entry.created_at_unix_ms + 1;
@@ -3389,18 +3389,18 @@ mod tests {
             &entry,
             &fixture.binding(),
             &policy,
-            &MainnetConsentFixture::origin(),
+            &ProtectedConsentFixture::origin(),
             issued,
             instant,
         )
         .unwrap();
-        let assertion = MainnetConsentFixture::sign(
+        let assertion = ProtectedConsentFixture::sign(
             &stellar_agent_test_support::webauthn::fixture_authenticator(),
             &pending,
         );
         let presence = verify_mainnet_presence(
             pending,
-            MainnetConsentFixture::input(&assertion),
+            ProtectedConsentFixture::input(&assertion),
             issued,
             instant,
         )
@@ -3907,7 +3907,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn a_refused_outbox_enqueue_stores_no_attestation_receipt_or_grant() {
-        use crate::approval::mainnet_fixtures::MainnetConsentFixture;
+        use crate::approval::protected_fixtures::ProtectedConsentFixture;
         use crate::audit_log::outbox::MAX_OUTBOX_ROWS;
 
         for (kind, entry) in every_attestable_kind() {
@@ -3945,7 +3945,7 @@ mod tests {
             assert_eq!(std::fs::read(outbox.path()).unwrap(), queued, "{kind}");
         }
 
-        let fixture = MainnetConsentFixture::new("outbox-bounds");
+        let fixture = ProtectedConsentFixture::new("outbox-bounds");
         refused_mainnet_enqueues_store_nothing(&fixture);
     }
 
@@ -4002,8 +4002,8 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn mainnet_attestation_load_answers_busy_and_unavailable_apart() {
-        use crate::approval::mainnet_fixtures::{ATTESTATION_KEY, MainnetConsentFixture};
-        let fixture = MainnetConsentFixture::new("attest-busy");
+        use crate::approval::protected_fixtures::{ATTESTATION_KEY, ProtectedConsentFixture};
+        let fixture = ProtectedConsentFixture::new("attest-busy");
         let entry = fixture.payment(DEFAULT_TTL_MS);
         let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
         store
@@ -4060,9 +4060,9 @@ mod tests {
     /// oversized row each refuse. No attestation or receipt is stored, and
     /// the store and the outbox keep their bytes.
     fn refused_mainnet_enqueues_store_nothing(
-        fixture: &crate::approval::mainnet_fixtures::MainnetConsentFixture,
+        fixture: &crate::approval::protected_fixtures::ProtectedConsentFixture,
     ) {
-        use crate::approval::mainnet_fixtures::ATTESTATION_KEY;
+        use crate::approval::protected_fixtures::ATTESTATION_KEY;
         use crate::audit_log::outbox::MAX_OUTBOX_ROWS;
         use crate::audit_log::writer::MAX_ROW_BYTES;
 
@@ -4096,7 +4096,7 @@ mod tests {
             );
             let queued = std::fs::read(outbox.path()).unwrap_or_default();
             let presence = fixture.presence(&entry, &policy);
-            let err = attest_mainnet_confirmation(
+            let err = attest_protected_confirmation(
                 &mut store,
                 &entry,
                 &ATTESTATION_KEY,
@@ -4524,9 +4524,9 @@ mod tests {
     /// handle, or a changed lifetime refuses with no row.
     #[test]
     #[serial_test::serial]
-    fn mainnet_confirmation_rechecks_the_pending_entry() {
-        use crate::approval::mainnet_fixtures::{ATTESTATION_KEY, MainnetConsentFixture};
-        let fixture = MainnetConsentFixture::new("confirm");
+    fn protected_confirmation_rechecks_the_pending_entry() {
+        use crate::approval::protected_fixtures::{ATTESTATION_KEY, ProtectedConsentFixture};
+        let fixture = ProtectedConsentFixture::new("confirm");
         let policy = fixture.current_policy();
         for (kind, entry) in classic_entries() {
             for case in 0..3 {
@@ -4552,7 +4552,7 @@ mod tests {
                 let presence = fixture.presence(&entry, &policy);
                 let mut writer = test_audit_writer(&dir);
                 assert_eq!(
-                    attest_mainnet_confirmation(
+                    attest_protected_confirmation(
                         &mut store,
                         &entry,
                         &ATTESTATION_KEY,
@@ -4578,9 +4578,9 @@ mod tests {
     }
 
     fn caller_snapshot_on_chain(field: &str, chain: crate::profile::caip2::Caip2) {
-        use crate::approval::mainnet_fixtures::{ATTESTATION_KEY, MainnetConsentFixture};
+        use crate::approval::protected_fixtures::{ATTESTATION_KEY, ProtectedConsentFixture};
         use crate::audit_log::{KeyedAuditAccess, tip_anchor::InMemoryTipAnchorStore};
-        let fixture = MainnetConsentFixture::on_chain("caller-snapshot", chain);
+        let fixture = ProtectedConsentFixture::on_chain("caller-snapshot", chain);
         let policy = fixture.current_policy();
         for mode in 0..7 {
             let mut caller = fixture.payment(DEFAULT_TTL_MS);
@@ -4676,7 +4676,7 @@ mod tests {
                     .map(|_| ())
                 }
             } else if let Some(admission) = admission.as_ref() {
-                attest_mainnet_confirmation_admitted_with_row(
+                attest_protected_confirmation_admitted_with_row(
                     &mut store,
                     &caller,
                     &ATTESTATION_KEY,
@@ -4689,7 +4689,7 @@ mod tests {
                 )
                 .map(|_| ())
             } else if mode == 4 {
-                attest_mainnet_confirmation(
+                attest_protected_confirmation(
                     &mut store,
                     &caller,
                     &ATTESTATION_KEY,
@@ -4700,7 +4700,7 @@ mod tests {
                     presence,
                 )
             } else {
-                attest_mainnet_confirmation_with_row(
+                attest_protected_confirmation_with_row(
                     &mut store,
                     &caller,
                     &ATTESTATION_KEY,
@@ -4746,9 +4746,9 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn protected_testnet_attestation_reopens_receipt_and_handoff() {
-        use crate::approval::mainnet_fixtures::{ATTESTATION_KEY, MainnetConsentFixture};
+        use crate::approval::protected_fixtures::{ATTESTATION_KEY, ProtectedConsentFixture};
         use crate::audit_log::{KeyedAuditAccess, tip_anchor::InMemoryTipAnchorStore};
-        let fixture = MainnetConsentFixture::on_chain(
+        let fixture = ProtectedConsentFixture::on_chain(
             "reopened-consent",
             crate::profile::caip2::Caip2::Testnet,
         );
@@ -4864,9 +4864,9 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn intent_consent_records_version_6_only_for_intent_records() {
-        use crate::approval::mainnet_fixtures::{ATTESTATION_KEY, MainnetConsentFixture};
+        use crate::approval::protected_fixtures::{ATTESTATION_KEY, ProtectedConsentFixture};
         use crate::approval::subject::SubjectKind;
-        let fixture = MainnetConsentFixture::new("confirm");
+        let fixture = ProtectedConsentFixture::new("confirm");
         let policy = fixture.current_policy();
         let (intent_entry, intent) = fixture.intent_payment(DEFAULT_TTL_MS);
         let envelope_entry = fixture.payment(DEFAULT_TTL_MS);
@@ -4925,7 +4925,7 @@ mod tests {
                 None => fixture.presence(&challenged, &policy),
             };
             let mut writer = test_audit_writer(&dir);
-            let result = attest_mainnet_confirmation(
+            let result = attest_protected_confirmation(
                 &mut store,
                 &challenged,
                 &ATTESTATION_KEY,
@@ -4974,10 +4974,10 @@ mod tests {
     /// or row.
     #[test]
     #[serial_test::serial]
-    fn mainnet_confirmation_refuses_a_refused_stored_destination() {
-        use crate::approval::mainnet_fixtures::{ATTESTATION_KEY, MainnetConsentFixture};
+    fn protected_confirmation_refuses_a_refused_stored_destination() {
+        use crate::approval::protected_fixtures::{ATTESTATION_KEY, ProtectedConsentFixture};
         for confirmation in [true, false] {
-            let fixture = MainnetConsentFixture::new("confirm-destination");
+            let fixture = ProtectedConsentFixture::new("confirm-destination");
             let policy = fixture.current_policy();
             let mut payment = fixture.payment(DEFAULT_TTL_MS);
             let dir = TempDir::new().unwrap();
@@ -5000,7 +5000,7 @@ mod tests {
             let mut store = PendingApprovalStore::open(path.clone()).unwrap();
             let mut writer = test_audit_writer(&dir);
             let error = if confirmation {
-                attest_mainnet_confirmation(
+                attest_protected_confirmation(
                     &mut store,
                     &payment,
                     &ATTESTATION_KEY,
@@ -5042,9 +5042,9 @@ mod tests {
     /// The direct mainnet confirmation admits only classic transactions.
     #[test]
     #[serial_test::serial]
-    fn mainnet_confirmation_refuses_non_classic_kinds() {
-        use crate::approval::mainnet_fixtures::{ATTESTATION_KEY, MainnetConsentFixture};
-        let fixture = MainnetConsentFixture::new("confirm");
+    fn protected_confirmation_refuses_non_classic_kinds() {
+        use crate::approval::protected_fixtures::{ATTESTATION_KEY, ProtectedConsentFixture};
+        let fixture = ProtectedConsentFixture::new("confirm");
         let policy = fixture.current_policy();
         let payment = fixture.payment(DEFAULT_TTL_MS);
         let presence = fixture.presence(&payment, &policy);
@@ -5061,7 +5061,7 @@ mod tests {
         store
             .insert(opt_in.clone(), opt_in.created_at_unix_ms)
             .unwrap();
-        let error = attest_mainnet_confirmation(
+        let error = attest_protected_confirmation(
             &mut store,
             &opt_in,
             &ATTESTATION_KEY,

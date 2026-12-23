@@ -17,7 +17,7 @@ use super::protections::ProtectionSetting;
 use super::schema::{
     KeyringEntryRef, Profile, ProviderRole, TOOLSET_PIN_KEY_SERVICE, WALLET_KEY_REFERENCE_FIELDS,
     default_audit_log_path_for, default_profile_dir, generation_account, keyring_entry_alias,
-    mainnet_enablement_entry_ref, policy_pin_entry_ref, rule_approval_spent_entry_ref,
+    policy_pin_entry_ref, protections_enablement_entry_ref, rule_approval_spent_entry_ref,
     signer_identity_entry_ref,
 };
 
@@ -411,7 +411,7 @@ pub(super) fn effective_coordinates(
         account: generation_account(&window.account),
     };
     let window_pin = policy_pin_entry_ref(window);
-    let window_enablement = mainnet_enablement_entry_ref(window);
+    let window_enablement = protections_enablement_entry_ref(window);
     let signer_identity = signer_identity_entry_ref(&entries[SIGNER_FIELD].1);
     entries.push((WINDOW_GENERATION, window_generation));
     entries.push((WINDOW_POLICY_PIN, window_pin));

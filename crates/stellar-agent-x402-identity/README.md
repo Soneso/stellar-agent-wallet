@@ -9,7 +9,7 @@ x402 has no native identity wire field, so this crate binds the counterparty's i
 
 `resolve_and_verify_counterparty` and its test equivalent refuse mainnet before fetching `stellar.toml` and report `identity.mainnet_signing_forbidden`.
 
-Use `resolve_and_verify_counterparty_authorized` to bind SEP-10 authentication to the payment and home domain. Supply the checked context in `MainnetIdentityInputs`. Both builds accept a checked testnet context. A mainnet context requires `mainnet-write`. Call `MainnetCounterpartySession::into_parts` to obtain the verified session and the receipt for the payment on the same chain. If you receive `identity.mainnet_authorization_refused`, the library refused authorization before submitting a signed challenge.
+Use `resolve_and_verify_counterparty_authorized` to bind SEP-10 authentication to the payment and home domain. Supply the checked context in `CheckedIdentityInputs`. Both builds accept a checked testnet context. A mainnet context requires `mainnet-write`. Call `CheckedCounterpartySession::into_parts` to obtain the verified session and the receipt for the payment on the same chain. If you receive `identity.mainnet_authorization_refused`, the library refused authorization before submitting a signed challenge.
 
 The crate is payer-side only: SEP-45, payee or facilitator logic, session reuse, and on-chain submission are out of scope. It produces the JWT; the payment payload itself is produced by `stellar-agent-x402`.
 

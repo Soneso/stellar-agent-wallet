@@ -1,9 +1,9 @@
 //! Bounded retry metadata written with the approval payloads.
 
 use super::{ApprovalError, ApprovalKind, PendingApproval, PendingApprovalStore};
-use crate::mainnet::verified_policy::VerifiedPolicy;
 use crate::profile::caip2::Caip2;
 use crate::profile::{ProtectionRequirements, ProtectionSetting};
+use crate::protected::verified_policy::VerifiedPolicy;
 use serde::{Deserialize, Serialize};
 
 /// Verified policy and retained operation facts for payment approval recovery.

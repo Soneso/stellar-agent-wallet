@@ -95,8 +95,8 @@ use stellar_agent_core::approval::witness::{
 };
 use stellar_agent_core::approval::{
     ApprovalKind, ApproverIdentity, AttestedApprover, ConsentAudit, ConsentAuthorization,
-    DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, MAINNET_ATTESTATION_VERSION,
-    MAINNET_INTENT_ATTESTATION_VERSION, PendingApproval, PendingApprovalStore,
+    DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, PROTECTED_ATTESTATION_VERSION,
+    PROTECTED_INTENT_ATTESTATION_VERSION, PendingApproval, PendingApprovalStore,
     RemoteApprovalAuthority, Surface, VerifiedConsentPublication, approval_view_digest,
     attest::attest_and_persist_with_row, attest_and_persist, decode_sha256_hex,
     load_and_validate_entry, load_attestation_key, open_with_retry, process_uid_for_attestation,
@@ -400,7 +400,7 @@ fn approved_kind(kind: &ApprovalKind) -> Option<ApprovedKind> {
 pub fn has_protected_consent_evidence(entry: &PendingApproval) -> bool {
     matches!(
         entry.attestation_version,
-        MAINNET_ATTESTATION_VERSION | MAINNET_INTENT_ATTESTATION_VERSION
+        PROTECTED_ATTESTATION_VERSION | PROTECTED_INTENT_ATTESTATION_VERSION
     ) || entry.mainnet_presence.is_some()
         || entry.consent_publication.is_some()
         || matches!(
@@ -1950,7 +1950,7 @@ mod tests {
         ] {
             let mut f = fixture("retained-consent");
             let core = matches!(evidence, "v5" | "v6" | "clawback-v5").then(|| {
-                stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::on_chain(
+                stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::on_chain(
                     "ui-test",
                     stellar_agent_core::profile::caip2::Caip2::Testnet,
                 )
@@ -2075,9 +2075,9 @@ mod tests {
     fn retained_marker_case(markers: &[&str]) {
         use std::sync::atomic::Ordering;
         use stellar_agent_core::approval::{
-            ApprovalContext, mainnet_fixtures::MainnetConsentFixture,
+            ApprovalContext, protected_fixtures::ProtectedConsentFixture,
         };
-        let core = MainnetConsentFixture::on_chain("origin-markers", Caip2::Testnet);
+        let core = ProtectedConsentFixture::on_chain("origin-markers", Caip2::Testnet);
         let ordinary = core.payment(DEFAULT_TTL_MS);
         let (store, _) = core.consent(&ordinary);
         let receipt = store
@@ -2165,7 +2165,7 @@ mod tests {
     #[serial]
     fn retained_origin_scope() {
         {
-            let core = MainnetConsentFixture::on_chain("stored-protections", Caip2::Testnet);
+            let core = ProtectedConsentFixture::on_chain("stored-protections", Caip2::Testnet);
             let entry = core.payment(DEFAULT_TTL_MS);
             let store = PendingApprovalStore::open(core.home().join("stored-probe.toml")).unwrap();
             let standard = testnet_profile(ProtectionSetting::Standard);
@@ -4319,11 +4319,11 @@ mod tests {
         }
     }
 
-    use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+    use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
 
     /// The decision context of a mainnet inbox over `fixture`, without a
     /// consent recording.
-    fn mainnet_context(fixture: &MainnetConsentFixture) -> DecisionContext {
+    fn mainnet_context(fixture: &ProtectedConsentFixture) -> DecisionContext {
         DecisionContext::new(
             stellar_agent_core::approval::ApprovalContext::from_profile(
                 fixture.name(),
@@ -4342,7 +4342,7 @@ mod tests {
     /// credential, as the loopback inbox's assertion route does.
     fn mainnet_approve(
         ctx: &DecisionContext,
-        fixture: &MainnetConsentFixture,
+        fixture: &ProtectedConsentFixture,
         entry: &PendingApproval,
     ) -> Outcome {
         apply_decision(
@@ -4370,7 +4370,7 @@ mod tests {
     #[test]
     #[serial]
     fn context_without_an_adapter_refuses_mainnet_value_consent() {
-        let fixture = MainnetConsentFixture::new("no-recording");
+        let fixture = ProtectedConsentFixture::new("no-recording");
         let ctx = mainnet_context(&fixture);
         let entry = fixture.payment(600_000);
         insert(&ctx, entry.clone());
@@ -4393,7 +4393,7 @@ mod tests {
     #[test]
     #[serial]
     fn inbox_repeated_approve_recovers_consent() {
-        let fixture = MainnetConsentFixture::new("repeated");
+        let fixture = ProtectedConsentFixture::new("repeated");
         let entry = fixture.payment(600_000);
         drop(fixture.consent(&entry));
         let recording = Arc::new(crate::tests::RecordingConsent::default());
@@ -4420,10 +4420,10 @@ mod tests {
     #[serial]
     fn a_raced_approve_completes_consent_before_it_reshows_the_blob() {
         use stellar_agent_core::approval::{
-            AttestationBinding, ConsentAuthorization, mainnet_fixtures::ATTESTATION_KEY,
+            AttestationBinding, ConsentAuthorization, protected_fixtures::ATTESTATION_KEY,
         };
         for (refuse, publish) in [(true, false), (false, false), (true, true), (false, true)] {
-            let fixture = MainnetConsentFixture::new("raced");
+            let fixture = ProtectedConsentFixture::new("raced");
             let entry = fixture.payment(600_000);
             let recording = Arc::new(crate::tests::RecordingConsent::default());
             recording
@@ -4523,7 +4523,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         use stellar_agent_core::profile::caip2::Caip2;
         for chain in [Caip2::Mainnet, Caip2::Testnet] {
-            let fixture = MainnetConsentFixture::on_chain("revocation-wait", chain);
+            let fixture = ProtectedConsentFixture::on_chain("revocation-wait", chain);
             let entry = fixture.payment(DEFAULT_TTL_MS);
             let recording = Arc::new(crate::tests::RecordingConsent::default());
             let ctx = mainnet_context(&fixture).with_consent_recording(recording.clone());
@@ -4603,7 +4603,7 @@ mod tests {
     #[serial]
     fn excluded_entries_keep_their_consent_path() {
         for recorded in [false, true] {
-            let fixture = MainnetConsentFixture::new("excluded");
+            let fixture = ProtectedConsentFixture::new("excluded");
             let entry = PendingApproval::new_trustline_clawback_opt_in_pending(
                 "stellar:mainnet".to_owned(),
                 "USDC".to_owned(),

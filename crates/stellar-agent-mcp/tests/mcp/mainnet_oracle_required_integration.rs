@@ -29,7 +29,6 @@
 use serial_test::serial;
 use sha2::Digest as _;
 use stellar_agent_core::audit_log::BindingCheck;
-use stellar_agent_core::mainnet::enablement::normalize_endpoint_host;
 use stellar_agent_core::policy::v1::{
     canonical::canonical_bytes,
     signature::{digest, sign},
@@ -38,9 +37,10 @@ use stellar_agent_core::profile::loader::save_to_dir;
 use stellar_agent_core::profile::name::ProfileNameSource;
 use stellar_agent_core::profile::schema::{
     KeyringEntryRef, PrimaryProviderRecord, Profile, ProviderRecord, default_policy_dir,
-    default_profile_dir, mainnet_enablement_entry_ref, signer_identity_entry_ref,
+    default_profile_dir, protections_enablement_entry_ref, signer_identity_entry_ref,
 };
 use stellar_agent_core::profile::signer_identity::SignerIdentityRecord;
+use stellar_agent_core::protected::enablement::normalize_endpoint_host;
 use stellar_agent_mcp::server::{
     StellarClaimCommitArgs, StellarCreateAccountCommitArgs, StellarPayCommitArgs,
     StellarTrustlineCommitArgs, WalletServer, X402AuthenticatedPaymentArgs, X402CreatePaymentArgs,
@@ -179,7 +179,7 @@ fn enable_with_decision(profile: &Profile, decision: &str) {
     .unwrap();
     drop(build_server(profile.clone(), BindingCheck::Enforce).unwrap());
     put(
-        &mainnet_enablement_entry_ref(&profile.policy_window_state_key_id),
+        &protections_enablement_entry_ref(&profile.policy_window_state_key_id),
         NONCE,
     );
 }

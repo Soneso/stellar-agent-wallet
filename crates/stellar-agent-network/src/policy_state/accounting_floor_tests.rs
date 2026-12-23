@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::account::{AccountView, AssetView, BalanceView, ThresholdsView};
-use crate::mainnet::{MainnetConsumer, digest::BindingFacts};
+use crate::checked::{CheckedConsumer, digest::BindingFacts};
 use crate::policy_state::{DomainBinding, MintAuthority, MintRequest, NativeReservation};
 use stellar_agent_core::policy::v1::{FloorInput, ObservedAccount};
 use stellar_agent_core::policy::{
@@ -21,7 +21,7 @@ fn floor_checked_input_uses_verified_first_rule_and_operating_source() {
         OwnerKeySource, PinMode, PolicyLoad, load_verified_policy,
     };
     use stellar_agent_core::policy::v1::{PolicyStateStore, canonical, signature};
-    let mut f = crate::mainnet::fixtures::ResolverFixture::new();
+    let mut f = crate::checked::fixtures::ResolverFixture::new();
     let path = f.policy_path();
     let signed = std::fs::read_to_string(&path).unwrap();
     let raw = signed.split("[signature]").next().unwrap();
@@ -117,7 +117,7 @@ fn floor_checked_input_uses_verified_first_rule_and_operating_source() {
             sequence: 1,
             max_time: None,
         },
-        consumer: MainnetConsumer::CliPay,
+        consumer: CheckedConsumer::CliPay,
         policy_sequence: f.policy.sequence(),
         policy_digest: f.policy.digest(),
         authority: MintAuthority::Approval {
@@ -204,7 +204,7 @@ fn floor_checked_input_uses_verified_first_rule_and_operating_source() {
         } else if field == 1 {
             changed.policy_digest = [8; 32];
         } else {
-            changed.consumer = MainnetConsumer::X402Create;
+            changed.consumer = CheckedConsumer::X402Create;
         }
         assert!(
             unread(checked(&observed, &evaluation, &changed)),
@@ -322,7 +322,7 @@ fn floor_refusal_carriers_keep_codes() {
     ] {
         let code = reason.code();
         let error: stellar_agent_core::error::WalletError =
-            crate::mainnet::refusal::store_error(WindowStoreError::PolicyDenied {
+            crate::checked::refusal::store_error(WindowStoreError::PolicyDenied {
                 reason: Box::new(reason),
             })
             .into();
@@ -340,7 +340,7 @@ fn floor_refusal_carriers_keep_codes() {
             "the policy accounting sum overflows; nothing was recorded",
         ),
     ] {
-        let refusal = crate::mainnet::refusal::store_error(error);
+        let refusal = crate::checked::refusal::store_error(error);
         assert_eq!(
             refusal.to_string(),
             message,

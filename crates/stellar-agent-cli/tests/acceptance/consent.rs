@@ -34,12 +34,12 @@ use stellar_agent_core::{
     },
     audit_log::{AuditEntry, AuditWriter, BindingCheck, EventKind},
     error::WalletError,
-    mainnet::{
-        decision::{AuthorityScope, MainnetDecision},
-        verified_policy::VerifiedPolicy,
-    },
     policy::{ApprovalRequest, Decision, DenyReason},
     profile::{Profile, caip2::Caip2},
+    protected::{
+        decision::{AuthorityScope, ProtectedDecision},
+        verified_policy::VerifiedPolicy,
+    },
 };
 use stellar_agent_network::{
     PRE_SEND_BUDGET,
@@ -684,7 +684,7 @@ pub(crate) fn verify_consent_witness(
                 return Err(refused("subject", "kind_mismatch"));
             }
             let ttl_seconds = u32::try_from(target.approval_ttl_ms / 1_000).unwrap_or(u32::MAX);
-            let decision = MainnetDecision::for_test(
+            let decision = ProtectedDecision::for_test(
                 Decision::RequireApproval(ApprovalRequest::new(
                     target.approval_nonce.to_owned(),
                     ttl_seconds,

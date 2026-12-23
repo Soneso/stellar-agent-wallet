@@ -12,7 +12,7 @@ async fn mcp_claim_concurrent_different_digest_keeps_business_id_conflict() {
     let source = run.f.envelope.source();
     let payload = |amount| IntentPayload::Claim { balance_id: format!("00000000{}", "ab".repeat(32)), claimant: source.into(), asset: IntentAsset::Native, amount_stroops: amount };
     let id = BusinessId::parse("claim-concurrent-winner").unwrap();
-    let start = || server.canonical_prepare_entry(id.clone(), MainnetConsumer::McpClaim, source, ClassicFeeChoice::Explicit(100), &stellar_xdr::Memo::None, IdentityFacts::Intent(payload(10))).unwrap();
+    let start = || server.canonical_prepare_entry(id.clone(), CheckedConsumer::McpClaim, source, ClassicFeeChoice::Explicit(100), &stellar_xdr::Memo::None, IdentityFacts::Intent(payload(10))).unwrap();
     let mut first = start(); let mut stale = start();
     for (operation, amount) in [(&mut first, 10), (&mut stale, 20)] {
         let intent = operation_entry::classic_intent(IntentBaseFacts::new(server.security_profile(), source, server.current_mainnet_policy().unwrap(), ClassicFeeChoice::Explicit(100), MemoFact::None), payload(amount)).unwrap();
@@ -67,7 +67,7 @@ async fn unstaged_canonical_resume_refuses_unexpected_state() {
     let mut operation = server
         .canonical_prepare_entry(
             id,
-            MainnetConsumer::McpClaim,
+            CheckedConsumer::McpClaim,
             source,
             ClassicFeeChoice::ProfileDefault,
             &stellar_xdr::Memo::None,
@@ -479,10 +479,10 @@ fn published_direct_selects_canonical_payment() {
 #[serial_test::serial]
 fn producer_clock_failures_precede_writes() {
     use std::sync::Arc;
-    use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+    use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
     use stellar_agent_core::timefmt::MockClock;
     use stellar_agent_core::wallet::WalletLifecycleError;
-    let fixture = MainnetConsentFixture::new("producer-clock-failure");
+    let fixture = ProtectedConsentFixture::new("producer-clock-failure");
     let mut server = WalletServer::new(fixture.profile().clone()).unwrap();
     let fail = || {
         Err(WalletLifecycleError::ClockError {
@@ -588,11 +588,11 @@ fn producer_clock_failures_precede_writes() {
 #[serial_test::serial]
 fn authenticated_x402_uses_captured_insertion_time() {
     use std::sync::Arc;
-    use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+    use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
     use stellar_agent_network::policy_state::{IntentSlot, OpenOutcome, OpenRequest};
 
     for published in [false, true] {
-        let fixture = MainnetConsentFixture::new("authenticated-clock");
+        let fixture = ProtectedConsentFixture::new("authenticated-clock");
         stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(fixture.name());
         let coordinate = &fixture.profile().audit_log_hash_chain_key_id;
         use base64::Engine as _;
@@ -636,7 +636,7 @@ fn authenticated_x402_uses_captured_insertion_time() {
                             intent: stellar_agent_network::policy_state::X402Intent {
                                 network: "stellar:mainnet".into(),
                                 asset: asset.clone(),
-                                payer: MainnetConsentFixture::x402_payer(),
+                                payer: ProtectedConsentFixture::x402_payer(),
                                 pay_to: payee.clone(),
                                 amount: amount.clone(),
                                 home_domain: None,

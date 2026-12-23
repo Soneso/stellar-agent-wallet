@@ -9,7 +9,7 @@
 //! installation bytes unchanged, after the recorder consumes the
 //! authorization, during the send, and at the outcome report's entry. Each
 //! succeeds once submission returns. The network crate's `submit::lease_tests`
-//! and `mainnet::restriction::tests` resolve the lease through the checked
+//! and `checked::restriction::tests` resolve the lease through the checked
 //! resolver on protected Testnet in both builds and on Mainnet, through the
 //! oracle reads and the end of the outcome report.
 
@@ -31,9 +31,9 @@ use stellar_agent_core::approval::{ApprovalError, AttestationBinding, ToolsetGra
 use stellar_agent_core::error::WalletError;
 use stellar_agent_core::profile::ProtectionRequirements;
 use stellar_agent_core::profile::caip2::{Caip2, MAINNET_PASSPHRASE};
-use stellar_agent_network::mainnet::consumed::AuthorizationConsumed;
-use stellar_agent_network::mainnet::restriction::ToolsetRestriction;
-use stellar_agent_network::mainnet::test_support::{AuthorizedSubmissionFixture, FixtureEnvelope};
+use stellar_agent_network::checked::consumed::AuthorizationConsumed;
+use stellar_agent_network::checked::restriction::ToolsetRestriction;
+use stellar_agent_network::checked::test_support::{AuthorizedSubmissionFixture, FixtureEnvelope};
 use stellar_agent_network::{
     StellarRpcClient, SubmissionIntent, SubmissionOutcome, SubmissionRecorder,
     WalletSubmissionRecorder, submit_authorized_transaction_and_wait,
@@ -332,7 +332,7 @@ async fn attached_restriction_holds_the_lease_until_submission_returns() {
         MAINNET_PASSPHRASE,
         None,
         &recorder,
-        stellar_agent_network::mainnet::MainnetConsumer::CliPay,
+        stellar_agent_network::checked::CheckedConsumer::CliPay,
         grant,
     )
     .await;
@@ -491,7 +491,7 @@ async fn restricted_approved_submission<'a>(
         MAINNET_PASSPHRASE,
         None,
         &recorder,
-        stellar_agent_network::mainnet::MainnetConsumer::CliPay,
+        stellar_agent_network::checked::CheckedConsumer::CliPay,
         grant,
     )
     .await

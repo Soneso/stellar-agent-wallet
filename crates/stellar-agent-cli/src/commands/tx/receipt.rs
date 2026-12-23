@@ -4815,7 +4815,7 @@ mod tests {
                     predecessor: None,
                     approval_operation: None,
                     chain: self.profile.chain_id,
-                    consumer: stellar_agent_network::mainnet::MainnetConsumer::CliPay,
+                    consumer: stellar_agent_network::checked::CheckedConsumer::CliPay,
                     binding: DomainBinding::Transaction {
                         unsigned_envelope_sha256: [n ^ 0xff; 32],
                         tx_hash: [n; 32],
@@ -4831,12 +4831,12 @@ mod tests {
                         rule_index: 0,
                         evaluated_at_ms: now_ms,
                         governing_until_ms: now_ms + 600_000,
-                        scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+                        scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
                     }),
                     chain_deadline_ms: None,
                     restriction_end_ms: None,
                     authorization_ttl_ms: 60_000,
-                    bindings: stellar_agent_network::mainnet::digest::BindingFacts {
+                    bindings: stellar_agent_network::checked::digest::BindingFacts {
                         endpoint: None,
                         signer: [2; 32],
                         policy: [3; 32],
@@ -6237,12 +6237,12 @@ mod tests {
             sequence: i64,
             max_time: u64,
         ) -> OperationId {
-            use stellar_agent_core::mainnet::decision::AuthorityScope;
             use stellar_agent_core::policy::pin::{self, Pin, PinScope};
             use stellar_agent_core::policy::state_lock::WindowStoreLock;
             use stellar_agent_core::profile::caip2::Caip2;
-            use stellar_agent_network::mainnet::MainnetConsumer;
-            use stellar_agent_network::mainnet::digest::BindingFacts;
+            use stellar_agent_core::protected::decision::AuthorityScope;
+            use stellar_agent_network::checked::CheckedConsumer;
+            use stellar_agent_network::checked::digest::BindingFacts;
             use stellar_agent_network::policy_state::{
                 AttemptAuthorization, AttemptEnvelope, AttemptRequest, BusinessId, ChainScope,
                 ConsumptionBinding, DomainBinding, ExposureIdentity, IntentSlot, MintAuthority,
@@ -6293,7 +6293,7 @@ mod tests {
                 predecessor: None,
                 approval_operation: None,
                 chain: Caip2::Mainnet,
-                consumer: MainnetConsumer::CliPay,
+                consumer: CheckedConsumer::CliPay,
                 binding: DomainBinding::Transaction {
                     unsigned_envelope_sha256: envelope_hash,
                     tx_hash,
@@ -6356,7 +6356,7 @@ mod tests {
                     .expect("begin")
             };
             let minted = started.minted.as_ref().expect("minted");
-            stellar_agent_network::mainnet::test_support::consume_minted(
+            stellar_agent_network::checked::test_support::consume_minted(
                 window,
                 profile,
                 &mint,
@@ -8401,7 +8401,7 @@ mod tests {
         struct SeededOperation {
             business_id: stellar_agent_network::policy_state::BusinessId,
             operation_id: OperationId,
-            authorization_id: stellar_agent_network::mainnet::AuthorizationId,
+            authorization_id: stellar_agent_network::checked::AuthorizationId,
         }
 
         /// Seeds an exposed mainnet classic operation, receipt, optional hold, and pending audit row.
@@ -8420,12 +8420,12 @@ mod tests {
             to_unknown: bool,
         ) -> SeededOperation {
             use stellar_agent_core::audit_log::PolicyDecision;
-            use stellar_agent_core::mainnet::decision::AuthorityScope;
             use stellar_agent_core::policy::pin::{self, PinScope, PinState};
             use stellar_agent_core::policy::state_lock::WindowStoreLock;
             use stellar_agent_core::profile::caip2::Caip2;
-            use stellar_agent_network::mainnet::MainnetConsumer;
-            use stellar_agent_network::mainnet::digest::BindingFacts;
+            use stellar_agent_core::protected::decision::AuthorityScope;
+            use stellar_agent_network::checked::CheckedConsumer;
+            use stellar_agent_network::checked::digest::BindingFacts;
             use stellar_agent_network::policy_state::{
                 AttemptAuthorization, AttemptEnvelope, AttemptRequest, BusinessId, ChainScope,
                 ConsumptionBinding, DomainBinding, ExposureIdentity, IntentSlot, MintAuthority,
@@ -8488,7 +8488,7 @@ mod tests {
                 predecessor: None,
                 approval_operation: None,
                 chain: Caip2::Mainnet,
-                consumer: MainnetConsumer::CliPay,
+                consumer: CheckedConsumer::CliPay,
                 binding: DomainBinding::Transaction {
                     unsigned_envelope_sha256: env_bytes,
                     tx_hash: tx_bytes,
@@ -8551,7 +8551,7 @@ mod tests {
                     .expect("begin attempt")
             };
             let minted = started.minted.as_ref().expect("minted");
-            stellar_agent_network::mainnet::test_support::consume_minted(
+            stellar_agent_network::checked::test_support::consume_minted(
                 &window,
                 profile,
                 &mint,
@@ -8680,7 +8680,7 @@ mod tests {
         /// Returns the `native_release` JSON field stored on authorization `auth_id`.
         fn auth_release_row(
             fixture: &MainnetFixture,
-            auth_id: stellar_agent_network::mainnet::AuthorizationId,
+            auth_id: stellar_agent_network::checked::AuthorizationId,
         ) -> Value {
             let id_hex = auth_id.to_hex();
             fixture.window_body()["authorizations"]
@@ -9901,7 +9901,6 @@ mod tests {
             use crate::common::signer_ceremony::signer_resolutions_on_this_thread;
             use sha2::{Digest as _, Sha256};
             use std::sync::{Arc, Mutex};
-            use stellar_agent_core::mainnet::decision::AuthorityScope;
             use stellar_agent_core::policy::v1::criteria::state_store::{
                 StateKey, WindowEntry, WindowLimit,
             };
@@ -9909,8 +9908,9 @@ mod tests {
             use stellar_agent_core::profile::receipt::{
                 PairExclusionPolicy, ReceiptStatus, ReceiptStore,
             };
-            use stellar_agent_network::mainnet::MainnetConsumer;
-            use stellar_agent_network::mainnet::digest::BindingFacts;
+            use stellar_agent_core::protected::decision::AuthorityScope;
+            use stellar_agent_network::checked::CheckedConsumer;
+            use stellar_agent_network::checked::digest::BindingFacts;
             use stellar_agent_network::policy_state::{
                 AttemptAuthorization, AttemptEnvelope, AttemptRequest, BusinessId, ChainScope,
                 ConsumptionBinding, DomainBinding, ExposureIdentity, IntentSlot, MintAuthority,
@@ -10107,7 +10107,7 @@ mod tests {
                     predecessor: None,
                     approval_operation: None,
                     chain: Caip2::Mainnet,
-                    consumer: MainnetConsumer::CliPay,
+                    consumer: CheckedConsumer::CliPay,
                     binding: DomainBinding::Transaction {
                         unsigned_envelope_sha256: unsigned_sha,
                         tx_hash: tx_bytes,
@@ -10171,7 +10171,7 @@ mod tests {
                         started.minted.expect("minted"),
                     )
                 };
-                stellar_agent_network::mainnet::test_support::consume_minted(
+                stellar_agent_network::checked::test_support::consume_minted(
                     &window,
                     &profile,
                     &mint,

@@ -31,10 +31,10 @@ use stellar_xdr::{
 };
 
 use crate::CheckedChain;
-use crate::mainnet::authorization::{Authorization, Transaction};
-use crate::mainnet::digest::approval_subject_classic;
-use crate::mainnet::refusal::{AuthorizedPathError, require};
-use crate::mainnet::{MainnetConsumer, MainnetPrecondition, SignerRole};
+use crate::checked::authorization::{Authorization, Transaction};
+use crate::checked::digest::approval_subject_classic;
+use crate::checked::refusal::{AuthorizedPathError, require};
+use crate::checked::{CheckedConsumer, CheckedPrecondition, SignerRole};
 use crate::signing::verify_binding::signature_verifies;
 use crate::signing::{Signer, TxSigningPayload};
 use crate::submit::{MAINNET_PASSPHRASE, replay_identity};
@@ -131,7 +131,7 @@ pub async fn attach_signature_authorized<C: CheckedChain>(
     unsigned_envelope_xdr: &str,
     signer: &dyn Signer,
     network_passphrase: &str,
-    consumer: MainnetConsumer,
+    consumer: CheckedConsumer,
     authorization: &Authorization<C, Transaction>,
 ) -> Result<String, WalletError> {
     authorized_signature(
@@ -151,7 +151,7 @@ pub(crate) async fn authorized_signature<C: CheckedChain>(
     unsigned_envelope_xdr: &str,
     signer: &dyn Signer,
     network_passphrase: &str,
-    consumer: MainnetConsumer,
+    consumer: CheckedConsumer,
     authorization: &Authorization<C, Transaction>,
 ) -> Result<String, AuthorizedPathError> {
     let envelope = decode_envelope(unsigned_envelope_xdr)?;
@@ -159,12 +159,12 @@ pub(crate) async fn authorized_signature<C: CheckedChain>(
     // is a domain of its own.
     if matches!(envelope, TransactionEnvelope::TxFeeBump(_)) {
         return Err(AuthorizedPathError::Refused(
-            MainnetPrecondition::BindingMismatch,
+            CheckedPrecondition::BindingMismatch,
         ));
     }
 
     let chain = Caip2::from_passphrase(network_passphrase).ok_or(AuthorizedPathError::Refused(
-        MainnetPrecondition::ChainNotMainnet,
+        CheckedPrecondition::ChainNotMainnet,
     ))?;
     authorization.check_chain(chain)?;
     authorization.check_consumer(consumer)?;
@@ -184,7 +184,7 @@ pub(crate) async fn authorized_signature<C: CheckedChain>(
     authorization.check_not_expired(crate::clock::now_ms()?)?;
     require(
         signature_verifies(&public_key.0, payload.as_bytes(), &sig_bytes),
-        MainnetPrecondition::SignatureInvalid,
+        CheckedPrecondition::SignatureInvalid,
     )?;
     Ok(append_signature(envelope, &public_key.0, &sig_bytes)?)
 }
@@ -1048,10 +1048,10 @@ mod tests {
         use tempfile::TempDir;
 
         use super::*;
+        use crate::checked::authorization::{Header, MainnetTxSignAuthorization};
+        use crate::checked::fixtures::{self, SEQUENCE, SIGNER_SEED, TTL_MS};
+        use crate::checked::{CheckedConsumer, CheckedPrecondition as P};
         use crate::clock::set_now_ms_for_test;
-        use crate::mainnet::authorization::{Header, MainnetTxSignAuthorization};
-        use crate::mainnet::fixtures::{self, SEQUENCE, SIGNER_SEED, TTL_MS};
-        use crate::mainnet::{MainnetConsumer, MainnetPrecondition as P};
         use crate::policy_state::DomainBinding;
         use crate::submission_record::AuditWriterHandle;
 
@@ -1138,7 +1138,7 @@ mod tests {
             xdr: &str,
             signer: &CountingSigner,
             passphrase: &str,
-            consumer: MainnetConsumer,
+            consumer: CheckedConsumer,
             authorization: &MainnetTxSignAuthorization,
         ) -> P {
             let result =
@@ -1172,11 +1172,11 @@ mod tests {
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
             let f = fixtures::LedgerFixture::new("invalidated-classic", NOW);
             let (envelope, auth) = ledger_authorization(&f);
-            crate::mainnet::resolve::invalidate_unconsumed(
+            crate::checked::resolve::invalidate_unconsumed(
                 &f.window,
                 &f.context(),
                 auth.id(),
-                crate::mainnet::resolve::InvalidationStage::SignRefused,
+                crate::checked::resolve::InvalidationStage::SignRefused,
             )
             .unwrap();
             let signer = CountingSigner::new(SIGNER_SEED);
@@ -1185,7 +1185,7 @@ mod tests {
                     envelope.envelope_xdr(),
                     &signer,
                     MAINNET,
-                    MainnetConsumer::CliPay,
+                    CheckedConsumer::CliPay,
                     &auth
                 )
                 .await,
@@ -1197,7 +1197,7 @@ mod tests {
                     envelope.envelope_xdr(),
                     &signer,
                     MAINNET,
-                    MainnetConsumer::CliPay,
+                    CheckedConsumer::CliPay,
                     &auth
                 )
                 .await
@@ -1222,7 +1222,7 @@ mod tests {
                     envelope.envelope_xdr(),
                     &signer,
                     MAINNET,
-                    MainnetConsumer::CliPay,
+                    CheckedConsumer::CliPay,
                     &auth
                 )
                 .await,
@@ -1249,7 +1249,7 @@ mod tests {
                     envelope.envelope_xdr(),
                     &signer,
                     MAINNET,
-                    MainnetConsumer::CliPay,
+                    CheckedConsumer::CliPay,
                     &auth
                 )
                 .await,
@@ -1292,7 +1292,7 @@ mod tests {
                 &encoded,
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &auth,
             )
             .await;
@@ -1315,7 +1315,7 @@ mod tests {
                 envelope.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &auth,
             )
             .await
@@ -1325,7 +1325,7 @@ mod tests {
                     envelope.envelope_xdr(),
                     &signer,
                     MAINNET,
-                    MainnetConsumer::CliPay,
+                    CheckedConsumer::CliPay,
                     &auth
                 )
                 .await,
@@ -1336,7 +1336,7 @@ mod tests {
                     envelope.envelope_xdr(),
                     &signer,
                     MAINNET,
-                    MainnetConsumer::CliPay,
+                    CheckedConsumer::CliPay,
                     &auth
                 )
                 .await
@@ -1361,7 +1361,7 @@ mod tests {
                     envelope.envelope_xdr(),
                     &signer,
                     MAINNET,
-                    MainnetConsumer::CliPay,
+                    CheckedConsumer::CliPay,
                     &auth
                 )
                 .await,
@@ -1394,7 +1394,7 @@ mod tests {
                 envelope.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &auth,
             )
             .await;
@@ -1431,7 +1431,7 @@ mod tests {
                 case.unsigned.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &case.minted_authorization(),
             )
             .await
@@ -1469,7 +1469,7 @@ mod tests {
                 case.unsigned.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::McpPay,
+                CheckedConsumer::McpPay,
                 &case.authorization(|_, _| {}),
             )
             .await;
@@ -1496,7 +1496,7 @@ mod tests {
                 case.unsigned.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &authorization,
             )
             .await;
@@ -1522,7 +1522,7 @@ mod tests {
                 presigned.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &case.authorization(|_, _| {}),
             )
             .await;
@@ -1549,7 +1549,7 @@ mod tests {
                 case.unsigned.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &authorization,
             )
             .await;
@@ -1576,7 +1576,7 @@ mod tests {
                 case.unsigned.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &authorization,
             )
             .await;
@@ -1600,7 +1600,7 @@ mod tests {
                 case.unsigned.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &case.minted_authorization(),
             )
             .await;
@@ -1614,7 +1614,7 @@ mod tests {
                     envelope.envelope_xdr(),
                     &signer,
                     MAINNET,
-                    MainnetConsumer::CliPay,
+                    CheckedConsumer::CliPay,
                     &auth
                 )
                 .await,
@@ -1637,7 +1637,7 @@ mod tests {
                 case.unsigned.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &case.authorization(|_, _| {}),
             )
             .await;
@@ -1660,7 +1660,7 @@ mod tests {
                 case.unsigned.envelope_xdr(),
                 &signer,
                 TESTNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &case.authorization(|_, _| {}),
             )
             .await;
@@ -1685,7 +1685,7 @@ mod tests {
                 case.unsigned.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &authorization,
             )
             .await;
@@ -1715,7 +1715,7 @@ mod tests {
                 fee_bump.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &authorization,
             )
             .await;
@@ -1741,9 +1741,9 @@ mod tests {
                 .build();
             let authorization = case.authorization_over(&fee_bump, |_, _| {});
             for (passphrase, consumer) in [
-                (MAINNET, MainnetConsumer::CliPay),
-                ("unknown", MainnetConsumer::CliPay),
-                (MAINNET, MainnetConsumer::CliClaim),
+                (MAINNET, CheckedConsumer::CliPay),
+                ("unknown", CheckedConsumer::CliPay),
+                (MAINNET, CheckedConsumer::CliClaim),
             ] {
                 assert_eq!(
                     refusal(
@@ -1779,7 +1779,7 @@ mod tests {
                 case.unsigned.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &authorization,
             )
             .await;
@@ -1795,7 +1795,7 @@ mod tests {
                 public.unsigned.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &public_authorization,
             )
             .await
@@ -1822,7 +1822,7 @@ mod tests {
                 case.unsigned.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::McpPay,
+                CheckedConsumer::McpPay,
                 &case.authorization(|_, _| {}),
             )
             .await;
@@ -1833,7 +1833,7 @@ mod tests {
                 case.unsigned.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &case.minted_authorization(),
             )
             .await

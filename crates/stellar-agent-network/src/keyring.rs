@@ -1922,7 +1922,7 @@ impl EnrolledSigner {
     /// `lp(seed service)`, and `lp(seed account)`.
     #[must_use]
     pub(crate) fn fact_digest(&self) -> [u8; 32] {
-        use stellar_agent_core::mainnet::fact::{FACT_LABEL_SIGNER, FactDigest};
+        use stellar_agent_core::protected::fact::{FACT_LABEL_SIGNER, FactDigest};
         let mut digest = FactDigest::new(FACT_LABEL_SIGNER);
         digest
             .fixed(&self.public_key)

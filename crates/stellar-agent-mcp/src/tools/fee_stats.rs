@@ -284,7 +284,7 @@ pub(crate) mod tests {
             &profile,
             &stellar_agent_core::profile::ResolvedProfileName::from_flag("read"),
             &directory,
-            stellar_agent_network::MainnetEndpointFlags::default(),
+            stellar_agent_network::CheckedEndpointFlags::default(),
         );
         if stellar_agent_core::build_info::MAINNET_WRITE {
             let context = context.unwrap();

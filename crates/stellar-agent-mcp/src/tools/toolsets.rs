@@ -394,7 +394,7 @@ impl WalletServer {
             return Ok(refusal);
         }
         let protected_payment = if is_payment {
-            match self.payment_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay) {
+            match self.payment_admission(stellar_agent_network::checked::CheckedConsumer::McpPay) {
                 Ok(guard) => guard.is_some(),
                 Err(result) => return Ok(result),
             }
@@ -712,17 +712,17 @@ impl WalletServer {
     pub(super) fn toolset_restriction(
         &self,
         lease: stellar_agent_toolsets_runtime::ToolsetGrantLease,
-    ) -> stellar_agent_network::mainnet::restriction::ToolsetRestriction {
+    ) -> stellar_agent_network::checked::restriction::ToolsetRestriction {
         #[cfg(any(test, feature = "test-helpers"))]
         if let Some(probe) = &self.toolset_lease_release_probe {
-            return stellar_agent_network::mainnet::restriction::ToolsetRestriction::new(Box::new(
+            return stellar_agent_network::checked::restriction::ToolsetRestriction::new(Box::new(
                 ProbedLease {
                     lease,
                     probe: std::sync::Arc::clone(probe),
                 },
             ));
         }
-        stellar_agent_network::mainnet::restriction::ToolsetRestriction::new(Box::new(lease))
+        stellar_agent_network::checked::restriction::ToolsetRestriction::new(Box::new(lease))
     }
 
     /// Reads the installation's toolset pin key for one toolset call.
@@ -1547,13 +1547,15 @@ struct ProbedLease {
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-impl stellar_agent_core::mainnet::toolset_grant::ToolsetGrantEvidence for ProbedLease {
-    fn facts(&self) -> stellar_agent_core::mainnet::toolset_grant::ToolsetGrantFacts<'_> {
-        stellar_agent_core::mainnet::toolset_grant::ToolsetGrantEvidence::facts(&self.lease)
+impl stellar_agent_core::protected::toolset_grant::ToolsetGrantEvidence for ProbedLease {
+    fn facts(&self) -> stellar_agent_core::protected::toolset_grant::ToolsetGrantFacts<'_> {
+        stellar_agent_core::protected::toolset_grant::ToolsetGrantEvidence::facts(&self.lease)
     }
 
     fn requirements(&self) -> stellar_agent_core::profile::ProtectionRequirements {
-        stellar_agent_core::mainnet::toolset_grant::ToolsetGrantEvidence::requirements(&self.lease)
+        stellar_agent_core::protected::toolset_grant::ToolsetGrantEvidence::requirements(
+            &self.lease,
+        )
     }
 }
 

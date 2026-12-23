@@ -76,7 +76,7 @@ const PAYMENT_STROOPS: i64 = 10_000_000; // 1 XLM
 /// this live target.
 fn payment_recovery_policy(
     server: &WalletServer,
-) -> stellar_agent_core::mainnet::verified_policy::VerifiedPolicy {
+) -> stellar_agent_core::protected::verified_policy::VerifiedPolicy {
     use stellar_agent_core::policy::v1::{
         PolicyStateStore,
         verified::{OwnerKeySource, PinMode, PolicyLoad, load_verified_policy},
@@ -91,7 +91,7 @@ fn payment_recovery_policy(
     let owner = ed25519_dalek::SigningKey::from_bytes(&[61; 32]);
     std::fs::write(
         &path,
-        stellar_agent_core::approval::mainnet_fixtures::signed_policy_text(&body, &owner),
+        stellar_agent_core::approval::protected_fixtures::signed_policy_text(&body, &owner),
     )
     .expect("signed fixture policy");
     load_verified_policy(

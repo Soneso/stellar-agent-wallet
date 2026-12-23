@@ -809,7 +809,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
         use stellar_agent_core::policy::state_lock::{StateLockError, WindowStoreLock};
         use stellar_agent_core::profile::schema::{
-            default_policy_window_state_path_for, mainnet_enablement_entry_ref,
+            default_policy_window_state_path_for, protections_enablement_entry_ref,
         };
         use stellar_agent_test_support::keyring_mock::{ReadHook, install_with_read_hooks};
 
@@ -828,7 +828,7 @@ mod tests {
             .build();
         let path = default_policy_window_state_path_for(name);
         let coordinate = profile.policy_window_state_key_id.clone();
-        let nonce = mainnet_enablement_entry_ref(&coordinate);
+        let nonce = protections_enablement_entry_ref(&coordinate);
         let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
         let nonce_reads = Arc::new(AtomicUsize::new(0));
         let handle_slot: Arc<Mutex<Option<std::sync::Arc<std::sync::Mutex<AuditWriter>>>>> =

@@ -2733,14 +2733,14 @@ async fn busy_checked_resimulation<C: stellar_agent_network::CheckedChain>(
         &Profile,
         &stellar_agent_core::profile::name::ResolvedProfileName,
         &std::path::Path,
-        stellar_agent_network::MainnetEndpointFlags,
+        stellar_agent_network::CheckedEndpointFlags,
     ) -> Result<stellar_agent_network::CheckedWriteContext<C>, WalletError>,
 ) {
     let passphrase = C::CHAIN.network_passphrase();
     use base64::Engine as _;
     use stellar_agent_core::approval::{
         PendingApproval,
-        mainnet_fixtures::{ENABLEMENT_NONCE, ENDPOINT_HOST, MainnetConsentFixture},
+        protected_fixtures::{ENABLEMENT_NONCE, ENDPOINT_HOST, ProtectedConsentFixture},
         witness::{ApprovalExpectation, ApprovedKind, verify_approval},
     };
     use stellar_agent_core::profile::{
@@ -2748,25 +2748,25 @@ async fn busy_checked_resimulation<C: stellar_agent_network::CheckedChain>(
         schema::{default_policy_window_state_path_for, signer_identity_entry_ref},
         signer_identity::SignerIdentityRecord,
     };
+    use stellar_agent_network::checked::{
+        CheckedConsumer, audit_readiness::audit_readiness, authority::ProtectedAuthority,
+    };
     use stellar_agent_network::keyring::{
         EnrolledRole, enrolled_signer, lazy_signer_from_keyring, rotate_keyring_secret_32,
         write_keyring_string,
-    };
-    use stellar_agent_network::mainnet::{
-        MainnetConsumer, audit_readiness::audit_readiness, authority::MainnetAuthority,
     };
     use stellar_agent_network::policy_state::{
         AttemptAuthorization, AttemptRequest, BusinessId, ExposureIdentity, IntentSlot,
         OpenOutcome, OpenRequest, OperationKind, OperationRecorder, OperationTool,
         PersistedWindowStore, X402Intent,
     };
-    use stellar_agent_x402::exact::{X402MainnetProofs, intent_digest, payment_root};
+    use stellar_agent_x402::exact::{X402CheckedProofs, intent_digest, payment_root};
 
     use CheckedPayment::{Authenticated, Busy, Endpoint, Hook, Margin};
     use stellar_agent_core::approval::subject::{
         approval_subject_x402, approval_subject_x402_authenticated,
     };
-    use stellar_agent_network::mainnet::resolve::{
+    use stellar_agent_network::checked::resolve::{
         MessageSignRequest, SorobanIntent, consume_message_sign, consume_soroban_submit,
         resolve_message_sign,
     };
@@ -2776,14 +2776,14 @@ async fn busy_checked_resimulation<C: stellar_agent_network::CheckedChain>(
     let (tool, consumer, operation_tool, kind) = if domain.is_some() {
         (
             "stellar_x402_authenticated_payment",
-            MainnetConsumer::X402Authenticated,
+            CheckedConsumer::X402Authenticated,
             OperationTool::X402AuthenticatedPayment,
             OperationKind::X402AuthenticatedPayment,
         )
     } else {
         (
             "stellar_x402_create_payment",
-            MainnetConsumer::X402Create,
+            CheckedConsumer::X402Create,
             OperationTool::X402CreatePayment,
             OperationKind::X402Payment,
         )
@@ -2819,7 +2819,7 @@ async fn busy_checked_resimulation<C: stellar_agent_network::CheckedChain>(
     )
     .await;
     let payer = account_strkey(PAYER_SEED);
-    let fixture = MainnetConsentFixture::with_chain_profile(
+    let fixture = ProtectedConsentFixture::with_chain_profile(
         &format!(
             "busy-{}-{busy}-{}-{margin}-{witness}",
             C::CHAIN.is_mainnet(),
@@ -2873,7 +2873,7 @@ async fn busy_checked_resimulation<C: stellar_agent_network::CheckedChain>(
         .replace("max_stroops = \"100\"", "max_stroops = \"10000000\"")
         .replace("max_stroops = \"200\"", "max_stroops = \"20000000\"")
         .replace(
-            stellar_agent_core::approval::mainnet_fixtures::ALLOWED_DESTINATION,
+            stellar_agent_core::approval::protected_fixtures::ALLOWED_DESTINATION,
             &requirements.pay_to,
         )
         .replace(
@@ -2921,7 +2921,7 @@ async fn busy_checked_resimulation<C: stellar_agent_network::CheckedChain>(
     )
     .unwrap();
     let signing_handle = lazy_signer_from_keyring(signer.seed_entry(), &payer).unwrap();
-    let enablement = stellar_agent_core::mainnet::enablement::verify_enablement(
+    let enablement = stellar_agent_core::protected::enablement::verify_enablement(
         &policy,
         fixture.name(),
         ProfileNameSource::Flag,
@@ -2934,7 +2934,7 @@ async fn busy_checked_resimulation<C: stellar_agent_network::CheckedChain>(
         profile,
         &ResolvedProfileName::from_flag(fixture.name()),
         &profiles,
-        stellar_agent_network::MainnetEndpointFlags::default(),
+        stellar_agent_network::CheckedEndpointFlags::default(),
     )
     .unwrap()
     .with_test_transport_routes(&[
@@ -3045,11 +3045,11 @@ async fn busy_checked_resimulation<C: stellar_agent_network::CheckedChain>(
     }
     let gates = AtomicUsize::new(0);
     let exposures = AtomicUsize::new(0);
-    use stellar_agent_core::mainnet::decision::{
-        EvaluationScope, MainnetEvaluationRequest, evaluate_mainnet,
-    };
     use stellar_agent_core::policy::v1::{ActionKind, ValueClass, ValueLeg};
     use stellar_agent_core::policy::{McpToolRegistration, ToolDescriptor, ToolValueKind};
+    use stellar_agent_core::protected::decision::{
+        EvaluationScope, ProtectedEvaluationRequest, evaluate_protected,
+    };
     let mut descriptor = ToolDescriptor::from_registration(&McpToolRegistration {
         name: tool,
         destructive_hint: true,
@@ -3058,7 +3058,7 @@ async fn busy_checked_resimulation<C: stellar_agent_network::CheckedChain>(
         value_kind: ToolValueKind::MovesValue,
     });
     descriptor.chain_id = profile.chain_id.caip2_str().to_owned();
-    let decision = evaluate_mainnet(
+    let decision = evaluate_protected(
         &policy,
         domain.map_or(EvaluationScope::Classic, |home| {
             EvaluationScope::X402Authenticated {
@@ -3067,7 +3067,7 @@ async fn busy_checked_resimulation<C: stellar_agent_network::CheckedChain>(
             }
         }),
         stellar_agent_network::clock::now_ms().unwrap(),
-        MainnetEvaluationRequest {
+        ProtectedEvaluationRequest {
             chain_id: profile.chain_id.caip2_str(),
             tool: &descriptor,
             args: &serde_json::json!({}),
@@ -3086,9 +3086,9 @@ async fn busy_checked_resimulation<C: stellar_agent_network::CheckedChain>(
         },
     )
     .unwrap();
-    let authority = MainnetAuthority::from_decision(&decision, Some(&approval)).unwrap();
+    let authority = ProtectedAuthority::from_decision(&decision, Some(&approval)).unwrap();
     let recorded_send_by = std::sync::atomic::AtomicU64::new(0);
-    let mut proofs = X402MainnetProofs::new(
+    let mut proofs = X402CheckedProofs::new(
         &context,
         &policy,
         &enablement,
@@ -3111,8 +3111,8 @@ async fn busy_checked_resimulation<C: stellar_agent_network::CheckedChain>(
                 root_invocation: &root,
                 network_id,
             },
-            message: &stellar_agent_network::mainnet::message::MessageFacts {
-                domain: stellar_agent_network::mainnet::MessageDomain {
+            message: &stellar_agent_network::checked::message::MessageFacts {
+                domain: stellar_agent_network::checked::MessageDomain {
                     home_domain: home.to_owned(),
                     web_auth_domain: format!("auth.{home}"),
                     server_key: [3; 32],

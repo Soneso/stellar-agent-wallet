@@ -1,6 +1,6 @@
 fn mint_refusal<T: std::fmt::Debug>(
     result: &Result<T, WindowStoreError>,
-    expected: MainnetPrecondition,
+    expected: CheckedPrecondition,
 ) {
     assert!(
         matches!(result, Err(WindowStoreError::AuthorizationRefused { precondition }) if *precondition == expected),
@@ -27,13 +27,13 @@ fn mint_refusals_follow_the_record_order() {
                 let id = fx.id();
                 fx.recorder().revoke(id).unwrap();
                 fx.clock.set(at + 400_000);
-                MainnetPrecondition::ApprovalRevoked
+                CheckedPrecondition::ApprovalRevoked
             }
             "waiting-ended" => {
                 fx.clock.set(at + 400_000);
-                MainnetPrecondition::ApprovalExpired
+                CheckedPrecondition::ApprovalExpired
             }
-            _ => MainnetPrecondition::ApprovalNonceReused,
+            _ => CheckedPrecondition::ApprovalNonceReused,
         };
         let before = fx.bytes();
         for _ in 0..2 {
@@ -46,7 +46,7 @@ fn mint_refusals_follow_the_record_order() {
         request.chain = stellar_agent_core::profile::caip2::Caip2::Testnet;
         mint_refusal(
             &fx.store.mint_authorization(fx.fixture.profile(), &request),
-            MainnetPrecondition::ChainMismatch,
+            CheckedPrecondition::ChainMismatch,
         );
         request.chain = fx.fixture.profile().chain_id;
         request.authority = MintAuthority::Policy(super::super::ledger::PolicyAuthorityBinding {
@@ -55,11 +55,11 @@ fn mint_refusals_follow_the_record_order() {
             rule_index: 0,
             evaluated_at_ms: at,
             governing_until_ms: at + 900_000,
-            scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+            scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
         });
         mint_refusal(
             &fx.store.mint_authorization(fx.fixture.profile(), &request),
-            MainnetPrecondition::LifetimeInvalid,
+            CheckedPrecondition::LifetimeInvalid,
         );
         assert_eq!(fx.bytes(), before, "Policy refusal preserves bytes");
     }
@@ -89,7 +89,7 @@ fn a_revoked_record_refuses_the_mint_inside_its_window() {
             .store
             .mint_authorization(fx.fixture.profile(), &fx.mint_request());
         if revoked {
-            mint_refusal(&result, MainnetPrecondition::ApprovalRevoked);
+            mint_refusal(&result, CheckedPrecondition::ApprovalRevoked);
             assert_eq!(fx.bytes(), before, "the refused mint writes nothing");
         } else {
             assert!(result.is_ok(), "the unrevoked control mints: {result:?}");
@@ -135,11 +135,11 @@ fn locked_mint_order(consumed: bool, case: &str, operation: Option<OperationId>)
     let before = fx.bytes();
     let generation = fx.wire().generation;
     let expected = if consumed {
-        MainnetPrecondition::ApprovalNonceReused
+        CheckedPrecondition::ApprovalNonceReused
     } else if case == "waiting" {
-        MainnetPrecondition::ApprovalConsentMissing
+        CheckedPrecondition::ApprovalConsentMissing
     } else {
-        MainnetPrecondition::ApprovalExpired
+        CheckedPrecondition::ApprovalExpired
     };
     for _ in 0..2 {
         mint_refusal(
@@ -158,7 +158,7 @@ fn locked_mint_order(consumed: bool, case: &str, operation: Option<OperationId>)
     mint_refusal(
         &fx.store
             .mint_authorization(fx.fixture.profile(), &chain_request),
-        MainnetPrecondition::ChainMismatch,
+        CheckedPrecondition::ChainMismatch,
     );
     assert_eq!(
         fx.bytes(),
@@ -174,12 +174,12 @@ fn locked_mint_order(consumed: bool, case: &str, operation: Option<OperationId>)
         rule_index: 0,
         evaluated_at_ms: at,
         governing_until_ms: at + 900_000,
-        scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+        scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
     });
     mint_refusal(
         &fx.store
             .mint_authorization(fx.fixture.profile(), &policy_request),
-        MainnetPrecondition::LifetimeInvalid,
+        CheckedPrecondition::LifetimeInvalid,
     );
     assert_eq!(
         fx.bytes(),
@@ -253,7 +253,7 @@ fn mint_caps_at_the_record_execution_expiry() {
                 "authorization ends at durable execution bound"
             );
         } else {
-            mint_refusal(&result, MainnetPrecondition::ApprovalExpired);
+            mint_refusal(&result, CheckedPrecondition::ApprovalExpired);
             assert_eq!(fx.bytes(), before);
         }
     }
@@ -263,7 +263,7 @@ fn mint_caps_at_the_record_execution_expiry() {
 fn x402_intent_request(fx: &Fx) -> MintRequest {
     let mut request = fx.mint_request();
     request.authorization_ttl_ms = 600_000;
-    request.consumer = MainnetConsumer::X402Create;
+    request.consumer = CheckedConsumer::X402Create;
     request.binding = DomainBinding::Soroban {
         intent_digest: fx.facts.intent_digest,
     };
@@ -277,7 +277,7 @@ pub(super) fn consume_retained_intent(
     minted: &super::super::ledger::MintedRecord,
 ) -> Result<super::super::ledger::ConsumeReceipt, WindowStoreError> {
     use super::super::ledger::{ConsumeExpect, ConsumptionBinding};
-    use crate::mainnet::{AuditFacts, RecomputedFacts};
+    use crate::checked::{AuditFacts, RecomputedFacts};
     let audit = AuditFacts {
         log_path_digest: [1; 32],
         segment: [2; 32],
@@ -296,7 +296,7 @@ pub(super) fn consume_retained_intent(
         audit,
         &RecomputedFacts {
             content_digest: request.binding.content_digest(),
-            entries_digest: crate::mainnet::digest::entries_digest(&[]),
+            entries_digest: crate::checked::digest::entries_digest(&[]),
             audit,
         },
     );
@@ -342,7 +342,7 @@ fn envelope_mint_caps_at_the_signed_expiry() {
         );
         let mut request = fx.mint_request();
         request.authorization_ttl_ms = 600_000;
-        request.consumer = MainnetConsumer::X402Create;
+        request.consumer = CheckedConsumer::X402Create;
         request.binding = DomainBinding::Soroban {
             intent_digest: fx.facts.intent_digest,
         };
@@ -370,13 +370,13 @@ fn envelope_mint_caps_at_the_signed_expiry() {
             fx.clock.set(end - 1);
             mint_refusal(
                 &fx.store.mint_authorization(fx.fixture.profile(), &short),
-                MainnetPrecondition::LifetimeInvalid,
+                CheckedPrecondition::LifetimeInvalid,
             );
             // At the record cap, the record refuses first.
             fx.clock.set(end);
             mint_refusal(
                 &fx.store.mint_authorization(fx.fixture.profile(), &next),
-                MainnetPrecondition::ApprovalExpired,
+                CheckedPrecondition::ApprovalExpired,
             );
         }
     }
@@ -521,11 +521,11 @@ fn missing_record_refuses_with_its_own_precondition() {
         mint_refusal(
             &fx.store
                 .mint_authorization(fx.fixture.profile(), &fx.mint_request()),
-            MainnetPrecondition::ApprovalNotFound,
+            CheckedPrecondition::ApprovalNotFound,
         );
         mint_refusal(
             &begin_approval(&mut fx, raw.clone()),
-            MainnetPrecondition::ApprovalNotFound,
+            CheckedPrecondition::ApprovalNotFound,
         );
         assert_eq!(fx.bytes(), before, "a missing record writes nothing");
         assert_eq!(fx.wire().generation, generation);
@@ -557,7 +557,7 @@ fn missing_record_refuses_with_its_own_precondition() {
                 .mint_authorization(&profile, &fx.mint_request())
                 .map(|_| ())
         };
-        mint_refusal(&result, MainnetPrecondition::ApprovalNotFound);
+        mint_refusal(&result, CheckedPrecondition::ApprovalNotFound);
         assert!(!empty.path().exists(), "no store file: attempt {attempt}");
         assert_eq!(
             crate::keyring::read_keyring_string(&profile.policy_window_state_key_id).unwrap(),
@@ -580,7 +580,7 @@ fn missing_record_refuses_with_its_own_precondition() {
     for _ in 0..2 {
         mint_refusal(
             &fx.store.mint_authorization(fx.fixture.profile(), &child),
-            MainnetPrecondition::ApprovalNotFound,
+            CheckedPrecondition::ApprovalNotFound,
         );
         assert_eq!(fx.bytes(), before, "a recordless continuation writes nothing");
         assert_eq!(fx.wire().generation, generation);
@@ -608,7 +608,7 @@ fn a_revocation_refuses_the_x402_payload_release_child() {
         let before = fx.bytes();
         let result = fx.store.mint_authorization(fx.fixture.profile(), &child);
         if revoked {
-            mint_refusal(&result, MainnetPrecondition::ApprovalRevoked);
+            mint_refusal(&result, CheckedPrecondition::ApprovalRevoked);
             assert_eq!(fx.bytes(), before, "the refused child writes nothing");
         } else {
             assert!(result.is_ok(), "the unrevoked child mints: {result:?}");
@@ -695,7 +695,7 @@ fn remint_runs_only_through_the_operation_route() {
     mint_refusal(
         &fx.store
             .mint_authorization(fx.fixture.profile(), &public_retry),
-        MainnetPrecondition::ApprovalNonceReused,
+        CheckedPrecondition::ApprovalNonceReused,
     );
     assert_eq!(fx.bytes(), before);
     let first = fx.view().record.consumed_at_ms;
@@ -745,7 +745,7 @@ fn approval_and_authorization_commit_together_after_restart() {
         assert_eq!(consumed, point == COMMIT_FAULT_AFTER_COUNTER);
         let retry = restarted.mint_authorization(fx.fixture.profile(), &request);
         if consumed {
-            mint_refusal(&retry, MainnetPrecondition::DuplicateOpen);
+            mint_refusal(&retry, CheckedPrecondition::DuplicateOpen);
         } else {
             retry.unwrap();
         }

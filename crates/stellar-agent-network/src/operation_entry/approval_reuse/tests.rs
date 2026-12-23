@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::policy_state::PersistedWindowStore;
-use stellar_agent_core::approval::{PendingApproval, mainnet_fixtures::MainnetConsentFixture};
+use stellar_agent_core::approval::{PendingApproval, protected_fixtures::ProtectedConsentFixture};
 
 struct Rows;
 
@@ -18,7 +18,7 @@ impl crate::policy_state::OperationAudit for Rows {
 }
 
 struct WinnerFixture {
-    fixture: MainnetConsentFixture,
+    fixture: ProtectedConsentFixture,
     profile: stellar_agent_core::profile::Profile,
     window: PersistedWindowStore,
     handle: OperationHandle,
@@ -36,7 +36,7 @@ impl WinnerFixture {
             ApprovalRecorder, IntentSlot, OpenOutcome, OpenRequest, OperationKind,
             OperationRecorder, OperationTool,
         };
-        let fixture = MainnetConsentFixture::new("producer");
+        let fixture = ProtectedConsentFixture::new("producer");
         let profile = if testnet {
             stellar_agent_core::profile::Profile::builder_testnet_named(
                 "producer",
@@ -87,7 +87,7 @@ impl WinnerFixture {
                 intent: crate::policy_state::operations::X402Intent {
                     network: "stellar:mainnet".into(),
                     asset: asset.clone(),
-                    payer: MainnetConsentFixture::x402_payer(),
+                    payer: ProtectedConsentFixture::x402_payer(),
                     pay_to: payee.clone(),
                     amount: amount.clone(),
                     home_domain: None,
@@ -1761,7 +1761,7 @@ fn winner_refuses_non_value_payload() {
     entry.kind = PendingApproval::new_trustline_clawback_opt_in_pending(
         "stellar:mainnet".into(),
         "USD".into(),
-        stellar_agent_core::approval::mainnet_fixtures::TRUSTLINE_ISSUER.into(),
+        stellar_agent_core::approval::protected_fixtures::TRUSTLINE_ISSUER.into(),
         "1000".into(),
         300_000,
     )
@@ -1836,7 +1836,7 @@ fn expectation(entry: &PendingApproval, kind: ApprovedKind) -> ApprovalExpectati
 }
 
 fn cleanup(
-    fixture: &MainnetConsentFixture,
+    fixture: &ProtectedConsentFixture,
     entry: &PendingApproval,
     expected: ApprovalExpectation,
     convention: SubjectKind,
@@ -1871,7 +1871,7 @@ macro_rules! disposable {
         #[test]
         #[serial_test::serial]
         fn $name() {
-            let fixture = MainnetConsentFixture::new("producer");
+            let fixture = ProtectedConsentFixture::new("producer");
             let entry = fixture.entry(ApprovedKind::$kind, 300_000);
             let store = cleanup(
                 &fixture,
@@ -1907,7 +1907,7 @@ macro_rules! retained {
         #[test]
         #[serial_test::serial]
         fn $name() {
-            let fixture = MainnetConsentFixture::new("producer");
+            let fixture = ProtectedConsentFixture::new("producer");
             let mut entry = fixture.payment(300_000);
             let mut expected = expectation(&entry, ApprovedKind::Payment);
             let mut convention = SubjectKind::EnvelopeText;
@@ -1990,7 +1990,7 @@ retained!(
 #[test]
 #[serial_test::serial]
 fn losing_nonce_scope_preserves_other_orphans() {
-    let fixture = MainnetConsentFixture::new("producer");
+    let fixture = ProtectedConsentFixture::new("producer");
     let entry = fixture.payment(300_000);
     let store = cleanup(
         &fixture,
@@ -2023,8 +2023,8 @@ fn x402_domain_and_protocol_are_exact() {
         approval_subject_x402, approval_subject_x402_authenticated,
     };
     for authenticated in [false, true] {
-        let fixture = MainnetConsentFixture::new("producer");
-        let mut entry = MainnetConsentFixture::x402(300_000);
+        let fixture = ProtectedConsentFixture::new("producer");
+        let mut entry = ProtectedConsentFixture::x402(300_000);
         let ApprovalKind::X402Payment {
             home_domain,
             intent_digest,
@@ -2062,7 +2062,7 @@ fn x402_domain_and_protocol_are_exact() {
 fn bound_payloads_preserve_origin_clocks_and_terminal_metadata() {
     use stellar_agent_core::approval::store::PaymentRecoveryContext;
     use stellar_agent_core::profile::{ProtectionRequirements, ProtectionSetting, caip2::Caip2};
-    let fixture = MainnetConsentFixture::new("producer");
+    let fixture = ProtectedConsentFixture::new("producer");
     let policy = fixture.current_policy();
     for (chain, setting) in [
         (Caip2::Mainnet, ProtectionSetting::MainnetEquivalent),
@@ -2258,7 +2258,7 @@ fn authenticated_references_and_unreadable_status_preserve_payloads() {
         OperationTool,
     };
     use stellar_agent_core::audit_log::PolicyDecision;
-    let fixture = MainnetConsentFixture::new("producer");
+    let fixture = ProtectedConsentFixture::new("producer");
     let entry = fixture.payment(300_000);
     let expected = expectation(&entry, ApprovedKind::Payment);
     let window = PersistedWindowStore::at_path(fixture.home().join("producer.window"));
@@ -2362,7 +2362,7 @@ fn authenticated_references_and_unreadable_status_preserve_payloads() {
 fn terminal_payloads_are_not_orphans() {
     use stellar_agent_core::approval::ConsumedOutcome;
     for consumed in [false, true] {
-        let fixture = MainnetConsentFixture::new("producer");
+        let fixture = ProtectedConsentFixture::new("producer");
         let entry = fixture.payment(300_000);
         let expected = expectation(&entry, ApprovedKind::Payment);
         let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
@@ -2403,11 +2403,11 @@ fn terminal_payloads_are_not_orphans() {
 #[test]
 #[serial_test::serial]
 fn clawback_opt_in_is_not_a_value_orphan() {
-    let fixture = MainnetConsentFixture::new("producer");
+    let fixture = ProtectedConsentFixture::new("producer");
     let entry = PendingApproval::new_trustline_clawback_opt_in_pending(
         "stellar:mainnet".into(),
         "USD".into(),
-        stellar_agent_core::approval::mainnet_fixtures::TRUSTLINE_ISSUER.into(),
+        stellar_agent_core::approval::protected_fixtures::TRUSTLINE_ISSUER.into(),
         "1000".into(),
         300_000,
     )
@@ -2431,7 +2431,7 @@ fn persistence_failure(
     removed: bool,
 ) {
     use stellar_agent_core::approval::store::persist_test_seam;
-    let fixture = MainnetConsentFixture::new("producer");
+    let fixture = ProtectedConsentFixture::new("producer");
     let path = fixture.home().join("failure").join("producer.toml");
     let entry = fixture.payment(300_000);
     let mut store = PendingApprovalStore::open(path.clone()).unwrap();
@@ -2486,7 +2486,7 @@ fn cleanup_failure_after_rename_discards_store() {
 #[test]
 #[serial_test::serial]
 fn duplicate_nonce_payloads_survive() {
-    let fixture = MainnetConsentFixture::new("producer");
+    let fixture = ProtectedConsentFixture::new("producer");
     let entry = fixture.payment(300_000);
     let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
     store
@@ -2558,7 +2558,7 @@ fn producer_creates_and_preserves_lock_file() {
 fn admitted_credit_muxed_and_contextual_payments_use_existing_subjects() {
     use stellar_agent_core::approval::{IntentAsset, fixtures};
     use stellar_agent_core::profile::caip2::Caip2;
-    let fixture = MainnetConsentFixture::new("producer");
+    let fixture = ProtectedConsentFixture::new("producer");
     let issuer = stellar_strkey::ed25519::PublicKey([3; 32]).to_string();
     let destination = stellar_strkey::ed25519::MuxedAccount {
         ed25519: [1; 32],

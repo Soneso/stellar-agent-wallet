@@ -994,8 +994,8 @@ impl ClassicOpBuilder {
     }
 
     /// On the mainnet passphrase, sets `min_time = 0` and `max_time` to the
-    /// mainnet clock's seconds plus
-    /// [`MAINNET_CLASSIC_DEADLINE_SECONDS`](crate::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS);
+    /// authorization clock's seconds plus
+    /// [`PROTECTED_CLASSIC_DEADLINE_SECONDS`](crate::checked::resolve::PROTECTED_CLASSIC_DEADLINE_SECONDS);
     /// other passphrases keep their preconditions.
     /// Profile-aware preparation uses [`Self::with_protection_deadline`].
     /// This compatibility adapter preserves its passphrase-only selection.
@@ -1014,7 +1014,7 @@ impl ClassicOpBuilder {
     ///
     /// Protected requirements replace existing bounds with a zero minimum and
     /// the common clock's Unix seconds plus
-    /// [`MAINNET_CLASSIC_DEADLINE_SECONDS`](crate::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS).
+    /// [`PROTECTED_CLASSIC_DEADLINE_SECONDS`](crate::checked::resolve::PROTECTED_CLASSIC_DEADLINE_SECONDS).
     /// Standard requirements preserve preconditions without reading the clock.
     ///
     /// This setter retains the passphrase and accepts mismatched chains.
@@ -1040,7 +1040,7 @@ impl ClassicOpBuilder {
         let now_ms = crate::clock::now_ms()?;
         Ok(self.with_time_bounds(
             0,
-            now_ms / 1000 + crate::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS,
+            now_ms / 1000 + crate::checked::resolve::PROTECTED_CLASSIC_DEADLINE_SECONDS,
         ))
     }
 
@@ -1505,7 +1505,7 @@ mod tests {
                 assert_eq!(bounds.min_time.0, 0);
                 assert_eq!(
                     bounds.max_time.0,
-                    now / 1000 + crate::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS
+                    now / 1000 + crate::checked::resolve::PROTECTED_CLASSIC_DEADLINE_SECONDS
                 );
             } else {
                 assert_eq!(tx.tx.cond, Preconditions::None);
@@ -1554,7 +1554,7 @@ mod tests {
                             Some((
                                 0,
                                 now / 1000
-                                    + crate::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS,
+                                    + crate::checked::resolve::PROTECTED_CLASSIC_DEADLINE_SECONDS,
                             ))
                         } else {
                             existing
@@ -1662,7 +1662,7 @@ mod tests {
             (bounds.min_time.0, bounds.max_time.0),
             (
                 0,
-                now / 1000 + crate::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS
+                now / 1000 + crate::checked::resolve::PROTECTED_CLASSIC_DEADLINE_SECONDS
             )
         );
         assert_eq!(bounded.tx.operations.len(), 1);

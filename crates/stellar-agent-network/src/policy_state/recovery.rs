@@ -3335,9 +3335,9 @@ pub async fn submission_observation(
 /// authorization the rest of its lifetime for signing and the send.
 #[must_use]
 pub fn bound_read_deadline<C: crate::CheckedChain>(
-    authorization: &crate::mainnet::authorization::Authorization<
+    authorization: &crate::checked::authorization::Authorization<
         C,
-        crate::mainnet::authorization::Transaction,
+        crate::checked::authorization::Transaction,
     >,
 ) -> Instant {
     let remaining_ms = crate::clock::now_ms().map_or(0, |now_ms| {
@@ -3450,7 +3450,7 @@ pub fn canonical_retry_fixture(
         rule_index: 0,
         evaluated_at_ms: now,
         governing_until_ms: now + 600_000,
-        scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+        scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
     });
     let mint = MintRequest {
         pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
@@ -3462,14 +3462,14 @@ pub fn canonical_retry_fixture(
             sequence,
             max_time: None,
         },
-        consumer: crate::mainnet::MainnetConsumer::CliPay,
+        consumer: crate::checked::CheckedConsumer::CliPay,
         policy_sequence: pinned.sequence(),
         policy_digest: pinned.digest(),
         authority,
         chain_deadline_ms: None,
         restriction_end_ms: None,
         authorization_ttl_ms: 60_000,
-        bindings: crate::mainnet::digest::BindingFacts {
+        bindings: crate::checked::digest::BindingFacts {
             endpoint: None,
             signer: [1; 32],
             policy: [2; 32],
@@ -6280,11 +6280,11 @@ mod tests {
     pub(super) async fn exposed_fixture(
         label: &str,
     ) -> (
-        crate::mainnet::fixtures::LedgerFixture,
+        crate::checked::fixtures::LedgerFixture,
         crate::OperationAttempt,
         crate::SubmissionIntent,
     ) {
-        use crate::mainnet::fixtures::{self, LedgerFixture};
+        use crate::checked::fixtures::{self, LedgerFixture};
         use crate::{MainnetSubmitGrant, SubmissionRecorder};
         let fx = LedgerFixture::new(label, NOW);
         let unsigned = fixtures::unsigned_envelope();
@@ -6330,7 +6330,7 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         use crate::SubmissionRecorder;
-        use crate::mainnet::fixtures;
+        use crate::checked::fixtures;
         let (fx, attempt, intent) = exposed_fixture("recovery-observation").await;
         let read = || {
             let bytes = std::fs::read(fx.window.path()).unwrap();
@@ -6409,7 +6409,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let unsigned = crate::mainnet::fixtures::unsigned_envelope();
+        let unsigned = crate::checked::fixtures::unsigned_envelope();
         let xdr = unsigned.envelope_xdr();
         let mut request = OpenRequest {
             business_id: Some(BusinessId::parse("order-1").unwrap()),
@@ -6594,7 +6594,7 @@ mod tests {
         let oracle = endpoint(8, NOW / 1_000).await;
         let primary_client = StellarRpcClient::new(&primary.uri()).unwrap();
         let oracle_client = StellarRpcClient::new(&oracle.uri()).unwrap();
-        let (writer, _) = crate::mainnet::fixtures::keyed_writer(&fx.profile.audit_log_path);
+        let (writer, _) = crate::checked::fixtures::keyed_writer(&fx.profile.audit_log_path);
         macro_rules! pass {
             ($fx:expr) => {
                 recover_sequences(
@@ -6648,7 +6648,7 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use crate::mainnet::fixtures::{self, LedgerFixture};
+        use crate::checked::fixtures::{self, LedgerFixture};
         let fx = LedgerFixture::new("recovery-nonempty-stages", NOW);
         let primary = endpoint(7, NOW / 1_000).await;
         let oracle = endpoint(8, NOW / 1_000).await;
@@ -6764,7 +6764,7 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         // No operation record exists, so the recovery snapshot is empty.
-        let fx = crate::mainnet::fixtures::LedgerFixture::new("recovery-idle", NOW);
+        let fx = crate::checked::fixtures::LedgerFixture::new("recovery-idle", NOW);
         assert!(
             OperationStatus::new(&fx.window, &fx.profile)
                 .outcome_snapshot(None)
@@ -6833,7 +6833,7 @@ mod tests {
             chain_scope: super::super::ChainScope::for_chain(fx.profile.chain_id),
             id: "c6".repeat(32),
             tx_hash: "c7".repeat(32),
-            source: crate::mainnet::fixtures::account([3; 32]),
+            source: crate::checked::fixtures::account([3; 32]),
             sequence: 9,
             max_time: NOW / 1_000 - 120,
             pending_since_ms: NOW,
@@ -6945,7 +6945,7 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let fx = crate::mainnet::fixtures::LedgerFixture::new("recovery-stages", NOW);
+        let fx = crate::checked::fixtures::LedgerFixture::new("recovery-stages", NOW);
         let client = StellarRpcClient::new("http://127.0.0.1:1").unwrap();
         let expected = fx
             .window
@@ -7024,7 +7024,7 @@ mod tests {
         serve_absence(&oracle, 8).await;
         let primary_client = StellarRpcClient::new(&primary.uri()).unwrap();
         let oracle_client = StellarRpcClient::new(&oracle.uri()).unwrap();
-        let (writer, _) = crate::mainnet::fixtures::keyed_writer(&fx.profile.audit_log_path);
+        let (writer, _) = crate::checked::fixtures::keyed_writer(&fx.profile.audit_log_path);
         let receipt_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let home = receipt_sandbox.path();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home);
@@ -7100,7 +7100,7 @@ mod tests {
         serve_absence(&oracle, 8).await;
         let primary_client = StellarRpcClient::new(&primary.uri()).unwrap();
         let oracle_client = StellarRpcClient::new(&oracle.uri()).unwrap();
-        let (writer, _) = crate::mainnet::fixtures::keyed_writer(&fx.profile.audit_log_path);
+        let (writer, _) = crate::checked::fixtures::keyed_writer(&fx.profile.audit_log_path);
         let receipt_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let home = receipt_sandbox.path();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home);
@@ -7143,7 +7143,7 @@ mod tests {
             chain_scope: super::super::ChainScope::for_chain(fx.profile.chain_id),
             id: "e1".repeat(32),
             tx_hash: "e2".repeat(32),
-            source: crate::mainnet::fixtures::account([1; 32]),
+            source: crate::checked::fixtures::account([1; 32]),
             sequence: 9,
             max_time: NOW / 1_000 - 120,
             pending_since_ms: NOW - 200_000,
@@ -7226,7 +7226,7 @@ mod tests {
         serve_absence(&primary, 7).await;
         let primary_client = StellarRpcClient::new(&primary.uri()).unwrap();
         let oracle_client = StellarRpcClient::new(&oracle.uri()).unwrap();
-        let (writer, _) = crate::mainnet::fixtures::keyed_writer(&fx.profile.audit_log_path);
+        let (writer, _) = crate::checked::fixtures::keyed_writer(&fx.profile.audit_log_path);
         let receipt_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let home = receipt_sandbox.path();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home);
@@ -7316,7 +7316,7 @@ mod tests {
         serve_absence(&oracle, 8).await;
         let primary_client = StellarRpcClient::new(&primary.uri()).unwrap();
         let oracle_client = StellarRpcClient::new(&oracle.uri()).unwrap();
-        let (writer, _) = crate::mainnet::fixtures::keyed_writer(&fx.profile.audit_log_path);
+        let (writer, _) = crate::checked::fixtures::keyed_writer(&fx.profile.audit_log_path);
         let mut committed = CommittedBatch::default();
         let pass = crate::submission_flow::reconcile_pass_committed(
             &fx.profile,
@@ -7370,7 +7370,7 @@ mod tests {
         serve_absence(&oracle, 8).await;
         let primary_client = StellarRpcClient::new(&primary.uri()).unwrap();
         let oracle_client = StellarRpcClient::new(&oracle.uri()).unwrap();
-        let (writer, _) = crate::mainnet::fixtures::keyed_writer(&fx.profile.audit_log_path);
+        let (writer, _) = crate::checked::fixtures::keyed_writer(&fx.profile.audit_log_path);
         let receipt_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let home = receipt_sandbox.path();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home);
@@ -7701,7 +7701,7 @@ mod tests {
             .await;
         let primary_client = StellarRpcClient::new(&primary.uri()).unwrap();
         let oracle_client = StellarRpcClient::new(&oracle.uri()).unwrap();
-        let (writer, _) = crate::mainnet::fixtures::keyed_writer(&fx.profile.audit_log_path);
+        let (writer, _) = crate::checked::fixtures::keyed_writer(&fx.profile.audit_log_path);
         let report = recover_sequences(
             &fx.store,
             &fx.profile,
@@ -9056,7 +9056,7 @@ mod tests {
             serve_absence(&oracle, 8).await;
             let primary_client = StellarRpcClient::new(&primary.uri()).unwrap();
             let oracle_client = StellarRpcClient::new(&oracle.uri()).unwrap();
-            let (writer, _) = crate::mainnet::fixtures::keyed_writer(&fx.profile.audit_log_path);
+            let (writer, _) = crate::checked::fixtures::keyed_writer(&fx.profile.audit_log_path);
             let pass = || {
                 recover_sequences(
                     &fx.store,
@@ -9108,7 +9108,7 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let mut fx = Fx::new();
         let id = unknown_with(&mut fx, 1, NOW / 1_000 - 10, vec![]).id();
-        let (writer, _) = crate::mainnet::fixtures::keyed_writer(&fx.profile.audit_log_path);
+        let (writer, _) = crate::checked::fixtures::keyed_writer(&fx.profile.audit_log_path);
         for refuse_primary in [true, false] {
             for identity in [
                 json!({"passphrase":"wrong", "protocolVersion":23}),
@@ -9226,7 +9226,7 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         use crate::SubmissionRecorder;
-        use crate::mainnet::fixtures;
+        use crate::checked::fixtures;
         let (fx, attempt, first) = exposed_fixture("recovery-reuse").await;
         let later = NOW + 200_000;
         fx.clock.set(later);
@@ -9360,7 +9360,7 @@ mod tests {
             .await;
         let primary_client = StellarRpcClient::new(&primary.uri()).unwrap();
         let oracle_client = StellarRpcClient::new(&oracle.uri()).unwrap();
-        let (writer, _) = crate::mainnet::fixtures::keyed_writer(&fx.profile.audit_log_path);
+        let (writer, _) = crate::checked::fixtures::keyed_writer(&fx.profile.audit_log_path);
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         assert!(
             home.path()
@@ -9375,7 +9375,7 @@ mod tests {
             .try_begin(
                 &stellar_agent_core::hex::encode(&envelope_sha256),
                 &stellar_agent_core::hex::encode(&tx_hash),
-                &crate::mainnet::fixtures::account([1; 32]),
+                &crate::checked::fixtures::account([1; 32]),
                 sequence,
                 max_time,
                 1,
@@ -9731,7 +9731,7 @@ mod tests {
         clippy::too_many_lines,
         reason = "claimed-owner recovery exercises all positive and negative cells"
     )]
-    async fn mainnet_pair_admission_survives_restart_and_handoff() {
+    async fn checked_pair_admission_survives_restart_and_handoff() {
         use stellar_agent_core::policy::v1::criteria::state_store::{
             StateKey, WindowEntry, WindowLimit,
         };
@@ -10696,7 +10696,7 @@ mod tests {
     #[test]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
-    fn mainnet_pair_gate_checks_every_claimant_and_release() {
+    fn checked_pair_gate_checks_every_claimant_and_release() {
         use stellar_agent_core::policy::v1::criteria::state_store::{
             StateKey, WindowEntry, WindowLimit,
         };

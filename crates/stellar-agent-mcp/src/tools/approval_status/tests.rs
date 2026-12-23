@@ -12,7 +12,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use stellar_agent_core::{
-    approval::{PendingApprovalStore, fixtures, mainnet_fixtures::ALLOWED_DESTINATION},
+    approval::{PendingApprovalStore, fixtures, protected_fixtures::ALLOWED_DESTINATION},
     policy::{
         Decision, DenyReason, PolicyEngine, PolicyError, ToolDescriptor, ToolValueKind,
         v1::{
@@ -448,7 +448,7 @@ fn approval_status_metadata_and_schema() {
         "inspection stays available while halted"
     );
     assert!(
-        stellar_agent_core::policy::v1::mainnet_minimum::MAINNET_READ_ONLY_TOOLS
+        stellar_agent_core::policy::v1::protected_minimum::PROTECTED_READ_ONLY_TOOLS
             .contains(&"stellar_approval_status"),
         "mainnet read-only inventory includes status"
     );

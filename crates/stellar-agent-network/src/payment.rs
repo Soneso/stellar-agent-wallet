@@ -13,7 +13,6 @@ use stellar_agent_core::{
         decode_pay_envelope, payment_memo_shape,
     },
     error::{FeeSource, NetworkError, ValidationError, WalletError, WalletStateError},
-    mainnet::verified_policy::VerifiedPolicy,
     observability::redact_strkey_first5_last5,
     payment_accounts::PaymentAccount,
     policy::{
@@ -21,6 +20,7 @@ use stellar_agent_core::{
         v1::{AccountIdentityView, AccountReservesView, PolicyEngineV1, ValueEffects},
     },
     profile::{Profile, ProtectionRequirements, loader::ProfileOrigin, schema::PolicyEngineKind},
+    protected::verified_policy::VerifiedPolicy,
 };
 use stellar_xdr::{ClaimableBalanceId::ClaimableBalanceIdTypeV0 as V0, Hash, Memo};
 
@@ -48,7 +48,7 @@ use crate::{
         fee_bound, finalize_canonical, intent_asset,
         preparation::{
             Bound, ClassicStart, RebuildInputs, Signing, Staging, bind_signing, classic_start,
-            mainnet_business_id,
+            protected_business_id,
         },
     },
     operational::{
@@ -59,7 +59,7 @@ use crate::{
         OperationView, read_floor_source,
     },
     policy_view::{
-        AccountViewAdapter, LoadedPolicyEngine, MainnetEvaluation, MainnetPolicy,
+        AccountViewAdapter, LoadedPolicyEngine, ProtectedEvaluation, ProtectedPolicy,
         create_policy_args, pay_policy_args, with_total_fee,
     },
     signing::envelope_signing::{attach_signature, check_envelope_address_forms},
@@ -1689,9 +1689,9 @@ pub struct CheckedPayment<'a> {
     /// Expected signer account.
     pub source: &'a str,
     /// Policy after reconciliation.
-    pub policy: &'a MainnetPolicy,
+    pub policy: &'a ProtectedPolicy,
     /// Authority and sizing from that policy.
-    pub evaluation: &'a MainnetEvaluation,
+    pub evaluation: &'a ProtectedEvaluation,
     /// Tighter of the two fee limits.
     pub effective_cap: u32,
     /// Observation bound to the selected envelope.
@@ -1780,14 +1780,14 @@ impl<'a> Request<'a> {
     pub async fn checked<C: CheckedChain>(
         &self,
         context: &CheckedWriteContext<C>,
-        load: impl FnOnce() -> Result<MainnetPolicy, PaymentError>,
-        reload: impl FnOnce(MainnetPolicy) -> Result<MainnetPolicy, Envelope<()>>,
+        load: impl FnOnce() -> Result<ProtectedPolicy, PaymentError>,
+        reload: impl FnOnce(ProtectedPolicy) -> Result<ProtectedPolicy, Envelope<()>>,
         evaluate: impl FnOnce(
             &VerifiedPolicy,
             &serde_json::Value,
             &dyn AccountReservesView,
             Option<&dyn AccountIdentityView>,
-        ) -> Result<MainnetEvaluation, Envelope<()>>,
+        ) -> Result<ProtectedEvaluation, Envelope<()>>,
         execute: impl AsyncFnOnce(CheckedPayment<'_>) -> Result<PaymentResult, Envelope<()>>,
     ) -> Result<ControlFlow<OperationView, PaymentResult>, PaymentError> {
         let profile = context.profile();
@@ -1817,13 +1817,13 @@ impl<'a> Request<'a> {
             Ok(())
         };
         let start = async |rpc: &StellarRpcClient,
-                           policy: &MainnetPolicy,
+                           policy: &ProtectedPolicy,
                            source: &str,
                            choice,
                            memo,
                            facts,
                            ready| {
-            let key = mainnet_business_id(id)?;
+            let key = protected_business_id(id)?;
             let verified = &policy.verified;
             let entry = classic_start(context, verified, key, source, choice, &memo, facts)?;
             let operation = match entry {
@@ -2032,7 +2032,7 @@ impl<'a> Request<'a> {
                 let envelope = operation.stored_envelope().unwrap_or(&built.envelope_xdr);
                 let result = compare(envelope, candidate.guard.take()).await?;
                 let payload =
-                    crate::mainnet::canonical::witnessed_claim_payload(result.0.witness())?;
+                    crate::checked::canonical::witnessed_claim_payload(result.0.witness())?;
                 (payload, Some(result))
             }
         };

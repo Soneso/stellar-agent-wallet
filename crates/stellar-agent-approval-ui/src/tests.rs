@@ -1494,8 +1494,8 @@ async fn localhost_request(addr: SocketAddr, path: &str, cookie: Option<&str>) -
 #[tokio::test]
 #[serial]
 async fn the_mainnet_inbox_binds_both_families() {
-    use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
-    let fixture = MainnetConsentFixture::new("inbox-pair");
+    use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
+    let fixture = ProtectedConsentFixture::new("inbox-pair");
     let context = DecisionContext::new(
         stellar_agent_core::approval::ApprovalContext::from_profile(
             fixture.name(),

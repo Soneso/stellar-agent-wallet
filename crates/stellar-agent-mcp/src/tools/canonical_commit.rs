@@ -35,7 +35,7 @@ pub(super) fn check_toolset_candidate(
     intent: &ClassicIntent,
     fee_cap: u32,
 ) -> Result<(), CallToolResult> {
-    use stellar_agent_network::mainnet::canonical::{
+    use stellar_agent_network::checked::canonical::{
         CanonicalCheck, CanonicalRefusal, match_envelope,
     };
     let now_ms =
@@ -53,10 +53,10 @@ pub(super) fn check_toolset_candidate(
     .map_err(|error| {
         let precondition = match error {
             CanonicalRefusal::Deadline(reason) => reason,
-            _ => stellar_agent_network::mainnet::MainnetPrecondition::IntentDivergence,
+            _ => stellar_agent_network::checked::CheckedPrecondition::IntentDivergence,
         };
         ledger_err_result(
-            &stellar_agent_network::mainnet::MainnetAuthorizationError::Refused(precondition)
+            &stellar_agent_network::checked::CheckedAuthorizationError::Refused(precondition)
                 .report("canonical_commit"),
         )
     })

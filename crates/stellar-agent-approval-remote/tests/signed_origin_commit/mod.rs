@@ -1,12 +1,12 @@
 use super::*;
 use stellar_agent_core::approval::{
-    mainnet_fixtures::{
+    protected_fixtures::{
         ALLOWED_DESTINATION, ENABLEMENT_NONCE, ENDPOINT_HOST, policy_body_with_origin,
     },
     witness::{ApprovalExpectation, ApprovedKind, verify_approval},
 };
 use stellar_agent_network::{
-    MainnetEndpointFlags, NetworkContext, signing::test_doubles::CountingSigner,
+    CheckedEndpointFlags, NetworkContext, signing::test_doubles::CountingSigner,
 };
 use stellar_agent_test_support::SignedTestEnvelope;
 
@@ -108,7 +108,7 @@ pub(super) async fn consent(origin: &str) -> Fixture {
             .unwrap();
     }
     f.audit = Some(
-        stellar_agent_network::mainnet::audit_readiness::audit_readiness(
+        stellar_agent_network::checked::audit_readiness::audit_readiness(
             &profile,
             f.fixture.name(),
         )
@@ -343,14 +343,14 @@ impl Rpc {
 /// The mainnet decision the signed policy makes for the payment envelope
 /// `envelope_xdr`, from which the commit's approval authority is built.
 fn payment_decision(
-    policy: &stellar_agent_core::mainnet::verified_policy::VerifiedPolicy,
+    policy: &stellar_agent_core::protected::verified_policy::VerifiedPolicy,
     profile: &stellar_agent_core::profile::schema::Profile,
     envelope_xdr: &str,
-) -> stellar_agent_core::mainnet::decision::MainnetDecision {
-    use stellar_agent_core::mainnet::decision::{
-        EvaluationScope, MainnetEvaluationRequest, evaluate_mainnet,
-    };
+) -> stellar_agent_core::protected::decision::ProtectedDecision {
     use stellar_agent_core::policy::{McpToolRegistration, ToolDescriptor, ToolValueKind};
+    use stellar_agent_core::protected::decision::{
+        EvaluationScope, ProtectedEvaluationRequest, evaluate_protected,
+    };
     let mut descriptor = ToolDescriptor::from_registration(&McpToolRegistration {
         name: "stellar_pay",
         destructive_hint: true,
@@ -364,11 +364,11 @@ fn payment_decision(
         "stellar_pay_commit",
     )
     .unwrap();
-    evaluate_mainnet(
+    evaluate_protected(
         policy,
         EvaluationScope::Classic,
         now(),
-        MainnetEvaluationRequest {
+        ProtectedEvaluationRequest {
             chain_id: profile.chain_id.caip2_str(),
             tool: &descriptor,
             args: &args,
@@ -388,24 +388,24 @@ pub(super) async fn commit(f: &Fixture) {
     use stellar_agent_core::{
         audit_log::PolicyDecision,
         envelope_decode::decode_authoritative_args,
-        mainnet::{
-            decision::{EvaluationScope, MainnetEvaluationRequest, evaluate_mainnet},
-            enablement::verify_enablement,
-        },
         policy::{McpToolRegistration, ToolDescriptor, ToolValueKind},
         profile::{
             name::{ProfileNameSource, ResolvedProfileName},
             receipt::ReceiptStore,
         },
+        protected::{
+            decision::{EvaluationScope, ProtectedEvaluationRequest, evaluate_protected},
+            enablement::verify_enablement,
+        },
     };
     use stellar_agent_network::{
-        keyring::{EnrolledRole, enrolled_signer},
-        mainnet::{
-            MainnetConsumer,
+        checked::{
+            CheckedConsumer,
             audit_readiness::audit_readiness,
-            authority::MainnetAuthority,
+            authority::ProtectedAuthority,
             resolve::{TxSignRequest, resolve_tx_sign},
         },
+        keyring::{EnrolledRole, enrolled_signer},
         operation_entry::{begin_classic_attempt, next_attempt_link},
         policy_state::PersistedWindowStore,
         signing::envelope_signing::attach_signature_authorized,
@@ -427,7 +427,7 @@ pub(super) async fn commit(f: &Fixture) {
         profile,
         &ResolvedProfileName::from_flag(f.fixture.name()),
         &f.fixture.home().join("profiles"),
-        MainnetEndpointFlags::default(),
+        CheckedEndpointFlags::default(),
     );
     if !stellar_agent_core::build_info::MAINNET_WRITE {
         assert_eq!(
@@ -455,11 +455,11 @@ pub(super) async fn commit(f: &Fixture) {
     });
     tool.chain_id = profile.chain_id.caip2_str().to_owned();
     let args = decode_authoritative_args(unsigned, "stellar_pay_commit").unwrap();
-    let decision = evaluate_mainnet(
+    let decision = evaluate_protected(
         current.policy(),
         EvaluationScope::Classic,
         now(),
-        MainnetEvaluationRequest {
+        ProtectedEvaluationRequest {
             chain_id: profile.chain_id.caip2_str(),
             tool: &tool,
             args: &args,
@@ -473,7 +473,7 @@ pub(super) async fn commit(f: &Fixture) {
         },
     )
     .unwrap();
-    MainnetAuthority::from_decision(&decision, Some(&approval)).unwrap();
+    ProtectedAuthority::from_decision(&decision, Some(&approval)).unwrap();
     let counters = f.counter_bytes();
     let enablement = verify_enablement(
         current.policy(),
@@ -567,7 +567,7 @@ pub(super) async fn commit(f: &Fixture) {
     let decision = payment_decision(current.policy(), profile, unsigned);
     let authorization = resolve_tx_sign(TxSignRequest {
         context: &context,
-        consumer: MainnetConsumer::CliPay,
+        consumer: CheckedConsumer::CliPay,
         unsigned_envelope_xdr: unsigned,
         client: &client,
         probe_deadline: Duration::from_secs(2),
@@ -575,7 +575,7 @@ pub(super) async fn commit(f: &Fixture) {
         signer: &signer,
         policy: current.policy(),
         enablement: &enablement,
-        authority: &MainnetAuthority::from_decision(&decision, Some(&approval)).unwrap(),
+        authority: &ProtectedAuthority::from_decision(&decision, Some(&approval)).unwrap(),
         audit,
         store: &window,
         operation: Some(next_attempt_link(&handle)),
@@ -597,7 +597,7 @@ pub(super) async fn commit(f: &Fixture) {
         unsigned,
         &signing,
         context.network_passphrase(),
-        MainnetConsumer::CliPay,
+        CheckedConsumer::CliPay,
         &authorization,
     )
     .await
@@ -630,7 +630,7 @@ pub(super) async fn commit(f: &Fixture) {
         context.network_passphrase(),
         None,
         &recorder,
-        MainnetConsumer::CliPay,
+        CheckedConsumer::CliPay,
         MainnetSubmitGrant::Tx(authorization),
     )
     .await

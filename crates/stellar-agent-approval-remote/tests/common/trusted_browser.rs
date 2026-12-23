@@ -43,8 +43,8 @@ use stellar_agent_approval_remote::enroll_listener::SignedEnrollmentHandle;
 use stellar_agent_approval_ui::operator_enroll::{
     MainnetApprovalEnrollment, PendingOperatorEnrollment,
 };
-use stellar_agent_core::approval::mainnet_fixtures::{
-    ENDPOINT_HOST, MainnetConsentFixture, SIGNED_RP_ID, policy_body_with_origin,
+use stellar_agent_core::approval::protected_fixtures::{
+    ENDPOINT_HOST, ProtectedConsentFixture, SIGNED_RP_ID, policy_body_with_origin,
 };
 use stellar_agent_test_support::webauthn::TestAuthenticator;
 
@@ -310,9 +310,9 @@ pub fn signed_fixture(
     chain: &Chain,
     pin: &[u8; 32],
     credentials: &[&TestAuthenticator],
-) -> MainnetConsentFixture {
+) -> ProtectedConsentFixture {
     let bind = SocketAddr::from(([127, 0, 0, 1], port));
-    let fixture = MainnetConsentFixture::with_profile(name, |profile| {
+    let fixture = ProtectedConsentFixture::with_profile(name, |profile| {
         profile.remote_approval = Some(
             serde_json::from_value(serde_json::json!({
                 "enabled": true, "bind": bind.to_string(), "rp_id": SIGNED_RP_ID,
@@ -329,7 +329,7 @@ pub fn signed_fixture(
 /// origin at `port`, `pin`, the software `credentials`, and the policy
 /// `entries` of browser-created credentials.
 pub fn sign_origin_policy(
-    fixture: &MainnetConsentFixture,
+    fixture: &ProtectedConsentFixture,
     step: i64,
     port: u16,
     pin: &[u8; 32],

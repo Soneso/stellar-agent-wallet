@@ -1093,7 +1093,7 @@ pub(crate) mod tests {
                 predecessor: None,
                 approval_operation: None,
                 chain: self.profile.chain_id,
-                consumer: stellar_agent_network::mainnet::MainnetConsumer::CliPay,
+                consumer: stellar_agent_network::checked::CheckedConsumer::CliPay,
                 binding: DomainBinding::Transaction {
                     unsigned_envelope_sha256: envelope,
                     tx_hash,
@@ -1110,13 +1110,13 @@ pub(crate) mod tests {
                     evaluated_at_ms: now_ms,
                     governing_until_ms: now_ms
                         + crate::common::selection_fixture::FIXTURE_GOVERNING_HORIZON_MS,
-                    scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+                    scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
                 }),
                 chain_deadline_ms: None,
                 restriction_end_ms: None,
                 authorization_ttl_ms:
                     crate::common::selection_fixture::FIXTURE_AUTHORIZATION_TTL_MS,
-                bindings: stellar_agent_network::mainnet::digest::BindingFacts {
+                bindings: stellar_agent_network::checked::digest::BindingFacts {
                     endpoint: None,
                     signer: [2; 32],
                     policy: [3; 32],
@@ -1238,7 +1238,7 @@ pub(crate) mod tests {
         /// and signed policy do not load, so its protected settlement
         /// readiness refuses.
         fn break_enablement(&self) {
-            let coordinate = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+            let coordinate = stellar_agent_core::profile::schema::protections_enablement_entry_ref(
                 &self.profile.policy_window_state_key_id,
             );
             keyring_core::Entry::new(&coordinate.service, &coordinate.account)
@@ -2325,7 +2325,7 @@ pub(crate) mod tests {
     async fn status_of_an_unloadable_policy_with_an_unreadable_nonce_refuses() {
         let fixture = settlement_fixture("status-unreadable-nonce", false).await;
         break_policy_load(&fixture, false);
-        let nonce = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+        let nonce = stellar_agent_core::profile::schema::protections_enablement_entry_ref(
             &fixture.profile().policy_window_state_key_id,
         );
         stellar_agent_test_support::keyring_mock::inject_error(
@@ -2988,11 +2988,11 @@ pub(crate) mod tests {
         #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_pair_admission_survives_restart_and_handoff() {
-            use stellar_agent_core::mainnet::decision::AuthorityScope;
             use stellar_agent_core::profile::caip2::Caip2;
             use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
-            use stellar_agent_network::mainnet::MainnetConsumer;
-            use stellar_agent_network::mainnet::digest::BindingFacts;
+            use stellar_agent_core::protected::decision::AuthorityScope;
+            use stellar_agent_network::checked::CheckedConsumer;
+            use stellar_agent_network::checked::digest::BindingFacts;
             use stellar_agent_network::policy_state::{
                 DomainBinding, MintAuthority, MintRequest, PolicyAuthorityBinding,
             };
@@ -3057,7 +3057,7 @@ pub(crate) mod tests {
                     predecessor: None,
                     approval_operation: None,
                     chain: Caip2::Mainnet,
-                    consumer: MainnetConsumer::CliPay,
+                    consumer: CheckedConsumer::CliPay,
                     binding: DomainBinding::Transaction {
                         unsigned_envelope_sha256: unsigned_sha,
                         tx_hash,
@@ -3090,7 +3090,7 @@ pub(crate) mod tests {
                     native_reservation: None,
                 };
                 let minted = window.mint_authorization(&profile, &req).expect("mint");
-                stellar_agent_network::mainnet::test_support::claim_minted(
+                stellar_agent_network::checked::test_support::claim_minted(
                     &window, &profile, &req, &minted,
                 )
                 .expect("claim");
@@ -3259,7 +3259,7 @@ pub(crate) mod tests {
             }
             let fixture = &paid.fixture;
             fixture.delete_keyring_entry(
-                &stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+                &stellar_agent_core::profile::schema::protections_enablement_entry_ref(
                     &fixture.profile().policy_window_state_key_id,
                 ),
             );

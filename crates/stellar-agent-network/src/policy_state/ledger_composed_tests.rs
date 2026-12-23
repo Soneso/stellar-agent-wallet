@@ -146,7 +146,7 @@ mod composed {
         ) -> Vec<WindowEntry> {
             let routed = self.evaluate(l, snapshot, &self.routed, amount);
             let outer = self.evaluate(l, snapshot, &self.outer, amount);
-            crate::mainnet::holds::size_evaluated_holds(
+            crate::checked::holds::size_evaluated_holds(
                 &self.engine,
                 &l.profile,
                 (&self.routed, &routed),
@@ -478,7 +478,7 @@ mod composed {
                     assert_eq!(l.record(minted.id).expires_ms, expires, "end {end}");
                 }
                 None => {
-                    assert_eq!(refusal(result), MainnetPrecondition::LifetimeInvalid);
+                    assert_eq!(refusal(result), CheckedPrecondition::LifetimeInvalid);
                     assert_eq!(std::fs::read(l.store.path()).ok(), before, "end {end}");
                 }
             }
@@ -488,7 +488,7 @@ mod composed {
         request.authorization_ttl_ms = u64::MAX;
         assert_eq!(
             refusal(l.mint(&request)),
-            MainnetPrecondition::LifetimeInvalid,
+            CheckedPrecondition::LifetimeInvalid,
             "an overflowing lifetime refuses"
         );
     }
@@ -510,7 +510,7 @@ mod composed {
             let size = |rules: &Rules, tool: &ToolDescriptor, amount| {
                 let snapshot = rules.snapshot(&l);
                 let evaluation = rules.evaluate(&l, &snapshot, tool, amount);
-                crate::mainnet::holds::size_evaluated_holds(
+                crate::checked::holds::size_evaluated_holds(
                     &rules.engine,
                     &l.profile,
                     (tool, &evaluation),
@@ -652,7 +652,7 @@ mod composed {
             let before = l.bytes();
             assert_eq!(
                 refusal(reopened.mint_authorization(&l.profile, &request)),
-                MainnetPrecondition::DuplicateOpen,
+                CheckedPrecondition::DuplicateOpen,
                 "committed retry cannot mint twice"
             );
             assert_eq!(l.bytes(), before);
@@ -1104,7 +1104,7 @@ mod composed {
             let before = l.bytes();
             assert_eq!(
                 refusal(reopened.mint_authorization(&l.profile, &request)),
-                MainnetPrecondition::DuplicateOpen,
+                CheckedPrecondition::DuplicateOpen,
                 "restart retry cannot debit twice"
             );
             assert_eq!(l.bytes(), before);

@@ -38,7 +38,6 @@
 //! witness load compares only.
 
 use crate::error::{ApprovalFailure, WalletError};
-use crate::mainnet::verified_policy::{MainnetBody, VerifiedPolicy};
 use crate::policy::PolicyError;
 use crate::policy::pin::{self, PinScope, PinState};
 use crate::policy::state_lock::{StateLockError, WindowStoreLock, WindowStoreReadLock};
@@ -48,6 +47,7 @@ use crate::policy::v1::verified::{
     load_verified_policy_against,
 };
 use crate::profile::schema::{PolicyEngineKind, Profile};
+use crate::protected::verified_policy::{ProtectionsBody, VerifiedPolicy};
 
 /// The profile whose owner-signed protected policy holds the approval
 /// credentials.
@@ -163,7 +163,7 @@ pub fn same_policy(a: &VerifiedPolicy, b: &VerifiedPolicy) -> bool {
 pub(super) fn require_policy_scope<'a>(
     policy: &'a VerifiedPolicy,
     binding: &super::AttestationBinding<'_>,
-) -> Result<&'a MainnetBody, WalletError> {
+) -> Result<&'a ProtectionsBody, WalletError> {
     let chain = binding
         .chain_id
         .parse::<crate::profile::caip2::Caip2>()
@@ -178,7 +178,7 @@ pub(super) fn require_policy_scope<'a>(
     {
         return Err(unavailable("policy.scope"));
     }
-    let Some(body) = policy.mainnet() else {
+    let Some(body) = policy.protections() else {
         return Err(unavailable("policy.scope"));
     };
     if body.profile != binding.profile_name || body.approval_credentials.is_empty() {
@@ -341,7 +341,7 @@ impl MainnetApprovalAuthority {
         if profile.policy.engine != PolicyEngineKind::V1 {
             return Err(unavailable("policy.engine"));
         }
-        if !crate::mainnet::enablement::has_enablement_nonce(&profile)
+        if !crate::protected::enablement::has_enablement_nonce(&profile)
             .map_err(|_| unavailable("mainnet.enablement_unreadable"))?
         {
             return Err(unavailable("mainnet.not_enabled"));
@@ -385,21 +385,21 @@ impl MainnetApprovalAuthority {
             PolicyError::StateLockBusy => busy(),
             error => unavailable(error.wire_code()),
         })?;
-        crate::mainnet::enablement::verify_enablement_bindings(
+        crate::protected::enablement::verify_enablement_bindings(
             &policy,
             name,
             profile,
             &inputs.profile_dir,
-            &crate::mainnet::enablement::read_enablement_nonce,
+            &crate::protected::enablement::read_enablement_nonce,
         )
         .map_err(|error| unavailable(error.code()))?;
-        // `mainnet::enablement::verify_enablement_bindings` already refuses a
+        // `protected::enablement::verify_enablement_bindings` already refuses a
         // policy without a mainnet body, and `parse_approval_credentials`
         // refuses fewer than `MAINNET_APPROVAL_CREDENTIALS_MIN` credentials;
         // this check restates that the returned policy lists a credential and
         // fails closed.
         if policy
-            .mainnet()
+            .protections()
             .is_none_or(|body| body.approval_credentials.is_empty())
         {
             return Err(unavailable("policy.approval_credentials"));
@@ -458,7 +458,7 @@ mod tests {
 
     use super::*;
     use crate::approval::fixtures::error_code as refused;
-    use crate::approval::mainnet_fixtures::MainnetConsentFixture;
+    use crate::approval::protected_fixtures::ProtectedConsentFixture;
 
     fn delete(entry: &crate::profile::schema::KeyringEntryRef) {
         keyring_core::Entry::new(&entry.service, &entry.account)
@@ -493,14 +493,14 @@ mod tests {
     #[test]
     #[serial]
     fn load_requires_an_enabled_profile_and_a_verified_policy() {
-        let fixture = MainnetConsentFixture::new("main");
+        let fixture = ProtectedConsentFixture::new("main");
         let current = fixture.authority().load_current().unwrap();
         assert!(current.is(&fixture.current_policy()));
         assert_eq!(current.profile().chain_id, fixture.profile().chain_id);
         assert_eq!(
             current
                 .policy()
-                .mainnet()
+                .protections()
                 .unwrap()
                 .approval_credentials
                 .len(),
@@ -524,7 +524,7 @@ mod tests {
         std::fs::write(&policy_path, &signed).unwrap();
         assert!(fixture.authority().load_current_compare_only().is_ok());
 
-        delete(&crate::profile::schema::mainnet_enablement_entry_ref(
+        delete(&crate::profile::schema::protections_enablement_entry_ref(
             &fixture.profile().policy_window_state_key_id,
         ));
         assert_eq!(
@@ -533,7 +533,7 @@ mod tests {
             "no enablement"
         );
         drop(fixture);
-        let fixture = MainnetConsentFixture::new("main");
+        let fixture = ProtectedConsentFixture::new("main");
         delete(&fixture.profile().policy_owner_key_id);
         assert_eq!(
             refused(fixture.authority().load_current_compare_only()),
@@ -549,7 +549,7 @@ mod tests {
     #[test]
     #[serial]
     fn a_held_policy_lock_answers_policy_busy() {
-        let fixture = MainnetConsentFixture::new("main");
+        let fixture = ProtectedConsentFixture::new("main");
         let window = crate::profile::schema::default_policy_window_state_path_for("main");
         let key = &fixture.profile().policy_window_state_key_id;
         let writer = crate::policy::state_lock::WindowStoreLock::acquire_for(&window, key).unwrap();
@@ -582,7 +582,7 @@ mod tests {
     #[test]
     #[serial]
     fn issuing_load_advances_the_pin_and_compare_only_does_not() {
-        let mut fixture = MainnetConsentFixture::new("main");
+        let mut fixture = ProtectedConsentFixture::new("main");
         let first = fixture.policy_body(1, &[&fixture_authenticator()]);
         let other = TestAuthenticator::from_seed([0x33; 32], vec![0x44; 16]);
 

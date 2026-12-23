@@ -34,19 +34,19 @@ use std::time::Duration;
 use stellar_agent_core::approval::witness::ApprovalWitness;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{AuthError, InternalError, ValidationError, WalletError};
-use stellar_agent_core::mainnet::oracle::require_mainnet_oracle;
 use stellar_agent_core::profile::Profile;
 use stellar_agent_core::profile::caip2::Caip2;
 use stellar_agent_core::profile::name::ResolvedProfileName;
-use stellar_agent_network::cross_check::CrossCheckOutcome;
-use stellar_agent_network::cross_check::CrossCheckWitness;
-use stellar_agent_network::keyring::{EnrolledRole, enrolled_signer};
-use stellar_agent_network::mainnet::audit_readiness::audit_readiness;
-use stellar_agent_network::mainnet::resolve::{
+use stellar_agent_core::protected::oracle::require_protected_oracle;
+use stellar_agent_network::checked::audit_readiness::audit_readiness;
+use stellar_agent_network::checked::resolve::{
     InvalidationStage, TxSignRequest, invalidate_unconsumed, resolve_canonical_tx_sign,
     resolve_tx_sign,
 };
-use stellar_agent_network::mainnet::{AuthorizationId, MainnetAuthorizationError};
+use stellar_agent_network::checked::{AuthorizationId, CheckedAuthorizationError};
+use stellar_agent_network::cross_check::CrossCheckOutcome;
+use stellar_agent_network::cross_check::CrossCheckWitness;
+use stellar_agent_network::keyring::{EnrolledRole, enrolled_signer};
 use stellar_agent_network::operation_entry::preparation::RebuildInputs;
 use stellar_agent_network::operation_entry::{
     CanonicalRebuild, CanonicalRebuildRequest, begin_canonical_attempt, begin_classic_attempt,
@@ -60,12 +60,12 @@ use stellar_agent_network::submission_flow::{
 };
 use stellar_agent_network::submit::SubmissionResult;
 use stellar_agent_network::{
-    CheckedChain, CheckedWriteContext, MainnetEndpointFlags, RecorderSubmitGrant, StellarRpcClient,
+    CheckedChain, CheckedEndpointFlags, CheckedWriteContext, RecorderSubmitGrant, StellarRpcClient,
     SubmitGrant,
 };
 
 use crate::commands::approve::approval_store_dir;
-use crate::commands::policy_engine::{MainnetEvaluation, MainnetPolicy};
+use crate::commands::policy_engine::{ProtectedEvaluation, ProtectedPolicy};
 use crate::commands::submission_record::{
     RECONCILE_VERB, error_envelope, policy_denial_envelope, prepare_mainnet_recorder,
 };
@@ -145,7 +145,7 @@ pub(crate) type SelectContext<C> = fn(
     &Profile,
     &ResolvedProfileName,
     &Path,
-    MainnetEndpointFlags,
+    CheckedEndpointFlags,
 ) -> Result<CheckedWriteContext<C>, WalletError>;
 
 /// Builds the write context of the explicitly selected stored profile with
@@ -166,11 +166,11 @@ pub(crate) fn checked_context<C: CheckedChain>(
     select: SelectContext<C>,
     profile: &Profile,
     resolved: &ResolvedProfileName,
-    flags: MainnetEndpointFlags,
+    flags: CheckedEndpointFlags,
 ) -> Result<CheckedWriteContext<C>, WalletError> {
     let profiles_dir = mainnet_profiles_dir()?;
     let context = select(profile, resolved, &profiles_dir, flags)?;
-    require_mainnet_oracle(context.profile())?;
+    require_protected_oracle(context.profile())?;
     Ok(apply_test_routes(context))
 }
 
@@ -227,9 +227,9 @@ pub(crate) struct MainnetWriteRequest<'a, C: CheckedChain> {
     /// The signer the flags chose.
     pub(crate) signer: MainnetSignerChoice,
     /// The verified policy and its enablement.
-    pub(crate) policy: &'a MainnetPolicy,
+    pub(crate) policy: &'a ProtectedPolicy,
     /// The policy's verdict and the effects it sized.
-    pub(crate) evaluation: &'a MainnetEvaluation,
+    pub(crate) evaluation: &'a ProtectedEvaluation,
     /// The fee cap the summary shows.
     pub(crate) effective_cap: u32,
     /// The independent witness, when one was obtained.
@@ -546,12 +546,12 @@ where
                 // A successor also stays inside the record's execution window,
                 // which the first attempt's authority set.
                 authority_end_ms: match &authority {
-                    stellar_agent_network::mainnet::authority::MainnetAuthority::Approval(
+                    stellar_agent_network::checked::authority::ProtectedAuthority::Approval(
                         approval,
                     ) => approval.expires_at_ms(),
-                    stellar_agent_network::mainnet::authority::MainnetAuthority::Policy(policy) => {
-                        policy.governing_until_ms()
-                    }
+                    stellar_agent_network::checked::authority::ProtectedAuthority::Policy(
+                        policy,
+                    ) => policy.governing_until_ms(),
                 }
                 .min(handle.execution_expires_at_ms().unwrap_or(u64::MAX)),
             };
@@ -592,10 +592,10 @@ where
         profile,
         name,
         match &authority {
-            stellar_agent_network::mainnet::authority::MainnetAuthority::Approval(approval) => {
+            stellar_agent_network::checked::authority::ProtectedAuthority::Approval(approval) => {
                 Some(approval.witness())
             }
-            stellar_agent_network::mainnet::authority::MainnetAuthority::Policy(_) => None,
+            stellar_agent_network::checked::authority::ProtectedAuthority::Policy(_) => None,
         },
     )
     .map_err(|e| refused(context, PipelineStep::ConsentDrain, &e, verb, None))?;
@@ -632,7 +632,7 @@ where
         restriction: None,
         sac_payment_context: None,
     };
-    let resolver_refused = |e: MainnetAuthorizationError| {
+    let resolver_refused = |e: CheckedAuthorizationError| {
         refused(
             context,
             PipelineStep::Resolver,
@@ -824,12 +824,12 @@ pub(crate) mod consent_test {
     #[serial_test::serial]
     #[allow(clippy::unwrap_used, reason = "test assertions")]
     fn consent_delivery_policy_and_unenforced_bypasses_are_explicit() {
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::approval::witness::{
             ApprovalExpectation, ApprovedKind, verify_approval,
         };
         use stellar_agent_network::policy_state::approvals::ConsentEvidenceEnforcementGuard;
-        let fixture = MainnetConsentFixture::new("delivery-delegate");
+        let fixture = ProtectedConsentFixture::new("delivery-delegate");
         let entry = fixture.payment(300_000);
         let policy = fixture.current_policy();
         let (pending, _) = fixture.consent(&entry);
@@ -996,7 +996,7 @@ mod tests {
     use stellar_agent_core::error::{AuthError, NetworkError, SubmissionError};
     use stellar_agent_core::policy::DenyReason;
     use stellar_agent_network::NetworkContext;
-    use stellar_agent_network::mainnet::MainnetPrecondition;
+    use stellar_agent_network::checked::CheckedPrecondition;
     use stellar_agent_test_support::WarningCapture;
 
     /// Summary validation precedes authority selection under either decision.
@@ -1007,9 +1007,9 @@ mod tests {
         use crate::commands::policy_engine::load_mainnet_policy_engine;
         use crate::common::mainnet_write_fixture::{AGENT_SEED, Spec};
         use crate::common::signer_ceremony::signer_resolutions_on_this_thread;
-        use stellar_agent_core::mainnet::decision::{AuthorityScope, MainnetDecision};
         use stellar_agent_core::policy::{ApprovalRequest, Decision};
         use stellar_agent_core::profile::name::ProfileNameSource;
+        use stellar_agent_core::protected::decision::{AuthorityScope, ProtectedDecision};
         use stellar_xdr::*;
         for (name, approval) in [("summary-policy", false), ("summary-approval", true)] {
             let fixture = Spec::new(name).build().await;
@@ -1017,7 +1017,7 @@ mod tests {
                 NetworkContext::mainnet_write,
                 &fixture.profile(),
                 &ResolvedProfileName::from_flag(name),
-                MainnetEndpointFlags::default(),
+                CheckedEndpointFlags::default(),
             )
             .unwrap();
             let profiles = mainnet_profiles_dir().unwrap();
@@ -1053,7 +1053,7 @@ mod tests {
             let encoded = TransactionEnvelope::Tx(tx)
                 .to_xdr_base64(Limits::none())
                 .unwrap();
-            let decision = MainnetDecision::for_test(
+            let decision = ProtectedDecision::for_test(
                 if approval {
                     Decision::RequireApproval(ApprovalRequest::new("fixture".to_owned(), 300))
                 } else {
@@ -1069,13 +1069,13 @@ mod tests {
                 if approval { 300_000 } else { 600_000 },
                 AuthorityScope::Classic,
             );
-            let evaluation = MainnetEvaluation {
+            let evaluation = ProtectedEvaluation {
                 verdict: if approval {
-                    crate::commands::policy_engine::MainnetVerdict::RequireApproval {
+                    crate::commands::policy_engine::ProtectedVerdict::RequireApproval {
                         ttl_ms: 300_000,
                     }
                 } else {
-                    crate::commands::policy_engine::MainnetVerdict::Allow
+                    crate::commands::policy_engine::ProtectedVerdict::Allow
                 },
                 decision,
             };
@@ -1139,9 +1139,9 @@ mod tests {
         use crate::commands::policy_engine::load_mainnet_policy_engine;
         use crate::common::mainnet_write_fixture::{AGENT_SEED, Spec};
         use crate::common::signer_ceremony::signer_resolutions_on_this_thread;
-        use stellar_agent_core::mainnet::decision::{AuthorityScope, MainnetDecision};
         use stellar_agent_core::policy::Decision;
         use stellar_agent_core::profile::name::ProfileNameSource;
+        use stellar_agent_core::protected::decision::{AuthorityScope, ProtectedDecision};
         let name = "oracle-moved";
         let fixture = Spec::new(name).build().await;
         let profiles = mainnet_profiles_dir().unwrap();
@@ -1149,7 +1149,7 @@ mod tests {
             NetworkContext::mainnet_write,
             &fixture.profile(),
             &ResolvedProfileName::from_flag(name),
-            MainnetEndpointFlags::default(),
+            CheckedEndpointFlags::default(),
         )
         .unwrap();
         let policy = load_mainnet_policy_engine(
@@ -1174,15 +1174,15 @@ mod tests {
             NetworkContext::mainnet_write,
             &moved,
             &ResolvedProfileName::from_flag(name),
-            MainnetEndpointFlags::default(),
+            CheckedEndpointFlags::default(),
         )
         .unwrap();
         let envelope = stellar_agent_test_support::SignedTestEnvelope::builder(AGENT_SEED)
             .unsigned()
             .build();
-        let evaluation = MainnetEvaluation {
-            verdict: crate::commands::policy_engine::MainnetVerdict::Allow,
-            decision: MainnetDecision::for_test(
+        let evaluation = ProtectedEvaluation {
+            verdict: crate::commands::policy_engine::ProtectedVerdict::Allow,
+            decision: ProtectedDecision::for_test(
                 Decision::Allow,
                 None,
                 policy.verified.digest(),
@@ -1389,8 +1389,8 @@ mod tests {
     #[test]
     fn a_refused_precondition_maps_to_the_generic_code_without_a_surface_log() {
         let (capture, _guard) = WarningCapture::capture(None);
-        let err = WalletError::from(MainnetAuthorizationError::Refused(
-            MainnetPrecondition::AuditStale,
+        let err = WalletError::from(CheckedAuthorizationError::Refused(
+            CheckedPrecondition::AuditStale,
         ));
         let (code, _) = rendered(&err, RenderStage::SignatureWithheld, "");
         assert_eq!(code, "network.mainnet_authorization_refused");
@@ -1400,7 +1400,7 @@ mod tests {
     /// A policy denial maps to its criterion's code.
     #[test]
     fn a_policy_denial_maps_to_its_code() {
-        let err = WalletError::from(MainnetAuthorizationError::PolicyDenied(Box::new(
+        let err = WalletError::from(CheckedAuthorizationError::PolicyDenied(Box::new(
             DenyReason::ExplicitRuleDeny,
         )));
         let (code, _) = rendered(&err, RenderStage::SignatureWithheld, "");
@@ -1410,7 +1410,7 @@ mod tests {
     /// A build without mainnet writes maps to the write refusal.
     #[test]
     fn a_disabled_build_maps_to_the_write_refusal() {
-        let err = WalletError::from(MainnetAuthorizationError::FeatureDisabled);
+        let err = WalletError::from(CheckedAuthorizationError::FeatureDisabled);
         let (code, _) = rendered(&err, RenderStage::SignatureWithheld, "");
         assert_eq!(code, "network.mainnet_write_forbidden");
     }
@@ -1733,10 +1733,10 @@ mod tests {
         use crate::commands::policy_engine::{
             load_mainnet_policy_engine, reload_mainnet_policy_engine,
         };
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::name::ProfileNameSource;
         const CODE: &str = "policy.engine_unavailable";
-        let mut fixture = MainnetConsentFixture::on_chain("cli-checked", Caip2::Testnet);
+        let mut fixture = ProtectedConsentFixture::on_chain("cli-checked", Caip2::Testnet);
         let selected = ResolvedProfileName::from_flag(fixture.name());
         let profiles = mainnet_profiles_dir().unwrap();
         let admit = |profile: &Profile| {
@@ -1746,7 +1746,7 @@ mod tests {
                 NetworkContext::testnet_write,
                 profile,
                 &selected,
-                MainnetEndpointFlags::default(),
+                CheckedEndpointFlags::default(),
             )
         };
         let refusal = |envelope: Envelope<()>| envelope.error.unwrap().code;
@@ -1819,8 +1819,8 @@ mod tests {
         use crate::commands::{accounts::create, pay};
         use crate::common::mainnet_presence::driver;
         use crate::common::profile_access::ProfileOrigin;
-        use stellar_agent_core::approval::mainnet_fixtures::{
-            ALLOWED_DESTINATION, ENDPOINT_HOST, MainnetConsentFixture, ORACLE_HOST,
+        use stellar_agent_core::approval::protected_fixtures::{
+            ALLOWED_DESTINATION, ENDPOINT_HOST, ORACLE_HOST, ProtectedConsentFixture,
         };
         use stellar_xdr::{Limits, ReadXdr as _, TransactionEnvelope};
         const SEED: [u8; 32] = [8; 32];
@@ -1840,7 +1840,7 @@ mod tests {
             let recipient = stellar_agent_test_support::SignedTestEnvelope::builder(SEED).build();
             let name = format!("cli-testnet-write-{approval}-{timeout}-{creates}");
             let fixture =
-                MainnetConsentFixture::with_chain_profile(&name, Caip2::Testnet, |profile| {
+                ProtectedConsentFixture::with_chain_profile(&name, Caip2::Testnet, |profile| {
                     profile.mcp_signer_default.account = envelope.source().to_owned();
                     // No oracle witness is due below the threshold for a
                     // destination that names its recipient.
@@ -2043,7 +2043,7 @@ mod tests {
                 NetworkContext::testnet_write,
                 profile,
                 &resolved,
-                MainnetEndpointFlags::default(),
+                CheckedEndpointFlags::default(),
             )
             .unwrap();
             let id = "foreign-payment";

@@ -77,8 +77,8 @@ use stellar_agent_core::{
         ApprovalContext, PendingApprovalStore, RemoteApprovalAuthority,
         presence::MAINNET_APPROVAL_RP_ID, subject::SubjectKind,
     },
-    mainnet::verified_policy::VerifiedPolicy,
     profile::{Profile, loader, owner_key::OwnerKeyContext, schema::ProviderRole},
+    protected::verified_policy::VerifiedPolicy,
 };
 use stellar_agent_network::{
     StellarRpcClient,
@@ -1525,11 +1525,11 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 )?;
                 let control_policy = control_profile.current_policy()?;
                 let control_credential_enrolled_and_listed =
-                    control_policy.mainnet().is_some_and(|m| {
+                    control_policy.protections().is_some_and(|m| {
                         m.approval_credentials.iter().any(|c| {
                             c.credential_id_b64url() == control_cred.credential_id_b64url()
                         })
-                    }) && live_policy.mainnet().is_some_and(|m| {
+                    }) && live_policy.protections().is_some_and(|m| {
                         m.approval_credentials.iter().all(|c| {
                             c.credential_id_b64url() != control_cred.credential_id_b64url()
                         })
@@ -2721,7 +2721,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 true,
             )?;
             let credential_id = fresh_policy
-                .mainnet()
+                .protections()
                 .and_then(|m| m.approval_credentials.first())
                 .map(|c| c.credential_id_b64url().to_owned())
                 .ok_or_else(|| refused("stale_listener", "credential_missing"))?;
@@ -3042,7 +3042,8 @@ impl BrowserSessionDriver for LiveChromiumDriver {
             let margin = stellar_agent_network::policy_state::RECOVERY_EXPIRY_MARGIN_SECS;
             let wait = max_time.saturating_add(margin).saturating_sub(now / 1000);
             if wait
-                > stellar_agent_network::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS + margin
+                > stellar_agent_network::checked::resolve::PROTECTED_CLASSIC_DEADLINE_SECONDS
+                    + margin
             {
                 return Err(sent("deadline_invalid"));
             }

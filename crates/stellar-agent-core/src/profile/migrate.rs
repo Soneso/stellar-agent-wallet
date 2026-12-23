@@ -723,11 +723,11 @@ account = "{name}"
             (None, None),
             (
                 Some(sentinel::HTTP),
-                Some(EndpointUrlRejection::MainnetRequiresHttps),
+                Some(EndpointUrlRejection::ProtectedRequiresHttps),
             ),
             (
                 Some(sentinel::HTTPS),
-                Some(EndpointUrlRejection::MainnetCredentialInUrl),
+                Some(EndpointUrlRejection::ProtectedCredentialInUrl),
             ),
         ];
         for (rpc_url, endpoint_reason) in cases {

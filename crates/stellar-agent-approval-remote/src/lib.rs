@@ -486,7 +486,7 @@ fn admit_profile(
         }
         let origin = current
             .policy()
-            .mainnet()
+            .protections()
             .and_then(|body| body.approval_origin.clone())
             .ok_or(RemoteServeStartError::MainnetPresenceUnsupported)?;
         let identity = ListenerIdentity::capture(current.policy())?;
@@ -525,7 +525,7 @@ pub(crate) fn current_listener_matches(
         && loaded.chain() == state.chain
         && loaded.profile() == current.profile()
         && loaded.rp_id() == state.rp_id.as_ref()
-        && current.policy().mainnet().is_some_and(|body| {
+        && current.policy().protections().is_some_and(|body| {
             body.approval_origin.as_ref().is_some_and(|origin| {
                 origin.as_str() == state.expected_origin.as_ref()
                     && origin.rp_id() == state.rp_id.as_ref()
@@ -864,10 +864,10 @@ mod mainnet_presence_tests {
     #[test]
     #[serial_test::serial]
     fn admission_returns_the_checked_policy_origin_and_identity() {
-        use stellar_agent_core::approval::mainnet_fixtures::{
-            MainnetConsentFixture, SIGNED_ORIGIN, SIGNED_RP_ID,
+        use stellar_agent_core::approval::protected_fixtures::{
+            ProtectedConsentFixture, SIGNED_ORIGIN, SIGNED_RP_ID,
         };
-        let mut fixture = MainnetConsentFixture::with_profile("admission", |profile| {
+        let mut fixture = ProtectedConsentFixture::with_profile("admission", |profile| {
             profile.remote_approval = Some(
                 serde_json::from_value(serde_json::json!({
                     "enabled": true, "bind": "127.0.0.1:0", "rp_id": SIGNED_RP_ID
@@ -908,7 +908,9 @@ mod mainnet_presence_tests {
     #[serial_test::serial]
     #[cfg(feature = "test-helpers")]
     async fn standalone_presence_keeps_admitted_settings() {
-        use stellar_agent_core::approval::mainnet_fixtures::{MainnetConsentFixture, SIGNED_RP_ID};
+        use stellar_agent_core::approval::protected_fixtures::{
+            ProtectedConsentFixture, SIGNED_RP_ID,
+        };
         let files = tempfile::tempdir().unwrap();
         let leaf = test_helpers::pinned_leaf(SIGNED_RP_ID, &rcgen::PKCS_ECDSA_P256_SHA256);
         let cert_path = files.path().join("cert.pem");
@@ -920,7 +922,7 @@ mod mainnet_presence_tests {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
-        let mut fixture = MainnetConsentFixture::with_profile("snapshot", |profile| {
+        let mut fixture = ProtectedConsentFixture::with_profile("snapshot", |profile| {
             profile.remote_approval = Some(
                 serde_json::from_value(serde_json::json!({
                     "enabled": true, "bind": "127.0.0.1:32123", "rp_id": SIGNED_RP_ID,
@@ -1100,7 +1102,7 @@ mod mainnet_presence_tests {
     #[serial_test::serial]
     fn one_shot_checks_authority_and_store() {
         let fixture =
-            stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::new("scope");
+            stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::new("scope");
         let authority = RemoteApprovalAuthority::for_profile(fixture.name()).unwrap();
         let mut one = MainnetPresenceConfig {
             intent: None,
@@ -1129,8 +1131,8 @@ mod mainnet_presence_tests {
     }
 
     fn assert_origin_rp_refusal(stored_rp: &str, requested_rp: &str) {
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
-        let mut fixture = MainnetConsentFixture::with_profile("rp-refusal", |profile| {
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
+        let mut fixture = ProtectedConsentFixture::with_profile("rp-refusal", |profile| {
             profile.remote_approval = Some(
                 serde_json::from_value(serde_json::json!({
                     "enabled": true, "bind": "127.0.0.1:0", "rp_id": stored_rp
@@ -1161,7 +1163,7 @@ mod mainnet_presence_tests {
     fn admission_checks_stored_rp_against_origin() {
         assert_origin_rp_refusal(
             "foreign.example",
-            stellar_agent_core::approval::mainnet_fixtures::SIGNED_RP_ID,
+            stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID,
         );
     }
 
@@ -1169,7 +1171,7 @@ mod mainnet_presence_tests {
     #[serial_test::serial]
     fn admission_checks_requested_rp_against_origin() {
         assert_origin_rp_refusal(
-            stellar_agent_core::approval::mainnet_fixtures::SIGNED_RP_ID,
+            stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID,
             "foreign.example",
         );
     }
@@ -1250,9 +1252,10 @@ mod mainnet_presence_tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn mainnet_remote_refuses_before_bind() {
-        let fixture = stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::new(
-            "remote-refusal",
-        );
+        let fixture =
+            stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::new(
+                "remote-refusal",
+            );
         let context = DecisionContext::new(
             stellar_agent_core::approval::ApprovalContext::from_profile(
                 fixture.name(),

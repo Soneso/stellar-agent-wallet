@@ -137,7 +137,7 @@ pub fn claim_trustline_observation(
     asset: &stellar_xdr::Asset,
     entry: Option<&stellar_xdr::TrustLineEntry>,
 ) -> Result<Option<TrustlineObservation>, WalletError> {
-    match crate::mainnet::canonical::require_exact_claim_asset(asset)? {
+    match crate::checked::canonical::require_exact_claim_asset(asset)? {
         stellar_agent_core::approval::IntentAsset::Issued { code, issuer } => {
             let asset = crate::Asset::Credit { code, issuer }.to_canonical()?;
             Ok(Some(TrustlineObservation::from_entry(
@@ -234,7 +234,7 @@ impl CrossCheckWitness {
     /// in ascending order, and the optional 32-byte subject.
     #[must_use]
     pub(crate) fn fact_digest(&self) -> [u8; 32] {
-        use stellar_agent_core::mainnet::fact::{FACT_LABEL_WITNESS, FactDigest};
+        use stellar_agent_core::protected::fact::{FACT_LABEL_WITNESS, FactDigest};
         let mut digest = FactDigest::new(FACT_LABEL_WITNESS);
         digest
             .bytes(self.authority.as_bytes())

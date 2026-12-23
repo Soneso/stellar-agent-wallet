@@ -7,7 +7,9 @@
 
 use super::*;
 use crate::approval::subject::SubjectKind;
-use crate::approval::{AttestedApprover, ConsumedOutcome, mainnet_fixtures::MainnetConsentFixture};
+use crate::approval::{
+    AttestedApprover, ConsumedOutcome, protected_fixtures::ProtectedConsentFixture,
+};
 use crate::policy::ApprovalRequest;
 
 const START: u64 = 1_800_000_000_000;
@@ -90,7 +92,7 @@ fn presence_approver_and_receipt(
 }
 
 fn exact_selection(case: &str) {
-    let fixture = MainnetConsentFixture::new("recovery");
+    let fixture = ProtectedConsentFixture::new("recovery");
     let policy = fixture.current_policy();
     let path = fixture.store_path();
     let mut store = PendingApprovalStore::open(path.clone()).unwrap();
@@ -232,7 +234,7 @@ exact!(
 
 fn contextual_selection(chain: Caip2, matches_chain: bool) {
     use crate::approval::{IntentAsset, fixtures};
-    let fixture = MainnetConsentFixture::new("recovery");
+    let fixture = ProtectedConsentFixture::new("recovery");
     let policy = fixture.current_policy();
     let path = fixture.store_path();
     let mut store = PendingApprovalStore::open(path.clone()).unwrap();
@@ -285,7 +287,7 @@ fn exact_payment_recovery_checks_contextual_chain() {
 #[serial_test::serial]
 fn exact_payment_recovery_keeps_muxed_credit_payment() {
     use stellar_strkey::ed25519::{MuxedAccount, PublicKey};
-    let fixture = MainnetConsentFixture::new("recovery");
+    let fixture = ProtectedConsentFixture::new("recovery");
     let policy = fixture.current_policy();
     let path = fixture.store_path();
     let mut store = PendingApprovalStore::open(path.clone()).unwrap();
@@ -345,7 +347,7 @@ fn exact_payment_recovery_keeps_muxed_credit_payment() {
 }
 
 fn selected_identity_case(case: &str) {
-    let fixture = MainnetConsentFixture::new("recovery");
+    let fixture = ProtectedConsentFixture::new("recovery");
     let policy = fixture.current_policy();
     let path = fixture.store_path();
     let mut store = PendingApprovalStore::open(path.clone()).unwrap();
@@ -435,7 +437,7 @@ selected_identity!(selected_identity_matching, "matching");
 #[test]
 #[serial_test::serial]
 fn recovery_retains_explicit_protection_in_every_entry() {
-    let fixture = MainnetConsentFixture::new("recovery");
+    let fixture = ProtectedConsentFixture::new("recovery");
     let policy = fixture.current_policy();
     let request = ApprovalRequest::new("review".into(), 600);
     for (chain, setting, retained) in [
@@ -627,7 +629,7 @@ fn recovery_retains_explicit_protection_in_every_entry() {
 #[test]
 #[serial_test::serial]
 fn legacy_recovery_normalizes_without_guessing_or_rewriting() {
-    let fixture = MainnetConsentFixture::new("recovery");
+    let fixture = ProtectedConsentFixture::new("recovery");
     let policy = fixture.current_policy();
     let path = fixture.store_path();
     let mut store = PendingApprovalStore::open(path.clone()).unwrap();
@@ -759,7 +761,7 @@ fn legacy_recovery_normalizes_without_guessing_or_rewriting() {
 #[test]
 #[serial_test::serial]
 fn attestation_recovery_link_precedes_expiry() {
-    let fixture = MainnetConsentFixture::new("recovery");
+    let fixture = ProtectedConsentFixture::new("recovery");
     let policy = fixture.current_policy();
     let (approver, receipt) =
         presence_approver_and_receipt(fixture.presence(&fixture.payment(60_000), &policy));
@@ -771,7 +773,7 @@ fn attestation_recovery_link_precedes_expiry() {
     let bytes = std::fs::read(&path).unwrap();
     for now in [END - 1, END, END + 1] {
         assert!(matches!(
-            store.record_mainnet_attestation_at(
+            store.record_protected_attestation_at(
                 &entry.approval_nonce,
                 [9; 32],
                 approver.clone(),
@@ -798,7 +800,7 @@ fn attestation_recovery_link_precedes_expiry() {
 #[test]
 #[serial_test::serial]
 fn protected_recovery_migration_preserves_terminal_history() {
-    let fixture = MainnetConsentFixture::new("recovery");
+    let fixture = ProtectedConsentFixture::new("recovery");
     let policy = fixture.current_policy();
     let context = recovery_context(
         "recovery",
@@ -895,7 +897,7 @@ fn protected_recovery_migration_preserves_terminal_history() {
 #[serial_test::serial]
 fn contract_recovery_keeps_the_captured_interval_and_context() {
     use crate::approval::IntentAsset;
-    let fixture = MainnetConsentFixture::new("recovery");
+    let fixture = ProtectedConsentFixture::new("recovery");
     let policy = fixture.current_policy();
     let (envelope, sac) = sac_testnet_native_sample();
     let envelope = &envelope;
@@ -1119,7 +1121,7 @@ fn contextual_constructor_keeps_verified_context() {
 fn envelope() -> String {
     crate::approval::fixtures::payment_envelope(
         &stellar_strkey::ed25519::PublicKey([3; 32]).to_string(),
-        crate::approval::mainnet_fixtures::ALLOWED_DESTINATION,
+        crate::approval::protected_fixtures::ALLOWED_DESTINATION,
         "XLM",
         1_000_000,
         Some("é"),
@@ -1145,7 +1147,7 @@ fn queue(
 #[test]
 #[serial_test::serial]
 fn payment_recovery_preserves_consent_and_each_key_component() {
-    let fixture = MainnetConsentFixture::new("recovery");
+    let fixture = ProtectedConsentFixture::new("recovery");
     let policy = fixture.current_policy();
     let path = fixture.store_path();
     let mut store = PendingApprovalStore::open(path.clone()).unwrap();
@@ -1262,7 +1264,7 @@ fn payment_recovery_preserves_consent_and_each_key_component() {
 #[serial_test::serial]
 fn payment_recovery_process_exit_preserves_atomic_pair() {
     use super::super::persist_test_seam::{self, Step};
-    let fixture = MainnetConsentFixture::new("recovery");
+    let fixture = ProtectedConsentFixture::new("recovery");
     let policy = fixture.current_policy();
     let queue = |store: &mut PendingApprovalStore, chain| {
         store.recover_payment(
@@ -1352,7 +1354,7 @@ fn payment_recovery_process_exit_preserves_atomic_pair() {
 #[test]
 #[serial_test::serial]
 fn payment_recovery_terminal_writers_and_backward_clock_refuse() {
-    let fixture = MainnetConsentFixture::new("recovery");
+    let fixture = ProtectedConsentFixture::new("recovery");
     let policy = fixture.current_policy();
     for mode in [
         "expired",
@@ -1442,7 +1444,7 @@ fn payment_recovery_terminal_writers_and_backward_clock_refuse() {
 #[serial_test::serial]
 fn payment_recovery_attestation_checks_recorded_expiry() {
     use crate::approval::{attest, user_id::ApproverIdentity};
-    let fixture = MainnetConsentFixture::new("recovery");
+    let fixture = ProtectedConsentFixture::new("recovery");
     let policy = fixture.current_policy();
     let now = crate::timefmt::now_unix_ms().unwrap();
     let path = fixture.store_path();
@@ -1469,7 +1471,7 @@ fn payment_recovery_attestation_checks_recorded_expiry() {
     assert!(attest::load_and_validate_entry(&store, &entry.approval_nonce, &identity, &[]).is_ok());
     let (approver, receipt) = presence_approver_and_receipt(fixture.presence(&entry, &policy));
     assert!(matches!(
-        store.record_mainnet_attestation_at(
+        store.record_protected_attestation_at(
             &entry.approval_nonce,
             [9; 32],
             approver,
@@ -1498,7 +1500,7 @@ fn payment_recovery_attestation_checks_recorded_expiry() {
 #[test]
 #[serial_test::serial]
 fn payment_recovery_schema_refuses_ambiguous_or_missing_facts() {
-    let fixture = MainnetConsentFixture::new("recovery");
+    let fixture = ProtectedConsentFixture::new("recovery");
     let policy = fixture.current_policy();
     let path = fixture.store_path();
     let mut store = PendingApprovalStore::open(path.clone()).unwrap();
@@ -1574,7 +1576,7 @@ fn payment_recovery_schema_refuses_ambiguous_or_missing_facts() {
 #[test]
 #[serial_test::serial]
 fn payment_recovery_link_failure_refuses_only_its_payment() {
-    let fixture = MainnetConsentFixture::new("recovery");
+    let fixture = ProtectedConsentFixture::new("recovery");
     let policy = fixture.current_policy();
     let path = fixture.store_path();
     let mut store = PendingApprovalStore::open(path.clone()).unwrap();
@@ -1645,7 +1647,7 @@ fn payment_recovery_link_failure_refuses_only_its_payment() {
 #[test]
 #[serial_test::serial]
 fn payment_recovery_check_at_persists_expiry_and_keeps_terminal_state() {
-    let fixture = MainnetConsentFixture::new("recovery");
+    let fixture = ProtectedConsentFixture::new("recovery");
     let policy = fixture.current_policy();
     for case in ["expired", "rejected", "broken link"] {
         let path = fixture.home().join(format!("check-at-{case}.toml"));
@@ -1742,8 +1744,8 @@ fn queue_with(
 /// expired payload.
 #[test]
 #[serial_test::serial]
-fn payment_recovery_off_mainnet_retry_after_retention_gets_fresh_consent() {
-    let fixture = MainnetConsentFixture::new("recovery");
+fn payment_recovery_standard_testnet_retry_after_retention_gets_fresh_consent() {
+    let fixture = ProtectedConsentFixture::new("recovery");
     let policy = fixture.current_policy();
     let path = fixture.store_path();
     let mut store = PendingApprovalStore::open(path.clone()).unwrap();
@@ -1780,7 +1782,7 @@ fn payment_recovery_off_mainnet_retry_after_retention_gets_fresh_consent() {
 #[test]
 #[serial_test::serial]
 fn recovery_capacity_prunes_expired_payloads_without_evidence() {
-    let fixture = MainnetConsentFixture::new("recovery");
+    let fixture = ProtectedConsentFixture::new("recovery");
     let policy = fixture.current_policy();
     let path = fixture.store_path();
     let mut store = PendingApprovalStore::open(path.clone()).unwrap();
@@ -1810,7 +1812,7 @@ fn recovery_capacity_prunes_expired_payloads_without_evidence() {
 #[test]
 #[serial_test::serial]
 fn recovery_collection_grants_bind_the_consumed_snapshot() {
-    let fixture = MainnetConsentFixture::new("recovery-grants");
+    let fixture = ProtectedConsentFixture::new("recovery-grants");
     let policy = fixture.current_policy();
     for full in [false, true] {
         let mut store =
@@ -1884,7 +1886,7 @@ fn recovery_collection_grants_bind_the_consumed_snapshot() {
 #[test]
 #[serial_test::serial]
 fn terminal_refusals_keep_recovery_disposition() {
-    let fixture = MainnetConsentFixture::new("terminal-recovery");
+    let fixture = ProtectedConsentFixture::new("terminal-recovery");
     let policy = fixture.current_policy();
     for first_outcome in [
         Some(ConsumedOutcome::Unknown),
@@ -1959,7 +1961,7 @@ fn terminal_refusals_keep_recovery_disposition() {
 #[test]
 #[serial_test::serial]
 fn bound_recovery_does_not_transfer_collection_grants() {
-    let fixture = MainnetConsentFixture::new("bound-invalidation");
+    let fixture = ProtectedConsentFixture::new("bound-invalidation");
     let policy = fixture.current_policy();
     let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
     let entry = payment_entry(START, END, None);
@@ -1992,7 +1994,7 @@ fn bound_recovery_does_not_transfer_collection_grants() {
 #[serial_test::serial]
 fn payment_recovery_capacity_refusal_keeps_old_binding_or_fresh_consent() {
     use super::super::persist_test_seam::{self, Step};
-    let fixture = MainnetConsentFixture::new("recovery");
+    let fixture = ProtectedConsentFixture::new("recovery");
     let policy = fixture.current_policy();
     if let Ok(path) = std::env::var("PAYMENT_RECOVERY_CAPACITY_PATH") {
         let path = std::path::PathBuf::from(path);
@@ -2076,7 +2078,7 @@ fn payment_recovery_capacity_refusal_keeps_old_binding_or_fresh_consent() {
 #[test]
 #[serial_test::serial]
 fn payment_recovery_retry_interval_refuses_on_reuse() {
-    let fixture = MainnetConsentFixture::new("recovery");
+    let fixture = ProtectedConsentFixture::new("recovery");
     let policy = fixture.current_policy();
     let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
     let operation = Some(([7; 16], RETAIN));
@@ -2124,7 +2126,7 @@ fn payment_recovery_retry_interval_refuses_on_reuse() {
 #[test]
 #[serial_test::serial]
 fn payment_recovery_remove_after_reject_keeps_rejection() {
-    let fixture = MainnetConsentFixture::new("recovery");
+    let fixture = ProtectedConsentFixture::new("recovery");
     let policy = fixture.current_policy();
     let path = fixture.store_path();
     let mut store = PendingApprovalStore::open(path.clone()).unwrap();
@@ -2151,7 +2153,7 @@ fn payment_recovery_remove_after_reject_keeps_rejection() {
 #[serial_test::serial]
 fn payment_recovery_survives_unrelated_inbox_writers() {
     use super::super::{AssertionInput, RegistrationInput};
-    let fixture = MainnetConsentFixture::new("recovery");
+    let fixture = ProtectedConsentFixture::new("recovery");
     let policy = fixture.current_policy();
     let legacy_path = fixture.home().join("legacy.toml");
     std::fs::write(
@@ -2263,7 +2265,7 @@ fn payment_recovery_survives_unrelated_inbox_writers() {
 #[test]
 #[serial_test::serial]
 fn payment_binding_of_a_built_entry_keeps_one_entry_per_key() {
-    let fixture = MainnetConsentFixture::new("recovery");
+    let fixture = ProtectedConsentFixture::new("recovery");
     let policy = fixture.current_policy();
     let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
     let context = recovery_context(
@@ -2306,7 +2308,7 @@ fn payment_binding_of_a_built_entry_keeps_one_entry_per_key() {
 #[serial_test::serial]
 fn protected_testnet_sac_recovery_retains_protection_and_context() {
     use crate::approval::IntentAsset;
-    let fixture = MainnetConsentFixture::new("protected-sac-recovery");
+    let fixture = ProtectedConsentFixture::new("protected-sac-recovery");
     let policy = fixture.current_policy();
     let (envelope, sac) = sac_testnet_native_sample();
     let envelope = &envelope;
@@ -2491,7 +2493,7 @@ fn broken_recovery_links_refuse_every_consumer() {
         ConsentAudit, ConsentAuthorization, Surface, attest_and_persist, load_and_validate_entry,
         refuse_unless_still_pending,
     };
-    use crate::approval::mainnet_fixtures::ATTESTATION_KEY;
+    use crate::approval::protected_fixtures::ATTESTATION_KEY;
     use crate::approval::subject::approval_subject_classic;
     use crate::approval::user_id::ApproverIdentity;
     use crate::approval::witness::{ApprovalExpectation, ApprovedKind, verify_approval};
@@ -2500,7 +2502,7 @@ fn broken_recovery_links_refuse_every_consumer() {
 
     // Part 1: load_and_validate_entry and refuse_unless_still_pending on a valid
     // on-disk store whose recovery binding link is broken.
-    let pending_fixture = MainnetConsentFixture::new("broken-link-pending");
+    let pending_fixture = ProtectedConsentFixture::new("broken-link-pending");
     let pending_policy = pending_fixture.current_policy();
     let now = crate::timefmt::now_unix_ms().unwrap();
     let created = now - 1_000;
@@ -2580,7 +2582,7 @@ fn broken_recovery_links_refuse_every_consumer() {
 
     // Part 2: verify_approval on an attested mainnet payment whose recovery link
     // is broken while the on-disk store itself remains valid to open.
-    let verify_fixture = MainnetConsentFixture::new("broken-link-verify");
+    let verify_fixture = ProtectedConsentFixture::new("broken-link-verify");
     let verify_policy = verify_fixture.current_policy();
     let payment = verify_fixture.payment(60_000);
     let ApprovalKind::PaymentSimulated {
@@ -2736,7 +2738,7 @@ fn broken_recovery_links_refuse_every_consumer() {
 #[test]
 #[serial_test::serial]
 fn protected_testnet_store_lifecycle_insert_gc_and_sent_consumption() {
-    let fixture = MainnetConsentFixture::new("protected-testnet-lifecycle");
+    let fixture = ProtectedConsentFixture::new("protected-testnet-lifecycle");
     let policy = fixture.current_policy();
     let request = ApprovalRequest::new("review".into(), 600);
 

@@ -8,8 +8,6 @@
 use std::borrow::Cow;
 
 use stellar_agent_core::WalletError;
-use stellar_agent_core::mainnet::decision::{MainnetDecision, MainnetRefusal};
-use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
 use stellar_agent_core::policy::v1::asset_equivalence::total_budget_identity;
 use stellar_agent_core::policy::v1::criteria::balance_floor::BalanceFloorCriterion;
 use stellar_agent_core::policy::v1::{
@@ -17,12 +15,14 @@ use stellar_agent_core::policy::v1::{
 };
 use stellar_agent_core::policy::{DenyReason, ToolDescriptor, ToolValueKind};
 use stellar_agent_core::profile::schema::Profile;
+use stellar_agent_core::protected::decision::{ProtectedDecision, ProtectedRefusal};
+use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
 
 use super::WindowStoreError;
 use super::store::ChainScope;
 use super::{ledger, operations};
 use crate::account::AccountView;
-use crate::mainnet::restriction::RestrictionBinding;
+use crate::checked::restriction::RestrictionBinding;
 use crate::{CheckedChain, CheckedWriteContext};
 
 fn unread() -> WindowStoreError {
@@ -36,7 +36,7 @@ pub(super) fn native_counts(
     auth: &ledger::WireAuthorization,
     observation: Option<&operations::WindowObservation>,
 ) -> bool {
-    auth.domain.hold_owner() != crate::mainnet::HoldOwner::NoHolds
+    auth.domain.hold_owner() != crate::checked::HoldOwner::NoHolds
         && !auth
             .native_release
             .is_some_and(|row| operations::row_releases(&row, observation))
@@ -110,7 +110,7 @@ fn retained_native(
         if amounts.debit_stroops < 0 || amounts.fee_stroops < 0 {
             return Err(WindowStoreError::AccountingInvalid);
         }
-        if auth.domain == crate::mainnet::AuthorizationDomain::Soroban
+        if auth.domain == crate::checked::AuthorizationDomain::Soroban
             && amounts.debit_stroops == 0
             && !proved_non_native(wire, auth)
         {
@@ -168,7 +168,7 @@ pub struct CheckedFloor {
     balance: i64,
     observation: operations::WindowObservation,
     chain: stellar_agent_core::profile::caip2::Caip2,
-    consumer: crate::mainnet::MainnetConsumer,
+    consumer: crate::checked::CheckedConsumer,
     profile: String,
     policy_digest: [u8; 32],
     policy_sequence: i64,
@@ -229,7 +229,7 @@ impl CheckedFloor {
     )]
     pub(crate) fn for_mint<C: CheckedChain>(
         context: &CheckedWriteContext<C>,
-        policy: &stellar_agent_core::mainnet::verified_policy::VerifiedPolicy,
+        policy: &stellar_agent_core::protected::verified_policy::VerifiedPolicy,
         tool: &stellar_agent_core::policy::ToolDescriptor,
         evaluation: &stellar_agent_core::policy::Evaluation,
         signer: &crate::keyring::EnrolledSigner,
@@ -291,13 +291,13 @@ impl CheckedFloor {
         readiness: &crate::operational::OperationalReport,
         request: &ledger::MintRequest,
     ) -> Result<Option<Self>, WindowStoreError> {
-        let expected_tool = crate::mainnet::resolve::classic_consumer_tools(request.consumer)
+        let expected_tool = crate::checked::resolve::classic_consumer_tools(request.consumer)
             .map(|tools| tools.policy_tool)
-            .or(crate::mainnet::resolve::x402_consumer_tool(
+            .or(crate::checked::resolve::x402_consumer_tool(
                 request.consumer,
             ));
         if let Some(binding) = restriction
-            && (request.consumer != crate::mainnet::MainnetConsumer::McpPay
+            && (request.consumer != crate::checked::CheckedConsumer::McpPay
                 || binding.profile_name() != context.profile_name()
                 || binding.chain() != context.chain()
                 || request.chain != binding.chain()
@@ -573,18 +573,18 @@ pub(crate) fn uncovered_floor_use(
 ///
 /// # Errors
 ///
-/// [`MainnetRefusal::Denied`] with `account.unread` and the deciding rule.
+/// [`ProtectedRefusal::Denied`] with `account.unread` and the deciding rule.
 pub fn refuse_uncovered_floor(
     policy: &VerifiedPolicy,
-    decision: MainnetDecision,
+    decision: ProtectedDecision,
     account_view: Option<&dyn AccountReservesView>,
-) -> Result<MainnetDecision, MainnetRefusal> {
+) -> Result<ProtectedDecision, ProtectedRefusal> {
     let rule_index = decision.rule_index();
     match usize::try_from(rule_index)
         .ok()
         .and_then(|ordinal| super::uncovered_floor_use(&policy.engine(), ordinal, account_view))
     {
-        Some(reason) => Err(MainnetRefusal::Denied {
+        Some(reason) => Err(ProtectedRefusal::Denied {
             rule_index: Some(rule_index),
             reason,
         }),
@@ -1057,9 +1057,9 @@ mod floor_source_tests {
 
     #[test]
     fn uncovered_floor_export_and_wrapper_agree() {
-        use stellar_agent_core::mainnet::decision::AuthorityScope;
         use stellar_agent_core::policy::Decision;
         use stellar_agent_core::policy::v1::AccountObservation;
+        use stellar_agent_core::protected::decision::AuthorityScope;
         struct View(bool, bool);
         impl AccountReservesView for View {
             fn balance_stroops(
@@ -1098,7 +1098,7 @@ mod floor_source_tests {
                     crate::policy_state::uncovered_floor_use(&policy.engine(), 0, account),
                     expected.then_some(DenyReason::AccountUnread)
                 );
-                let decision = MainnetDecision::for_test(
+                let decision = ProtectedDecision::for_test(
                     Decision::Allow,
                     None,
                     [5; 32],
@@ -1116,7 +1116,7 @@ mod floor_source_tests {
                     assert!(
                         matches!(
                             result,
-                            Err(MainnetRefusal::Denied {
+                            Err(ProtectedRefusal::Denied {
                                 rule_index: Some(0),
                                 reason: DenyReason::AccountUnread
                             })
@@ -1212,11 +1212,11 @@ mod floor_source_tests {
             pair_owned: false,
             intent_digest: None,
             predecessor: None,
-            id: crate::mainnet::AuthorizationId::from_bytes([7; 32]),
+            id: crate::checked::AuthorizationId::from_bytes([7; 32]),
             profile: "floor-read".to_owned(),
             chain: stellar_agent_core::profile::caip2::Caip2::Testnet,
-            domain: crate::mainnet::AuthorizationDomain::Soroban,
-            consumer: crate::mainnet::MainnetConsumer::X402Create,
+            domain: crate::checked::AuthorizationDomain::Soroban,
+            consumer: crate::checked::CheckedConsumer::X402Create,
             content_digest: binding.content_digest(),
             binding,
             state: ledger::AuthorizationState::Expired,

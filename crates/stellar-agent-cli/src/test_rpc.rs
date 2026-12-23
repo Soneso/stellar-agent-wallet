@@ -76,7 +76,7 @@ pub(crate) mod bounds {
     pub fn build_profile(
         mut profile: stellar_agent_core::profile::Profile,
     ) -> stellar_agent_core::profile::Profile {
-        use stellar_agent_core::approval::mainnet_fixtures::policy_body_for;
+        use stellar_agent_core::approval::protected_fixtures::policy_body_for;
         use stellar_agent_core::profile::schema::PolicyEngineKind;
         use stellar_agent_test_support::webauthn::fixture_authenticator;
 

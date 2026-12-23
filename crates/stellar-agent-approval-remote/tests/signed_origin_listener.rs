@@ -27,7 +27,7 @@ use stellar_agent_approval_remote::{
 use stellar_agent_approval_ui::{DecisionContext, MainnetPresenceConfig, PageIdentity};
 use stellar_agent_core::approval::{
     ApprovalContext, PendingApproval, PendingApprovalStore, RemoteApprovalAuthority,
-    mainnet_fixtures::{MainnetConsentFixture, SIGNED_ORIGIN, SIGNED_RP_ID},
+    protected_fixtures::{ProtectedConsentFixture, SIGNED_ORIGIN, SIGNED_RP_ID},
 };
 use stellar_agent_test_support::{
     keyring_mock,
@@ -69,7 +69,7 @@ impl stellar_agent_approval_ui::decision::ConsentRecording for NoDurableRecords 
 }
 
 struct Fixture {
-    fixture: MainnetConsentFixture,
+    fixture: ProtectedConsentFixture,
     entry: PendingApproval,
     leaf: PinnedLeaf,
     files: tempfile::TempDir,
@@ -109,7 +109,7 @@ impl Fixture {
             )
             .unwrap();
         }
-        let mut fixture = MainnetConsentFixture::with_profile("signed-listener", |profile| {
+        let mut fixture = ProtectedConsentFixture::with_profile("signed-listener", |profile| {
             // Use the fixture's real actual-chain signed-policy support.
             let mut value = serde_json::to_value(&*profile).unwrap();
             value["chain_id"] = json!(chain.caip2_str());
@@ -451,7 +451,7 @@ fn one_shot(f: &Fixture) -> MainnetPresenceConfig {
 
 /// A second loadable signed profile, so name refusals cannot hide a missing file.
 fn provision_foreign(f: &Fixture) {
-    use stellar_agent_core::{approval::mainnet_fixtures, profile::schema::KeyringEntryRef};
+    use stellar_agent_core::{approval::protected_fixtures, profile::schema::KeyringEntryRef};
     let mut profile = f.fixture.profile().clone();
     profile.policy_owner_key_id = KeyringEntryRef::default_owner_key("foreign");
     profile.policy_window_state_key_id =
@@ -470,9 +470,9 @@ fn provision_foreign(f: &Fixture) {
         &f.fixture.home().join("profiles"),
     )
     .unwrap();
-    let body = mainnet_fixtures::policy_body_with_origin(
+    let body = protected_fixtures::policy_body_with_origin(
         "foreign",
-        mainnet_fixtures::ENDPOINT_HOST,
+        protected_fixtures::ENDPOINT_HOST,
         1,
         &[&fixture_authenticator()],
         Some((SIGNED_ORIGIN, &f.leaf.pin)),
@@ -485,7 +485,7 @@ fn provision_foreign(f: &Fixture) {
     };
     std::fs::write(
         f.fixture.home().join("policies/foreign.toml"),
-        mainnet_fixtures::signed_policy_text(&body, &owner),
+        protected_fixtures::signed_policy_text(&body, &owner),
     )
     .unwrap();
     stellar_agent_core::policy::v1::verified::load_verified_policy(
@@ -503,12 +503,12 @@ fn provision_foreign(f: &Fixture) {
         stellar_agent_core::policy::v1::verified::PinMode::Advance,
     )
     .unwrap();
-    let enablement = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+    let enablement = stellar_agent_core::profile::schema::protections_enablement_entry_ref(
         &profile.policy_window_state_key_id,
     );
     keyring_core::Entry::new(&enablement.service, &enablement.account)
         .unwrap()
-        .set_password(mainnet_fixtures::ENABLEMENT_NONCE)
+        .set_password(protected_fixtures::ENABLEMENT_NONCE)
         .unwrap();
     RemoteApprovalAuthority::for_profile("foreign")
         .unwrap()
@@ -861,9 +861,10 @@ async fn remote_preparation_refuses_before_provisioning() {
                     expected = "internal.unexpected_state";
                 }
                 "enablement" => {
-                    let entry = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
-                        &f.fixture.profile().policy_window_state_key_id,
-                    );
+                    let entry =
+                        stellar_agent_core::profile::schema::protections_enablement_entry_ref(
+                            &f.fixture.profile().policy_window_state_key_id,
+                        );
                     keyring_core::Entry::new(&entry.service, &entry.account)
                         .unwrap()
                         .delete_credential()
@@ -1040,9 +1041,10 @@ async fn remote_prepared_start_rechecks_profile_policy_and_leaf() {
                 "rp" => f.edit_remote(|r| r["rp_id"] = json!("foreign.example")),
                 "disabled" => f.edit_remote(|r| r["enabled"] = json!(false)),
                 "enablement" => {
-                    let entry = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
-                        &f.fixture.profile().policy_window_state_key_id,
-                    );
+                    let entry =
+                        stellar_agent_core::profile::schema::protections_enablement_entry_ref(
+                            &f.fixture.profile().policy_window_state_key_id,
+                        );
                     keyring_core::Entry::new(&entry.service, &entry.account)
                         .unwrap()
                         .delete_credential()
@@ -1584,9 +1586,9 @@ async fn signed_origin_serves_at_a_nondefault_port() {
     for origin in [SIGNED_ORIGIN, "https://approve.example.invalid"] {
         let f = Fixture::new();
         if origin != SIGNED_ORIGIN {
-            let body = stellar_agent_core::approval::mainnet_fixtures::policy_body_with_origin(
+            let body = stellar_agent_core::approval::protected_fixtures::policy_body_with_origin(
                 f.fixture.name(),
-                stellar_agent_core::approval::mainnet_fixtures::ENDPOINT_HOST,
+                stellar_agent_core::approval::protected_fixtures::ENDPOINT_HOST,
                 f.fixture.sequence() + 1,
                 &[&fixture_authenticator()],
                 Some((origin, &f.leaf.pin)),
@@ -1910,7 +1912,7 @@ async fn signed_policy_without_an_approval_origin_refuses_before_bind() {
     assert!(
         current
             .policy()
-            .mainnet()
+            .protections()
             .is_some_and(|body| body.approval_origin.is_none()),
         "the re-signed policy names no approval origin"
     );
@@ -2099,14 +2101,14 @@ async fn signed_origin_persistence_refuses_a_stale_listener() {
     let nonce = f.entry.approval_nonce.clone();
     let (csrf, assertion) = browser.assertion(&nonce, 2).await;
     let policy = f.fixture.current_policy();
-    let body = stellar_agent_core::approval::mainnet_fixtures::policy_body_with_origin(
+    let body = stellar_agent_core::approval::protected_fixtures::policy_body_with_origin(
         f.fixture.name(),
-        stellar_agent_core::approval::mainnet_fixtures::ENDPOINT_HOST,
+        stellar_agent_core::approval::protected_fixtures::ENDPOINT_HOST,
         policy.sequence() + 1,
         &[&fixture_authenticator()],
         Some((SIGNED_ORIGIN, &f.leaf.pin)),
     );
-    let text = stellar_agent_core::approval::mainnet_fixtures::signed_policy_text(
+    let text = stellar_agent_core::approval::protected_fixtures::signed_policy_text(
         &body,
         &ed25519_dalek::SigningKey::from_bytes(&[11; 32]),
     );

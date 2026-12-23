@@ -282,7 +282,7 @@ mod tests {
             }
         }
         let mut fixture = super::super::revoke::tests::Fixture::from_core_of(
-            stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::on_chain(
+            stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::on_chain(
                 "gc-durable-origin",
                 chain,
             ),
@@ -964,10 +964,10 @@ mod tests {
     #[serial_test::serial]
     async fn retained_entry_evidence_excludes_floor_collection_without_durable_record() {
         use stellar_agent_core::approval::{
-            RuleApprovalSpentStore, SpentSet, mainnet_fixtures::MainnetConsentFixture,
+            RuleApprovalSpentStore, SpentSet, protected_fixtures::ProtectedConsentFixture,
         };
         use stellar_agent_core::profile::caip2::Caip2;
-        let core = MainnetConsentFixture::on_chain("gc-entry-evidence", Caip2::Testnet);
+        let core = ProtectedConsentFixture::on_chain("gc-entry-evidence", Caip2::Testnet);
         let entry = core.payment(DEFAULT_TTL_MS);
         let (mut store, _) = core.consent(&entry);
         store
@@ -1025,12 +1025,12 @@ mod tests {
     async fn protected_testnet_floor_retains_tombstones_after_setting_change() {
         use stellar_agent_core::approval::witness::ApprovedKind;
         use stellar_agent_core::approval::{
-            RuleApprovalSpentStore, SpentSet, mainnet_fixtures::MainnetConsentFixture,
+            RuleApprovalSpentStore, SpentSet, protected_fixtures::ProtectedConsentFixture,
         };
         use stellar_agent_core::profile::caip2::Caip2;
         for disabled in [false, true] {
             let mut f = super::super::revoke::tests::Fixture::from_core_of(
-                MainnetConsentFixture::on_chain("gc-retained-testnet", Caip2::Testnet),
+                ProtectedConsentFixture::on_chain("gc-retained-testnet", Caip2::Testnet),
                 ApprovedKind::Payment,
             );
             f.consent();

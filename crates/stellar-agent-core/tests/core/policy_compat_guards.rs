@@ -26,7 +26,7 @@ use stellar_agent_core::{
                 state_store::policy_now_ms,
             },
             loader::load_signed_policy_text,
-            mainnet_minimum,
+            protected_minimum,
             value::{ActionKind, ValueClass, ValueLeg},
         },
     },
@@ -1050,7 +1050,7 @@ fn existing_v2_loads_unchanged() {
         ]
     );
     let doc = FIXTURE.parse::<DocumentMut>().unwrap();
-    mainnet_minimum::validate(&doc, &mainnet_profile(), "operator").unwrap();
+    protected_minimum::validate(&doc, &mainnet_profile(), "operator").unwrap();
 }
 
 /// `oracle_host` enters the canonical form as its own line after

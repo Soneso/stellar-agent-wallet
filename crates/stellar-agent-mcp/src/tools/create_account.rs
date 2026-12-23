@@ -23,10 +23,10 @@ use stellar_agent_core::amount::McpAmountArgument;
 use stellar_agent_core::approval::store::PendingApproval;
 use stellar_agent_core::approval::user_id::process_uid_for_attestation;
 use stellar_agent_core::envelope_decode::decode_authoritative_args;
-use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
+use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
 use stellar_agent_core::timefmt::now_unix_ms;
 use stellar_agent_network::{
-    mainnet::MainnetConsumer,
+    checked::CheckedConsumer,
     operation_entry::{EnvelopeFacts, commit_identities},
     payment::{Operation, PayPreparation, check_starting_balance, creation_payload},
     policy_state::{BusinessId, OperationKind},
@@ -506,7 +506,7 @@ impl WalletServer {
         if let Some(result) = self.write_entry_refusal("stellar_create_account", None) {
             return Ok(result);
         }
-        if let Err(result) = self.payment_admission(MainnetConsumer::McpCreateAccount) {
+        if let Err(result) = self.payment_admission(CheckedConsumer::McpCreateAccount) {
             return Ok(result);
         }
         // ── Validate the terms ────────────────────────────────────────────────
@@ -837,7 +837,7 @@ impl WalletServer {
         if let Some(result) = self.write_entry_refusal("stellar_create_account_commit", None) {
             return Ok(result);
         }
-        let guard = match self.payment_admission(MainnetConsumer::McpCreateAccount) {
+        let guard = match self.payment_admission(CheckedConsumer::McpCreateAccount) {
             Ok(guard) => guard,
             Err(result) => return Ok(result),
         };

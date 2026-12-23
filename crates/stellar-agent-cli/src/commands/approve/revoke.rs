@@ -368,14 +368,14 @@ pub(super) mod tests {
     use stellar_agent_core::approval::{
         ApprovalContext, ConsentAudit, ConsentAuthorization, PendingApproval, PendingApprovalStore,
         attest_and_persist,
-        mainnet_fixtures::{ATTESTATION_KEY, MainnetConsentFixture},
+        protected_fixtures::{ATTESTATION_KEY, ProtectedConsentFixture},
         subject::{SubjectKind, approval_subject_classic},
         witness::{ApprovalExpectation, ApprovedKind, verify_approval},
     };
-    use stellar_agent_network::clock::{TestClockGuard, set_now_ms_for_test};
-    use stellar_agent_network::mainnet::{
-        MainnetConsumer, MainnetPrecondition, digest::BindingFacts,
+    use stellar_agent_network::checked::{
+        CheckedConsumer, CheckedPrecondition, digest::BindingFacts,
     };
+    use stellar_agent_network::clock::{TestClockGuard, set_now_ms_for_test};
     use stellar_agent_network::policy_state::{
         approvals::{ConsentPayload, PendingApprovalFacts},
         ledger::{DomainBinding, MintAuthority, MintRequest},
@@ -422,7 +422,7 @@ pub(super) mod tests {
     /// A mainnet profile with one pending durable record and its inbox entry,
     /// shared with the other `approve` command tests.
     pub(in crate::commands::approve) struct Fixture {
-        pub(in crate::commands::approve) core: MainnetConsentFixture,
+        pub(in crate::commands::approve) core: ProtectedConsentFixture,
         pub(in crate::commands::approve) store: PersistedWindowStore,
         pub(in crate::commands::approve) clock: TestClockGuard,
         pub(in crate::commands::approve) entry: PendingApproval,
@@ -448,13 +448,13 @@ pub(super) mod tests {
         }
         /// A fixture whose entry and record are of `kind`.
         pub(in crate::commands::approve) fn of(kind: ApprovedKind) -> Self {
-            Self::from_core_of(MainnetConsentFixture::new("revocation"), kind)
+            Self::from_core_of(ProtectedConsentFixture::new("revocation"), kind)
         }
-        fn from_core(core: MainnetConsentFixture) -> Self {
+        fn from_core(core: ProtectedConsentFixture) -> Self {
             Self::from_core_of(core, ApprovedKind::Payment)
         }
         pub(in crate::commands::approve) fn from_core_of(
-            core: MainnetConsentFixture,
+            core: ProtectedConsentFixture,
             kind: ApprovedKind,
         ) -> Self {
             let unpublished =
@@ -546,7 +546,7 @@ pub(super) mod tests {
                     intent: stellar_agent_network::policy_state::X402Intent {
                         network: profile.chain_id.to_string(),
                         asset: asset.clone(),
-                        payer: MainnetConsentFixture::x402_payer(),
+                        payer: ProtectedConsentFixture::x402_payer(),
                         pay_to: payee.clone(),
                         amount: amount.clone(),
                         home_domain: None,
@@ -724,7 +724,7 @@ pub(super) mod tests {
                 verify_mainnet_presence,
             };
             let policy = self.core.current_policy();
-            if policy.mainnet().unwrap().approval_origin.is_none() {
+            if policy.protections().unwrap().approval_origin.is_none() {
                 return self.core.presence(&self.entry, &policy);
             }
             let identity = ListenerIdentity::capture(&policy).unwrap();
@@ -738,13 +738,13 @@ pub(super) mod tests {
                 std::time::Instant::now(),
             )
             .unwrap();
-            let assertion = MainnetConsentFixture::sign_issued(
+            let assertion = ProtectedConsentFixture::sign_issued(
                 &stellar_agent_test_support::webauthn::fixture_authenticator(),
                 &pending,
             );
             verify_mainnet_presence(
                 pending,
-                MainnetConsentFixture::input(&assertion),
+                ProtectedConsentFixture::input(&assertion),
                 stellar_agent_core::timefmt::now_unix_ms().unwrap(),
                 std::time::Instant::now(),
             )
@@ -767,7 +767,7 @@ pub(super) mod tests {
                 predecessor: None,
                 approval_operation: None,
                 chain: self.core.profile().chain_id,
-                consumer: MainnetConsumer::CliPay,
+                consumer: CheckedConsumer::CliPay,
                 binding: DomainBinding::Transaction {
                     unsigned_envelope_sha256: [1; 32],
                     tx_hash: [2; 32],
@@ -862,7 +862,7 @@ pub(super) mod tests {
     #[serial_test::serial]
     async fn revocation_cli_selects_the_profile_and_record() {
         // A profile name of its own keeps earlier audit keys out of this test.
-        let f = Fixture::from_core(MainnetConsentFixture::new("revocation-select"));
+        let f = Fixture::from_core(ProtectedConsentFixture::new("revocation-select"));
         mint_audit_key(f.core.name()).await;
         // The keyed log refuses an unkeyed writer, so lookups open none.
         let access = DurableRevocations {
@@ -992,7 +992,7 @@ pub(super) mod tests {
             // key out of the other revocation fixtures' keyring entries. Each
             // case that dispatches the CLI has its own name, because the
             // process keeps one keyed audit writer per profile name.
-            let f = Fixture::from_core(MainnetConsentFixture::new(if next_cli {
+            let f = Fixture::from_core(ProtectedConsentFixture::new(if next_cli {
                 "revocation-sweep"
             } else {
                 "revocation-release"
@@ -1462,7 +1462,7 @@ pub(super) mod tests {
                 assert!(matches!(
                     f.store.mint_authorization(f.core.profile(), &request),
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::ApprovalRevoked
+                        precondition: CheckedPrecondition::ApprovalRevoked
                     })
                 ));
                 f.clock
@@ -1477,7 +1477,7 @@ pub(super) mod tests {
                     matches!(
                         earlier,
                         Err(WindowStoreError::AuthorizationRefused {
-                            precondition: MainnetPrecondition::ApprovalRevoked
+                            precondition: CheckedPrecondition::ApprovalRevoked
                         })
                     ),
                     "{earlier:?}"
@@ -1507,7 +1507,7 @@ pub(super) mod tests {
                 matches!(
                     result,
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::ApprovalRevoked
+                        precondition: CheckedPrecondition::ApprovalRevoked
                     })
                 ),
                 "{result:?}"
@@ -1518,7 +1518,7 @@ pub(super) mod tests {
                 assert!(matches!(
                     f.store.mint_authorization(f.core.profile(), &request),
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::ApprovalRevoked
+                        precondition: CheckedPrecondition::ApprovalRevoked
                     })
                 ));
             }
@@ -1538,7 +1538,7 @@ pub(super) mod tests {
         assert!(matches!(
             f.store.mint_authorization(f.core.profile(), &f.mint()),
             Err(WindowStoreError::AuthorizationRefused {
-                precondition: MainnetPrecondition::ApprovalRevoked
+                precondition: CheckedPrecondition::ApprovalRevoked
             })
         ));
     }
@@ -1548,7 +1548,7 @@ pub(super) mod tests {
     #[serial_test::serial]
     async fn revocation_survives_restart_and_inbox_collection() {
         // A profile name of its own keeps earlier audit keys out of this test.
-        let mut f = Fixture::from_core(MainnetConsentFixture::new("revocation-collected"));
+        let mut f = Fixture::from_core(ProtectedConsentFixture::new("revocation-collected"));
         f.consent();
         mint_audit_key(f.core.name()).await;
         f.store
@@ -1617,7 +1617,7 @@ pub(super) mod tests {
         assert!(matches!(
             remint,
             Err(WindowStoreError::AuthorizationRefused {
-                precondition: MainnetPrecondition::ApprovalRevoked
+                precondition: CheckedPrecondition::ApprovalRevoked
             })
         ));
     }
@@ -1705,7 +1705,7 @@ pub(super) mod tests {
     pub(in crate::commands::approve) fn signed_fixture_of(
         kind: ApprovedKind,
     ) -> (Fixture, tempfile::TempDir) {
-        use stellar_agent_core::approval::mainnet_fixtures::SIGNED_RP_ID;
+        use stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID;
         let files = tempfile::tempdir().unwrap();
         let leaf = stellar_agent_approval_remote::signed_origin_test_leaf(SIGNED_RP_ID);
         let cert = files.path().join("cert.pem");
@@ -1720,7 +1720,7 @@ pub(super) mod tests {
         let remote = json!({
             "enabled":true,"bind":"127.0.0.1:0","rp_id":SIGNED_RP_ID,"cert_path":cert,"key_path":key
         });
-        let mut core = MainnetConsentFixture::with_profile("revocation", |profile| {
+        let mut core = ProtectedConsentFixture::with_profile("revocation", |profile| {
             profile.remote_approval = Some(serde_json::from_value(remote).unwrap());
         });
         core.sign_signed_origin_policy(
@@ -1893,7 +1893,7 @@ pub(super) mod tests {
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     fn a_closed_consumed_record_is_revoked_and_its_child_mint_refuses() {
-        use stellar_agent_network::mainnet::{MainnetConsumer, MessageDomain};
+        use stellar_agent_network::checked::{CheckedConsumer, MessageDomain};
         use stellar_agent_network::policy_state::{ConsumptionBinding, DomainBinding};
         for origin in [Surface::Cli, Surface::Serve] {
             let mut f = Fixture::new();
@@ -1904,7 +1904,7 @@ pub(super) mod tests {
                 server_key: [3; 32],
             };
             let mut message = f.mint();
-            message.consumer = MainnetConsumer::X402Authenticated;
+            message.consumer = CheckedConsumer::X402Authenticated;
             message.binding = DomainBinding::Message {
                 domain: domain.clone(),
                 content_digest: [4; 32],
@@ -1916,7 +1916,7 @@ pub(super) mod tests {
                 .store
                 .mint_authorization(f.core.profile(), &message)
                 .unwrap();
-            stellar_agent_network::mainnet::test_support::consume_minted(
+            stellar_agent_network::checked::test_support::consume_minted(
                 &f.store,
                 f.core.profile(),
                 &message,
@@ -1977,7 +1977,7 @@ pub(super) mod tests {
                 matches!(
                     result,
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::ApprovalRevoked
+                        precondition: CheckedPrecondition::ApprovalRevoked
                     })
                 ),
                 "{result:?}"
@@ -2155,7 +2155,8 @@ pub(super) mod tests {
         /// own report of it.
         async fn login_signed(&mut self, address: std::net::SocketAddr) {
             self.address = format!("https://{address}");
-            self.origin = stellar_agent_core::approval::mainnet_fixtures::SIGNED_ORIGIN.to_owned();
+            self.origin =
+                stellar_agent_core::approval::protected_fixtures::SIGNED_ORIGIN.to_owned();
             let options: Value = self
                 .request("POST", "/login/challenge")
                 .send()
@@ -2167,7 +2168,7 @@ pub(super) mod tests {
             let assertion = self.signed_assertion(
                 &options,
                 0,
-                stellar_agent_core::approval::mainnet_fixtures::SIGNED_RP_ID,
+                stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID,
             );
             let body = json!({"assertion":{"id":assertion["credential_id_b64url"],"response":{
                 "authenticator_data":assertion["authenticator_data_b64url"],"client_data_json":assertion["client_data_json_b64url"],"signature":assertion["signature_der_b64url"]}}});
@@ -2324,7 +2325,7 @@ pub(super) mod tests {
             let options: Value = response.json().await.unwrap();
             assert_eq!(
                 options["rp_id"],
-                stellar_agent_core::approval::mainnet_fixtures::SIGNED_RP_ID
+                stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID
             );
             (csrf, self.signed_assertion(&options, count, rp))
         }
@@ -2341,7 +2342,7 @@ pub(super) mod tests {
                 self.assertion(
                     nonce,
                     0,
-                    stellar_agent_core::approval::mainnet_fixtures::SIGNED_RP_ID,
+                    stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID,
                 )
                 .await
             };
@@ -2356,7 +2357,7 @@ pub(super) mod tests {
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn inbox_revocation_persists_through_the_facade() {
-        use stellar_agent_core::approval::mainnet_fixtures::SIGNED_ORIGIN;
+        use stellar_agent_core::approval::protected_fixtures::SIGNED_ORIGIN;
         // The child process runs `approve serve --remote` itself.
         let Some((stdout, _)) = crate::common::test_support::capture_within(
             "commands::approve::revoke::tests::inbox_revocation_persists_through_the_facade",
@@ -2388,7 +2389,7 @@ pub(super) mod tests {
             assert!(matches!(
                 f.store.mint_authorization(f.core.profile(), &f.mint()),
                 Err(WindowStoreError::AuthorizationRefused {
-                    precondition: MainnetPrecondition::ApprovalRevoked
+                    precondition: CheckedPrecondition::ApprovalRevoked
                 })
             ));
             listener.shutdown().await;
@@ -2455,7 +2456,7 @@ pub(super) mod tests {
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn a_busy_revocation_changes_nothing_and_retries() {
-        use stellar_agent_core::approval::mainnet_fixtures::SIGNED_RP_ID;
+        use stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID;
         let (f, _files) = signed_fixture();
         let (listener, browser) = Browser::start(&f, true).await;
         let Listener::Signed(handle) = &listener else {
@@ -2521,7 +2522,7 @@ pub(super) mod tests {
     async fn a_writer_waits_for_the_durable_revocation() {
         use std::sync::mpsc;
         use stellar_agent_approval_ui::decision::revoke_hook;
-        use stellar_agent_core::approval::mainnet_fixtures::SIGNED_RP_ID;
+        use stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID;
         use stellar_agent_core::policy::state_lock::StateLockError;
         let (f, _files) = signed_fixture();
         let (listener, browser) = Browser::start(&f, true).await;
@@ -2649,7 +2650,7 @@ pub(super) mod tests {
                             .assertion(
                                 nonce,
                                 0,
-                                stellar_agent_core::approval::mainnet_fixtures::SIGNED_RP_ID,
+                                stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID,
                             )
                             .await
                     } else {
@@ -2691,7 +2692,7 @@ pub(super) mod tests {
                     .assertion(
                         nonce,
                         0,
-                        stellar_agent_core::approval::mainnet_fixtures::SIGNED_RP_ID,
+                        stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID,
                     )
                     .await;
                 assert!(
@@ -2733,7 +2734,7 @@ pub(super) mod tests {
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn signed_revocation_keeps_origin_policy_and_counter_checks() {
-        use stellar_agent_core::approval::mainnet_fixtures::SIGNED_RP_ID;
+        use stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID;
         let (mut f, _files) = signed_fixture();
         let (listener, browser) = Browser::start(&f, true).await;
         let nonce = f.entry.approval_nonce.clone();
@@ -2883,7 +2884,7 @@ pub(super) mod tests {
         let Listener::Signed(handle) = &listener else {
             panic!("signed listener")
         };
-        use stellar_agent_core::approval::mainnet_fixtures::SIGNED_ORIGIN;
+        use stellar_agent_core::approval::protected_fixtures::SIGNED_ORIGIN;
         let nonce = &f.entry.approval_nonce;
         // The line the ceremony prints, from the listener's public origin.
         let link =

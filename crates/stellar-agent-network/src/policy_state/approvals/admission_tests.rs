@@ -12,7 +12,7 @@ use std::sync::Arc;
 use serial_test::serial;
 use stellar_agent_core::approval::{
     ConsentAudit, ConsentAuthorization, PendingApprovalStore, Surface,
-    attest::attest_and_persist_with_row, mainnet_fixtures::ATTESTATION_KEY,
+    attest::attest_and_persist_with_row, protected_fixtures::ATTESTATION_KEY,
 };
 use stellar_agent_core::audit_log::{
     AuditEntry, AuditWriter, KeyedAuditAccess, MAX_EVIDENCE_ENTRIES,

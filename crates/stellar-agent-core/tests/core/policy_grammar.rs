@@ -38,7 +38,7 @@ use stellar_agent_core::{
                 total_budget::TOTAL_BUDGET_SCOPE_SPECIFICITY,
             },
             loader::{PolicyDocument, load_signed_policy_text},
-            mainnet_minimum, validate_unsigned_policy,
+            protected_minimum, validate_unsigned_policy,
             value::{ActionKind, ValueClass, ValueEffects, ValueLeg},
         },
     },
@@ -4305,7 +4305,7 @@ fn first_rule(doc: &mut DocumentMut) -> &mut toml_edit::Table {
 
 /// The rule indexes failing `requirement` for `doc`.
 fn failing(doc: &DocumentMut, requirement: &str) -> Vec<Option<usize>> {
-    mainnet_minimum::failures(doc, &mainnet_profile(), "operator")
+    protected_minimum::failures(doc, &mainnet_profile(), "operator")
         .into_iter()
         .filter_map(|error| match error {
             PolicyError::MainnetMinimumUnmet {
@@ -4338,7 +4338,7 @@ fn mainnet_claim_and_trustline_require_rate_limits() {
             kind == "rate_limit" || (trustline && kind == "asset_allowlist")
         });
         assert!(
-            mainnet_minimum::failures(&doc, &mainnet_profile(), "operator").is_empty(),
+            protected_minimum::failures(&doc, &mainnet_profile(), "operator").is_empty(),
             "{tool}"
         );
         let criteria = first_rule(&mut doc)["criteria"].as_array_mut().unwrap();
@@ -4346,7 +4346,7 @@ fn mainnet_claim_and_trustline_require_rate_limits() {
         assert_eq!(failing(&doc, "rate_limit"), [Some(0)], "{tool}");
         assert!(
             matches!(
-                mainnet_minimum::validate(&doc, &mainnet_profile(), "operator"),
+                protected_minimum::validate(&doc, &mainnet_profile(), "operator"),
                 Err(PolicyError::MainnetMinimumUnmet {
                     requirement: "rate_limit",
                     rule: Some(0)
@@ -4361,7 +4361,7 @@ fn mainnet_claim_and_trustline_require_rate_limits() {
         first_rule(&mut doc).remove("ttl_secs");
         first_rule(&mut doc)["criteria"] = toml_edit::value(toml_edit::Array::new());
         assert!(failing(&doc, "rate_limit").is_empty(), "{tool}");
-        mainnet_minimum::validate(&doc, &mainnet_profile(), "operator").unwrap();
+        protected_minimum::validate(&doc, &mainnet_profile(), "operator").unwrap();
     }
 }
 

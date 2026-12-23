@@ -157,7 +157,7 @@ pub(crate) async fn acquire_mainnet_presence_with_mode(
     }
     if current
         .policy()
-        .mainnet()
+        .protections()
         .is_some_and(|body| body.approval_origin.is_some())
     {
         return acquire_signed_presence(config).await;
@@ -727,12 +727,12 @@ mod tests {
     )]
 
     use serial_test::serial;
-    use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+    use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
     use stellar_agent_test_support::timing::{ClockHold, drive_call};
 
     use super::*;
 
-    fn context(fixture: &MainnetConsentFixture) -> ApprovalContext {
+    fn context(fixture: &ProtectedConsentFixture) -> ApprovalContext {
         ApprovalContext::from_profile(fixture.name(), fixture.profile())
     }
 
@@ -744,7 +744,7 @@ mod tests {
         use stellar_agent_approval_remote::session::{SESSION_COOKIE_NAME, SessionState};
         use stellar_agent_core::approval::{
             PendingApprovalStore,
-            mainnet_fixtures::{SIGNED_ORIGIN, SIGNED_RP_ID},
+            protected_fixtures::{SIGNED_ORIGIN, SIGNED_RP_ID},
         };
         for action in ["consent", "cancel", "expiry", "interrupt"] {
             let files = tempfile::tempdir().unwrap();
@@ -758,7 +758,7 @@ mod tests {
                 use std::os::unix::fs::PermissionsExt as _;
                 std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
             }
-            let mut fixture = MainnetConsentFixture::with_profile("signed-shutdown", |profile| {
+            let mut fixture = ProtectedConsentFixture::with_profile("signed-shutdown", |profile| {
                 profile.remote_approval = Some(serde_json::from_value(json!({
                     "enabled":true,"bind":"127.0.0.1:0","rp_id":SIGNED_RP_ID,"cert_path":cert,"key_path":key
                 })).unwrap());
@@ -908,7 +908,7 @@ mod tests {
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
         use clap::Parser as _;
 
-        let fixture = MainnetConsentFixture::new(name);
+        let fixture = ProtectedConsentFixture::new(name);
         // The uninitialized log serves the operator-open flag, not a
         // published consent.
         let _unpublished =
@@ -966,7 +966,7 @@ mod tests {
     }
 
     async fn presence_handle(
-        fixture: &MainnetConsentFixture,
+        fixture: &ProtectedConsentFixture,
         entry: &PendingApproval,
     ) -> stellar_agent_approval_ui::MainnetPresenceHandle {
         let mut store =
@@ -1105,7 +1105,7 @@ mod tests {
     async fn open_by_operator_keeps_presence_and_expiry() {
         let (wall, _wall_clock) = wall_clock();
         let ending = async |cancel: bool| {
-            let fixture = MainnetConsentFixture::new("main");
+            let fixture = ProtectedConsentFixture::new("main");
             let entry = fixture.payment(600_000);
             let handle = presence_handle(&fixture, &entry).await;
             let listener_tasks = handle.listener_tasks().unwrap();
@@ -1149,7 +1149,7 @@ mod tests {
             );
         };
         ending(true).await;
-        let fixture = MainnetConsentFixture::new("main");
+        let fixture = ProtectedConsentFixture::new("main");
         let entry = fixture.payment(60_000);
         let handle = presence_handle(&fixture, &entry).await;
         let listener_tasks = handle.listener_tasks().unwrap();
@@ -1218,7 +1218,7 @@ mod tests {
         {
             return;
         }
-        let fixture = MainnetConsentFixture::new("main");
+        let fixture = ProtectedConsentFixture::new("main");
         let entry = fixture.payment(600_000);
         let error = acquire_mainnet_presence(
             &entry,
@@ -1329,7 +1329,7 @@ mod tests {
     #[serial]
     async fn the_ceremony_ends_at_the_entry_expiry() {
         let (wall, _wall_clock) = wall_clock();
-        let fixture = MainnetConsentFixture::new("main");
+        let fixture = ProtectedConsentFixture::new("main");
         let entry = fixture.payment(600_000);
         let mut store =
             stellar_agent_core::approval::PendingApprovalStore::open(fixture.store_path()).unwrap();
@@ -1373,7 +1373,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn the_test_driver_cannot_skip_verification() {
-        let fixture = MainnetConsentFixture::new("main");
+        let fixture = ProtectedConsentFixture::new("main");
         let entry = fixture.payment(600_000);
         let context = context(&fixture);
         let authority = fixture.authority();

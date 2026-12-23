@@ -156,7 +156,8 @@ impl TestnetFixture {
         };
         use stellar_agent_core::policy::v1::{PolicyStateStore, canonical, signature};
         use stellar_agent_core::profile::schema::{
-            PrimaryProviderRecord, ProviderRecord, default_policy_dir, mainnet_enablement_entry_ref,
+            PrimaryProviderRecord, ProviderRecord, default_policy_dir,
+            protections_enablement_entry_ref,
         };
 
         let submit_timeout_seconds = self.profile.submit_timeout_seconds;
@@ -248,7 +249,8 @@ impl TestnetFixture {
         )
         .expect("pin enabled protected testnet policy");
 
-        let nonce_coord = mainnet_enablement_entry_ref(&self.profile.policy_window_state_key_id);
+        let nonce_coord =
+            protections_enablement_entry_ref(&self.profile.policy_window_state_key_id);
         keyring_core::Entry::new(&nonce_coord.service, &nonce_coord.account)
             .expect("nonce entry")
             .set_password(nonce)
@@ -362,7 +364,7 @@ impl TestnetFixture {
             predecessor: None,
             approval_operation: None,
             chain: self.profile.chain_id,
-            consumer: stellar_agent_network::mainnet::MainnetConsumer::CliPay,
+            consumer: stellar_agent_network::checked::CheckedConsumer::CliPay,
             binding: DomainBinding::Transaction {
                 unsigned_envelope_sha256: envelope,
                 tx_hash,
@@ -378,12 +380,12 @@ impl TestnetFixture {
                 rule_index: 0,
                 evaluated_at_ms: now_ms,
                 governing_until_ms: now_ms + FIXTURE_GOVERNING_HORIZON_MS,
-                scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+                scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
             }),
             chain_deadline_ms: None,
             restriction_end_ms: None,
             authorization_ttl_ms: FIXTURE_AUTHORIZATION_TTL_MS,
-            bindings: stellar_agent_network::mainnet::digest::BindingFacts {
+            bindings: stellar_agent_network::checked::digest::BindingFacts {
                 endpoint: None,
                 signer: [2; 32],
                 policy: [3; 32],

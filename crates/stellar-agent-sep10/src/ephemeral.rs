@@ -42,14 +42,14 @@ use stellar_agent_core::error::{MAINNET_SIGNING_REFUSAL_DETAIL, NetworkError, Wa
 use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
 use stellar_agent_network::CheckedChain;
 #[cfg(any(test, feature = "test-helpers"))]
-use stellar_agent_network::mainnet::AuthorizationId;
-use stellar_agent_network::mainnet::MessageDomain;
-use stellar_agent_network::mainnet::message::{
+use stellar_agent_network::checked::AuthorizationId;
+use stellar_agent_network::checked::MessageDomain;
+use stellar_agent_network::checked::message::{
     ChallengeFacts, MessageUseReceipt, check_challenge_against_receipt,
 };
-use stellar_agent_network::mainnet::message::{MessageFacts, check_client_account};
-use stellar_agent_network::mainnet::{
-    MainnetAuthorizationError, MainnetConsumer, MainnetPrecondition,
+use stellar_agent_network::checked::message::{MessageFacts, check_client_account};
+use stellar_agent_network::checked::{
+    CheckedAuthorizationError, CheckedConsumer, CheckedPrecondition,
 };
 use stellar_xdr::{
     DecoratedSignature, Limits, SignatureHint, TransactionEnvelope, TransactionV1Envelope, WriteXdr,
@@ -445,15 +445,15 @@ async fn complete_ephemeral_auth(
 pub async fn complete_ephemeral_auth_authorized<C: CheckedChain>(
     client: &Sep10Client,
     prepared: PreparedEphemeralAuth,
-    consumer: MainnetConsumer,
+    consumer: CheckedConsumer,
     receipt: &MessageUseReceipt<C>,
 ) -> Result<Sep10Session, Sep10Error> {
     const PATH: &str = "complete_ephemeral_auth_authorized";
-    let refuse = |error: MainnetAuthorizationError| authorization_error(&error.report(PATH));
+    let refuse = |error: CheckedAuthorizationError| authorization_error(&error.report(PATH));
 
     let now_ms = stellar_agent_network::clock::now_ms().map_err(|_| {
-        refuse(MainnetAuthorizationError::Refused(
-            MainnetPrecondition::ClockUnavailable,
+        refuse(CheckedAuthorizationError::Refused(
+            CheckedPrecondition::ClockUnavailable,
         ))
     })?;
     let hash = challenge_payload_hash(
@@ -480,8 +480,8 @@ pub async fn complete_ephemeral_auth_authorized<C: CheckedChain>(
     #[cfg(any(test, feature = "test-helpers"))]
     let signature = corrupt_if_requested(signature);
     if !signature_verifies(&message.ephemeral_public_key, &hash, &signature) {
-        return Err(refuse(MainnetAuthorizationError::Refused(
-            MainnetPrecondition::SignatureInvalid,
+        return Err(refuse(CheckedAuthorizationError::Refused(
+            CheckedPrecondition::SignatureInvalid,
         )));
     }
 
@@ -784,7 +784,7 @@ mod tests {
     )]
 
     use super::{
-        MainnetConsumer, Sep10Client, complete_ephemeral_auth_authorized,
+        CheckedConsumer, Sep10Client, complete_ephemeral_auth_authorized,
         take_authorized_signings_for_test,
     };
     use ed25519_dalek::SigningKey;
@@ -1343,7 +1343,7 @@ mod tests {
     async fn testnet_completion(label: &str) -> (TestnetSorobanFixture, Sep10Client) {
         let fixture = TestnetSorobanFixture::new(
             label,
-            MainnetConsumer::X402Authenticated,
+            CheckedConsumer::X402Authenticated,
             false,
             native_testnet_sac(),
             -7,
@@ -1364,7 +1364,7 @@ mod tests {
         let session = complete_ephemeral_auth_authorized(
             &client,
             prepared,
-            MainnetConsumer::X402Authenticated,
+            CheckedConsumer::X402Authenticated,
             &receipt,
         )
         .await
@@ -1415,7 +1415,7 @@ mod tests {
             let double = Sep10Double::start(passphrase, None, gets, 0).await;
             let prepared = double.prepare(preparing).await.unwrap();
             let mut facts = prepared.message_facts();
-            let mut consumer = MainnetConsumer::X402Authenticated;
+            let mut consumer = CheckedConsumer::X402Authenticated;
             match case {
                 OtherPreparation => facts = double.prepare(&client).await.unwrap().message_facts(),
                 PreparedOnMainnet | CompletedOnMainnet => {
@@ -1425,7 +1425,7 @@ mod tests {
                         completing.network_passphrase(),
                     );
                 }
-                OtherConsumer => consumer = MainnetConsumer::X402Create,
+                OtherConsumer => consumer = CheckedConsumer::X402Create,
                 Expired | ClockError => {}
             }
             let receipt = fixture.produce_message_receipt(&facts);
@@ -1462,7 +1462,7 @@ mod tests {
         let error = complete_ephemeral_auth_authorized(
             &client,
             prepared,
-            MainnetConsumer::X402Authenticated,
+            CheckedConsumer::X402Authenticated,
             &receipt,
         )
         .await

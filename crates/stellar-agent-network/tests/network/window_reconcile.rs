@@ -3252,7 +3252,7 @@ impl Respond for IdentityResponder {
 /// debit stays and the receipt stays pending until recovery decides.
 #[tokio::test]
 #[serial]
-async fn a_mainnet_success_answer_is_not_read_by_legacy_reconciliation() {
+async fn a_protected_success_answer_is_not_read_by_legacy_reconciliation() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());

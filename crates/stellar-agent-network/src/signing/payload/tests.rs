@@ -249,8 +249,8 @@ fn the_message_payload_is_the_sep53_digest() {
 mod checked_testnet {
     use std::time::Duration;
 
-    use stellar_agent_core::approval::mainnet_fixtures::{
-        ALLOWED_DESTINATION, MainnetConsentFixture,
+    use stellar_agent_core::approval::protected_fixtures::{
+        ALLOWED_DESTINATION, ProtectedConsentFixture,
     };
     use stellar_agent_core::approval::{
         ClassicIntent, IntentAsset, IntentBase, IntentPayload, MemoFact,
@@ -258,26 +258,26 @@ mod checked_testnet {
     use stellar_agent_core::asset_id::CanonicalAsset;
     use stellar_agent_core::cross_check::{CrossCheckValue, ThresholdSet};
     use stellar_agent_core::envelope_decode::decode_authoritative_args;
-    use stellar_agent_core::mainnet::decision::{
-        EvaluationScope, MainnetDecision, MainnetEvaluationRequest, evaluate_mainnet,
+    use stellar_agent_core::protected::decision::{
+        EvaluationScope, ProtectedDecision, ProtectedEvaluationRequest, evaluate_protected,
     };
-    use stellar_agent_core::mainnet::enablement::EnablementRecord;
-    use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
+    use stellar_agent_core::protected::enablement::EnablementRecord;
+    use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
     use stellar_agent_test_support::signed_envelope::{SignedTestEnvelope, public_key_for_seed};
     use stellar_agent_test_support::webauthn::fixture_authenticator;
     use stellar_xdr::{ReadXdr as _, TransactionEnvelope};
 
     use super::*;
+    use crate::checked::authority::ProtectedAuthority;
+    use crate::checked::authorization::Transaction as TxUse;
+    use crate::checked::resolve::{TxSignRequest, resolve_canonical_tx_sign, resolve_tx_sign};
+    use crate::checked::{AuthorizationId, CheckedConsumer};
     use crate::clock::TestClockGuard;
     use crate::cross_check::{
         AccountObservation, ClassicInputs, DestinationObservation, MemoObservation,
         PayWitnessInputs, obtain_classic_witness_bound,
     };
     use crate::keyring::EnrolledSigner;
-    use crate::mainnet::authority::MainnetAuthority;
-    use crate::mainnet::authorization::Transaction as TxUse;
-    use crate::mainnet::resolve::{TxSignRequest, resolve_canonical_tx_sign, resolve_tx_sign};
-    use crate::mainnet::{AuthorizationId, MainnetConsumer};
     use crate::operation_entry::{begin_canonical_attempt, next_attempt_link};
     use crate::policy_state::{
         BusinessId, IntentSlot, OpenOutcome, OpenRequest, OperationKind, OperationLink,
@@ -300,7 +300,7 @@ mod checked_testnet {
     /// [`TESTNET_FIXED_NOW`], yielding ordinary and canonical authorizations
     /// over the exact frozen Testnet transfer envelope.
     pub(super) struct TestnetClassicFixture {
-        pub(super) f: MainnetConsentFixture,
+        pub(super) f: ProtectedConsentFixture,
         pub(super) source: SignedTestEnvelope,
         pub(super) envelope: TransactionEnvelope,
         pub(super) _primary: wiremock::MockServer,
@@ -312,14 +312,14 @@ mod checked_testnet {
         pub(super) agent: EnrolledSigner,
         pub(super) store: PersistedWindowStore,
         pub(super) witness: crate::cross_check::CrossCheckOutcome,
-        pub(super) decision: MainnetDecision,
+        pub(super) decision: ProtectedDecision,
         pub(super) intent: ClassicIntent,
         pub(super) clock: TestClockGuard,
     }
 
     impl TestnetClassicFixture {
         pub(super) async fn new(label: &str) -> Self {
-            let f = MainnetConsentFixture::with_profile(label, |p| {
+            let f = ProtectedConsentFixture::with_profile(label, |p| {
                 protect_testnet_profile(label, p);
                 p.cross_check_threshold_stroops = 0;
             });
@@ -382,11 +382,11 @@ mod checked_testnet {
             .unwrap();
             let args =
                 decode_authoritative_args(source.envelope_xdr(), "stellar_pay_commit").unwrap();
-            let decision = evaluate_mainnet(
+            let decision = evaluate_protected(
                 &policy,
                 EvaluationScope::Classic,
                 TESTNET_FIXED_NOW,
-                MainnetEvaluationRequest {
+                ProtectedEvaluationRequest {
                     chain_id: Caip2::Testnet.caip2_str(),
                     tool: &testnet_descriptor("stellar_pay"),
                     args: &args,
@@ -435,18 +435,18 @@ mod checked_testnet {
             }
         }
 
-        pub(super) fn authority(&self) -> MainnetAuthority<'_> {
-            MainnetAuthority::from_decision(&self.decision, None).unwrap()
+        pub(super) fn authority(&self) -> ProtectedAuthority<'_> {
+            ProtectedAuthority::from_decision(&self.decision, None).unwrap()
         }
 
         pub(super) fn request<'a>(
             &'a self,
-            authority: &'a MainnetAuthority<'a>,
+            authority: &'a ProtectedAuthority<'a>,
             operation: Option<OperationLink>,
         ) -> TxSignRequest<'a, Testnet> {
             TxSignRequest {
                 context: &self.context,
-                consumer: MainnetConsumer::CliPay,
+                consumer: CheckedConsumer::CliPay,
                 unsigned_envelope_xdr: self.source.envelope_xdr(),
                 client: &self.client,
                 probe_deadline: Duration::from_secs(5),
@@ -518,11 +518,11 @@ mod checked_testnet {
 
     impl TestnetSorobanFixture {
         pub(super) fn invalidate_unused(&self, id: AuthorizationId) {
-            crate::mainnet::resolve::invalidate_unconsumed(
+            crate::checked::resolve::invalidate_unconsumed(
                 &self.store,
                 &self.context,
                 id,
-                crate::mainnet::resolve::InvalidationStage::SignRefused,
+                crate::checked::resolve::InvalidationStage::SignRefused,
             )
             .unwrap();
         }
@@ -546,7 +546,7 @@ mod checked_testnet {
 #[serial_test::serial]
 async fn checked_payload_types_preserve_chain_and_ownership() {
     use crate::Testnet;
-    use crate::mainnet::authorization::{
+    use crate::checked::authorization::{
         MainnetSorobanIntentAuthorization, MainnetTxSignAuthorization,
     };
 
@@ -564,7 +564,7 @@ async fn checked_payload_types_preserve_chain_and_ownership() {
         let built: Result<MainnetSorobanAuthPayload, AuthorizedPayloadError> =
             SorobanAuthPayload::authorized(
                 preimage,
-                MainnetConsumer::X402Create,
+                CheckedConsumer::X402Create,
                 &[0; 32],
                 soroban_auth,
             );
@@ -643,7 +643,7 @@ async fn checked_payload_types_preserve_chain_and_ownership() {
     // audit lease, and retains the authorization unchanged in both builds.
     let soroban = checked_testnet::TestnetSorobanFixture::new(
         "r1-soroban-1",
-        MainnetConsumer::X402Create,
+        CheckedConsumer::X402Create,
         false,
         TESTNET_TOKEN,
         TESTNET_NONCE,
@@ -659,7 +659,7 @@ async fn checked_payload_types_preserve_chain_and_ownership() {
     let expected_domain = auth.header.domain;
     let expected_consumer = auth.header.consumer;
     let expected_signer = auth.signer_public_key();
-    auth.check_signer(&expected_signer, crate::mainnet::SignerRole::AgentSigner)
+    auth.check_signer(&expected_signer, crate::checked::SignerRole::AgentSigner)
         .unwrap();
     let expected_bindings_digest = auth.header.bindings_digest;
     let expected_store_path = auth.header.claim.store.path().to_path_buf();
@@ -675,7 +675,7 @@ async fn checked_payload_types_preserve_chain_and_ownership() {
     let digest = preimage_hash(&preimage).unwrap();
     let agent_key = soroban.agent.public_key();
     let wrapper: AuthorizedSorobanAuthPayload<Testnet> =
-        SorobanAuthPayload::authorized(&preimage, MainnetConsumer::X402Create, &agent_key, auth)
+        SorobanAuthPayload::authorized(&preimage, CheckedConsumer::X402Create, &agent_key, auth)
             .unwrap();
 
     // Construction neither clones the lease nor mutates the durable store.
@@ -714,7 +714,7 @@ async fn checked_payload_types_preserve_chain_and_ownership() {
     assert_eq!(returned.header.consumer, expected_consumer);
     assert_eq!(returned.signer_public_key(), expected_signer);
     returned
-        .check_signer(&expected_signer, crate::mainnet::SignerRole::AgentSigner)
+        .check_signer(&expected_signer, crate::checked::SignerRole::AgentSigner)
         .unwrap();
     assert_eq!(returned.header.bindings_digest, expected_bindings_digest);
     assert_eq!(
@@ -737,7 +737,7 @@ async fn checked_payload_types_preserve_chain_and_ownership() {
     // claiming or consuming the durable record.
     let soroban_drop = checked_testnet::TestnetSorobanFixture::new(
         "r1-soroban-drop",
-        MainnetConsumer::X402Create,
+        CheckedConsumer::X402Create,
         false,
         TESTNET_TOKEN,
         TESTNET_NONCE,
@@ -749,7 +749,7 @@ async fn checked_payload_types_preserve_chain_and_ownership() {
     let store_before2 = soroban_drop.store_bytes();
     let wrapper2 = SorobanAuthPayload::authorized(
         &soroban_drop.preimage(AuthCredentialsVersion::V1),
-        MainnetConsumer::X402Create,
+        CheckedConsumer::X402Create,
         &soroban_drop.agent.public_key(),
         auth2,
     )
@@ -853,7 +853,7 @@ async fn raw_payload_domains_keep_ordered_refusals() {
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn checked_testnet_signing_claims_and_checks_intervals() {
-    use crate::mainnet::refusal::AuthorizedPathError;
+    use crate::checked::refusal::AuthorizedPathError;
     use crate::signing::test_doubles::{CountingSigner, refused_preconditions};
     for expire_before_signing in [false, true] {
         {
@@ -878,7 +878,7 @@ async fn checked_testnet_signing_claims_and_checks_intervals() {
                 fixture.source.envelope_xdr(),
                 &signer,
                 TESTNET_PASSPHRASE,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &auth,
             )
             .await;
@@ -901,7 +901,7 @@ async fn checked_testnet_signing_claims_and_checks_intervals() {
                     fixture.source.envelope_xdr(),
                     &replay,
                     TESTNET_PASSPHRASE,
-                    MainnetConsumer::CliPay,
+                    CheckedConsumer::CliPay,
                     &auth,
                 )
                 .await,
@@ -916,7 +916,7 @@ async fn checked_testnet_signing_claims_and_checks_intervals() {
                 } else {
                     "checked-soroban-sign"
                 },
-                MainnetConsumer::X402Create,
+                CheckedConsumer::X402Create,
                 false,
                 checked_testnet::native_testnet_sac(),
                 TESTNET_NONCE,
@@ -1159,7 +1159,7 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
         result: Result<AuthorizedSorobanAuthPayload<C>, AuthorizedPayloadError>,
     ) -> P {
         match result {
-            Err(AuthorizedPayloadError::Refused(MainnetAuthorizationError::Refused(p))) => p,
+            Err(AuthorizedPayloadError::Refused(CheckedAuthorizationError::Refused(p))) => p,
             other => panic!("expected authorization refusal, got {other:?}"),
         }
     }
@@ -1170,28 +1170,28 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
     let combos = [
         (
             "r4-create-policy-token",
-            MainnetConsumer::X402Create,
+            CheckedConsumer::X402Create,
             false,
             TESTNET_TOKEN,
             TESTNET_NONCE,
         ),
         (
             "r4-create-approval-native",
-            MainnetConsumer::X402Create,
+            CheckedConsumer::X402Create,
             true,
             checked_testnet::native_testnet_sac(),
             41,
         ),
         (
             "r4-auth-policy-native",
-            MainnetConsumer::X402Authenticated,
+            CheckedConsumer::X402Authenticated,
             false,
             checked_testnet::native_testnet_sac(),
             TESTNET_NONCE,
         ),
         (
             "r4-auth-approval-token",
-            MainnetConsumer::X402Authenticated,
+            CheckedConsumer::X402Authenticated,
             true,
             TESTNET_TOKEN,
             41,
@@ -1272,7 +1272,7 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
     // Detailed fault matrix and paired-fault precedence on Testnet.
     let fx = checked_testnet::TestnetSorobanFixture::new(
         "r4-faults",
-        MainnetConsumer::X402Create,
+        CheckedConsumer::X402Create,
         false,
         TESTNET_TOKEN,
         TESTNET_NONCE,
@@ -1301,7 +1301,7 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
         assert_eq!(
             soroban_refusal(SorobanAuthPayload::authorized(
                 &contract_id_preimage(passphrase),
-                MainnetConsumer::X402Create,
+                CheckedConsumer::X402Create,
                 &other_key,
                 auth,
             )),
@@ -1330,7 +1330,7 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
             assert_eq!(
                 soroban_refusal(SorobanAuthPayload::authorized(
                     &pre,
-                    MainnetConsumer::X402Create,
+                    CheckedConsumer::X402Create,
                     &other_key,
                     auth,
                 )),
@@ -1361,7 +1361,7 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
         assert_eq!(
             soroban_refusal(SorobanAuthPayload::authorized(
                 &pre,
-                MainnetConsumer::X402Create,
+                CheckedConsumer::X402Create,
                 &other_key,
                 auth,
             )),
@@ -1392,7 +1392,7 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
         assert_eq!(
             soroban_refusal(SorobanAuthPayload::authorized(
                 &pre_v2,
-                MainnetConsumer::X402Create,
+                CheckedConsumer::X402Create,
                 &other_key,
                 auth,
             )),
@@ -1414,7 +1414,7 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
         );
         let ok_v1 = SorobanAuthPayload::authorized(
             &pre_v1,
-            MainnetConsumer::X402Create,
+            CheckedConsumer::X402Create,
             &agent_key,
             auth_v1,
         )
@@ -1432,7 +1432,7 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
         assert_eq!(
             soroban_refusal(SorobanAuthPayload::authorized(
                 &pre,
-                MainnetConsumer::X402Create,
+                CheckedConsumer::X402Create,
                 &other_key,
                 auth,
             )),
@@ -1458,7 +1458,7 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
         let failing = crate::clock::set_clock_error_for_test();
         match SorobanAuthPayload::authorized(
             &wrong_nonce,
-            MainnetConsumer::X402Authenticated,
+            CheckedConsumer::X402Authenticated,
             &agent_key,
             auth,
         ) {
@@ -1479,7 +1479,7 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
     assert_eq!(
         soroban_refusal(SorobanAuthPayload::authorized(
             &fx.preimage(AuthCredentialsVersion::V2),
-            MainnetConsumer::X402Authenticated,
+            CheckedConsumer::X402Authenticated,
             &agent_key,
             auth_consumer,
         )),
@@ -1493,7 +1493,7 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
     assert_eq!(
         soroban_refusal(SorobanAuthPayload::authorized(
             &fx.preimage(AuthCredentialsVersion::V2),
-            MainnetConsumer::X402Create,
+            CheckedConsumer::X402Create,
             &agent_key,
             auth_ceiling,
         )),
@@ -1509,7 +1509,7 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
     assert_eq!(
         soroban_refusal(SorobanAuthPayload::authorized(
             &fx.preimage(AuthCredentialsVersion::V2),
-            MainnetConsumer::X402Create,
+            CheckedConsumer::X402Create,
             &agent_key,
             auth_early,
         )),
@@ -1524,7 +1524,7 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
     assert_eq!(
         soroban_refusal(SorobanAuthPayload::authorized(
             &fx.preimage(AuthCredentialsVersion::V2),
-            MainnetConsumer::X402Create,
+            CheckedConsumer::X402Create,
             &agent_key,
             auth_expired,
         )),
@@ -1542,7 +1542,7 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
     assert_eq!(
         soroban_refusal(SorobanAuthPayload::authorized(
             &fx.preimage(AuthCredentialsVersion::V2),
-            MainnetConsumer::X402Create,
+            CheckedConsumer::X402Create,
             &agent_key,
             auth_wrong_binding,
         )),
@@ -1568,7 +1568,7 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
                     &agent_addr,
                     changed_fn,
                 ),
-                MainnetConsumer::X402Create,
+                CheckedConsumer::X402Create,
                 &agent_key,
                 auth,
             )),
@@ -1591,7 +1591,7 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
                     &agent_addr,
                     with_sub,
                 ),
-                MainnetConsumer::X402Create,
+                CheckedConsumer::X402Create,
                 &agent_key,
                 auth,
             )),
@@ -1618,7 +1618,7 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
                     &agent_addr,
                     changed_arg,
                 ),
-                MainnetConsumer::X402Create,
+                CheckedConsumer::X402Create,
                 &agent_key,
                 auth,
             )),
@@ -1640,7 +1640,7 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
                         &agent_addr,
                         fx.root.clone(),
                     ),
-                    MainnetConsumer::X402Create,
+                    CheckedConsumer::X402Create,
                     &agent_key,
                     auth,
                 )),
@@ -1662,7 +1662,7 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
                         &agent_addr,
                         fx.root.clone(),
                     ),
-                    MainnetConsumer::X402Create,
+                    CheckedConsumer::X402Create,
                     &agent_key,
                     auth,
                 )),
@@ -1686,12 +1686,12 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
     assert_eq!(
         check_preimage_against_authorization(
             &auth_standalone,
-            MainnetConsumer::X402Authenticated,
+            CheckedConsumer::X402Authenticated,
             &foreign_bad_addr,
             &testnet_net,
             fx.now,
         ),
-        Err(MainnetAuthorizationError::Refused(P::ChainMismatch))
+        Err(CheckedAuthorizationError::Refused(P::ChainMismatch))
     );
     let unknown_pre = build_auth_preimage(
         AuthCredentialsVersion::V2,
@@ -1704,12 +1704,12 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
     assert_eq!(
         check_preimage_against_authorization(
             &auth_standalone,
-            MainnetConsumer::X402Create,
+            CheckedConsumer::X402Create,
             &unknown_pre,
             &unknown_net,
             fx.now,
         ),
-        Err(MainnetAuthorizationError::Refused(P::ChainMismatch))
+        Err(CheckedAuthorizationError::Refused(P::ChainMismatch))
     );
     drop(auth_standalone);
     drop(fx);
@@ -1719,7 +1719,7 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
     // floor reaches its expiry refuses Expired.
     let fx_dec = checked_testnet::TestnetSorobanFixture::new(
         "r4-approval-decision-time",
-        MainnetConsumer::X402Create,
+        CheckedConsumer::X402Create,
         true,
         TESTNET_TOKEN,
         TESTNET_NONCE,
@@ -1752,7 +1752,7 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
     assert_eq!(
         soroban_refusal(SorobanAuthPayload::authorized(
             &fx_dec.preimage(AuthCredentialsVersion::V2),
-            MainnetConsumer::X402Create,
+            CheckedConsumer::X402Create,
             &fx_dec.agent.public_key(),
             auth_decision_expired,
         )),
@@ -1966,7 +1966,7 @@ async fn all_signed_payload_kinds_keep_fixed_bytes() {
     ] {
         let soroban = checked_testnet::TestnetSorobanFixture::new(
             label,
-            MainnetConsumer::X402Create,
+            CheckedConsumer::X402Create,
             false,
             TESTNET_TOKEN,
             TESTNET_NONCE,
@@ -1977,7 +1977,7 @@ async fn all_signed_payload_kinds_keep_fixed_bytes() {
         let raw_s = SorobanAuthPayload::from_preimage(&pre).unwrap();
         let auth_s = SorobanAuthPayload::authorized(
             &pre,
-            MainnetConsumer::X402Create,
+            CheckedConsumer::X402Create,
             &agent_key,
             soroban.resolve_intent().await,
         )
@@ -2525,7 +2525,7 @@ async fn checked_payload_construction_has_no_signing_effects() {
     ] {
         let soroban = checked_testnet::TestnetSorobanFixture::new(
             label,
-            MainnetConsumer::X402Create,
+            CheckedConsumer::X402Create,
             true,
             TESTNET_TOKEN,
             TESTNET_NONCE,
@@ -2559,7 +2559,7 @@ async fn checked_payload_construction_has_no_signing_effects() {
 
         let wrapper = SorobanAuthPayload::authorized(
             &soroban.preimage(version),
-            MainnetConsumer::X402Create,
+            CheckedConsumer::X402Create,
             &agent_key,
             auth,
         )
@@ -2622,7 +2622,7 @@ async fn checked_payload_construction_has_no_signing_effects() {
     // or opening any keyring entry.
     let soroban_refused = checked_testnet::TestnetSorobanFixture::new(
         "r6-soroban-refused",
-        MainnetConsumer::X402Create,
+        CheckedConsumer::X402Create,
         true,
         TESTNET_TOKEN,
         TESTNET_NONCE,
@@ -2645,7 +2645,7 @@ async fn checked_payload_construction_has_no_signing_effects() {
     assert!(
         SorobanAuthPayload::authorized(
             &bad_preimage,
-            MainnetConsumer::X402Create,
+            CheckedConsumer::X402Create,
             &agent_key,
             auth_refused,
         )
@@ -2697,7 +2697,7 @@ async fn checked_payload_construction_has_no_signing_effects() {
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn payload_migration_preserves_predecessor_authority() {
-    use crate::mainnet::resolve::{
+    use crate::checked::resolve::{
         MessageSignRequest, SorobanIntent, SorobanIntentRequest, consume_message_sign,
         consume_soroban_intent, resolve_message_sign, resolve_soroban_intent, resolve_tx_sign,
     };
@@ -2713,7 +2713,7 @@ async fn payload_migration_preserves_predecessor_authority() {
     assert!(
         matches!(
             res,
-            Err(MainnetAuthorizationError::Refused(
+            Err(CheckedAuthorizationError::Refused(
                 P::DeadlineElapsed | P::Expired
             ))
         ),
@@ -2725,7 +2725,7 @@ async fn payload_migration_preserves_predecessor_authority() {
     // 2. Soroban X402Create refuses foreign-network intent before mint.
     let create_fx = checked_testnet::TestnetSorobanFixture::new(
         "r7-create",
-        MainnetConsumer::X402Create,
+        CheckedConsumer::X402Create,
         true,
         TESTNET_TOKEN,
         TESTNET_NONCE,
@@ -2733,7 +2733,7 @@ async fn payload_migration_preserves_predecessor_authority() {
     .await;
     let create_before = create_fx.store_bytes();
     let foreign_intent = SorobanIntent {
-        consumer: MainnetConsumer::X402Create,
+        consumer: CheckedConsumer::X402Create,
         root_invocation: &create_fx.root,
         network_id: network_id(MAINNET_PASSPHRASE),
     };
@@ -2759,7 +2759,7 @@ async fn payload_migration_preserves_predecessor_authority() {
     .unwrap_err();
     assert_eq!(
         err,
-        MainnetAuthorizationError::Refused(P::IntentNetworkMismatch)
+        CheckedAuthorizationError::Refused(P::IntentNetworkMismatch)
     );
     assert_eq!(create_fx.store_bytes(), create_before);
     drop(create_fx);
@@ -2769,7 +2769,7 @@ async fn payload_migration_preserves_predecessor_authority() {
     // either store.
     let auth_fx = checked_testnet::TestnetSorobanFixture::new(
         "r7-authenticated",
-        MainnetConsumer::X402Authenticated,
+        CheckedConsumer::X402Authenticated,
         true,
         TESTNET_TOKEN,
         TESTNET_NONCE,
@@ -2799,7 +2799,7 @@ async fn payload_migration_preserves_predecessor_authority() {
     .unwrap_err();
     assert_eq!(
         missing_receipt,
-        MainnetAuthorizationError::Refused(P::IntentRecordMismatch)
+        CheckedAuthorizationError::Refused(P::IntentRecordMismatch)
     );
     assert_eq!(auth_fx.store_bytes(), before_missing);
 
@@ -2809,7 +2809,7 @@ async fn payload_migration_preserves_predecessor_authority() {
     let s1_after_mint = auth_fx.store_bytes();
     let wrapper = SorobanAuthPayload::authorized(
         &auth_fx.preimage(AuthCredentialsVersion::V2),
-        MainnetConsumer::X402Authenticated,
+        CheckedConsumer::X402Authenticated,
         &auth_fx.agent.public_key(),
         intent_auth,
     )
@@ -2822,7 +2822,7 @@ async fn payload_migration_preserves_predecessor_authority() {
     assert!(!foreign_store_path.exists());
     let err = consume_soroban_intent(&auth_fx.context, signed, &valid_intent, &foreign_store)
         .unwrap_err();
-    assert_eq!(err, MainnetAuthorizationError::Refused(P::StoreMismatch));
+    assert_eq!(err, CheckedAuthorizationError::Refused(P::StoreMismatch));
     assert_eq!(auth_fx.store_bytes(), s1_after_mint);
     assert!(!foreign_store_path.exists());
 
@@ -2830,7 +2830,7 @@ async fn payload_migration_preserves_predecessor_authority() {
     // profile refuses with StoreMismatch without mutating either store.
     let msg_fx = checked_testnet::TestnetSorobanFixture::new(
         "r7-message-store",
-        MainnetConsumer::X402Authenticated,
+        CheckedConsumer::X402Authenticated,
         false,
         TESTNET_TOKEN,
         TESTNET_NONCE,
@@ -2842,7 +2842,7 @@ async fn payload_migration_preserves_predecessor_authority() {
     let msg_auth = resolve_message_sign(MessageSignRequest {
         approval_operation: None,
         context: &msg_fx.context,
-        consumer: MainnetConsumer::X402Authenticated,
+        consumer: CheckedConsumer::X402Authenticated,
         intent: &msg_intent,
         message: &msg_facts,
         policy: &msg_fx.policy,
@@ -2858,7 +2858,7 @@ async fn payload_migration_preserves_predecessor_authority() {
     let msg_err = consume_message_sign(&msg_fx.context, msg_auth, &msg_s2).unwrap_err();
     assert_eq!(
         msg_err,
-        MainnetAuthorizationError::Refused(P::StoreMismatch)
+        CheckedAuthorizationError::Refused(P::StoreMismatch)
     );
     assert_eq!(msg_fx.store_bytes(), msg_s1_before);
     assert!(!msg_s2_path.exists());
@@ -2875,11 +2875,11 @@ mod authorized {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::clock::{set_clock_error_for_test, set_now_ms_for_test};
-    use crate::mainnet::authorization::{
+    use crate::checked::authorization::{
         MainnetSorobanIntentAuthorization, MainnetTxSignAuthorization,
     };
-    use crate::mainnet::fixtures::{self, SIGNER_SEED, TTL_MS};
+    use crate::checked::fixtures::{self, SIGNER_SEED, TTL_MS};
+    use crate::clock::{set_clock_error_for_test, set_now_ms_for_test};
     use crate::policy_state::DomainBinding;
     use crate::signing::test_doubles::CountingSigner;
     use crate::submission_record::AuditWriterHandle;
@@ -2948,7 +2948,7 @@ mod authorized {
         fn transaction(
             &self,
             edit: impl FnOnce(
-                &mut crate::mainnet::authorization::Header<crate::Mainnet>,
+                &mut crate::checked::authorization::Header<crate::Mainnet>,
                 &mut DomainBinding,
             ),
         ) -> MainnetTxSignAuthorization {
@@ -3012,7 +3012,7 @@ mod authorized {
 
     fn soroban_refusal(result: Result<MainnetSorobanAuthPayload, AuthorizedPayloadError>) -> P {
         match result {
-            Err(AuthorizedPayloadError::Refused(MainnetAuthorizationError::Refused(p))) => p,
+            Err(AuthorizedPayloadError::Refused(CheckedAuthorizationError::Refused(p))) => p,
             other => panic!("expected a refusal, got {other:?}"),
         }
     }
@@ -3100,7 +3100,7 @@ mod authorized {
             let preimage = approved(version);
             let payload = SorobanAuthPayload::authorized(
                 &preimage,
-                MainnetConsumer::X402Create,
+                CheckedConsumer::X402Create,
                 &agent(),
                 authorization,
             )
@@ -3150,7 +3150,7 @@ mod authorized {
                         EXPIRATION_LEDGER,
                         "transfer_from"
                     ),
-                    MainnetConsumer::X402Create,
+                    CheckedConsumer::X402Create,
                 ),
                 P::IntentDigest
             );
@@ -3163,7 +3163,7 @@ mod authorized {
                         EXPIRATION_LEDGER,
                         "transfer"
                     ),
-                    MainnetConsumer::X402Create,
+                    CheckedConsumer::X402Create,
                 ),
                 P::EntryNonce
             );
@@ -3176,18 +3176,18 @@ mod authorized {
                         EXPIRATION_LEDGER + 1,
                         "transfer"
                     ),
-                    MainnetConsumer::X402Create,
+                    CheckedConsumer::X402Create,
                 ),
                 P::EntryExpiration
             );
             assert_eq!(
-                refuse(approved(version), MainnetConsumer::X402Authenticated),
+                refuse(approved(version), CheckedConsumer::X402Authenticated),
                 P::ConsumerMismatch
             );
             assert_eq!(
                 refuse(
                     soroban_preimage(version, TESTNET_PASSPHRASE, &agent_account),
-                    MainnetConsumer::X402Create,
+                    CheckedConsumer::X402Create,
                 ),
                 P::ChainNotMainnet
             );
@@ -3195,7 +3195,7 @@ mod authorized {
         assert_eq!(
             refuse(
                 contract_id_preimage(MAINNET_PASSPHRASE),
-                MainnetConsumer::X402Create
+                CheckedConsumer::X402Create
             ),
             P::BindingMismatch
         );
@@ -3224,7 +3224,7 @@ mod authorized {
                         EXPIRATION_LEDGER,
                         "transfer",
                     ),
-                    MainnetConsumer::X402Create,
+                    CheckedConsumer::X402Create,
                     &expected_signer,
                     case.soroban(),
                 )),
@@ -3248,7 +3248,7 @@ mod authorized {
             assert_eq!(
                 soroban_refusal(SorobanAuthPayload::authorized(
                     &approved(version),
-                    MainnetConsumer::X402Create,
+                    CheckedConsumer::X402Create,
                     &fixtures::public_key(OTHER_SEED),
                     case.soroban(),
                 )),
@@ -3264,7 +3264,7 @@ mod authorized {
     #[test]
     #[serial(mainnet_clock)]
     #[serial]
-    fn the_constructor_reads_the_mainnet_clock() {
+    fn the_constructor_reads_the_authorization_clock() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -3272,7 +3272,7 @@ mod authorized {
         let build = || {
             SorobanAuthPayload::authorized(
                 &approved(AuthCredentialsVersion::V1),
-                MainnetConsumer::X402Create,
+                CheckedConsumer::X402Create,
                 &agent(),
                 case.soroban(),
             )
@@ -3308,14 +3308,14 @@ mod authorized {
         let case = Case::new();
         let payload = SorobanAuthPayload::authorized(
             &approved(AuthCredentialsVersion::V1),
-            MainnetConsumer::X402Create,
+            CheckedConsumer::X402Create,
             &agent(),
             case.minted_soroban(),
         )
         .unwrap();
         let signer = CountingSigner::new(OTHER_SEED);
         match payload.sign(&signer).await {
-            Err(AuthorizedPayloadError::Refused(MainnetAuthorizationError::Refused(
+            Err(AuthorizedPayloadError::Refused(CheckedAuthorizationError::Refused(
                 P::SignerKeyMismatch,
             ))) => {}
             other => panic!("expected the signer key refusal, got {other:?}"),
@@ -3327,7 +3327,7 @@ mod authorized {
         let id = auth.id();
         let payload = SorobanAuthPayload::authorized(
             &approved(AuthCredentialsVersion::V1),
-            MainnetConsumer::X402Create,
+            CheckedConsumer::X402Create,
             &agent(),
             auth,
         )
@@ -3335,7 +3335,7 @@ mod authorized {
         assert!(matches!(
             payload.sign(&signer).await,
             Err(AuthorizedPayloadError::Refused(
-                MainnetAuthorizationError::Refused(P::SignerKeyMismatch)
+                CheckedAuthorizationError::Refused(P::SignerKeyMismatch)
             ))
         ));
         f.assert_claimed_holds(id, 70);
@@ -3415,7 +3415,7 @@ mod authorized {
                 fixtures::unsigned_envelope().envelope_xdr(),
                 &signer,
                 MAINNET_PASSPHRASE,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &auth,
             )
             .await;
@@ -3451,7 +3451,7 @@ mod authorized {
             let case = Case::new();
             let payload = SorobanAuthPayload::authorized(
                 &approved(version),
-                MainnetConsumer::X402Create,
+                CheckedConsumer::X402Create,
                 &agent(),
                 case.minted_soroban(),
             )
@@ -3485,7 +3485,7 @@ mod authorized {
             let preimage = approved(version);
             let payload = SorobanAuthPayload::authorized(
                 &preimage,
-                MainnetConsumer::X402Create,
+                CheckedConsumer::X402Create,
                 &agent(),
                 case.minted_soroban(),
             )
@@ -3510,7 +3510,7 @@ mod authorized {
     #[tokio::test]
     #[serial(mainnet_clock)]
     #[serial]
-    async fn the_signing_call_rechecks_freshness_on_the_mainnet_clock() {
+    async fn the_signing_call_rechecks_freshness_on_the_authorization_clock() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -3518,7 +3518,7 @@ mod authorized {
         let case = Case::new();
         let payload = SorobanAuthPayload::authorized(
             &approved(AuthCredentialsVersion::V1),
-            MainnetConsumer::X402Create,
+            CheckedConsumer::X402Create,
             &agent(),
             case.soroban(),
         )
@@ -3528,7 +3528,7 @@ mod authorized {
         assert!(matches!(
             payload.sign(&signer).await,
             Err(AuthorizedPayloadError::Refused(
-                MainnetAuthorizationError::Refused(P::Expired)
+                CheckedAuthorizationError::Refused(P::Expired)
             ))
         ));
         assert_eq!(signer.public_key_calls(), 0);
@@ -3547,23 +3547,23 @@ mod authorized {
         let id = auth.id();
         let payload = SorobanAuthPayload::authorized(
             &approved(AuthCredentialsVersion::V1),
-            MainnetConsumer::X402Create,
+            CheckedConsumer::X402Create,
             &agent(),
             auth,
         )
         .unwrap();
-        crate::mainnet::resolve::invalidate_unconsumed(
+        crate::checked::resolve::invalidate_unconsumed(
             &f.window,
             &f.context(),
             id,
-            crate::mainnet::resolve::InvalidationStage::SignRefused,
+            crate::checked::resolve::InvalidationStage::SignRefused,
         )
         .unwrap();
         let signer = CountingSigner::new(SIGNER_SEED);
         assert!(matches!(
             payload.sign(&signer).await,
             Err(AuthorizedPayloadError::Refused(
-                MainnetAuthorizationError::Refused(P::NotOpen)
+                CheckedAuthorizationError::Refused(P::NotOpen)
             ))
         ));
         assert_eq!(signer.key_accesses(), 0);
@@ -3581,7 +3581,7 @@ mod authorized {
         let id = auth.id();
         let payload = SorobanAuthPayload::authorized(
             &approved(AuthCredentialsVersion::V1),
-            MainnetConsumer::X402Create,
+            CheckedConsumer::X402Create,
             &agent(),
             auth,
         )
@@ -3591,7 +3591,7 @@ mod authorized {
         assert!(matches!(
             payload.sign(&signer).await,
             Err(AuthorizedPayloadError::Refused(
-                MainnetAuthorizationError::Refused(P::StoreUnavailable)
+                CheckedAuthorizationError::Refused(P::StoreUnavailable)
             ))
         ));
         drop(armed);
@@ -3612,7 +3612,7 @@ mod authorized {
         let signer = CountingSigner::advancing_clock_to(SIGNER_SEED, auth.expires_at_ms());
         let payload = SorobanAuthPayload::authorized(
             &approved(AuthCredentialsVersion::V1),
-            MainnetConsumer::X402Create,
+            CheckedConsumer::X402Create,
             &agent(),
             auth,
         )
@@ -3620,7 +3620,7 @@ mod authorized {
         assert!(matches!(
             payload.sign(&signer).await,
             Err(AuthorizedPayloadError::Refused(
-                MainnetAuthorizationError::Refused(P::Expired)
+                CheckedAuthorizationError::Refused(P::Expired)
             ))
         ));
         assert_eq!(signer.sign_calls(), 1);
@@ -3640,14 +3640,14 @@ mod authorized {
         let case = Case::new();
         let payload = SorobanAuthPayload::authorized(
             &approved(AuthCredentialsVersion::V1),
-            MainnetConsumer::X402Create,
+            CheckedConsumer::X402Create,
             &agent(),
             case.minted_soroban(),
         )
         .unwrap();
         let signer = CountingSigner::corrupting(SIGNER_SEED);
         match payload.sign(&signer).await {
-            Err(AuthorizedPayloadError::Refused(MainnetAuthorizationError::Refused(
+            Err(AuthorizedPayloadError::Refused(CheckedAuthorizationError::Refused(
                 P::SignatureInvalid,
             ))) => {}
             other => panic!("expected the signature refusal, got {other:?}"),
@@ -3721,7 +3721,7 @@ mod authorized {
         assert_eq!(
             soroban_refusal(SorobanAuthPayload::authorized(
                 &foreign_v1,
-                MainnetConsumer::X402Create,
+                CheckedConsumer::X402Create,
                 &agent_key,
                 auth_foreign_v1,
             )),
@@ -3731,7 +3731,7 @@ mod authorized {
         assert_eq!(
             soroban_refusal(SorobanAuthPayload::authorized(
                 &foreign_v2,
-                MainnetConsumer::X402Create,
+                CheckedConsumer::X402Create,
                 &agent_key,
                 auth_foreign_v2,
             )),
@@ -3741,7 +3741,7 @@ mod authorized {
         assert_eq!(
             soroban_refusal(SorobanAuthPayload::authorized(
                 &foreign_v2_bad_addr,
-                MainnetConsumer::X402Create,
+                CheckedConsumer::X402Create,
                 &other_key,
                 auth_foreign_v2_all_bad,
             )),
@@ -3751,7 +3751,7 @@ mod authorized {
         assert_eq!(
             soroban_refusal(SorobanAuthPayload::authorized(
                 &unknown_v2,
-                MainnetConsumer::X402Create,
+                CheckedConsumer::X402Create,
                 &agent_key,
                 auth_unknown_v2,
             )),
@@ -3761,7 +3761,7 @@ mod authorized {
         assert_eq!(
             soroban_refusal(SorobanAuthPayload::authorized(
                 &valid_v1,
-                MainnetConsumer::X402Create,
+                CheckedConsumer::X402Create,
                 &agent_key,
                 auth_corrupt_v1,
             )),
@@ -3771,7 +3771,7 @@ mod authorized {
         assert_eq!(
             soroban_refusal(SorobanAuthPayload::authorized(
                 &valid_v2,
-                MainnetConsumer::X402Create,
+                CheckedConsumer::X402Create,
                 &agent_key,
                 auth_corrupt_v2,
             )),
@@ -3781,7 +3781,7 @@ mod authorized {
         assert_eq!(
             soroban_refusal(SorobanAuthPayload::authorized(
                 &valid_v2_bad_addr,
-                MainnetConsumer::X402Create,
+                CheckedConsumer::X402Create,
                 &other_key,
                 auth_corrupt_v2_all_bad,
             )),
@@ -3791,7 +3791,7 @@ mod authorized {
         assert_eq!(
             soroban_refusal(SorobanAuthPayload::authorized(
                 &valid_v2_bad_addr,
-                MainnetConsumer::X402Create,
+                CheckedConsumer::X402Create,
                 &other_key,
                 auth_bad_addr,
             )),
@@ -3801,7 +3801,7 @@ mod authorized {
         assert_eq!(
             soroban_refusal(SorobanAuthPayload::authorized(
                 &valid_v2,
-                MainnetConsumer::X402Create,
+                CheckedConsumer::X402Create,
                 &other_key,
                 auth_bad_key,
             )),
@@ -3810,7 +3810,7 @@ mod authorized {
         );
         match SorobanAuthPayload::authorized(
             &valid_v2,
-            MainnetConsumer::X402Create,
+            CheckedConsumer::X402Create,
             &agent_key,
             auth_clock_only,
         ) {
@@ -3873,7 +3873,7 @@ mod authorized {
             let expected_auth_debug = format!("{auth:?}");
             let payload: MainnetSorobanAuthPayload = SorobanAuthPayload::authorized(
                 &approved(version),
-                MainnetConsumer::X402Create,
+                CheckedConsumer::X402Create,
                 &agent_key,
                 auth,
             )

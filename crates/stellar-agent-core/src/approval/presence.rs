@@ -172,9 +172,9 @@ use super::store::{ApprovalKind, PendingApproval};
 use super::witness::ApprovedKind;
 use crate::audit_log::schema::MainnetPresenceAudit;
 use crate::error::{ApprovalFailure, WalletError};
-use crate::mainnet::verified_policy::{MainnetBody, VerifiedPolicy};
 use crate::policy::v1::approval_origin::ApprovalOrigin;
 use crate::profile::caip2::Caip2;
+use crate::protected::verified_policy::{ProtectionsBody, VerifiedPolicy};
 
 /// The relying-party ID of loopback protected approval ceremonies (policies
 /// without `approval_origin`).
@@ -407,7 +407,7 @@ impl<'a> PresenceSite<'a> {
     ///
     /// `approval.presence_policy_unavailable` for an origin without a pin or
     /// a pin without an origin, which the policy loader never produces.
-    fn of(body: &'a MainnetBody) -> Result<Self, WalletError> {
+    fn of(body: &'a ProtectionsBody) -> Result<Self, WalletError> {
         match (&body.approval_origin, &body.approval_cert_spki_sha256) {
             (None, None) => Ok(Self::Loopback),
             (Some(origin), Some(pin)) => Ok(Self::Signed { origin, pin }),
@@ -1171,7 +1171,7 @@ fn check_assertion(
     expected_origin: &str,
     assertion: &AssertionInput,
 ) -> Result<AssertionFacts, WalletError> {
-    let body = policy.mainnet().ok_or_else(presence_invalid)?;
+    let body = policy.protections().ok_or_else(presence_invalid)?;
     let site = PresenceSite::of(body).map_err(|_| presence_invalid())?;
     if !site.admits(expected_origin) || !is_valid_assertion_shape(assertion) {
         return Err(presence_invalid());
@@ -1359,7 +1359,7 @@ impl PendingMainnetPresence {
     pub fn options(&self) -> MainnetPresenceOptions {
         let credentials = self
             .policy
-            .mainnet()
+            .protections()
             .map(|body| body.approval_credentials.as_slice())
             .unwrap_or_default();
         MainnetPresenceOptions {
@@ -1425,7 +1425,7 @@ impl ListenerIdentity {
         let scope = policy
             .checked_requirements()
             .ok_or_else(policy_unavailable)?;
-        let body = policy.mainnet().ok_or_else(policy_unavailable)?;
+        let body = policy.protections().ok_or_else(policy_unavailable)?;
         super::presence_policy::require_policy_scope(
             policy,
             &AttestationBinding::new(&body.profile, scope.chain().caip2_str()),
@@ -1756,7 +1756,7 @@ pub(super) fn verify_listener_policy_current(
     listener_digest: [u8; 32],
 ) -> Result<(), WalletError> {
     let current_pin = policy
-        .mainnet()
+        .protections()
         .and_then(|body| body.approval_cert_spki_sha256);
     if listener_digest != policy.digest() || current_pin != Some(pin) {
         return Err(listener_policy_stale());

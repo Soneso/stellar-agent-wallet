@@ -72,22 +72,16 @@ use stellar_agent_core::{
         schema::{EventKind, PolicyDecision},
     },
     envelope::{Envelope, OutputFormat},
-    mainnet::{
-        enablement::{
-            has_enablement_nonce, normalize_endpoint_host, read_enablement_nonce, verify_enablement,
-        },
-        oracle::{require_mainnet_oracle, verify_enablement_oracle},
-    },
     policy::{
         PolicyError,
         pin::PinState,
         v1::{
             PolicyStateStore,
-            mainnet_minimum::{self, RequirementStatus},
             presets::{
                 AuthorityStatus, PRESET_FEE_PER_OPERATION_STROOPS, SpendingSummary, TotalBound,
                 summarize_for_profile, total_bounds,
             },
+            protected_minimum::{self, RequirementStatus},
             schema::{
                 DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS, LEGACY_PROTECTIONS_TABLE,
                 contract_transfer_max_fee_stroops, protections_item, protections_table_key,
@@ -100,9 +94,15 @@ use stellar_agent_core::{
         name::ProfileNameSource,
         schema::{
             KeyringEntryRef, PolicyEngineKind, Profile, default_policy_dir, default_profile_dir,
-            mainnet_enablement_entry_ref,
+            protections_enablement_entry_ref,
         },
         signer_identity::enrolled_signer_pin,
+    },
+    protected::{
+        enablement::{
+            has_enablement_nonce, normalize_endpoint_host, read_enablement_nonce, verify_enablement,
+        },
+        oracle::{require_protected_oracle, verify_enablement_oracle},
     },
 };
 use stellar_agent_network::audit_acquisition;
@@ -115,7 +115,7 @@ type Failure = (&'static str, String);
 
 /// Random byte length of the installation nonce (256-bit preimage for the
 /// SHA-256 `installation_nonce_sha256` binding verified by
-/// `stellar_agent_core::mainnet::enablement::verify_enablement`).
+/// `stellar_agent_core::protected::enablement::verify_enablement`).
 const INSTALLATION_NONCE_BYTES: usize = 32;
 
 /// Arguments for `profile enable-protections` (alias `enable-mainnet`).
@@ -260,7 +260,7 @@ fn check_mainnet_and_keyring_backend(profile: &Profile) -> Result<(), Failure> {
     if !profile.protection_requirements().is_protected() {
         return Err((NOT_MAINNET.0, NOT_MAINNET.1.into()));
     }
-    stellar_agent_network::mainnet::audit_readiness::require_platform_keyring(
+    stellar_agent_network::checked::audit_readiness::require_platform_keyring(
         profile.protection_requirements(),
     )
     .map_err(|e| (e.code(), e.to_string()))
@@ -309,7 +309,7 @@ fn admit_stored_scope(name: &str, profile: &Profile, dir: &Path) -> Result<(), F
 /// Checks only persisted configuration and consumed provider records, without RPC.
 fn check_stored_configuration(name: &str, profile: &Profile, dir: &Path) -> Result<(), Failure> {
     let stored =
-        loader::read_mainnet_view_on_disk(name, dir).map_err(|e| precondition(e.to_string()))?;
+        loader::read_enablement_view_on_disk(name, dir).map_err(|e| precondition(e.to_string()))?;
     if stored.chain_id != profile.chain_id || stored.rpc_url != profile.rpc_url {
         return Err(precondition(
             "stored and supplied chain_id or rpc_url differs",
@@ -436,7 +436,7 @@ pub(super) fn execute(
     check_mainnet_and_keyring_backend(profile)?;
     admit_stored_scope(name, profile, profile_dir)?;
     if args.state {
-        let coordinate = mainnet_enablement_entry_ref(&profile.policy_window_state_key_id);
+        let coordinate = protections_enablement_entry_ref(&profile.policy_window_state_key_id);
         let (state, code) = match has_enablement_nonce(profile) {
             Ok(true) => ("enabled", None),
             Ok(false) => ("absent", None),
@@ -453,7 +453,7 @@ pub(super) fn execute(
         return Ok(data);
     }
     if !args.check {
-        require_mainnet_oracle(profile).map_err(|e| (e.code(), e.to_string()))?;
+        require_protected_oracle(profile).map_err(|e| (e.code(), e.to_string()))?;
     }
     let mut checks = Vec::new();
     let mut record = |item: &str, result: Result<(), String>| {
@@ -468,7 +468,7 @@ pub(super) fn execute(
             code: None,
         });
     };
-    let disk = loader::read_mainnet_view_on_disk(name, profile_dir);
+    let disk = loader::read_enablement_view_on_disk(name, profile_dir);
     record(
         "chain_id",
         disk.as_ref().map_err(ToString::to_string).and_then(|disk| {
@@ -600,7 +600,7 @@ pub(super) fn execute(
         .map_err(|e| precondition(format!("policy_file: {e}")))?;
     let mut body = parse_policy_body(&raw)?;
     validate_protection_table(&mut body, profile.protection_requirements())?;
-    let coordinate = mainnet_enablement_entry_ref(&profile.policy_window_state_key_id);
+    let coordinate = protections_enablement_entry_ref(&profile.policy_window_state_key_id);
     let entry =
         keyring_core::Entry::new(&coordinate.service, &coordinate.account).map_err(|_| {
             precondition("nonce: the installation nonce keyring entry cannot be opened")
@@ -728,7 +728,7 @@ pub(super) fn execute(
 /// included because enablement rebinds the policy. The build-feature notice
 /// stays present for actual mainnet on builds without `mainnet-write`.
 fn next_steps(name: &str, profile: &Profile, body: &toml_edit::DocumentMut) -> Vec<String> {
-    let outcomes = mainnet_minimum::evaluate(body, profile, name);
+    let outcomes = protected_minimum::evaluate(body, profile, name);
     let passed = |requirement: &str| {
         outcomes.iter().any(|outcome| {
             outcome.requirement == requirement && outcome.status == RequirementStatus::Passed
@@ -932,7 +932,7 @@ fn ensure_policy_pin(
 /// The checks a compare-only inspection yields: the verified policy, the pin
 /// it compared against, the installation binding, and every minimum
 /// requirement on the inspected signed document, including when its verified
-/// load fails, in [`mainnet_minimum::REQUIREMENTS`] order.
+/// load fails, in [`protected_minimum::REQUIREMENTS`] order.
 ///
 /// The pin check fails when the pin could not be read or the comparison
 /// refused. `inspection` is `Err` when the inspection could not run because
@@ -1038,7 +1038,7 @@ fn inspection_checks(
     });
     match document {
         Some(document) => {
-            for outcome in mainnet_minimum::evaluate(document, profile, name) {
+            for outcome in protected_minimum::evaluate(document, profile, name) {
                 checks.push(match outcome.status {
                     RequirementStatus::Passed => check(outcome.requirement, Status::Passed, None),
                     RequirementStatus::Failed { detail, .. } => {
@@ -1053,7 +1053,7 @@ fn inspection_checks(
             }
         }
         None => {
-            for &requirement in mainnet_minimum::REQUIREMENTS {
+            for &requirement in protected_minimum::REQUIREMENTS {
                 checks.push(check(requirement, Status::NotEvaluated, not_loaded()));
             }
         }
@@ -1324,10 +1324,9 @@ mod tests {
     use serial_test::serial;
     use std::cell::RefCell;
     use std::sync::{Arc, Mutex};
-    use stellar_agent_core::error::MainnetOracleGap;
+    use stellar_agent_core::error::ProtectedOracleGap;
     use stellar_agent_core::policy::v1::presets::summarize;
     use stellar_agent_core::{
-        mainnet::verified_policy::VerifiedPolicy,
         policy::{
             pin::{self, Pin, PinScope},
             state_lock::WindowStoreLock,
@@ -1337,6 +1336,7 @@ mod tests {
             schema::{PrimaryProviderRecord, ProviderRecord, signer_identity_entry_ref},
             signer_identity::SignerIdentityRecord,
         },
+        protected::verified_policy::VerifiedPolicy,
     };
     use stellar_agent_test_support::keyring_mock;
     const FULL: &str = include_str!("../../../../stellar-agent-core/tests/fixtures/policy-v2.toml");
@@ -1538,7 +1538,7 @@ mod tests {
                 profile.counterparty_cache_key_id.clone(),
                 window.clone(),
                 stellar_agent_core::profile::schema::policy_pin_entry_ref(window),
-                mainnet_enablement_entry_ref(window),
+                protections_enablement_entry_ref(window),
                 signer_identity_entry_ref(&profile.mcp_signer_default),
                 KeyringEntryRef::default_owner_key("operator"),
                 KeyringEntryRef::default_audit_binding("operator"),
@@ -1631,7 +1631,7 @@ mod tests {
             self.dir.path().join("policy.toml")
         }
         fn nonce_ref(&self) -> KeyringEntryRef {
-            mainnet_enablement_entry_ref(&self.profile.policy_window_state_key_id)
+            protections_enablement_entry_ref(&self.profile.policy_window_state_key_id)
         }
         fn append_audit(&self, entry: &AuditEntry) {
             use std::io::Write as _;
@@ -2703,7 +2703,7 @@ mod tests {
         .map(str::to_owned)
         .collect();
         expected_items.extend(
-            mainnet_minimum::REQUIREMENTS
+            protected_minimum::REQUIREMENTS
                 .iter()
                 .map(|r| (*r).to_owned()),
         );
@@ -2733,7 +2733,7 @@ mod tests {
                     "not_evaluated",
                     Some("the verified policy did not load".to_owned()),
                 ),
-                item if mainnet_minimum::REQUIREMENTS.contains(&item) => (
+                item if protected_minimum::REQUIREMENTS.contains(&item) => (
                     "not_evaluated",
                     Some("the verified policy did not load".to_owned()),
                 ),
@@ -2855,7 +2855,7 @@ mod tests {
                 Some("the verified load stopped before the pin comparison".to_owned())
             )
         );
-        for &item in ["enablement"].iter().chain(mainnet_minimum::REQUIREMENTS) {
+        for &item in ["enablement"].iter().chain(protected_minimum::REQUIREMENTS) {
             assert_eq!(
                 check_of(&output, item),
                 (
@@ -2895,20 +2895,20 @@ mod tests {
     }
     /// The two ways a profile lacks a usable oracle: no URL, and a URL
     /// without its `providers.oracle` record.
-    fn without_oracle(profile: &Profile, gap: MainnetOracleGap) -> Profile {
+    fn without_oracle(profile: &Profile, gap: ProtectedOracleGap) -> Profile {
         let mut profile = profile.clone();
         match gap {
-            MainnetOracleGap::UrlMissing => profile.oracle_provider_url = None,
-            MainnetOracleGap::RecordMissing => {
+            ProtectedOracleGap::UrlMissing => profile.oracle_provider_url = None,
+            ProtectedOracleGap::RecordMissing => {
                 profile.providers.as_mut().unwrap().oracle = None;
             }
             _ => unreachable!(),
         }
         profile
     }
-    const GAPS: [MainnetOracleGap; 2] = [
-        MainnetOracleGap::UrlMissing,
-        MainnetOracleGap::RecordMissing,
+    const GAPS: [ProtectedOracleGap; 2] = [
+        ProtectedOracleGap::UrlMissing,
+        ProtectedOracleGap::RecordMissing,
     ];
 
     /// On an enabled installation, `--check` passes the oracle check of a
@@ -2958,7 +2958,7 @@ mod tests {
                 .collect();
             // Without a URL the merged profile also names no signed oracle
             // host, so the installation binding fails with it.
-            if gap == MainnetOracleGap::UrlMissing {
+            if gap == ProtectedOracleGap::UrlMissing {
                 assert_eq!(
                     failed,
                     ["enablement", "oracle_provider_url"],
@@ -5338,7 +5338,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         for unreadable in [false, true] {
             let profile = Fixture::profile();
-            let coordinate = mainnet_enablement_entry_ref(&profile.policy_window_state_key_id);
+            let coordinate = protections_enablement_entry_ref(&profile.policy_window_state_key_id);
             let hook_coordinate = coordinate.clone();
             let hook_profile = profile.clone();
             let hook_path = Arc::new(Mutex::new(None::<std::path::PathBuf>));
@@ -5901,7 +5901,7 @@ mod tests {
             let mut profile =
                 loader::load_from_dir_without_overlays(name, &directory, None).unwrap();
             profile.wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::Warn;
-            stellar_agent_core::approval::mainnet_fixtures::set_fixture_oracle(&mut profile);
+            stellar_agent_core::approval::protected_fixtures::set_fixture_oracle(&mut profile);
             loader::save_to_dir(name, &profile, &directory).unwrap();
             command(&["profile", "rotate-audit-key", name]).await;
             command(&[

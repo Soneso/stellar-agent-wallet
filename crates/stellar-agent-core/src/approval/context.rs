@@ -67,7 +67,7 @@ impl ApprovalContext {
             || current.policy().checked_requirements() != Some(self.requirements)
             || current
                 .policy()
-                .mainnet()
+                .protections()
                 .is_none_or(|body| body.profile != self.profile_name)
         {
             return Err(crate::WalletError::Approval(

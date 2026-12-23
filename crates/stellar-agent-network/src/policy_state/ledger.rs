@@ -51,12 +51,12 @@
 //! hydration includes their rows after consumption or claimed expiry.
 
 use serde::{Deserialize, Serialize};
-use stellar_agent_core::mainnet::decision::AuthorityScope;
 use stellar_agent_core::policy::pin::{self, PinError, PinScope};
 use stellar_agent_core::policy::state_lock::WindowStoreLock;
 use stellar_agent_core::policy::v1::criteria::state_store::{CLOCK_SKEW_TOLERANCE_MS, WindowEntry};
 use stellar_agent_core::profile::caip2::Caip2;
 use stellar_agent_core::profile::schema::Profile;
+use stellar_agent_core::protected::decision::AuthorityScope;
 
 use super::WindowStoreError;
 use super::accounting::Admission;
@@ -68,13 +68,13 @@ use super::store::{
     admit_as, check_total_shape, file_holds_id, find_or_insert_bucket, generation_entry_ref,
     i128_decimal_str, is_total_entry, is_total_hold, now_ms, prune_stale,
 };
-use crate::mainnet::digest::{BindingFacts, bindings_digest};
-use crate::mainnet::digest::{content_digest, entries_digest};
-use crate::mainnet::types::{
-    AuditFacts, AuthorizationDomain, AuthorizationId, HoldOwner, MainnetConsumer, MessageDomain,
+use crate::checked::digest::{BindingFacts, bindings_digest};
+use crate::checked::digest::{content_digest, entries_digest};
+use crate::checked::types::{
+    AuditFacts, AuthorizationDomain, AuthorizationId, CheckedConsumer, HoldOwner, MessageDomain,
     hex32,
 };
-use crate::mainnet::{MainnetPrecondition, refusal::require};
+use crate::checked::{CheckedPrecondition, refusal::require};
 
 /// Observes a prepared mint before it takes the durable accounting lock.
 #[cfg(any(test, feature = "test-helpers"))]
@@ -112,11 +112,11 @@ pub(crate) const MAX_OPEN_AUTHORIZATIONS: usize = 16;
 /// The longest invalidation reason a record keeps, in characters.
 const INVALIDATION_REASON_MAX: usize = 128;
 
-fn refused(precondition: MainnetPrecondition) -> WindowStoreError {
+fn refused(precondition: CheckedPrecondition) -> WindowStoreError {
     WindowStoreError::AuthorizationRefused { precondition }
 }
 
-fn check(holds: bool, precondition: MainnetPrecondition) -> Result<(), WindowStoreError> {
+fn check(holds: bool, precondition: CheckedPrecondition) -> Result<(), WindowStoreError> {
     require(holds, precondition).map_err(|_| refused(precondition))
 }
 
@@ -167,7 +167,7 @@ pub(super) mod opt_hex32 {
 pub enum DomainBinding {
     /// A classic transaction.
     Transaction {
-        /// [`crate::mainnet::digest::approval_subject_classic`] of the unsigned
+        /// [`crate::checked::digest::approval_subject_classic`] of the unsigned
         /// envelope.
         #[serde(with = "hex32")]
         unsigned_envelope_sha256: [u8; 32],
@@ -331,7 +331,7 @@ pub struct SubmissionBinding {
     /// Facts from a fee-bump envelope; absent for a transaction envelope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fee_bump: Option<FeeBumpFacts>,
-    /// [`crate::mainnet::digest::envelope_hash_hex`] of the signed envelope,
+    /// [`crate::checked::digest::envelope_hash_hex`] of the signed envelope,
     /// as bytes: the receipt and reservation identity.
     #[serde(with = "hex32")]
     pub envelope_hash: [u8; 32],
@@ -529,7 +529,7 @@ pub(super) struct WireAuthorization {
     pub(super) profile: String,
     pub(super) chain: Caip2,
     pub(super) domain: AuthorizationDomain,
-    pub(super) consumer: MainnetConsumer,
+    pub(super) consumer: CheckedConsumer,
     #[serde(with = "hex32")]
     pub(super) content_digest: [u8; 32],
     pub(super) binding: DomainBinding,
@@ -1249,7 +1249,7 @@ pub struct MintRequest {
     /// The domain facts.
     pub binding: DomainBinding,
     /// The verb that may consume it.
-    pub consumer: MainnetConsumer,
+    pub consumer: CheckedConsumer,
     /// The verified policy's sequence, which must equal the policy pin's.
     pub policy_sequence: i64,
     /// The verified policy's digest, which must equal the policy pin's.
@@ -1335,7 +1335,7 @@ pub(super) struct MintOptions {
 /// The policy authority a record is minted under: the decision that allowed
 /// the action without an approval, and the end of the authority it grants.
 ///
-/// Its digest, the policy authority digest that [`crate::mainnet::digest`] lays out, binds the
+/// Its digest, the policy authority digest that [`crate::checked::digest`] lays out, binds the
 /// record's authority into the header's bindings and its expectations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyAuthorityBinding {
@@ -1358,7 +1358,7 @@ impl PolicyAuthorityBinding {
     /// The policy-authority digest of this binding.
     #[must_use]
     pub fn digest(&self) -> [u8; 32] {
-        crate::mainnet::digest::policy_authority_digest(self)
+        crate::checked::digest::policy_authority_digest(self)
     }
 }
 
@@ -1403,7 +1403,7 @@ fn compare_authority(
     recorded: &MintAuthority,
     expected: &MintAuthority,
 ) -> Result<(), WindowStoreError> {
-    use MainnetPrecondition as P;
+    use CheckedPrecondition as P;
     match (recorded, expected) {
         (
             MintAuthority::Approval {
@@ -1428,10 +1428,10 @@ fn compare_authority(
 /// Whether a record of `domain` minted for `consumer` continues a parent: an
 /// x402 submission always does, and so does the Soroban intent of an
 /// authenticated x402 payment.
-fn requires_parent(domain: AuthorizationDomain, consumer: MainnetConsumer) -> bool {
+fn requires_parent(domain: AuthorizationDomain, consumer: CheckedConsumer) -> bool {
     domain == AuthorizationDomain::X402Submit
         || (domain == AuthorizationDomain::Soroban
-            && consumer == MainnetConsumer::X402Authenticated)
+            && consumer == CheckedConsumer::X402Authenticated)
 }
 
 /// The domain of the parent a `child` record continues, or `None` for a
@@ -1535,7 +1535,7 @@ impl WindowReservation {
     /// Fields, in order: `lp(profile)` and the 32-byte identity.
     #[must_use]
     pub(crate) fn fact_digest(&self) -> [u8; 32] {
-        use stellar_agent_core::mainnet::fact::{FACT_LABEL_RESERVATION, FactDigest};
+        use stellar_agent_core::protected::fact::{FACT_LABEL_RESERVATION, FactDigest};
         let mut digest = FactDigest::new(FACT_LABEL_RESERVATION);
         digest
             .bytes(self.profile.as_bytes())
@@ -1566,7 +1566,7 @@ pub struct MintedRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ClaimExpect {
     pub(crate) domain: AuthorizationDomain,
-    pub(crate) consumer: MainnetConsumer,
+    pub(crate) consumer: CheckedConsumer,
     pub(crate) bindings_digest: [u8; 32],
     pub(crate) policy_sequence: i64,
     pub(crate) policy_digest: [u8; 32],
@@ -1586,7 +1586,7 @@ pub struct ConsumeExpect {
     profile: String,
     chain: Caip2,
     domain: AuthorizationDomain,
-    consumer: MainnetConsumer,
+    consumer: CheckedConsumer,
     content_digest: [u8; 32],
     binding: DomainBinding,
     policy_sequence: i64,
@@ -1610,7 +1610,7 @@ impl ConsumeExpect {
     pub(crate) fn new(
         profile: String,
         chain: Caip2,
-        consumer: MainnetConsumer,
+        consumer: CheckedConsumer,
         binding: DomainBinding,
         policy_sequence: i64,
         policy_digest: [u8; 32],
@@ -1618,7 +1618,7 @@ impl ConsumeExpect {
         reservation: Option<AuthorizationId>,
         bindings_digest: [u8; 32],
         recorded_audit: AuditFacts,
-        recomputed: &crate::mainnet::types::RecomputedFacts,
+        recomputed: &crate::checked::types::RecomputedFacts,
     ) -> Self {
         Self {
             profile,
@@ -1660,7 +1660,7 @@ pub struct OpenAuthorization {
     /// Its domain.
     pub domain: AuthorizationDomain,
     /// The verb that may consume it.
-    pub consumer: MainnetConsumer,
+    pub consumer: CheckedConsumer,
     /// When it was minted, in Unix milliseconds.
     pub minted_at_ms: u64,
     /// When signing is claimed, in Unix milliseconds, if claimed.
@@ -1676,10 +1676,10 @@ pub struct OpenAuthorization {
 pub(super) fn pin_refusal(error: PinError) -> WindowStoreError {
     match error {
         PinError::InstallationKeyCoordinate => WindowStoreError::InstallationKeyCoordinate,
-        PinError::Absent => refused(MainnetPrecondition::PolicyPinAbsent),
-        PinError::Mismatch { .. } => refused(MainnetPrecondition::PolicyPinMismatch),
+        PinError::Absent => refused(CheckedPrecondition::PolicyPinAbsent),
+        PinError::Mismatch { .. } => refused(CheckedPrecondition::PolicyPinMismatch),
         PinError::Keyring { detail } => WindowStoreError::Keyring { detail },
-        PinError::Malformed { .. } => refused(MainnetPrecondition::PolicyPinMalformed),
+        PinError::Malformed { .. } => refused(CheckedPrecondition::PolicyPinMalformed),
         other => WindowStoreError::Invalid {
             detail: other.to_string(),
         },
@@ -1692,7 +1692,7 @@ fn check_profile_handle(
 ) -> Result<(), WindowStoreError> {
     check(
         auth.profile == stellar_agent_core::profile::name::profile_name_for_approval(profile),
-        MainnetPrecondition::ProfileMismatch,
+        CheckedPrecondition::ProfileMismatch,
     )
 }
 
@@ -1700,7 +1700,7 @@ fn compare_expectation(
     auth: &WireAuthorization,
     expect: &ConsumeExpect,
 ) -> Result<(), WindowStoreError> {
-    use MainnetPrecondition as P;
+    use CheckedPrecondition as P;
     check(auth.profile == expect.profile, P::ProfileMismatch)?;
     check(auth.chain == expect.chain, P::ChainMismatch)?;
     check(auth.domain == expect.domain, P::DomainMismatch)?;
@@ -1754,7 +1754,7 @@ fn check_consumption(
     auth: &WireAuthorization,
     binding: &ConsumptionBinding,
 ) -> Result<(), WindowStoreError> {
-    use MainnetPrecondition as P;
+    use CheckedPrecondition as P;
     if let ConsumptionBinding::Transaction(submission) = binding {
         let scope = submission
             .chain_scope
@@ -2383,7 +2383,7 @@ pub(super) fn mint_into(
     options: MintOptions,
 ) -> Result<MintedRecord, WindowStoreError> {
     let approval_identity = request.approval_identity()?;
-    use MainnetPrecondition as P;
+    use CheckedPrecondition as P;
     // Both public mint entries ran `check_total_shape` before their lock.
     // The mint's prechecks compared `policy_digest` with the pin under the
     // lock, so a total hold binds to the pin through it.
@@ -2681,7 +2681,7 @@ impl PersistedWindowStore {
         check_total_shape(&request.holds)?;
         check(
             request.chain == profile.chain_id,
-            MainnetPrecondition::ChainMismatch,
+            CheckedPrecondition::ChainMismatch,
         )?;
         #[cfg(any(test, feature = "test-helpers"))]
         mint_test_seam::fire(request);
@@ -2703,7 +2703,7 @@ impl PersistedWindowStore {
         // operation may be named by the link or by the approval identity.
         check(
             !operations::links_canonical(&wire, approval_identity),
-            MainnetPrecondition::IntentMismatch,
+            CheckedPrecondition::IntentMismatch,
         )?;
         sweep_expired(&mut wire, now);
         let minted = mint_into(
@@ -2737,7 +2737,7 @@ impl PersistedWindowStore {
     ) -> Result<Option<u64>, WindowStoreError> {
         check(
             request.chain == profile.chain_id,
-            MainnetPrecondition::ChainMismatch,
+            CheckedPrecondition::ChainMismatch,
         )?;
         let MintAuthority::Approval { nonce, .. } = &request.authority else {
             return Ok(None);
@@ -2745,14 +2745,14 @@ impl PersistedWindowStore {
         // A store without a file holds no record, so the approval refuses
         // before the window key exists.
         let Some(wire) = self.read_for_inspection(profile)? else {
-            return Err(refused(MainnetPrecondition::ApprovalNotFound));
+            return Err(refused(CheckedPrecondition::ApprovalNotFound));
         };
         if request.parent.is_some() {
             let cap = super::approvals::continuation_cap(&wire, profile, nonce)?;
             let at = super::approvals::decision_time(&wire, profile, nonce, now)?;
             check(
                 cap.is_none_or(|end| at < end),
-                MainnetPrecondition::ApprovalExpired,
+                CheckedPrecondition::ApprovalExpired,
             )?;
             Ok(cap)
         } else {
@@ -2783,7 +2783,7 @@ impl PersistedWindowStore {
         now: u64,
         cap: Option<u64>,
     ) -> Result<u64, WindowStoreError> {
-        use MainnetPrecondition as P;
+        use CheckedPrecondition as P;
         request.check_restriction_coherence()?;
         let domain = request.binding.domain();
         check(
@@ -2794,13 +2794,13 @@ impl PersistedWindowStore {
             domain != AuthorizationDomain::Soroban
                 || matches!(
                     request.consumer,
-                    MainnetConsumer::X402Create | MainnetConsumer::X402Authenticated
+                    CheckedConsumer::X402Create | CheckedConsumer::X402Authenticated
                 ),
             P::ConsumerMismatch,
         )?;
         check(
             domain != AuthorizationDomain::Message
-                || request.consumer == MainnetConsumer::X402Authenticated,
+                || request.consumer == CheckedConsumer::X402Authenticated,
             P::ConsumerMismatch,
         )?;
         check(
@@ -2904,7 +2904,7 @@ impl PersistedWindowStore {
         id: AuthorizationId,
         expect: &ClaimExpect,
     ) -> Result<u64, WindowStoreError> {
-        use MainnetPrecondition as P;
+        use CheckedPrecondition as P;
         let lock = self.ledger_lock(profile)?;
         let now = now_ms()?;
         let (key, _mint) = self.load_or_mint_key(profile)?;
@@ -3090,7 +3090,7 @@ impl PersistedWindowStore {
         batch: &[(AuthorizationId, ConsumeExpect, ConsumptionBinding)],
         exposure: Option<super::operations::ConsumptionExposure<'_>>,
     ) -> Result<Vec<ConsumeReceipt>, WindowStoreError> {
-        use MainnetPrecondition as P;
+        use CheckedPrecondition as P;
         let lock = self.ledger_lock(profile)?;
         let now = now_ms()?;
         let (key, _mint) = self.load_or_mint_key(profile)?;
@@ -3181,8 +3181,8 @@ impl PersistedWindowStore {
     /// # Errors
     ///
     /// - [`WindowStoreError::AuthorizationRefused`] with
-    ///   [`MainnetPrecondition::UnknownAuthorization`] for an unknown identity,
-    ///   and with [`MainnetPrecondition::ProfileMismatch`] when the name is not the record's.
+    ///   [`CheckedPrecondition::UnknownAuthorization`] for an unknown identity,
+    ///   and with [`CheckedPrecondition::ProfileMismatch`] when the name is not the record's.
     /// - [`WindowStoreError::ChainMismatch`] when the network is not the store's
     ///   or the profile's canonical passphrase disagrees with its chain.
     /// - [`WindowStoreError::ChainUnverifiable`] for an unsupported passphrase.
@@ -3205,7 +3205,7 @@ impl PersistedWindowStore {
             .authorizations
             .iter_mut()
             .find(|auth| auth.id == id)
-            .ok_or_else(|| refused(MainnetPrecondition::UnknownAuthorization))?;
+            .ok_or_else(|| refused(CheckedPrecondition::UnknownAuthorization))?;
         check_profile_handle(auth, profile)?;
         // An authorization past its expiry is settled by its expiry, never
         // invalidated. The sweep above expires it, or, while it links a live
@@ -3288,8 +3288,8 @@ pub(crate) mod tests {
         WIRE_VERSION_POLICY_AUTHORITY, deliver_accounting_expiries,
     };
     use super::*;
+    use crate::checked::types::RecomputedFacts;
     use crate::clock::{TestClockGuard, set_now_ms_for_test};
-    use crate::mainnet::types::RecomputedFacts;
 
     #[test]
     #[serial(mainnet_clock)]
@@ -3341,7 +3341,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             refusal(fx.store.mint_authorization(fx.fixture.profile(), &request)),
-            MainnetPrecondition::ApprovalRevoked
+            CheckedPrecondition::ApprovalRevoked
         );
     }
 
@@ -3488,7 +3488,7 @@ pub(crate) mod tests {
         clock: TestClockGuard,
         nonces: Cell<u32>,
         /// The consent fixture whose profile [`Self::approve`] records under.
-        consent: Option<stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture>,
+        consent: Option<stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture>,
         /// Keeps the unkeyed fixture's legacy payment consent unenforced, as
         /// the approvals fixture does; a ledger without approvals needs none.
         _unpublished: Option<super::super::approvals::ConsentEvidenceDisableGuard>,
@@ -3538,7 +3538,7 @@ pub(crate) mod tests {
         /// [`Self::approve`] can record durable approvals.
         fn with_approvals() -> Self {
             let consent =
-                stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::new(
+                stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::new(
                     "ledger",
                 );
             let dir = TempDir::new().unwrap();
@@ -3557,7 +3557,9 @@ pub(crate) mod tests {
         fn with_profile(
             dir: TempDir,
             profile: Profile,
-            consent: Option<stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture>,
+            consent: Option<
+                stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture,
+            >,
         ) -> Self {
             let store = PersistedWindowStore::at_path(dir.path().join("ledger.window"));
             let unpublished = consent.as_ref().map(|fixture| {
@@ -3704,10 +3706,10 @@ pub(crate) mod tests {
                 chain: self.profile.chain_id,
                 consumer: match binding.domain() {
                     AuthorizationDomain::Soroban | AuthorizationDomain::X402Submit => {
-                        MainnetConsumer::X402Create
+                        CheckedConsumer::X402Create
                     }
-                    AuthorizationDomain::Message => MainnetConsumer::X402Authenticated,
-                    _ => MainnetConsumer::CliPay,
+                    AuthorizationDomain::Message => CheckedConsumer::X402Authenticated,
+                    _ => CheckedConsumer::CliPay,
                 },
                 binding,
                 policy_sequence: 7,
@@ -3720,7 +3722,7 @@ pub(crate) mod tests {
                     rule_index: n,
                     evaluated_at_ms: T0,
                     governing_until_ms: T0 + APPROVAL_MS,
-                    scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+                    scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
                 }),
                 chain_deadline_ms: None,
                 restriction_end_ms: None,
@@ -3904,7 +3906,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn refusal<T: std::fmt::Debug>(result: Result<T, WindowStoreError>) -> MainnetPrecondition {
+    fn refusal<T: std::fmt::Debug>(result: Result<T, WindowStoreError>) -> CheckedPrecondition {
         match result {
             Err(WindowStoreError::AuthorizationRefused { precondition }) => precondition,
             other => panic!("expected an authorization refusal, got {other:?}"),
@@ -3988,7 +3990,7 @@ pub(crate) mod tests {
     #[test]
     #[serial(mainnet_clock)]
     #[serial]
-    fn mainnet_pair_admission_survives_restart_and_handoff() {
+    fn checked_pair_admission_survives_restart_and_handoff() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         let total_entry = |amount: i128| {
@@ -4157,7 +4159,7 @@ pub(crate) mod tests {
     #[test]
     #[serial(mainnet_clock)]
     #[serial]
-    fn mainnet_pair_admission_is_atomic_before_signing() {
+    fn checked_pair_admission_is_atomic_before_signing() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         for entries in [vec![], vec![hold(50)]] {
@@ -4283,7 +4285,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             refusal(l.claim(&request, &minted)),
-            MainnetPrecondition::NotOpen
+            CheckedPrecondition::NotOpen
         );
     }
 
@@ -4417,12 +4419,12 @@ pub(crate) mod tests {
                 minted.id,
                 &l.claim_expect(&request, &minted)
             )),
-            MainnetPrecondition::NotOpen
+            CheckedPrecondition::NotOpen
         );
         request.binding = tx(2);
         assert_eq!(
             refusal(reopened.mint_authorization(&l.profile, &request)),
-            MainnetPrecondition::ApprovalNonceReused
+            CheckedPrecondition::ApprovalNonceReused
         );
     }
 
@@ -4629,7 +4631,7 @@ pub(crate) mod tests {
         let before = l.bytes();
         assert_eq!(
             refusal(l.mint(&l.request(tx(1), vec![]))),
-            MainnetPrecondition::DuplicateOpen
+            CheckedPrecondition::DuplicateOpen
         );
         assert_eq!(l.bytes(), before);
     }
@@ -4649,7 +4651,7 @@ pub(crate) mod tests {
         }
         assert_eq!(
             refusal(l.mint(&l.request(message(16), vec![]))),
-            MainnetPrecondition::TooManyOpen
+            CheckedPrecondition::TooManyOpen
         );
     }
 
@@ -4667,12 +4669,12 @@ pub(crate) mod tests {
         l.clock.set(T0 - 1);
         assert_eq!(
             refusal(l.claim(&request, &minted)),
-            MainnetPrecondition::NotYetValid
+            CheckedPrecondition::NotYetValid
         );
         l.clock.set(minted.expires_at_ms);
         assert_eq!(
             refusal(l.claim(&request, &minted)),
-            MainnetPrecondition::Expired
+            CheckedPrecondition::Expired
         );
         assert_eq!(l.bytes(), before);
         l.clock.set(minted.expires_at_ms - 1);
@@ -4703,7 +4705,7 @@ pub(crate) mod tests {
                 assert!(matches!(
                     l.store.claim_authorization(&l.profile, minted.id, &expect),
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::BindingMismatch
+                        precondition: CheckedPrecondition::BindingMismatch
                     })
                 ));
                 assert_eq!(l.bytes(), before);
@@ -4724,30 +4726,30 @@ pub(crate) mod tests {
         let request = l.approved(tx(1), vec![hold(70)]);
         let minted = l.mint(&request).unwrap();
         let before = l.bytes();
-        let cases: [(ExpectChange, MainnetPrecondition); 6] = [
+        let cases: [(ExpectChange, CheckedPrecondition); 6] = [
             (
                 |e| e.domain = AuthorizationDomain::Soroban,
-                MainnetPrecondition::DomainMismatch,
+                CheckedPrecondition::DomainMismatch,
             ),
             (
-                |e| e.consumer = MainnetConsumer::X402Create,
-                MainnetPrecondition::ConsumerMismatch,
+                |e| e.consumer = CheckedConsumer::X402Create,
+                CheckedPrecondition::ConsumerMismatch,
             ),
             (
                 |e| e.bindings_digest = [0; 32],
-                MainnetPrecondition::BindingsDigest,
+                CheckedPrecondition::BindingsDigest,
             ),
             (
                 |e| e.policy_sequence = 8,
-                MainnetPrecondition::PolicySequence,
+                CheckedPrecondition::PolicySequence,
             ),
             (
                 |e| e.policy_digest = [8; 32],
-                MainnetPrecondition::PolicyDigest,
+                CheckedPrecondition::PolicyDigest,
             ),
             (
                 |e| *e.authority.nonce_mut() = "another".to_owned(),
-                MainnetPrecondition::ApprovalNonce,
+                CheckedPrecondition::ApprovalNonce,
             ),
         ];
         for (change, expected) in cases {
@@ -4786,7 +4788,7 @@ pub(crate) mod tests {
         l.pin(7, [8; 32]);
         assert_eq!(
             refusal(l.claim(&request, &minted)),
-            MainnetPrecondition::PolicyPinMismatch
+            CheckedPrecondition::PolicyPinMismatch
         );
         assert_eq!(l.bytes(), before);
         l.pin(7, [7; 32]);
@@ -4870,7 +4872,7 @@ pub(crate) mod tests {
         );
         let dir = TempDir::new().unwrap();
         let consent = approval.then(|| {
-            stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::on_chain(
+            stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::on_chain(
                 &name,
                 Caip2::Testnet,
             )
@@ -4906,22 +4908,22 @@ pub(crate) mod tests {
         l: &Ledger,
         request: &MintRequest,
         minted: &MintedRecord,
-    ) -> crate::mainnet::authorization::Header<crate::Testnet> {
-        use crate::mainnet::authorization::{Header, SignerBinding};
+    ) -> crate::checked::authorization::Header<crate::Testnet> {
+        use crate::checked::authorization::{Header, SignerBinding};
         let name = l.name();
         stellar_agent_core::profile::loader::save_to_dir(&name, &l.profile, l._dir.path()).unwrap();
         let context = crate::NetworkContext::testnet_write(
             &l.profile,
             &stellar_agent_core::profile::name::ResolvedProfileName::from_flag(&name),
             l._dir.path(),
-            crate::MainnetEndpointFlags::default(),
+            crate::CheckedEndpointFlags::default(),
         )
         .unwrap();
         if !l.profile.audit_log_path.exists() {
             let key = &l.profile.audit_log_hash_chain_key_id;
             crate::keyring::rotate_keyring_secret_32(&key.service, &key.account).unwrap();
         }
-        let audit = crate::mainnet::audit_readiness::audit_readiness(&l.profile, &name).unwrap();
+        let audit = crate::checked::audit_readiness::audit_readiness(&l.profile, &name).unwrap();
         Header::assemble(
             &context,
             &PersistedWindowStore::at_path(l.store.path().to_owned()),
@@ -4939,7 +4941,7 @@ pub(crate) mod tests {
             None,
             SignerBinding {
                 public_key: [2; 32],
-                role: crate::mainnet::SignerRole::AgentSigner,
+                role: crate::checked::SignerRole::AgentSigner,
             },
             [4; 32],
             None,
@@ -4953,7 +4955,7 @@ pub(crate) mod tests {
         request: &MintRequest,
         minted: &MintedRecord,
     ) -> ConsumeExpect {
-        use crate::mainnet::authorization::*;
+        use crate::checked::authorization::*;
         let header = checked_testnet_header(l, request, minted);
         let audit = header.audit.fresh_facts().unwrap();
         let facts = RecomputedFacts {
@@ -5064,7 +5066,7 @@ pub(crate) mod tests {
     #[serial(mainnet_clock)]
     #[serial]
     fn generic_authorization_claim_is_single_winner() {
-        use crate::mainnet::authorization::*;
+        use crate::checked::authorization::*;
         use std::sync::atomic::{AtomicUsize, Ordering};
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
@@ -5096,58 +5098,58 @@ pub(crate) mod tests {
                             let expected = match field {
                                 0 => {
                                     a.header.domain = AuthorizationDomain::Message;
-                                    MainnetPrecondition::DomainMismatch
+                                    CheckedPrecondition::DomainMismatch
                                 }
                                 1 => {
-                                    a.header.consumer = MainnetConsumer::CliClaim;
-                                    MainnetPrecondition::ConsumerMismatch
+                                    a.header.consumer = CheckedConsumer::CliClaim;
+                                    CheckedPrecondition::ConsumerMismatch
                                 }
                                 2 => {
                                     a.header.bindings_digest[0] ^= 1;
-                                    MainnetPrecondition::BindingsDigest
+                                    CheckedPrecondition::BindingsDigest
                                 }
                                 3 => {
                                     a.header.policy.sequence += 1;
-                                    MainnetPrecondition::PolicySequence
+                                    CheckedPrecondition::PolicySequence
                                 }
                                 4 => {
                                     a.header.policy.digest[0] ^= 1;
-                                    MainnetPrecondition::PolicyDigest
+                                    CheckedPrecondition::PolicyDigest
                                 }
                                 5 => {
                                     a.header.operation = Some(OperationLink {
                                         operation_id: OperationId::random(),
                                         attempt_index: 1,
                                     });
-                                    MainnetPrecondition::BindingMismatch
+                                    CheckedPrecondition::BindingMismatch
                                 }
                                 6 => {
                                     a.header.intent_digest = Some([99; 32]);
-                                    MainnetPrecondition::IntentMismatch
+                                    CheckedPrecondition::IntentMismatch
                                 }
                                 7 => {
                                     a.header.predecessor =
                                         Some(AuthorizationId::from_bytes([99; 32]));
-                                    MainnetPrecondition::PredecessorMismatch
+                                    CheckedPrecondition::PredecessorMismatch
                                 }
                                 8 => {
                                     a.header.id = AuthorizationId::from_bytes([99; 32]);
-                                    MainnetPrecondition::UnknownAuthorization
+                                    CheckedPrecondition::UnknownAuthorization
                                 }
                                 _ => match &mut a.header.authority {
                                     AuthorityBinding::Approval(bound) => {
                                         bound.nonce.push_str("-foreign");
-                                        MainnetPrecondition::ApprovalNonce
+                                        CheckedPrecondition::ApprovalNonce
                                     }
                                     AuthorityBinding::Policy(bound) => {
                                         bound.rule_index += 1;
-                                        MainnetPrecondition::AuthorityMismatch
+                                        CheckedPrecondition::AuthorityMismatch
                                     }
                                 },
                             };
                             assert_eq!(
                                 a.claim(),
-                                Err(crate::mainnet::MainnetAuthorizationError::Refused(expected))
+                                Err(crate::checked::CheckedAuthorizationError::Refused(expected))
                             );
                             assert_eq!(l.bytes(), image, "failed claim changes no image or holds");
                             assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -5163,14 +5165,14 @@ pub(crate) mod tests {
                             a.header.predecessor = request.predecessor;
                         }
                         for (at, expected) in [
-                            (minted.issued_at_ms - 1, MainnetPrecondition::NotYetValid),
-                            (minted.expires_at_ms, MainnetPrecondition::Expired),
-                            (minted.expires_at_ms + 1, MainnetPrecondition::Expired),
+                            (minted.issued_at_ms - 1, CheckedPrecondition::NotYetValid),
+                            (minted.expires_at_ms, CheckedPrecondition::Expired),
+                            (minted.expires_at_ms + 1, CheckedPrecondition::Expired),
                         ] {
                             l.clock.set(at);
                             assert_eq!(
                                 a.claim(),
-                                Err(crate::mainnet::MainnetAuthorizationError::Refused(expected))
+                                Err(crate::checked::CheckedAuthorizationError::Refused(expected))
                             );
                             assert_eq!(l.bytes(), image);
                         }
@@ -5218,17 +5220,17 @@ pub(crate) mod tests {
                         assert!(
                             matches!(
                                 loser,
-                                Err(crate::mainnet::MainnetAuthorizationError::Refused(
-                                    MainnetPrecondition::NotOpen
-                                        | MainnetPrecondition::StoreUnavailable
+                                Err(crate::checked::CheckedAuthorizationError::Refused(
+                                    CheckedPrecondition::NotOpen
+                                        | CheckedPrecondition::StoreUnavailable
                                 ))
                             ),
                             "the loser observes the claimed record or lock contention: {loser:?}"
                         );
                         assert_eq!(
                             a.claim(),
-                            Err(crate::mainnet::MainnetAuthorizationError::Refused(
-                                MainnetPrecondition::NotOpen
+                            Err(crate::checked::CheckedAuthorizationError::Refused(
+                                CheckedPrecondition::NotOpen
                             ))
                         );
                     }};
@@ -5262,7 +5264,7 @@ pub(crate) mod tests {
                 );
                 assert_eq!(
                     refusal(l.claim(&request, &minted)),
-                    MainnetPrecondition::NotOpen
+                    CheckedPrecondition::NotOpen
                 );
             }
         }
@@ -5285,7 +5287,7 @@ pub(crate) mod tests {
                 message(1),
             ] {
                 let l = capability_ledger_with_consent(approval);
-                let holds = if domain.domain().hold_owner() == crate::mainnet::HoldOwner::NoHolds {
+                let holds = if domain.domain().hold_owner() == crate::checked::HoldOwner::NoHolds {
                     vec![]
                 } else {
                     vec![capability_hold(&l, 70)]
@@ -5337,7 +5339,7 @@ pub(crate) mod tests {
                 let expect = generic_testnet_expectation(&l, &request, &minted);
                 let before = l.bytes();
                 type Edit = fn(&mut ConsumeExpect);
-                let cases: &[(Edit, MainnetPrecondition)] = &[
+                let cases: &[(Edit, CheckedPrecondition)] = &[
                     (
                         |e| {
                             e.domain = if e.domain == AuthorizationDomain::Message {
@@ -5346,59 +5348,59 @@ pub(crate) mod tests {
                                 AuthorizationDomain::Message
                             }
                         },
-                        MainnetPrecondition::DomainMismatch,
+                        CheckedPrecondition::DomainMismatch,
                     ),
                     (
-                        |e| e.consumer = MainnetConsumer::CliClaim,
-                        MainnetPrecondition::ConsumerMismatch,
+                        |e| e.consumer = CheckedConsumer::CliClaim,
+                        CheckedPrecondition::ConsumerMismatch,
                     ),
                     (
                         |e| e.binding = message(99),
-                        MainnetPrecondition::BindingMismatch,
+                        CheckedPrecondition::BindingMismatch,
                     ),
                     (
                         |e| e.reservation = Some(AuthorizationId::from_bytes([99; 32])),
-                        MainnetPrecondition::ReservationMismatch,
+                        CheckedPrecondition::ReservationMismatch,
                     ),
                     (
                         |e| e.profile.push('x'),
-                        MainnetPrecondition::ProfileMismatch,
+                        CheckedPrecondition::ProfileMismatch,
                     ),
                     (
                         |e| e.chain = Caip2::Mainnet,
-                        MainnetPrecondition::ChainMismatch,
+                        CheckedPrecondition::ChainMismatch,
                     ),
                     (
                         |e| e.content_digest[0] ^= 1,
-                        MainnetPrecondition::ContentDigest,
+                        CheckedPrecondition::ContentDigest,
                     ),
                     (
                         |e| e.entries_digest[0] ^= 1,
-                        MainnetPrecondition::EntriesDigest,
+                        CheckedPrecondition::EntriesDigest,
                     ),
                     (
                         |e| e.bindings_digest[0] ^= 1,
-                        MainnetPrecondition::BindingsDigest,
+                        CheckedPrecondition::BindingsDigest,
                     ),
                     (
                         |e| e.policy_sequence += 1,
-                        MainnetPrecondition::PolicySequence,
+                        CheckedPrecondition::PolicySequence,
                     ),
                     (
                         |e| e.policy_digest[0] ^= 1,
-                        MainnetPrecondition::PolicyDigest,
+                        CheckedPrecondition::PolicyDigest,
                     ),
                     (
                         |e| e.fresh_audit.log_path_digest[0] ^= 1,
-                        MainnetPrecondition::AuditLogPath,
+                        CheckedPrecondition::AuditLogPath,
                     ),
                     (
                         |e| e.fresh_audit.segment[0] ^= 1,
-                        MainnetPrecondition::AuditSegment,
+                        CheckedPrecondition::AuditSegment,
                     ),
                     (
                         |e| e.recorded_audit.anchored_count = e.fresh_audit.anchored_count + 1,
-                        MainnetPrecondition::AuditCount,
+                        CheckedPrecondition::AuditCount,
                     ),
                 ];
                 for (edit, expected) in cases {
@@ -5426,7 +5428,7 @@ pub(crate) mod tests {
                         l.store
                             .consume_authorization(&l.profile, minted.id, &wrong, &binding)
                     ),
-                    MainnetPrecondition::AuthorityMismatch
+                    CheckedPrecondition::AuthorityMismatch
                 );
                 if let MintAuthority::Approval {
                     nonce,
@@ -5437,12 +5439,12 @@ pub(crate) mod tests {
                         (
                             "foreign".to_owned(),
                             *expires_at_ms + 1,
-                            MainnetPrecondition::ApprovalNonce,
+                            CheckedPrecondition::ApprovalNonce,
                         ),
                         (
                             nonce.clone(),
                             *expires_at_ms + 1,
-                            MainnetPrecondition::ApprovalExpiry,
+                            CheckedPrecondition::ApprovalExpiry,
                         ),
                     ] {
                         wrong.authority = MintAuthority::Approval {
@@ -5466,7 +5468,7 @@ pub(crate) mod tests {
                             l.store
                                 .consume_authorization(&l.profile, minted.id, &expect, &binding)
                         ),
-                        MainnetPrecondition::NotOpen
+                        CheckedPrecondition::NotOpen
                     );
                     assert_eq!(l.bytes(), before);
                 }
@@ -5484,7 +5486,7 @@ pub(crate) mod tests {
                             )
                         ]
                     )),
-                    MainnetPrecondition::UnknownAuthorization
+                    CheckedPrecondition::UnknownAuthorization
                 );
                 assert_eq!(l.bytes(), before);
                 assert_eq!(
@@ -5492,7 +5494,7 @@ pub(crate) mod tests {
                         l.store
                             .consume_authorizations(&l.profile, &[item.clone(), item])
                     ),
-                    MainnetPrecondition::NotOpen
+                    CheckedPrecondition::NotOpen
                 );
                 assert_eq!(l.bytes(), before);
                 if approval {
@@ -5551,7 +5553,7 @@ pub(crate) mod tests {
                         Err(WindowStoreError::DuplicateReservation)
                             if matches!(binding, ConsumptionBinding::Transaction(_)) => {}
                         Err(WindowStoreError::AuthorizationRefused {
-                            precondition: MainnetPrecondition::NotOpen,
+                            precondition: CheckedPrecondition::NotOpen,
                         }) if !matches!(binding, ConsumptionBinding::Transaction(_)) => {}
                         other => panic!("unexpected concurrent consumption: {other:?}"),
                     }
@@ -5566,7 +5568,7 @@ pub(crate) mod tests {
                         Err(WindowStoreError::DuplicateReservation)
                     ));
                 } else {
-                    assert_eq!(refusal(replay), MainnetPrecondition::NotOpen);
+                    assert_eq!(refusal(replay), CheckedPrecondition::NotOpen);
                 }
                 assert_eq!(l.bytes(), before);
             }
@@ -5746,7 +5748,7 @@ pub(crate) mod tests {
                 &expect,
                 &l.consumption(&request.binding)
             )),
-            MainnetPrecondition::NotOpen
+            CheckedPrecondition::NotOpen
         );
         assert_eq!(l.bytes(), before);
         assert!(l.wire().holds.is_empty());
@@ -5781,7 +5783,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(
             refusal(check_consumption(&wire, child_record, &binding)),
-            MainnetPrecondition::IntentRecordMismatch
+            CheckedPrecondition::IntentRecordMismatch
         );
         assert!(matches!(
             l.store
@@ -5799,8 +5801,8 @@ pub(crate) mod tests {
             advance_floor, corrupt_evidence, keyed_evidence,
         };
         use super::super::approvals::{ConsentEvidenceEnforcementGuard, tests::Fx};
-        use crate::mainnet::MainnetAuthorizationError as A;
-        use crate::mainnet::authorization::{
+        use crate::checked::CheckedAuthorizationError as A;
+        use crate::checked::authorization::{
             AuthorityBinding, Authorization, Transaction, TxSignInner,
         };
         use stellar_agent_core::approval::witness::ApprovedKind;
@@ -5848,21 +5850,21 @@ pub(crate) mod tests {
                 advance_floor(&l.profile, fx.fixture.name(), floor);
                 assert_eq!(
                     a.check_not_expired(now),
-                    Err(A::Refused(MainnetPrecondition::Expired))
+                    Err(A::Refused(CheckedPrecondition::Expired))
                 );
             }
             corrupt_evidence(&l.profile);
             assert_eq!(
                 a.check_not_expired(now - 1),
-                Err(A::Refused(MainnetPrecondition::NotYetValid))
+                Err(A::Refused(CheckedPrecondition::NotYetValid))
             );
             assert_eq!(
                 a.check_not_expired(end),
-                Err(A::Refused(MainnetPrecondition::Expired))
+                Err(A::Refused(CheckedPrecondition::Expired))
             );
             assert_eq!(
                 a.check_not_expired(now),
-                Err(A::Refused(MainnetPrecondition::StoreUnavailable))
+                Err(A::Refused(CheckedPrecondition::StoreUnavailable))
             );
             if let AuthorityBinding::Approval(approval) = &mut a.header.authority {
                 approval.expires_at_ms = end;
@@ -5870,7 +5872,7 @@ pub(crate) mod tests {
             a.header.expires_at_ms = end + 1;
             assert_eq!(
                 a.check_not_expired(now - 1),
-                Err(A::Refused(MainnetPrecondition::LifetimeInvalid))
+                Err(A::Refused(CheckedPrecondition::LifetimeInvalid))
             );
             a.header.expires_at_ms = end;
             a.header.authority = AuthorityBinding::Policy(PolicyAuthorityBinding {
@@ -5879,7 +5881,7 @@ pub(crate) mod tests {
                 rule_index: 0,
                 evaluated_at_ms: now,
                 governing_until_ms: end,
-                scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+                scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
             });
             assert_eq!(
                 a.check_not_expired(now),
@@ -5889,7 +5891,7 @@ pub(crate) mod tests {
             a.header.expires_at_ms = end + 1;
             assert_eq!(
                 a.check_not_expired(now - 1),
-                Err(A::Refused(MainnetPrecondition::LifetimeInvalid))
+                Err(A::Refused(CheckedPrecondition::LifetimeInvalid))
             );
         }
     }
@@ -5898,8 +5900,8 @@ pub(crate) mod tests {
     #[serial(mainnet_clock)]
     #[serial]
     fn generic_authorization_preserves_store_refusals() {
-        use crate::mainnet::MainnetAuthorizationError as A;
-        use crate::mainnet::authorization::{Authorization, Transaction, TxSignInner};
+        use crate::checked::CheckedAuthorizationError as A;
+        use crate::checked::authorization::{Authorization, Transaction, TxSignInner};
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         let l = capability_ledger();
@@ -5917,7 +5919,7 @@ pub(crate) mod tests {
         l.pin(8, [8; 32]);
         assert_eq!(
             a.claim(),
-            Err(A::Refused(MainnetPrecondition::PolicyPinMismatch))
+            Err(A::Refused(CheckedPrecondition::PolicyPinMismatch))
         );
         assert_eq!(l.bytes(), before);
         l.pin(7, [7; 32]);
@@ -5925,7 +5927,7 @@ pub(crate) mod tests {
         fs::rename(l.store.path(), &missing).unwrap();
         assert_eq!(
             a.claim(),
-            Err(A::Refused(MainnetPrecondition::StoreUnavailable))
+            Err(A::Refused(CheckedPrecondition::StoreUnavailable))
         );
         assert!(!l.store.path().exists());
         fs::rename(&missing, l.store.path()).unwrap();
@@ -5933,7 +5935,7 @@ pub(crate) mod tests {
         fs::write(l.store.path(), b"corrupt authenticated store").unwrap();
         assert_eq!(
             a.claim(),
-            Err(A::Refused(MainnetPrecondition::StoreUnavailable))
+            Err(A::Refused(CheckedPrecondition::StoreUnavailable))
         );
         assert_eq!(l.bytes(), b"corrupt authenticated store");
         fs::write(l.store.path(), before).unwrap();
@@ -6500,20 +6502,20 @@ pub(crate) mod tests {
 
         let mut zero = l.approved(message(3), vec![]);
         zero.authorization_ttl_ms = 0;
-        assert_eq!(refusal(l.mint(&zero)), MainnetPrecondition::LifetimeInvalid);
+        assert_eq!(refusal(l.mint(&zero)), CheckedPrecondition::LifetimeInvalid);
 
         let mut overflow = l.approved(message(4), vec![]);
         overflow.authorization_ttl_ms = u64::MAX;
         assert_eq!(
             refusal(l.mint(&overflow)),
-            MainnetPrecondition::LifetimeInvalid
+            CheckedPrecondition::LifetimeInvalid
         );
 
         let mut elapsed = l.approved(message(5), vec![]);
         *elapsed.authority.approval_expiry_mut() = T0;
         assert_eq!(
             refusal(l.mint(&elapsed)),
-            MainnetPrecondition::LifetimeInvalid
+            CheckedPrecondition::LifetimeInvalid
         );
     }
 
@@ -6529,7 +6531,7 @@ pub(crate) mod tests {
         testnet.chain = Caip2::Testnet;
         assert_eq!(
             refusal(l.mint(&testnet)),
-            MainnetPrecondition::ChainMismatch
+            CheckedPrecondition::ChainMismatch
         );
 
         let mut testnet_profile = l.profile.clone();
@@ -6538,7 +6540,7 @@ pub(crate) mod tests {
         let request = l.request(message(2), vec![]);
         assert_eq!(
             refusal(l.store.mint_authorization(&testnet_profile, &request)),
-            MainnetPrecondition::ChainMismatch
+            CheckedPrecondition::ChainMismatch
         );
         assert!(!l.store.exists(), "a refused mint writes nothing");
         l.mint(&request).unwrap();
@@ -6561,24 +6563,24 @@ pub(crate) mod tests {
         entry.delete_credential().unwrap();
         assert_eq!(
             refusal(l.mint(&request)),
-            MainnetPrecondition::PolicyPinAbsent
+            CheckedPrecondition::PolicyPinAbsent
         );
 
         entry.set_password("{\"v\":1}").unwrap();
         assert_eq!(
             refusal(l.mint(&request)),
-            MainnetPrecondition::PolicyPinMalformed
+            CheckedPrecondition::PolicyPinMalformed
         );
 
         l.pin(8, [7; 32]);
         assert_eq!(
             refusal(l.mint(&request)),
-            MainnetPrecondition::PolicyPinMismatch
+            CheckedPrecondition::PolicyPinMismatch
         );
         l.pin(7, [8; 32]);
         assert_eq!(
             refusal(l.mint(&request)),
-            MainnetPrecondition::PolicyPinMismatch
+            CheckedPrecondition::PolicyPinMismatch
         );
         l.pin(7, [7; 32]);
         l.mint(&request).unwrap();
@@ -6595,7 +6597,7 @@ pub(crate) mod tests {
         let first = l.request(tx(1), vec![]);
         let minted = l.mint(&first).unwrap();
         let again = l.request(tx(1), vec![]);
-        assert_eq!(refusal(l.mint(&again)), MainnetPrecondition::DuplicateOpen);
+        assert_eq!(refusal(l.mint(&again)), CheckedPrecondition::DuplicateOpen);
 
         // The content digest is tagged by domain: the same subject under
         // another domain is other content.
@@ -6622,7 +6624,7 @@ pub(crate) mod tests {
         let open_tx = l.mint(&expiring).unwrap();
         assert_eq!(
             refusal(l.mint(&l.request(tx(2), vec![]))),
-            MainnetPrecondition::DuplicateOpen
+            CheckedPrecondition::DuplicateOpen
         );
         l.clock.set(open_tx.expires_at_ms);
         l.mint(&l.request(tx(2), vec![])).unwrap();
@@ -6633,7 +6635,7 @@ pub(crate) mod tests {
         let again_msg = l.request(message(1), vec![]);
         assert_eq!(
             refusal(l.mint(&again_msg)),
-            MainnetPrecondition::DuplicateOpen
+            CheckedPrecondition::DuplicateOpen
         );
         l.consume(&msg, &minted_msg, &consumption_of(&msg.binding))
             .unwrap();
@@ -6675,7 +6677,7 @@ pub(crate) mod tests {
             reuse.approval_operation = first.approval_operation;
             assert_eq!(
                 refusal(l.mint(&reuse)),
-                MainnetPrecondition::ApprovalNonceReused
+                CheckedPrecondition::ApprovalNonceReused
             );
             assert!(
                 l.store
@@ -6684,7 +6686,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 refusal(l.mint(&reuse)),
-                MainnetPrecondition::ApprovalNonceReused,
+                CheckedPrecondition::ApprovalNonceReused,
                 "a settled record keeps its nonce spent"
             );
         }
@@ -6711,7 +6713,7 @@ pub(crate) mod tests {
         for _ in 0..2 {
             assert_eq!(
                 refusal(l.mint(&request)),
-                MainnetPrecondition::ApprovalNotFound
+                CheckedPrecondition::ApprovalNotFound
             );
             assert_eq!(fs::read(l.store.path()).unwrap(), before);
             let wire = l.wire();
@@ -6741,7 +6743,7 @@ pub(crate) mod tests {
         let seventeenth = l.request(message(16), vec![]);
         assert_eq!(
             refusal(l.mint(&seventeenth)),
-            MainnetPrecondition::TooManyOpen
+            CheckedPrecondition::TooManyOpen
         );
         l.store
             .invalidate_authorization(&l.profile, minted[0].id, "make room")
@@ -6763,7 +6765,7 @@ pub(crate) mod tests {
                 .then(|| AuthorizationId::from_bytes([1; 32]));
             assert_eq!(
                 refusal(l.mint(&request)),
-                MainnetPrecondition::HoldsMismatch
+                CheckedPrecondition::HoldsMismatch
             );
         }
         let zero_debit = l.mint(&l.request(message(2), vec![])).unwrap();
@@ -6874,7 +6876,7 @@ pub(crate) mod tests {
         assert_eq!(confirmed, 6, "ordinary spend survives the sweep");
         assert_eq!(
             refusal(l.consume(&short.1, &short.0, &consumption_of(&short.1.binding))),
-            MainnetPrecondition::NotOpen
+            CheckedPrecondition::NotOpen
         );
     }
 
@@ -6982,7 +6984,7 @@ pub(crate) mod tests {
                 assert!(recovered.holds.iter().all(|hold| hold.amount == 10));
                 assert_eq!(
                     refusal(reopened.mint_authorization(&l.profile, &request)),
-                    MainnetPrecondition::DuplicateOpen
+                    CheckedPrecondition::DuplicateOpen
                 );
                 (record.id, record.bindings_digest)
             } else {
@@ -7088,7 +7090,7 @@ pub(crate) mod tests {
         let before = l.bytes();
         assert_eq!(
             refusal(l.consume(&request, &minted, &binding)),
-            MainnetPrecondition::NotOpen
+            CheckedPrecondition::NotOpen
         );
         assert_eq!(l.bytes(), before);
         assert_eq!(
@@ -7098,7 +7100,7 @@ pub(crate) mod tests {
                 &l.expect(&request, &minted),
                 &binding,
             )),
-            MainnetPrecondition::UnknownAuthorization
+            CheckedPrecondition::UnknownAuthorization
         );
     }
 
@@ -7109,7 +7111,7 @@ pub(crate) mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use MainnetPrecondition as P;
+        use CheckedPrecondition as P;
         let l = Ledger::with_approvals();
         let request = l.approved(tx(1), vec![hold(10)]);
         let minted = l.mint(&request).unwrap();
@@ -7143,7 +7145,7 @@ pub(crate) mod tests {
             (
                 "consumer",
                 ConsumeExpect {
-                    consumer: MainnetConsumer::McpPay,
+                    consumer: CheckedConsumer::McpPay,
                     ..base.clone()
                 },
                 P::ConsumerMismatch,
@@ -7279,7 +7281,7 @@ pub(crate) mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use MainnetPrecondition as P;
+        use CheckedPrecondition as P;
         let l = Ledger::new();
         let request = l.request(tx(1), vec![]);
         let minted = l.mint(&request).unwrap();
@@ -7397,7 +7399,7 @@ pub(crate) mod tests {
         l.pin(8, [8; 32]);
         assert_eq!(
             refusal(l.consume(&request, &minted, &consumption_of(&request.binding))),
-            MainnetPrecondition::PolicyPinMismatch
+            CheckedPrecondition::PolicyPinMismatch
         );
         l.pin(7, [7; 32]);
         l.consume(&request, &minted, &consumption_of(&request.binding))
@@ -7419,12 +7421,12 @@ pub(crate) mod tests {
         l.clock.set(T0 - 1);
         assert_eq!(
             refusal(l.consume(&request, &minted, &binding)),
-            MainnetPrecondition::NotYetValid
+            CheckedPrecondition::NotYetValid
         );
         l.clock.set(minted.expires_at_ms);
         assert_eq!(
             refusal(l.consume(&request, &minted, &binding)),
-            MainnetPrecondition::NotOpen,
+            CheckedPrecondition::NotOpen,
             "the record expires at its expiry"
         );
 
@@ -7472,7 +7474,7 @@ pub(crate) mod tests {
                     intent_digest: [1; 32]
                 }
             )),
-            MainnetPrecondition::NotOpen
+            CheckedPrecondition::NotOpen
         );
     }
 
@@ -7523,7 +7525,7 @@ pub(crate) mod tests {
         second.parent = Some(parent.id);
         assert_eq!(
             refusal(l.mint(&second)),
-            MainnetPrecondition::IntentRecordMismatch,
+            CheckedPrecondition::IntentRecordMismatch,
             "a parent has one child"
         );
     }
@@ -7535,7 +7537,7 @@ pub(crate) mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use MainnetPrecondition as P;
+        use CheckedPrecondition as P;
         // The parent is used.
         {
             let l = Ledger::new();
@@ -7549,7 +7551,7 @@ pub(crate) mod tests {
         // The fields are equal.
         let mutations: [(&str, Mutation); 4] = [
             ("consumer", |c| {
-                c.consumer = MainnetConsumer::X402Authenticated
+                c.consumer = CheckedConsumer::X402Authenticated
             }),
             ("nonce", |c| *c.authority.nonce_mut() = "other".to_owned()),
             ("approval expiry", |c| {
@@ -7628,7 +7630,7 @@ pub(crate) mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use MainnetPrecondition as P;
+        use CheckedPrecondition as P;
         for chain in [Caip2::Mainnet, Caip2::Testnet] {
             let l = Ledger::on_chain(chain, true);
             let (_intent, parent, child) = used_intent(&l);
@@ -7723,7 +7725,7 @@ pub(crate) mod tests {
         let before = l.bytes();
         assert_eq!(
             refusal(l.consume(&request, &minted, &consumption_of(&request.binding))),
-            MainnetPrecondition::ApprovalRevoked
+            CheckedPrecondition::ApprovalRevoked
         );
         assert_eq!(l.bytes(), before);
         assert_eq!(l.record(minted.id).state, AuthorizationState::Claimed);
@@ -7739,7 +7741,7 @@ pub(crate) mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use MainnetPrecondition as P;
+        use CheckedPrecondition as P;
         let release =
             |parent: &MintedRecord, final_envelope_sha256| ConsumptionBinding::PayloadRelease {
                 intent_record: Some(parent.id),
@@ -7867,7 +7869,7 @@ pub(crate) mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use MainnetPrecondition as P;
+        use CheckedPrecondition as P;
         let l = Ledger::new();
         let outer = l.request(fee_outer(1), vec![hold_in("fee", 2)]);
         let minted = l.mint(&outer).unwrap();
@@ -7952,7 +7954,7 @@ pub(crate) mod tests {
                     (outer_minted.id, wrong, final_submission.clone()),
                 ],
             )),
-            MainnetPrecondition::BindingsDigest
+            CheckedPrecondition::BindingsDigest
         );
         assert_eq!(l.bytes(), before, "a refused batch writes nothing");
         assert_eq!(l.record(inner_minted.id).state, AuthorizationState::Open);
@@ -7973,7 +7975,7 @@ pub(crate) mod tests {
                     ),
                 ],
             )),
-            MainnetPrecondition::NotOpen,
+            CheckedPrecondition::NotOpen,
             "a record consumed twice in one batch refuses the batch"
         );
         assert_eq!(l.bytes(), before);
@@ -8106,12 +8108,12 @@ pub(crate) mod tests {
                         error,
                         WindowStoreError::WriterLocked
                             | WindowStoreError::AuthorizationRefused {
-                                precondition: MainnetPrecondition::DuplicateOpen
+                                precondition: CheckedPrecondition::DuplicateOpen
                             }
                     ),
                     "{error:?}"
                 );
-                assert_eq!(refusal(l.mint(request)), MainnetPrecondition::DuplicateOpen);
+                assert_eq!(refusal(l.mint(request)), CheckedPrecondition::DuplicateOpen);
             }
         }
         assert_eq!(
@@ -8164,7 +8166,7 @@ pub(crate) mod tests {
                 AuthorizationId::from_bytes([0xab; 32]),
                 "unknown"
             )),
-            MainnetPrecondition::UnknownAuthorization
+            CheckedPrecondition::UnknownAuthorization
         );
     }
 
@@ -8379,7 +8381,7 @@ pub(crate) mod tests {
             assert_eq!(wire.authorizations, vec![expected], "{name}");
             assert_eq!(
                 refusal(l.mint(&nonce_copy(&l, &request))),
-                MainnetPrecondition::ApprovalNonceReused,
+                CheckedPrecondition::ApprovalNonceReused,
                 "{name}"
             );
         }
@@ -8425,7 +8427,7 @@ pub(crate) mod tests {
                 again.authority = request.authority.clone();
                 assert_eq!(
                     refusal(l.mint(&again)),
-                    MainnetPrecondition::ApprovalNonceReused
+                    CheckedPrecondition::ApprovalNonceReused
                 );
             } else {
                 assert_eq!(wire.authorizations[0].id, minted.id);
@@ -8478,7 +8480,7 @@ pub(crate) mod tests {
         *reuse.authority.approval_expiry_mut() = request.authority.expires_at_ms();
         assert_eq!(
             refusal(l.mint(&reuse)),
-            MainnetPrecondition::ApprovalNonceReused
+            CheckedPrecondition::ApprovalNonceReused
         );
     }
 
@@ -8516,7 +8518,7 @@ pub(crate) mod tests {
         second.parent = Some(parent.id);
         assert_eq!(
             refusal(l.mint(&second)),
-            MainnetPrecondition::IntentRecordMismatch,
+            CheckedPrecondition::IntentRecordMismatch,
             "a parent has one child across the reset"
         );
         assert_eq!(find(minted.id), Some(child_before));
@@ -8556,7 +8558,7 @@ pub(crate) mod tests {
         assert_eq!(wire.authorizations, vec![used]);
         assert_eq!(
             refusal(l.mint(&nonce_copy(&l, &request))),
-            MainnetPrecondition::ApprovalNonceReused
+            CheckedPrecondition::ApprovalNonceReused
         );
     }
 
@@ -8572,7 +8574,7 @@ pub(crate) mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let l = Ledger::new();
-        let nonce = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+        let nonce = stellar_agent_core::profile::schema::protections_enablement_entry_ref(
             &l.profile.policy_window_state_key_id,
         );
         keyring_core::Entry::new(&nonce.service, &nonce.account)
@@ -8675,7 +8677,7 @@ pub(crate) mod tests {
             profile: "ledger".to_owned(),
             chain: Caip2::Mainnet,
             domain: AuthorizationDomain::Transaction,
-            consumer: MainnetConsumer::CliPay,
+            consumer: CheckedConsumer::CliPay,
             content_digest: binding.content_digest(),
             binding,
             state,
@@ -8790,7 +8792,7 @@ pub(crate) mod tests {
                 message_record.binding = message(1);
                 message_record.domain = AuthorizationDomain::Message;
                 message_record.content_digest = message(1).content_digest();
-                message_record.consumer = MainnetConsumer::X402Authenticated;
+                message_record.consumer = CheckedConsumer::X402Authenticated;
                 message_record.parent = Some(AuthorizationId::from_bytes([1; 32]));
                 w.authorizations[1] = message_record;
             }),
@@ -8844,7 +8846,7 @@ pub(crate) mod tests {
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].id, minted.id);
         assert_eq!(open[0].domain, AuthorizationDomain::Message);
-        assert_eq!(open[0].consumer, MainnetConsumer::X402Authenticated);
+        assert_eq!(open[0].consumer, CheckedConsumer::X402Authenticated);
         assert_eq!(
             (open[0].minted_at_ms, open[0].expires_at_ms),
             (T0, minted.expires_at_ms)
@@ -8903,7 +8905,7 @@ pub(crate) mod tests {
         request.bindings.reservation = Some([1; 32]);
         assert_eq!(
             refusal(l.mint(&request)),
-            MainnetPrecondition::ReservationMismatch
+            CheckedPrecondition::ReservationMismatch
         );
         assert!(!l.store.path().exists());
         request.bindings.reservation = None;
@@ -8926,7 +8928,7 @@ pub(crate) mod tests {
         let request = l.request(tx(1), vec![]);
         assert_eq!(
             refusal(l.mint(&request)),
-            MainnetPrecondition::PolicyPinAbsent
+            CheckedPrecondition::PolicyPinAbsent
         );
         assert_eq!(
             crate::keyring::read_keyring_string(&l.profile.policy_window_state_key_id).unwrap(),
@@ -8966,7 +8968,7 @@ pub(crate) mod tests {
         let mut request = l.request(tx(1), vec![entry(T0 + skew + 1)]);
         assert_eq!(
             refusal(l.mint(&request)),
-            MainnetPrecondition::HoldsMismatch
+            CheckedPrecondition::HoldsMismatch
         );
         assert_eq!(
             crate::keyring::read_keyring_string(&l.profile.policy_window_state_key_id).unwrap(),
@@ -8987,8 +8989,8 @@ pub(crate) mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let l = Ledger::new();
         for consumer in [
-            MainnetConsumer::X402Create,
-            MainnetConsumer::X402Authenticated,
+            CheckedConsumer::X402Create,
+            CheckedConsumer::X402Authenticated,
         ] {
             let mut request = l.request(
                 DomainBinding::Soroban {
@@ -8996,19 +8998,19 @@ pub(crate) mod tests {
                 },
                 vec![],
             );
-            request.consumer = MainnetConsumer::CliPay;
+            request.consumer = CheckedConsumer::CliPay;
             let before = l.store.path().exists().then(|| l.bytes());
             assert_eq!(
                 refusal(l.mint(&request)),
-                MainnetPrecondition::ConsumerMismatch
+                CheckedPrecondition::ConsumerMismatch
             );
             assert_eq!(l.store.path().exists().then(|| l.bytes()), before);
             request.consumer = consumer;
-            if consumer == MainnetConsumer::X402Authenticated {
+            if consumer == CheckedConsumer::X402Authenticated {
                 // An authenticated intent continues its used message record.
                 assert_eq!(
                     refusal(l.mint(&request)),
-                    MainnetPrecondition::IntentRecordMismatch
+                    CheckedPrecondition::IntentRecordMismatch
                 );
                 let (message_request, parent) = used_message(&l);
                 request.authority = message_request.authority.clone();
@@ -9041,7 +9043,7 @@ pub(crate) mod tests {
         n: u8,
     ) -> MintRequest {
         let mut child = l.request(soroban(n), vec![hold(40)]);
-        child.consumer = MainnetConsumer::X402Authenticated;
+        child.consumer = CheckedConsumer::X402Authenticated;
         child.authority = message_request.authority.clone();
         child.parent = Some(parent.id);
         child
@@ -9056,7 +9058,7 @@ pub(crate) mod tests {
         intent.binding = soroban(1);
         intent.domain = AuthorizationDomain::Soroban;
         intent.content_digest = soroban(1).content_digest();
-        intent.consumer = MainnetConsumer::X402Authenticated;
+        intent.consumer = CheckedConsumer::X402Authenticated;
         intent.parent = parent;
         intent
     }
@@ -9086,14 +9088,14 @@ pub(crate) mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let l = Ledger::new();
         let mut request = l.request(message(1), vec![]);
-        request.consumer = MainnetConsumer::CliPay;
+        request.consumer = CheckedConsumer::CliPay;
         let before = l.store.path().exists().then(|| l.bytes());
         assert_eq!(
             refusal(l.mint(&request)),
-            MainnetPrecondition::ConsumerMismatch
+            CheckedPrecondition::ConsumerMismatch
         );
         assert_eq!(l.store.path().exists().then(|| l.bytes()), before);
-        request.consumer = MainnetConsumer::X402Authenticated;
+        request.consumer = CheckedConsumer::X402Authenticated;
         l.mint(&request).unwrap();
     }
 
@@ -9119,7 +9121,7 @@ pub(crate) mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use MainnetPrecondition as P;
+        use CheckedPrecondition as P;
         let assert_unchanged_refusal = |l: &Ledger, request: &MintRequest, name: &str| {
             let before = l.bytes();
             assert_eq!(refusal(l.mint(request)), P::IntentRecordMismatch, "{name}");
@@ -9210,7 +9212,7 @@ pub(crate) mod tests {
             l.consume(&intent, &used, &consumption_of(&intent.binding))
                 .unwrap();
             let mut child = l.request(soroban(2), vec![hold(40)]);
-            child.consumer = MainnetConsumer::X402Authenticated;
+            child.consumer = CheckedConsumer::X402Authenticated;
             child.authority = message_request.authority.clone();
             child.parent = Some(used.id);
             assert_unchanged_refusal(&l, &child, "intent parent of an intent");
@@ -9220,7 +9222,7 @@ pub(crate) mod tests {
             let l = Ledger::new();
             let (message_request, parent) = used_message(&l);
             let mut child = l.request(x402(1), vec![]);
-            child.consumer = MainnetConsumer::X402Authenticated;
+            child.consumer = CheckedConsumer::X402Authenticated;
             child.authority = message_request.authority.clone();
             child.parent = Some(parent.id);
             assert_unchanged_refusal(&l, &child, "message parent of a submission");
@@ -9273,7 +9275,7 @@ pub(crate) mod tests {
                 &expect,
                 &consumption_of(&message(2)),
             )),
-            MainnetPrecondition::ContentDigest
+            CheckedPrecondition::ContentDigest
         );
         assert_eq!(l.bytes(), before);
     }
@@ -9302,7 +9304,7 @@ pub(crate) mod tests {
                     intent_digest: [2; 32]
                 }
             )),
-            MainnetPrecondition::IntentDigest
+            CheckedPrecondition::IntentDigest
         );
         assert_eq!(l.bytes(), before);
         l.consume(&request, &minted, &consumption_of(&request.binding))
@@ -9332,7 +9334,7 @@ pub(crate) mod tests {
                     &expected,
                     &consumption_of(&request.binding)
                 )),
-                MainnetPrecondition::AuditSegment
+                CheckedPrecondition::AuditSegment
             );
             assert_eq!(l.bytes(), before);
             expected.fresh_audit.segment = expected.recorded_audit.segment;
@@ -9368,7 +9370,7 @@ pub(crate) mod tests {
                 &l.expect(&request, &minted),
                 &consumption_of(&request.binding)
             )),
-            MainnetPrecondition::ProfileMismatch
+            CheckedPrecondition::ProfileMismatch
         );
         assert_eq!(l.bytes(), before);
         l.consume(&request, &minted, &consumption_of(&request.binding))
@@ -9418,7 +9420,7 @@ pub(crate) mod tests {
         let before = l.bytes();
         assert_eq!(
             refusal(l.store.invalidate_authorization(&other, minted.id, "test")),
-            MainnetPrecondition::ProfileMismatch
+            CheckedPrecondition::ProfileMismatch
         );
         assert_eq!(l.bytes(), before);
         l.consume(&request, &minted, &consumption_of(&request.binding))
@@ -9454,7 +9456,7 @@ pub(crate) mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use MainnetPrecondition as P;
+        use CheckedPrecondition as P;
         let breakages: [(&str, DomainBinding, SubmissionChange, P); 11] = [
             (
                 "inner: inner hash",
@@ -9563,7 +9565,7 @@ pub(crate) mod tests {
         let before = l.bytes();
         assert_eq!(
             refusal(l.consume(&second, &b, &final_envelope)),
-            MainnetPrecondition::InnerTxHash
+            CheckedPrecondition::InnerTxHash
         );
         assert_eq!(l.bytes(), before);
         l.consume(&first, &a, &final_envelope).unwrap();
@@ -10039,7 +10041,7 @@ pub(crate) mod tests {
                         matches!(
                             check_consumption(&wire, auth, other),
                             Err(WindowStoreError::AuthorizationRefused {
-                                precondition: MainnetPrecondition::BindingMismatch
+                                precondition: CheckedPrecondition::BindingMismatch
                             })
                         ),
                         "{:?} consumed by {:?}",
@@ -10279,10 +10281,10 @@ pub(crate) mod tests {
         let first = under_policy(l.request(tx(1), vec![]), T0 + APPROVAL_MS);
         let minted = l.mint(&first).unwrap();
         let again = under_policy(l.request(tx(1), vec![]), T0 + APPROVAL_MS);
-        assert_eq!(refusal(l.mint(&again)), MainnetPrecondition::DuplicateOpen);
+        assert_eq!(refusal(l.mint(&again)), CheckedPrecondition::DuplicateOpen);
         assert_eq!(
             refusal(l.mint(&l.request(tx(1), vec![]))),
-            MainnetPrecondition::DuplicateOpen,
+            CheckedPrecondition::DuplicateOpen,
             "an approval does not bypass an open policy record"
         );
         l.consume(&first, &minted, &consumption_of(&first.binding))
@@ -10296,7 +10298,7 @@ pub(crate) mod tests {
         let again_msg = under_policy(l.request(message(1), vec![]), T0 + APPROVAL_MS);
         assert_eq!(
             refusal(l.mint(&again_msg)),
-            MainnetPrecondition::DuplicateOpen
+            CheckedPrecondition::DuplicateOpen
         );
         l.consume(&msg, &minted_msg, &consumption_of(&msg.binding))
             .unwrap();
@@ -10306,7 +10308,7 @@ pub(crate) mod tests {
                 l.request(message(1), vec![]),
                 T0 + APPROVAL_MS
             ))),
-            MainnetPrecondition::DuplicateOpen
+            CheckedPrecondition::DuplicateOpen
         );
         l.clock.set(reminted.expires_at_ms);
         l.mint(&under_policy(
@@ -10334,7 +10336,7 @@ pub(crate) mod tests {
             let child = under_policy(child, T0 + APPROVAL_MS);
             assert_eq!(
                 refusal(l.mint(&child)),
-                MainnetPrecondition::IntentRecordMismatch
+                CheckedPrecondition::IntentRecordMismatch
             );
         }
         let l = Ledger::new();
@@ -10346,13 +10348,13 @@ pub(crate) mod tests {
         approval_child.parent = Some(parent.id);
         assert_eq!(
             refusal(l.mint(&approval_child)),
-            MainnetPrecondition::IntentRecordMismatch
+            CheckedPrecondition::IntentRecordMismatch
         );
         let mut other_policy = under_policy(l.request(x402(1), vec![]), T0 + APPROVAL_MS - 1);
         other_policy.parent = Some(parent.id);
         assert_eq!(
             refusal(l.mint(&other_policy)),
-            MainnetPrecondition::IntentRecordMismatch,
+            CheckedPrecondition::IntentRecordMismatch,
             "another policy authority is another authority"
         );
         let mut child = under_policy(l.request(x402(1), vec![]), T0 + APPROVAL_MS);
@@ -10617,7 +10619,7 @@ pub(crate) mod tests {
             claim.authority = authority.clone();
             assert_eq!(
                 refusal(l.store.claim_authorization(&l.profile, minted.id, &claim)),
-                MainnetPrecondition::AuthorityMismatch
+                CheckedPrecondition::AuthorityMismatch
             );
             let mut consume = l.expect(&request, &minted);
             consume.authority = authority;
@@ -10628,7 +10630,7 @@ pub(crate) mod tests {
                     &consume,
                     &consumption_of(&request.binding)
                 )),
-                MainnetPrecondition::AuthorityMismatch
+                CheckedPrecondition::AuthorityMismatch
             );
         }
         assert_eq!(l.bytes(), before);
@@ -10647,7 +10649,7 @@ pub(crate) mod tests {
                 &consume,
                 &consumption_of(&approved.binding)
             )),
-            MainnetPrecondition::AuthorityMismatch
+            CheckedPrecondition::AuthorityMismatch
         );
     }
 
@@ -10671,14 +10673,14 @@ pub(crate) mod tests {
         if let MintAuthority::Policy(binding) = &mut foreign.authority {
             binding.policy_digest = [8; 32];
         }
-        assert_eq!(refusal(l.mint(&foreign)), MainnetPrecondition::PolicyDigest);
+        assert_eq!(refusal(l.mint(&foreign)), CheckedPrecondition::PolicyDigest);
         let mut foreign = under_policy(l.request(tx(2), vec![]), T0 + APPROVAL_MS);
         if let MintAuthority::Policy(binding) = &mut foreign.authority {
             binding.policy_sequence = 8;
         }
         assert_eq!(
             refusal(l.mint(&foreign)),
-            MainnetPrecondition::PolicySequence
+            CheckedPrecondition::PolicySequence
         );
 
         let mut sealed = l.wire();
@@ -10691,7 +10693,7 @@ pub(crate) mod tests {
         l.store.seal_unchecked_for_test(&l.profile, &sealed);
         assert_eq!(
             refusal(l.consume(&request, &minted, &consumption_of(&request.binding))),
-            MainnetPrecondition::LifetimeInvalid
+            CheckedPrecondition::LifetimeInvalid
         );
     }
 
@@ -10806,7 +10808,7 @@ pub(crate) mod tests {
             });
             assert_eq!(
                 refusal(l.mint(&negative)),
-                MainnetPrecondition::HoldsMismatch
+                CheckedPrecondition::HoldsMismatch
             );
         }
         assert_eq!(l.bytes(), before);
@@ -11077,7 +11079,7 @@ pub(crate) mod tests {
         request.operation = None;
         assert_eq!(
             refusal(fx.store.mint_authorization(fx.fixture.profile(), &request)),
-            MainnetPrecondition::ApprovalNonceReused
+            CheckedPrecondition::ApprovalNonceReused
         );
         assert_eq!(fx.bytes(), before);
     }
@@ -11199,7 +11201,7 @@ pub(crate) mod tests {
                 matches!(
                     result,
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::ApprovalNonceReused
+                        precondition: CheckedPrecondition::ApprovalNonceReused
                     })
                 ),
                 "mint at {at}, execution expiry {expiry}: {result:?}"
@@ -11288,7 +11290,7 @@ pub(crate) mod tests {
                 now + 100,
                 MintOptions::default(),
             )),
-            MainnetPrecondition::ApprovalNonceReused,
+            CheckedPrecondition::ApprovalNonceReused,
             "another operation still refuses"
         );
         assert_eq!(fx.bytes(), before);
@@ -11315,7 +11317,7 @@ pub(crate) mod tests {
                 now + 100,
                 options,
             )),
-            MainnetPrecondition::ApprovalRevoked,
+            CheckedPrecondition::ApprovalRevoked,
             "a revoked record still refuses"
         );
     }
@@ -11359,7 +11361,7 @@ pub(crate) mod tests {
                     now + 100,
                     options,
                 )),
-                MainnetPrecondition::ApprovalRevoked
+                CheckedPrecondition::ApprovalRevoked
             );
         }
     }
@@ -11377,7 +11379,7 @@ pub(crate) mod tests {
                 fx.store
                     .mint_authorization(fx.fixture.profile(), &fx.mint_request())
             ),
-            MainnetPrecondition::ApprovalConsentMissing
+            CheckedPrecondition::ApprovalConsentMissing
         );
         assert_eq!(fx.bytes(), before);
     }
@@ -11414,7 +11416,7 @@ pub(crate) mod tests {
                             at + 100,
                             MintOptions::default(),
                         )),
-                        MainnetPrecondition::ApprovalExpired
+                        CheckedPrecondition::ApprovalExpired
                     );
                     assert!(result.is_err());
                     assert_eq!(fx.bytes(), before);
@@ -11512,12 +11514,12 @@ pub(crate) mod tests {
                     expect.predecessor = Some(AuthorizationId::from_bytes([99; 32]));
                     assert_eq!(
                         refusal(l.store.claim_authorization(&l.profile, minted.id, &expect)),
-                        MainnetPrecondition::BindingMismatch
+                        CheckedPrecondition::BindingMismatch
                     );
                     expect.intent_digest = Some([99; 32]);
                     assert_eq!(
                         refusal(l.store.claim_authorization(&l.profile, minted.id, &expect)),
-                        MainnetPrecondition::IntentMismatch
+                        CheckedPrecondition::IntentMismatch
                     );
                     assert_eq!(l.bytes(), before);
                 }
@@ -11530,19 +11532,19 @@ pub(crate) mod tests {
                 l.pin(7, [8; 32]);
                 assert_eq!(
                     refusal(l.store.claim_authorization(&l.profile, minted.id, &expect)),
-                    MainnetPrecondition::PredecessorMismatch
+                    CheckedPrecondition::PredecessorMismatch
                 );
                 assert_eq!(l.bytes(), before);
                 expect.predecessor = request.predecessor;
                 assert_eq!(
                     refusal(l.store.claim_authorization(&l.profile, minted.id, &expect)),
-                    MainnetPrecondition::AuthorityMismatch
+                    CheckedPrecondition::AuthorityMismatch
                 );
                 assert_eq!(l.bytes(), before);
                 expect.authority = request.authority.clone();
                 assert_eq!(
                     refusal(l.store.claim_authorization(&l.profile, minted.id, &expect)),
-                    MainnetPrecondition::PolicyPinMismatch
+                    CheckedPrecondition::PolicyPinMismatch
                 );
                 assert_eq!(l.bytes(), before);
                 l.pin(7, [7; 32]);
@@ -12457,7 +12459,7 @@ pub(crate) mod tests {
             );
             #[cfg(feature = "mainnet-write")]
             assert_eq!(
-                stellar_agent_core::error::WalletError::from(crate::mainnet::refusal::store_error(
+                stellar_agent_core::error::WalletError::from(crate::checked::refusal::store_error(
                     error
                 ))
                 .code(),

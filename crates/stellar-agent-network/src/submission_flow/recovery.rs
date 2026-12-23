@@ -2972,7 +2972,7 @@ pub(crate) mod tests {
             "owned wallet root is marked before the home guard"
         );
         let _guard_home = stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
-        use crate::mainnet::fixtures::{self, LedgerFixture, SEQUENCE, SIGNER_SEED};
+        use crate::checked::fixtures::{self, LedgerFixture, SEQUENCE, SIGNER_SEED};
         use crate::policy_state::operations::tests::{
             decide, not_included_proof, policy_authority,
         };
@@ -3079,7 +3079,7 @@ pub(crate) mod tests {
             "the exposure adds only the source and the submission ledger"
         );
         let exact = ReceiptProjectionIdentity {
-            unsigned_envelope_sha256: Some(crate::mainnet::digest::approval_subject_classic(
+            unsigned_envelope_sha256: Some(crate::checked::digest::approval_subject_classic(
                 unsigned.envelope_xdr(),
             )),
             destinations: Default::default(),

@@ -11,7 +11,7 @@ use stellar_agent_network::policy_state::{
 
 #[cfg(test)]
 pub(crate) fn staged(
-    fixture: &MainnetConsentFixture,
+    fixture: &ProtectedConsentFixture,
     context: &stellar_agent_network::MainnetWriteContext,
     kind: usize,
     memo: MemoFact,
@@ -22,7 +22,7 @@ pub(crate) fn staged(
 
 /// [`staged`] under `business_id`, paying `amount` for a payment.
 fn staged_as(
-    fixture: &MainnetConsentFixture,
+    fixture: &ProtectedConsentFixture,
     context: &stellar_agent_network::MainnetWriteContext,
     kind: usize,
     memo: MemoFact,
@@ -121,7 +121,7 @@ fn staged_as(
 
 #[cfg(test)]
 async fn confirm_staged(
-    fixture: &MainnetConsentFixture,
+    fixture: &ProtectedConsentFixture,
     context: &stellar_agent_network::MainnetWriteContext,
     summary: &MainnetWriteSummary,
     handle: &OperationHandle,
@@ -140,7 +140,7 @@ async fn confirm_staged(
 }
 
 pub(crate) fn park_staged(
-    fixture: &MainnetConsentFixture,
+    fixture: &ProtectedConsentFixture,
     context: &stellar_agent_network::MainnetWriteContext,
     intent: &ClassicIntent,
     summary: &MainnetWriteSummary,
@@ -227,7 +227,7 @@ async fn canonical_recovery_keeps_signed_clocks() {
                 stellar_agent_core::approval::attest::attest_and_persist_with_row(
                     &mut store,
                     &entry,
-                    &stellar_agent_core::approval::mainnet_fixtures::ATTESTATION_KEY,
+                    &stellar_agent_core::approval::protected_fixtures::ATTESTATION_KEY,
                     &fixture.binding(),
                     stellar_agent_core::approval::Surface::Cli,
                     ConsentAudit::Writer(&mut writer.lock().unwrap()),
@@ -239,7 +239,7 @@ async fn canonical_recovery_keeps_signed_clocks() {
                 stellar_agent_core::approval::attest_and_persist(
                     &mut store,
                     &entry,
-                    &stellar_agent_core::approval::mainnet_fixtures::ATTESTATION_KEY,
+                    &stellar_agent_core::approval::protected_fixtures::ATTESTATION_KEY,
                     &fixture.binding(),
                     stellar_agent_core::approval::Surface::Cli,
                     ConsentAudit::Writer(&mut writer.lock().unwrap()),
@@ -879,7 +879,7 @@ async fn revoke_after_waiting_expiry_stops_the_recovered_consent() {
     stellar_agent_core::approval::attest_and_persist(
         &mut store,
         &entry,
-        &stellar_agent_core::approval::mainnet_fixtures::ATTESTATION_KEY,
+        &stellar_agent_core::approval::protected_fixtures::ATTESTATION_KEY,
         &fixture.binding(),
         stellar_agent_core::approval::Surface::Cli,
         ConsentAudit::Writer(&mut writer.lock().unwrap()),

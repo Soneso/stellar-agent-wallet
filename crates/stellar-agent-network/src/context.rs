@@ -209,7 +209,7 @@ impl std::fmt::Debug for NetworkContext {
 
 /// Endpoint flags supplied at a checked-context boundary.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct MainnetEndpointFlags {
+pub struct CheckedEndpointFlags {
     /// An explicit chain selection, which must match the requested actual chain.
     pub network: Option<Caip2>,
     /// Whether the primary URL was overridden.
@@ -255,10 +255,10 @@ pub struct Mainnet {
 /// ```
 /// Mainnet test helpers remain absent in this build:
 /// ```compile_fail,E0432
-/// use stellar_agent_network::mainnet::test_support;
+/// use stellar_agent_network::checked::test_support;
 /// ```
 /// ```compile_fail,E0599
-/// use stellar_agent_network::mainnet::authorization::MainnetTxSignAuthorization;
+/// use stellar_agent_network::checked::authorization::MainnetTxSignAuthorization;
 /// let _ = MainnetTxSignAuthorization::for_crate_tests;
 /// ```
 #[cfg(not(feature = "mainnet-write"))]
@@ -357,7 +357,7 @@ impl NetworkContext {
         merged: &Profile,
         resolved: &stellar_agent_core::profile::name::ResolvedProfileName,
         profiles_dir: &std::path::Path,
-        flags: MainnetEndpointFlags,
+        flags: CheckedEndpointFlags,
     ) -> Result<MainnetWriteContext, WalletError> {
         MainnetWriteContext::checked(merged, resolved, profiles_dir, flags)
     }
@@ -374,7 +374,7 @@ impl NetworkContext {
         merged: &Profile,
         resolved: &stellar_agent_core::profile::name::ResolvedProfileName,
         profiles_dir: &std::path::Path,
-        flags: MainnetEndpointFlags,
+        flags: CheckedEndpointFlags,
     ) -> Result<CheckedWriteContext<Testnet>, WalletError> {
         CheckedWriteContext::from_selected(
             Testnet { _private: () },
@@ -384,14 +384,14 @@ impl NetworkContext {
             flags,
         )
         .map_err(|error| match error {
-            crate::mainnet::refusal::AuthorizedPathError::Refused(precondition) => {
+            crate::checked::refusal::AuthorizedPathError::Refused(precondition) => {
                 stellar_agent_core::error::ValidationError::ConfigInvalid {
                     component: "profile",
                     reason: precondition.label().to_owned(),
                 }
                 .into()
             }
-            crate::mainnet::refusal::AuthorizedPathError::Wallet(error) => error,
+            crate::checked::refusal::AuthorizedPathError::Wallet(error) => error,
         })
     }
 }
@@ -401,7 +401,7 @@ impl MainnetWriteContext {
         merged: &Profile,
         resolved: &stellar_agent_core::profile::name::ResolvedProfileName,
         profiles_dir: &std::path::Path,
-        flags: MainnetEndpointFlags,
+        flags: CheckedEndpointFlags,
     ) -> Result<Self, WalletError> {
         #[cfg(feature = "mainnet-write")]
         {
@@ -413,7 +413,7 @@ impl MainnetWriteContext {
                 flags,
             )
             .map_err(|error| match error {
-                crate::mainnet::refusal::AuthorizedPathError::Refused(precondition) => {
+                crate::checked::refusal::AuthorizedPathError::Refused(precondition) => {
                     tracing::warn!(
                         path = "mainnet_write_context",
                         precondition = precondition.label(),
@@ -421,7 +421,7 @@ impl MainnetWriteContext {
                     );
                     stellar_agent_core::error::NetworkError::MainnetWriteForbidden.into()
                 }
-                crate::mainnet::refusal::AuthorizedPathError::Wallet(error) => error,
+                crate::checked::refusal::AuthorizedPathError::Wallet(error) => error,
             })
         }
         #[cfg(not(feature = "mainnet-write"))]
@@ -443,9 +443,9 @@ impl<C: CheckedChain> CheckedWriteContext<C> {
         merged: &Profile,
         resolved: &stellar_agent_core::profile::name::ResolvedProfileName,
         profiles_dir: &std::path::Path,
-        flags: MainnetEndpointFlags,
-    ) -> Result<Self, crate::mainnet::refusal::AuthorizedPathError> {
-        use crate::mainnet::refusal::{MainnetPrecondition as P, require};
+        flags: CheckedEndpointFlags,
+    ) -> Result<Self, crate::checked::refusal::AuthorizedPathError> {
+        use crate::checked::refusal::{CheckedPrecondition as P, require};
         use stellar_agent_core::error::ValidationError;
         use stellar_agent_core::profile::{
             loader::{ProfileLoadError, load_from_dir_without_overlays},
@@ -605,16 +605,16 @@ impl<C: CheckedChain> CheckedWriteContext<C> {
     /// credential errors are preserved.
     pub fn oracle_client(
         &self,
-        enablement: &stellar_agent_core::mainnet::enablement::EnablementRecord,
+        enablement: &stellar_agent_core::protected::enablement::EnablementRecord,
     ) -> Result<Option<StellarRpcClient>, WalletError> {
-        use crate::mainnet::refusal::{MainnetAuthorizationError, MainnetPrecondition as P};
+        use crate::checked::refusal::{CheckedAuthorizationError, CheckedPrecondition as P};
         let signed = enablement.profile() == self.profile_name()
             && self
                 .snapshot
                 .oracle_provider_url
                 .as_ref()
                 .and_then(|url| {
-                    stellar_agent_core::mainnet::enablement::normalize_endpoint_host(url.as_str())
+                    stellar_agent_core::protected::enablement::normalize_endpoint_host(url.as_str())
                         .ok()
                 })
                 .is_some_and(|host| host == enablement.oracle_host());
@@ -624,7 +624,7 @@ impl<C: CheckedChain> CheckedWriteContext<C> {
                 precondition = P::WitnessOracleUnbound.label(),
                 "mainnet authorization refused"
             );
-            return Err(MainnetAuthorizationError::Refused(P::WitnessOracleUnbound).into());
+            return Err(CheckedAuthorizationError::Refused(P::WitnessOracleUnbound).into());
         }
         crate::cross_check::OracleEndpoint::from_context_for_write(
             &self.snapshot,
@@ -864,7 +864,7 @@ mod tests {
             profile,
             &stellar_agent_core::profile::name::ResolvedProfileName::from_flag("context"),
             dir,
-            MainnetEndpointFlags::default(),
+            CheckedEndpointFlags::default(),
         )
     }
 
@@ -916,7 +916,7 @@ mod tests {
         with_checked_testnet(|profile, dir| {
             let mut selected = ResolvedProfileName::from_flag("context");
             let absent = dir.join("absent");
-            let bad_flags = MainnetEndpointFlags {
+            let bad_flags = CheckedEndpointFlags {
                 network: Some(Caip2::Mainnet),
                 rpc_url: true,
                 secondary_rpc_url: true,
@@ -940,11 +940,11 @@ mod tests {
             selected = ResolvedProfileName::from_flag("context");
             for flags in [
                 bad_flags,
-                MainnetEndpointFlags {
+                CheckedEndpointFlags {
                     secondary_rpc_url: true,
                     ..Default::default()
                 },
-                MainnetEndpointFlags {
+                CheckedEndpointFlags {
                     rpc_url: true,
                     ..Default::default()
                 },
@@ -960,7 +960,7 @@ mod tests {
                         &profile,
                         &selected,
                         dir,
-                        MainnetEndpointFlags {
+                        CheckedEndpointFlags {
                             network,
                             ..Default::default()
                         }
@@ -1008,7 +1008,7 @@ mod tests {
                     &profile,
                     &selected,
                     &absent,
-                    MainnetEndpointFlags {
+                    CheckedEndpointFlags {
                         network: Some(Caip2::Mainnet),
                         ..Default::default()
                     }
@@ -1350,7 +1350,7 @@ mod tests {
         profile: &Profile,
         name: &str,
         dir: &std::path::Path,
-    ) -> stellar_agent_core::mainnet::enablement::EnablementRecord {
+    ) -> stellar_agent_core::protected::enablement::EnablementRecord {
         use sha2::Digest as _;
         use stellar_agent_core::policy::v1::{
             PolicyStateStore, canonical, signature,
@@ -1415,7 +1415,7 @@ mod tests {
             PinMode::CompareOnly,
         )
         .unwrap();
-        stellar_agent_core::mainnet::enablement::verify_enablement(
+        stellar_agent_core::protected::enablement::verify_enablement(
             &policy,
             name,
             stellar_agent_core::profile::name::ProfileNameSource::Flag,
@@ -1686,7 +1686,7 @@ mod tests {
                     &profile,
                     &selected,
                     dir,
-                    MainnetEndpointFlags {
+                    CheckedEndpointFlags {
                         rpc_url: true,
                         ..Default::default()
                     },
@@ -2049,7 +2049,7 @@ mod tests {
             &profile,
             &resolved,
             &dir.path().join("absent"),
-            MainnetEndpointFlags::default(),
+            CheckedEndpointFlags::default(),
         )
         .unwrap_err();
         #[cfg(not(feature = "mainnet-write"))]
@@ -2066,8 +2066,8 @@ mod tests {
         profile: &Profile,
         resolved: &stellar_agent_core::profile::name::ResolvedProfileName,
         dir: &std::path::Path,
-        flags: MainnetEndpointFlags,
-    ) -> crate::mainnet::MainnetPrecondition {
+        flags: CheckedEndpointFlags,
+    ) -> crate::checked::CheckedPrecondition {
         match MainnetWriteContext::from_selected(
             Mainnet { _private: () },
             profile,
@@ -2077,7 +2077,7 @@ mod tests {
         )
         .unwrap_err()
         {
-            crate::mainnet::refusal::AuthorizedPathError::Refused(p) => p,
+            crate::checked::refusal::AuthorizedPathError::Refused(p) => p,
             error => unreachable!("{error:?}"),
         }
     }
@@ -2098,7 +2098,7 @@ mod tests {
             &profile,
             &resolved,
             dir.path(),
-            MainnetEndpointFlags {
+            CheckedEndpointFlags {
                 network: Some(Caip2::Mainnet),
                 ..Default::default()
             },
@@ -2171,9 +2171,9 @@ mod tests {
                     &profile,
                     &resolved,
                     dir.path(),
-                    MainnetEndpointFlags::default()
+                    CheckedEndpointFlags::default()
                 ),
-                crate::mainnet::MainnetPrecondition::NameSourceNotFlag
+                crate::checked::CheckedPrecondition::NameSourceNotFlag
             );
         }
     }
@@ -2192,9 +2192,9 @@ mod tests {
                 &profile,
                 &resolved,
                 dir.path(),
-                MainnetEndpointFlags::default()
+                CheckedEndpointFlags::default()
             ),
-            crate::mainnet::MainnetPrecondition::DefaultProfile
+            crate::checked::CheckedPrecondition::DefaultProfile
         );
     }
 
@@ -2207,22 +2207,22 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let (dir, profile, resolved) = stored_context_profile();
         for flags in [
-            MainnetEndpointFlags {
+            CheckedEndpointFlags {
                 network: Some(Caip2::Testnet),
                 ..Default::default()
             },
-            MainnetEndpointFlags {
+            CheckedEndpointFlags {
                 rpc_url: true,
                 ..Default::default()
             },
-            MainnetEndpointFlags {
+            CheckedEndpointFlags {
                 secondary_rpc_url: true,
                 ..Default::default()
             },
         ] {
             assert_eq!(
                 refusal(&profile, &resolved, dir.path(), flags),
-                crate::mainnet::MainnetPrecondition::EndpointFlagRefused
+                crate::checked::CheckedPrecondition::EndpointFlagRefused
             );
         }
     }
@@ -2253,12 +2253,12 @@ mod tests {
         );
         assert_eq!(
             refusal(&profile, &resolved, dir.path(), Default::default()),
-            crate::mainnet::MainnetPrecondition::DiskViewMismatch
+            crate::checked::CheckedPrecondition::DiskViewMismatch
         );
         std::fs::write(dir.path().join("context.toml"), original).unwrap();
         assert_eq!(
             refusal(&explicit, &resolved, dir.path(), Default::default()),
-            crate::mainnet::MainnetPrecondition::DiskViewMismatch
+            crate::checked::CheckedPrecondition::DiskViewMismatch
         );
         for field in ["secondary", "passphrase"] {
             let mut merged = profile.clone();
@@ -2277,9 +2277,9 @@ mod tests {
                     &merged,
                     &resolved,
                     dir.path(),
-                    MainnetEndpointFlags::default()
+                    CheckedEndpointFlags::default()
                 ),
-                crate::mainnet::MainnetPrecondition::DiskViewMismatch,
+                crate::checked::CheckedPrecondition::DiskViewMismatch,
                 "{field} drift must refuse"
             );
         }
@@ -2290,9 +2290,9 @@ mod tests {
                 &merged,
                 &resolved,
                 dir.path(),
-                MainnetEndpointFlags::default()
+                CheckedEndpointFlags::default()
             ),
-            crate::mainnet::MainnetPrecondition::DiskViewMismatch
+            crate::checked::CheckedPrecondition::DiskViewMismatch
         );
         merged = profile;
         merged.chain_id = Caip2::Testnet;
@@ -2302,9 +2302,9 @@ mod tests {
                 &merged,
                 &resolved,
                 dir.path(),
-                MainnetEndpointFlags::default()
+                CheckedEndpointFlags::default()
             ),
-            crate::mainnet::MainnetPrecondition::DiskViewMismatch
+            crate::checked::CheckedPrecondition::DiskViewMismatch
         );
     }
 
@@ -2346,9 +2346,9 @@ mod tests {
                 &merged,
                 &resolved,
                 dir.path(),
-                MainnetEndpointFlags::default()
+                CheckedEndpointFlags::default()
             ),
-            crate::mainnet::MainnetPrecondition::DiskViewMismatch
+            crate::checked::CheckedPrecondition::DiskViewMismatch
         );
         merged.oracle_provider_url = None;
         assert_eq!(
@@ -2356,9 +2356,9 @@ mod tests {
                 &merged,
                 &resolved,
                 dir.path(),
-                MainnetEndpointFlags::default()
+                CheckedEndpointFlags::default()
             ),
-            crate::mainnet::MainnetPrecondition::DiskViewMismatch
+            crate::checked::CheckedPrecondition::DiskViewMismatch
         );
         assert!(
             MainnetWriteContext::from_selected(
@@ -2366,7 +2366,7 @@ mod tests {
                 &profile,
                 &resolved,
                 dir.path(),
-                MainnetEndpointFlags::default()
+                CheckedEndpointFlags::default()
             )
             .is_ok(),
             "the stored oracle URL as merged builds the context"
@@ -2388,9 +2388,9 @@ mod tests {
                 &profile,
                 &resolved,
                 dir.path(),
-                MainnetEndpointFlags::default()
+                CheckedEndpointFlags::default()
             ),
-            crate::mainnet::MainnetPrecondition::ChainNotMainnet
+            crate::checked::CheckedPrecondition::ChainNotMainnet
         );
     }
 
@@ -2410,9 +2410,9 @@ mod tests {
                 &profile,
                 &resolved,
                 dir.path(),
-                MainnetEndpointFlags::default()
+                CheckedEndpointFlags::default()
             ),
-            crate::mainnet::MainnetPrecondition::DerivedNameMismatch
+            crate::checked::CheckedPrecondition::DerivedNameMismatch
         );
     }
 

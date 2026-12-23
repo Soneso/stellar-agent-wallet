@@ -3751,7 +3751,7 @@ pub(crate) mod tests {
             assert!(open[0][0].claimed_at_ms.is_some());
             assert_eq!(
                 open[0][0].consumer,
-                stellar_agent_network::mainnet::MainnetConsumer::CliCreateAccount
+                stellar_agent_network::checked::CheckedConsumer::CliCreateAccount
             );
             assert_eq!(*calls.lock().unwrap(), ["construct", "sign_tx_payload"]);
         }
@@ -4278,12 +4278,12 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn protected_accounts_create_rejects_unsupported_endpoint_protocol() {
-        use stellar_agent_core::approval::mainnet_fixtures::{
-            ENDPOINT_HOST, MainnetConsentFixture, ORACLE_HOST,
+        use stellar_agent_core::approval::protected_fixtures::{
+            ENDPOINT_HOST, ORACLE_HOST, ProtectedConsentFixture,
         };
         use stellar_agent_core::profile::caip2::Caip2;
         let name = "create-probe";
-        let fixture = MainnetConsentFixture::on_chain(name, Caip2::Testnet);
+        let fixture = ProtectedConsentFixture::on_chain(name, Caip2::Testnet);
         fixture.write_signed(&fixture.policy_body(
             2,
             &[&stellar_agent_test_support::webauthn::fixture_authenticator()],

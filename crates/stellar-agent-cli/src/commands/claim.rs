@@ -906,13 +906,13 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn protected_claim_helpers_require_supported_endpoint_protocol() {
-        use stellar_agent_core::approval::mainnet_fixtures::{
-            ENDPOINT_HOST, MainnetConsentFixture, ORACLE_HOST,
+        use stellar_agent_core::approval::protected_fixtures::{
+            ENDPOINT_HOST, ORACLE_HOST, ProtectedConsentFixture,
         };
         let name = "claim-probe";
         let seed = [8; 32];
         let source = stellar_agent_test_support::signed_envelope::account_id_for_seed(seed);
-        let fixture = MainnetConsentFixture::with_chain_profile(
+        let fixture = ProtectedConsentFixture::with_chain_profile(
             name,
             stellar_agent_core::profile::caip2::Caip2::Testnet,
             |profile| profile.mcp_signer_default.account = source.clone(),
@@ -4462,7 +4462,7 @@ decision = "allow"
                 OperationKind::Claim,
                 &envelope,
                 payload(10),
-                crate::commands::policy_engine::MainnetVerdict::Allow,
+                crate::commands::policy_engine::ProtectedVerdict::Allow,
             )
             .unwrap();
             let store = stellar_agent_network::policy_state::PersistedWindowStore::for_profile(
@@ -4479,7 +4479,7 @@ decision = "allow"
                 OperationKind::Claim,
                 &envelope,
                 payload(20),
-                crate::commands::policy_engine::MainnetVerdict::Allow,
+                crate::commands::policy_engine::ProtectedVerdict::Allow,
             )
             .unwrap_err();
             assert_eq!(error.code(), "operation.business_id_conflict");
@@ -4927,7 +4927,7 @@ decision = "allow"
                 NetworkContext::mainnet_write,
                 &profile,
                 &stellar_agent_core::profile::name::resolve_profile_name(Some(fixture.name)),
-                stellar_agent_network::MainnetEndpointFlags::default(),
+                stellar_agent_network::CheckedEndpointFlags::default(),
             )
             .unwrap();
             let policy = crate::commands::policy_engine::load_mainnet_policy_engine(
@@ -5562,7 +5562,7 @@ decision = "allow"
             assert_eq!(open.len(), 1, "{open:?}");
             assert_eq!(
                 open[0].consumer,
-                stellar_agent_network::mainnet::MainnetConsumer::CliClaim
+                stellar_agent_network::checked::CheckedConsumer::CliClaim
             );
             let summaries = fixture.summaries();
             assert_eq!(summaries.len(), 1);
@@ -5825,7 +5825,7 @@ decision = "allow"
             assert!(open[0][0].claimed_at_ms.is_some());
             assert_eq!(
                 open[0][0].consumer,
-                stellar_agent_network::mainnet::MainnetConsumer::CliClaim
+                stellar_agent_network::checked::CheckedConsumer::CliClaim
             );
             assert_eq!(*calls.lock().unwrap(), ["construct", "sign_tx_payload"]);
         }

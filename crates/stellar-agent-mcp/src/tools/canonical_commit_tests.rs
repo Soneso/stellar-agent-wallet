@@ -3669,18 +3669,18 @@ async fn canonical_commit_under_a_stale_policy_digest_reads_nothing() {
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn canonical_mint_preserves_delivery_readiness_and_entry_order() {
-    use stellar_agent_network::mainnet::MainnetConsumer;
+    use stellar_agent_network::checked::CheckedConsumer;
     use stellar_agent_network::policy_state::approvals::ConsentEvidenceEnforcementGuard;
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
     for tool in Tool::ALL {
         let consumer = match tool {
-            Tool::Pay => MainnetConsumer::McpPay,
-            Tool::CreateAccount => MainnetConsumer::McpCreateAccount,
-            Tool::Claim => MainnetConsumer::McpClaim,
-            Tool::Trustline => MainnetConsumer::McpTrustline,
+            Tool::Pay => CheckedConsumer::McpPay,
+            Tool::CreateAccount => CheckedConsumer::McpCreateAccount,
+            Tool::Claim => CheckedConsumer::McpClaim,
+            Tool::Trustline => CheckedConsumer::McpTrustline,
         };
-        let kind = stellar_agent_network::mainnet::resolve::classic_consumer_tools(consumer)
+        let kind = stellar_agent_network::checked::resolve::classic_consumer_tools(consumer)
             .unwrap()
             .approved_kind;
         for dropped in [true, false] {
@@ -3812,18 +3812,18 @@ async fn canonical_mint_preserves_delivery_readiness_and_entry_order() {
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn canonical_mint_fault_barriers_precede_signing() {
-    use stellar_agent_network::mainnet::MainnetConsumer;
+    use stellar_agent_network::checked::CheckedConsumer;
     use stellar_agent_network::policy_state::approvals::ConsentEvidenceEnforcementGuard;
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
     for tool in Tool::ALL {
         let consumer = match tool {
-            Tool::Pay => MainnetConsumer::McpPay,
-            Tool::CreateAccount => MainnetConsumer::McpCreateAccount,
-            Tool::Claim => MainnetConsumer::McpClaim,
-            Tool::Trustline => MainnetConsumer::McpTrustline,
+            Tool::Pay => CheckedConsumer::McpPay,
+            Tool::CreateAccount => CheckedConsumer::McpCreateAccount,
+            Tool::Claim => CheckedConsumer::McpClaim,
+            Tool::Trustline => CheckedConsumer::McpTrustline,
         };
-        let kind = stellar_agent_network::mainnet::resolve::classic_consumer_tools(consumer)
+        let kind = stellar_agent_network::checked::resolve::classic_consumer_tools(consumer)
             .unwrap()
             .approved_kind;
         for case in ["orphan", "future_audit", "past_end", "ready_before_source"] {

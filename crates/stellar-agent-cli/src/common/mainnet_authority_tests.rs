@@ -957,9 +957,9 @@ async fn cli_policy_refusals_render_once_at_the_boundary() {
     use crate::common::mainnet_confirm::{CliAuthorityRefusal, render_authority_refusal};
     use crate::common::mainnet_write::{checked_context, mainnet_profiles_dir};
     use crate::common::mainnet_write_fixture::{NEW_ACCOUNT, TRUSTLINE_ASSET};
-    use stellar_agent_core::mainnet::decision::MainnetRefusal;
     use stellar_agent_core::policy::ToolValueKind;
     use stellar_agent_core::profile::name::{ProfileNameSource, resolve_profile_name};
+    use stellar_agent_core::protected::decision::ProtectedRefusal;
     let names = [
         [
             "boundary-pay-deny",
@@ -1031,9 +1031,9 @@ async fn cli_policy_refusals_render_once_at_the_boundary() {
                 panic!("the evaluation must refuse")
             };
             match (&refusal, case) {
-                (CliAuthorityRefusal::Refusal(MainnetRefusal::Denied { .. }), 0)
-                | (CliAuthorityRefusal::Refusal(MainnetRefusal::Engine(_)), 1)
-                | (CliAuthorityRefusal::Refusal(MainnetRefusal::Clock(_)), 2) => {}
+                (CliAuthorityRefusal::Refusal(ProtectedRefusal::Denied { .. }), 0)
+                | (CliAuthorityRefusal::Refusal(ProtectedRefusal::Engine(_)), 1)
+                | (CliAuthorityRefusal::Refusal(ProtectedRefusal::Clock(_)), 2) => {}
                 _ => panic!("unexpected typed refusal: {refusal:?}"),
             }
             let (code, message) = match case {
@@ -1086,7 +1086,7 @@ async fn cli_policy_refusals_render_once_at_the_boundary() {
     assert!(!body.contains("Envelope"));
     assert!(!body.contains("render_authority_refusal"));
     assert!(!body.contains("unexpected_decision()"));
-    assert!(body.contains("MainnetAuthority::from_decision(&decision, None)"));
+    assert!(body.contains("ProtectedAuthority::from_decision(&decision, None)"));
     assert!(body.contains("AuthorityRefusal::Internal(error)"));
     let source = include_str!("../commands/pay.rs");
     let start = source.find("evaluate_mainnet_policy(").unwrap();
@@ -1263,7 +1263,7 @@ fn every_value_verb_refuses_without_the_signed_policy_or_enablement() {
 
             let context = format!("{} without the enablement", verb.name());
             let mut fixture = verb.spec(enable).build().await;
-            let entry = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+            let entry = stellar_agent_core::profile::schema::protections_enablement_entry_ref(
                 &fixture.profile().policy_window_state_key_id,
             );
             let value = keyring_core::Entry::new(&entry.service, &entry.account)
@@ -1451,7 +1451,7 @@ impl SignedBrowser {
     }
 
     fn request(&self, method: &str, path: &str) -> reqwest::RequestBuilder {
-        use stellar_agent_core::approval::mainnet_fixtures::SIGNED_ORIGIN;
+        use stellar_agent_core::approval::protected_fixtures::SIGNED_ORIGIN;
         self.client
             .request(
                 method.parse().unwrap(),
@@ -1466,7 +1466,7 @@ impl SignedBrowser {
     /// the signed origin, with sign count `count`.
     fn assert(options: &Value, count: u32) -> Value {
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-        use stellar_agent_core::approval::mainnet_fixtures::{SIGNED_ORIGIN, SIGNED_RP_ID};
+        use stellar_agent_core::approval::protected_fixtures::{SIGNED_ORIGIN, SIGNED_RP_ID};
         let assertion = stellar_agent_test_support::webauthn::fixture_authenticator().assert(
             URL_SAFE_NO_PAD
                 .decode(options["challenge"].as_str().unwrap())
@@ -1591,12 +1591,12 @@ async fn every_value_verb_commits_on_consent_at_the_signed_origin() {
         let presence = &rows[0]["mainnet_presence"];
         assert_eq!(
             presence["webauthn_origin"],
-            stellar_agent_core::approval::mainnet_fixtures::SIGNED_ORIGIN,
+            stellar_agent_core::approval::protected_fixtures::SIGNED_ORIGIN,
             "{context}: the consent comes from the signed origin: {rows:?}"
         );
         assert_eq!(
             presence["rp_id"],
-            stellar_agent_core::approval::mainnet_fixtures::SIGNED_RP_ID,
+            stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID,
             "{context}: {rows:?}"
         );
         // The canonical send keeps its approval for a successor attempt:
@@ -1622,10 +1622,10 @@ async fn every_value_verb_commits_on_consent_at_the_signed_origin() {
         )
         .unwrap();
         // A canonical entry's subject is the intent digest
-        // (`operation_entry/preparation.rs`, `stage_pending`), whose mainnet
+        // (`operation_entry/preparation.rs`, `stage_pending`), whose protected
         // consent layout is version 6 (`approval/attestation.rs`,
-        // `MAINNET_INTENT_ATTESTATION_VERSION`, chosen by
-        // `mainnet_attestation_version`).
+        // `PROTECTED_INTENT_ATTESTATION_VERSION`, chosen by
+        // `protected_attestation_version`).
         assert_eq!(
             store.get(&nonce).unwrap().attestation_version,
             6,
@@ -2902,7 +2902,7 @@ fn signed_origin_consent_failures(
     fixture: &MainnetFixture,
     nonce: &str,
 ) -> Vec<String> {
-    use stellar_agent_core::approval::mainnet_fixtures::{SIGNED_ORIGIN, SIGNED_RP_ID};
+    use stellar_agent_core::approval::protected_fixtures::{SIGNED_ORIGIN, SIGNED_RP_ID};
     let rows = fixture.audit_rows("approval_attested");
     let [row] = rows.as_slice() else {
         return vec![format!("{context}: one consent row: {rows:?}")];

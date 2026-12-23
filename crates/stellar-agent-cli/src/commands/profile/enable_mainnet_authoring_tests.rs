@@ -260,7 +260,7 @@ fn authoring_nonce_recheck_refuses_concurrent_state() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     use std::sync::atomic::{AtomicUsize, Ordering};
     let profile = Fixture::profile();
-    let coordinate = mainnet_enablement_entry_ref(&profile.policy_window_state_key_id);
+    let coordinate = protections_enablement_entry_ref(&profile.policy_window_state_key_id);
     let hook_coordinate = coordinate.clone();
     let probes = Arc::new(AtomicUsize::new(0));
     let count = probes.clone();

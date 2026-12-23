@@ -21,9 +21,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 use stellar_agent_core::{
     approval::{
-        DEFAULT_TTL_MS, PendingApproval, PendingApprovalStore,
-        mainnet_fixtures::{ENABLEMENT_NONCE, policy_body_for, signed_policy_text},
-        process_uid_for_attestation,
+        DEFAULT_TTL_MS, PendingApproval, PendingApprovalStore, process_uid_for_attestation,
+        protected_fixtures::{ENABLEMENT_NONCE, policy_body_for, signed_policy_text},
     },
     policy::v1::{
         PolicyStateStore,
@@ -33,7 +32,7 @@ use stellar_agent_core::{
         loader::save_new_to_dir,
         schema::{
             KeyringEntryRef, Profile, default_policy_window_state_path_for,
-            mainnet_enablement_entry_ref,
+            protections_enablement_entry_ref,
         },
     },
 };
@@ -101,9 +100,9 @@ const PROTECTION_KEY: [u8; 32] = [9; 32];
 #[test]
 #[serial]
 fn approve_yes_refuses_protected_testnet_before_effects() {
-    use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+    use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
     use stellar_agent_core::profile::caip2::Caip2;
-    let fixture = MainnetConsentFixture::on_chain(NAME, Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain(NAME, Caip2::Testnet);
     let entry = fixture.payment(DEFAULT_TTL_MS);
     for state in ["missing", "pending", "attested"] {
         if state == "pending" {
@@ -119,7 +118,7 @@ fn approve_yes_refuses_protected_testnet_before_effects() {
             stellar_agent_core::approval::attest::attest_and_persist(
                 &mut store,
                 &entry,
-                &stellar_agent_core::approval::mainnet_fixtures::ATTESTATION_KEY,
+                &stellar_agent_core::approval::protected_fixtures::ATTESTATION_KEY,
                 &fixture.binding(),
                 stellar_agent_core::approval::attest::Surface::Cli,
                 stellar_agent_core::approval::attest::ConsentAudit::Writer(&mut writer),
@@ -200,8 +199,8 @@ pub(crate) fn sign_presence_policy(home: &Path, name: &str, profile: &Profile) {
         &profile.policy_window_state_key_id.account,
     )
     .unwrap();
-    let host =
-        stellar_agent_core::mainnet::enablement::normalize_endpoint_host(&profile.rpc_url).unwrap();
+    let host = stellar_agent_core::protected::enablement::normalize_endpoint_host(&profile.rpc_url)
+        .unwrap();
     let body = policy_body_for(
         name,
         &host,
@@ -228,7 +227,7 @@ pub(crate) fn sign_presence_policy(home: &Path, name: &str, profile: &Profile) {
     )
     .expect("the signed presence policy loads and pins");
     put(
-        &mainnet_enablement_entry_ref(&profile.policy_window_state_key_id),
+        &protections_enablement_entry_ref(&profile.policy_window_state_key_id),
         ENABLEMENT_NONCE,
     );
 }
@@ -285,7 +284,7 @@ fn protected_home_with(
     )
     .audit_log_path(home.join("audit").join("presence.jsonl"))
     .build();
-    stellar_agent_core::approval::mainnet_fixtures::set_fixture_oracle(&mut profile);
+    stellar_agent_core::approval::protected_fixtures::set_fixture_oracle(&mut profile);
     if !chain.is_mainnet() {
         let mut value = serde_json::to_value(&profile).unwrap();
         value["chain_id"] = chain.caip2_str().into();
@@ -551,7 +550,7 @@ mod signed {
         process::Command,
         time::{Duration, Instant},
     };
-    use stellar_agent_core::approval::mainnet_fixtures::{
+    use stellar_agent_core::approval::protected_fixtures::{
         SIGNED_ORIGIN, SIGNED_RP_ID, policy_body_with_origin,
     };
 
@@ -608,9 +607,10 @@ mod signed {
                 &dir.path().join("profiles"),
             )
             .unwrap();
-            let host =
-                stellar_agent_core::mainnet::enablement::normalize_endpoint_host(&profile.rpc_url)
-                    .unwrap();
+            let host = stellar_agent_core::protected::enablement::normalize_endpoint_host(
+                &profile.rpc_url,
+            )
+            .unwrap();
             let body = policy_body_with_origin(
                 NAME,
                 &host,
@@ -1326,23 +1326,23 @@ mod signed {
                 witness::{ApprovalExpectation, ApprovedKind, verify_approval},
             },
             audit_log::PolicyDecision,
-            mainnet::enablement::verify_enablement,
             profile::{
                 name::{ProfileNameSource, ResolvedProfileName},
                 receipt::ReceiptStore,
                 schema::signer_identity_entry_ref,
                 signer_identity::SignerIdentityRecord,
             },
+            protected::enablement::verify_enablement,
         };
         use stellar_agent_network::{
-            MainnetEndpointFlags, NetworkContext,
-            keyring::{EnrolledRole, enrolled_signer},
-            mainnet::{
-                MainnetConsumer,
+            CheckedEndpointFlags, NetworkContext,
+            checked::{
+                CheckedConsumer,
                 audit_readiness::audit_readiness,
-                authority::MainnetAuthority,
+                authority::ProtectedAuthority,
                 resolve::{TxSignRequest, resolve_tx_sign},
             },
+            keyring::{EnrolledRole, enrolled_signer},
             operation_entry::begin_classic_attempt,
             policy_state::{BusinessId, LookupOutcome, OperationRecorder, PersistedWindowStore},
             signing::{
@@ -1402,7 +1402,7 @@ mod signed {
             )
             .unwrap();
         let host =
-            stellar_agent_core::mainnet::enablement::normalize_endpoint_host(&profile.rpc_url)
+            stellar_agent_core::protected::enablement::normalize_endpoint_host(&profile.rpc_url)
                 .unwrap();
         let body = policy_body_with_origin(
             NAME,
@@ -1412,7 +1412,7 @@ mod signed {
             Some((SIGNED_ORIGIN, &home.pin)),
         )
         .replace(
-            stellar_agent_core::approval::mainnet_fixtures::ALLOWED_DESTINATION,
+            stellar_agent_core::approval::protected_fixtures::ALLOWED_DESTINATION,
             envelope.destination(),
         );
         std::fs::write(
@@ -1548,7 +1548,7 @@ mod signed {
             &profile,
             &ResolvedProfileName::from_flag(NAME),
             &home.dir.path().join("profiles"),
-            MainnetEndpointFlags::default(),
+            CheckedEndpointFlags::default(),
         )
         .unwrap()
         .with_test_transport_routes(&[
@@ -1586,7 +1586,7 @@ mod signed {
                 &profile,
                 current
                     .policy()
-                    .mainnet()
+                    .protections()
                     .unwrap()
                     .cross_check_thresholds
                     .as_ref(),
@@ -1619,10 +1619,10 @@ mod signed {
         let window = PersistedWindowStore::for_profile(NAME);
         let audit = audit_readiness(&profile, NAME).unwrap();
         let writer = audit.writer().clone();
-        use stellar_agent_core::mainnet::decision::{
-            EvaluationScope, MainnetEvaluationRequest, evaluate_mainnet,
-        };
         use stellar_agent_core::policy::{McpToolRegistration, ToolDescriptor, ToolValueKind};
+        use stellar_agent_core::protected::decision::{
+            EvaluationScope, ProtectedEvaluationRequest, evaluate_protected,
+        };
         let mut descriptor = ToolDescriptor::from_registration(&McpToolRegistration {
             name: "stellar_pay",
             destructive_hint: true,
@@ -1636,11 +1636,11 @@ mod signed {
             "stellar_pay_commit",
         )
         .unwrap();
-        let decision = evaluate_mainnet(
+        let decision = evaluate_protected(
             current.policy(),
             EvaluationScope::Classic,
             stellar_agent_network::clock::now_ms().unwrap(),
-            MainnetEvaluationRequest {
+            ProtectedEvaluationRequest {
                 chain_id: profile.chain_id.caip2_str(),
                 tool: &descriptor,
                 args: &args,
@@ -1658,7 +1658,7 @@ mod signed {
         let authorization = stellar_agent_test_support::timing::drive_call(
             resolve_tx_sign(TxSignRequest {
                 context: &context,
-                consumer: MainnetConsumer::CliPay,
+                consumer: CheckedConsumer::CliPay,
                 unsigned_envelope_xdr: envelope.envelope_xdr(),
                 client: &client,
                 probe_deadline: Duration::from_secs(2),
@@ -1666,7 +1666,7 @@ mod signed {
                 signer: &signer,
                 policy: current.policy(),
                 enablement: &enablement,
-                authority: &MainnetAuthority::from_decision(&decision, Some(&approval)).unwrap(),
+                authority: &ProtectedAuthority::from_decision(&decision, Some(&approval)).unwrap(),
                 audit,
                 store: &window,
                 operation: Some(stellar_agent_network::policy_state::OperationLink {
@@ -1706,7 +1706,7 @@ mod signed {
             envelope.envelope_xdr(),
             &signing,
             context.network_passphrase(),
-            MainnetConsumer::CliPay,
+            CheckedConsumer::CliPay,
             &authorization,
         )
         .await
@@ -1739,7 +1739,7 @@ mod signed {
             context.network_passphrase(),
             None,
             &recorder,
-            MainnetConsumer::CliPay,
+            CheckedConsumer::CliPay,
             MainnetSubmitGrant::Tx(authorization),
         )
         .await

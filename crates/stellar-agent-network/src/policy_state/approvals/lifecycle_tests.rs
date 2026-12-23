@@ -18,7 +18,7 @@ use super::super::ledger::{ClaimExpect, DomainBinding, MintedRecord};
 use super::super::operations::{BusinessId, OperationRecorder, OperationState, WireTombstone};
 use super::tests::Fx;
 use super::*;
-use crate::mainnet::MainnetConsumer;
+use crate::checked::CheckedConsumer;
 use crate::operation_entry::ConsentAdmission;
 
 /// Stores the audit key of `profile`, which every profile with integrated
@@ -181,7 +181,7 @@ fn holds(outbox: &AuditOutbox, id: &[u8; 32]) -> bool {
     outbox.evidence().unwrap().unwrap().holds_record(id)
 }
 
-fn refused(result: Result<impl std::fmt::Debug, WindowStoreError>) -> MainnetPrecondition {
+fn refused(result: Result<impl std::fmt::Debug, WindowStoreError>) -> CheckedPrecondition {
     match result {
         Err(WindowStoreError::AuthorizationRefused { precondition }) => precondition,
         other => panic!("expected a refusal, got {other:?}"),
@@ -662,14 +662,14 @@ fn mint_refreshes_floor_after_validation() {
         } else {
             assert_eq!(
                 refused(public),
-                MainnetPrecondition::ApprovalExpired,
+                CheckedPrecondition::ApprovalExpired,
                 "the public mint decides at the fresh floor"
             );
             assert!(
                 matches!(
                     held,
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::ApprovalExpired
+                        precondition: CheckedPrecondition::ApprovalExpired
                     })
                 ),
                 "the held mint decides at the fresh floor: {held:?}"
@@ -699,7 +699,7 @@ fn mint_refreshes_floor_after_validation() {
                     rule_index: 0,
                     evaluated_at_ms: fx.witness.consent_at_ms(),
                     governing_until_ms: end.checked_add_signed(offset).unwrap(),
-                    scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+                    scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
                 },
             );
             fx.store
@@ -728,7 +728,7 @@ fn mint_refreshes_floor_after_validation() {
     for offset in [0, 1] {
         assert_eq!(
             refused(continuation_after_floor(offset)),
-            MainnetPrecondition::ApprovalExpired,
+            CheckedPrecondition::ApprovalExpired,
             "the continuation mint at the record cap plus {offset} decides at the fresh floor"
         );
     }
@@ -744,7 +744,7 @@ fn continuation_after_floor(offset: i64) -> Result<MintedRecord, WindowStoreErro
     let (mut writer, outbox) = keyed_evidence(fx.fixture.profile(), &name);
     publish(&mut fx, &mut writer, &outbox, true);
     let mut request = fx.mint_request();
-    request.consumer = MainnetConsumer::X402Create;
+    request.consumer = CheckedConsumer::X402Create;
     request.binding = DomainBinding::Soroban {
         intent_digest: fx.facts.intent_digest,
     };
@@ -1048,7 +1048,7 @@ fn use_after_floor(
     let (mut writer, outbox) = keyed_evidence(fx.fixture.profile(), &name);
     publish(&mut fx, &mut writer, &outbox, true);
     let mut request = fx.mint_request();
-    request.consumer = MainnetConsumer::X402Create;
+    request.consumer = CheckedConsumer::X402Create;
     request.binding = DomainBinding::Soroban {
         intent_digest: fx.facts.intent_digest,
     };
@@ -1107,8 +1107,8 @@ fn issued_authorization_cannot_outlive_the_floor() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
     for (step, expired) in [
-        ("claim", MainnetPrecondition::Expired),
-        ("consume", MainnetPrecondition::NotOpen),
+        ("claim", CheckedPrecondition::Expired),
+        ("consume", CheckedPrecondition::NotOpen),
     ] {
         use_after_floor(step, -1, true, false).unwrap();
         for offset in [0, 1] {

@@ -1067,7 +1067,7 @@ async fn retained_envelope_payment(run: &Run, bound: Option<u64>) -> (Value, Val
         .server
         .classic_prepare_entry(
             BusinessId::parse(args["business_id"].as_str().unwrap()).unwrap(),
-            stellar_agent_network::mainnet::MainnetConsumer::McpPay,
+            stellar_agent_network::checked::CheckedConsumer::McpPay,
             run.f.envelope.source(),
             stellar_agent_network::fees::ClassicFeeChoice::Explicit(100),
             &stellar_xdr::Memo::None,
@@ -2821,7 +2821,7 @@ async fn mainnet_refusals_precede_the_contract_payment_refusal() {
             run.f.server.enablement = None;
         } else {
             super::common::tests::mainnet::put(
-                &stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+                &stellar_agent_core::profile::schema::protections_enablement_entry_ref(
                     &run.f.server.profile.policy_window_state_key_id,
                 ),
                 "rotated-installation",
@@ -2937,7 +2937,7 @@ async fn mainnet_refusals_precede_the_muxed_contract_payment_refusal() {
             run.f.server.enablement = None;
         } else {
             super::common::tests::mainnet::put(
-                &stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+                &stellar_agent_core::profile::schema::protections_enablement_entry_ref(
                     &run.f.server.profile.policy_window_state_key_id,
                 ),
                 "rotated-installation",
@@ -3317,7 +3317,7 @@ async fn restricted_legacy_envelope_commit_enforces_outer_toolset_floor() {
             .server
             .classic_prepare_entry(
                 id.clone(),
-                stellar_agent_network::mainnet::MainnetConsumer::McpPay,
+                stellar_agent_network::checked::CheckedConsumer::McpPay,
                 run.f.envelope.source(),
                 stellar_agent_network::fees::ClassicFeeChoice::Explicit(100),
                 &stellar_xdr::Memo::None,
@@ -3780,7 +3780,7 @@ async fn public_commit_queue_opens_the_durable_record_proof_delivery_reads() {
             .unwrap_or_else(|_| panic!("the canonical record resumes"))
             .intent;
         assert_eq!(*intent.digest().as_bytes(), stored.intent_digest);
-        let decision = stellar_agent_core::mainnet::decision::MainnetDecision::for_test(
+        let decision = stellar_agent_core::protected::decision::ProtectedDecision::for_test(
             stellar_agent_core::policy::Decision::RequireApproval(
                 stellar_agent_core::policy::ApprovalRequest::new(String::new(), 0),
             ),
@@ -3792,7 +3792,7 @@ async fn public_commit_queue_opens_the_durable_record_proof_delivery_reads() {
             run.f.server.security_profile().chain_id.caip2_str(),
             now_unix_ms().unwrap(),
             entries[0].expires_at_unix_ms - entries[0].created_at_unix_ms,
-            stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+            stellar_agent_core::protected::decision::AuthorityScope::Classic,
         );
         stellar_agent_core::approval::witness::verify_intent_approval(
             &inbox,
@@ -4082,7 +4082,7 @@ async fn exact_payment_actions_require_complete_mainnet_context() {
                     &profile,
                     run.f.server.selection.as_ref().unwrap(),
                     profiles,
-                    stellar_agent_network::MainnetEndpointFlags {
+                    stellar_agent_network::CheckedEndpointFlags {
                         network: None,
                         rpc_url: false,
                         secondary_rpc_url: false,
@@ -4096,7 +4096,7 @@ async fn exact_payment_actions_require_complete_mainnet_context() {
                 run.f.server.selection.as_mut().unwrap().name = "different-profile".to_owned();
             }
             "rotated enablement" => super::common::tests::mainnet::put(
-                &stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+                &stellar_agent_core::profile::schema::protections_enablement_entry_ref(
                     &run.f.server.profile.policy_window_state_key_id,
                 ),
                 "rotated-installation",

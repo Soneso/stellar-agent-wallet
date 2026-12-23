@@ -74,8 +74,8 @@ use stellar_agent_core::cross_check::CrossCheckValue;
 use stellar_agent_core::error::SignedRequest;
 use stellar_agent_core::policy::v1::ValueClass;
 use stellar_agent_mcp_macros::mcp_tool_router;
+use stellar_agent_network::checked::CheckedConsumer;
 use stellar_agent_network::cross_check::{CrossCheckWitness, SorobanCrossCheck};
-use stellar_agent_network::mainnet::MainnetConsumer;
 
 use crate::server::{WalletServer, WriteContext};
 use crate::tools::common::{
@@ -783,9 +783,9 @@ impl WalletServer {
         home_domain: Option<String>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let consumer = if home_domain.is_some() {
-            MainnetConsumer::X402Authenticated
+            CheckedConsumer::X402Authenticated
         } else {
-            MainnetConsumer::X402Create
+            CheckedConsumer::X402Create
         };
         let guard = match self.write_admission(consumer) {
             Ok(guard) => guard,
@@ -820,7 +820,7 @@ impl WalletServer {
         &self,
         args: X402CreatePaymentArgs,
         home_domain: Option<String>,
-        consumer: MainnetConsumer,
+        consumer: CheckedConsumer,
         guard: crate::server::MainnetWriteGuard<'_, CheckedWriteContext<C>>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         // Initial calls can open an operation before the later authority checkpoint.
@@ -829,13 +829,13 @@ impl WalletServer {
         }
         use crate::tools::common::{DispatchOutcome, approval_required_indistinguishable};
         use crate::tools::x402_authenticated_payment as authenticated;
-        use stellar_agent_core::mainnet::decision::EvaluationScope;
-        use stellar_agent_network::mainnet::audit_readiness::audit_readiness;
-        use stellar_agent_network::mainnet::authority::{AuthorityRefusal, MainnetAuthority};
+        use stellar_agent_core::protected::decision::EvaluationScope;
+        use stellar_agent_network::checked::audit_readiness::audit_readiness;
+        use stellar_agent_network::checked::authority::{AuthorityRefusal, ProtectedAuthority};
         use stellar_agent_network::operational::readiness_deadline;
         use stellar_agent_network::policy_state::{OperationKind, OperationTool};
         use stellar_agent_x402::exact::{
-            X402MainnetProofs, intent_digest, payment_root, validate_requirements_for_payment,
+            X402CheckedProofs, intent_digest, payment_root, validate_requirements_for_payment,
         };
         let context = guard.context();
         let profile = context.profile();
@@ -1035,7 +1035,7 @@ impl WalletServer {
         };
         // Policy authority pays in this call, so the startup proofs are
         // checked here, before any preparation.
-        if matches!(authority, MainnetAuthority::Policy(_))
+        if matches!(authority, ProtectedAuthority::Policy(_))
             && let Err(result) = self.verify_mainnet_freshness(&guard)
         {
             return Ok(result);
@@ -1068,7 +1068,7 @@ impl WalletServer {
                     Ok(report) => report,
                     Err(result) => return Ok(result),
                 };
-                let intent = stellar_agent_network::mainnet::resolve::SorobanIntent {
+                let intent = stellar_agent_network::checked::resolve::SorobanIntent {
                     consumer,
                     root_invocation: &root,
                     network_id: {
@@ -1080,7 +1080,7 @@ impl WalletServer {
                     Ok(readiness) => readiness,
                     Err(error) => return Ok(crate::tools::common::wallet_error_result(&error)),
                 };
-                let inputs = stellar_agent_x402_identity::MainnetIdentityInputs {
+                let inputs = stellar_agent_x402_identity::CheckedIdentityInputs {
                     approval_operation: Some(entry.id()),
                     context,
                     intent: &intent,
@@ -1136,7 +1136,7 @@ impl WalletServer {
         let mut audit = X402AuthorizationAudit::new(self, tool, &args.chain_id, audit_leg)
             .with_dispatch(&dispatch);
         let steps = crate::tools::business_entry::X402Steps::new(self, entry);
-        let mut proofs = X402MainnetProofs::new(
+        let mut proofs = X402CheckedProofs::new(
             context,
             guard.policy,
             guard.enablement,
@@ -1222,7 +1222,7 @@ impl WalletServer {
         &self,
         context: &CheckedWriteContext<C>,
         store: &stellar_agent_network::policy_state::PersistedWindowStore,
-        authority: &stellar_agent_network::mainnet::authority::MainnetAuthority<'_>,
+        authority: &stellar_agent_network::checked::authority::ProtectedAuthority<'_>,
         steps: &crate::tools::business_entry::X402Steps<'_>,
         audit: &X402AuthorizationAudit<'_>,
         created: stellar_agent_x402::exact::AuthorizedPayment<C>,
@@ -1240,7 +1240,7 @@ impl WalletServer {
             Option<&SignedRequest>,
         ) -> CallToolResult,
     ) -> CallToolResult {
-        use stellar_agent_network::mainnet::authority::MainnetAuthority;
+        use stellar_agent_network::checked::authority::ProtectedAuthority;
 
         // Copy the fixed wall-clock send-by bound before moving authorization.
         let send_by_ms = created.send_by_ms;
@@ -1251,7 +1251,7 @@ impl WalletServer {
             let decision = release_decision(failure);
             steps.withheld();
             if let Some(stage) = decision.cleanup {
-                let _ = stellar_agent_network::mainnet::resolve::invalidate_unconsumed(
+                let _ = stellar_agent_network::checked::resolve::invalidate_unconsumed(
                     store, context, id, stage,
                 );
             }
@@ -1275,18 +1275,18 @@ impl WalletServer {
             return result;
         }
         let envelope = &created.payment.payload.payload.transaction;
-        if let Err(error) = stellar_agent_network::mainnet::resolve::consume_soroban_submit(
+        if let Err(error) = stellar_agent_network::checked::resolve::consume_soroban_submit(
             context,
             created.authorization,
             envelope,
             store,
         ) {
             let withheld = withhold(ReleaseFailure::ReleaseConsume);
-            let error = stellar_agent_x402::X402Error::MainnetAuthorization(error);
+            let error = stellar_agent_x402::X402Error::CheckedAuthorization(error);
             return render_release_error(&error, withheld, transmitted);
         }
         // Only an approval is spent; policy authority holds no approval.
-        if let MainnetAuthority::Approval(approval) = authority {
+        if let ProtectedAuthority::Approval(approval) = authority {
             let digest = stellar_agent_core::hex::encode(
                 &stellar_agent_core::approval::subject::approval_subject_classic(envelope),
             );
@@ -1869,7 +1869,7 @@ pub(super) enum ReleaseFailure {
 pub(super) struct ReleaseDecision {
     /// The invalidation stage of the child authorization, or `None` when the
     /// child is already consumed and both records stay used.
-    pub(super) cleanup: Option<stellar_agent_network::mainnet::resolve::InvalidationStage>,
+    pub(super) cleanup: Option<stellar_agent_network::checked::resolve::InvalidationStage>,
     /// The failure whose stage the withheld audit row carries.
     pub(super) withheld: X402Failure<'static>,
     /// Where the payment was withheld, as the error message names it.
@@ -1883,7 +1883,7 @@ pub(super) struct ReleaseDecision {
 /// it at the payload release stage. After the child is consumed nothing is
 /// invalidated. The payment authorization and any consumed approval stay spent.
 pub(super) fn release_decision(failure: ReleaseFailure) -> ReleaseDecision {
-    use stellar_agent_network::mainnet::resolve::InvalidationStage;
+    use stellar_agent_network::checked::resolve::InvalidationStage;
     match failure {
         ReleaseFailure::Encoding => ReleaseDecision {
             cleanup: Some(InvalidationStage::PayloadReleaseRefused),
@@ -2012,8 +2012,8 @@ pub(super) fn protected_x402_error<C: CheckedChain>(
     withheld: &str,
     transmitted: Option<&SignedRequest>,
 ) -> CallToolResult {
-    if let stellar_agent_x402::X402Error::MainnetAuthorization(
-        stellar_agent_network::mainnet::MainnetAuthorizationError::PolicyDenied(reason),
+    if let stellar_agent_x402::X402Error::CheckedAuthorization(
+        stellar_agent_network::checked::CheckedAuthorizationError::PolicyDenied(reason),
     ) = error
     {
         return payment_error_result(
@@ -2026,7 +2026,7 @@ pub(super) fn protected_x402_error<C: CheckedChain>(
         );
     }
     let network = match error {
-        stellar_agent_x402::X402Error::MainnetAuthorization(_)
+        stellar_agent_x402::X402Error::CheckedAuthorization(_)
         | stellar_agent_x402::X402Error::MainnetAuthorizationRefused
             if C::CHAIN.is_mainnet() =>
         {
@@ -2155,7 +2155,7 @@ struct X402AuthorizationAudit<'a> {
     decision: PolicyDecision,
     /// The provenance of the governing protected decision, which the
     /// authorized row records; `None` for standard payments.
-    provenance: Option<stellar_agent_core::mainnet::decision::MainnetProvenance>,
+    provenance: Option<stellar_agent_core::protected::decision::ProtectedProvenance>,
     refusal: Option<stellar_agent_core::error::WalletError>,
     spend: Option<X402ApprovalSpend<'a>>,
     approval_refusal: Option<CallToolResult>,
@@ -2202,7 +2202,7 @@ impl<'a> X402AuthorizationAudit<'a> {
         self.decision = dispatch.audit_decision();
         self.provenance = dispatch
             .mainnet_decision()
-            .map(stellar_agent_core::mainnet::decision::MainnetDecision::provenance);
+            .map(stellar_agent_core::protected::decision::ProtectedDecision::provenance);
         self
     }
 
@@ -3428,7 +3428,7 @@ pub(crate) mod approval_tests {
                     "stellar:mainnet",
                     ValueClass::single(x402_value_leg(&terms, 10)),
                     None,
-                    stellar_agent_core::mainnet::decision::EvaluationScope::Classic,
+                    stellar_agent_core::protected::decision::EvaluationScope::Classic,
                 )
                 .await
                 .unwrap();
@@ -4620,7 +4620,7 @@ mod tests {
     /// invalidated. Every failure withholds the payload under its own stage.
     #[test]
     fn mainnet_release_failures_select_cleanup_and_withheld_stage() {
-        use stellar_agent_network::mainnet::resolve::InvalidationStage;
+        use stellar_agent_network::checked::resolve::InvalidationStage;
         for (failure, cleanup, stage, withheld_at) in [
             (
                 ReleaseFailure::Encoding,
@@ -4711,12 +4711,12 @@ mod tests {
     /// intent authorization.
     #[test]
     fn withheld_stage_names_a_refused_intent_consumption_response_processing() {
-        use stellar_agent_network::mainnet::{MainnetAuthorizationError, MainnetPrecondition};
+        use stellar_agent_network::checked::{CheckedAuthorizationError, CheckedPrecondition};
         for precondition in [
-            MainnetPrecondition::IntentDigest,
-            MainnetPrecondition::StoreUnavailable,
+            CheckedPrecondition::IntentDigest,
+            CheckedPrecondition::StoreUnavailable,
         ] {
-            let error = stellar_agent_x402::X402Error::from(MainnetAuthorizationError::Refused(
+            let error = stellar_agent_x402::X402Error::from(CheckedAuthorizationError::Refused(
                 precondition,
             ));
             assert_eq!(
@@ -4747,7 +4747,7 @@ mod tests {
     /// own code on the payment tool.
     #[test]
     fn a_ledger_epoch_refusal_keeps_its_code() {
-        use stellar_agent_network::mainnet::{MainnetAuthorizationError, TotalEpochRefusal};
+        use stellar_agent_network::checked::{CheckedAuthorizationError, TotalEpochRefusal};
         for (refusal, code) in [
             (
                 TotalEpochRefusal::Unavailable {
@@ -4759,7 +4759,7 @@ mod tests {
             (TotalEpochRefusal::Retired, "policy.total_epoch_retired"),
         ] {
             let error =
-                stellar_agent_x402::X402Error::from(MainnetAuthorizationError::TotalEpoch(refusal));
+                stellar_agent_x402::X402Error::from(CheckedAuthorizationError::TotalEpoch(refusal));
             assert_eq!(error.wire_code(), code);
             let result =
                 protected_x402_error::<Mainnet>(&error, "after intent authorization", None);
@@ -4774,11 +4774,11 @@ mod tests {
     /// prefix.
     #[test]
     fn post_gate_replies_name_the_transmitted_authorization() {
-        use stellar_agent_network::mainnet::{MainnetAuthorizationError, MainnetPrecondition};
+        use stellar_agent_network::checked::{CheckedAuthorizationError, CheckedPrecondition};
         const SENTENCE: &str = "; the signed authorization may have reached the configured RPC \
                                 and is valid through ledger 1060";
-        let refused = stellar_agent_x402::X402Error::from(MainnetAuthorizationError::Refused(
-            MainnetPrecondition::NotOpen,
+        let refused = stellar_agent_x402::X402Error::from(CheckedAuthorizationError::Refused(
+            CheckedPrecondition::NotOpen,
         ));
         let build = stellar_agent_x402::X402Error::TransactionBuildFailed {
             detail: "envelope".to_owned(),
@@ -5759,7 +5759,7 @@ mod tests {
                 "stellar:mainnet",
                 ValueClass::single(x402_value_leg(&requirements, 10)),
                 None,
-                stellar_agent_core::mainnet::decision::EvaluationScope::Classic,
+                stellar_agent_core::protected::decision::EvaluationScope::Classic,
             )
             .await
             .unwrap();
@@ -5839,7 +5839,7 @@ mod tests {
                 "stellar:mainnet",
                 ValueClass::single(x402_value_leg(&requirements, 10)),
                 None,
-                stellar_agent_core::mainnet::decision::EvaluationScope::Classic,
+                stellar_agent_core::protected::decision::EvaluationScope::Classic,
             )
             .await
             .unwrap();
@@ -6073,12 +6073,12 @@ mod tests {
 
     #[test]
     fn mainnet_error_keeps_the_withholding_stage_and_redacts_policy_values() {
-        use stellar_agent_network::mainnet::{MainnetAuthorizationError, MainnetPrecondition};
+        use stellar_agent_network::checked::{CheckedAuthorizationError, CheckedPrecondition};
         use stellar_agent_x402::X402Error;
 
         for error in [
-            X402Error::MainnetAuthorization(MainnetAuthorizationError::Refused(
-                MainnetPrecondition::NotOpen,
+            X402Error::CheckedAuthorization(CheckedAuthorizationError::Refused(
+                CheckedPrecondition::NotOpen,
             )),
             X402Error::MainnetAuthorizationRefused,
         ] {
@@ -6103,8 +6103,8 @@ mod tests {
         let address = stellar_strkey::ed25519::PublicKey([9; 32])
             .to_string()
             .to_string();
-        let error = stellar_agent_x402::X402Error::MainnetAuthorization(
-            stellar_agent_network::mainnet::MainnetAuthorizationError::PolicyDenied(Box::new(
+        let error = stellar_agent_x402::X402Error::CheckedAuthorization(
+            stellar_agent_network::checked::CheckedAuthorizationError::PolicyDenied(Box::new(
                 stellar_agent_core::policy::DenyReason::CounterpartyDenied {
                     kind: "ADDRESS".to_owned(),
                     value: address.clone(),

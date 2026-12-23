@@ -142,7 +142,7 @@ impl EndpointIdentity {
     /// `u64be(client_id)`.
     #[must_use]
     pub fn fact_digest(&self) -> [u8; 32] {
-        use stellar_agent_core::mainnet::fact::{FACT_LABEL_ENDPOINT, FactDigest};
+        use stellar_agent_core::protected::fact::{FACT_LABEL_ENDPOINT, FactDigest};
         let mut digest = FactDigest::new(FACT_LABEL_ENDPOINT);
         digest.present(self.chain_id.is_some());
         if let Some(chain) = self.chain_id {
@@ -402,7 +402,7 @@ impl std::fmt::Debug for ReadOracle<'_> {
 
 /// The oracle client an authorized submission consults about a primary
 /// `FAILED` answer, admitted against the authorization's
-/// [`OracleScope`](crate::mainnet::authorization::OracleScope).
+/// [`OracleScope`](crate::checked::authorization::OracleScope).
 ///
 /// [`Self::bind`] is the only constructor. It checks only local facts, so
 /// it sends no request and never refuses the submission: an oracle outside
@@ -440,12 +440,12 @@ impl<'a> SubmitOracle<'a> {
     /// Why no answer of the oracle can count, as fixed text.
     pub(crate) fn bind(
         oracle: Option<&'a crate::StellarRpcClient>,
-        scope: Option<&crate::mainnet::authorization::OracleScope>,
+        scope: Option<&crate::checked::authorization::OracleScope>,
         profile: &stellar_agent_core::profile::schema::Profile,
     ) -> Result<Self, &'static str> {
         let client = oracle.ok_or("the profile names no oracle")?;
         let scope = scope.ok_or("the authorization binds no signed oracle host")?;
-        if !stellar_agent_core::mainnet::enablement::normalize_endpoint_host(client.url())
+        if !stellar_agent_core::protected::enablement::normalize_endpoint_host(client.url())
             .is_ok_and(|host| host == scope.host())
         {
             return Err("the oracle is not at the authorization's signed oracle host");

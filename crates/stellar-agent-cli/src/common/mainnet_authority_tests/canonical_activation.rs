@@ -263,7 +263,7 @@ fn stored_intent_operations(
             stellar_agent_network::NetworkContext::mainnet_write,
             &profile,
             &stellar_agent_core::profile::name::resolve_profile_name(Some(fixture.name)),
-            stellar_agent_network::MainnetEndpointFlags::default(),
+            stellar_agent_network::CheckedEndpointFlags::default(),
         )
         .unwrap(),
         stellar_agent_core::profile::name::ProfileNameSource::Flag,
@@ -895,7 +895,7 @@ fn open_envelope_record(verb: Verb, fixture: &MainnetFixture, id: &str, max_time
             stellar_agent_network::NetworkContext::mainnet_write,
             &profile,
             &stellar_agent_core::profile::name::resolve_profile_name(Some(fixture.name)),
-            stellar_agent_network::MainnetEndpointFlags::default(),
+            stellar_agent_network::CheckedEndpointFlags::default(),
         )
         .unwrap(),
         stellar_agent_core::profile::name::ProfileNameSource::Flag,

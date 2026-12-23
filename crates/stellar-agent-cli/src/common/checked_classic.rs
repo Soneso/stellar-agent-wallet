@@ -13,8 +13,8 @@ use wiremock::MockServer;
 pub(super) const CLAIM_ADDRESS: &str = "BAAKXK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK6UVM";
 use crate::test_rpc::ClassicRpc;
 use serde_json::{Value, json};
-use stellar_agent_core::approval::mainnet_fixtures::{
-    ENDPOINT_HOST, MainnetConsentFixture, ORACLE_HOST,
+use stellar_agent_core::approval::protected_fixtures::{
+    ENDPOINT_HOST, ORACLE_HOST, ProtectedConsentFixture,
 };
 use stellar_agent_core::profile::caip2::Caip2;
 /// The seed of the enrolled agent signer.
@@ -337,10 +337,11 @@ async fn checked_classic_rows() {
             for case in [Success, Policy, Witness, Stop] {
                 let surface = if row.mcp { "mcp" } else { "cli" };
                 let name = format!("ck-{chain:?}-{:?}-{surface}-{case:?}", row.op).to_lowercase();
-                let fixture = MainnetConsentFixture::without_policy(previous.take(), &name, |p| {
-                    MainnetConsentFixture::set_chain(p, chain);
-                    p.mcp_signer_default.account = source.clone();
-                });
+                let fixture =
+                    ProtectedConsentFixture::without_policy(previous.take(), &name, |p| {
+                        ProtectedConsentFixture::set_chain(p, chain);
+                        p.mcp_signer_default.account = source.clone();
+                    });
                 totals[index] += Box::pin(checked_case(&shared, &fixture, row, case)).await;
                 stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(&name);
                 previous = Some(fixture);
@@ -363,7 +364,7 @@ struct ChainRows<'a> {
 }
 async fn checked_case(
     shared: &ChainRows<'_>,
-    fixture: &MainnetConsentFixture,
+    fixture: &ProtectedConsentFixture,
     row: Row<'_>,
     case: Outcome,
 ) -> usize {

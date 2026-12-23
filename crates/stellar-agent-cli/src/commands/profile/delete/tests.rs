@@ -165,7 +165,7 @@ impl Fixture {
                 key.clone(),
                 KeyringEntryRef::new(&key.service, format!("{}-generation", key.account)),
                 policy_pin_entry_ref(key),
-                mainnet_enablement_entry_ref(key),
+                protections_enablement_entry_ref(key),
             ]);
             inventory
                 .locks

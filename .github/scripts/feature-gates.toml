@@ -287,16 +287,16 @@ ungated = [
   # In crates/stellar-agent-x402/src/exact.rs, PreparedMode supplies the shared
   # create_payment_with_pre_sign_and_timeout entry's witness and pre-sign check.
   {crate = "stellar-agent-x402", identity = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign_and_timeout", change = "x402-authority-hooks"},
-  # In crates/stellar-agent-x402/src/exact.rs, MainnetMode::Minted and Output
+  # In crates/stellar-agent-x402/src/exact.rs, CheckedMode::Minted and Output
   # live in its gated PaymentMode implementation; PreparedMode::Minted is unit.
   {crate = "stellar-agent-x402", identity = "stellar-agent-x402:src/exact::type ReleaseAuthorization", change = "x402-authority-hooks"},
   # In crates/stellar-agent-x402/src/exact.rs, create_payment_inner dispatches
-  # to PreparedMode or the gated PaymentMode implementation for MainnetMode.
-  # MainnetMode holds the proofs, client, witness, and hooks; MainnetSigned holds
+  # to PreparedMode or the gated PaymentMode implementation for CheckedMode.
+  # CheckedMode holds the proofs, client, witness, and hooks; CheckedSigned holds
   # the signed state. Shared root construction and metadata compile in both builds.
   {crate = "stellar-agent-x402", identity = "stellar-agent-x402:src/exact::fn create_payment_inner", change = "x402-authority-hooks"},
   # In crates/stellar-agent-x402/src/exact.rs, the resolver imports live in
-  # MainnetMode's gated sign_entry, consume_and_expose, and mint_release methods.
+  # CheckedMode's gated sign_entry, consume_and_expose, and mint_release methods.
   {crate = "stellar-agent-x402", identity = "stellar-agent-x402:src/exact::fn create_payment_inner::use stellar_agent_network::mainnet::resolve::{ SorobanIntent, SorobanIntentRequest, SorobanSubmitRequest, consume_soroban_intent, resolve_soroban_intent, resolve_soroban_submit, }", change = "x402-authority-hooks"},
   # In crates/stellar-agent-x402-identity/src/gate.rs, complete_authorized_gate
   # holds authorized completion behind its gate. Transport resolution lives in
@@ -464,4 +464,25 @@ moved = [
   {crate = "stellar-agent-network", from = "stellar-agent-network:src/mainnet/resolve::mod enabled::impl RestrictedFrame<'_, C>::fn evaluate", to = "stellar-agent-network:src/mainnet/resolve::mod enabled::impl EvaluationFrame<'a, C>::fn hydrate", change = "policy-dispatch-snapshot"},
   {crate = "stellar-agent-mcp", from = "stellar-agent-mcp:src/tools/sep43_sign_and_submit_transaction::mod tests::fn enrolled_signer_mismatch_survives_sep43_sign_and_submit_mapping", to = "stellar-agent-mcp:src/tools/sep43_sign_and_submit_transaction::mod tests::fn sep43_module_load_preserves_enrolled_signer_mismatch", change = "mcp-checked-admission"},
   {crate = "stellar-agent-cli", from = "stellar-agent-cli:src/common/mod::mod mainnet_write_fixture", to = "stellar-agent-cli:src/test_rpc::impl ClockHand::fn set_mainnet", change = "classic-execution-core"},
+  {crate = "stellar-agent-cli", from = "stellar-agent-cli:src/common/mainnet_confirm::mod tests::use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture", to = "stellar-agent-cli:src/common/mainnet_confirm::mod tests::use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture", change = "neutral-names"},
+  {crate = "stellar-agent-network", from = "stellar-agent-network:src/mainnet/authority::mod tests::fn a_witness_gives_approval_authority", to = "stellar-agent-network:src/checked/authority::mod tests::fn a_witness_gives_approval_authority", change = "neutral-names"},
+  {crate = "stellar-agent-network", from = "stellar-agent-network:src/mainnet/authorization::impl MainnetTxSignAuthorization::fn for_crate_tests", to = "stellar-agent-network:src/checked/authorization::impl MainnetTxSignAuthorization::fn for_crate_tests", change = "neutral-names"},
+  {crate = "stellar-agent-network", from = "stellar-agent-network:src/mainnet/authorization::impl MainnetSorobanIntentAuthorization::fn for_crate_tests", to = "stellar-agent-network:src/checked/authorization::impl MainnetSorobanIntentAuthorization::fn for_crate_tests", change = "neutral-names"},
+  {crate = "stellar-agent-network", from = "stellar-agent-network:src/mainnet/authorization::mod tests::fn mainnet_marker_remains_empty", to = "stellar-agent-network:src/checked/authorization::mod tests::fn mainnet_marker_remains_empty", change = "neutral-names"},
+  {crate = "stellar-agent-network", from = "stellar-agent-network:src/mainnet/authorization::mod tests::mod mainnet", to = "stellar-agent-network:src/checked/authorization::mod tests::mod mainnet", change = "neutral-names"},
+  {crate = "stellar-agent-network", from = "stellar-agent-network:src/mainnet/message::mod tests::fn network_id", to = "stellar-agent-network:src/checked/message::mod tests::fn network_id", change = "neutral-names"},
+  {crate = "stellar-agent-network", from = "stellar-agent-network:src/mainnet/message::mod tests::fn challenge_case", to = "stellar-agent-network:src/checked/message::mod tests::fn challenge_case", change = "neutral-names"},
+  {crate = "stellar-agent-network", from = "stellar-agent-network:src/mainnet/message::mod tests::macro challenge_case::fn ", to = "stellar-agent-network:src/checked/message::mod tests::macro challenge_case::fn ", change = "neutral-names"},
+  {crate = "stellar-agent-network", from = "stellar-agent-network:src/mainnet/message::mod tests::fn the_challenge_of_the_receipt_passes", to = "stellar-agent-network:src/checked/message::mod tests::fn the_challenge_of_the_receipt_passes", change = "neutral-names"},
+  {crate = "stellar-agent-network", from = "stellar-agent-network:src/mainnet/message::mod tests::fn the_receipt_prints_no_key_and_no_digest", to = "stellar-agent-network:src/checked/message::mod tests::fn the_receipt_prints_no_key_and_no_digest", change = "neutral-names"},
+  {crate = "stellar-agent-network", from = "stellar-agent-network:src/mainnet/mod::mod fixtures", to = "stellar-agent-network:src/checked/mod::mod fixtures", change = "neutral-names"},
+  {crate = "stellar-agent-network", from = "stellar-agent-network:src/mainnet/mod::mod test_support", to = "stellar-agent-network:src/checked/mod::mod test_support", change = "neutral-names"},
+  {crate = "stellar-agent-network", from = "stellar-agent-network:src/mainnet/refusal::mod tests::fn a_mint_epoch_refusal_keeps_its_code", to = "stellar-agent-network:src/checked/refusal::mod tests::fn a_mint_epoch_refusal_keeps_its_code", change = "neutral-names"},
+  {crate = "stellar-agent-network", from = "stellar-agent-network:src/mainnet/refusal::mod tests::fn accounting_carriers_keep_their_codes", to = "stellar-agent-network:src/checked/refusal::mod tests::fn accounting_carriers_keep_their_codes", change = "neutral-names"},
+  {crate = "stellar-agent-network", from = "stellar-agent-network:src/mainnet/resolve::mod enabled::impl EvaluationFrame<'a, C>::fn hydrate", to = "stellar-agent-network:src/checked/resolve::mod enabled::impl EvaluationFrame<'a, C>::fn hydrate", change = "neutral-names"},
+  {crate = "stellar-agent-network", from = "stellar-agent-network:src/mainnet/resolve::mod enabled::impl EvaluationFrame<'a, C>::fn evaluate", to = "stellar-agent-network:src/checked/resolve::mod enabled::impl EvaluationFrame<'a, C>::fn evaluate", change = "neutral-names"},
+  {crate = "stellar-agent-network", from = "stellar-agent-network:src/mainnet/resolve::mod enabled::impl Pending<'_, C>::fn mint", to = "stellar-agent-network:src/checked/resolve::mod enabled::impl Pending<'_, C>::fn mint", change = "neutral-names"},
+  {crate = "stellar-agent-network", from = "stellar-agent-network:src/mainnet/resolve::mod tests", to = "stellar-agent-network:src/checked/resolve::mod tests", change = "neutral-names"},
+  {crate = "stellar-agent-network", from = "stellar-agent-network:src/mainnet/restriction::mod tests", to = "stellar-agent-network:src/checked/restriction::mod tests", change = "neutral-names"},
+  {crate = "stellar-agent-network", from = "stellar-agent-network:src/mainnet/soroban::mod tests", to = "stellar-agent-network:src/checked/soroban::mod tests", change = "neutral-names"},
 ]

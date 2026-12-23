@@ -54,11 +54,11 @@ use sha2::{Digest, Sha256};
 use stellar_agent_core::error::{MAINNET_SIGNING_REFUSAL_DETAIL, WalletError};
 use stellar_agent_core::observability::redact::redact_strkey_first5_last5;
 use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
-use stellar_agent_network::mainnet::authorization::{
+use stellar_agent_network::checked::authorization::{
     Authorization, SignedSorobanIntent, SorobanIntent,
 };
-use stellar_agent_network::mainnet::{
-    MainnetAuthorizationError, MainnetConsumer, MainnetPrecondition,
+use stellar_agent_network::checked::{
+    CheckedAuthorizationError, CheckedConsumer, CheckedPrecondition,
 };
 use stellar_agent_network::signing::AuthorizedPayloadError;
 use stellar_agent_network::signing::{MessagePayload, Signer, SorobanAuthPayload};
@@ -308,7 +308,7 @@ pub async fn sign_soroban_auth_entry_authorized<C: CheckedChain>(
     expected_signer: &stellar_strkey::ed25519::PublicKey,
     expected_network_passphrase: &str,
     network_passphrase_override: Option<&str>,
-    consumer: MainnetConsumer,
+    consumer: CheckedConsumer,
     authorization: Authorization<C, SorobanIntent>,
 ) -> Result<(String, Authorization<C, SignedSorobanIntent>), Sep43Error> {
     sign_soroban_auth_entry_authorized_inner(
@@ -339,7 +339,7 @@ pub async fn sign_soroban_auth_entry_authorized_admitted<C: CheckedChain>(
     expected_signer: &stellar_strkey::ed25519::PublicKey,
     expected_network_passphrase: &str,
     network_passphrase_override: Option<&str>,
-    consumer: MainnetConsumer,
+    consumer: CheckedConsumer,
     authorization: Authorization<C, SorobanIntent>,
     admission: &MuxedContractAdmission,
 ) -> Result<(String, Authorization<C, SignedSorobanIntent>), Sep43Error> {
@@ -366,7 +366,7 @@ async fn sign_soroban_auth_entry_authorized_inner<C: CheckedChain>(
     expected_signer: &stellar_strkey::ed25519::PublicKey,
     expected_network_passphrase: &str,
     network_passphrase_override: Option<&str>,
-    consumer: MainnetConsumer,
+    consumer: CheckedConsumer,
     authorization: Authorization<C, SorobanIntent>,
     admission: Option<&MuxedContractAdmission>,
 ) -> Result<(String, Authorization<C, SignedSorobanIntent>), Sep43Error> {
@@ -386,8 +386,8 @@ async fn sign_soroban_auth_entry_authorized_inner<C: CheckedChain>(
         authorization,
     )
     .map_err(|error| match error {
-        AuthorizedPayloadError::Refused(MainnetAuthorizationError::Refused(
-            MainnetPrecondition::PreimageAddress,
+        AuthorizedPayloadError::Refused(CheckedAuthorizationError::Refused(
+            CheckedPrecondition::PreimageAddress,
         )) => invalid_address(&bound_key),
         other => wallet_error_to_sep43(other.report(PATH)),
     })?;
@@ -1863,7 +1863,7 @@ mod tests {
         };
         TestnetSorobanFixture::new(
             name,
-            MainnetConsumer::X402Create,
+            CheckedConsumer::X402Create,
             false,
             native_testnet_sac(),
             -7,
@@ -1899,7 +1899,7 @@ mod tests {
                 &expected_signer,
                 TESTNET,
                 None,
-                MainnetConsumer::X402Create,
+                CheckedConsumer::X402Create,
                 auth,
             )
             .await
@@ -2015,7 +2015,7 @@ mod tests {
                 signer_key,
                 passphrase,
                 passphrase_override,
-                MainnetConsumer::X402Create,
+                CheckedConsumer::X402Create,
                 auth,
             )
             .await
@@ -2047,7 +2047,7 @@ mod tests {
             &expected_signer,
             TESTNET,
             None,
-            MainnetConsumer::X402Create,
+            CheckedConsumer::X402Create,
             auth,
             &admission,
         )

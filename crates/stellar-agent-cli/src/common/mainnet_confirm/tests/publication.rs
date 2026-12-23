@@ -505,7 +505,7 @@ mod tests {
             let entry = inbox(&fixture).remove(0);
             let publication = stellar_agent_core::approval::verify_consent_publication(
                 &entry,
-                &stellar_agent_core::approval::mainnet_fixtures::ATTESTATION_KEY,
+                &stellar_agent_core::approval::protected_fixtures::ATTESTATION_KEY,
                 &fixture.binding(),
             )
             .unwrap();

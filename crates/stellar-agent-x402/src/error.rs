@@ -25,7 +25,7 @@ use stellar_agent_sep43::Sep43Error;
 pub enum X402Error {
     /// A typed resolver or consumption refusal, with operator-only proof details.
     #[error("payment authorization refused")]
-    MainnetAuthorization(#[from] stellar_agent_network::mainnet::MainnetAuthorizationError),
+    CheckedAuthorization(#[from] stellar_agent_network::checked::CheckedAuthorizationError),
     /// An authorization refusal already logged by the SEP-43 signing boundary.
     #[error("payment authorization refused")]
     MainnetAuthorizationRefused,
@@ -278,17 +278,17 @@ impl X402Error {
     #[must_use]
     pub fn wire_code(&self) -> &'static str {
         match self {
-            X402Error::MainnetAuthorization(error) => match error {
-                stellar_agent_network::mainnet::MainnetAuthorizationError::PolicyDenied(reason) => {
+            X402Error::CheckedAuthorization(error) => match error {
+                stellar_agent_network::checked::CheckedAuthorizationError::PolicyDenied(reason) => {
                     reason.wire_code()
                 }
-                stellar_agent_network::mainnet::MainnetAuthorizationError::FeatureDisabled => {
+                stellar_agent_network::checked::CheckedAuthorizationError::FeatureDisabled => {
                     "network.mainnet_write_forbidden"
                 }
-                stellar_agent_network::mainnet::MainnetAuthorizationError::TotalEpoch(refusal) => {
+                stellar_agent_network::checked::CheckedAuthorizationError::TotalEpoch(refusal) => {
                     refusal.code()
                 }
-                stellar_agent_network::mainnet::MainnetAuthorizationError::Accounting(refusal) => {
+                stellar_agent_network::checked::CheckedAuthorizationError::Accounting(refusal) => {
                     refusal.validation_error().code()
                 }
                 _ => "network.mainnet_authorization_refused",
@@ -390,7 +390,7 @@ mod tests {
     /// An accounting refusal of the payment resolver keeps its typed code.
     #[test]
     fn wire_code_keeps_accounting_refusals() {
-        use stellar_agent_network::mainnet::{AccountingRefusal, MainnetAuthorizationError};
+        use stellar_agent_network::checked::{AccountingRefusal, CheckedAuthorizationError};
         for (refusal, code) in [
             (AccountingRefusal::Overflow, "policy.accounting_overflow"),
             (AccountingRefusal::Invalid, "policy.accounting_invalid"),
@@ -400,7 +400,7 @@ mod tests {
             ),
         ] {
             let error =
-                X402Error::MainnetAuthorization(MainnetAuthorizationError::Accounting(refusal));
+                X402Error::CheckedAuthorization(CheckedAuthorizationError::Accounting(refusal));
             assert_eq!(error.wire_code(), code);
         }
     }
@@ -536,7 +536,7 @@ mod tests {
 
     #[test]
     fn a_total_epoch_refusal_carries_its_own_wire_code() {
-        use stellar_agent_network::mainnet::{MainnetAuthorizationError, TotalEpochRefusal};
+        use stellar_agent_network::checked::{CheckedAuthorizationError, TotalEpochRefusal};
         for (refusal, code) in [
             (
                 TotalEpochRefusal::Unavailable {
@@ -548,7 +548,7 @@ mod tests {
             (TotalEpochRefusal::Retired, "policy.total_epoch_retired"),
         ] {
             let err =
-                X402Error::MainnetAuthorization(MainnetAuthorizationError::TotalEpoch(refusal));
+                X402Error::CheckedAuthorization(CheckedAuthorizationError::TotalEpoch(refusal));
             assert_eq!(err.wire_code(), code);
         }
     }
@@ -653,9 +653,9 @@ mod tests {
         assert!(matches!(e, X402Error::UnsupportedNetwork));
     }
     #[test]
-    fn mainnet_authorization_errors_preserve_codes_without_preconditions() {
-        use stellar_agent_network::mainnet::{
-            MainnetAuthorizationError as A, MainnetPrecondition as P,
+    fn checked_authorization_errors_preserve_codes_without_preconditions() {
+        use stellar_agent_network::checked::{
+            CheckedAuthorizationError as A, CheckedPrecondition as P,
         };
         for precondition in [P::ApprovalTtlExceedsRule, P::NotOpen, P::WitnessRequired] {
             let error = X402Error::from(A::Refused(precondition));

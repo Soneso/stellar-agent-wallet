@@ -38,7 +38,7 @@ use stellar_agent_approval_ui::{
     operator_enroll::start_mainnet_approval_enroll, start_mainnet_presence, start_serve,
 };
 use stellar_agent_core::approval::{
-    ApprovalContext, PendingApprovalStore, mainnet_fixtures::MainnetConsentFixture,
+    ApprovalContext, PendingApprovalStore, protected_fixtures::ProtectedConsentFixture,
 };
 
 #[path = "common/trusted_browser.rs"]
@@ -173,7 +173,7 @@ async fn wait_text(page: &chromiumoxide::Page, id: &str, needle: &str) -> String
 #[serial_test::serial]
 #[ignore = "requires installed Chromium and loopback sockets"]
 async fn mainnet_presence_page_drives_real_webauthn() {
-    let fixture = MainnetConsentFixture::new("browser");
+    let fixture = ProtectedConsentFixture::new("browser");
     let profile = tempfile::tempdir().unwrap();
     let mut builder = BrowserConfig::builder()
         .no_sandbox()
@@ -287,7 +287,7 @@ async fn mainnet_presence_page_drives_real_webauthn() {
     .unwrap();
     wait_ready_without_ceremony(&page).await;
     let body = text(&page, "document.body.textContent").await;
-    assert!(body.contains(stellar_agent_core::approval::mainnet_fixtures::ALLOWED_DESTINATION));
+    assert!(body.contains(stellar_agent_core::approval::protected_fixtures::ALLOWED_DESTINATION));
     assert!(body.contains("0.000001"), "{body}");
     assert!(body.contains("approved"), "{body}");
     assert!(
@@ -460,7 +460,7 @@ fn assertion_script(nonce: &str, assertion: &serde_json::Value) -> String {
 
 /// Inserts a fresh payment approval into the fixture's store.
 fn insert_payment(
-    fixture: &MainnetConsentFixture,
+    fixture: &ProtectedConsentFixture,
 ) -> stellar_agent_core::approval::PendingApproval {
     let entry = fixture.payment(600_000);
     PendingApprovalStore::open(fixture.store_path())
@@ -476,7 +476,7 @@ fn insert_payment(
 /// Starts the signed-origin consent listener of the fixture's profile under
 /// its current policy.
 async fn signed_listener(
-    fixture: &MainnetConsentFixture,
+    fixture: &ProtectedConsentFixture,
 ) -> stellar_agent_approval_remote::RemoteServeHandle {
     let current = fixture.authority().load_current().unwrap();
     let profile = current.profile();
@@ -508,7 +508,7 @@ async fn signed_listener(
 }
 
 /// The bytes of the profile's credential counter file, empty when absent.
-fn counter_bytes(fixture: &MainnetConsentFixture) -> Vec<u8> {
+fn counter_bytes(fixture: &ProtectedConsentFixture) -> Vec<u8> {
     let path = stellar_agent_core::approval::RemoteApprovalAuthority::for_profile(fixture.name())
         .unwrap()
         .credentials_path()
@@ -568,7 +568,7 @@ async fn signed_origin_browser_trusts_only_the_test_authority() {
 #[serial_test::serial]
 #[ignore = "requires Chromium and the acceptance runner's test authority"]
 async fn signed_origin_browser_consent_and_foreign_origin_refusal() {
-    use stellar_agent_core::approval::mainnet_fixtures::SIGNED_RP_ID;
+    use stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID;
     use trusted_browser::{click, eval_json, navigate, timed, wait_for};
 
     let trust = trusted_browser::BrowserTrust::from_runner();
@@ -654,7 +654,7 @@ async fn signed_origin_browser_consent_and_foreign_origin_refusal() {
     trusted_browser::sign_origin_policy(&fixture, 3, port, &pin, &[&software], &[]);
     let approval_origin = fixture
         .current_policy()
-        .mainnet()
+        .protections()
         .unwrap()
         .approval_origin
         .clone()
@@ -726,7 +726,7 @@ async fn signed_origin_browser_consent_and_foreign_origin_refusal() {
     .await;
     wait_ready_without_ceremony(&page).await;
     let body = text(&page, "document.body.textContent").await;
-    assert!(body.contains(stellar_agent_core::approval::mainnet_fixtures::ALLOWED_DESTINATION));
+    assert!(body.contains(stellar_agent_core::approval::protected_fixtures::ALLOWED_DESTINATION));
     assert!(body.contains("0.000001"), "{body}");
     timed(
         "user verification off",

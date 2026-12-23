@@ -16,10 +16,6 @@ use std::{
     },
 };
 use stellar_agent_core::{
-    mainnet::{
-        enablement::{normalize_endpoint_host, verify_enablement},
-        verified_policy::VerifiedPolicy,
-    },
     policy::{
         PolicyError,
         pin::{self, Pin, PinScope, PinState},
@@ -27,7 +23,7 @@ use stellar_agent_core::{
         v1::{
             PolicyStateStore,
             canonical::canonical_bytes,
-            mainnet_minimum::{self, RequirementStatus},
+            protected_minimum::{self, RequirementStatus},
             verified::{
                 self, OwnerKeySource, PinMode, PolicyLoad, acquire_state_lock,
                 inspect_verified_policy, load_verified_policy, with_pin_without_creating,
@@ -38,6 +34,10 @@ use stellar_agent_core::{
         loader,
         name::ProfileNameSource,
         schema::{MINIMUM_FLOOR, Profile, policy_pin_entry_ref},
+    },
+    protected::{
+        enablement::{normalize_endpoint_host, verify_enablement},
+        verified_policy::VerifiedPolicy,
     },
 };
 use stellar_agent_test_support::keyring_mock::{self, ReadHook};
@@ -157,7 +157,10 @@ fn protected_verification_entries(test_owner: bool) {
         let (dir, _, key) = fixture();
         let standard = profile(mainnet);
         for raw in [V1.to_owned(), without_mainnet()] {
-            assert!(!mainnet_minimum::required(&raw.parse().unwrap(), &standard));
+            assert!(!protected_minimum::required(
+                &raw.parse().unwrap(),
+                &standard
+            ));
             std::fs::write(dir.path().join("policy.toml"), signed(&raw, &key)).unwrap();
             let accepted = load_file(
                 dir.path(),
@@ -171,7 +174,7 @@ fn protected_verification_entries(test_owner: bool) {
                 PinMode::CompareOnly,
             )
             .unwrap();
-            assert!(accepted.mainnet().is_none());
+            assert!(accepted.protections().is_none());
         }
     }
     for mainnet in [true, false] {
@@ -190,7 +193,7 @@ fn protected_verification_entries(test_owner: bool) {
                             "ttl_secs = 3600",
                             &format!(
                                 "ttl_secs = {}",
-                                mainnet_minimum::MAX_PROTECTED_RULE_TTL_SECONDS + 1
+                                protected_minimum::MAX_PROTECTED_RULE_TTL_SECONDS + 1
                             ),
                         )
                     } else {
@@ -198,7 +201,7 @@ fn protected_verification_entries(test_owner: bool) {
                     };
                     let mut document: DocumentMut = raw.parse().unwrap();
                     if !test_owner {
-                        assert!(mainnet_minimum::required(&document, &profile));
+                        assert!(protected_minimum::required(&document, &profile));
                     }
                     let previous = SigningKey::from_bytes(&[12; 32]);
                     document["owner_rotation"] = toml_edit::Item::Table(
@@ -355,9 +358,9 @@ fn protected_verification_entries(test_owner: bool) {
 #[test]
 #[serial]
 fn minimum_rule_chain_uses_actual_profile_chain() {
-    use mainnet_minimum::{
-        MAINNET_CLAIM_TOOLS, MAINNET_READ_ONLY_TOOLS, MAINNET_TRUSTLINE_TOOLS,
-        MAINNET_VALUE_OUT_TOOLS,
+    use protected_minimum::{
+        PROTECTED_CLAIM_TOOLS, PROTECTED_READ_ONLY_TOOLS, PROTECTED_TRUSTLINE_TOOLS,
+        PROTECTED_VALUE_OUT_TOOLS,
     };
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
@@ -425,11 +428,11 @@ fn minimum_rule_chain_uses_actual_profile_chain() {
         } else {
             "stellar:mainnet"
         };
-        for tool in MAINNET_VALUE_OUT_TOOLS
+        for tool in PROTECTED_VALUE_OUT_TOOLS
             .iter()
-            .chain(MAINNET_TRUSTLINE_TOOLS)
-            .chain(MAINNET_CLAIM_TOOLS)
-            .chain(MAINNET_READ_ONLY_TOOLS)
+            .chain(PROTECTED_TRUSTLINE_TOOLS)
+            .chain(PROTECTED_CLAIM_TOOLS)
+            .chain(PROTECTED_READ_ONLY_TOOLS)
             .chain([&"stellar_toolset_invoke"])
         {
             for decision in ["allow", "deny", "require_approval"] {
@@ -456,7 +459,7 @@ fn minimum_rule_chain_uses_actual_profile_chain() {
                         rule.remove("reason");
                         rule.remove("ttl_secs");
                     }
-                    if MAINNET_CLAIM_TOOLS.contains(tool) {
+                    if PROTECTED_CLAIM_TOOLS.contains(tool) {
                         rule["criteria"] = value(toml_edit::Array::from_iter([
                             "{ kind = \"rate_limit\", max_calls = 10, window = \"1d\" }"
                                 .parse::<toml_edit::Value>()
@@ -470,7 +473,7 @@ fn minimum_rule_chain_uses_actual_profile_chain() {
                     }
                     let correct =
                         matcher.get("chain").and_then(toml_edit::Value::as_str) == Some(actual);
-                    let outcomes = mainnet_minimum::evaluate(&doc, &profile, "operator");
+                    let outcomes = protected_minimum::evaluate(&doc, &profile, "operator");
                     let outcome = outcomes
                         .iter()
                         .find(|outcome| outcome.requirement == "chain")
@@ -480,7 +483,7 @@ fn minimum_rule_chain_uses_actual_profile_chain() {
                         correct,
                         "{tool}/{decision}: {outcome:?}"
                     );
-                    let failures = mainnet_minimum::failures(&doc, &profile, "operator");
+                    let failures = protected_minimum::failures(&doc, &profile, "operator");
                     if !correct {
                         assert!(
                             matches!(
@@ -493,7 +496,7 @@ fn minimum_rule_chain_uses_actual_profile_chain() {
                             "{failures:?}"
                         );
                         assert!(matches!(
-                            mainnet_minimum::validate(&doc, &profile, "operator"),
+                            protected_minimum::validate(&doc, &profile, "operator"),
                             Err(PolicyError::MainnetMinimumUnmet {
                                 requirement: "chain",
                                 rule: Some(0)
@@ -530,7 +533,7 @@ fn minimum_rule_chain_uses_actual_profile_chain() {
                             );
                         }
                     } else {
-                        mainnet_minimum::validate(&doc, &profile, "operator").unwrap();
+                        protected_minimum::validate(&doc, &profile, "operator").unwrap();
                         load(
                             dir.path(),
                             &doc.to_string(),
@@ -592,7 +595,7 @@ fn minimum_rule_chain_uses_actual_profile_chain() {
         }
     }
     assert_eq!(
-        mainnet_minimum::MAINNET_VALUE_OUT_TOOLS,
+        protected_minimum::PROTECTED_VALUE_OUT_TOOLS,
         [
             "stellar_pay",
             "stellar_pay_commit",
@@ -922,8 +925,8 @@ fn one_signature_verifies_both_spellings() {
     .unwrap();
 
     assert_eq!(loaded_mainnet.digest(), loaded_alias.digest());
-    assert_eq!(loaded_mainnet.mainnet(), loaded_alias.mainnet());
-    assert!(loaded_alias.mainnet().is_some());
+    assert_eq!(loaded_mainnet.protections(), loaded_alias.protections());
+    assert!(loaded_alias.protections().is_some());
 }
 
 #[test]
@@ -961,7 +964,7 @@ fn mainnet_refuses_a_foreign_signed_chain() {
 
     let matching = with_chain(FULL, "mainnet", value("stellar:mainnet"));
     let verified = load(dir.path(), &matching, &profile, &key, PinMode::Advance).unwrap();
-    assert!(verified.mainnet().is_some());
+    assert!(verified.protections().is_some());
 }
 
 #[test]
@@ -1012,7 +1015,7 @@ fn a_protected_testnet_policy_needs_its_signed_chain() {
         )
         .unwrap();
         let body = verified
-            .mainnet()
+            .protections()
             .expect("protections body must be present");
         assert_eq!(body.profile, "operator");
         assert_eq!(body.classic_max_fee_per_op_stroops, 500);
@@ -1044,7 +1047,7 @@ fn a_protected_testnet_profile_refuses_a_policy_without_the_table() {
         assert_eq!(pinned(dir.path(), &protected), PinState::Absent);
 
         let loaded = load(dir.path(), body, &standard, &key, PinMode::CompareOnly).unwrap();
-        assert!(loaded.mainnet().is_none());
+        assert!(loaded.protections().is_none());
     }
 }
 
@@ -1174,12 +1177,12 @@ fn the_minimum_applies_to_both_table_names() {
     let legacy: DocumentMut = FULL.parse().unwrap();
     let alias: DocumentMut = alias_of(FULL).parse().unwrap();
     assert_eq!(
-        mainnet_minimum::required(&legacy, &mainnet),
-        mainnet_minimum::required(&alias, &mainnet)
+        protected_minimum::required(&legacy, &mainnet),
+        protected_minimum::required(&alias, &mainnet)
     );
     assert_eq!(
-        mainnet_minimum::evaluate(&legacy, &mainnet, "operator"),
-        mainnet_minimum::evaluate(&alias, &mainnet, "operator")
+        protected_minimum::evaluate(&legacy, &mainnet, "operator"),
+        protected_minimum::evaluate(&alias, &mainnet, "operator")
     );
 }
 
@@ -1192,7 +1195,7 @@ fn both_tables_fail_every_table_row_of_the_minimum() {
     const DETAIL: &str = "the policy file holds both [protections] and [mainnet]; keep one table";
     let mainnet = profile(true);
     let both: DocumentMut = with_both_tables(FULL).parse().unwrap();
-    let outcomes = mainnet_minimum::evaluate(&both, &mainnet, "operator");
+    let outcomes = protected_minimum::evaluate(&both, &mainnet, "operator");
     for requirement in [
         "mainnet_table",
         "fee_cap",
@@ -1319,7 +1322,7 @@ fn protections_chain_mismatch_reference_covers_missing_chain() {
 /// unmet with its own detail.
 #[test]
 #[serial_test::serial]
-fn mainnet_minimum_requires_approval_credentials() {
+fn protected_minimum_requires_approval_credentials() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -1360,7 +1363,7 @@ fn mainnet_minimum_requires_approval_credentials() {
             let parsed = format!("v = {array}").parse::<DocumentMut>().unwrap();
             mainnet.insert("approval_credentials", parsed["v"].clone());
         }
-        let failures = mainnet_minimum::failures(&doc, &profile, "operator");
+        let failures = protected_minimum::failures(&doc, &profile, "operator");
         assert!(
             failures.iter().any(|error| matches!(
                 error,
@@ -1371,7 +1374,7 @@ fn mainnet_minimum_requires_approval_credentials() {
             )),
             "{label}: {failures:?}"
         );
-        let outcome = mainnet_minimum::evaluate(&doc, &profile, "operator")
+        let outcome = protected_minimum::evaluate(&doc, &profile, "operator")
             .into_iter()
             .find(|outcome| outcome.requirement == "approval_credentials")
             .unwrap();
@@ -1381,7 +1384,7 @@ fn mainnet_minimum_requires_approval_credentials() {
         );
     }
     let doc = FULL.parse::<DocumentMut>().unwrap();
-    assert!(mainnet_minimum::failures(&doc, &profile, "operator").is_empty());
+    assert!(protected_minimum::failures(&doc, &profile, "operator").is_empty());
 }
 
 fn rule(doc: &mut DocumentMut) -> &mut toml_edit::Table {
@@ -1430,7 +1433,7 @@ fn signed_toolset_payment_rule_loads_with_payment_minimums() {
 /// the expected `PolicyError::MainnetMinimumUnmet` requirement.
 #[test]
 #[serial_test::serial]
-fn mainnet_minimum_rejects_unmet_policy_requirements() {
+fn protected_minimum_rejects_unmet_policy_requirements() {
     type PolicyEdit = fn(&mut DocumentMut, &str);
     let cases: &[(&str, &str, PolicyEdit)] = &[
         ("body_version", "body_version", |d, _| {
@@ -1540,13 +1543,13 @@ fn mainnet_minimum_rejects_unmet_policy_requirements() {
         let profile = profile(true);
         let parse_msg = format!("case {case}: parse FULL policy fixture");
         let mut doc = FULL.parse::<DocumentMut>().expect(&parse_msg);
-        let baseline = mainnet_minimum::failures(&doc, &profile, "operator");
+        let baseline = protected_minimum::failures(&doc, &profile, "operator");
         assert!(
             baseline.is_empty(),
             "case {case}: baseline policy must meet mainnet minimum: {baseline:?}"
         );
         edit(&mut doc, case);
-        let failures = mainnet_minimum::failures(&doc, &profile, "operator");
+        let failures = protected_minimum::failures(&doc, &profile, "operator");
         assert!(
             failures.iter().any(|error| matches!(
                 error,
@@ -1580,7 +1583,7 @@ fn minimum_deny_rules_need_no_value_restrictions() {
             &profile.network_passphrase,
         )
         .unwrap();
-        mainnet_minimum::validate(&doc, &profile, "operator").unwrap();
+        protected_minimum::validate(&doc, &profile, "operator").unwrap();
     }
 }
 
@@ -1594,11 +1597,11 @@ fn minimum_authorization_ttl_endpoints_pass() {
     for ttl in [1, 120] {
         let mut doc = FULL.parse::<DocumentMut>().unwrap();
         doc["mainnet"]["authorization_ttl_seconds"] = value(ttl);
-        mainnet_minimum::validate(&doc, &profile, "operator").unwrap();
+        protected_minimum::validate(&doc, &profile, "operator").unwrap();
     }
     let mut doc = FULL.parse::<DocumentMut>().unwrap();
     doc["mainnet"]["authorization_ttl_seconds"] = value(121);
-    let ttl_outcome = mainnet_minimum::evaluate(&doc, &profile, "operator")
+    let ttl_outcome = protected_minimum::evaluate(&doc, &profile, "operator")
         .into_iter()
         .find(|o| o.requirement == "ttl")
         .unwrap();
@@ -1618,11 +1621,11 @@ fn minimum_read_only_and_trustline_requirements() {
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     let profile = profile(true);
-    for tool in mainnet_minimum::MAINNET_READ_ONLY_TOOLS {
+    for tool in protected_minimum::PROTECTED_READ_ONLY_TOOLS {
         let mut doc = FULL.parse::<DocumentMut>().unwrap();
         rule(&mut doc)["match"]["tool"] = value(*tool);
         rule(&mut doc)["criteria"] = value(toml_edit::Array::new());
-        assert!(mainnet_minimum::validate(&doc, &profile, "operator").is_ok());
+        assert!(protected_minimum::validate(&doc, &profile, "operator").is_ok());
     }
     for tool in ["stellar_trustline", "stellar_claim"] {
         let mut doc = FULL.parse::<DocumentMut>().unwrap();
@@ -1633,7 +1636,7 @@ fn minimum_read_only_and_trustline_requirements() {
             kind == "rate_limit" || (tool == "stellar_trustline" && kind == "asset_allowlist")
         });
         assert_eq!(criteria.len(), 1 + usize::from(tool == "stellar_trustline"));
-        assert!(mainnet_minimum::validate(&doc, &profile, "operator").is_ok());
+        assert!(protected_minimum::validate(&doc, &profile, "operator").is_ok());
     }
 }
 
@@ -1643,7 +1646,7 @@ const EXTENDED_MINIMUM: &str = include_str!("../fixtures/policy-v2-extended-mini
 
 /// The rule indexes for which `doc` fails the mainnet `requirement`.
 fn failing_rules(doc: &DocumentMut, requirement: &str) -> Vec<Option<usize>> {
-    mainnet_minimum::failures(doc, &profile(true), "operator")
+    protected_minimum::failures(doc, &profile(true), "operator")
         .into_iter()
         .filter_map(|error| match error {
             PolicyError::MainnetMinimumUnmet {
@@ -1661,7 +1664,7 @@ fn failing_rules(doc: &DocumentMut, requirement: &str) -> Vec<Option<usize>> {
 /// seconds only.
 #[test]
 #[serial_test::serial]
-fn documented_mainnet_minimum_examples() {
+fn documented_protected_minimum_examples() {
     use stellar_agent_core::policy::v1::loader::load_signed_policy_text;
     use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1676,7 +1679,7 @@ fn documented_mainnet_minimum_examples() {
     )
     .unwrap();
     let doc = EXTENDED_MINIMUM.parse::<DocumentMut>().unwrap();
-    mainnet_minimum::validate(&doc, &profile(true), "operator").unwrap();
+    protected_minimum::validate(&doc, &profile(true), "operator").unwrap();
 
     let tools: Vec<String> = doc["rules"]
         .as_array_of_tables()
@@ -1746,7 +1749,7 @@ fn minimum_cap_coverage_uses_network_identity() {
         .replace("asset = \"native\"", &format!("asset = \"{sac}\""))
         .parse::<DocumentMut>()
         .unwrap();
-    assert!(mainnet_minimum::validate(&doc, &profile, "operator").is_ok());
+    assert!(protected_minimum::validate(&doc, &profile, "operator").is_ok());
     criterion(&mut doc, 2).insert(
         "asset",
         stellar_agent_core::asset_id::CanonicalAsset::parse_threshold_key(&format!(
@@ -1759,7 +1762,7 @@ fn minimum_cap_coverage_uses_network_identity() {
         .into(),
     );
     assert!(
-        mainnet_minimum::failures(&doc, &profile, "operator")
+        protected_minimum::failures(&doc, &profile, "operator")
             .iter()
             .any(|e| matches!(
                 e,
@@ -2239,7 +2242,7 @@ fn compare_only_loads_hold_the_lock_against_a_writer() {
 }
 #[test]
 #[serial]
-fn testnet_refuses_mainnet_table() {
+fn standard_testnet_refuses_protections_table() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -2335,7 +2338,7 @@ fn unknown_v2_keys_precede_signature_verification() {
 }
 #[test]
 #[serial]
-fn mainnet_configuration_condition() {
+fn protected_configuration_condition() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -2355,7 +2358,7 @@ fn mainnet_configuration_condition() {
         "ttl_secs = 3600",
         &format!(
             "ttl_secs = {}",
-            mainnet_minimum::MAX_PROTECTED_RULE_TTL_SECONDS + 1
+            protected_minimum::MAX_PROTECTED_RULE_TTL_SECONDS + 1
         ),
     );
     let legacy_outcome = load(dir.path(), &invalid, &profile, &key, PinMode::CompareOnly);
@@ -2397,7 +2400,7 @@ fn mainnet_configuration_condition() {
             "ttl_secs = 3600",
             &format!(
                 "ttl_secs = {}",
-                mainnet_minimum::MAX_PROTECTED_RULE_TTL_SECONDS + 1
+                protected_minimum::MAX_PROTECTED_RULE_TTL_SECONDS + 1
             ),
         );
         let result = load(dir.path(), &invalid, &protected, &key, PinMode::CompareOnly);
@@ -3172,7 +3175,7 @@ fn enablement_nonce_digest_and_absence_refuse() {
         ProfileNameSource::Flag,
         &profile,
         dir.path(),
-        &stellar_agent_core::mainnet::enablement::read_enablement_nonce,
+        &stellar_agent_core::protected::enablement::read_enablement_nonce,
     )
     .unwrap_err();
     assert!(
@@ -3541,7 +3544,7 @@ fn home_domain_criteria_are_valid_but_fail_the_minimum() {
                 &profile.network_passphrase,
             )
             .unwrap();
-            let failures = mainnet_minimum::failures(
+            let failures = protected_minimum::failures(
                 &body.parse::<DocumentMut>().unwrap(),
                 &profile,
                 "operator",
@@ -3573,7 +3576,7 @@ fn home_domain_criteria_are_valid_but_fail_the_minimum() {
 
 #[test]
 #[serial]
-fn test_owner_source_refuses_an_enabled_mainnet_body_and_keeps_the_pin() {
+fn test_owner_source_refuses_an_enabled_protections_body_and_keeps_the_pin() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -3633,7 +3636,7 @@ fn test_owner_source_refuses_an_enabled_mainnet_body_and_keeps_the_pin() {
 
 #[test]
 #[serial]
-fn test_owner_source_loads_outside_the_mainnet_condition() {
+fn test_owner_source_loads_outside_the_protected_condition() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -3770,11 +3773,11 @@ fn minimum_report_lists_every_requirement_with_its_status() {
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     let profile = profile(true);
-    let evaluate = |doc: &DocumentMut| mainnet_minimum::evaluate(doc, &profile, "operator");
+    let evaluate = |doc: &DocumentMut| protected_minimum::evaluate(doc, &profile, "operator");
     let full = evaluate(&FULL.parse::<DocumentMut>().unwrap());
     assert_eq!(
         full.iter().map(|o| o.requirement).collect::<Vec<_>>(),
-        mainnet_minimum::REQUIREMENTS
+        protected_minimum::REQUIREMENTS
     );
     assert!(
         full.iter().all(|o| o.status == RequirementStatus::Passed),
@@ -3952,11 +3955,11 @@ fn integer_threshold_is_accepted() {
     );
     assert_ne!(body, FULL, "the threshold edit must apply");
     let doc = body.parse::<DocumentMut>().unwrap();
-    assert!(mainnet_minimum::failures(&doc, &profile, "operator").is_empty());
+    assert!(protected_minimum::failures(&doc, &profile, "operator").is_empty());
     stellar_agent_core::policy::v1::verified::validate_profile_body(&doc, &profile).unwrap();
     let verified = load(dir.path(), &body, &profile, &key, PinMode::Advance).unwrap();
     let thresholds = verified
-        .mainnet()
+        .protections()
         .unwrap()
         .cross_check_thresholds
         .clone()
@@ -3983,7 +3986,7 @@ fn period_cap_coverage_is_checked_independently_of_the_transaction_cap() {
         .unwrap()
         .into(),
     );
-    let failures = mainnet_minimum::failures(&doc, &profile, "operator");
+    let failures = protected_minimum::failures(&doc, &profile, "operator");
     assert!(
         matches!(
             failures.as_slice(),
@@ -4327,7 +4330,7 @@ fn remote_approval_fields_are_signed_and_canonical() {
 
 #[test]
 #[serial_test::serial]
-fn mainnet_minimum_pairs_origin_and_pin() {
+fn protected_minimum_pairs_origin_and_pin() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -4338,7 +4341,7 @@ fn mainnet_minimum_pairs_origin_and_pin() {
         (true, false, Some("approval.origin_without_cert_pin")),
     ] {
         let doc = approval_body(origin.then(|| value(ORIGIN)), pin.then(|| value(CERT_PIN)));
-        let failures = mainnet_minimum::failures(&doc, &profile(true), "operator");
+        let failures = protected_minimum::failures(&doc, &profile(true), "operator");
         if let Some(expected) = requirement {
             assert_eq!(failures.len(), 1);
             assert!(
@@ -4357,7 +4360,7 @@ fn mainnet_minimum_pairs_origin_and_pin() {
 
 #[test]
 #[serial]
-fn mainnet_body_exposes_signed_origin_and_pin() {
+fn protections_body_exposes_signed_origin_and_pin() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -4369,12 +4372,12 @@ fn mainnet_body_exposes_signed_origin_and_pin() {
             })).unwrap());
         }
         let local = load(dir.path(), FULL, &profile, &key, PinMode::CompareOnly).unwrap();
-        assert_eq!(local.mainnet().unwrap().approval_origin, None);
-        assert_eq!(local.mainnet().unwrap().approval_cert_spki_sha256, None);
+        assert_eq!(local.protections().unwrap().approval_origin, None);
+        assert_eq!(local.protections().unwrap().approval_cert_spki_sha256, None);
         let remote = load(dir.path(), REMOTE, &profile, &key, PinMode::CompareOnly).unwrap();
         assert_eq!(
             remote
-                .mainnet()
+                .protections()
                 .unwrap()
                 .approval_origin
                 .as_ref()
@@ -4383,7 +4386,7 @@ fn mainnet_body_exposes_signed_origin_and_pin() {
             ORIGIN
         );
         assert_eq!(
-            remote.mainnet().unwrap().approval_cert_spki_sha256,
+            remote.protections().unwrap().approval_cert_spki_sha256,
             Some([0xab; 32])
         );
     }
@@ -4813,10 +4816,10 @@ fn nested_and_inline_criteria_produce_identical_minimum_and_schema_diagnostics()
     let inline_doc: DocumentMut = inline_pass.parse().unwrap();
     let nested_doc: DocumentMut = nested_pass.parse().unwrap();
     assert_eq!(
-        mainnet_minimum::evaluate(&nested_doc, &p, "operator"),
-        mainnet_minimum::evaluate(&inline_doc, &p, "operator")
+        protected_minimum::evaluate(&nested_doc, &p, "operator"),
+        protected_minimum::evaluate(&inline_doc, &p, "operator")
     );
-    assert!(mainnet_minimum::failures(&nested_doc, &p, "operator").is_empty());
+    assert!(protected_minimum::failures(&nested_doc, &p, "operator").is_empty());
     validate_policy_keys(&inline_doc).unwrap();
     validate_policy_keys(&nested_doc).unwrap();
     // Canonical encoding still refuses nested array-of-tables criteria.
@@ -4838,10 +4841,10 @@ fn nested_and_inline_criteria_produce_identical_minimum_and_schema_diagnostics()
     );
     let inline_doc: DocumentMut = inline_missing.parse().unwrap();
     let nested_doc: DocumentMut = nested_missing.parse().unwrap();
-    let inline_eval = mainnet_minimum::evaluate(&inline_doc, &p, "operator");
-    let nested_eval = mainnet_minimum::evaluate(&nested_doc, &p, "operator");
+    let inline_eval = protected_minimum::evaluate(&inline_doc, &p, "operator");
+    let nested_eval = protected_minimum::evaluate(&nested_doc, &p, "operator");
     assert_eq!(nested_eval, inline_eval);
-    let failed: Vec<&str> = mainnet_minimum::failures(&nested_doc, &p, "operator")
+    let failed: Vec<&str> = protected_minimum::failures(&nested_doc, &p, "operator")
         .into_iter()
         .map(|err| match err {
             PolicyError::MainnetMinimumUnmet { requirement, .. } => Ok(requirement),
@@ -4942,8 +4945,8 @@ fn nested_and_inline_criteria_produce_identical_minimum_and_schema_diagnostics()
     let inline_pass_doc: DocumentMut = inline_pass.parse().unwrap();
     let inline_rules_doc: DocumentMut = inline_rules_pass.parse().unwrap();
     assert_eq!(
-        mainnet_minimum::evaluate(&inline_rules_doc, &p, "operator"),
-        mainnet_minimum::evaluate(&inline_pass_doc, &p, "operator")
+        protected_minimum::evaluate(&inline_rules_doc, &p, "operator"),
+        protected_minimum::evaluate(&inline_pass_doc, &p, "operator")
     );
     validate_policy_keys(&inline_rules_doc).unwrap();
     let inline_rules_bad = format!(

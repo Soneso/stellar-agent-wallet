@@ -41,7 +41,7 @@ pub(crate) fn seed_writer(
 pub(crate) fn seed_payment(
     name: &str,
     profile: &stellar_agent_core::profile::Profile,
-    policy: &stellar_agent_core::mainnet::verified_policy::VerifiedPolicy,
+    policy: &stellar_agent_core::protected::verified_policy::VerifiedPolicy,
     entry: &mut PendingApproval,
     intent: Option<&stellar_agent_core::approval::ClassicIntent>,
     pending_path: &std::path::Path,

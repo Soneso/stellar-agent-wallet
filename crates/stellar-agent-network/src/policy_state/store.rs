@@ -34,8 +34,8 @@ use stellar_agent_core::profile::schema::{
 use stellar_agent_core::redact::describe_json_error;
 use subtle::ConstantTimeEq as _;
 
+use crate::checked::AuthorizationId;
 use crate::endpoint_identity::ReadOracle;
-use crate::mainnet::AuthorizationId;
 use crate::policy_state::ledger::{self, WireAuthorization, WireAuthorizationHold};
 use crate::policy_state::lock::WindowStoreLock;
 use crate::policy_state::operations::{
@@ -1281,7 +1281,7 @@ pub(super) struct WireTotalSum {
     pub(super) scope_specificity: u8,
     /// The canonical `total:` bucket on the file's network.
     pub(super) bucket: String,
-    #[serde(with = "crate::mainnet::types::hex32")]
+    #[serde(with = "crate::checked::types::hex32")]
     pub(super) epoch: [u8; 32],
     #[serde(with = "i128_decimal_str")]
     pub(super) amount: i128,
@@ -1829,7 +1829,7 @@ fn verify_reset_consent(
     record: &ResetRecord<'_>,
     consent: &ResetConsent,
 ) -> Result<Option<super::reset_consent::VerifiedResetConsent>, WindowStoreError> {
-    let enabled = stellar_agent_core::mainnet::enablement::has_enablement_nonce(profile)
+    let enabled = stellar_agent_core::protected::enablement::has_enablement_nonce(profile)
         .map_err(WindowStoreError::ResetEnablementUnreadable)?;
     if enabled && consent.owner_signature.is_none() {
         return Err(WindowStoreError::ResetOwnerRequired);
@@ -14880,7 +14880,7 @@ mod tests {
         /// Records a mainnet enablement nonce for the installation.
         fn enable(&self) {
             put_raw(
-                &stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+                &stellar_agent_core::profile::schema::protections_enablement_entry_ref(
                     &self.profile.policy_window_state_key_id,
                 ),
                 "enablement-nonce",
@@ -15169,7 +15169,7 @@ mod tests {
         // h: the nonce coordinate cannot be read.
         {
             let f = ResetFixture::new();
-            let nonce = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+            let nonce = stellar_agent_core::profile::schema::protections_enablement_entry_ref(
                 &f.profile.policy_window_state_key_id,
             );
             keyring_mock::inject_error(
@@ -20172,11 +20172,11 @@ mod tests {
             pair_owned: false,
             intent_digest: None,
             predecessor: None,
-            id: crate::mainnet::AuthorizationId::from_bytes([n; 32]),
+            id: crate::checked::AuthorizationId::from_bytes([n; 32]),
             profile: "versions".to_owned(),
             chain: stellar_agent_core::profile::caip2::Caip2::Mainnet,
-            domain: crate::mainnet::AuthorizationDomain::Soroban,
-            consumer: crate::mainnet::MainnetConsumer::X402Create,
+            domain: crate::checked::AuthorizationDomain::Soroban,
+            consumer: crate::checked::CheckedConsumer::X402Create,
             content_digest: binding.content_digest(),
             binding,
             state: ledger::AuthorizationState::Expired,
@@ -20292,8 +20292,8 @@ mod tests {
             sequence: 1,
             max_time: None,
         };
-        anchored.domain = crate::mainnet::AuthorizationDomain::Transaction;
-        anchored.consumer = crate::mainnet::MainnetConsumer::CliPay;
+        anchored.domain = crate::checked::AuthorizationDomain::Transaction;
+        anchored.consumer = crate::checked::CheckedConsumer::CliPay;
         anchored.content_digest = anchored.binding.content_digest();
         anchored.consumption = Some(ledger::ConsumptionBinding::Transaction(
             ledger::SubmissionBinding {
@@ -20585,7 +20585,7 @@ mod tests {
             sequence: 11,
             max_time: None,
         };
-        let open_id = crate::mainnet::AuthorizationId::from_bytes([0x33; 32]);
+        let open_id = crate::checked::AuthorizationId::from_bytes([0x33; 32]);
         wire.authorizations.push(ledger::WireAuthorization {
             pair_owned: false,
             intent_digest: None,
@@ -20593,8 +20593,8 @@ mod tests {
             id: open_id,
             profile: "intent".to_owned(),
             chain: Caip2::Testnet,
-            domain: crate::mainnet::AuthorizationDomain::Transaction,
-            consumer: crate::mainnet::MainnetConsumer::CliPay,
+            domain: crate::checked::AuthorizationDomain::Transaction,
+            consumer: crate::checked::CheckedConsumer::CliPay,
             content_digest: binding.content_digest(),
             binding,
             state: ledger::AuthorizationState::Open,
@@ -20643,7 +20643,7 @@ mod tests {
                     rule_index: 2,
                     evaluated_at_ms: 1000,
                     governing_until_ms: 1000 + RETENTION_MS,
-                    scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+                    scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
                 }
                 .into(),
             );
@@ -20829,7 +20829,7 @@ mod tests {
                         rule_index: 3,
                         evaluated_at_ms: 1000,
                         governing_until_ms: 1000 + RETENTION_MS,
-                        scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+                        scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
                     }
                     .into(),
                 );
@@ -21069,7 +21069,7 @@ mod tests {
             predecessor: None,
             approval_operation: None,
             chain: Caip2::Mainnet,
-            consumer: crate::mainnet::MainnetConsumer::CliPay,
+            consumer: crate::checked::CheckedConsumer::CliPay,
             binding: ledger::DomainBinding::Transaction {
                 unsigned_envelope_sha256: [n; 32],
                 tx_hash: [n ^ 0x80; 32],
@@ -21085,12 +21085,12 @@ mod tests {
                 rule_index: 0,
                 evaluated_at_ms: now,
                 governing_until_ms: now + 600_000,
-                scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+                scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
             }),
             chain_deadline_ms: None,
             restriction_end_ms: None,
             authorization_ttl_ms: 120_000,
-            bindings: crate::mainnet::digest::BindingFacts {
+            bindings: crate::checked::digest::BindingFacts {
                 endpoint: None,
                 signer: [2; 32],
                 policy: [3; 32],
@@ -22506,7 +22506,7 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use crate::mainnet::fixtures::{self, LedgerFixture};
+        use crate::checked::fixtures::{self, LedgerFixture};
         let f = LedgerFixture::new("claimed-reset", 1_800_000_000_000);
         let envelope = fixtures::unsigned_envelope();
         let auth = f.mint(
@@ -22907,8 +22907,8 @@ mod tests {
             sequence: 1,
             max_time: None,
         };
-        auth.domain = crate::mainnet::AuthorizationDomain::Transaction;
-        auth.consumer = crate::mainnet::MainnetConsumer::CliPay;
+        auth.domain = crate::checked::AuthorizationDomain::Transaction;
+        auth.consumer = crate::checked::CheckedConsumer::CliPay;
         auth.content_digest = auth.binding.content_digest();
         auth.consumption = Some(ledger::ConsumptionBinding::Transaction(
             ledger::SubmissionBinding {
@@ -23312,7 +23312,7 @@ mod tests {
         fn total_hold(id: u8, amount: i128, epoch: Option<[u8; 32]>) -> WireAuthorizationHold {
             WireAuthorizationHold {
                 kind: ledger::HoldKind::Value,
-                authorization_id: crate::mainnet::AuthorizationId::from_bytes([id; 32]),
+                authorization_id: crate::checked::AuthorizationId::from_bytes([id; 32]),
                 ordinal: 0,
                 scope_specificity: 1,
                 bucket: "total:native".to_owned(),
@@ -24902,7 +24902,7 @@ mod tests {
                         ts_ms: T,
                         amount: 6,
                         epoch: Some(D1),
-                        authorization_id: Some(crate::mainnet::AuthorizationId::from_bytes(
+                        authorization_id: Some(crate::checked::AuthorizationId::from_bytes(
                             [9; 32],
                         )),
                         ..WireRecord::confirmed_defaults()
@@ -27385,7 +27385,7 @@ mod tests {
         Option<ledger::WireAuthorizationHold>,
     ) {
         use ledger::{AuthorizationState, HoldKind, PolicyAuthorityBinding, WireAuthorizationHold};
-        use stellar_agent_core::mainnet::decision::AuthorityScope;
+        use stellar_agent_core::protected::decision::AuthorityScope;
 
         let mut auth = settled_authorization(seed);
         auth.profile = profile_name.to_owned();

@@ -1511,14 +1511,14 @@ async fn a_commit_retried_under_a_tombstone_of_an_explicit_fee_replays() {
         let guard = run
             .f
             .server
-            .mainnet_write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay)
+            .mainnet_write_admission(stellar_agent_network::checked::CheckedConsumer::McpPay)
             .ok()
             .unwrap();
         let cap = stellar_agent_network::operation_entry::fee_bound(
             profile.classic_max_fee_per_op_stroops,
             guard
                 .policy
-                .mainnet()
+                .protections()
                 .map(|body| body.classic_max_fee_per_op_stroops),
             ClassicFeeChoice::ProfileDefault,
         )
@@ -1563,7 +1563,7 @@ async fn commit_identities_follow_the_tool_kind() {
         let guard = run
             .f
             .server
-            .mainnet_write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay)
+            .mainnet_write_admission(stellar_agent_network::checked::CheckedConsumer::McpPay)
             .ok()
             .unwrap();
         let envelope = run.args["envelope_xdr"].as_str().unwrap();

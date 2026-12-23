@@ -148,7 +148,7 @@ use stellar_agent_network::payment::{
     Mode, Payment, PaymentError, PaymentResult, PaymentSession, Request,
 };
 use stellar_agent_network::{
-    CheckedChain, MainnetEndpointFlags, NetworkContext, RecorderSubmitGrant, SubmitGrant,
+    CheckedChain, CheckedEndpointFlags, NetworkContext, RecorderSubmitGrant, SubmitGrant,
 };
 
 use stellar_agent_core::profile::schema::Profile;
@@ -968,7 +968,7 @@ where
         select,
         profile,
         resolved,
-        MainnetEndpointFlags {
+        CheckedEndpointFlags {
             network: args.network.map(TargetNetwork::caip2),
             rpc_url: args.rpc_url,
             secondary_rpc_url: false,
@@ -1200,8 +1200,8 @@ pub(crate) mod tests {
         };
         use serde_json::{Value, json};
         use std::sync::{Arc, Mutex};
-        use stellar_agent_core::approval::mainnet_fixtures::{
-            ALLOWED_DESTINATION, ENDPOINT_HOST, MainnetConsentFixture, ORACLE_HOST,
+        use stellar_agent_core::approval::protected_fixtures::{
+            ALLOWED_DESTINATION, ENDPOINT_HOST, ORACLE_HOST, ProtectedConsentFixture,
         };
         use stellar_agent_core::approval::{IntentAsset, IntentPayload, MemoFact};
         use stellar_agent_core::audit_log::entry::NewToolInvocation;
@@ -1225,9 +1225,10 @@ pub(crate) mod tests {
         let identities = stellar_agent_test_support::SignedTestEnvelope::builder(SEED).build();
         let (source, destination) = (identities.source(), identities.destination());
         let name = "cli-testnet-pay";
-        let fixture = MainnetConsentFixture::with_chain_profile(name, Caip2::Testnet, |profile| {
-            profile.mcp_signer_default.account = source.to_owned();
-        });
+        let fixture =
+            ProtectedConsentFixture::with_chain_profile(name, Caip2::Testnet, |profile| {
+                profile.mcp_signer_default.account = source.to_owned();
+            });
         let authenticator = stellar_agent_test_support::webauthn::fixture_authenticator();
         fixture.write_signed(
             &fixture
@@ -1792,11 +1793,11 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn protected_pay_rejects_unsupported_endpoint_protocol() {
-        use stellar_agent_core::approval::mainnet_fixtures::{
-            ENDPOINT_HOST, MainnetConsentFixture, ORACLE_HOST,
+        use stellar_agent_core::approval::protected_fixtures::{
+            ENDPOINT_HOST, ORACLE_HOST, ProtectedConsentFixture,
         };
         let name = "probe";
-        let fixture = MainnetConsentFixture::on_chain(
+        let fixture = ProtectedConsentFixture::on_chain(
             name,
             stellar_agent_core::profile::caip2::Caip2::Testnet,
         );
@@ -8134,7 +8135,7 @@ pub(crate) mod tests {
                 .await;
             assert_eq!(
                 run.message(),
-                stellar_agent_core::error::MainnetOracleGap::UrlMissing.text()
+                stellar_agent_core::error::ProtectedOracleGap::UrlMissing.text()
             );
             assert_eq!(fixture.initializer_calls(), 0);
             assert!(fixture.primary_methods().await.is_empty());
@@ -8236,7 +8237,7 @@ pub(crate) mod tests {
         async fn a_removed_enablement_nonce_refuses() {
             let fixture = Spec::new("mainnet-pay-nonce-removed").build().await;
             let profile = fixture.profile();
-            let nonce = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+            let nonce = stellar_agent_core::profile::schema::protections_enablement_entry_ref(
                 &profile.policy_window_state_key_id,
             );
             fixture.delete_keyring_entry(&nonce);
@@ -9086,7 +9087,7 @@ pub(crate) mod tests {
             assert!(open[0][0].claimed_at_ms.is_some());
             assert_eq!(
                 open[0][0].consumer,
-                stellar_agent_network::mainnet::MainnetConsumer::CliPay
+                stellar_agent_network::checked::CheckedConsumer::CliPay
             );
             assert_eq!(*calls.lock().unwrap(), ["construct", "sign_tx_payload"]);
         }

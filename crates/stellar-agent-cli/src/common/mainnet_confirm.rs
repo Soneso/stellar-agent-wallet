@@ -20,7 +20,7 @@ use stellar_agent_core::{
         ApprovalContext, ApprovalKind, AttestationBinding, ClassicIntent, ConsentAudit,
         DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, MainnetApprovalAuthority, PendingApproval,
         PendingApprovalStore, VerifiedMainnetPresence,
-        attest::{attest_mainnet_confirmation_admitted_with_row, record_error},
+        attest::{attest_protected_confirmation_admitted_with_row, record_error},
         error::ApprovalError,
         load_attestation_key, open_with_retry,
         presence_policy::PolicyAdmission,
@@ -39,17 +39,17 @@ use stellar_agent_core::{
         ApprovalFailure, InternalError, ProtocolError, SubmissionError, ValidationError,
         WalletError,
     },
-    mainnet::{
-        decision::{MainnetDecision, MainnetRefusal},
-        verified_policy::VerifiedPolicy,
-    },
     policy::{
         Decision, PolicyError,
         v1::value::{ValueClass, derive_value_class},
     },
     profile::{owner_key::OwnerKeyContext, receipt::ReceiptStore},
+    protected::{
+        decision::{ProtectedDecision, ProtectedRefusal},
+        verified_policy::VerifiedPolicy,
+    },
 };
-use stellar_agent_network::mainnet::authority::{AuthorityError, MainnetAuthority};
+use stellar_agent_network::checked::authority::{AuthorityError, ProtectedAuthority};
 use stellar_agent_network::operation_entry::{
     ApprovalAttempt, ApprovalWinnerError, ConsentAdmission, approval_requires_prepared,
     commit_consent, consent_completion, operation_refusal, pending_approval_facts,
@@ -63,7 +63,7 @@ use stellar_agent_network::policy_state::{
     PendingApprovalFacts, PersistedWindowStore,
 };
 use stellar_agent_network::{
-    CheckedChain, CheckedWriteContext, mainnet::MainnetConsumer, operational::OperationalReport,
+    CheckedChain, CheckedWriteContext, checked::CheckedConsumer, operational::OperationalReport,
 };
 
 /// The four classic CLI consumers admitted to checked confirmation and writes.
@@ -81,12 +81,12 @@ pub(crate) enum ClassicCliConsumer {
 
 impl ClassicCliConsumer {
     /// Maps this CLI consumer to the shared network-layer consumer enum.
-    pub(crate) const fn mainnet_consumer(self) -> MainnetConsumer {
+    pub(crate) const fn mainnet_consumer(self) -> CheckedConsumer {
         match self {
-            Self::Pay => MainnetConsumer::CliPay,
-            Self::CreateAccount => MainnetConsumer::CliCreateAccount,
-            Self::Trustline => MainnetConsumer::CliTrustline,
-            Self::Claim => MainnetConsumer::CliClaim,
+            Self::Pay => CheckedConsumer::CliPay,
+            Self::CreateAccount => CheckedConsumer::CliCreateAccount,
+            Self::Trustline => CheckedConsumer::CliTrustline,
+            Self::Claim => CheckedConsumer::CliClaim,
         }
     }
 
@@ -131,7 +131,7 @@ pub(crate) enum CliAuthorityRefusal {
     /// Gate or ceremony refusal carrying a typed wallet error.
     Gate(WalletError),
     /// Mainnet policy refusal (denial, engine error, or clock error).
-    Refusal(MainnetRefusal),
+    Refusal(ProtectedRefusal),
     /// Unexpected internal authority error.
     Internal(AuthorityError),
 }
@@ -378,7 +378,7 @@ impl MainnetWriteSummary {
     reason = "CliAuthorityRefusal preserves typed gate errors; the ceremony takes each input explicitly"
 )]
 pub(crate) async fn cli_mainnet_authority<'w>(
-    decision: &MainnetDecision,
+    decision: &ProtectedDecision,
     summary: &MainnetWriteSummary,
     context: &CheckedWriteContext<impl CheckedChain>,
     policy: &VerifiedPolicy,
@@ -386,7 +386,7 @@ pub(crate) async fn cli_mainnet_authority<'w>(
     operation: &OperationHandle,
     prepared: PolicyDecision,
     witness: &'w mut Option<ApprovalWitness>,
-) -> Result<MainnetAuthority<'w>, CliAuthorityRefusal> {
+) -> Result<ProtectedAuthority<'w>, CliAuthorityRefusal> {
     match decision.decision() {
         Decision::RequireApproval(_) => {
             let w = confirm_mainnet_write(
@@ -402,10 +402,12 @@ pub(crate) async fn cli_mainnet_authority<'w>(
             .await
             .map_err(CliAuthorityRefusal::Gate)?;
             let slot = witness.insert(w);
-            MainnetAuthority::from_decision(decision, Some(&*slot))
+            ProtectedAuthority::from_decision(decision, Some(&*slot))
                 .map_err(CliAuthorityRefusal::Internal)
         }
-        _ => MainnetAuthority::from_decision(decision, None).map_err(CliAuthorityRefusal::Internal),
+        _ => {
+            ProtectedAuthority::from_decision(decision, None).map_err(CliAuthorityRefusal::Internal)
+        }
     }
 }
 
@@ -413,19 +415,19 @@ pub(crate) async fn cli_mainnet_authority<'w>(
 pub(crate) fn render_authority_refusal(verb: &str, refusal: CliAuthorityRefusal) -> Envelope<()> {
     match refusal {
         CliAuthorityRefusal::Gate(e) => Envelope::<()>::err(&e),
-        CliAuthorityRefusal::Refusal(MainnetRefusal::Denied { reason, .. }) => {
+        CliAuthorityRefusal::Refusal(ProtectedRefusal::Denied { reason, .. }) => {
             Envelope::<()>::err_raw(
                 reason.wire_code(),
                 format!("{verb} operation denied by operator policy"),
             )
         }
-        CliAuthorityRefusal::Refusal(MainnetRefusal::Engine(
+        CliAuthorityRefusal::Refusal(ProtectedRefusal::Engine(
             e @ (PolicyError::AccountingOverflow | PolicyError::AccountingInvalid),
         )) => Envelope::<()>::err_raw(e.wire_code(), format!("{e}")),
-        CliAuthorityRefusal::Refusal(MainnetRefusal::Engine(e)) => {
+        CliAuthorityRefusal::Refusal(ProtectedRefusal::Engine(e)) => {
             Envelope::<()>::err_raw("policy.engine_required", format!("{e}"))
         }
-        CliAuthorityRefusal::Refusal(MainnetRefusal::Clock(e)) => {
+        CliAuthorityRefusal::Refusal(ProtectedRefusal::Clock(e)) => {
             crate::commands::policy_engine::clock_refusal(&e)
         }
         CliAuthorityRefusal::Internal(e) => {
@@ -485,7 +487,7 @@ pub(crate) async fn confirm_mainnet_write(
     store_path: &Path,
     operation: &OperationHandle,
     prepared: PolicyDecision,
-    governing: &MainnetDecision,
+    governing: &ProtectedDecision,
 ) -> Result<ApprovalWitness, WalletError> {
     let profile = context.profile();
     let name = context.profile_name();
@@ -892,7 +894,7 @@ struct CommitCheck<'a> {
     /// The requested kind and envelope subject.
     expected: ApprovalExpectation,
     /// The operation's canonical intent and the fresh decision governing it.
-    intent: Option<(&'a ClassicIntent, &'a MainnetDecision)>,
+    intent: Option<(&'a ClassicIntent, &'a ProtectedDecision)>,
 }
 
 /// Captures the attestation of `nonce` in `pending`, verifies the attested
@@ -1148,7 +1150,7 @@ fn persist_confirmation(
     let sink = acquire_operator_row_sink(profile, name)?;
     let binding = AttestationBinding::new(name, context.chain().caip2_str());
     let attest = |pending: &mut PendingApprovalStore, audit, presence| {
-        attest_mainnet_confirmation_admitted_with_row(
+        attest_protected_confirmation_admitted_with_row(
             pending,
             entry,
             &key,
@@ -1236,10 +1238,10 @@ pub(crate) mod tests {
     use crate::common::mainnet_presence::driver;
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     #[cfg(feature = "mainnet-write")]
-    use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+    use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
     #[test]
     fn classic_cli_consumers_match_network_tool_mapping() {
-        use stellar_agent_network::mainnet::resolve::classic_consumer_tools;
+        use stellar_agent_network::checked::resolve::classic_consumer_tools;
         for consumer in [
             ClassicCliConsumer::Pay,
             ClassicCliConsumer::CreateAccount,
@@ -1660,7 +1662,7 @@ pub(crate) mod tests {
     /// kind's enforcement.
     #[cfg(feature = "mainnet-write")]
     pub(crate) type ConfirmationFixture =
-        crate::common::unenforced_fixture::Unenforced<MainnetConsentFixture>;
+        crate::common::unenforced_fixture::Unenforced<ProtectedConsentFixture>;
 
     #[cfg(feature = "mainnet-write")]
     pub(crate) fn confirmation_fixture(
@@ -1693,7 +1695,7 @@ pub(crate) mod tests {
             .amount_stroops(17)
             .build();
         let source = envelope.source().to_owned();
-        let fixture = MainnetConsentFixture::with_profile(name, |profile| {
+        let fixture = ProtectedConsentFixture::with_profile(name, |profile| {
             profile.mcp_signer_default.account = source;
             edit(profile);
         });
@@ -1707,7 +1709,7 @@ pub(crate) mod tests {
             fixture.profile(),
             &ResolvedProfileName::from_flag(name),
             &fixture.home().join("profiles"),
-            stellar_agent_network::MainnetEndpointFlags::default(),
+            stellar_agent_network::CheckedEndpointFlags::default(),
         )
         .unwrap();
         let fixture = ConfirmationFixture::new(fixture, context.profile_name());
@@ -1718,7 +1720,7 @@ pub(crate) mod tests {
     /// fixture's current policy.
     #[cfg(feature = "mainnet-write")]
     async fn confirm(
-        fixture: &MainnetConsentFixture,
+        fixture: &ProtectedConsentFixture,
         context: &stellar_agent_network::MainnetWriteContext,
         summary: &MainnetWriteSummary,
     ) -> Result<ApprovalWitness, WalletError> {
@@ -1742,8 +1744,8 @@ pub(crate) mod tests {
         context: &stellar_agent_network::MainnetWriteContext,
         policy: &VerifiedPolicy,
         ttl_ms: u64,
-    ) -> MainnetDecision {
-        MainnetDecision::for_test(
+    ) -> ProtectedDecision {
+        ProtectedDecision::for_test(
             Decision::RequireApproval(stellar_agent_core::policy::ApprovalRequest::new(
                 "fixture".to_owned(),
                 u32::try_from(ttl_ms / 1000).unwrap(),
@@ -1756,7 +1758,7 @@ pub(crate) mod tests {
             context.chain().caip2_str(),
             1_900_000_000_000,
             ttl_ms,
-            stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+            stellar_agent_core::protected::decision::AuthorityScope::Classic,
         )
     }
 
@@ -1805,15 +1807,15 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]
     async fn cli_mainnet_authority_follows_the_decision() {
-        use stellar_agent_core::mainnet::decision::AuthorityScope;
         use stellar_agent_core::policy::ApprovalRequest;
+        use stellar_agent_core::protected::decision::AuthorityScope;
         let (fixture, context, envelope) = confirmation_fixture("authority-wrapper");
         clear_shown_summaries();
         let _presence = driver::install(driver::fixture_credential());
         let summary =
             MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         let policy = fixture.current_policy();
-        let decision = MainnetDecision::for_test(
+        let decision = ProtectedDecision::for_test(
             Decision::Allow,
             None,
             policy.digest(),
@@ -1839,7 +1841,7 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        let MainnetAuthority::Policy(authority) = authority else {
+        let ProtectedAuthority::Policy(authority) = authority else {
             panic!("Allow requires policy authority")
         };
         assert_eq!(authority.policy_digest(), decision.policy_digest());
@@ -1859,7 +1861,7 @@ pub(crate) mod tests {
         assert_eq!(pending_store(&fixture).len(), 0);
         assert_eq!(consent_rows(&context), 0);
 
-        let decision = MainnetDecision::for_test(
+        let decision = ProtectedDecision::for_test(
             Decision::RequireApproval(ApprovalRequest::new("fixture".to_owned(), 300)),
             None,
             policy.digest(),
@@ -1884,7 +1886,7 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        let MainnetAuthority::Approval(borrowed) = authority else {
+        let ProtectedAuthority::Approval(borrowed) = authority else {
             panic!("approval authority")
         };
         let address = std::ptr::from_ref(borrowed.witness());
@@ -1933,7 +1935,7 @@ pub(crate) mod tests {
             policy::{DenyReason, PolicyError},
             wallet::WalletLifecycleError,
         };
-        use stellar_agent_network::mainnet::authority::AuthorityError;
+        use stellar_agent_network::checked::authority::AuthorityError;
         let cases = [
             (
                 CliAuthorityRefusal::Gate(WalletError::Approval(
@@ -1943,7 +1945,7 @@ pub(crate) mod tests {
                 "Protected consent requires a local browser with WebAuthn user verification; no approval is recorded.",
             ),
             (
-                CliAuthorityRefusal::Refusal(MainnetRefusal::Denied {
+                CliAuthorityRefusal::Refusal(ProtectedRefusal::Denied {
                     rule_index: Some(2),
                     reason: DenyReason::ExplicitRuleDeny,
                 }),
@@ -1951,28 +1953,28 @@ pub(crate) mod tests {
                 "pay operation denied by operator policy",
             ),
             (
-                CliAuthorityRefusal::Refusal(MainnetRefusal::Engine(PolicyError::Internal {
+                CliAuthorityRefusal::Refusal(ProtectedRefusal::Engine(PolicyError::Internal {
                     detail: "fixture".to_owned(),
                 })),
                 "policy.engine_required",
                 "policy internal error: fixture",
             ),
             (
-                CliAuthorityRefusal::Refusal(MainnetRefusal::Engine(
+                CliAuthorityRefusal::Refusal(ProtectedRefusal::Engine(
                     PolicyError::AccountingOverflow,
                 )),
                 "policy.accounting_overflow",
                 "the policy accounting sum overflows",
             ),
             (
-                CliAuthorityRefusal::Refusal(MainnetRefusal::Engine(
+                CliAuthorityRefusal::Refusal(ProtectedRefusal::Engine(
                     PolicyError::AccountingInvalid,
                 )),
                 "policy.accounting_invalid",
                 "a policy accounting amount or fee is invalid",
             ),
             (
-                CliAuthorityRefusal::Refusal(MainnetRefusal::Clock(
+                CliAuthorityRefusal::Refusal(ProtectedRefusal::Clock(
                     WalletLifecycleError::ClockError {
                         detail: "policy clock unavailable (test injection)".to_owned(),
                         source: None,
@@ -2003,7 +2005,7 @@ pub(crate) mod tests {
 
     /// The pending store of the fixture profile.
     #[cfg(feature = "mainnet-write")]
-    fn pending_store(fixture: &MainnetConsentFixture) -> PendingApprovalStore {
+    fn pending_store(fixture: &ProtectedConsentFixture) -> PendingApprovalStore {
         PendingApprovalStore::open(fixture.store_path()).unwrap()
     }
 
@@ -2174,7 +2176,7 @@ pub(crate) mod tests {
     /// The state [`claim_authority_resolves`] reaches after its mint.
     #[cfg(feature = "mainnet-write")]
     pub(crate) struct Minted<'a> {
-        pub(crate) fixture: &'a MainnetConsentFixture,
+        pub(crate) fixture: &'a ProtectedConsentFixture,
         pub(crate) context: &'a stellar_agent_network::MainnetWriteContext,
         pub(crate) policy: &'a VerifiedPolicy,
         pub(crate) operation: &'a OperationHandle,
@@ -2192,21 +2194,21 @@ pub(crate) mod tests {
         after_mint: fn(Minted<'_>),
     ) {
         use sha2::Digest as _;
-        use stellar_agent_core::approval::mainnet_fixtures::ENABLEMENT_NONCE;
+        use stellar_agent_core::approval::protected_fixtures::ENABLEMENT_NONCE;
         use stellar_agent_core::cross_check::{CrossCheckValue, ThresholdSet};
         use stellar_agent_core::{
-            mainnet::enablement::verify_enablement, profile::name::ProfileNameSource,
+            profile::name::ProfileNameSource, protected::enablement::verify_enablement,
         };
         use stellar_agent_network::{
+            checked::{
+                audit_readiness::audit_readiness,
+                resolve::{TxSignRequest, resolve_tx_sign},
+            },
             cross_check::{
                 AccountObservation, ClaimWitnessInputs, ClaimableBalanceObservation,
                 CrossCheckOutcome, obtain_classic_witness_bound,
             },
             keyring,
-            mainnet::{
-                audit_readiness::audit_readiness,
-                resolve::{TxSignRequest, resolve_tx_sign},
-            },
             policy_state::PersistedWindowStore,
         };
         use stellar_agent_test_support::{
@@ -2275,7 +2277,7 @@ pub(crate) mod tests {
         };
         fixture.write_signed(&raw);
         let policy = fixture.current_policy();
-        let decision = MainnetDecision::for_test(
+        let decision = ProtectedDecision::for_test(
             if approval_required {
                 Decision::RequireApproval(stellar_agent_core::policy::ApprovalRequest::new(
                     "fixture".to_owned(),
@@ -2292,7 +2294,7 @@ pub(crate) mod tests {
             context.chain().caip2_str(),
             stellar_agent_core::timefmt::now_unix_ms().unwrap(),
             if approval_required { 300_000 } else { 600_000 },
-            stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+            stellar_agent_core::protected::decision::AuthorityScope::Classic,
         );
         let mut slot = None;
         let operation = prepared_operation(&context, "claim-authority", &encoded);
@@ -2309,7 +2311,7 @@ pub(crate) mod tests {
         .await
         .unwrap();
         if !approval_required {
-            assert!(matches!(authority, MainnetAuthority::Policy(_)));
+            assert!(matches!(authority, ProtectedAuthority::Policy(_)));
             assert!(shown_summaries().is_empty());
             assert!(driver::ceremonies().is_empty());
             assert_eq!(pending_store(&fixture).len(), 0);
@@ -2381,7 +2383,11 @@ pub(crate) mod tests {
             &encoded,
             &ThresholdSet::from_profile_and_signed(
                 context.profile(),
-                policy.mainnet().unwrap().cross_check_thresholds.as_ref(),
+                policy
+                    .protections()
+                    .unwrap()
+                    .cross_check_thresholds
+                    .as_ref(),
             ),
             "stellar_claim",
         )
@@ -2395,7 +2401,7 @@ pub(crate) mod tests {
         let store = PersistedWindowStore::for_profile(name);
         let request = |witness| TxSignRequest {
             context: &context,
-            consumer: MainnetConsumer::CliClaim,
+            consumer: CheckedConsumer::CliClaim,
             unsigned_envelope_xdr: &encoded,
             client: &client,
             probe_deadline: std::time::Duration::from_secs(2),
@@ -2417,12 +2423,12 @@ pub(crate) mod tests {
                 .await
                 .map(|_| ())
                 .unwrap_err(),
-            stellar_agent_network::mainnet::MainnetAuthorizationError::Refused(
-                stellar_agent_network::mainnet::MainnetPrecondition::WitnessRequired
+            stellar_agent_network::checked::CheckedAuthorizationError::Refused(
+                stellar_agent_network::checked::CheckedPrecondition::WitnessRequired
             )
         );
         let auth = resolve_tx_sign(request(Some(&witness))).await.unwrap();
-        auth.check_consumer(MainnetConsumer::CliClaim).unwrap();
+        auth.check_consumer(CheckedConsumer::CliClaim).unwrap();
         let path = stellar_agent_core::profile::schema::default_policy_window_state_path_for(name);
         let bytes = std::fs::read(path).unwrap();
         let body: serde_json::Value = serde_json::from_slice(
@@ -2760,7 +2766,7 @@ pub(crate) mod tests {
     /// `handle` and an approval rule of `ttl_ms`.
     #[cfg(feature = "mainnet-write")]
     async fn durable(
-        fixture: &MainnetConsentFixture,
+        fixture: &ProtectedConsentFixture,
         context: &stellar_agent_network::MainnetWriteContext,
         envelope: &str,
         handle: &OperationHandle,
@@ -2820,7 +2826,7 @@ pub(crate) mod tests {
 
     /// The inbox entries of the fixture profile.
     #[cfg(feature = "mainnet-write")]
-    fn inbox(fixture: &MainnetConsentFixture) -> Vec<PendingApproval> {
+    fn inbox(fixture: &ProtectedConsentFixture) -> Vec<PendingApproval> {
         let store = pending_store(fixture);
         store
             .snapshot(0)
@@ -3215,8 +3221,8 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn open_errors_keep_store_codes() {
-        use stellar_agent_core::mainnet::decision::AuthorityScope;
         use stellar_agent_core::policy::ApprovalRequest;
+        use stellar_agent_core::protected::decision::AuthorityScope;
         use stellar_agent_network::policy_state::store::commit_faults::{
             COMMIT_FAULT_AFTER_PREPARED, arm_accounting_fault,
         };
@@ -3225,7 +3231,7 @@ pub(crate) mod tests {
         let summary =
             MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         let policy = fixture.current_policy();
-        let decision = MainnetDecision::for_test(
+        let decision = ProtectedDecision::for_test(
             Decision::RequireApproval(ApprovalRequest::new("fixture".to_owned(), 300)),
             None,
             policy.digest(),
@@ -3304,7 +3310,7 @@ pub(crate) mod tests {
     /// image, which leaves an attested entry and a record without consent.
     #[cfg(feature = "mainnet-write")]
     async fn crash_after_attestation(
-        fixture: &MainnetConsentFixture,
+        fixture: &ProtectedConsentFixture,
         context: &stellar_agent_network::MainnetWriteContext,
         envelope: &str,
         handle: &OperationHandle,
@@ -3577,13 +3583,13 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn allow_opens_no_durable_record() {
-        use stellar_agent_core::mainnet::decision::AuthorityScope;
+        use stellar_agent_core::protected::decision::AuthorityScope;
         let (fixture, context, envelope) = confirmation_fixture("durable-allow");
         let _presence = driver::install(driver::fixture_credential());
         let summary =
             MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         let policy = fixture.current_policy();
-        let decision = MainnetDecision::for_test(
+        let decision = ProtectedDecision::for_test(
             Decision::Allow,
             None,
             policy.digest(),
@@ -3609,7 +3615,7 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        assert!(matches!(authority, MainnetAuthority::Policy(_)));
+        assert!(matches!(authority, ProtectedAuthority::Policy(_)));
         assert_eq!(durable_record(&context, &handle), None);
         let operation = stored_operation(&context, &handle);
         assert_eq!(operation["state"], "prepared");

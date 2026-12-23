@@ -209,8 +209,8 @@ pub(crate) mod tests {
     use crate::common::render::take_rendered_for_test;
     use crate::common::test_support::{capture, tree};
     use clap::Parser;
-    use stellar_agent_core::approval::mainnet_fixtures::{
-        MainnetConsentFixture, SIGNED_CERT_SPKI_SHA256, SIGNED_ORIGIN, policy_body_with_origin,
+    use stellar_agent_core::approval::protected_fixtures::{
+        ProtectedConsentFixture, SIGNED_CERT_SPKI_SHA256, SIGNED_ORIGIN, policy_body_with_origin,
     };
 
     fn body(origin: bool) -> String {
@@ -412,7 +412,7 @@ pub(crate) mod tests {
     #[test]
     #[serial_test::serial]
     fn policy_check_origin_classification() {
-        let mut fixture = MainnetConsentFixture::new("main");
+        let mut fixture = ProtectedConsentFixture::new("main");
         fixture.sign_signed_origin_policy(
             &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
             &SIGNED_CERT_SPKI_SHA256,
@@ -499,7 +499,7 @@ pub(crate) mod tests {
         ],
     ];
 
-    async fn assert_guard(body: &str, code: &str, fixture: &MainnetConsentFixture) {
+    async fn assert_guard(body: &str, code: &str, fixture: &ProtectedConsentFixture) {
         std::fs::write(fixture.policy_path(), body).unwrap();
         let before = tree(fixture.home());
         for args in MODES {
@@ -528,7 +528,7 @@ pub(crate) mod tests {
             return;
         }
         let _tty = crate::common::tty::tests::test_tty(true, true);
-        let mut fixture = MainnetConsentFixture::new("main");
+        let mut fixture = ProtectedConsentFixture::new("main");
         fixture.sign_signed_origin_policy(
             &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
             &SIGNED_CERT_SPKI_SHA256,
@@ -542,7 +542,7 @@ pub(crate) mod tests {
     #[serial_test::serial]
     async fn native_guard_refuses_an_invalid_installed_body() {
         let _tty = crate::common::tty::tests::test_tty(true, true);
-        let fixture = MainnetConsentFixture::new("main");
+        let fixture = ProtectedConsentFixture::new("main");
         assert_guard("[", "policy.policy_file_parse_failed", &fixture).await;
     }
 
@@ -550,7 +550,7 @@ pub(crate) mod tests {
     #[serial_test::serial]
     async fn native_guard_passes_a_missing_installed_body() {
         let _tty = crate::common::tty::tests::test_tty(true, true);
-        let fixture = MainnetConsentFixture::new("main");
+        let fixture = ProtectedConsentFixture::new("main");
         std::fs::rename(
             fixture.policy_path(),
             fixture.home().join("saved-policy.toml"),

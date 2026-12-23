@@ -142,13 +142,13 @@ fn canonical_begin_approval_lineage_limits_and_original_execution_end() {
                     "stale-predecessor" => assert!(matches!(
                         error,
                         WindowStoreError::AuthorizationRefused {
-                            precondition: MainnetPrecondition::PredecessorMismatch
+                            precondition: CheckedPrecondition::PredecessorMismatch
                         }
                     )),
                     _ => assert!(matches!(
                         error,
                         WindowStoreError::AuthorizationRefused {
-                            precondition: MainnetPrecondition::IntentDivergence
+                            precondition: CheckedPrecondition::IntentDivergence
                         }
                     )),
                 }

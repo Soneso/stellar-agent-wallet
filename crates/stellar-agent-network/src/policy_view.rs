@@ -24,27 +24,27 @@ use stellar_agent_core::policy::{
 };
 
 use crate::{AccountView, AssetView};
-use stellar_agent_core::mainnet::{
-    decision::MainnetDecision,
+use stellar_agent_core::protected::{
+    decision::ProtectedDecision,
     enablement::EnablementRecord,
-    verified_policy::{MainnetBody, VerifiedPolicy},
+    verified_policy::{ProtectionsBody, VerifiedPolicy},
 };
 
 /// The engine, the verified signed policy and the installation's enablement
 /// a protected write is evaluated and authorized under.
-pub struct MainnetPolicy {
+pub struct ProtectedPolicy {
     /// The verified signed policy, which has a `[protections]` or
     /// `[mainnet]` table.
     pub verified: VerifiedPolicy,
     /// The verified policy's `[protections]` or `[mainnet]` table.
-    pub body: MainnetBody,
+    pub body: ProtectionsBody,
     /// The enablement bound to the verified policy and the explicit selection.
     pub enablement: EnablementRecord,
 }
 
 /// The decisions under which a protected write proceeds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MainnetVerdict {
+pub enum ProtectedVerdict {
     /// The policy allows the write without a confirmation ceremony.
     Allow,
     /// The policy requires approval; the confirmation lives `ttl_ms`.
@@ -54,7 +54,7 @@ pub enum MainnetVerdict {
     },
 }
 
-impl MainnetVerdict {
+impl ProtectedVerdict {
     /// The policy decision the submission's audit rows carry.
     ///
     /// The arms are those of the MCP server's dispatch outcome: an allow
@@ -71,12 +71,12 @@ impl MainnetVerdict {
 }
 
 /// What a protected policy evaluation decided and sized.
-pub struct MainnetEvaluation {
+pub struct ProtectedEvaluation {
     /// The decision the write proceeds under.
-    pub verdict: MainnetVerdict,
+    pub verdict: ProtectedVerdict,
     /// The provenance-bearing decision; its value effects are the
     /// recorder's legs.
-    pub decision: MainnetDecision,
+    pub decision: ProtectedDecision,
 }
 
 /// A hydrated evaluator and its V1 rule view when present.

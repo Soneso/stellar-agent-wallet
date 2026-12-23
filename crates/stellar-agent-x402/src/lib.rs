@@ -48,7 +48,7 @@
 //! # Checked authorization
 //!
 //! [`exact::create_payment_authorized`] and
-//! [`exact::X402MainnetProofs::create_payment_with_timeout`]
+//! [`exact::X402CheckedProofs::create_payment_with_timeout`]
 //! accept a checked testnet context in both builds. A mainnet context
 //! requires `mainnet-write`.
 #![deny(missing_docs)]

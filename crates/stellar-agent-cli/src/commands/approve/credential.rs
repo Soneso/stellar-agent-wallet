@@ -618,7 +618,7 @@ pub(crate) mod tests {
         remote: bool,
         private: bool,
     ) -> serde_json::Value {
-        use stellar_agent_core::approval::mainnet_fixtures::{SIGNED_ORIGIN, SIGNED_RP_ID};
+        use stellar_agent_core::approval::protected_fixtures::{SIGNED_ORIGIN, SIGNED_RP_ID};
         use stellar_agent_test_support::webauthn::{FIXTURE_CREDENTIAL_ID, FIXTURE_SEED};
         let _tty = crate::common::tty::tests::test_tty(true, true);
         let directory = stellar_agent_core::profile::loader::default_profile_dir().unwrap();
@@ -1256,7 +1256,7 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]
     async fn credential_enrollment_exports_only_after_matching_code() {
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::schema::Profile;
 
         stellar_agent_test_support::keyring_mock::install().unwrap();
@@ -1303,7 +1303,7 @@ pub(crate) mod tests {
             stellar_agent_core::profile::schema::policy_pin_entry_ref(
                 &profile.policy_window_state_key_id,
             ),
-            stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+            stellar_agent_core::profile::schema::protections_enablement_entry_ref(
                 &profile.policy_window_state_key_id,
             ),
         ];
@@ -1366,7 +1366,7 @@ pub(crate) mod tests {
 
         // The exported entry, added to the policy and signed by the owner,
         // loads through the verified policy loader.
-        let fixture = MainnetConsentFixture::new("main");
+        let fixture = ProtectedConsentFixture::new("main");
         let fixture_entry = format!(
             "{{ credential_id_b64url = \"{}\", public_key_sec1_b64url = \"{}\" }}",
             stellar_agent_test_support::webauthn::fixture_authenticator().credential_id_b64url(),
@@ -1382,7 +1382,7 @@ pub(crate) mod tests {
         fixture.write_signed(&body);
         let credentials = fixture
             .current_policy()
-            .mainnet()
+            .protections()
             .unwrap()
             .approval_credentials
             .clone();

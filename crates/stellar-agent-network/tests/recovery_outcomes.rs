@@ -13,16 +13,16 @@ use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 use stellar_agent_core::audit_log::tip_anchor::InMemoryTipAnchorStore;
 use stellar_agent_core::audit_log::{AuditWriter, KeyedAuditAccess, TipAnchorStore};
-use stellar_agent_core::mainnet::decision::AuthorityScope;
 use stellar_agent_core::policy::pin::{self, Pin, PinScope};
 use stellar_agent_core::policy::state_lock::WindowStoreLock;
 use stellar_agent_core::policy::v1::criteria::state_store::{StateKey, WindowEntry, WindowLimit};
 use stellar_agent_core::profile::caip2::{Caip2, MAINNET_PASSPHRASE};
 use stellar_agent_core::profile::schema::Profile;
+use stellar_agent_core::protected::decision::AuthorityScope;
 use stellar_agent_network::StellarRpcClient;
+use stellar_agent_network::checked::CheckedConsumer;
+use stellar_agent_network::checked::digest::BindingFacts;
 use stellar_agent_network::clock::{TestClockGuard, set_now_ms_for_test};
-use stellar_agent_network::mainnet::MainnetConsumer;
-use stellar_agent_network::mainnet::digest::BindingFacts;
 use stellar_agent_network::policy_state::ledger::MintAuthority;
 use stellar_agent_network::policy_state::*;
 use stellar_agent_test_support::signed_envelope::{account_id_for_seed, get_network_result};
@@ -156,7 +156,7 @@ impl Fixture {
                 predecessor: None,
                 approval_operation: None,
                 chain: Caip2::Mainnet,
-                consumer: MainnetConsumer::CliPay,
+                consumer: CheckedConsumer::CliPay,
                 binding: DomainBinding::Transaction {
                     unsigned_envelope_sha256: Sha256::digest(envelope_for(n, 100)).into(),
                     tx_hash: tx_hash(n),
@@ -901,7 +901,7 @@ async fn recovery_same_pair_mint_refuses_while_first_attempt_is_unresolved() {
         predecessor: None,
         approval_operation: None,
         chain: Caip2::Mainnet,
-        consumer: MainnetConsumer::CliPay,
+        consumer: CheckedConsumer::CliPay,
         binding: DomainBinding::Transaction {
             unsigned_envelope_sha256: Sha256::digest(&second_envelope).into(),
             tx_hash: second_tx_hash,

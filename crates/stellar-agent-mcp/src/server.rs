@@ -663,8 +663,8 @@ pub struct WalletServer {
     pub(crate) policy_engine: Arc<dyn PolicyEngine>,
     pub(crate) write_context: Option<Arc<WriteContext>>,
     pub(crate) verified_policy:
-        Option<Arc<stellar_agent_core::mainnet::verified_policy::VerifiedPolicy>>,
-    pub(crate) enablement: Option<Arc<stellar_agent_core::mainnet::enablement::EnablementRecord>>,
+        Option<Arc<stellar_agent_core::protected::verified_policy::VerifiedPolicy>>,
+    pub(crate) enablement: Option<Arc<stellar_agent_core::protected::enablement::EnablementRecord>>,
     pub(crate) selection: Option<stellar_agent_core::profile::name::ResolvedProfileName>,
     pub(crate) profiles_dir: Option<PathBuf>,
     pub(crate) policy_path: Option<PathBuf>,
@@ -934,8 +934,8 @@ impl WalletServer {
                     detail: "enabling protected writes requires explicit profile selection"
                         .to_owned(),
                 })?;
-            use stellar_agent_network::{MainnetEndpointFlags, NetworkContext};
-            let flags = MainnetEndpointFlags::default();
+            use stellar_agent_network::{CheckedEndpointFlags, NetworkContext};
+            let flags = CheckedEndpointFlags::default();
             let context = if profile.chain_id.is_mainnet() {
                 NetworkContext::mainnet_write(&profile, resolved, directory, flags)
                     .map(WriteContext::Mainnet)
@@ -1390,7 +1390,7 @@ impl WalletServer {
     #[doc(hidden)]
     pub fn set_payment_recovery_policy_for_test(
         &mut self,
-        policy: stellar_agent_core::mainnet::verified_policy::VerifiedPolicy,
+        policy: stellar_agent_core::protected::verified_policy::VerifiedPolicy,
     ) {
         self.verified_policy = Some(Arc::new(policy));
     }
@@ -1846,8 +1846,8 @@ impl WriteContext {
 pub(crate) struct MainnetWriteGuard<'a, T = stellar_agent_network::MainnetWriteContext> {
     context: &'a T,
     profile: &'a Profile,
-    pub(crate) policy: &'a stellar_agent_core::mainnet::verified_policy::VerifiedPolicy,
-    pub(crate) enablement: &'a stellar_agent_core::mainnet::enablement::EnablementRecord,
+    pub(crate) policy: &'a stellar_agent_core::protected::verified_policy::VerifiedPolicy,
+    pub(crate) enablement: &'a stellar_agent_core::protected::enablement::EnablementRecord,
     profiles_dir: &'a Path,
 }
 
@@ -1958,27 +1958,27 @@ impl WalletServer {
     #[cfg(test)]
     pub(crate) fn mainnet_write_admission(
         &self,
-        surface: stellar_agent_network::mainnet::MainnetConsumer,
+        surface: stellar_agent_network::checked::CheckedConsumer,
     ) -> Result<MainnetWriteGuard<'_>, rmcp::model::CallToolResult> {
         self.write_admission(surface)?.execution()
     }
 
     pub(crate) fn write_admission(
         &self,
-        surface: stellar_agent_network::mainnet::MainnetConsumer,
+        surface: stellar_agent_network::checked::CheckedConsumer,
     ) -> Result<ClassicWriteGuard<'_>, rmcp::model::CallToolResult> {
-        use stellar_agent_network::mainnet::MainnetConsumer;
+        use stellar_agent_network::checked::CheckedConsumer;
         if let Some(refusal) = self.write_entry_refusal("mainnet_write_admission", None) {
             return Err(refusal);
         }
         if !matches!(
             surface,
-            MainnetConsumer::McpPay
-                | MainnetConsumer::McpClaim
-                | MainnetConsumer::McpCreateAccount
-                | MainnetConsumer::McpTrustline
-                | MainnetConsumer::X402Create
-                | MainnetConsumer::X402Authenticated
+            CheckedConsumer::McpPay
+                | CheckedConsumer::McpClaim
+                | CheckedConsumer::McpCreateAccount
+                | CheckedConsumer::McpTrustline
+                | CheckedConsumer::X402Create
+                | CheckedConsumer::X402Authenticated
         ) {
             return Err(crate::tools::common::business_error_result(
                 "network.mainnet_write_forbidden",
@@ -2004,7 +2004,7 @@ impl WalletServer {
         let policy = self
             .verified_policy
             .as_deref()
-            .filter(|policy| policy.mainnet().is_some())
+            .filter(|policy| policy.protections().is_some())
             .ok_or_else(|| {
                 refuse("protected writes require a verified policy for this protection level")
             })?;
@@ -2024,7 +2024,7 @@ impl WalletServer {
                 "protected writes require matching policy and profile",
             ));
         }
-        stellar_agent_core::mainnet::oracle::require_mainnet_oracle(profile)
+        stellar_agent_core::protected::oracle::require_protected_oracle(profile)
             .map_err(|error| business_error_result(error.code(), error.to_string()))?;
         let profiles_dir = self
             .profiles_dir
@@ -2053,11 +2053,11 @@ impl WalletServer {
         &self,
         guard: &MainnetWriteGuard<'_, impl Sized>,
     ) -> Result<(), rmcp::model::CallToolResult> {
-        use stellar_agent_core::mainnet::enablement::{read_enablement_nonce, verify_enablement};
         use stellar_agent_core::policy::v1::{
             PolicyStateStore,
             verified::{PinMode, PolicyLoad, load_verified_policy},
         };
+        use stellar_agent_core::protected::enablement::{read_enablement_nonce, verify_enablement};
         let refuse = || {
             crate::tools::common::business_error_result(
                 "network.mainnet_write_forbidden",
@@ -2104,7 +2104,7 @@ impl WalletServer {
     /// protected admission state or after any change.
     pub(crate) fn current_mainnet_policy(
         &self,
-    ) -> Option<&stellar_agent_core::mainnet::verified_policy::VerifiedPolicy> {
+    ) -> Option<&stellar_agent_core::protected::verified_policy::VerifiedPolicy> {
         let guard = self.write_evidence().ok()?;
         self.verify_mainnet_freshness(&guard).ok()?;
         Some(guard.policy)
@@ -2340,7 +2340,7 @@ pub(crate) mod tests {
         use stellar_agent_core::profile::loader::default_profile_dir;
         use stellar_agent_core::profile::name::ProfileNameSource;
         use stellar_agent_core::profile::schema::{
-            default_policy_dir, mainnet_enablement_entry_ref,
+            default_policy_dir, protections_enablement_entry_ref,
         };
         use stellar_agent_test_support::EchoIdResponder;
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -2397,7 +2397,7 @@ pub(crate) mod tests {
             "a",
         )
         .build();
-        stellar_agent_core::approval::mainnet_fixtures::set_fixture_oracle(&mut mainnet_profile);
+        stellar_agent_core::approval::protected_fixtures::set_fixture_oracle(&mut mainnet_profile);
         let profiles = default_profile_dir().unwrap();
         stellar_agent_core::profile::loader::save_to_dir("operator", &mainnet_profile, &profiles)
             .unwrap();
@@ -2445,7 +2445,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         drop(WalletServer::new(mainnet_profile.clone()).unwrap());
-        let nonce = mainnet_enablement_entry_ref(&mainnet_profile.policy_window_state_key_id);
+        let nonce = protections_enablement_entry_ref(&mainnet_profile.policy_window_state_key_id);
         keyring_core::Entry::new(&nonce.service, &nonce.account)
             .unwrap()
             .set_password("installation-nonce")
@@ -2535,7 +2535,7 @@ pub(crate) mod tests {
             stellar_agent_test_support::log_capture::WarningCapture::capture(None);
         assert!(
             server
-                .mainnet_write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay)
+                .mainnet_write_admission(stellar_agent_network::checked::CheckedConsumer::McpPay)
                 .is_err()
         );
         let events = capture.seen();
@@ -3606,7 +3606,7 @@ pub(crate) mod tests {
         use stellar_agent_core::profile::{
             ProtectionSetting,
             name::ProfileNameSource,
-            schema::{default_policy_dir, default_profile_dir, mainnet_enablement_entry_ref},
+            schema::{default_policy_dir, default_profile_dir, protections_enablement_entry_ref},
         };
         fn fixture_state(root: &Path) -> Vec<(std::path::PathBuf, [u8; 32])> {
             let mut image = Vec::new();
@@ -3668,9 +3668,10 @@ pub(crate) mod tests {
                 .classic_max_fee_per_op_stroops(Some(600))
                 .build()
             };
-            stellar_agent_core::approval::mainnet_fixtures::set_fixture_oracle(&mut profile);
+            stellar_agent_core::approval::protected_fixtures::set_fixture_oracle(&mut profile);
             let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let enablement_ref = mainnet_enablement_entry_ref(&profile.policy_window_state_key_id);
+            let enablement_ref =
+                protections_enablement_entry_ref(&profile.policy_window_state_key_id);
             let hooks = [
                 &profile.policy_owner_key_id,
                 &enablement_ref,
@@ -3816,7 +3817,7 @@ reason = "operator review"
             if enabled {
                 drop(WalletServer::new(profile.clone()).unwrap());
             }
-            let nonce = mainnet_enablement_entry_ref(&profile.policy_window_state_key_id);
+            let nonce = protections_enablement_entry_ref(&profile.policy_window_state_key_id);
             if enabled {
                 keyring_core::Entry::new(&nonce.service, &nonce.account)
                     .unwrap()

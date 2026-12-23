@@ -55,11 +55,11 @@ use stellar_agent_core::approval::{
 };
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{InternalError, NetworkError, WalletError};
-use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 use stellar_agent_core::profile::loader as profile_loader;
 use stellar_agent_core::profile::owner_key::OwnerKeyContext;
 use stellar_agent_core::profile::schema::{Profile, default_approval_dir};
+use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
 use stellar_agent_network::account::AccountFlagsView;
 use stellar_agent_network::cross_check::CrossCheckView;
 use stellar_agent_network::payment::{
@@ -3985,10 +3985,10 @@ pub(crate) mod tests {
         use stellar_agent_core::approval::AttestedApprover;
         use stellar_agent_core::approval::attest::Surface;
         use stellar_agent_core::approval::fixtures::clawback_opt_in_pending;
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::caip2::Caip2;
         use stellar_agent_core::timefmt::{MockClock, now_unix_ms, test_clock};
-        let fixture = MainnetConsentFixture::on_chain("trustline-presence", Caip2::Testnet);
+        let fixture = ProtectedConsentFixture::on_chain("trustline-presence", Caip2::Testnet);
         fixture.write_signed(&fixture.policy_body(
             2,
             &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
@@ -4054,16 +4054,17 @@ pub(crate) mod tests {
     async fn a_protected_testnet_repeat_names_the_waiting_opt_in() {
         use crate::common::mainnet_presence::driver;
         use crate::test_rpc::{ClassicRpc, account_key, account_xdr, sent};
-        use stellar_agent_core::approval::mainnet_fixtures::{
-            ENDPOINT_HOST, MainnetConsentFixture, ORACLE_HOST, TRUSTLINE_ISSUER,
+        use stellar_agent_core::approval::protected_fixtures::{
+            ENDPOINT_HOST, ORACLE_HOST, ProtectedConsentFixture, TRUSTLINE_ISSUER,
         };
         use stellar_agent_core::profile::caip2::Caip2;
         const SEED: [u8; 32] = [0x5d; 32];
         let source = stellar_agent_test_support::signed_envelope::account_id_for_seed(SEED);
         let name = "cli-testnet-opt-in";
-        let fixture = MainnetConsentFixture::with_chain_profile(name, Caip2::Testnet, |profile| {
-            profile.mcp_signer_default.account.clone_from(&source);
-        });
+        let fixture =
+            ProtectedConsentFixture::with_chain_profile(name, Caip2::Testnet, |profile| {
+                profile.mcp_signer_default.account.clone_from(&source);
+            });
         fixture.write_signed(&fixture.policy_body(
             2,
             &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
@@ -4120,11 +4121,11 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn protected_trustline_rejects_unsupported_endpoint_protocol() {
-        use stellar_agent_core::approval::mainnet_fixtures::{
-            ENDPOINT_HOST, MainnetConsentFixture, ORACLE_HOST,
+        use stellar_agent_core::approval::protected_fixtures::{
+            ENDPOINT_HOST, ORACLE_HOST, ProtectedConsentFixture,
         };
         use wiremock::{Mock, MockServer, matchers::method};
-        let fixture = MainnetConsentFixture::on_chain(
+        let fixture = ProtectedConsentFixture::on_chain(
             "tl-probe",
             stellar_agent_core::profile::caip2::Caip2::Testnet,
         );

@@ -194,7 +194,7 @@ pub fn verify_durable_intent_approval(
     profile: &Profile,
     profile_name: &str,
     intent: &ClassicIntent,
-    decision: &MainnetDecision,
+    decision: &ProtectedDecision,
     policy: &VerifiedPolicy,
     now_ms: u64,
 ) -> Result<ApprovalWitness, WalletError> {
@@ -249,7 +249,7 @@ fn verify(
     profile: &Profile,
     profile_name: &str,
     expected: &ApprovalExpectation,
-    intent: Option<(&ClassicIntent, &MainnetDecision)>,
+    intent: Option<(&ClassicIntent, &ProtectedDecision)>,
     policy: &VerifiedPolicy,
     now: u64,
 ) -> Result<ApprovalWitness, WalletError> {
@@ -284,7 +284,7 @@ fn verify(
         credential_id_b64url: payload.receipt.credential_id_b64url(),
     };
     let scope = AttestationScope::pending_for_subject(
-        crate::approval::mainnet_attestation_version(subject_kind),
+        crate::approval::protected_attestation_version(subject_kind),
         AttestedLifetime::new(
             record.kind.kind_name(),
             record.created_at_ms,

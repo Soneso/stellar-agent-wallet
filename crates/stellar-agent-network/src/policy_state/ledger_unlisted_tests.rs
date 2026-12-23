@@ -171,7 +171,7 @@ fn approved_unlisted_replay() {
     replay.authority = approved.authority.clone();
     assert_eq!(
         refusal(l.mint(&replay)),
-        MainnetPrecondition::ApprovalNonceReused
+        CheckedPrecondition::ApprovalNonceReused
     );
     assert_eq!(held_everywhere(&l), [12, 12, 12]);
 
@@ -235,7 +235,7 @@ fn approved_unlisted_mint_at_capacity() {
     );
     l.mint(&l.approved(tx(4), payment(ALLOWANCE))).unwrap();
     let full = l.approved(tx(5), payment(1));
-    assert_eq!(refusal(l.mint(&full)), MainnetPrecondition::TooManyOpen);
+    assert_eq!(refusal(l.mint(&full)), CheckedPrecondition::TooManyOpen);
     l.store
         .invalidate_authorization(&l.profile, live[1].id, "make room")
         .unwrap();
@@ -290,12 +290,12 @@ fn approved_unlisted_mint_crash_matrix() {
         assert_eq!(restarted.wire().authorizations.len(), 2, "{point}");
         assert_eq!(
             refusal(restarted.mint(&approved)),
-            MainnetPrecondition::DuplicateOpen,
+            CheckedPrecondition::DuplicateOpen,
             "{point}"
         );
         assert_eq!(
             refusal(restarted.mint(&replay)),
-            MainnetPrecondition::ApprovalNonceReused,
+            CheckedPrecondition::ApprovalNonceReused,
             "{point}"
         );
     }

@@ -951,7 +951,7 @@ async fn public_consumed_preparation_refuses_before_queueing() {
     let _wall = install_wall_clock(Arc::new(stellar_agent_core::timefmt::MockClock::new(
         move || Ok(wall.load(Ordering::SeqCst)),
     )));
-    let network = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+    let network = stellar_agent_network::clock::set_now_ms_for_test(now);
     let policy =
         stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(now);
     let run = Run::with_recording("require_approval", "allow", &["propose-transaction", "sign-payment"],

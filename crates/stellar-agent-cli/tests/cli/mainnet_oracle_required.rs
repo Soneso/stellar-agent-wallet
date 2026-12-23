@@ -34,10 +34,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use serial_test::serial;
 use sha2::Digest as _;
-use stellar_agent_core::error::MainnetOracleGap;
-use stellar_agent_core::mainnet::enablement::{
-    normalize_endpoint_host, read_enablement_nonce, verify_enablement,
-};
+use stellar_agent_core::error::ProtectedOracleGap;
 use stellar_agent_core::policy::v1::PolicyStateStore;
 use stellar_agent_core::policy::v1::verified::{
     OwnerKeySource, PinMode, PolicyLoad, load_verified_policy,
@@ -46,9 +43,12 @@ use stellar_agent_core::profile::loader::{load_from_path, save_to_dir};
 use stellar_agent_core::profile::name::ProfileNameSource;
 use stellar_agent_core::profile::schema::{
     KeyringEntryRef, PolicyEngineKind, PrimaryProviderRecord, Profile, ProviderRecord,
-    default_policy_window_state_path_for, mainnet_enablement_entry_ref,
+    default_policy_window_state_path_for, protections_enablement_entry_ref,
 };
 use stellar_agent_core::profile::signer_identity::enrolled_signer_pin;
+use stellar_agent_core::protected::enablement::{
+    normalize_endpoint_host, read_enablement_nonce, verify_enablement,
+};
 use stellar_agent_network::keyring::{EnrolledRole, enrolled_signer};
 use stellar_agent_test_support::{ConnectionCounter, StellarAgentHomeGuard};
 
@@ -205,7 +205,7 @@ fn mainnet_oracle_required_refuses_every_write_verb_of_a_fresh_profile_without_a
         );
         assert_eq!(
             removed["error"]["message"],
-            MainnetOracleGap::UrlMissing.text(),
+            ProtectedOracleGap::UrlMissing.text(),
             "`{verb}`"
         );
         assert_eq!(
@@ -333,8 +333,8 @@ fn mainnet_oracle_required_refuses_a_payment_of_an_enabled_installation_without_
         &[("BIND_OWNER_SEED", owner.secret())],
     );
     keyring_core::Entry::new(
-        &mainnet_enablement_entry_ref(&profile.policy_window_state_key_id).service,
-        &mainnet_enablement_entry_ref(&profile.policy_window_state_key_id).account,
+        &protections_enablement_entry_ref(&profile.policy_window_state_key_id).service,
+        &protections_enablement_entry_ref(&profile.policy_window_state_key_id).account,
     )
     .unwrap()
     .set_password(NONCE)
@@ -407,7 +407,10 @@ fn mainnet_oracle_required_refuses_a_payment_of_an_enabled_installation_without_
         "without its oracle: {}",
         refused.envelope
     );
-    assert_eq!(refused.error_message(), MainnetOracleGap::UrlMissing.text());
+    assert_eq!(
+        refused.error_message(),
+        ProtectedOracleGap::UrlMissing.text()
+    );
     assert_eq!(
         endpoint.accepted().expect("connection count"),
         probed,

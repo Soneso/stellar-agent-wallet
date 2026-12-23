@@ -3330,7 +3330,7 @@ async fn signed_origin_resign_between_issuance_and_persistence_refuses() {
     use stellar_agent_core::approval::{
         ConsentAudit, ConsentAuthorization, ListenerIdentity, MainnetApprovalAuthority,
         PresenceListener, Surface, attest_and_persist, issue_mainnet_intent_presence,
-        mainnet_fixtures::{MainnetConsentFixture, SIGNED_CERT_SPKI_SHA256, SIGNED_ORIGIN},
+        protected_fixtures::{ProtectedConsentFixture, SIGNED_CERT_SPKI_SHA256, SIGNED_ORIGIN},
         verify_mainnet_presence,
     };
     for change in ["control", "same pin", "changed pin"] {
@@ -3360,10 +3360,10 @@ async fn signed_origin_resign_between_issuance_and_persistence_refuses() {
             std::time::Instant::now(),
         )
         .unwrap();
-        let assertion = MainnetConsentFixture::sign_issued(&fixture_authenticator(), &pending);
+        let assertion = ProtectedConsentFixture::sign_issued(&fixture_authenticator(), &pending);
         let presence = verify_mainnet_presence(
             pending,
-            MainnetConsentFixture::input(&assertion),
+            ProtectedConsentFixture::input(&assertion),
             now_ms(),
             std::time::Instant::now(),
         )
@@ -3381,7 +3381,7 @@ async fn signed_origin_resign_between_issuance_and_persistence_refuses() {
         }
         let mut store = PendingApprovalStore::open(store_path(&run.f)).unwrap();
         let before = std::fs::read(store_path(&run.f)).unwrap();
-        let audit = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
+        let audit = stellar_agent_network::checked::audit_readiness::audit_readiness(
             run.f.server.security_profile(),
             PROFILE,
         )
@@ -4273,7 +4273,7 @@ async fn mcp_approve_browser_round_trip_records_before_signing() {
     let fingerprint = presence.credential_fingerprint().to_owned();
     let mut store = PendingApprovalStore::open(store_path(&run.f)).unwrap();
     let readiness =
-        stellar_agent_network::mainnet::audit_readiness::audit_readiness(profile, PROFILE).unwrap();
+        stellar_agent_network::checked::audit_readiness::audit_readiness(profile, PROFILE).unwrap();
     let current = authority.load_current_compare_only().unwrap();
     let policy_digest = stellar_agent_core::hex::encode(&current.policy().digest());
     let blob = attest_and_persist(
@@ -4324,7 +4324,7 @@ mod durable_gate {
     use super::*;
     use crate::tools::common::{SuppliedProof, approval_consumed_error, mainnet_authority};
     use stellar_agent_core::approval::subject::approval_subject_classic;
-    use stellar_agent_network::mainnet::authority::{AuthorityRefusal, MainnetAuthority};
+    use stellar_agent_network::checked::authority::{AuthorityRefusal, ProtectedAuthority};
     use stellar_agent_network::policy_state::approvals::facade_calls;
     use stellar_agent_network::policy_state::{
         ApprovalRecorder, ApprovalStatus, BusinessId, OperationId, OperationStatus,
@@ -4375,8 +4375,8 @@ mod durable_gate {
         )
         .await;
         match result {
-            Ok(MainnetAuthority::Approval(_)) => Gate::Approval,
-            Ok(MainnetAuthority::Policy(_)) => Gate::Policy,
+            Ok(ProtectedAuthority::Approval(_)) => Gate::Approval,
+            Ok(ProtectedAuthority::Policy(_)) => Gate::Policy,
             Err(AuthorityRefusal::Gate(result)) => Gate::Refused(result),
             Err(_) => panic!("the wrapper refuses only at its gate here"),
         }
@@ -5016,7 +5016,7 @@ impl Missing {
     fn remove(self, f: &Fixture) -> Box<dyn FnOnce()> {
         let policy = policy_file();
         let policy_bytes = std::fs::read(&policy).unwrap();
-        let enablement = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+        let enablement = stellar_agent_core::profile::schema::protections_enablement_entry_ref(
             &f.server.profile.policy_window_state_key_id,
         );
         let entry = keyring_core::Entry::new(&enablement.service, &enablement.account).unwrap();
@@ -5266,7 +5266,9 @@ async fn durable_approval_keeps_state_and_windows_across_restart_for_every_kind(
 /// The policy `raw` re-signed at sequence 8 with the signed approval origin
 /// and its certificate pin.
 pub(super) fn signed_origin_policy(raw: &str) -> String {
-    use stellar_agent_core::approval::mainnet_fixtures::{SIGNED_CERT_SPKI_SHA256, SIGNED_ORIGIN};
+    use stellar_agent_core::approval::protected_fixtures::{
+        SIGNED_CERT_SPKI_SHA256, SIGNED_ORIGIN,
+    };
     raw.replace("sequence = 7", "sequence = 8").replace(
         "[mainnet]",
         &format!(
@@ -5287,7 +5289,7 @@ pub(super) fn signed_origin_consent(f: &Fixture, entry: &PendingApproval) -> Str
     use stellar_agent_core::approval::{
         ConsentAudit, ConsentAuthorization, ListenerIdentity, MainnetApprovalAuthority,
         PresenceListener, Surface, attest_and_persist, issue_mainnet_intent_presence,
-        mainnet_fixtures::MainnetConsentFixture, verify_mainnet_presence,
+        protected_fixtures::ProtectedConsentFixture, verify_mainnet_presence,
     };
     let server = &f.server;
     let profile = server.security_profile();
@@ -5314,16 +5316,16 @@ pub(super) fn signed_origin_consent(f: &Fixture, entry: &PendingApproval) -> Str
         std::time::Instant::now(),
     )
     .unwrap();
-    let assertion = MainnetConsentFixture::sign_issued(&fixture_authenticator(), &pending);
+    let assertion = ProtectedConsentFixture::sign_issued(&fixture_authenticator(), &pending);
     let presence = verify_mainnet_presence(
         pending,
-        MainnetConsentFixture::input(&assertion),
+        ProtectedConsentFixture::input(&assertion),
         now_ms(),
         std::time::Instant::now(),
     )
     .unwrap();
     let readiness =
-        stellar_agent_network::mainnet::audit_readiness::audit_readiness(profile, PROFILE).unwrap();
+        stellar_agent_network::checked::audit_readiness::audit_readiness(profile, PROFILE).unwrap();
     let mut store = PendingApprovalStore::open(store_path(f)).unwrap();
     attest_and_persist(
         &mut store,

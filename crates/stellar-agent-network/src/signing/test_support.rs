@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use sha2::{Digest as _, Sha256};
-use stellar_agent_core::approval::mainnet_fixtures::{
-    ALLOWED_DESTINATION, ENABLEMENT_NONCE, MainnetConsentFixture, set_fixture_oracle,
+use stellar_agent_core::approval::protected_fixtures::{
+    ALLOWED_DESTINATION, ENABLEMENT_NONCE, ProtectedConsentFixture, set_fixture_oracle,
 };
 use stellar_agent_core::approval::subject::{
     approval_subject_x402, approval_subject_x402_authenticated, soroban_intent_digest,
@@ -22,11 +22,6 @@ use stellar_agent_core::approval::witness::{
 };
 use stellar_agent_core::approval::{PendingApproval, process_uid_for_attestation};
 use stellar_agent_core::asset_id::CanonicalAsset;
-use stellar_agent_core::mainnet::decision::{
-    EvaluationScope, MainnetDecision, MainnetEvaluationRequest, evaluate_mainnet,
-};
-use stellar_agent_core::mainnet::enablement::{EnablementRecord, verify_enablement};
-use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
 use stellar_agent_core::policy::v1::{ActionKind, ValueClass, ValueLeg};
 use stellar_agent_core::policy::{McpToolRegistration, ToolDescriptor, ToolValueKind};
 use stellar_agent_core::profile::ProtectionSetting;
@@ -34,6 +29,11 @@ use stellar_agent_core::profile::caip2::{Caip2, TESTNET_PASSPHRASE};
 use stellar_agent_core::profile::name::{ProfileNameSource, ResolvedProfileName};
 use stellar_agent_core::profile::schema::{Profile, signer_identity_entry_ref};
 use stellar_agent_core::profile::signer_identity::SignerIdentityRecord;
+use stellar_agent_core::protected::decision::{
+    EvaluationScope, ProtectedDecision, ProtectedEvaluationRequest, evaluate_protected,
+};
+use stellar_agent_core::protected::enablement::{EnablementRecord, verify_enablement};
+use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
 use stellar_agent_soroban_auth::{AuthCredentialsVersion, build_auth_preimage};
 use stellar_agent_test_support::EchoIdResponder;
 use stellar_agent_test_support::signed_envelope::{
@@ -45,23 +45,23 @@ use stellar_xdr::{
     SorobanAuthorizedFunction, SorobanAuthorizedInvocation, Uint256, VecM,
 };
 
-use crate::clock::TestClockGuard;
-use crate::keyring::{EnrolledRole, EnrolledSigner, enrolled_signer};
-use crate::mainnet::audit_readiness::AuditReadiness;
-use crate::mainnet::authority::MainnetAuthority;
-use crate::mainnet::authorization::{Authorization, SorobanIntent as IntentUse};
-use crate::mainnet::message::{MessageFacts, MessageUseReceipt};
-use crate::mainnet::resolve::{
+use crate::checked::audit_readiness::AuditReadiness;
+use crate::checked::authority::ProtectedAuthority;
+use crate::checked::authorization::{Authorization, SorobanIntent as IntentUse};
+use crate::checked::message::{MessageFacts, MessageUseReceipt};
+use crate::checked::resolve::{
     MessageSignRequest, SorobanIntent as ResolveSorobanIntent, SorobanIntentRequest,
     consume_message_sign, resolve_message_sign, resolve_soroban_intent,
 };
-use crate::mainnet::{MainnetConsumer, MessageDomain};
+use crate::checked::{CheckedConsumer, MessageDomain};
+use crate::clock::TestClockGuard;
+use crate::keyring::{EnrolledRole, EnrolledSigner, enrolled_signer};
 use crate::policy_state::{
     ApprovalRecorder, BusinessId, ConsentPayload, ConsentRow, OpenOutcome, OpenRequest,
     OperationAudit, OperationKind, OperationLink, OperationRecorder, OperationTool,
     PendingApprovalFacts, PersistedWindowStore,
 };
-use crate::{CheckedWriteContext, MainnetEndpointFlags, NetworkContext, StellarRpcClient, Testnet};
+use crate::{CheckedEndpointFlags, CheckedWriteContext, NetworkContext, StellarRpcClient, Testnet};
 
 /// Deterministic signing seed enrolled by [`TestnetSorobanFixture`].
 pub const TESTNET_SIGNER_SEED: [u8; 32] = [0x2a; 32];
@@ -108,18 +108,18 @@ pub(crate) fn protect_testnet_profile(name: &str, p: &mut Profile) {
     set_fixture_oracle(p);
 }
 
-pub(crate) fn checked_context(f: &MainnetConsentFixture) -> CheckedWriteContext<Testnet> {
+pub(crate) fn checked_context(f: &ProtectedConsentFixture) -> CheckedWriteContext<Testnet> {
     NetworkContext::testnet_write(
         f.profile(),
         &ResolvedProfileName::from_flag(f.name()),
         &f.home().join("profiles"),
-        MainnetEndpointFlags::default(),
+        CheckedEndpointFlags::default(),
     )
     .unwrap()
 }
 
 pub(crate) fn verify_fixture_enablement(
-    f: &MainnetConsentFixture,
+    f: &ProtectedConsentFixture,
     policy: &VerifiedPolicy,
 ) -> EnablementRecord {
     verify_enablement(
@@ -133,7 +133,7 @@ pub(crate) fn verify_fixture_enablement(
     .unwrap()
 }
 
-pub(crate) fn enroll_agent(f: &MainnetConsentFixture) -> EnrolledSigner {
+pub(crate) fn enroll_agent(f: &ProtectedConsentFixture) -> EnrolledSigner {
     let owner = ed25519_dalek::SigningKey::from_bytes(&[11; 32]);
     let entry = signer_identity_entry_ref(&f.profile().mcp_signer_default);
     let record =
@@ -150,9 +150,9 @@ pub(crate) fn enroll_agent(f: &MainnetConsentFixture) -> EnrolledSigner {
     .unwrap()
 }
 
-pub(crate) fn audit_proof(f: &MainnetConsentFixture) -> AuditReadiness {
+pub(crate) fn audit_proof(f: &ProtectedConsentFixture) -> AuditReadiness {
     crate::keyring::load_or_mint_secret_32(&f.profile().audit_log_hash_chain_key_id).unwrap();
-    crate::mainnet::audit_readiness::audit_readiness(f.profile(), f.name()).unwrap()
+    crate::checked::audit_readiness::audit_readiness(f.profile(), f.name()).unwrap()
 }
 
 pub(crate) async fn mock_testnet_server(source: &SignedTestEnvelope) -> wiremock::MockServer {
@@ -229,7 +229,7 @@ pub(crate) fn transfer_invocation(
 /// For authenticated payments, [`Self::new`] consumes a message authorization.
 /// [`Self::before_message`] leaves that step to the test.
 pub struct TestnetSorobanFixture {
-    pub(crate) f: MainnetConsentFixture,
+    pub(crate) f: ProtectedConsentFixture,
     _server: wiremock::MockServer,
     /// The context identifies the checked testnet profile.
     pub context: CheckedWriteContext<Testnet>,
@@ -242,10 +242,10 @@ pub struct TestnetSorobanFixture {
     /// The store records authorization use.
     pub store: PersistedWindowStore,
     pub(crate) root: SorobanAuthorizedInvocation,
-    pub(crate) consumer: MainnetConsumer,
+    pub(crate) consumer: CheckedConsumer,
     pub(crate) use_approval: bool,
     pub(crate) proof: ApprovalWitness,
-    pub(crate) decision: MainnetDecision,
+    pub(crate) decision: ProtectedDecision,
     /// The link identifies the operation and its attempt.
     pub link: OperationLink,
     pub(crate) receipt: Option<MessageUseReceipt<Testnet>>,
@@ -266,14 +266,14 @@ impl TestnetSorobanFixture {
     /// mock server startup fails.
     pub async fn new(
         label: &str,
-        consumer: MainnetConsumer,
+        consumer: CheckedConsumer,
         use_approval: bool,
         contract: [u8; 32],
         nonce: i64,
     ) -> Self {
         let mut fixture =
             Self::before_message(label, consumer, use_approval, contract, nonce).await;
-        if consumer == MainnetConsumer::X402Authenticated {
+        if consumer == CheckedConsumer::X402Authenticated {
             fixture.receipt = Some(fixture.produce_message_receipt(&fixture.message_facts()));
         }
         fixture
@@ -285,18 +285,18 @@ impl TestnetSorobanFixture {
     /// This constructor panics on the same setup failures as [`Self::new`].
     pub async fn before_message(
         label: &str,
-        consumer: MainnetConsumer,
+        consumer: CheckedConsumer,
         use_approval: bool,
         contract: [u8; 32],
         nonce: i64,
     ) -> Self {
-        let authenticated = consumer == MainnetConsumer::X402Authenticated;
+        let authenticated = consumer == CheckedConsumer::X402Authenticated;
         let tool = if authenticated {
             "stellar_x402_authenticated_payment"
         } else {
             "stellar_x402_create_payment"
         };
-        let f = MainnetConsentFixture::with_profile(label, |p| {
+        let f = ProtectedConsentFixture::with_profile(label, |p| {
             protect_testnet_profile(label, p);
         });
         let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
@@ -440,7 +440,7 @@ impl TestnetSorobanFixture {
             attempt_index: 1,
         };
         let asset = stellar_strkey::Contract(contract).to_string().to_string();
-        let decision = evaluate_mainnet(
+        let decision = evaluate_protected(
             &policy,
             if authenticated {
                 EvaluationScope::X402Authenticated {
@@ -451,7 +451,7 @@ impl TestnetSorobanFixture {
                 EvaluationScope::Classic
             },
             now,
-            MainnetEvaluationRequest {
+            ProtectedEvaluationRequest {
                 chain_id: Caip2::Testnet.caip2_str(),
                 tool: &testnet_descriptor(tool),
                 args: &serde_json::json!({"chain_id": Caip2::Testnet.caip2_str()}),
@@ -497,9 +497,9 @@ impl TestnetSorobanFixture {
     ///
     /// # Panics
     /// It panics if the fixture decision and witness disagree.
-    pub fn authority(&self) -> MainnetAuthority<'_> {
+    pub fn authority(&self) -> ProtectedAuthority<'_> {
         let witness = self.use_approval.then_some(&self.proof);
-        MainnetAuthority::from_decision(&self.decision, witness).unwrap()
+        ProtectedAuthority::from_decision(&self.decision, witness).unwrap()
     }
 
     /// This method returns the testnet payment intent that the fixture covers.
@@ -534,7 +534,7 @@ impl TestnetSorobanFixture {
         let auth = resolve_message_sign(MessageSignRequest {
             approval_operation: self.use_approval.then_some(self.link.operation_id),
             context: &self.context,
-            consumer: MainnetConsumer::X402Authenticated,
+            consumer: CheckedConsumer::X402Authenticated,
             intent: &intent,
             message: facts,
             policy: &self.policy,

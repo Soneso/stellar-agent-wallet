@@ -99,7 +99,7 @@ pub(crate) fn local_policy(
     context.check_policy(&current).map_err(|_| refused())?;
     if current
         .policy()
-        .mainnet()
+        .protections()
         .is_some_and(|body| body.approval_origin.is_some())
     {
         return Err(ServeStartError::Presence(
@@ -359,7 +359,7 @@ impl<G: ConsentSessionGate> PresenceState<G> {
         if matches!(self.site, Site::Loopback)
             && current
                 .policy()
-                .mainnet()
+                .protections()
                 .is_some_and(|body| body.approval_origin.is_some())
         {
             return Err(failure(Failure::OriginSignedRemote));
@@ -369,7 +369,7 @@ impl<G: ConsentSessionGate> PresenceState<G> {
             && (listener.policy_digest() != current.policy().digest()
                 || current
                     .policy()
-                    .mainnet()
+                    .protections()
                     .and_then(|body| body.approval_cert_spki_sha256)
                     != Some(listener.cert_spki_sha256()))
         {
@@ -1389,7 +1389,7 @@ fn verified_blob<G: ConsentSessionGate>(
                 .ok_or_else(|| failure(Failure::PresenceChanged))?
                 .try_into()
                 .map_err(|_| failure(Failure::PresenceInvalid))?;
-            if !store.verify_mainnet_trustline_clawback_opt_in_admitted(
+            if !store.verify_protected_trustline_clawback_opt_in_admitted(
                 key,
                 &state.context.binding(),
                 code,

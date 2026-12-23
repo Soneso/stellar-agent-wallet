@@ -9,15 +9,15 @@ use stellar_agent_network::submission_record::record_unavailable;
 
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{NetworkError, SubmissionError, WalletError};
-use stellar_agent_core::mainnet::decision::MainnetProvenance;
 use stellar_agent_core::policy::ToolValueKind;
 use stellar_agent_core::policy::v1::{ValueClass, ValueEffects};
 use stellar_agent_core::profile::schema::Profile;
+use stellar_agent_core::protected::decision::ProtectedProvenance;
 use stellar_agent_defi::adapter::{DefiAdapter, DefiAdapterCtx};
 use stellar_agent_defi::dispatch::{GateOutcome, dispatch_gate};
+use stellar_agent_network::checked::audit_readiness::AuditReadiness;
+use stellar_agent_network::checked::authority::ProtectedAuthority;
 use stellar_agent_network::cross_check::CrossCheckWitness;
-use stellar_agent_network::mainnet::audit_readiness::AuditReadiness;
-use stellar_agent_network::mainnet::authority::MainnetAuthority;
 use stellar_agent_network::policy_state::PersistedWindowStore;
 use stellar_agent_network::submission_flow::{
     self, PreparedRecorder, UnresolvedSubmission, audit_legs, open_receipts,
@@ -249,11 +249,11 @@ pub(crate) fn prepare_mainnet_recorder<'a>(
     context: &'a CheckedWriteContext<impl CheckedChain>,
     tool: &'static str,
     decision: stellar_agent_core::audit_log::PolicyDecision,
-    provenance: MainnetProvenance,
+    provenance: ProtectedProvenance,
     effects: Option<&ValueEffects>,
     readiness: &AuditReadiness,
     witness: Option<&'a CrossCheckWitness>,
-    authority: &MainnetAuthority<'_>,
+    authority: &ProtectedAuthority<'_>,
 ) -> Result<PreparedRecorder<'a>, WalletError> {
     let profile_name = context.profile_name().to_owned();
     let receipts = open_receipts(&profile_name)?;
@@ -263,7 +263,7 @@ pub(crate) fn prepare_mainnet_recorder<'a>(
     Ok(PreparedRecorder {
         profile: context.profile(),
         tombstone: match authority {
-            MainnetAuthority::Approval(approval) => Some(ApprovalTombstone {
+            ProtectedAuthority::Approval(approval) => Some(ApprovalTombstone {
                 store_dir: crate::commands::approve::approval_store_dir().map_err(|e| {
                     record_unavailable(format!(
                         "the approval store directory could not be resolved: {e}"
@@ -272,7 +272,7 @@ pub(crate) fn prepare_mainnet_recorder<'a>(
                 profile_name: profile_name.clone(),
                 approval_nonce: approval.witness().nonce().to_owned(),
             }),
-            MainnetAuthority::Policy(_) => None,
+            ProtectedAuthority::Policy(_) => None,
         },
         provenance: Some(provenance),
         window: PersistedWindowStore::for_profile(&profile_name),
@@ -1380,12 +1380,12 @@ mod tests {
         use crate::common::mainnet_confirm::{
             ClassicCliConsumer, MainnetWriteSummary, cli_mainnet_authority,
         };
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
-        use stellar_agent_core::mainnet::decision::{AuthorityScope, MainnetDecision};
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::name::ResolvedProfileName;
+        use stellar_agent_core::protected::decision::{AuthorityScope, ProtectedDecision};
 
         let name = "recorder-authority";
-        let fixture = MainnetConsentFixture::new(name);
+        let fixture = ProtectedConsentFixture::new(name);
         let chain_key = &fixture.profile().audit_log_hash_chain_key_id;
         stellar_agent_network::keyring::rotate_keyring_secret_32(
             &chain_key.service,
@@ -1396,10 +1396,10 @@ mod tests {
             fixture.profile(),
             &ResolvedProfileName::from_flag(name),
             &fixture.home().join("profiles"),
-            stellar_agent_network::MainnetEndpointFlags::default(),
+            stellar_agent_network::CheckedEndpointFlags::default(),
         )
         .unwrap();
-        let readiness = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
+        let readiness = stellar_agent_network::checked::audit_readiness::audit_readiness(
             context.profile(),
             context.profile_name(),
         )
@@ -1425,7 +1425,7 @@ mod tests {
             } else {
                 stellar_agent_core::policy::Decision::Allow
             };
-            let decision = MainnetDecision::for_test(
+            let decision = ProtectedDecision::for_test(
                 kind,
                 None,
                 policy.digest(),
@@ -1470,11 +1470,14 @@ mod tests {
                 &authority,
             )
             .unwrap();
-            assert_eq!(matches!(authority, MainnetAuthority::Approval(_)), approval);
+            assert_eq!(
+                matches!(authority, ProtectedAuthority::Approval(_)),
+                approval
+            );
             assert_eq!(prepared.provenance, Some(decision.provenance()));
             match authority {
-                MainnetAuthority::Policy(_) => assert!(prepared.tombstone.is_none()),
-                MainnetAuthority::Approval(witness) => {
+                ProtectedAuthority::Policy(_) => assert!(prepared.tombstone.is_none()),
+                ProtectedAuthority::Approval(witness) => {
                     let tombstone = prepared.tombstone.unwrap();
                     assert_eq!(tombstone.approval_nonce, witness.witness().nonce());
                     assert_eq!(tombstone.profile_name, name);
@@ -1587,16 +1590,16 @@ mod tests {
         effects: &ValueEffects,
     ) -> (
         Result<Vec<stellar_agent_core::audit_log::schema::ValueLegRecord>, WalletError>,
-        stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture,
+        stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture,
     ) {
         use crate::common::mainnet_confirm::{
             ClassicCliConsumer, MainnetWriteSummary, cli_mainnet_authority,
         };
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
-        use stellar_agent_core::mainnet::decision::{AuthorityScope, MainnetDecision};
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::name::ResolvedProfileName;
+        use stellar_agent_core::protected::decision::{AuthorityScope, ProtectedDecision};
 
-        let fixture = MainnetConsentFixture::new(name);
+        let fixture = ProtectedConsentFixture::new(name);
         let chain_key = &fixture.profile().audit_log_hash_chain_key_id;
         stellar_agent_network::keyring::rotate_keyring_secret_32(
             &chain_key.service,
@@ -1607,10 +1610,10 @@ mod tests {
             fixture.profile(),
             &ResolvedProfileName::from_flag(name),
             &fixture.home().join("profiles"),
-            stellar_agent_network::MainnetEndpointFlags::default(),
+            stellar_agent_network::CheckedEndpointFlags::default(),
         )
         .unwrap();
-        let readiness = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
+        let readiness = stellar_agent_network::checked::audit_readiness::audit_readiness(
             context.profile(),
             context.profile_name(),
         )
@@ -1625,7 +1628,7 @@ mod tests {
             500,
         )
         .unwrap();
-        let decision = MainnetDecision::for_test(
+        let decision = ProtectedDecision::for_test(
             stellar_agent_core::policy::Decision::Allow,
             None,
             policy.digest(),

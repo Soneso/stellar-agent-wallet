@@ -57,16 +57,15 @@ use stellar_agent_core::{
         ApprovalContext, ConsentAudit, ConsentAuthorization, PendingApprovalStore,
         RemoteApprovalAuthority, Surface,
         attest::attest_and_persist_with_row,
-        mainnet_fixtures::{
-            ATTESTATION_KEY, ENABLEMENT_NONCE, MainnetConsentFixture, signed_policy_text,
-        },
         presence::{MAINNET_APPROVAL_RP_ID, MainnetApprovalCredential},
+        protected_fixtures::{
+            ATTESTATION_KEY, ENABLEMENT_NONCE, ProtectedConsentFixture, signed_policy_text,
+        },
         subject::SubjectKind,
         witness::verify_durable_intent_approval,
     },
     audit_log::BindingCheck,
     error::{NetworkError, WalletError},
-    mainnet::verified_policy::VerifiedPolicy,
     policy::DenyReason,
     policy::v1::{
         presets,
@@ -78,9 +77,10 @@ use stellar_agent_core::{
         owner_key::OwnerKeyContext,
         schema::{
             KeyringEntryRef, Profile, ProviderRole, RpcCredentialPlacement,
-            default_policy_window_state_path_for, mainnet_enablement_entry_ref, provider_host,
+            default_policy_window_state_path_for, protections_enablement_entry_ref, provider_host,
         },
     },
+    protected::verified_policy::VerifiedPolicy,
 };
 use stellar_agent_network::{
     NetworkContext, StellarRpcClient,
@@ -599,7 +599,7 @@ fn offline_provision_profile(name: &str) {
     )
     .unwrap();
     put_keyring(
-        &mainnet_enablement_entry_ref(&profile.policy_window_state_key_id),
+        &protections_enablement_entry_ref(&profile.policy_window_state_key_id),
         ENABLEMENT_NONCE,
     );
 }
@@ -835,7 +835,7 @@ fn attest_and_commit_offline(
         .unwrap()
         .to_owned();
     let raw = authenticator.assert(
-        MainnetConsentFixture::challenge_bytes(&issued),
+        ProtectedConsentFixture::challenge_bytes(&issued),
         consent_origin,
         &rp_id,
         0x05,
@@ -843,7 +843,7 @@ fn attest_and_commit_offline(
     );
     let presence = stellar_agent_core::approval::verify_mainnet_presence(
         issued,
-        MainnetConsentFixture::input(&raw),
+        ProtectedConsentFixture::input(&raw),
         now_ms,
         now_instant,
     )
@@ -1682,7 +1682,7 @@ fn browser_tls_files_are_private_fresh_and_removed() {
         );
         assert!(TlsFiles::write_new(&path.join(name), b"replacement").is_err());
     }
-    let fixture = MainnetConsentFixture::on_chain("browser-files", Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain("browser-files", Caip2::Testnet);
     let mut profile = fixture.profile().clone();
     files.configure(&mut profile, &route).unwrap();
     let remote = profile.remote_approval.as_ref().unwrap();
@@ -1754,7 +1754,7 @@ async fn browser_runner_listener_refuses_a_port_collision() {
 #[test]
 #[serial_test::serial]
 fn browser_seeded_payment_verifies_canonical_intent_and_releases_writer() {
-    let fixture = MainnetConsentFixture::on_chain("browser-seed", Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain("browser-seed", Caip2::Testnet);
     let profile = fixture.profile();
     let policy = fixture.current_policy();
     let (mut entry, intent) = fixture.intent_payment(120_000);
@@ -1857,7 +1857,7 @@ fn browser_seeded_payment_verifies_canonical_intent_and_releases_writer() {
 fn browser_seeded_payment_preserves_envelopes_and_propagates_failures() {
     use stellar_agent_core::approval::{ClassicIntent, IntentBase, witness::ApprovedKind};
     use stellar_agent_network::policy_state::{IntentSlot, OperationRecorder};
-    let fixture = MainnetConsentFixture::on_chain("browser-seed-errors", Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain("browser-seed-errors", Caip2::Testnet);
     let profile = fixture.profile();
     let policy = fixture.current_policy();
     let (entry, intent) = fixture.intent_payment(120_000);
@@ -2336,7 +2336,7 @@ async fn browser_origin_requires_both_trust_and_signed_admission() {
     let key_path = tls_dir.path().join("key.pem");
     TlsFiles::write_new(&cert_path, leaf.chain_pem().as_bytes()).unwrap();
     TlsFiles::write_new(&key_path, leaf.key_pem.as_bytes()).unwrap();
-    let mut fixture = MainnetConsentFixture::with_profile("browser-probe-live", |profile| {
+    let mut fixture = ProtectedConsentFixture::with_profile("browser-probe-live", |profile| {
         let mut value = serde_json::to_value(&*profile).unwrap();
         value["chain_id"] = json!(Caip2::Testnet.caip2_str());
         value["network_passphrase"] = json!(Caip2::Testnet.network_passphrase());
@@ -2913,7 +2913,7 @@ async fn browser_consent_requires_verified_delivery() {
 
     // 3. Caller-nonce consent driver enforces readiness exit before consent, page observation,
     //    and verified durable delivery for both canonical-intent and envelope subjects.
-    let fixture = MainnetConsentFixture::on_chain("browser-consent-t4", Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain("browser-consent-t4", Caip2::Testnet);
     let profile = fixture.profile();
     let policy = fixture.current_policy();
     let key = &profile.audit_log_hash_chain_key_id;
@@ -3262,7 +3262,7 @@ fn payment_policy_asks_approval_of_the_least_amount() {
 #[test]
 #[serial_test::serial]
 fn browser_authenticated_reject_and_oneshot_cancel() {
-    let fixture = MainnetConsentFixture::on_chain("browser-reject-t5", Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain("browser-reject-t5", Caip2::Testnet);
     let mut profile = fixture.profile().clone();
     profile.mcp_signer_default.account = signer_public_strkey();
     let policy = fixture.current_policy();
@@ -3354,7 +3354,7 @@ fn browser_authenticated_reject_and_oneshot_cancel() {
         true,
     )
     .unwrap();
-    let origin = MainnetConsentFixture::origin();
+    let origin = ProtectedConsentFixture::origin();
     let auth = fixture_authenticator();
     let credential_id = auth.credential_id_b64url();
     let target = consented.target(&origin, None, &credential_id);
@@ -3482,7 +3482,7 @@ async fn browser_stale_listener_requires_restart() {
 #[tokio::test]
 #[serial_test::serial]
 async fn browser_delivery_failure_recovers_once() {
-    let fixture = MainnetConsentFixture::on_chain("browser-queued-t5", Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain("browser-queued-t5", Caip2::Testnet);
     let mut profile = fixture.profile().clone();
     profile.mcp_signer_default.account = signer_public_strkey();
     let policy = fixture.current_policy();
@@ -6025,7 +6025,7 @@ fn browser_isolated_control_preserves_worker_native_keyring_and_storage_path() {
     TlsFiles::write_new(&key_path, leaf.key_pem.as_bytes()).unwrap();
     let origin_str = "https://control.example.invalid:9443";
 
-    // Negative red-check proof: MainnetConsentFixture::with_profile would replace store & home.
+    // Negative red-check proof: ProtectedConsentFixture::with_profile would replace store & home.
     // Exercise the actual IsolatedControlProfile helper used by the live worker.
     let mut control = browser::IsolatedControlProfile::create(
         attempt.paths().home(),
@@ -6074,7 +6074,7 @@ fn browser_isolated_control_preserves_worker_native_keyring_and_storage_path() {
         .unwrap();
     let verified = control.current_policy().unwrap();
     assert_eq!(control.profile().chain_id, Caip2::Testnet);
-    assert!(verified.mainnet().is_some_and(|m| {
+    assert!(verified.protections().is_some_and(|m| {
         m.approval_credentials
             .iter()
             .any(|c| c.credential_id_b64url() == control_cred.credential_id_b64url())
@@ -6157,7 +6157,7 @@ async fn browser_oneshot_uv_off_cancel_closes_ceremony_and_requires_fresh_ceremo
     };
     use stellar_agent_core::approval::MainnetApprovalAuthority;
 
-    let fixture = MainnetConsentFixture::on_chain("browser-oneshot-cancel", Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain("browser-oneshot-cancel", Caip2::Testnet);
     let mut profile = fixture.profile().clone();
     profile.mcp_signer_default.account = signer_public_strkey();
     let policy = fixture.current_policy();
@@ -6743,7 +6743,7 @@ async fn browser_consent_origin_binds_to_handoff_not_enrollment_port() {
 
     // 3. Local inbox and local one-shot bind verification to each consent child's own handoff port,
     //    never to the enrollment port (4100) or to each other.
-    let fixture = MainnetConsentFixture::on_chain("browser-origin-bind", Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain("browser-origin-bind", Caip2::Testnet);
     let mut profile = fixture.profile().clone();
     profile.mcp_signer_default.account = signer_public_strkey();
     let policy = fixture.current_policy();
@@ -7180,7 +7180,7 @@ async fn browser_rendered_page_matches_authoritative_pending_state_and_readiness
     // authoritative pending store (and optional canonical intent) for custom non-demo values.
     const CUSTOM_DEST: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
     const CUSTOM_AMOUNT: i64 = 34_567_890;
-    let fixture = MainnetConsentFixture::on_chain("browser-rendered-check", Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain("browser-rendered-check", Caip2::Testnet);
     let mut profile = fixture.profile().clone();
     profile.mcp_signer_default.account = signer_public_strkey();
     let policy = fixture.current_policy();

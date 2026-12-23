@@ -88,7 +88,7 @@ pub(crate) fn fill_native_capacity(fx: &mut Fx) -> i128 {
     assert!(matches!(
         fx.store.mint_authorization(&fx.profile, &extra),
         Err(WindowStoreError::AuthorizationRefused {
-            precondition: MainnetPrecondition::TooManyOpen
+            precondition: CheckedPrecondition::TooManyOpen
         })
     ));
     let total = OperationStatus::new(&fx.store, &fx.profile)
@@ -250,7 +250,7 @@ fn submission_progress_and_admission_share_predecessor_guards() {
             assert!(matches!(
                 error,
                 WindowStoreError::AuthorizationRefused {
-                    precondition: MainnetPrecondition::Expired
+                    precondition: CheckedPrecondition::Expired
                 }
             ));
         }
@@ -707,7 +707,7 @@ fn submission_progress_candidate_checks_remain_admission_only() {
         matches!(
             error,
             WindowStoreError::AuthorizationRefused {
-                precondition: MainnetPrecondition::ApprovalNonceReused
+                precondition: CheckedPrecondition::ApprovalNonceReused
             }
         ),
         "reused nonce: {error:?}"
@@ -733,7 +733,7 @@ fn submission_progress_candidate_checks_remain_admission_only() {
         matches!(
             error,
             WindowStoreError::AuthorizationRefused {
-                precondition: MainnetPrecondition::PolicyPinAbsent
+                precondition: CheckedPrecondition::PolicyPinAbsent
             }
         ),
         "missing pin: {error:?}"
@@ -749,7 +749,7 @@ fn submission_progress_candidate_checks_remain_admission_only() {
         matches!(
             error,
             WindowStoreError::AuthorizationRefused {
-                precondition: MainnetPrecondition::PolicyPinMismatch
+                precondition: CheckedPrecondition::PolicyPinMismatch
             }
         ),
         "changed pin: {error:?}"

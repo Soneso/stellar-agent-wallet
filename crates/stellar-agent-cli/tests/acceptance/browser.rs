@@ -34,9 +34,9 @@ use stellar_agent_core::{
         presence::{MAINNET_APPROVAL_RP_ID, MainnetApprovalCredential},
         subject::SubjectKind,
     },
-    mainnet::verified_policy::VerifiedPolicy,
     policy::v1::approval_origin::ApprovalOrigin,
     profile::{Profile, caip2::Caip2, loader},
+    protected::verified_policy::VerifiedPolicy,
 };
 use zeroize::{Zeroize as _, Zeroizing};
 
@@ -2186,7 +2186,7 @@ pub(crate) fn verify_installed_policy_bindings(
     expected_route: Option<&Route>,
 ) -> Result<(), Refusal> {
     let mainnet = verified
-        .mainnet()
+        .protections()
         .ok_or_else(|| refused("verification", "protections_missing"))?;
     let credential_installed = mainnet.approval_credentials.iter().any(|item| {
         item.credential_id_b64url() == expected_credential.credential_id_b64url()
@@ -2399,7 +2399,7 @@ impl IsolatedControlProfile {
         control_pin: &[u8; 32],
     ) -> Result<Self, Refusal> {
         use stellar_agent_core::{
-            approval::mainnet_fixtures::{
+            approval::protected_fixtures::{
                 ATTESTATION_KEY, ENABLEMENT_NONCE, ENDPOINT_HOST, policy_body_with_origin,
                 set_fixture_oracle, signed_policy_text,
             },
@@ -2411,7 +2411,7 @@ impl IsolatedControlProfile {
                 protections::ProtectionSetting,
                 schema::{
                     KeyringEntryRef, default_policy_window_state_path_for, generation_account,
-                    mainnet_enablement_entry_ref, policy_pin_entry_ref,
+                    policy_pin_entry_ref, protections_enablement_entry_ref,
                 },
             },
         };
@@ -2450,7 +2450,7 @@ impl IsolatedControlProfile {
             window_ref.clone(),
             KeyringEntryRef::new(&window_ref.service, generation_account(&window_ref.account)),
             policy_pin_entry_ref(window_ref),
-            mainnet_enablement_entry_ref(window_ref),
+            protections_enablement_entry_ref(window_ref),
         ] {
             owned.register(coordinate)?;
         }
@@ -2514,7 +2514,10 @@ impl IsolatedControlProfile {
             PinMode::Advance,
         )
         .map_err(|_| refused("isolated_controls", "policy_pin_failed"))?;
-        put(&mainnet_enablement_entry_ref(window_ref), ENABLEMENT_NONCE)?;
+        put(
+            &protections_enablement_entry_ref(window_ref),
+            ENABLEMENT_NONCE,
+        )?;
 
         Ok(Self {
             name,
@@ -2573,7 +2576,7 @@ impl IsolatedControlProfile {
         control_origin_str: &str,
         control_pin: &[u8; 32],
     ) -> Result<(), Refusal> {
-        use stellar_agent_core::approval::mainnet_fixtures::{
+        use stellar_agent_core::approval::protected_fixtures::{
             ENDPOINT_HOST, policy_body_with_origin, signed_policy_text,
         };
         self.sequence += 1;
@@ -2604,7 +2607,7 @@ impl IsolatedControlProfile {
             .map_err(|_| refused("isolated_controls", "uid_failed"))?;
         Ok(stellar_agent_core::approval::fixtures::payment_pending(
             &source,
-            stellar_agent_core::approval::mainnet_fixtures::ALLOWED_DESTINATION,
+            stellar_agent_core::approval::protected_fixtures::ALLOWED_DESTINATION,
             "XLM",
             10,
             Some("approved"),
@@ -2660,7 +2663,7 @@ pub(crate) struct IsolatedControlReport {
 
 impl IsolatedControlReport {
     pub(crate) fn validate(&self, live_policy: &VerifiedPolicy) -> Result<(), Refusal> {
-        let excluded_from_live = live_policy.mainnet().is_some_and(|mainnet| {
+        let excluded_from_live = live_policy.protections().is_some_and(|mainnet| {
             mainnet
                 .approval_credentials
                 .iter()

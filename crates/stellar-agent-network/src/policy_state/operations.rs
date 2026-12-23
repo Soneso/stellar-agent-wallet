@@ -77,8 +77,8 @@ use super::store::{
     ChainScope, ChainTransition, PersistedWindowStore, WireFile, generation_entry_ref, now_ms,
     prune_stale,
 };
-use crate::mainnet::MainnetPrecondition;
-use crate::mainnet::types::{AuthorizationId, hex32};
+use crate::checked::CheckedPrecondition;
+use crate::checked::types::{AuthorizationId, hex32};
 
 mod ephemeral;
 mod projection;
@@ -1695,7 +1695,7 @@ pub(super) fn unreleased_link(auth: &WireAuthorization) -> bool {
 /// keeps it too, except an unused one that no operation links and that was
 /// never claimed.
 pub(super) fn unreleased_native(auth: &WireAuthorization) -> bool {
-    auth.native_release.is_none() && auth.domain.hold_owner() != crate::mainnet::HoldOwner::NoHolds
+    auth.native_release.is_none() && auth.domain.hold_owner() != crate::checked::HoldOwner::NoHolds
 }
 
 /// Whether `row` releases its reservation at `observation`. `Always`
@@ -2110,30 +2110,30 @@ pub(super) fn check_mint_lineage(
     let refuse = |precondition| WindowStoreError::AuthorizationRefused { precondition };
     if digest.is_none() {
         if links_canonical(wire, link.map(|link| link.operation_id)) {
-            return Err(refuse(MainnetPrecondition::IntentMismatch));
+            return Err(refuse(CheckedPrecondition::IntentMismatch));
         }
         return if predecessor.is_none() {
             Ok(())
         } else {
-            Err(refuse(MainnetPrecondition::PredecessorMismatch))
+            Err(refuse(CheckedPrecondition::PredecessorMismatch))
         };
     }
     let record = link
         .and_then(|link| records(wire).iter().find(|r| r.id == link.operation_id))
-        .ok_or_else(|| refuse(MainnetPrecondition::IntentMismatch))?;
+        .ok_or_else(|| refuse(CheckedPrecondition::IntentMismatch))?;
     match &record.intent {
         IntentSlot::Canonical { intent_digest, .. } if Some(*intent_digest) == digest => {}
         IntentSlot::Canonical { .. } => {
-            return Err(refuse(MainnetPrecondition::IntentDivergence));
+            return Err(refuse(CheckedPrecondition::IntentDivergence));
         }
-        _ => return Err(refuse(MainnetPrecondition::IntentMismatch)),
+        _ => return Err(refuse(CheckedPrecondition::IntentMismatch)),
     }
     if predecessor
         != record
             .current_attempt()
             .map(|attempt| attempt.authorization_id)
     {
-        return Err(refuse(MainnetPrecondition::PredecessorMismatch));
+        return Err(refuse(CheckedPrecondition::PredecessorMismatch));
     }
     Ok(())
 }
@@ -3901,7 +3901,8 @@ impl Session<'_> {
             }
         };
         let ttl_ms = request.rule_ttl_ms.unwrap_or(
-            stellar_agent_core::approval::MAINNET_POLICY_AUTHORITY_TTL_SECONDS.saturating_mul(1000),
+            stellar_agent_core::approval::PROTECTED_POLICY_AUTHORITY_TTL_SECONDS
+                .saturating_mul(1000),
         );
         let waiting_end = self.now.saturating_add(ttl_ms);
         if matches!(request.intent, IntentSlot::Canonical { .. })
@@ -3987,7 +3988,7 @@ impl Session<'_> {
             )
         {
             return Err(WindowStoreError::AuthorizationRefused {
-                precondition: MainnetPrecondition::Expired,
+                precondition: CheckedPrecondition::Expired,
             });
         }
         if let IntentSlot::Envelope {
@@ -4069,7 +4070,7 @@ impl Session<'_> {
                 // attempt-state checks and before this step changes anything.
                 if mint.operation.is_some_and(|supplied| supplied != link) {
                     return Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::PredecessorMismatch,
+                        precondition: CheckedPrecondition::PredecessorMismatch,
                     });
                 }
                 if successor {
@@ -4119,7 +4120,7 @@ impl Session<'_> {
                 }
                 if expires <= now {
                     return Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::LifetimeInvalid,
+                        precondition: CheckedPrecondition::LifetimeInvalid,
                     });
                 }
                 let record = super::ledger::mint_into(
@@ -4924,7 +4925,7 @@ fn check_attempt_state(record: &WireOperation, now: u64) -> Result<(), WindowSto
     }
     if record.execution_expires_at_ms.is_some_and(|end| end <= now) {
         return Err(WindowStoreError::AuthorizationRefused {
-            precondition: MainnetPrecondition::Expired,
+            precondition: CheckedPrecondition::Expired,
         });
     }
     Ok(())
@@ -8115,19 +8116,19 @@ pub(crate) mod tests {
 
     use serial_test::serial;
     use stellar_agent_core::audit_log::schema::{EventKind, EvidenceSeqRange};
-    use stellar_agent_core::mainnet::decision::AuthorityScope;
     use stellar_agent_core::policy::pin::{self, Pin, PinScope};
     use stellar_agent_core::policy::v1::criteria::state_store::{
         StateKey, WindowEntry, WindowLimit,
     };
+    use stellar_agent_core::protected::decision::AuthorityScope;
     use stellar_agent_test_support::keyring_mock;
     use tempfile::TempDir;
 
     use super::super::reset_test::{owner_of, signed_by};
     use super::*;
+    use crate::checked::digest::BindingFacts;
+    use crate::checked::types::{AuthorizationDomain, CheckedConsumer};
     use crate::clock::{TestClockGuard, set_now_ms_for_test};
-    use crate::mainnet::digest::BindingFacts;
-    use crate::mainnet::types::{AuthorizationDomain, MainnetConsumer};
     use crate::policy_state::ChainScope;
     use crate::policy_state::ledger::{ClaimExpect, DomainBinding, PolicyAuthorityBinding};
     use crate::policy_state::store::{RETENTION_MS, ResetConsent, ResetError};
@@ -8329,7 +8330,7 @@ pub(crate) mod tests {
         pub(crate) sink: Sink,
         nonces: Cell<u32>,
         /// The consent fixture whose profile [`Self::approve`] records under.
-        consent: Option<stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture>,
+        consent: Option<stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture>,
         /// Keeps the unkeyed fixture's legacy payment consent unenforced, as
         /// the approvals fixture does; a fixture without approvals needs none.
         _unpublished: Option<super::super::approvals::ConsentEvidenceDisableGuard>,
@@ -8367,7 +8368,9 @@ pub(crate) mod tests {
         /// [`Self::approve`] can record durable approvals.
         pub(crate) fn with_approvals() -> Self {
             let consent =
-                stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::new("ops");
+                stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::new(
+                    "ops",
+                );
             let dir = TempDir::new().unwrap();
             let mut profile = consent.profile().clone();
             profile.audit_log_path = dir.path().join("audit.jsonl");
@@ -8381,7 +8384,9 @@ pub(crate) mod tests {
         pub(crate) fn with_profile(
             dir: TempDir,
             profile: Profile,
-            consent: Option<stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture>,
+            consent: Option<
+                stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture,
+            >,
         ) -> Self {
             let store = PersistedWindowStore::at_path(dir.path().join("ops.window"));
             let unpublished = consent.as_ref().map(|fixture| {
@@ -8575,8 +8580,8 @@ pub(crate) mod tests {
                 approval_operation: None,
                 chain: self.profile.chain_id,
                 consumer: match binding.domain() {
-                    AuthorizationDomain::Soroban => MainnetConsumer::X402Create,
-                    _ => MainnetConsumer::CliPay,
+                    AuthorizationDomain::Soroban => CheckedConsumer::X402Create,
+                    _ => CheckedConsumer::CliPay,
                 },
                 binding,
                 policy_sequence: 7,
@@ -8652,8 +8657,8 @@ pub(crate) mod tests {
             minted: &MintedRecord,
         ) -> super::super::ledger::ConsumeExpect {
             use super::super::ledger::ConsumeExpect;
-            use crate::mainnet::digest::entries_digest;
-            use crate::mainnet::types::{AuditFacts, RecomputedFacts};
+            use crate::checked::digest::entries_digest;
+            use crate::checked::types::{AuditFacts, RecomputedFacts};
             let audit = AuditFacts {
                 segment: [0; 32],
                 log_path_digest: [5; 32],
@@ -11248,7 +11253,7 @@ pub(crate) mod tests {
             profile: "ops".to_owned(),
             chain: Caip2::Mainnet,
             domain: AuthorizationDomain::Transaction,
-            consumer: MainnetConsumer::CliPay,
+            consumer: CheckedConsumer::CliPay,
             content_digest: binding.content_digest(),
             binding,
             state: AuthorizationState::Expired,
@@ -12490,7 +12495,7 @@ pub(crate) mod tests {
             matches!(
                 error,
                 WindowStoreError::AuthorizationRefused {
-                    precondition: MainnetPrecondition::ApprovalNonceReused
+                    precondition: CheckedPrecondition::ApprovalNonceReused
                 }
             ),
             "{error:?}"
@@ -12661,7 +12666,7 @@ pub(crate) mod tests {
             matches!(
                 error,
                 WindowStoreError::AuthorizationRefused {
-                    precondition: MainnetPrecondition::Expired
+                    precondition: CheckedPrecondition::Expired
                 }
             ),
             "{error:?}"
@@ -13501,7 +13506,7 @@ pub(crate) mod tests {
     }
 
     fn session_construction_on_chain(chain: Caip2) {
-        use crate::mainnet::types::{AuditFacts, RecomputedFacts};
+        use crate::checked::types::{AuditFacts, RecomputedFacts};
         use crate::policy_state::ledger::{ConsumeExpect, SubmissionBinding};
 
         /// Audit facts carried through consumption in the session construction test.
@@ -13616,7 +13621,7 @@ pub(crate) mod tests {
     #[serial(mainnet_clock)]
     #[serial]
     fn exposing_consumption_overflow_appends_no_audit() {
-        use crate::mainnet::types::{AuditFacts, RecomputedFacts};
+        use crate::checked::types::{AuditFacts, RecomputedFacts};
         use crate::policy_state::ledger::{ConsumeExpect, SubmissionBinding};
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
@@ -15772,7 +15777,7 @@ pub(crate) mod tests {
         approval: bool,
         destinations: super::super::store::StoredDestinations,
     ) -> (OperationHandle, Option<String>) {
-        use crate::mainnet::types::{AuditFacts, RecomputedFacts};
+        use crate::checked::types::{AuditFacts, RecomputedFacts};
         use crate::policy_state::ledger::{ConsumeExpect, SubmissionBinding};
         const AUDIT: AuditFacts = AuditFacts {
             segment: [0; 32],
@@ -16371,7 +16376,7 @@ pub(crate) mod tests {
                 matches!(
                     expired,
                     WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::Expired
+                        precondition: CheckedPrecondition::Expired
                     }
                 ),
                 "{case}: {expired:?}"
@@ -16499,7 +16504,7 @@ pub(crate) mod tests {
         assert!(matches!(
             fx.store.mint_authorization(&fx.profile, &reuse),
             Err(WindowStoreError::AuthorizationRefused {
-                precondition: MainnetPrecondition::IntentMismatch
+                precondition: CheckedPrecondition::IntentMismatch
             })
         ));
         assert_eq!(file_bytes(&fx), before);
@@ -16517,7 +16522,7 @@ pub(crate) mod tests {
         assert!(matches!(
             fx.store.mint_authorization(&fx.profile, &linked),
             Err(WindowStoreError::AuthorizationRefused {
-                precondition: MainnetPrecondition::IntentMismatch
+                precondition: CheckedPrecondition::IntentMismatch
             })
         ));
         assert_eq!(file_bytes(&fx), before);
@@ -16589,7 +16594,7 @@ pub(crate) mod tests {
                     matches!(
                         fx.store.mint_authorization(&fx.profile, raw),
                         Err(WindowStoreError::AuthorizationRefused {
-                            precondition: MainnetPrecondition::IntentMismatch
+                            precondition: CheckedPrecondition::IntentMismatch
                         })
                     ),
                     "a public canonical mint refuses: {case}"
@@ -16743,7 +16748,7 @@ pub(crate) mod tests {
                     matches!(
                         refused,
                         WindowStoreError::AuthorizationRefused {
-                            precondition: MainnetPrecondition::ApprovalNonceReused
+                            precondition: CheckedPrecondition::ApprovalNonceReused
                         }
                     ),
                     "{case}: {refused:?}"
@@ -17277,8 +17282,8 @@ pub(crate) mod tests {
     /// that expires or is invalidated leaves the sum.
     mod total_budget {
         use super::*;
-        use crate::mainnet::digest::entries_digest;
-        use crate::mainnet::types::{AuditFacts, RecomputedFacts};
+        use crate::checked::digest::entries_digest;
+        use crate::checked::types::{AuditFacts, RecomputedFacts};
         use crate::policy_state::ledger::{
             ConsumeExpect, ConsumptionBinding, SubmissionBinding, WindowReservation,
         };
@@ -19407,7 +19412,7 @@ pub(crate) mod tests {
         clippy::too_many_lines,
         reason = "lifecycle test covers compaction, reset, identity and versioning"
     )]
-    fn mainnet_pair_release_survives_compaction() {
+    fn checked_pair_release_survives_compaction() {
         use stellar_agent_core::profile::receipt::{
             BeginSubmissionOutcome, EnvelopeIdentity, PairExclusionPolicy, ReceiptStore,
             SequenceReleases as _,

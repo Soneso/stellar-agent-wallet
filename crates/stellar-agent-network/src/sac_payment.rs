@@ -7,8 +7,8 @@ use sha2::{Digest as _, Sha256};
 use stellar_agent_core::approval::{ClassicIntent, IntentAsset, IntentPayload, MemoFact};
 use stellar_agent_core::asset_id::CanonicalAsset;
 use stellar_agent_core::error::{NetworkError, WalletError};
-use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
 use stellar_agent_core::profile::ProtectionRequirements;
+use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
 use stellar_agent_core::sac_payment::{
     ContractTransferFeeLimits, SacPaymentContext, SacPaymentError as Refusal, SacTransferFee,
     VerifiedSacPayment, validate_sac_payment_data, verify_sac_payment,

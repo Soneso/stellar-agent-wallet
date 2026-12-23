@@ -351,11 +351,11 @@ async fn happy_gate_full_end_to_end_via_seam() {
     let signing_key_gstrkey = pubkey_to_gstrkey(&server_key);
 
     use stellar_agent_network::{
-        mainnet::{MainnetConsumer, audit_readiness::audit_readiness},
+        checked::{CheckedConsumer, audit_readiness::audit_readiness},
         signing::test_support::{TESTNET_HOME_DOMAIN, TestnetSorobanFixture, native_testnet_sac},
     };
     use stellar_agent_x402_identity::{
-        MainnetIdentityInputs, resolve_and_verify_counterparty_authorized_at,
+        CheckedIdentityInputs, resolve_and_verify_counterparty_authorized_at,
     };
     let mock_host = TESTNET_HOME_DOMAIN.to_owned();
 
@@ -462,7 +462,7 @@ async fn happy_gate_full_end_to_end_via_seam() {
     );
     let f = TestnetSorobanFixture::before_message(
         "identity-gate",
-        MainnetConsumer::X402Authenticated,
+        CheckedConsumer::X402Authenticated,
         true,
         native_testnet_sac(),
         42,
@@ -484,7 +484,7 @@ async fn happy_gate_full_end_to_end_via_seam() {
             &mock_server.uri(),
             &http,
             Some(&http_web_auth_endpoint),
-            MainnetIdentityInputs {
+            CheckedIdentityInputs {
                 approval_operation: Some(f.link.operation_id),
                 context: &f.context,
                 intent: &intent,

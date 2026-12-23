@@ -20,10 +20,6 @@ use rmcp::ErrorData;
 use serde_json::Value;
 use stellar_agent_core::classic_address::require_account_id;
 use stellar_agent_core::error::{WalletError, WalletStateError};
-use stellar_agent_core::mainnet::decision::{
-    EvaluationScope, MainnetDecision, MainnetEvaluationRequest, MainnetRefusal,
-    evaluate_mainnet_in_snapshot,
-};
 use stellar_agent_core::observability::redact_strkey_first5_last5 as redact_account_id_value;
 use stellar_agent_core::payment_accounts::PaymentAccount;
 use stellar_agent_core::policy::{
@@ -32,6 +28,10 @@ use stellar_agent_core::policy::{
 };
 use stellar_agent_core::profile::caip2::validate_chain_id_matches_profile;
 use stellar_agent_core::profile::schema::Profile;
+use stellar_agent_core::protected::decision::{
+    EvaluationScope, ProtectedDecision, ProtectedEvaluationRequest, ProtectedRefusal,
+    evaluate_protected_in_snapshot,
+};
 use stellar_agent_core::wallet::WalletLifecycleError;
 use stellar_agent_nonce::{
     Nonce, NonceError, NonceMint, NonceVerifyHmacOnlyRequest, ReplayWindow, ToolCatalogue,
@@ -137,7 +137,7 @@ impl DispatchOutcome {
     }
 
     /// The decision of a protected evaluation, absent on ordinary evaluations.
-    pub(super) fn mainnet_decision(&self) -> Option<&MainnetDecision> {
+    pub(super) fn mainnet_decision(&self) -> Option<&ProtectedDecision> {
         match self {
             Self::Allow(allowed) => allowed.decision.as_ref(),
             Self::RequireApproval(approval) => approval.decision.as_ref(),
@@ -199,7 +199,7 @@ pub(super) struct AllowOutcome {
     pub(super) value_effects: Option<stellar_agent_core::policy::v1::ValueEffects>,
     pub(super) governing_ttl_ms: u64,
     pub(super) now_ms: Option<u64>,
-    pub(super) decision: Option<MainnetDecision>,
+    pub(super) decision: Option<ProtectedDecision>,
     pub(super) snapshot: Option<Arc<GateSnapshot>>,
 }
 
@@ -212,7 +212,7 @@ pub(super) struct ApprovalOutcome {
     pub(super) governing_ttl_ms: u64,
     pub(super) value_effects: Option<stellar_agent_core::policy::v1::ValueEffects>,
     pub(super) now_ms: Option<u64>,
-    pub(super) decision: Option<MainnetDecision>,
+    pub(super) decision: Option<ProtectedDecision>,
     pub(super) snapshot: Option<Arc<GateSnapshot>>,
 }
 
@@ -239,7 +239,7 @@ pub(super) struct GateEvaluation {
     pub(super) decision: Decision,
     pub(super) value_effects: Option<stellar_agent_core::policy::v1::ValueEffects>,
     pub(super) governing_ttl_ms: u64,
-    mainnet: Option<MainnetDecision>,
+    mainnet: Option<ProtectedDecision>,
 }
 
 impl GateEvaluation {
@@ -255,7 +255,7 @@ impl GateEvaluation {
 
     /// The gate evaluation of a mainnet decision; the effects move out of
     /// the decision into the evaluation.
-    fn mainnet(mut decision: MainnetDecision) -> Self {
+    fn mainnet(mut decision: ProtectedDecision) -> Self {
         Self {
             decision: decision.decision().clone(),
             value_effects: decision.take_value_effects(),
@@ -723,18 +723,18 @@ pub(super) fn ledger_err_result(
 /// `deadline_too_far`) for an envelope whose deadline
 /// [`check_classic_deadline`] refuses; the wallet error of the common clock
 /// that cannot be read. A deadline within
-/// [`MAINNET_SEND_MARGIN_SECONDS`] of the clock is refused as
+/// [`PROTECTED_SEND_MARGIN_SECONDS`] of the clock is refused as
 /// `deadline_within_margin`, before any signature or pre-send record, because a send
 /// that starts then may not reach the network before the deadline.
 ///
-/// [`check_classic_deadline`]: stellar_agent_network::mainnet::resolve::check_classic_deadline
-/// [`MAINNET_SEND_MARGIN_SECONDS`]: stellar_agent_network::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS
+/// [`check_classic_deadline`]: stellar_agent_network::checked::resolve::check_classic_deadline
+/// [`PROTECTED_SEND_MARGIN_SECONDS`]: stellar_agent_network::checked::resolve::PROTECTED_SEND_MARGIN_SECONDS
 pub(super) fn presented_classic_deadline(
     envelope_xdr: &str,
 ) -> Result<u64, rmcp::model::CallToolResult> {
     let condition = presented_classic_bounds(envelope_xdr)?;
     let now = stellar_agent_network::clock::now_ms().map_err(|error| ledger_err_result(&error))?;
-    stellar_agent_network::mainnet::resolve::check_classic_deadline(&condition, now)
+    stellar_agent_network::checked::resolve::check_classic_deadline(&condition, now)
         .map_err(|error| deadline_invalid(error.label()))
 }
 
@@ -754,15 +754,15 @@ fn deadline_invalid(label: &str) -> rmcp::model::CallToolResult {
 fn presented_classic_bounds(
     envelope_xdr: &str,
 ) -> Result<stellar_xdr::Preconditions, rmcp::model::CallToolResult> {
-    use stellar_agent_network::mainnet::MainnetPrecondition;
+    use stellar_agent_network::checked::CheckedPrecondition;
     use stellar_xdr::{ReadXdr as _, TransactionEnvelope};
     let envelope = TransactionEnvelope::from_xdr_base64(
         envelope_xdr,
         stellar_agent_xdr_limits::untrusted_decode_limits(envelope_xdr.len()),
     )
-    .map_err(|_| deadline_invalid(MainnetPrecondition::EnvelopeShape.label()))?;
+    .map_err(|_| deadline_invalid(CheckedPrecondition::EnvelopeShape.label()))?;
     let TransactionEnvelope::Tx(tx) = envelope else {
-        return Err(deadline_invalid(MainnetPrecondition::EnvelopeShape.label()));
+        return Err(deadline_invalid(CheckedPrecondition::EnvelopeShape.label()));
     };
     Ok(tx.tx.cond)
 }
@@ -3114,7 +3114,7 @@ impl WalletServer {
     /// Reads without admission can still use the ordinary engine.
     fn mainnet_evaluation_policy(
         &self,
-    ) -> Option<&stellar_agent_core::mainnet::verified_policy::VerifiedPolicy> {
+    ) -> Option<&stellar_agent_core::protected::verified_policy::VerifiedPolicy> {
         if !self.protected() {
             return None;
         }
@@ -3125,7 +3125,7 @@ impl WalletServer {
     /// returned, so a gate dispatch checks its inputs once.
     ///
     /// Every criterion reads `now_ms`. A server with checked protection evidence evaluates through
-    /// [`evaluate_mainnet_in_snapshot`] for `scope`, and the result carries the
+    /// [`evaluate_protected_in_snapshot`] for `scope`, and the result carries the
     /// provenance-bearing decision; every other server evaluates through its
     /// engine.
     ///
@@ -3160,11 +3160,11 @@ impl WalletServer {
         // `Noop` and for `V1` engine errors such as a missing policy document).
         // An accounting error keeps its own code.
         if let Some(policy) = self.mainnet_evaluation_policy() {
-            return match evaluate_mainnet_in_snapshot(
+            return match evaluate_protected_in_snapshot(
                 policy,
                 scope,
                 &snapshot.policy,
-                MainnetEvaluationRequest {
+                ProtectedEvaluationRequest {
                     chain_id: &descriptor.chain_id,
                     tool: descriptor,
                     args: args_value,
@@ -3185,9 +3185,9 @@ impl WalletServer {
                 )
             }) {
                 Ok(decision) => Ok(GateEvaluation::mainnet(decision)),
-                Err(MainnetRefusal::Denied { reason, .. }) => Ok(GateEvaluation::denied(reason)),
-                Err(MainnetRefusal::Engine(err)) => Err(engine_required(&err)),
-                Err(MainnetRefusal::Clock(error)) => Err(policy_clock_refusal(&error)),
+                Err(ProtectedRefusal::Denied { reason, .. }) => Ok(GateEvaluation::denied(reason)),
+                Err(ProtectedRefusal::Engine(err)) => Err(engine_required(&err)),
+                Err(ProtectedRefusal::Clock(error)) => Err(policy_clock_refusal(&error)),
             };
         }
         // Snapshot evaluation also returns the value descriptor the gate sized
@@ -4073,7 +4073,7 @@ pub(super) async fn commit_envelope_and_verify_nonce(
     chain_id: &str,
     tool_name: &'static str,
     now_ms: u64,
-    restriction: Option<&stellar_agent_network::mainnet::restriction::ToolsetRestriction>,
+    restriction: Option<&stellar_agent_network::checked::restriction::ToolsetRestriction>,
 ) -> Result<(), ToolError> {
     commit_envelope_and_verify_nonce_with_candidate(
         nonce_mint,
@@ -4105,7 +4105,7 @@ pub(super) async fn commit_envelope_and_verify_nonce_with_candidate(
     chain_id: &str,
     tool_name: &'static str,
     now_ms: u64,
-    restriction: Option<&stellar_agent_network::mainnet::restriction::ToolsetRestriction>,
+    restriction: Option<&stellar_agent_network::checked::restriction::ToolsetRestriction>,
     candidate: Option<(u64, u64)>,
 ) -> Result<(), ToolError> {
     // Phase 1: HMAC + expiry + chain check inside spawn_blocking (keyring sync I/O;
@@ -4283,7 +4283,7 @@ impl SuppliedProof {
 ///
 /// [`AuthorityRefusal::ApprovalRequired`] for an approval requirement without
 /// a proof, [`AuthorityRefusal::Gate`] with the gate's refusal, and
-/// [`AuthorityRefusal::Internal`] for an outcome without a `MainnetDecision`
+/// [`AuthorityRefusal::Internal`] for an outcome without a `ProtectedDecision`
 /// or a decision that gives no authority.
 #[allow(
     clippy::result_large_err,
@@ -4300,11 +4300,11 @@ pub(super) async fn mainnet_authority<'w>(
     tool: &'static str,
     witness: &'w mut Option<stellar_agent_core::approval::witness::ApprovalWitness>,
 ) -> Result<
-    stellar_agent_network::mainnet::authority::MainnetAuthority<'w>,
-    stellar_agent_network::mainnet::authority::AuthorityRefusal<rmcp::model::CallToolResult>,
+    stellar_agent_network::checked::authority::ProtectedAuthority<'w>,
+    stellar_agent_network::checked::authority::AuthorityRefusal<rmcp::model::CallToolResult>,
 > {
-    use stellar_agent_network::mainnet::authority::{
-        AuthorityError, AuthorityRefusal, MainnetAuthority,
+    use stellar_agent_network::checked::authority::{
+        AuthorityError, AuthorityRefusal, ProtectedAuthority,
     };
     let Some(decision) = outcome.mainnet_decision() else {
         return Err(AuthorityRefusal::Internal(AuthorityError::Internal {
@@ -4312,7 +4312,7 @@ pub(super) async fn mainnet_authority<'w>(
         }));
     };
     if proof.is_absent() {
-        return MainnetAuthority::from_decision(decision, None).map_err(|error| match error {
+        return ProtectedAuthority::from_decision(decision, None).map_err(|error| match error {
             AuthorityError::ApprovalRequired => AuthorityRefusal::ApprovalRequired {
                 expectation: expected,
             },
@@ -4337,7 +4337,7 @@ pub(super) async fn mainnet_authority<'w>(
         )));
     };
     let slot = witness.insert(verified);
-    MainnetAuthority::from_decision(decision, Some(&*slot)).map_err(AuthorityRefusal::Internal)
+    ProtectedAuthority::from_decision(decision, Some(&*slot)).map_err(AuthorityRefusal::Internal)
 }
 
 /// The tool result of a protected authority refusal.
@@ -4347,11 +4347,11 @@ pub(super) async fn mainnet_authority<'w>(
 /// other refusal renders `internal.unexpected_state`.
 pub(super) fn authority_refusal_result(
     server: &WalletServer,
-    refusal: stellar_agent_network::mainnet::authority::AuthorityRefusal<
+    refusal: stellar_agent_network::checked::authority::AuthorityRefusal<
         rmcp::model::CallToolResult,
     >,
 ) -> rmcp::model::CallToolResult {
-    use stellar_agent_network::mainnet::authority::AuthorityRefusal;
+    use stellar_agent_network::checked::authority::AuthorityRefusal;
     match refusal {
         AuthorityRefusal::ApprovalRequired { .. } => {
             approval_required_indistinguishable(&server.profile_name_for_approval())
@@ -4467,7 +4467,7 @@ pub(super) async fn verify_attestation_subject_gate(
     expected: stellar_agent_core::approval::witness::ApprovalExpectation,
     intent: Option<(
         &stellar_agent_core::approval::ClassicIntent,
-        &stellar_agent_core::mainnet::decision::MainnetDecision,
+        &stellar_agent_core::protected::decision::ProtectedDecision,
     )>,
     approval_nonce: Option<&str>,
     approval_attestation: Option<&str>,
@@ -4824,7 +4824,7 @@ async fn mainnet_proof_gate(
     expected: &stellar_agent_core::approval::witness::ApprovalExpectation,
     intent: Option<(
         &stellar_agent_core::approval::ClassicIntent,
-        &stellar_agent_core::mainnet::decision::MainnetDecision,
+        &stellar_agent_core::protected::decision::ProtectedDecision,
     )>,
     nonce: &str,
     presented: &[u8; 32],
@@ -4931,9 +4931,9 @@ pub(crate) fn durable_proof_witness(
     expected: &stellar_agent_core::approval::witness::ApprovalExpectation,
     intent: Option<(
         &stellar_agent_core::approval::ClassicIntent,
-        &stellar_agent_core::mainnet::decision::MainnetDecision,
+        &stellar_agent_core::protected::decision::ProtectedDecision,
     )>,
-    policy: &stellar_agent_core::mainnet::verified_policy::VerifiedPolicy,
+    policy: &stellar_agent_core::protected::verified_policy::VerifiedPolicy,
     operation: Option<stellar_agent_network::policy_state::OperationId>,
 ) -> Result<stellar_agent_core::approval::witness::ApprovalWitness, stellar_agent_core::WalletError>
 {
@@ -5005,7 +5005,7 @@ impl WalletServer {
     pub(super) fn signed_classic_fee_cap(&self) -> Option<u32> {
         self.verified_policy
             .as_ref()
-            .and_then(|policy| policy.mainnet())
+            .and_then(|policy| policy.protections())
             .map(|body| body.classic_max_fee_per_op_stroops)
     }
 
@@ -5030,7 +5030,7 @@ impl WalletServer {
             profile,
             self.verified_policy
                 .as_ref()
-                .and_then(|policy| policy.mainnet())
+                .and_then(|policy| policy.protections())
                 .and_then(|body| body.cross_check_thresholds.as_ref()),
         )
     }
@@ -5074,12 +5074,12 @@ impl WalletServer {
     ) -> Result<
         (
             stellar_agent_network::submission_record::AuditWriterHandle,
-            Option<stellar_agent_network::mainnet::audit_readiness::AuditReadiness>,
+            Option<stellar_agent_network::checked::audit_readiness::AuditReadiness>,
         ),
         stellar_agent_core::WalletError,
     > {
         if let Some(context) = self.protected_write_context()? {
-            let readiness = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
+            let readiness = stellar_agent_network::checked::audit_readiness::audit_readiness(
                 context.profile(),
                 context.profile_name(),
             )?;
@@ -5103,13 +5103,13 @@ impl WalletServer {
 mod payment_interval_tests {
     #![allow(clippy::unwrap_used, clippy::panic, reason = "test assertions")]
     use super::*;
-    use stellar_agent_core::mainnet::decision::AuthorityScope;
     use stellar_agent_core::policy::v1::{ActionKind, ValueEffects, ValueLeg};
+    use stellar_agent_core::protected::decision::AuthorityScope;
 
     fn evaluation(required: bool, start: u64, ttl: u64, index: u32) -> GateEvaluation {
         let mut request = ApprovalRequest::new(String::new(), 123);
         request.reason = Some(format!("rule {index}"));
-        GateEvaluation::mainnet(MainnetDecision::for_test(
+        GateEvaluation::mainnet(ProtectedDecision::for_test(
             if required {
                 Decision::RequireApproval(request)
             } else {
@@ -6005,12 +6005,12 @@ pub(crate) mod tests {
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     fn a_presented_deadline_refuses_inside_the_margin() {
-        use stellar_agent_network::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS;
+        use stellar_agent_network::checked::resolve::PROTECTED_SEND_MARGIN_SECONDS;
         let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
         let now = now - now % 1000;
         let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
         let now_s = now / 1000;
-        for deadline_s in [now_s + 1, now_s + MAINNET_SEND_MARGIN_SECONDS] {
+        for deadline_s in [now_s + 1, now_s + PROTECTED_SEND_MARGIN_SECONDS] {
             let (code, message) = deadline_refusal(&timed_envelope(0, deadline_s));
             assert_eq!(code, "simulation.deadline_invalid", "{deadline_s}");
             assert!(
@@ -6020,9 +6020,9 @@ pub(crate) mod tests {
         }
         clock.set(now - 1);
         assert_eq!(
-            presented_classic_deadline(&timed_envelope(0, now_s + MAINNET_SEND_MARGIN_SECONDS))
+            presented_classic_deadline(&timed_envelope(0, now_s + PROTECTED_SEND_MARGIN_SECONDS))
                 .unwrap(),
-            now_s + MAINNET_SEND_MARGIN_SECONDS
+            now_s + PROTECTED_SEND_MARGIN_SECONDS
         );
     }
 
@@ -7411,7 +7411,7 @@ pub(crate) mod tests {
                         None,
                         None,
                         None,
-                        stellar_agent_core::mainnet::decision::EvaluationScope::Classic,
+                        stellar_agent_core::protected::decision::EvaluationScope::Classic,
                         &snapshot,
                         GateMode::Strict,
                     )
@@ -9152,10 +9152,10 @@ pub(crate) mod tests {
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
     async fn standard_testnet_refuses_retained_protected_attestation() {
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::{caip2::Caip2, protections::ProtectionSetting};
 
-        let fixture = MainnetConsentFixture::on_chain("retained-consent", Caip2::Testnet);
+        let fixture = ProtectedConsentFixture::on_chain("retained-consent", Caip2::Testnet);
         let entry = fixture.payment(120_000);
         let (store, blob) = fixture.consent(&entry);
         assert_eq!(
@@ -9525,9 +9525,9 @@ pub(crate) mod tests {
     #[test]
     #[serial_test::serial]
     fn authority_refusal_result_maps_refusal_variants_to_unexpected_state() {
-        use stellar_agent_core::mainnet::decision::MainnetRefusal;
+        use stellar_agent_core::protected::decision::ProtectedRefusal;
         use stellar_agent_core::wallet::WalletLifecycleError;
-        use stellar_agent_network::mainnet::authority::AuthorityRefusal;
+        use stellar_agent_network::checked::authority::AuthorityRefusal;
 
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
@@ -9539,14 +9539,14 @@ pub(crate) mod tests {
         )
         .unwrap();
         let refusals = [
-            MainnetRefusal::Denied {
+            ProtectedRefusal::Denied {
                 rule_index: Some(0),
                 reason: DenyReason::NoMatchingRule,
             },
-            MainnetRefusal::Engine(PolicyError::NotImplemented {
+            ProtectedRefusal::Engine(PolicyError::NotImplemented {
                 chain: stellar_agent_core::profile::caip2::Caip2::Mainnet,
             }),
-            MainnetRefusal::Clock(WalletLifecycleError::ClockError {
+            ProtectedRefusal::Clock(WalletLifecycleError::ClockError {
                 detail: "clock unavailable".to_owned(),
                 source: None,
             }),
@@ -10665,8 +10665,8 @@ pub(crate) mod tests {
         use stellar_agent_core::approval::{
             AttestationBinding, ConsentAudit, ConsentAuthorization, Surface, attest_and_persist,
             attestation::AttestationScope, compute_attestation_v5, issue_mainnet_intent_presence,
-            load_attestation_key, mainnet_consent_subject, mainnet_fixtures::MainnetConsentFixture,
-            verify_mainnet_presence,
+            load_attestation_key, mainnet_consent_subject,
+            protected_fixtures::ProtectedConsentFixture, verify_mainnet_presence,
         };
         let profile = server.security_profile();
         let mut store = stellar_agent_core::approval::PendingApprovalStore::open(
@@ -10678,7 +10678,7 @@ pub(crate) mod tests {
             store.insert(entry.clone(), now).unwrap();
         }
         let readiness =
-            stellar_agent_network::mainnet::audit_readiness::audit_readiness(profile, "operator")
+            stellar_agent_network::checked::audit_readiness::audit_readiness(profile, "operator")
                 .unwrap();
         let key = load_attestation_key(
             &profile.attestation_key_id,
@@ -10722,7 +10722,7 @@ pub(crate) mod tests {
             &policy,
         )
         .unwrap();
-        let origin = MainnetConsentFixture::origin();
+        let origin = ProtectedConsentFixture::origin();
         let pending = issue_mainnet_intent_presence(
             entry,
             &binding,
@@ -10733,13 +10733,13 @@ pub(crate) mod tests {
             std::time::Instant::now(),
         )
         .unwrap();
-        let assertion = MainnetConsentFixture::sign(
+        let assertion = ProtectedConsentFixture::sign(
             &stellar_agent_test_support::webauthn::fixture_authenticator(),
             &pending,
         );
         let presence = verify_mainnet_presence(
             pending,
-            MainnetConsentFixture::input(&assertion),
+            ProtectedConsentFixture::input(&assertion),
             stellar_agent_core::timefmt::now_unix_ms().unwrap(),
             std::time::Instant::now(),
         )
@@ -10980,7 +10980,7 @@ pub(crate) mod tests {
                 let enablement_reads = Arc::clone(&freshness_reads);
                 let owner_ref = KeyringEntryRef::default_owner_key("operator");
                 let enablement_ref =
-                    stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+                    stellar_agent_core::profile::schema::protections_enablement_entry_ref(
                         &profile.policy_window_state_key_id,
                     );
                 let clock_after_seed = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -11124,7 +11124,7 @@ pub(crate) mod tests {
                     .unwrap(),
                 );
                 put(
-                    &mainnet_enablement_entry_ref(&profile.policy_window_state_key_id),
+                    &protections_enablement_entry_ref(&profile.policy_window_state_key_id),
                     "installation-nonce",
                 );
                 let server = stellar_agent_mcp_transport_build(profile);
@@ -11366,7 +11366,7 @@ pub(crate) mod tests {
             let f = Fixture::new(|raw| raw);
             let guard = f
                 .server
-                .mainnet_write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay)
+                .mainnet_write_admission(stellar_agent_network::checked::CheckedConsumer::McpPay)
                 .unwrap();
             assert_eq!(guard.context().profile_name(), "operator");
             assert_eq!(guard.context().authority(), "https://rpc.example.invalid");
@@ -11374,15 +11374,15 @@ pub(crate) mod tests {
             assert!(
                 f.server
                     .mainnet_write_admission(
-                        stellar_agent_network::mainnet::MainnetConsumer::X402Authenticated
+                        stellar_agent_network::checked::CheckedConsumer::X402Authenticated
                     )
                     .is_ok()
             );
             for consumer in [
-                stellar_agent_network::mainnet::MainnetConsumer::CliPay,
-                stellar_agent_network::mainnet::MainnetConsumer::CliClaim,
-                stellar_agent_network::mainnet::MainnetConsumer::CliCreateAccount,
-                stellar_agent_network::mainnet::MainnetConsumer::CliTrustline,
+                stellar_agent_network::checked::CheckedConsumer::CliPay,
+                stellar_agent_network::checked::CheckedConsumer::CliClaim,
+                stellar_agent_network::checked::CheckedConsumer::CliCreateAccount,
+                stellar_agent_network::checked::CheckedConsumer::CliTrustline,
             ] {
                 assert!(
                     f.server.mainnet_write_admission(consumer).is_err(),
@@ -11415,7 +11415,7 @@ pub(crate) mod tests {
                 .unwrap();
             let guard = f
                 .server
-                .mainnet_write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay)
+                .mainnet_write_admission(stellar_agent_network::checked::CheckedConsumer::McpPay)
                 .unwrap();
             assert!(f.server.verify_mainnet_freshness(&guard).is_ok());
             assert!(f.freshness_reads.load(Ordering::SeqCst) > 0);
@@ -11488,7 +11488,7 @@ pub(crate) mod tests {
                     let guard = f
                         .server
                         .mainnet_write_admission(
-                            stellar_agent_network::mainnet::MainnetConsumer::McpPay,
+                            stellar_agent_network::checked::CheckedConsumer::McpPay,
                         )
                         .unwrap();
                     assert!(f.server.verify_mainnet_freshness(&guard).is_ok());
@@ -11497,7 +11497,7 @@ pub(crate) mod tests {
                             Fixture::write_policy(&f.raw.replace("sequence = 7", "sequence = 8"))
                         }
                         "nonce" => put(
-                            &mainnet_enablement_entry_ref(
+                            &protections_enablement_entry_ref(
                                 &f.server.profile.policy_window_state_key_id,
                             ),
                             "rotated-installation",
@@ -11591,7 +11591,7 @@ pub(crate) mod tests {
         #[serial_test::serial(keyring)]
         #[serial_test::serial]
         fn mainnet_admission_identifies_each_missing_startup_authority() {
-            use stellar_agent_network::mainnet::MainnetConsumer;
+            use stellar_agent_network::checked::CheckedConsumer;
             let f = Fixture::new(|raw| raw);
             for (missing, expected) in [
                 ("engine", "V1 policy engine"),
@@ -11615,7 +11615,7 @@ pub(crate) mod tests {
                     )),
                     _ => unreachable!(),
                 }
-                let refusal = match server.mainnet_write_admission(MainnetConsumer::McpPay) {
+                let refusal = match server.mainnet_write_admission(CheckedConsumer::McpPay) {
                     Ok(_) => panic!("admitted missing {missing}"),
                     Err(refusal) => refusal,
                 };
@@ -11644,7 +11644,7 @@ pub(crate) mod tests {
         #[serial_test::serial(keyring)]
         #[serial_test::serial]
         fn mainnet_oracle_required_admission_refuses_each_write_consumer() {
-            use stellar_agent_network::mainnet::MainnetConsumer;
+            use stellar_agent_network::checked::CheckedConsumer;
             let mut f = Fixture::new(|raw| raw);
             let mut stored = (*f.server.profile).clone();
             stored.oracle_provider_url = None;
@@ -11669,17 +11669,17 @@ pub(crate) mod tests {
                     &stored,
                     &stellar_agent_core::profile::name::ResolvedProfileName::from_flag("operator"),
                     &profiles,
-                    stellar_agent_network::MainnetEndpointFlags::default(),
+                    stellar_agent_network::CheckedEndpointFlags::default(),
                 )
                 .unwrap(),
             )));
             for consumer in [
-                MainnetConsumer::McpPay,
-                MainnetConsumer::McpClaim,
-                MainnetConsumer::McpCreateAccount,
-                MainnetConsumer::McpTrustline,
-                MainnetConsumer::X402Create,
-                MainnetConsumer::X402Authenticated,
+                CheckedConsumer::McpPay,
+                CheckedConsumer::McpClaim,
+                CheckedConsumer::McpCreateAccount,
+                CheckedConsumer::McpTrustline,
+                CheckedConsumer::X402Create,
+                CheckedConsumer::X402Authenticated,
             ] {
                 let refusal = match f.server.mainnet_write_admission(consumer) {
                     Ok(_) => panic!("admitted {consumer:?} without an oracle"),
@@ -11689,7 +11689,7 @@ pub(crate) mod tests {
                 assert_eq!(code, "profile.mainnet_oracle_required", "{consumer:?}");
                 assert_eq!(
                     message,
-                    stellar_agent_core::error::MainnetOracleGap::UrlMissing.text(),
+                    stellar_agent_core::error::ProtectedOracleGap::UrlMissing.text(),
                     "{consumer:?}"
                 );
             }
@@ -11703,10 +11703,10 @@ pub(crate) mod tests {
             let f = Fixture::new(|raw| raw);
             let guard = f
                 .server
-                .mainnet_write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay)
+                .mainnet_write_admission(stellar_agent_network::checked::CheckedConsumer::McpPay)
                 .unwrap();
             put(
-                &mainnet_enablement_entry_ref(&f.server.profile.policy_window_state_key_id),
+                &protections_enablement_entry_ref(&f.server.profile.policy_window_state_key_id),
                 "rotated-installation",
             );
             let before = stellar_agent_network::client::constructions_on_this_thread();
@@ -11728,7 +11728,7 @@ pub(crate) mod tests {
             let f = Fixture::new(|raw| raw);
             let guard = f
                 .server
-                .mainnet_write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay)
+                .mainnet_write_admission(stellar_agent_network::checked::CheckedConsumer::McpPay)
                 .unwrap();
             let entry = &f.server.profile.policy_window_state_key_id;
             let pin_ref =
@@ -11752,7 +11752,7 @@ pub(crate) mod tests {
             let f = Fixture::new(|raw| raw);
             let guard = f
                 .server
-                .mainnet_write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay)
+                .mainnet_write_admission(stellar_agent_network::checked::CheckedConsumer::McpPay)
                 .unwrap();
             let lock = stellar_agent_core::policy::state_lock::window_lock_path(
                 f.server.window_store.path(),
@@ -11871,11 +11871,11 @@ pub(crate) mod tests {
                 for (name, scope) in [
                     (
                         x402[0],
-                        stellar_agent_core::mainnet::decision::EvaluationScope::Classic,
+                        stellar_agent_core::protected::decision::EvaluationScope::Classic,
                     ),
                     (
                         x402[1],
-                        stellar_agent_core::mainnet::decision::EvaluationScope::X402Authenticated {
+                        stellar_agent_core::protected::decision::EvaluationScope::X402Authenticated {
                             home_domain: "anchor.example.com".to_owned(),
                             tool: x402[1].to_owned(),
                         },
@@ -12069,7 +12069,7 @@ pub(crate) mod tests {
                 assert_eq!(decision.policy_sequence(), policy.sequence());
                 assert_eq!(
                     decision.scope(),
-                    &stellar_agent_core::mainnet::decision::AuthorityScope::Classic
+                    &stellar_agent_core::protected::decision::AuthorityScope::Classic
                 );
                 assert_eq!(approval.now_ms, Some(initial_now));
                 assert_eq!(decision.evaluated_at_ms(), initial_now);
@@ -12347,16 +12347,16 @@ pub(crate) mod tests {
         /// The variant name of a wrapper result, with the gate's code.
         fn authority_case(
             result: &Result<
-                stellar_agent_network::mainnet::authority::MainnetAuthority<'_>,
-                stellar_agent_network::mainnet::authority::AuthorityRefusal<
+                stellar_agent_network::checked::authority::ProtectedAuthority<'_>,
+                stellar_agent_network::checked::authority::AuthorityRefusal<
                     rmcp::model::CallToolResult,
                 >,
             >,
         ) -> String {
-            use stellar_agent_network::mainnet::authority::{AuthorityRefusal, MainnetAuthority};
+            use stellar_agent_network::checked::authority::{AuthorityRefusal, ProtectedAuthority};
             match result {
-                Ok(MainnetAuthority::Policy(_)) => "Policy".to_owned(),
-                Ok(MainnetAuthority::Approval(_)) => "Approval".to_owned(),
+                Ok(ProtectedAuthority::Policy(_)) => "Policy".to_owned(),
+                Ok(ProtectedAuthority::Approval(_)) => "Approval".to_owned(),
                 Err(AuthorityRefusal::ApprovalRequired { .. }) => "ApprovalRequired".to_owned(),
                 Err(AuthorityRefusal::Gate(result)) => {
                     format!("Gate {}", error_envelope_parts(result).1)
@@ -12468,7 +12468,7 @@ pub(crate) mod tests {
                 }
                 // An outcome without a mainnet decision, and a decision whose
                 // governing end overflows.
-                let overflow = stellar_agent_core::mainnet::decision::MainnetDecision::for_test(
+                let overflow = stellar_agent_core::protected::decision::ProtectedDecision::for_test(
                     Decision::Allow,
                     None,
                     [4; 32],
@@ -12478,7 +12478,7 @@ pub(crate) mod tests {
                     "stellar:mainnet",
                     u64::MAX,
                     600_000,
-                    stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+                    stellar_agent_core::protected::decision::AuthorityScope::Classic,
                 );
                 for (label, decision) in [("missing decision", None), ("overflow", Some(overflow))]
                 {
@@ -12804,7 +12804,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 decision.scope(),
-                &stellar_agent_core::mainnet::decision::AuthorityScope::Classic
+                &stellar_agent_core::protected::decision::AuthorityScope::Classic
             );
             assert_eq!(decision.governing_ttl_ms(), outcome.governing_ttl_ms());
         }
@@ -15261,7 +15261,7 @@ pub(crate) mod tests {
             /// caps at its authority's end.
             pub(crate) async fn pay_envelope_record(mut self) -> Self {
                 let deadline = stellar_agent_network::clock::now_ms().unwrap() / 1000
-                    + stellar_agent_network::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS;
+                    + stellar_agent_network::checked::resolve::PROTECTED_CLASSIC_DEADLINE_SECONDS;
                 let xdr = self.crafted_xdr(|tx| {
                     if let stellar_xdr::Preconditions::Time(bounds) = &mut tx.cond {
                         bounds.max_time = stellar_xdr::TimePoint(deadline);
@@ -15759,7 +15759,7 @@ pub(crate) mod tests {
                 )
                 .await
                 .unwrap(),
-                stellar_agent_network::mainnet::authority::MainnetAuthority::Policy(_)
+                stellar_agent_network::checked::authority::ProtectedAuthority::Policy(_)
             ));
             assert_eq!(
                 lookups.load(Ordering::SeqCst),
@@ -16271,7 +16271,7 @@ pub(crate) mod tests {
         #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_time_bounds_commit_after_the_deadline_signs_nothing() {
-            use stellar_agent_network::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS;
+            use stellar_agent_network::checked::resolve::PROTECTED_CLASSIC_DEADLINE_SECONDS;
             let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
             let clock = FrozenInstant::at(now);
             // An envelope record's operation ends at the envelope deadline,
@@ -16279,7 +16279,7 @@ pub(crate) mod tests {
             // commit refuses at the approval gate. A commit under policy
             // authority reaches the deadline check itself.
             let run = ClassicRun::new(Tool::Pay).await.pay_envelope_record().await;
-            clock.set(now + (MAINNET_CLASSIC_DEADLINE_SECONDS + 1) * 1000);
+            clock.set(now + (PROTECTED_CLASSIC_DEADLINE_SECONDS + 1) * 1000);
             let result = run.commit().await;
             assert_refused_before_mint(&run, &result, "policy.approval_required");
             for tool in Tool::ALL {
@@ -16287,9 +16287,9 @@ pub(crate) mod tests {
                 let run = ClassicRun::allowed(tool).await.envelope_route();
                 assert_eq!(
                     presented_classic_deadline(run.args["envelope_xdr"].as_str().unwrap()).unwrap(),
-                    now / 1000 + MAINNET_CLASSIC_DEADLINE_SECONDS
+                    now / 1000 + PROTECTED_CLASSIC_DEADLINE_SECONDS
                 );
-                clock.set(now + (MAINNET_CLASSIC_DEADLINE_SECONDS + 1) * 1000);
+                clock.set(now + (PROTECTED_CLASSIC_DEADLINE_SECONDS + 1) * 1000);
                 let result = run.commit().await;
                 assert_eq!(result["ok"], false, "{tool:?}: {result}");
                 assert_eq!(
@@ -17604,7 +17604,7 @@ pub(crate) mod tests {
                     let run = ClassicRun::new(tool).await;
                     if change == "enablement" {
                         put(
-                            &mainnet_enablement_entry_ref(
+                            &protections_enablement_entry_ref(
                                 &run.f.server.profile.policy_window_state_key_id,
                             ),
                             "rotated-installation",
@@ -20503,7 +20503,7 @@ pub(crate) mod tests {
             );
             let guard = f
                 .server
-                .mainnet_write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay)
+                .mainnet_write_admission(stellar_agent_network::checked::CheckedConsumer::McpPay)
                 .unwrap();
             assert!(f.server.verify_mainnet_freshness(&guard).is_ok());
         }
@@ -21263,7 +21263,7 @@ pub(crate) mod tests {
         async fn x402_policy_payment_checks_startup_freshness_before_preparation() {
             let run = X402Run::allowed().await;
             put(
-                &mainnet_enablement_entry_ref(&run.f.server.profile.policy_window_state_key_id),
+                &protections_enablement_entry_ref(&run.f.server.profile.policy_window_state_key_id),
                 "rotated-installation",
             );
             let result = run.pay_with(x402_args(&run.f, None)).await;
@@ -21278,7 +21278,7 @@ pub(crate) mod tests {
             use crate::tools::x402_authenticated_mainnet_tests::{HOME, Run as AuthenticatedRun};
             let run = AuthenticatedRun::allowed().await;
             put(
-                &mainnet_enablement_entry_ref(&run.f.server.profile.policy_window_state_key_id),
+                &protections_enablement_entry_ref(&run.f.server.profile.policy_window_state_key_id),
                 "rotated-installation",
             );
             let result = run.call(run.args(HOME, None)).await;
@@ -21310,7 +21310,7 @@ pub(crate) mod tests {
                 let run = X402Run::new().await;
                 if change == "enablement" {
                     put(
-                        &mainnet_enablement_entry_ref(
+                        &protections_enablement_entry_ref(
                             &run.f.server.profile.policy_window_state_key_id,
                         ),
                         "rotated-installation",
@@ -21570,7 +21570,7 @@ pub(crate) mod tests {
         /// invocation, and the tool's gate verifies it.
         struct X402Approval<'a> {
             guard: crate::server::MainnetWriteGuard<'a>,
-            decision: MainnetDecision,
+            decision: ProtectedDecision,
             approval: stellar_agent_core::approval::witness::ApprovalWitness,
             signer: stellar_agent_network::keyring::EnrolledSigner,
             handle: stellar_agent_network::keyring::KeyringSignHandle,
@@ -21632,7 +21632,7 @@ pub(crate) mod tests {
                             10,
                         )),
                         None,
-                        stellar_agent_core::mainnet::decision::EvaluationScope::Classic,
+                        stellar_agent_core::protected::decision::EvaluationScope::Classic,
                     )
                     .await
                     .unwrap();
@@ -21654,7 +21654,7 @@ pub(crate) mod tests {
                 let guard = f
                     .server
                     .mainnet_write_admission(
-                        stellar_agent_network::mainnet::MainnetConsumer::X402Create,
+                        stellar_agent_network::checked::CheckedConsumer::X402Create,
                     )
                     .unwrap();
                 let signer = f.server.mainnet_enrolled_signer(&guard).unwrap();
@@ -21679,8 +21679,8 @@ pub(crate) mod tests {
             }
 
             /// A one-use audit readiness lease of the guard's profile.
-            fn audit(&self) -> stellar_agent_network::mainnet::audit_readiness::AuditReadiness {
-                stellar_agent_network::mainnet::audit_readiness::audit_readiness(
+            fn audit(&self) -> stellar_agent_network::checked::audit_readiness::AuditReadiness {
+                stellar_agent_network::checked::audit_readiness::audit_readiness(
                     self.guard.context().profile(),
                     "operator",
                 )
@@ -21694,14 +21694,14 @@ pub(crate) mod tests {
                 &self,
                 nonce: i64,
                 signature_expiration_ledger: u32,
-            ) -> stellar_agent_network::mainnet::authorization::MainnetSorobanIntentAuthorization
+            ) -> stellar_agent_network::checked::authorization::MainnetSorobanIntentAuthorization
             {
-                use stellar_agent_network::mainnet::resolve::{
+                use stellar_agent_network::checked::resolve::{
                     SorobanIntent, SorobanIntentRequest, resolve_soroban_intent,
                 };
                 let client = self.guard.context().primary_client().unwrap();
                 let intent = SorobanIntent {
-                    consumer: stellar_agent_network::mainnet::MainnetConsumer::X402Create,
+                    consumer: stellar_agent_network::checked::CheckedConsumer::X402Create,
                     root_invocation: &self.root,
                     network_id: self.network_id,
                 };
@@ -21717,7 +21717,7 @@ pub(crate) mod tests {
                     policy: self.guard.policy,
                     enablement: self.guard.enablement,
                     authority:
-                        &stellar_agent_network::mainnet::authority::MainnetAuthority::from_decision(
+                        &stellar_agent_network::checked::authority::ProtectedAuthority::from_decision(
                             &self.decision,
                             Some(&self.approval),
                         )
@@ -21887,7 +21887,7 @@ pub(crate) mod tests {
                 &expected_signer,
                 stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
                 None,
-                stellar_agent_network::mainnet::MainnetConsumer::X402Create,
+                stellar_agent_network::checked::CheckedConsumer::X402Create,
                 authorization,
             )
             .await
@@ -22057,8 +22057,8 @@ pub(crate) mod tests {
         #[serial_test::serial(keyring)]
         #[serial_test::serial]
         async fn mainnet_x402_transmit_gate_keeps_the_claimed_intent() {
-            use stellar_agent_network::mainnet::MainnetConsumer;
-            use stellar_agent_x402::exact::{X402MainnetProofs, create_payment_authorized};
+            use stellar_agent_network::checked::CheckedConsumer;
+            use stellar_agent_x402::exact::{X402CheckedProofs, create_payment_authorized};
             let rpc = wiremock::MockServer::start().await;
             let f = routed_fixture(|raw| x402_approval_policy(&raw), &rpc);
             let control = mount_rpc(&f, &rpc).await;
@@ -22069,12 +22069,12 @@ pub(crate) mod tests {
                 stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent"));
             let result = create_payment_authorized(
                 &requirements,
-                MainnetConsumer::X402Create,
-                X402MainnetProofs::new(
+                CheckedConsumer::X402Create,
+                X402CheckedProofs::new(
                     approved.guard.context(),
                     approved.guard.policy,
                     approved.guard.enablement,
-                    &stellar_agent_network::mainnet::authority::MainnetAuthority::from_decision(
+                    &stellar_agent_network::checked::authority::ProtectedAuthority::from_decision(
                         &approved.decision,
                         Some(&approved.approval),
                     )
@@ -22446,9 +22446,9 @@ pub(crate) mod tests {
             use stellar_agent_core::policy::v1::criteria::state_store::{
                 StateKey, WindowEntry, WindowLimit,
             };
-            use stellar_agent_network::mainnet::MainnetConsumer;
-            use stellar_agent_network::mainnet::authority::MainnetAuthority;
-            use stellar_agent_network::mainnet::resolve::{TxSignRequest, resolve_tx_sign};
+            use stellar_agent_network::checked::CheckedConsumer;
+            use stellar_agent_network::checked::authority::ProtectedAuthority;
+            use stellar_agent_network::checked::resolve::{TxSignRequest, resolve_tx_sign};
             use stellar_agent_network::policy_state::{OwnerResetSignature, ResetConsent};
 
             let rpc = wiremock::MockServer::start().await;
@@ -22532,21 +22532,22 @@ pub(crate) mod tests {
             assert_eq!(durable.query_window(&key, now).unwrap(), (0, 0));
 
             let guard = server
-                .mainnet_write_admission(MainnetConsumer::McpPay)
+                .mainnet_write_admission(CheckedConsumer::McpPay)
                 .unwrap();
             let signer = server.mainnet_enrolled_signer(&guard).unwrap();
             let client = guard.context().primary_client().unwrap();
-            let audit = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
+            let audit = stellar_agent_network::checked::audit_readiness::audit_readiness(
                 guard.context().profile(),
                 "operator",
             )
             .unwrap();
             let witness = bound_payment_witness(&f, &client, f.envelope.envelope_xdr()).await;
             let authority =
-                MainnetAuthority::from_decision(outcome.mainnet_decision().unwrap(), None).unwrap();
+                ProtectedAuthority::from_decision(outcome.mainnet_decision().unwrap(), None)
+                    .unwrap();
             let resolved = resolve_tx_sign(TxSignRequest {
                 context: guard.context(),
-                consumer: MainnetConsumer::McpPay,
+                consumer: CheckedConsumer::McpPay,
                 unsigned_envelope_xdr: f.envelope.envelope_xdr(),
                 client: &client,
                 probe_deadline: std::time::Duration::from_secs(5),
@@ -22574,9 +22575,9 @@ pub(crate) mod tests {
         #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_gate_preserves_overlong_approval_for_resolver_refusal() {
-            use stellar_agent_network::mainnet::resolve::{TxSignRequest, resolve_tx_sign};
-            use stellar_agent_network::mainnet::{
-                MainnetAuthorizationError, MainnetConsumer, MainnetPrecondition,
+            use stellar_agent_network::checked::resolve::{TxSignRequest, resolve_tx_sign};
+            use stellar_agent_network::checked::{
+                CheckedAuthorizationError, CheckedConsumer, CheckedPrecondition,
             };
             // A consented durable record keeps the approval's signed lifetime
             // of one hour, longer than the 600-second rule. The run opts out
@@ -22611,12 +22612,12 @@ pub(crate) mod tests {
             .unwrap();
             let guard = f
                 .server
-                .mainnet_write_admission(MainnetConsumer::McpPay)
+                .mainnet_write_admission(CheckedConsumer::McpPay)
                 .unwrap();
             let signer = f.server.mainnet_enrolled_signer(&guard).unwrap();
             let client = guard.context().primary_client().unwrap();
             let store = f.server.window_store.clone();
-            let audit = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
+            let audit = stellar_agent_network::checked::audit_readiness::audit_readiness(
                 guard.context().profile(),
                 "operator",
             )
@@ -22624,7 +22625,7 @@ pub(crate) mod tests {
             let witness = bound_payment_witness(f, &client, xdr).await;
             let failure = resolve_tx_sign(TxSignRequest {
                 context: guard.context(),
-                consumer: MainnetConsumer::McpPay,
+                consumer: CheckedConsumer::McpPay,
                 unsigned_envelope_xdr: xdr,
                 client: &client,
                 probe_deadline: std::time::Duration::from_secs(5),
@@ -22633,7 +22634,7 @@ pub(crate) mod tests {
                 policy: guard.policy,
                 enablement: guard.enablement,
                 authority:
-                    &stellar_agent_network::mainnet::authority::MainnetAuthority::from_decision(
+                    &stellar_agent_network::checked::authority::ProtectedAuthority::from_decision(
                         outcome.mainnet_decision().unwrap(),
                         Some(&approval),
                     )
@@ -22654,7 +22655,7 @@ pub(crate) mod tests {
             assert!(
                 matches!(
                     failure,
-                    MainnetAuthorizationError::Refused(MainnetPrecondition::ApprovalTtlExceedsRule)
+                    CheckedAuthorizationError::Refused(CheckedPrecondition::ApprovalTtlExceedsRule)
                 ),
                 "{failure}"
             );
@@ -23160,7 +23161,7 @@ pub(super) mod restricted_nonce_tests {
     #![allow(clippy::unwrap_used, clippy::panic, reason = "test fixtures")]
 
     use super::*;
-    use stellar_agent_network::mainnet::restriction::ToolsetRestriction;
+    use stellar_agent_network::checked::restriction::ToolsetRestriction;
 
     thread_local! {
         static REPLAY_WAIT: std::cell::RefCell<Option<Arc<tokio::sync::Notify>>> = const { std::cell::RefCell::new(None) };

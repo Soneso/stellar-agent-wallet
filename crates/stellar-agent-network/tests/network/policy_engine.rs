@@ -17,7 +17,9 @@ use stellar_agent_core::{
     profile::{
         loader,
         name::ProfileNameSource,
-        schema::{Profile, default_policy_dir, default_profile_dir, mainnet_enablement_entry_ref},
+        schema::{
+            Profile, default_policy_dir, default_profile_dir, protections_enablement_entry_ref,
+        },
     },
 };
 use stellar_agent_network::policy_engine::{ProfileSelection, build_policy_engine};
@@ -450,7 +452,7 @@ fn enabled_mainnet_verifies_and_bad_binding_refuses() {
         OwnerKeySource::Keyring,
     )
     .unwrap();
-    let coordinate = mainnet_enablement_entry_ref(&profile.policy_window_state_key_id);
+    let coordinate = protections_enablement_entry_ref(&profile.policy_window_state_key_id);
     let entry = keyring_core::Entry::new(&coordinate.service, &coordinate.account).unwrap();
     entry.set_password(nonce).unwrap();
     let built = build_policy_engine(
@@ -534,7 +536,7 @@ fn protected_selection_verifies_enablement_in_both_builds() {
                 )
             };
             assert!(build(None).unwrap().enablement.is_none());
-            let coordinate = mainnet_enablement_entry_ref(&profile.policy_window_state_key_id);
+            let coordinate = protections_enablement_entry_ref(&profile.policy_window_state_key_id);
             let entry = keyring_core::Entry::new(&coordinate.service, &coordinate.account).unwrap();
             entry.set_password("installation-nonce").unwrap();
             let built = build(Some(flag_selection(&directory))).unwrap();
@@ -616,7 +618,7 @@ fn a_stored_nonce_without_a_pin_refuses_and_writes_no_pin() {
     let nonce = "installation-nonce";
     let nonce_hash = stellar_agent_core::hex::encode(&sha2::Sha256::digest(nonce.as_bytes()));
     let pk = write_policy(&FULL.replace(&"0".repeat(64), &nonce_hash));
-    let coordinate = mainnet_enablement_entry_ref(&profile.policy_window_state_key_id);
+    let coordinate = protections_enablement_entry_ref(&profile.policy_window_state_key_id);
     keyring_core::Entry::new(&coordinate.service, &coordinate.account)
         .unwrap()
         .set_password(nonce)

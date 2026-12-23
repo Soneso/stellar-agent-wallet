@@ -70,6 +70,7 @@ landed = [
   "mpp-commit-authority",
   "mpp-composition",
   "mpp-prepare-policy",
+  "neutral-names",
   "operation-provenance-storage",
   "oracle-outcome-verification",
   "passkey-chain-verification",
@@ -259,13 +260,14 @@ change = [
   {key = "capped-read-shared", depends = [], change = "Expose the core bounded reader for the installation adapter."},
   {key = "private-io-leaves-shared", depends = [], change = "Reuse the outbox private file open and directory sync in publication transactions."},
   {key = "remote-origin-context", depends = [], change = "Share the core client-data origin check and refuse cross-origin ceremonies and top origins remotely."},
+  {key = "neutral-names", depends = ["adapter-removal-donor-closure"], change = "Rename the Rust names, files and folders that say mainnet where every protected chain reaches the code."},
 ]
 
 # Suites that read Rust source through include_str! or path literals, with their allowlists.
 scanner = [
   {suite = "crates/stellar-agent-cli/tests/acceptance/browser.rs", reads = ["crates/stellar-agent-approval-remote/tests/signed_origin_listener.rs", "crates/stellar-agent-approval-ui/src/operator_enroll/confirmation.rs", "crates/stellar-agent-approval-ui/src/operator_enroll/registration.rs", "crates/stellar-agent-approval-ui/src/operator_enroll/router_tests.rs", "crates/stellar-agent-approval-ui/src/presence/tests.rs", "crates/stellar-agent-cli/src/commands/approve/consent_record.rs", "crates/stellar-agent-cli/src/commands/approve/run.rs", "crates/stellar-agent-cli/src/common/consent.rs", "crates/stellar-agent-core/src/approval/attest.rs", "crates/stellar-agent-core/src/approval/presence_tests.rs", "crates/stellar-agent-core/src/audit_log/outbox.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-cli/tests/acceptance/consent.rs", reads = ["../../../stellar-agent-core/src/error.rs", "../../../stellar-agent-core/src/policy/mod.rs", "../../src/common/profile_access.rs"], allowlists = {}},
-  {suite = "crates/stellar-agent-network/tests/network/headless_keyring_dispatch.rs", reads = ["../../src/mainnet/audit_readiness.rs", "../../../stellar-agent-cli/src/commands/profile/enable_mainnet.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-network/tests/network/headless_keyring_dispatch.rs", reads = ["../../src/checked/audit_readiness.rs", "../../../stellar-agent-cli/src/commands/profile/enable_mainnet.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-anchor/src/sep24.rs", reads = ["sep24.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-anchor/src/sep6.rs", reads = ["sep6.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-anchor/tests/anchor_adversarial.rs", reads = ["../src/sep6.rs"], allowlists = {}},
@@ -578,7 +580,7 @@ deletes = "generic-authorization-representation"
 kind = "remove"
 spans = ["crates/stellar-agent-network/src/mainnet/authorization.rs:733-818", "crates/stellar-agent-network/src/mainnet/authorization.rs:835-859", "crates/stellar-agent-network/src/mainnet/authorization.rs:1071-1104"]
 symbols = ["Never", "TxSignInner", "SorobanIntentInner", "SubmitInner", "FeeBumpInner", "MessageSignInner", "MainnetTxSignAuthorization", "MainnetSorobanIntentAuthorization", "MainnetSignedSorobanIntent", "MainnetSubmitAuthorization", "MainnetFeeBumpAuthorization", "MainnetMessageSignAuthorization", "debug_impl"]
-scope = ["crates/stellar-agent-network/src/mainnet/authorization.rs"]
+scope = ["crates/stellar-agent-network/src/checked/authorization.rs"]
 single = "Authorization"
 absent = ["struct MainnetTxSignAuthorization", "struct MainnetSorobanIntentAuthorization", "struct MainnetSignedSorobanIntent", "struct MainnetSubmitAuthorization", "struct MainnetFeeBumpAuthorization", "struct MainnetMessageSignAuthorization", "enum Never", "macro_rules ! debug_impl"]
 reason = "One representation owns the typed Header and associated use payload. Shared observations and Debug replace the gated wrapper implementations. Header assembly retains its existing checked-context boundary."
@@ -591,7 +593,7 @@ deletes = "refusal-classification-core"
 kind = "retain"
 spans = ["crates/stellar-agent-network/src/mainnet/refusal.rs:17-581", "crates/stellar-agent-network/src/operation_entry.rs:1985-2004", "crates/stellar-agent-network/src/submission_record.rs:1332-1346"]
 symbols = ["from_store", "operation_refusal", "reservation_refusal"]
-scope = ["crates/stellar-agent-network/src/mainnet/refusal.rs", "crates/stellar-agent-network/src/operation_entry.rs", "crates/stellar-agent-network/src/submission_record.rs"]
+scope = ["crates/stellar-agent-network/src/checked/refusal.rs", "crates/stellar-agent-network/src/operation_entry.rs", "crates/stellar-agent-network/src/submission_record.rs"]
 retain = ["fn operation_refusal", "fn reservation_refusal"]
 delegates_to = "from_store"
 reason = "Unique precondition and error vocabulary and contextual wire codes."
@@ -644,7 +646,7 @@ scope = ["crates/stellar-agent-core/src/approval/attest.rs"]
 single = "persist_consent"
 retain = ["fn persist_standard_consent", "fn attest_mainnet_presence"]
 delegates_to = "persist_consent"
-sequences = [["compute_attestation_v4", "emit_attested_audit"], ["compute_attestation_v5", "record_mainnet_attestation_at"], ["compute_attestation_v6", "record_mainnet_attestation_at"]]
+sequences = [["compute_attestation_v4", "emit_attested_audit"], ["compute_attestation_v5", "record_protected_attestation_at"], ["compute_attestation_v6", "record_protected_attestation_at"]]
 reason = "Validated standard and protected adapters reach one HMAC, row acceptance and persistence transaction. Protected verification binds the actual chain to the loader-checked policy requirements in both builds."
 
 [[donor]]
@@ -683,8 +685,8 @@ kind = "retain"
 spans = []
 symbols = []
 scope = ["crates/stellar-agent-core/src/approval/attest.rs"]
-retain = ["fn attest_mainnet_confirmation", "fn attest_mainnet_confirmation_admitted_with_row"]
-delegates_to = "attest_mainnet_confirmation_impl"
+retain = ["fn attest_protected_confirmation", "fn attest_protected_confirmation_admitted_with_row"]
+delegates_to = "attest_protected_confirmation_impl"
 reason = "Classic confirmation keeps its supported tool contract and held admission."
 
 [[donor]]
@@ -696,7 +698,7 @@ kind = "retain"
 spans = []
 symbols = []
 scope = ["crates/stellar-agent-core/src/approval/attest.rs"]
-retain = ["fn attest_and_persist_impl", "fn attest_mainnet_confirmation_impl"]
+retain = ["fn attest_and_persist_impl", "fn attest_protected_confirmation_impl"]
 delegates_to = "attest_mainnet_presence"
 reason = "Both protected entry paths preserve the selected receipt and policy verifier."
 
@@ -924,7 +926,7 @@ kind = "remove"
 spans = ["crates/stellar-agent-cli/src/commands/trustline.rs:1-1256", "crates/stellar-agent-mcp/src/tools/trustline.rs:1-1884"]
 symbols = []
 scope = ["crates/stellar-agent-cli/src/commands/trustline.rs", "crates/stellar-agent-mcp/src/tools/trustline.rs"]
-absent = ["run_mainnet_pipeline", "ClassicOpBuilder", "fetch_account", "fetch_account_with_sequence_catchup", "attach_signature", "submit_and_wait", "commit_envelope_and_verify_nonce", "verify_mainnet_trustline_clawback_opt_in", "verify_attested_trustline_clawback_opt_in"]
+absent = ["run_mainnet_pipeline", "ClassicOpBuilder", "fetch_account", "fetch_account_with_sequence_catchup", "attach_signature", "submit_and_wait", "commit_envelope_and_verify_nonce", "verify_protected_trustline_clawback_opt_in", "verify_attested_trustline_clawback_opt_in"]
 
 [[donor]]
 key = "claim-orchestration"
@@ -1561,7 +1563,7 @@ deletes = "policy-dispatch-snapshot"
 kind = "remove"
 spans = []
 symbols = []
-scope = ["crates/stellar-agent-mcp/src/tools/common.rs", "crates/stellar-agent-network/src/mainnet/resolve.rs", "crates/stellar-agent-network/src/policy_state/store.rs"]
+scope = ["crates/stellar-agent-mcp/src/tools/common.rs", "crates/stellar-agent-network/src/checked/resolve.rs", "crates/stellar-agent-network/src/policy_state/store.rs"]
 single = "load_into_at"
 absent = ["fn gate_frame", "fn capture_status_snapshot", "fn capture_and_evaluate", "struct RestrictedFrame"]
 retain = ["fn capture_gate_snapshot", "fn hydrate"]

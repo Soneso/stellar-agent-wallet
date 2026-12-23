@@ -12,8 +12,8 @@ use sha2::{Digest as _, Sha256};
 use stellar_agent_core::WalletError;
 use stellar_agent_core::approval::{
     AttestationBinding, AttestationScope, AttestedApprover, AttestedLifetime, load_attestation_key,
-    mainnet_attestation_version,
     presence::MainnetPresenceReceipt,
+    protected_attestation_version,
     subject::{SubjectKind, length_prefixed},
     verify_attestation,
     witness::{
@@ -42,7 +42,7 @@ use super::operations::{
 use super::store::{
     ChainScope, PersistedWindowStore, RETENTION_MS, WIRE_VERSION_OPERATIONS, WireFile, now_ms,
 };
-use crate::mainnet::{MainnetPrecondition, types::hex32};
+use crate::checked::{CheckedPrecondition, types::hex32};
 
 /// The longest execution window after consent, in milliseconds: the
 /// witness's own bound, so the record and the witness agree on it.
@@ -1331,7 +1331,7 @@ fn verify_payload(
         credential_id_b64url: payload.receipt.credential_id_b64url(),
     };
     let scope = AttestationScope::pending_for_subject(
-        mainnet_attestation_version(record.subject_kind),
+        protected_attestation_version(record.subject_kind),
         AttestedLifetime::new(
             inbox_kind(record.kind)?,
             record.created_at_ms,
@@ -1576,8 +1576,8 @@ pub(crate) fn require_consent_evidence_time(
 ) -> Result<(), WalletError> {
     let now = crate::clock::now_ms()?.max(floor_ms);
     if now < witness.consent_at_ms() || now >= witness.execution_expires_at_ms() {
-        return Err(crate::mainnet::MainnetAuthorizationError::Refused(
-            MainnetPrecondition::ApprovalExpired,
+        return Err(crate::checked::CheckedAuthorizationError::Refused(
+            CheckedPrecondition::ApprovalExpired,
         )
         .into());
     }
@@ -1960,7 +1960,7 @@ impl<'a> ApprovalStatus<'a> {
             return Ok(VerifiedConsentDelivery::Unenforced);
         }
         let missing = || WindowStoreError::AuthorizationRefused {
-            precondition: MainnetPrecondition::ApprovalConsentMissing,
+            precondition: CheckedPrecondition::ApprovalConsentMissing,
         };
         let wire = self
             .store
@@ -2182,10 +2182,10 @@ pub(super) fn continuation_cap(
 ) -> Result<Option<u64>, WindowStoreError> {
     let refuse = |precondition| WindowStoreError::AuthorizationRefused { precondition };
     let Some(record) = records(wire).iter().find(|r| r.nonce == nonce) else {
-        return Err(refuse(MainnetPrecondition::ApprovalNotFound));
+        return Err(refuse(CheckedPrecondition::ApprovalNotFound));
     };
     if record.state == ApprovalState::Revoked {
-        return Err(refuse(MainnetPrecondition::ApprovalRevoked));
+        return Err(refuse(CheckedPrecondition::ApprovalRevoked));
     }
     check_origin(wire, record, profile)?;
     Ok(cap_of(record))
@@ -2211,10 +2211,10 @@ pub(super) fn check_record(
 ) -> Result<Option<u64>, WindowStoreError> {
     let refuse = |precondition| WindowStoreError::AuthorizationRefused { precondition };
     let Some(record) = records(wire).iter().find(|r| r.nonce == nonce) else {
-        return Err(refuse(MainnetPrecondition::ApprovalNotFound));
+        return Err(refuse(CheckedPrecondition::ApprovalNotFound));
     };
     if record.state == ApprovalState::Revoked {
-        return Err(refuse(MainnetPrecondition::ApprovalRevoked));
+        return Err(refuse(CheckedPrecondition::ApprovalRevoked));
     }
     if record.state == ApprovalState::Consumed
         && !stellar_agent_core::approval::witness::approval_operation_matches(
@@ -2222,25 +2222,25 @@ pub(super) fn check_record(
             operation.as_ref().map(OperationId::as_bytes),
         )
     {
-        return Err(refuse(MainnetPrecondition::ApprovalNonceReused));
+        return Err(refuse(CheckedPrecondition::ApprovalNonceReused));
     }
     let Some(consent) = &record.consent else {
         return Err(refuse(if now < record.waiting_expires_at_ms {
-            MainnetPrecondition::ApprovalConsentMissing
+            CheckedPrecondition::ApprovalConsentMissing
         } else {
-            MainnetPrecondition::ApprovalExpired
+            CheckedPrecondition::ApprovalExpired
         }));
     };
     let cap = cap_of(record);
     if consent.payload.is_none() || now < consent.consent_at_ms || cap.is_some_and(|end| now >= end)
     {
-        return Err(refuse(MainnetPrecondition::ApprovalExpired));
+        return Err(refuse(CheckedPrecondition::ApprovalExpired));
     }
     if !stellar_agent_core::approval::witness::approval_operation_matches(
         record.operation_id.as_bytes(),
         operation.as_ref().map(OperationId::as_bytes),
     ) {
-        return Err(refuse(MainnetPrecondition::ApprovalNonceReused));
+        return Err(refuse(CheckedPrecondition::ApprovalNonceReused));
     }
     check_origin(wire, record, profile)?;
     Ok(cap)
@@ -2293,13 +2293,13 @@ pub(in crate::policy_state) mod tests {
         OperationState, OperationTool,
     };
     use super::*;
+    use crate::checked::{CheckedConsumer, digest::BindingFacts};
     use crate::clock::{TestClockGuard, set_now_ms_for_test};
-    use crate::mainnet::{MainnetConsumer, digest::BindingFacts};
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use serial_test::serial;
     use stellar_agent_core::approval::{
         ConsentAudit, ConsentAuthorization, Surface, attest_and_persist,
-        mainnet_fixtures::{ATTESTATION_KEY, MainnetConsentFixture},
+        protected_fixtures::{ATTESTATION_KEY, ProtectedConsentFixture},
         store::{PendingApproval, PendingApprovalStore},
         subject::approval_subject_classic,
         witness::{ApprovalExpectation, verify_approval, verify_intent_approval},
@@ -2329,7 +2329,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     pub(in crate::policy_state) struct Fx {
-        pub(in crate::policy_state) fixture: MainnetConsentFixture,
+        pub(in crate::policy_state) fixture: ProtectedConsentFixture,
         pub(in crate::policy_state) store: PersistedWindowStore,
         pub(in crate::policy_state) clock: TestClockGuard,
         pub(in crate::policy_state) rows: Rows,
@@ -2348,7 +2348,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     pub(in crate::policy_state) fn proof(
-        fixture: &MainnetConsentFixture,
+        fixture: &ProtectedConsentFixture,
         entry: &PendingApproval,
         name: &str,
     ) -> (ApprovalWitness, ConsentPayload) {
@@ -2438,7 +2438,7 @@ pub(in crate::policy_state) mod tests {
                 "generic-consent-{}",
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             );
-            let fixture = MainnetConsentFixture::on_chain(
+            let fixture = ProtectedConsentFixture::on_chain(
                 &name,
                 stellar_agent_core::profile::caip2::Caip2::Testnet,
             );
@@ -2494,7 +2494,7 @@ pub(in crate::policy_state) mod tests {
         /// An entry of lifetime `ttl` and an operation over `intent` opened
         /// with `rule_ttl_ms`.
         fn with_intent(ttl: u64, intent: IntentSlot, rule_ttl_ms: Option<u64>) -> Self {
-            let fixture = MainnetConsentFixture::new("approvals");
+            let fixture = ProtectedConsentFixture::new("approvals");
             let entry = fixture.payment(ttl);
             Self::with_entry(fixture, entry, ttl, intent, rule_ttl_ms)
         }
@@ -2504,7 +2504,7 @@ pub(in crate::policy_state) mod tests {
                 ContractId, Hash, Int128Parts, InvokeContractArgs, ScAddress, ScVal,
                 SorobanAuthorizedFunction, SorobanAuthorizedInvocation,
             };
-            let fixture = MainnetConsentFixture::new("approvals");
+            let fixture = ProtectedConsentFixture::new("approvals");
             let asset = ScAddress::Contract(ContractId(Hash([3; 32])));
             let payer = ScAddress::Contract(ContractId(Hash([4; 32])));
             let pay_to = ScAddress::Contract(ContractId(Hash([5; 32])));
@@ -2563,7 +2563,7 @@ pub(in crate::policy_state) mod tests {
         }
 
         pub(super) fn with_entry(
-            fixture: MainnetConsentFixture,
+            fixture: ProtectedConsentFixture,
             mut entry: PendingApproval,
             ttl: u64,
             intent: IntentSlot,
@@ -2688,7 +2688,7 @@ pub(in crate::policy_state) mod tests {
                 predecessor: None,
                 approval_operation: None,
                 chain: self.fixture.profile().chain_id,
-                consumer: MainnetConsumer::CliPay,
+                consumer: CheckedConsumer::CliPay,
                 binding: DomainBinding::Transaction {
                     unsigned_envelope_sha256: [1; 32],
                     tx_hash: [2; 32],
@@ -2939,7 +2939,7 @@ pub(in crate::policy_state) mod tests {
                 matches!(
                     &classified,
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::ApprovalConsentMissing
+                        precondition: CheckedPrecondition::ApprovalConsentMissing
                     })
                 ),
                 "binding {field}: {classified:?}"
@@ -3200,7 +3200,7 @@ pub(in crate::policy_state) mod tests {
             matches!(
                 fx.classify(),
                 Err(WindowStoreError::AuthorizationRefused {
-                    precondition: MainnetPrecondition::ApprovalConsentMissing
+                    precondition: CheckedPrecondition::ApprovalConsentMissing
                 })
             ),
             "enabled absence refuses"
@@ -3770,7 +3770,7 @@ pub(in crate::policy_state) mod tests {
     #[serial]
     fn durable_consent_selects_the_layout_by_subject_kind() {
         let ttl = 300_000;
-        let fixture = MainnetConsentFixture::new("approvals");
+        let fixture = ProtectedConsentFixture::new("approvals");
         let policy = fixture.current_policy();
         let (mut entry, intent) = fixture.intent_payment(ttl);
         entry.process_uid = "1000".to_owned();
@@ -4771,7 +4771,7 @@ pub(in crate::policy_state) mod tests {
                 fx.witness.consent_at_ms(),
             ),
             Err(WindowStoreError::AuthorizationRefused {
-                precondition: MainnetPrecondition::ApprovalNonceReused,
+                precondition: CheckedPrecondition::ApprovalNonceReused,
             })
         ));
         assert_eq!(
@@ -5213,7 +5213,7 @@ pub(in crate::policy_state) mod tests {
             matches!(
                 result,
                 Err(WindowStoreError::AuthorizationRefused {
-                    precondition: MainnetPrecondition::ApprovalNonceReused,
+                    precondition: CheckedPrecondition::ApprovalNonceReused,
                 })
             ),
             "{result:?}"
@@ -5244,7 +5244,7 @@ pub(in crate::policy_state) mod tests {
         let (fx, profile) = live_approval_with_changed_setting();
         let mut request = fx.mint_request();
         request.chain = profile.chain_id;
-        request.parent = Some(crate::mainnet::AuthorizationId::random());
+        request.parent = Some(crate::checked::AuthorizationId::random());
         let before = fx.bytes();
         let result = fx.store.mint_authorization(&profile, &request);
         assert!(
@@ -5323,15 +5323,15 @@ pub(in crate::policy_state) mod tests {
             .unwrap(),
         );
         for (case, expected) in [
-            ("revoked", MainnetPrecondition::ApprovalRevoked),
-            ("consumed", MainnetPrecondition::ApprovalNonceReused),
+            ("revoked", CheckedPrecondition::ApprovalRevoked),
+            ("consumed", CheckedPrecondition::ApprovalNonceReused),
             (
                 "missing consent",
-                MainnetPrecondition::ApprovalConsentMissing,
+                CheckedPrecondition::ApprovalConsentMissing,
             ),
-            ("expired waiting", MainnetPrecondition::ApprovalExpired),
-            ("released", MainnetPrecondition::ApprovalExpired),
-            ("continuation revoked", MainnetPrecondition::ApprovalRevoked),
+            ("expired waiting", CheckedPrecondition::ApprovalExpired),
+            ("released", CheckedPrecondition::ApprovalExpired),
+            ("continuation revoked", CheckedPrecondition::ApprovalRevoked),
         ]
         .into_iter()
         .filter(|(case, _)| *case == selected)
@@ -5369,7 +5369,7 @@ pub(in crate::policy_state) mod tests {
                 request.operation.as_mut().unwrap().operation_id = OperationId::random();
             }
             if case == "continuation revoked" {
-                request.parent = Some(crate::mainnet::AuthorizationId::random());
+                request.parent = Some(crate::checked::AuthorizationId::random());
             }
             let before = fx.bytes();
             let result = fx.store.mint_authorization(&profile, &request);

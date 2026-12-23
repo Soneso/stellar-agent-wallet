@@ -2,7 +2,7 @@
 pub(crate) mod budget {
     use std::sync::Arc;
 
-    use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
+    use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
     use stellar_agent_core::policy::Decision;
     use stellar_agent_core::policy::v1::PolicyEngineV1;
     use stellar_agent_core::policy::v1::criteria::PerTxCapCriterion;

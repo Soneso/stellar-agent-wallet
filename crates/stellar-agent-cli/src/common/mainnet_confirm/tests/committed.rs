@@ -517,7 +517,7 @@ mod intent {
         let policy = fixture.current_policy();
         let mut digest = policy.digest();
         digest[0] ^= 1;
-        let other = MainnetDecision::for_test(
+        let other = ProtectedDecision::for_test(
             Decision::RequireApproval(stellar_agent_core::policy::ApprovalRequest::new(
                 "fixture".to_owned(),
                 120,
@@ -530,7 +530,7 @@ mod intent {
             context.chain().caip2_str(),
             1_900_000_000_000,
             120_000,
-            stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+            stellar_agent_core::protected::decision::AuthorityScope::Classic,
         );
         let error = confirm_mainnet_write(
             &summary,

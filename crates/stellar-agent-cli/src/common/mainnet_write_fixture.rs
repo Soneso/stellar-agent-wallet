@@ -626,7 +626,7 @@ impl MainnetFixture {
             profile.submit_timeout_seconds = Some(seconds);
         }
         let signed = spec.signed_origin.then(|| {
-            use stellar_agent_core::approval::mainnet_fixtures::SIGNED_RP_ID;
+            use stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID;
             let files = tempfile::tempdir().unwrap();
             let leaf = stellar_agent_approval_remote::signed_origin_test_leaf(SIGNED_RP_ID);
             let cert = files.path().join("cert.pem");
@@ -862,7 +862,7 @@ impl MainnetFixture {
         doc["mainnet"]["approval_credentials"] = toml_edit::value(credentials);
         if let Some(pin) = signed_pin {
             doc["mainnet"]["approval_origin"] =
-                toml_edit::value(stellar_agent_core::approval::mainnet_fixtures::SIGNED_ORIGIN);
+                toml_edit::value(stellar_agent_core::approval::protected_fixtures::SIGNED_ORIGIN);
             doc["mainnet"]["approval_cert_spki_sha256"] =
                 toml_edit::value(stellar_agent_core::hex::encode(&pin));
         }
@@ -902,17 +902,17 @@ impl MainnetFixture {
 
     /// Answers every later presence ceremony with the fixture credential one
     /// second past the on-chain deadline of an envelope built at the prompt:
-    /// before it answers, the driver sets the mainnet clock to the prompt time
-    /// plus [`MAINNET_CLASSIC_DEADLINE_SECONDS`] and one second. The wall clock
+    /// before it answers, the driver sets the authorization clock to the prompt
+    /// time plus [`PROTECTED_CLASSIC_DEADLINE_SECONDS`] and one second. The wall clock
     /// stays, because the presence challenge expires on it before that.
     ///
-    /// [`MAINNET_CLASSIC_DEADLINE_SECONDS`]: stellar_agent_network::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS
+    /// [`PROTECTED_CLASSIC_DEADLINE_SECONDS`]: stellar_agent_network::checked::resolve::PROTECTED_CLASSIC_DEADLINE_SECONDS
     pub(crate) fn present_past_the_deadline(&mut self, clock: Arc<ClockHand>) {
-        use stellar_agent_network::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS;
+        use stellar_agent_network::checked::resolve::PROTECTED_CLASSIC_DEADLINE_SECONDS;
         let mut answer = driver::fixture_credential();
         self.present_with(move |ceremony| {
             let prompted_at = stellar_agent_network::clock::now_ms().unwrap();
-            clock.set_mainnet(prompted_at + (MAINNET_CLASSIC_DEADLINE_SECONDS + 1) * 1000);
+            clock.set_mainnet(prompted_at + (PROTECTED_CLASSIC_DEADLINE_SECONDS + 1) * 1000);
             answer(ceremony)
         });
     }

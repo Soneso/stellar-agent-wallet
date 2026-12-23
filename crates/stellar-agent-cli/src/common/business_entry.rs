@@ -153,7 +153,7 @@ mod tests {
                 },
             },
             policy_state::OperationTool,
-            policy_view::MainnetVerdict,
+            policy_view::ProtectedVerdict,
         };
         let (fixture, context, envelope) =
             crate::common::mainnet_confirm::tests::confirmation_fixture("canonical-staging");
@@ -201,7 +201,7 @@ mod tests {
                 kind,
                 candidate,
                 payload,
-                MainnetVerdict::Allow,
+                ProtectedVerdict::Allow,
             )
             .unwrap()
         };

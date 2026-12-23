@@ -54,8 +54,9 @@
 use super::asset_equivalence::{assets_equivalent, total_budget_identity};
 use super::criteria::counterparty_allowlist::destination_form;
 use super::criteria::per_period_cap::Window;
-use super::mainnet_minimum::{
-    MAINNET_CLAIM_TOOLS, MAINNET_READ_ONLY_TOOLS, MAINNET_TRUSTLINE_TOOLS, MAINNET_VALUE_OUT_TOOLS,
+use super::protected_minimum::{
+    PROTECTED_CLAIM_TOOLS, PROTECTED_READ_ONLY_TOOLS, PROTECTED_TRUSTLINE_TOOLS,
+    PROTECTED_VALUE_OUT_TOOLS,
 };
 use super::value::asset_normalise;
 use crate::amount::STELLAR_DECIMALS;
@@ -852,7 +853,7 @@ pub fn policy_body(profile_name: &str, chain: Caip2, derived: &DerivedSpending) 
         push_rule(&mut body, tool, chain, &criteria);
     }
     if matches!(derived.asset, PresetAsset::Usdc { .. }) {
-        for tool in MAINNET_TRUSTLINE_TOOLS {
+        for tool in PROTECTED_TRUSTLINE_TOOLS {
             let mut criteria = vec![format!(
                 "{{ kind = \"asset_allowlist\", assets = [{asset}] }}"
             )];
@@ -860,7 +861,7 @@ pub fn policy_body(profile_name: &str, chain: Caip2, derived: &DerivedSpending) 
             push_rule(&mut body, tool, chain, &criteria);
         }
     }
-    for tool in MAINNET_CLAIM_TOOLS {
+    for tool in PROTECTED_CLAIM_TOOLS {
         push_rule(
             &mut body,
             tool,
@@ -868,7 +869,7 @@ pub fn policy_body(profile_name: &str, chain: Caip2, derived: &DerivedSpending) 
             &rate_limits(AUXILIARY_PER_MINUTE, AUXILIARY_PER_HOUR),
         );
     }
-    for tool in MAINNET_READ_ONLY_TOOLS {
+    for tool in PROTECTED_READ_ONLY_TOOLS {
         push_rule(&mut body, tool, chain, &[]);
     }
     body
@@ -1174,13 +1175,13 @@ fn recipient_targets(
     tools: &[&str],
 ) -> Result<RecipientTargets, RecipientRefusal> {
     for tool in tools {
-        if !MAINNET_VALUE_OUT_TOOLS.contains(tool) {
+        if !PROTECTED_VALUE_OUT_TOOLS.contains(tool) {
             return Err(RecipientRefusal::ListMissing(format!(
                 "{tool} is not a payment tool"
             )));
         }
     }
-    let selected: Vec<_> = MAINNET_VALUE_OUT_TOOLS
+    let selected: Vec<_> = PROTECTED_VALUE_OUT_TOOLS
         .iter()
         .copied()
         .filter(|tool| tools.is_empty() || tools.contains(tool))
@@ -1209,11 +1210,11 @@ fn recipient_targets(
         .iter()
         .map(|index| RuleScope {
             rule: *index,
-            tools: MAINNET_READ_ONLY_TOOLS
+            tools: PROTECTED_READ_ONLY_TOOLS
                 .iter()
-                .chain(MAINNET_VALUE_OUT_TOOLS)
-                .chain(MAINNET_TRUSTLINE_TOOLS)
-                .chain(MAINNET_CLAIM_TOOLS)
+                .chain(PROTECTED_VALUE_OUT_TOOLS)
+                .chain(PROTECTED_TRUSTLINE_TOOLS)
+                .chain(PROTECTED_CLAIM_TOOLS)
                 .filter(|tool| first_match(rules, tool, chain) == Some(*index))
                 .map(|tool| (*tool).to_owned())
                 .collect(),
@@ -1300,7 +1301,7 @@ fn check_recipient_edit(
                     .tools
                     .iter()
                     .filter(|tool| {
-                        MAINNET_VALUE_OUT_TOOLS.contains(&tool.as_str())
+                        PROTECTED_VALUE_OUT_TOOLS.contains(&tool.as_str())
                             && !tools.contains(&tool.as_str())
                     })
                     .map(String::as_str)
@@ -3281,7 +3282,7 @@ fn summarize_with_protection(
     let chain = network.map_or("", Caip2::caip2_str);
     let mainnet_chain = network.is_some_and(Caip2::is_mainnet);
     let rules = read_rules(body);
-    let payment: Vec<(&str, &RuleView<'_>)> = MAINNET_VALUE_OUT_TOOLS
+    let payment: Vec<(&str, &RuleView<'_>)> = PROTECTED_VALUE_OUT_TOOLS
         .iter()
         .filter_map(|tool| effective(&rules, tool, chain).map(|rule| (*tool, rule)))
         .collect();
@@ -3493,9 +3494,9 @@ fn summarize_with_protection(
             window,
         })
         .collect();
-    let auxiliary_rate_limits = MAINNET_TRUSTLINE_TOOLS
+    let auxiliary_rate_limits = PROTECTED_TRUSTLINE_TOOLS
         .iter()
-        .chain(MAINNET_CLAIM_TOOLS)
+        .chain(PROTECTED_CLAIM_TOOLS)
         .filter_map(|tool| {
             effective(&rules, tool, chain).map(|rule| AuxiliaryRateLimit {
                 tool: (*tool).to_owned(),
@@ -3587,11 +3588,11 @@ fn summarize_with_protection(
         }
     }
 
-    let (covered, uncovered): (Vec<&str>, Vec<&str>) = MAINNET_VALUE_OUT_TOOLS
+    let (covered, uncovered): (Vec<&str>, Vec<&str>) = PROTECTED_VALUE_OUT_TOOLS
         .iter()
-        .chain(MAINNET_TRUSTLINE_TOOLS)
-        .chain(MAINNET_CLAIM_TOOLS)
-        .chain(MAINNET_READ_ONLY_TOOLS)
+        .chain(PROTECTED_TRUSTLINE_TOOLS)
+        .chain(PROTECTED_CLAIM_TOOLS)
+        .chain(PROTECTED_READ_ONLY_TOOLS)
         .copied()
         .partition(|tool| effective(&rules, tool, chain).is_some());
 
@@ -3819,7 +3820,7 @@ mod tests {
     use crate::asset_id::CanonicalAsset;
     use crate::policy::v1::criteria::counterparty_allowlist::RecipientClass;
     use crate::policy::v1::criteria::state_store::set_query_time_for_test;
-    use crate::policy::v1::mainnet_minimum::{self, RequirementStatus};
+    use crate::policy::v1::protected_minimum::{self, RequirementStatus};
     use crate::policy::v1::schema::DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS;
     use crate::policy::v1::{
         AccountReserveLookupError, AccountReservesView, ActionKind, FloorInput, ObservedAccount,
@@ -5114,7 +5115,7 @@ mod tests {
                 Caip2::Mainnet,
                 &derive(input).unwrap(),
             ));
-            for outcome in mainnet_minimum::evaluate(&body, &profile, PROFILE) {
+            for outcome in protected_minimum::evaluate(&body, &profile, PROFILE) {
                 let table = matches!(
                     outcome.requirement,
                     "mainnet_table"
@@ -5162,8 +5163,8 @@ mod tests {
                 &derive(&input).unwrap(),
             ));
             for (tool, criteria) in rules_of(&body) {
-                let auxiliary = MAINNET_TRUSTLINE_TOOLS.contains(&tool.as_str())
-                    || MAINNET_CLAIM_TOOLS.contains(&tool.as_str());
+                let auxiliary = PROTECTED_TRUSTLINE_TOOLS.contains(&tool.as_str())
+                    || PROTECTED_CLAIM_TOOLS.contains(&tool.as_str());
                 if !auxiliary {
                     continue;
                 }
@@ -5173,7 +5174,7 @@ mod tests {
                     "{tool}"
                 );
                 let allowlists = of_kind(&criteria, "asset_allowlist");
-                if MAINNET_CLAIM_TOOLS.contains(&tool.as_str()) {
+                if PROTECTED_CLAIM_TOOLS.contains(&tool.as_str()) {
                     assert!(allowlists.is_empty(), "{tool}");
                     assert_eq!(criteria.len(), 2, "{tool}");
                 } else {

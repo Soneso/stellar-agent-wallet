@@ -60,7 +60,7 @@
 //! # Version 5: protected consent
 //!
 //! Protected consent on either supported chain (mainnet or protected testnet)
-//! is recorded under version 5 ([`MAINNET_ATTESTATION_VERSION`]) for an
+//! is recorded under version 5 ([`PROTECTED_ATTESTATION_VERSION`]) for an
 //! envelope-text record. It binds a protected passkey approver (`0x02`,
 //! followed by the length-prefixed credential ID) and the 32-byte digest of
 //! the stored WebAuthn presence receipt after the approver.
@@ -72,7 +72,7 @@
 //!
 //! Protected consent on either supported chain to a record whose subject kind
 //! is the canonical intent digest is recorded under version 6
-//! ([`MAINNET_INTENT_ATTESTATION_VERSION`]). [`compute_attestation_v6`]
+//! ([`PROTECTED_INTENT_ATTESTATION_VERSION`]). [`compute_attestation_v6`]
 //! produces version 5's preimage under the tag
 //! `stellar-agent-approval-attestation:v6`, with the 32-byte intent digest
 //! in the subject slot. The record's subject kind selects the layout:
@@ -157,7 +157,7 @@ const ATTESTATION_TAG_V4: &[u8] = b"stellar-agent-approval-attestation:v4";
 /// supported chain: version 4's fields with a passkey approver, plus the
 /// digest of the retained WebAuthn receipt. Standard testnet approvals use
 /// [`PENDING_ATTESTATION_VERSION`].
-pub const MAINNET_ATTESTATION_VERSION: u32 = 5;
+pub const PROTECTED_ATTESTATION_VERSION: u32 = 5;
 
 /// HMAC domain tag of version 5.
 const ATTESTATION_TAG_V5: &[u8] = b"stellar-agent-approval-attestation:v5";
@@ -165,19 +165,19 @@ const ATTESTATION_TAG_V5: &[u8] = b"stellar-agent-approval-attestation:v5";
 /// The attestation layout of protected consent to a canonical intent on either
 /// supported chain: version 5's fields under its own tag, with the intent
 /// digest as the subject.
-pub const MAINNET_INTENT_ATTESTATION_VERSION: u32 = 6;
+pub const PROTECTED_INTENT_ATTESTATION_VERSION: u32 = 6;
 
 /// HMAC domain tag of version 6.
 const ATTESTATION_TAG_V6: &[u8] = b"stellar-agent-approval-attestation:v6";
 
 /// The protected consent layout a record of `subject_kind` is attested under:
-/// [`MAINNET_ATTESTATION_VERSION`] for the envelope text and
-/// [`MAINNET_INTENT_ATTESTATION_VERSION`] for the intent digest.
+/// [`PROTECTED_ATTESTATION_VERSION`] for the envelope text and
+/// [`PROTECTED_INTENT_ATTESTATION_VERSION`] for the intent digest.
 #[must_use]
-pub fn mainnet_attestation_version(subject_kind: SubjectKind) -> u32 {
+pub fn protected_attestation_version(subject_kind: SubjectKind) -> u32 {
     match subject_kind {
-        SubjectKind::EnvelopeText => MAINNET_ATTESTATION_VERSION,
-        SubjectKind::IntentDigest => MAINNET_INTENT_ATTESTATION_VERSION,
+        SubjectKind::EnvelopeText => PROTECTED_ATTESTATION_VERSION,
+        SubjectKind::IntentDigest => PROTECTED_INTENT_ATTESTATION_VERSION,
     }
 }
 
@@ -394,12 +394,12 @@ impl<'a> AttestationScope<'a> {
                 None,
             ) if subject_kind == SubjectKind::EnvelopeText => Some(Self::V4(lifetime, approver)),
             (
-                MAINNET_ATTESTATION_VERSION | MAINNET_INTENT_ATTESTATION_VERSION,
+                PROTECTED_ATTESTATION_VERSION | PROTECTED_INTENT_ATTESTATION_VERSION,
                 AttestedApprover::MainnetPasskey {
                     credential_id_b64url,
                 },
                 Some(receipt),
-            ) if version == mainnet_attestation_version(subject_kind)
+            ) if version == protected_attestation_version(subject_kind)
                 && receipt.is_well_formed()
                 && receipt.credential_id_b64url() == *credential_id_b64url =>
             {
@@ -419,8 +419,8 @@ impl<'a> AttestationScope<'a> {
             Self::V2 => ATTESTATION_VERSION_V2,
             Self::V3(_) => ATTESTATION_VERSION,
             Self::V4(..) => PENDING_ATTESTATION_VERSION,
-            Self::V5(..) => MAINNET_ATTESTATION_VERSION,
-            Self::V6(..) => MAINNET_INTENT_ATTESTATION_VERSION,
+            Self::V5(..) => PROTECTED_ATTESTATION_VERSION,
+            Self::V6(..) => PROTECTED_INTENT_ATTESTATION_VERSION,
         }
     }
 }
@@ -1878,7 +1878,7 @@ mod tests {
             1,
             ATTESTATION_VERSION_V2,
             ATTESTATION_VERSION,
-            MAINNET_ATTESTATION_VERSION,
+            PROTECTED_ATTESTATION_VERSION,
         ] {
             assert!(AttestationScope::pending(version, LIFETIME, Some(&local), None).is_none());
         }
@@ -1911,7 +1911,7 @@ mod tests {
         );
         assert!(!debug.contains("BwcHBwcHBwcHBwcHBwcHBw"), "{debug}");
         assert!(AttestationScope::from_version(PENDING_ATTESTATION_VERSION, LIFETIME).is_none());
-        assert!(AttestationScope::from_version(MAINNET_ATTESTATION_VERSION, LIFETIME).is_none());
+        assert!(AttestationScope::from_version(PROTECTED_ATTESTATION_VERSION, LIFETIME).is_none());
 
         // A mainnet passkey approver never selects version 4, and the
         // well-formedness rule bounds its ID to 16 to 64 bytes.
@@ -1924,8 +1924,13 @@ mod tests {
                 .is_none()
         );
         assert!(
-            AttestationScope::pending(MAINNET_ATTESTATION_VERSION, LIFETIME, Some(&passkey), None)
-                .is_none()
+            AttestationScope::pending(
+                PROTECTED_ATTESTATION_VERSION,
+                LIFETIME,
+                Some(&passkey),
+                None
+            )
+            .is_none()
         );
         for id in ["AAECAw", "", "BwcHBwcHBwcHBwcHBwcHBw=="] {
             assert!(
@@ -1959,23 +1964,23 @@ mod tests {
             )
         };
         assert_eq!(
-            select(MAINNET_ATTESTATION_VERSION, SubjectKind::EnvelopeText),
+            select(PROTECTED_ATTESTATION_VERSION, SubjectKind::EnvelopeText),
             Some(AttestationScope::V5(LIFETIME, &passkey, &receipt))
         );
         assert_eq!(
             select(
-                MAINNET_INTENT_ATTESTATION_VERSION,
+                PROTECTED_INTENT_ATTESTATION_VERSION,
                 SubjectKind::IntentDigest
             ),
             Some(AttestationScope::V6(LIFETIME, &passkey, &receipt))
         );
         assert_eq!(
-            select(MAINNET_ATTESTATION_VERSION, SubjectKind::IntentDigest),
+            select(PROTECTED_ATTESTATION_VERSION, SubjectKind::IntentDigest),
             None
         );
         assert_eq!(
             select(
-                MAINNET_INTENT_ATTESTATION_VERSION,
+                PROTECTED_INTENT_ATTESTATION_VERSION,
                 SubjectKind::EnvelopeText
             ),
             None
@@ -2017,7 +2022,7 @@ mod tests {
         );
         assert!(
             AttestationScope::pending_for_subject(
-                MAINNET_INTENT_ATTESTATION_VERSION,
+                PROTECTED_INTENT_ATTESTATION_VERSION,
                 LIFETIME,
                 Some(&local),
                 None,
@@ -2027,16 +2032,16 @@ mod tests {
         );
         assert_eq!(
             AttestationScope::pending(
-                MAINNET_ATTESTATION_VERSION,
+                PROTECTED_ATTESTATION_VERSION,
                 LIFETIME,
                 Some(&passkey),
                 Some(&receipt)
             ),
-            select(MAINNET_ATTESTATION_VERSION, SubjectKind::EnvelopeText)
+            select(PROTECTED_ATTESTATION_VERSION, SubjectKind::EnvelopeText)
         );
         assert_eq!(
             AttestationScope::pending(
-                MAINNET_INTENT_ATTESTATION_VERSION,
+                PROTECTED_INTENT_ATTESTATION_VERSION,
                 LIFETIME,
                 Some(&passkey),
                 Some(&receipt)
@@ -2045,15 +2050,15 @@ mod tests {
         );
         assert_eq!(
             select(
-                MAINNET_INTENT_ATTESTATION_VERSION,
+                PROTECTED_INTENT_ATTESTATION_VERSION,
                 SubjectKind::IntentDigest
             )
             .unwrap()
             .version(),
-            MAINNET_INTENT_ATTESTATION_VERSION
+            PROTECTED_INTENT_ATTESTATION_VERSION
         );
-        assert_eq!(mainnet_attestation_version(SubjectKind::EnvelopeText), 5);
-        assert_eq!(mainnet_attestation_version(SubjectKind::IntentDigest), 6);
+        assert_eq!(protected_attestation_version(SubjectKind::EnvelopeText), 5);
+        assert_eq!(protected_attestation_version(SubjectKind::IntentDigest), 6);
 
         let key = [0x42; 32];
         let binding = AttestationBinding::new("main", "stellar:mainnet");

@@ -33,7 +33,7 @@ use stellar_agent_core::timefmt::now_unix_ms;
 use stellar_agent_network::{
     Asset,
     account::AccountFlagsView,
-    mainnet::MainnetConsumer,
+    checked::CheckedConsumer,
     payment::{ChangeTrust, Operation, PayPreparation},
     policy_state::OperationKind,
 };
@@ -589,7 +589,7 @@ impl WalletServer {
         if let Some(result) = self.write_entry_refusal("stellar_trustline", None) {
             return Ok(result);
         }
-        if let Err(result) = self.payment_admission(MainnetConsumer::McpTrustline) {
+        if let Err(result) = self.payment_admission(CheckedConsumer::McpTrustline) {
             return Ok(result);
         }
         // ── Parse limit_stroops (0..=i64::MAX; see the field rustdoc for the
@@ -877,7 +877,7 @@ impl WalletServer {
         if let Some(result) = self.write_entry_refusal("stellar_trustline_commit", None) {
             return Ok(result);
         }
-        let mainnet = match self.payment_admission(MainnetConsumer::McpTrustline) {
+        let mainnet = match self.payment_admission(CheckedConsumer::McpTrustline) {
             Ok(guard) => guard,
             Err(result) => return Ok(result),
         };

@@ -19,19 +19,19 @@ use stellar_agent_core::audit_log::schema::ValueLegRecord;
 use stellar_agent_core::audit_log::{AuditWriter, PolicyDecision};
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{NetworkError, SubmissionError, WalletError};
-use stellar_agent_core::mainnet::decision::MainnetProvenance;
 use stellar_agent_core::policy::v1::{CheckedSizing, SizingOutcome};
 use stellar_agent_core::profile::receipt::{
     ReceiptStatus, ReceiptStore, ReceiptStoreError, ReleaseEvidence, SubmissionReceipt,
 };
 use stellar_agent_core::profile::schema::{Profile, StateDirError};
+use stellar_agent_core::protected::decision::ProtectedProvenance;
 use stellar_agent_core::wallet::WalletLifecycleError;
 
+use crate::checked::CheckedConsumer;
+use crate::checked::authorization::{Authorization, Transaction};
+use crate::checked::consumed::AuthorizationConsumed;
+use crate::checked::resolve::{InvalidationStage, invalidate_unconsumed};
 use crate::cross_check::CrossCheckWitness;
-use crate::mainnet::MainnetConsumer;
-use crate::mainnet::authorization::{Authorization, Transaction};
-use crate::mainnet::consumed::AuthorizationConsumed;
-use crate::mainnet::resolve::{InvalidationStage, invalidate_unconsumed};
 use crate::policy_state::{
     CommittedBatch, DeliveryReport, OperationRecorder, PersistedWindowStore, RECONCILE_BUDGET,
     ReconcileReport, SubmissionHold, SubmissionObservation, WindowStoreError,
@@ -364,7 +364,7 @@ pub struct RecorderInputs<'a> {
     pub now_ms: u64,
     /// The mainnet policy provenance the pending row records, when the
     /// submission proceeds under a mainnet decision.
-    pub provenance: Option<MainnetProvenance>,
+    pub provenance: Option<ProtectedProvenance>,
     /// The independently observed lower bound before exposure.
     pub pre_exposure_ledger: Option<u32>,
     /// The primary readiness observation persisted by the recorder.
@@ -415,7 +415,7 @@ pub fn assemble_recorder(
 /// authorized recorder both carry.
 fn attach_submission(
     recorder: WalletSubmissionRecorder<'_>,
-    provenance: Option<MainnetProvenance>,
+    provenance: Option<ProtectedProvenance>,
     observation: SubmissionObservation,
 ) -> WalletSubmissionRecorder<'_> {
     match provenance {
@@ -445,7 +445,7 @@ pub struct PreparedRecorder<'a> {
     /// The sized value legs in audit form.
     pub legs: Vec<ValueLegRecord>,
     /// The provenance of the governing decision, which the pending row records.
-    pub provenance: Option<MainnetProvenance>,
+    pub provenance: Option<ProtectedProvenance>,
     /// The commit nonce prefix for audit rows.
     pub nonce_id: Option<String>,
     /// The caller's Unix clock in milliseconds.
@@ -604,7 +604,7 @@ pub struct AuthorizedSubmissionRequest<'a, 'r, C: CheckedChain = Mainnet> {
     /// The optional bound oracle client for failure verification.
     pub oracle: Option<&'a StellarRpcClient>,
     /// The consuming verb.
-    pub consumer: MainnetConsumer,
+    pub consumer: CheckedConsumer,
     /// Bounds the sends, their retries and the confirmation wait.
     pub timeout: Duration,
     /// The unsigned classic transaction envelope XDR.
@@ -2241,7 +2241,7 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use crate::mainnet::fixtures::{self, LedgerFixture, TTL_MS};
+        use crate::checked::fixtures::{self, LedgerFixture, TTL_MS};
         const NOW: u64 = 1_800_000_000_000;
         let fx = LedgerFixture::new("reconcile-expire", NOW);
         let unsigned = fixtures::unsigned_envelope();
@@ -2351,7 +2351,7 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use crate::mainnet::fixtures::{self, LedgerFixture, TTL_MS};
+        use crate::checked::fixtures::{self, LedgerFixture, TTL_MS};
         const NOW: u64 = 1_800_000_000_000;
         for legacy in [false, true] {
             let fx = LedgerFixture::new("reconcile-expire-committed", NOW);
@@ -2614,7 +2614,7 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use crate::mainnet::fixtures::{self, LedgerFixture};
+        use crate::checked::fixtures::{self, LedgerFixture};
         let fx = LedgerFixture::new("stage-mark", 1000);
         let unsigned = fixtures::unsigned_envelope();
         let signed = fixtures::signed_envelope();

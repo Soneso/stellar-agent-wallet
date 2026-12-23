@@ -445,7 +445,7 @@ async fn testnet_toolset_envelope_commit_strictly_checks_outer_floor() {
 #[serial_test::serial(mainnet_clock)]
 #[serial]
 async fn testnet_toolset_commit_counts_exposure_retained_after_preparation() {
-    use stellar_agent_network::mainnet::{MainnetConsumer, digest::BindingFacts};
+    use stellar_agent_network::checked::{CheckedConsumer, digest::BindingFacts};
     use stellar_agent_network::policy_state::{
         MintAuthority, MintRequest, OperationStatus, PolicyAuthorityBinding,
         ledger::{DomainBinding, NativeReservation},
@@ -486,7 +486,7 @@ async fn testnet_toolset_commit_counts_exposure_retained_after_preparation() {
             rule_index: 0,
             evaluated_at_ms: now,
             governing_until_ms: now + 60_000,
-            scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+            scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
         };
         store
             .mint_authorization(
@@ -498,7 +498,7 @@ async fn testnet_toolset_commit_counts_exposure_retained_after_preparation() {
                     binding: DomainBinding::Soroban {
                         intent_digest: [0x73; 32],
                     },
-                    consumer: MainnetConsumer::X402Create,
+                    consumer: CheckedConsumer::X402Create,
                     policy_sequence: 1,
                     policy_digest,
                     bindings: BindingFacts {

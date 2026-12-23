@@ -1867,7 +1867,7 @@ mod tests {
         assert!(rendered.contains("<dt>Total fee cap (stroops)</dt><dd>1000000</dd>"));
         assert!(rendered.contains("<dt>Fee cap origin</dt><dd>testnet_default</dd>"));
         let fixture =
-            stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::on_chain(
+            stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::on_chain(
                 "contract-render",
                 Caip2::Testnet,
             );
