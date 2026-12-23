@@ -7,11 +7,7 @@ use stellar_agent_core::{
     profile::receipt::PaymentDestinations,
 };
 pub(crate) use stellar_agent_network::operation_entry::{
-    entry_business_id,
-    preparation::{
-        Bound, ClassicStart, Staging, approval_step, bind_signing, classic_start,
-        mainnet_business_id,
-    },
+    entry_business_id, preparation::approval_step,
 };
 use stellar_agent_network::{
     operation_entry,
@@ -152,7 +148,9 @@ mod tests {
             fees::ClassicFeeChoice,
             operation_entry::{
                 IdentityFacts, IntentBaseFacts, Preparation,
-                preparation::{BoundEnvelope, bind_envelope, operation_step},
+                preparation::{
+                    BoundEnvelope, ClassicStart, bind_envelope, classic_start, operation_step,
+                },
             },
             policy_state::OperationTool,
             policy_view::MainnetVerdict,

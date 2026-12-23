@@ -126,7 +126,6 @@ const REQUIRED_FILES: &[&str] = &[
     "crates/stellar-agent-pool/src/init.rs",
     "crates/stellar-agent-pool/src/submit.rs",
     "crates/stellar-agent-network/src/payment.rs",
-    "crates/stellar-agent-cli/src/commands/accounts/create.rs",
     "crates/stellar-agent-cli/src/commands/smart_account/execute.rs",
     "crates/stellar-agent-cli/src/commands/smart_account/timelock/execute.rs",
     "crates/stellar-agent-cli/src/commands/smart_account/timelock/schedule.rs",
@@ -1214,7 +1213,7 @@ fn every_value_submission_carries_a_recorder() {
     );
     let count: usize = found.values().map(Vec::len).sum();
     assert!(
-        count >= 27,
-        "expected at least 27 submission/recorder sites, found {count}"
+        count >= 26,
+        "expected at least 26 submission/recorder sites, found {count}"
     );
 }

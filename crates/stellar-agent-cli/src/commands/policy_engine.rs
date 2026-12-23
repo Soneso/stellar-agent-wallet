@@ -72,10 +72,8 @@ use stellar_agent_core::profile::schema::{PolicyEngineKind, Profile, default_pol
 use stellar_agent_network::policy_engine::{
     BuiltPolicyEngine, PolicyEngineBuildError, ProfileSelection, build_policy_engine,
 };
-use stellar_agent_network::policy_state::{FloorSource, refuse_uncovered_floor};
-use stellar_agent_network::{
-    CheckedChain, CheckedWriteContext, CounterpartyCacheSnapshot, MainnetWriteContext,
-};
+use stellar_agent_network::policy_state::refuse_uncovered_floor;
+use stellar_agent_network::{CheckedChain, CheckedWriteContext, CounterpartyCacheSnapshot};
 
 use crate::common::mainnet_confirm::{CliAuthorityRefusal, render_authority_refusal};
 
@@ -151,9 +149,7 @@ pub(super) fn build_v1_policy_engine(
     load_policy_engine(verb, kind, profile, requested_profile_name).map(|loaded| loaded.engine)
 }
 
-pub(super) use stellar_agent_network::policy_view::{
-    LoadedPolicyEngine, tool_descriptor, with_total_fee,
-};
+pub(super) use stellar_agent_network::policy_view::{LoadedPolicyEngine, tool_descriptor};
 
 /// Classifies build error codes shared across policy-engine loaders,
 /// returning `fallback` for all other variants.
@@ -686,40 +682,6 @@ fn mainnet_policy_from(
 /// The wire code of a refused mainnet write.
 const MAINNET_WRITE_FORBIDDEN: &str = "network.mainnet_write_forbidden";
 
-/// The total fee of an unsigned version 1 transaction envelope, `tx.fee`.
-///
-/// # Errors
-///
-/// `protocol.xdr_codec_failed` when `envelope_xdr` is not a version 1
-/// transaction envelope.
-pub(super) fn envelope_total_fee(
-    envelope_xdr: &str,
-) -> Result<u32, stellar_agent_core::error::WalletError> {
-    use stellar_xdr::{ReadXdr as _, TransactionEnvelope};
-    let codec = |detail: String| {
-        stellar_agent_core::error::WalletError::Protocol(
-            stellar_agent_core::error::ProtocolError::XdrCodecFailed { detail },
-        )
-    };
-    match TransactionEnvelope::from_xdr_base64(
-        envelope_xdr,
-        stellar_agent_xdr_limits::untrusted_decode_limits(envelope_xdr.len()),
-    )
-    .map_err(|e| codec(e.to_string()))?
-    {
-        TransactionEnvelope::Tx(tx) => Ok(tx.tx.fee),
-        _ => Err(codec(
-            "the built envelope is not a version 1 transaction envelope".to_owned(),
-        )),
-    }
-}
-
-/// The cap a mainnet summary shows: the tighter of the profile's classic fee
-/// cap and the signed one, the cap [`check_classic_fee_cap_signed`] enforces.
-///
-/// [`check_classic_fee_cap_signed`]: stellar_agent_network::fees::check_classic_fee_cap_signed
-pub(crate) use stellar_agent_network::fees::effective_classic_fee_cap;
-
 /// Evaluates operator policy for a mainnet write, with the inputs of
 /// [`evaluate_value_moving_policy`].
 ///
@@ -794,37 +756,6 @@ pub(crate) fn evaluate_mainnet_policy(
     Ok(MainnetEvaluation { verdict, decision })
 }
 
-/// The observed source facts of a classic mainnet `tool_name` evaluation:
-/// `Some` when the first rule matching the tool carries a balance floor.
-/// The read runs before [`evaluate_mainnet_policy`] samples its instant.
-///
-/// # Errors
-///
-/// The readiness, account read, and native exposure refusals of
-/// [`FloorSource::read`].
-pub(super) async fn mainnet_floor_source(
-    context: &MainnetWriteContext,
-    client: &stellar_agent_network::StellarRpcClient,
-    policy: &VerifiedPolicy,
-    tool_name: &'static str,
-    source: &str,
-) -> Result<Option<FloorSource>, WalletError> {
-    classic_floor_source_requesting(
-        Some(&policy.engine()),
-        FloorRequest {
-            client,
-            profile: context.profile(),
-            profile_name: context.profile_name(),
-            chain_id: context.chain().caip2_str(),
-            tool_name,
-            source,
-            trustline_assets: &[],
-            write_admitted: true,
-        },
-    )
-    .await
-}
-
 #[cfg(test)]
 #[path = "../../../stellar-agent-network/tests/support/classic_floor_cases.rs"]
 mod classic_floor_cases;
@@ -834,32 +765,8 @@ pub(super) fn floor_error_envelope(err: &WalletError, verb: &str) -> Envelope<()
         .unwrap_or_else(|| Envelope::<()>::err(err))
 }
 
-pub(super) async fn classic_floor_source(
-    engine: Option<&PolicyEngineV1>,
-    client: &stellar_agent_network::StellarRpcClient,
-    profile: &Profile,
-    profile_name: &str,
-    chain_id: &str,
-    tool_name: &'static str,
-    source: &str,
-) -> Result<Option<FloorSource>, WalletError> {
-    classic_floor_source_requesting(
-        engine,
-        FloorRequest {
-            client,
-            profile,
-            profile_name,
-            chain_id,
-            tool_name,
-            source,
-            trustline_assets: &[],
-            write_admitted: true,
-        },
-    )
-    .await
-}
-
-pub(super) use stellar_agent_network::policy_state::{
+#[cfg(test)]
+use stellar_agent_network::policy_state::{
     FloorRequest, read_floor_source as classic_floor_source_requesting,
 };
 
@@ -971,28 +878,9 @@ fn args_object<const N: usize>(
 }
 
 #[cfg(test)]
-pub(crate) use stellar_agent_network::policy_view::pay_policy_args;
-
-/// Builds the `stellar_create_account` policy args for sponsored `create`.
-///
-/// `derive_value_class` forces the asset to native for account creation, so
-/// only the resolved starting balance (decimal stroop string) and the
-/// destination are supplied. Shared by the verb call site and its parity tests.
-#[must_use]
-pub(crate) fn create_policy_args(
-    starting_balance_stroops: i64,
-    destination: &str,
-) -> serde_json::Map<String, serde_json::Value> {
-    args_object([
-        (
-            "starting_balance_stroops",
-            starting_balance_stroops.to_string().into(),
-        ),
-        ("destination", destination.into()),
-        ("memo_kind", "none".into()),
-        ("memo", serde_json::Value::Null),
-    ])
-}
+pub(crate) use stellar_agent_network::policy_view::{
+    create_policy_args, pay_policy_args, with_total_fee,
+};
 
 /// Both policy names and the strkey describe the validated entry.
 #[must_use]
@@ -1601,8 +1489,7 @@ mod tests {
     // `build_v1_policy_engine`'s keyring/file-backed loader. The `policy_args`
     // literals below MUST stay byte-for-byte in sync with the shapes built by
     // `stellar_agent_network::policy_view::pay_policy_args`,
-    // `claim_policy_args`, and
-    // `crate::commands::accounts::create::evaluate_create_policy` — that
+    // `claim_policy_args`, and `create_policy_args` — that
     // identity is exactly what proves the CLI verb gates like its MCP twin.
 
     use stellar_agent_core::policy::DenyReason;
@@ -1953,8 +1840,6 @@ decision = "allow"
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let engine = per_tx_cap_engine("stellar_create_account", 1_000_000_000); // 100 XLM cap
         let profile = parity_profile();
-        // Mirrors `crate::commands::accounts::create::evaluate_create_policy`'s
-        // policy_args shape.
         let policy_args = serde_json::Value::Object(create_policy_args(500_000_000, PARITY_DEST_G));
         let result = evaluate_value_moving_policy(
             &engine,
@@ -4109,7 +3994,7 @@ decision = "allow"
             )
             .build();
             profile.classic_max_fee_per_op_stroops = profile_cap;
-            let cap = effective_classic_fee_cap(&profile, signed);
+            let cap = stellar_agent_network::fees::effective_classic_fee_cap(&profile, signed);
             assert_eq!(cap, expected, "{profile_cap:?}");
             check_classic_fee_cap_signed(cap, FeeSource::ProfileDefault, &profile, Some(signed))
                 .unwrap();
@@ -4532,14 +4417,18 @@ decision = "allow"
         );
         let engine = balance_floor_engine("stellar_pay");
 
-        let err = classic_floor_source(
+        let err = classic_floor_source_requesting(
             Some(&engine),
-            &client,
-            &profile,
-            "floor-err",
-            "stellar:testnet",
-            "stellar_pay",
-            source,
+            FloorRequest {
+                client: &client,
+                profile: &profile,
+                profile_name: "floor-err",
+                chain_id: "stellar:testnet",
+                tool_name: "stellar_pay",
+                source,
+                trustline_assets: &[],
+                write_admitted: true,
+            },
         )
         .await
         .expect_err("unhealthy endpoint must refuse the floor read");
@@ -4585,14 +4474,18 @@ decision = "allow"
             std::time::Duration::from_millis(20),
         );
 
-        let err = classic_floor_source(
+        let err = classic_floor_source_requesting(
             Some(&engine),
-            &client,
-            &profile,
-            "floor-deadline",
-            "stellar:testnet",
-            "stellar_pay",
-            source,
+            FloorRequest {
+                client: &client,
+                profile: &profile,
+                profile_name: "floor-deadline",
+                chain_id: "stellar:testnet",
+                tool_name: "stellar_pay",
+                source,
+                trustline_assets: &[],
+                write_admitted: true,
+            },
         )
         .await
         .expect_err("delayed readiness check must exceed the readiness deadline");

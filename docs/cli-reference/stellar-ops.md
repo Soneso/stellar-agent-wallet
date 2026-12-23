@@ -163,14 +163,15 @@ Account-management group. Subcommands: `create`, `deploy-c`.
 
 Creates a new Stellar account in one of two mutually exclusive modes: a sponsored `CreateAccount` operation, or Friendbot funding.
 
-- Signing: Sponsored mode signs the `CreateAccount` operation with the sponsor's key. Friendbot mode performs no signing and touches no key.
-- Policy (sponsored mode only): After `--starting-balance` and the new account's public key are resolved and before signing, the sponsored `CreateAccount` is evaluated against `--profile`'s policy engine. This is the same evaluation the `stellar_create_account` MCP tool runs. When no profile was named and no `default.toml` exists, an in-memory `Noop`-engine testnet profile is synthesized. So sponsored mode works without an authored profile file until an operator opts into `policy.engine = "v1"`. A profile named through `--profile` or `STELLAR_AGENT_PROFILE` whose file does not exist is refused (`profile.load_failed`). A profile file whose owner-key coordinate names a different profile is refused (`profile.name_mismatch`). Friendbot mode is not gated: it debits no wallet-held funds.
-- Network: Default builds enable the `mainnet-write` feature, and builds with `--no-default-features` omit it. These builds admit configured mainnet sponsored creation. Friendbot mode refuses mainnet with `network.friendbot_mainnet_forbidden`. Friendbot funding is testnet-only. The Friendbot server pays its starting balance to an existing account below it. An HTTP 400 containing `already funded` or `createAccountAlreadyExist`, ignoring ASCII case, exits `1` with `network.friendbot_account_already_funded`. The latter can follow an earlier creation attempt. Check the account balance before continuing.
+- Signing: Sponsored mode signs the `CreateAccount` operation with the sponsor's key. Standard testnet takes it from `--secret-env` or `--sign-with-ledger`. Mainnet uses the enrolled keyring seed, or a Ledger with `--sign-with-ledger`. Friendbot mode signs nothing and needs no key.
+- Policy (sponsored mode only): After `--starting-balance`, the new account's public key and `--sponsor` are validated and before signing, the sponsored `CreateAccount` is evaluated against `--profile`'s policy engine. This is the same evaluation the `stellar_create_account` MCP tool runs. When no profile was named and no `default.toml` exists, an in-memory `Noop`-engine testnet profile is synthesized. So sponsored mode works without an authored profile file until an operator opts into `policy.engine = "v1"`. A profile named through `--profile` or `STELLAR_AGENT_PROFILE` whose file does not exist is refused (`profile.load_failed`). A profile file whose owner-key coordinate names a different profile is refused (`profile.name_mismatch`). Friendbot mode is not gated: it debits no wallet-held funds.
+- Network: Default builds enable the `mainnet-write` feature and admit configured mainnet sponsored creation. Builds with `--no-default-features` refuse it with `network.mainnet_write_forbidden`. Friendbot mode refuses mainnet with `network.friendbot_mainnet_forbidden` and protected testnet with `profile.protected_writes_unavailable`. Friendbot funding is testnet-only. The Friendbot server pays its starting balance to an existing account below it. An HTTP 400 containing `already funded` or `createAccountAlreadyExist`, ignoring ASCII case, exits `1` with `network.friendbot_account_already_funded`. The latter can follow an earlier creation attempt. Check the account balance before continuing.
 - Account identity: Provide the new account's G-strkey as the positional argument, or pass `--generate` to mint a fresh ed25519 keypair in-process. Exactly one is required.
-- Secret-key discipline: `--generate` returns the new S-strkey in the JSON envelope's `data.secret_key` field. It is never emitted in `--output table` and never logged. Capture it from the JSON output and store it securely. The command output holds the seed, so do not write it to a log or a shared terminal.
+- Secret-key discipline: `--generate` returns the new S-strkey only in the `data.secret_key` field of a successful JSON output. It is never emitted in `--output table` and never logged. A run that fails after the send returns no secret, although the account can exist. To exclude that loss, create and save the key first and pass its G-strkey. Capture the secret from the JSON output and store it securely. The command output holds the seed, so do not write it to a log or a shared terminal.
 
-Mainnet sponsored creation requires an existing destination G-strkey.
-In a feature-enabled build, `--generate` refuses with
+Sponsored creation on a protected profile requires an existing destination G-strkey,
+because a retry with `--generate` would name another account.
+In a feature-enabled build, `--generate` refuses on mainnet with
 `accounts.create.generate_refused_on_mainnet`, after the signer flags and the
 mainnet write context are checked. A refused signer flag, such as
 `--secret-env` (`validation.mainnet_secret_env_refused`), or a context refusal,
@@ -182,19 +183,19 @@ Argument groups (enforced by the parser):
 
 - Mode (required, exactly one): `--sponsor` xor `--fund-with-friendbot`.
 - Account (required, exactly one): positional `<NEW_G_STRKEY>` xor `--generate`.
-- Signer (sponsored mode): `--secret-env` xor `--sign-with-ledger`.
+- Signer (sponsored mode, at most one): `--secret-env` xor `--sign-with-ledger`. Standard testnet needs one. Mainnet without one signs with the enrolled keyring seed.
 
 | Flag / arg | Meaning | Required | Default |
 |---|---|---|---|
 | `<NEW_G_STRKEY>` (positional) | G-strkey of the account to create | one of the account group | none |
-| `--generate` | Generate a fresh ed25519 keypair in-process; returns the G- and S-strkey in JSON | one of the account group | `false` |
+| `--generate` | Generate a fresh ed25519 keypair in-process; only successful JSON output returns the S-strkey | one of the account group | `false` |
 | `--profile <NAME>` | Profile supplying the chain and endpoints for either funding mode | optional | `STELLAR_AGENT_PROFILE`, else `default` |
 | `--sponsor <G_STRKEY>` | Sponsor/source account for the `CreateAccount` op | one of the mode group | none |
-| `--starting-balance <AMOUNT>` | Starting balance with explicit units, e.g. `"5 XLM"` (bare numbers rejected) | sponsored mode | none |
-| `--secret-env <VAR>` | Env-var name holding the sponsor S-strkey; refused on protected profiles; mainnet signs with the enrolled seed in the keyring | signer group (sponsored) | none |
+| `--starting-balance <AMOUNT>` | Starting balance with explicit units, e.g. `"5 XLM"` (bare numbers rejected); at least two base reserves (1 XLM) | sponsored mode | none |
+| `--secret-env <VAR>` | Env-var name holding the sponsor S-strkey; refused on protected profiles | signer group (sponsored) | none |
 | `--sign-with-ledger` | Sign with a connected Ledger | signer group (sponsored) | `false` |
 | `--account-index <INDEX>` | Ledger BIP-44 account index | optional | `0` |
-| `--fund-with-friendbot` | Fund the account via Friendbot (testnet only) | one of the mode group | `false` |
+| `--fund-with-friendbot` | Fund the account via Friendbot (standard testnet only) | one of the mode group | `false` |
 | `--friendbot-url <URL>` | Friendbot endpoint URL (Friendbot mode); validated against the allow-list (`friendbot.stellar.org`, `friendbot-futurenet.stellar.org`), refusing others with `network.rpc_unreachable` | optional | `https://friendbot.stellar.org` |
 | `--network <NETWORK>` | Must match the profile chain | optional | profile chain |
 | `--fee <STROOPS\|auto[:pNN]>` | Sponsored per-op fee | optional | profile `classic_fee_per_op_stroops`, else 100 |
@@ -205,11 +206,23 @@ Argument groups (enforced by the parser):
 
 The sponsor's public key must match the signer. A mismatch fails before submission.
 
+An invalid `--sponsor` refuses with `validation.address_invalid` before any request.
+A sponsored creation refuses a starting balance below two base reserves (1 XLM), zero and negative amounts included, with `validation.starting_balance_below_reserve` before any request.
+After the policy decision, a sponsor that cannot spend the starting balance and the fee above its own reserve refuses with `ledger.insufficient_balance`.
+This check precedes the fee cap.
+If the signed policy changes between its evaluation and the submission record on standard testnet, the creation refuses with `submission.record_unavailable` before the signer.
+On mainnet the business id lookup precedes the sponsor read and the fee read.
+A repeated id resumes an operation that can still go on, such as one waiting for approval. The run then reads the sponsor and an `auto` fee again and can sign and send.
+For any other operation it prints the stored state without those reads.
+
 Sponsored creation checks its selected fee against
 `classic_max_fee_per_op_stroops` before the witness. A cap refusal names the fee source.
 One sponsor observation on the primary feeds the witness and envelope
 sequence. Policy uses it unless a matched balance floor requires another
 observed sponsor read with retained reservations.
+On a protected profile, the rebuild before signing reads the sponsor again for
+the sequence and the witness. The authorization resolver then reads it once more
+for the policy.
 The submission separately reads the sponsor's signer set to
 verify the signature binding. The starting balance determines whether the
 witness is required, with a native floor of 1000 XLM.

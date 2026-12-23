@@ -42,13 +42,13 @@ fn fee_stats(fee: u32) -> Value {
 /// The ledger the oracle reports its entries at from the move on.
 const MOVED_ORACLE_LEDGER: u32 = 1500;
 
-/// The primary's `getHealth` index of the rebuild's readiness check. Pay and
-/// claim check readiness before reconciliation and again before the build;
-/// account creation and trustline check once before the build.
+/// The primary's `getHealth` index of the rebuild's readiness check. Pay,
+/// account creation and claim check readiness before reconciliation and again
+/// before the build; trustline checks once before the build.
 fn rebuild_health_index(verb: Verb) -> usize {
     match verb {
-        Verb::Pay | Verb::Claim => 2,
-        Verb::Create | Verb::Trustline => 1,
+        Verb::Pay | Verb::Create | Verb::Claim => 2,
+        Verb::Trustline => 1,
     }
 }
 

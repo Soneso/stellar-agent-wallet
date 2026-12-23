@@ -514,7 +514,8 @@ fn pay_issued_amount_refuses_xlm_unit_before_rpc() {
 /// checks `--fee`. On a V1 profile with a due reservation and a malformed
 /// `--fee`, an endpoint serving another network ends the run on the mismatch
 /// alone. On testnet the reconcile's lookup comes first and the run then
-/// refuses on the fee.
+/// refuses on the fee. A sponsored creation also reads the sponsor before the
+/// reconcile.
 #[tokio::test]
 #[serial]
 async fn a_malformed_fee_follows_the_endpoint_check_and_the_reconcile() {
@@ -558,6 +559,36 @@ async fn a_malformed_fee_follows_the_endpoint_check_and_the_reconcile() {
         reached.get(..4),
         Some(ENDPOINT_CHECK_THEN_RECONCILE.map(str::to_owned).as_slice()),
         "the reconcile looks the due reservation up before the fee check: {reached:?}"
+    );
+
+    let mut argv = argv.to_vec();
+    argv.splice(
+        ..5,
+        [
+            "accounts",
+            "create",
+            DEST_G,
+            "--sponsor",
+            &source,
+            "--starting-balance",
+            "1 XLM",
+        ],
+    );
+    remount(&server, &rpc).await;
+    let (code, envelope) = run_cli(home.path(), &argv);
+    assert_eq!(code, 1, "{envelope}");
+    assert_eq!(envelope["error"]["code"], "validation.amount_malformed");
+    let reached = methods(&server).await;
+    assert_eq!(
+        reached[..5],
+        [
+            "getNetwork",
+            "getHealth",
+            "getLedgers",
+            "getLedgerEntries",
+            "getTransaction"
+        ],
+        "the sponsor read precedes the reconcile: {reached:?}"
     );
 }
 

@@ -97,7 +97,8 @@ amount, asset, or memo before building the transaction.
 | `validation.amount_units_required` | The amount has no unit label, such as `"10"`. | Resend it with its unit, such as `"10 XLM"`, or pass `amount_in_stroops` to `stellar_pay` or `stellar_pay_commit`. |
 | `validation.amount_precision_exceeded` | The amount has more than seven decimal places. | Round it to seven decimal places and resend. |
 | `validation.amount_out_of_range` | The value exceeds 9223372036854775807 stroops (922337203685.4775807 in asset units) in magnitude. | Resend an amount within that limit. |
-| `validation.amount_malformed` | The value is not a decimal number followed by its unit, or the unit is not the asset's code (case-sensitive for an issued asset, case-insensitive `XLM` for native). `stellar-agent pay` and `stellar-agent accounts create` report every amount refusal under this code. | Resend the amount as a decimal string followed by the asset code, such as `"10.5 USDC"`. On the CLI, also check the precision and the range. |
+| `validation.amount_malformed` | The value is not a decimal number followed by its unit, or the unit is not the asset's code (case-sensitive for an issued asset, case-insensitive `XLM` for native). `stellar-agent pay` and `stellar-agent accounts create` report every refusal to parse an amount under this code. | Resend the amount as a decimal string followed by the asset code, such as `"10.5 USDC"`. On the CLI, also check the precision and the range. |
+| `validation.starting_balance_below_reserve` | `stellar-agent accounts create --sponsor` got a starting balance below two base reserves (1 XLM), zero and negative amounts included. The network creates no account below that. Nothing was requested or signed. | Pass a `--starting-balance` of at least `"1 XLM"`, or more if the account must spend. |
 | `validation.asset_invalid` | The descriptor is neither `native` or `XLM` nor `CODE:ISSUER` with a 1 to 12 character alphanumeric code and a valid G-strkey issuer. | Fix the descriptor and resend. |
 | `validation.memo_invalid_type` | A hash or return memo is not exactly 64 hex characters, or, on `stellar-agent pay`, a text memo is longer than 28 bytes. The MCP tools refuse a longer text memo as an invalid argument before this check. | Resend a 64-character hex value for a hash or return memo, or shorten the text memo to 28 bytes. |
 | `validation.memo_mutually_exclusive` | More than one memo field is set. The CLI parser refuses two memo flags as `validation.usage_error`. | Send one memo field only. |
@@ -450,7 +451,7 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 | `approval.origin_profile_mismatch` | The profile RP differs from the signed origin's host. |
 | `approval.listener_busy` | The configured socket is occupied; use the running inbox. |
 | `approve.yes_refused_on_mainnet` | On mainnet, `--yes` refuses before store access in either build. |
-| `accounts.create.generate_refused_on_mainnet` | Mainnet creation requires a destination public key. Generated-key creation is a testnet convenience. |
+| `accounts.create.generate_refused_on_mainnet` | Creation on a profile with mainnet protections requires a destination public key. Generated keys are for standard testnet. |
 | `approval.presence_invalid` | The passkey assertion fails verification; start a fresh consent. |
 | `approval.presence_changed` | The pending request or policy differs from the displayed consent; reload it. |
 | `approval.presence_expired` | The presence deadline expires; start a fresh consent. |

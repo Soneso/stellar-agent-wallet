@@ -467,6 +467,7 @@ impl ClaimArgs {
     fn flags(&self) -> PaymentFlags<'_> {
         PaymentFlags {
             source: Some(&self.source),
+            source_flag: "--source",
             sign_with_ledger: self.sign_with_ledger,
             secret_env: self.secret_env.as_deref(),
             account_index: self.account_index,
@@ -6009,7 +6010,11 @@ decision = "allow"
                 .as_str()
                 .unwrap_or_else(|| panic!("{}", run.envelope));
             assert_eq!(
-                i64::from(crate::commands::policy_engine::envelope_total_fee(xdr).unwrap()),
+                i64::from(
+                    stellar_agent_network::operation_entry::envelope_facts(xdr)
+                        .unwrap()
+                        .total_fee_stroops
+                ),
                 ENVELOPE_FEE,
                 "the returned envelope carries the fee the margin leaves room for"
             );

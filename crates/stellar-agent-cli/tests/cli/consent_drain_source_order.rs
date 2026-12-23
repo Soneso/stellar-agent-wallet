@@ -212,22 +212,11 @@ fn the_wrapper_calls_the_ceremony_only_under_require_approval() {
     assert_eq!(total, 1);
 }
 
-/// The verb sources that carry a mainnet pipeline.
-const MAINNET_VERBS: &[(&str, &str, &str)] = &[
-    (
-        "payment.rs",
-        include_str!("../../../stellar-agent-network/src/payment.rs"),
-        "async fn checked<",
-    ),
-    (
-        "commands/accounts/create.rs",
-        include_str!("../../src/commands/accounts/create.rs"),
-        MAINNET_PIPELINE,
-    ),
-];
+/// The workflow that carries every classic mainnet pipeline.
+const PAYMENT: &str = include_str!("../../../stellar-agent-network/src/payment.rs");
 
-/// The start of a verb's mainnet pipeline.
-const MAINNET_PIPELINE: &str = "async fn run_mainnet_pipeline<";
+/// The start of the mainnet pipeline in [`PAYMENT`].
+const PIPELINE: &str = "async fn checked<";
 
 /// The text of the item starting at `start`, up to the next item at column 0.
 fn item<'a>(file: &str, source: &'a str, start: &str) -> &'a str {
@@ -261,7 +250,6 @@ fn mpp_charge_authorize_acquires_the_writer_between_the_approval_read_and_the_si
 #[test]
 fn trustline_acquires_the_writer_between_the_opt_in_read_and_the_signer() {
     const TRUSTLINE: &str = include_str!("../../src/commands/trustline.rs");
-    const PAYMENT: &str = include_str!("../../../stellar-agent-network/src/payment.rs");
     for (file, source, function, steps) in [
         (
             "commands/trustline.rs",
@@ -448,95 +436,58 @@ fn each_mainnet_pipeline_reconciles_after_its_probe_and_before_its_policy() {
             "authorize_and_submit(",
         ],
     );
-    for (file, source, pipeline) in MAINNET_VERBS {
-        let after = match *file {
-            "payment.rs" => {
-                assert!(item(file, source, "async fn probe(").contains(".probe_endpoint("));
-                "probe("
-            }
-            _ => "check_endpoint_identity(",
-        };
-        // The engine the evaluation reads is the one rebuilt after the pass.
-        assert_called_between(
-            file,
-            source,
-            pipeline,
-            after,
-            if *file == "payment.rs" {
-                ".reconcile("
-            } else {
-                "reconcile_open_reservations("
-            },
-            if *file == "payment.rs" {
-                "reload("
-            } else {
-                "reload_mainnet_policy_engine("
-            },
-        );
-    }
+    assert!(item("payment.rs", PAYMENT, "async fn probe(").contains(".probe_endpoint("));
+    // The engine the evaluation reads is the one rebuilt after the pass.
+    assert_called_between(
+        "payment.rs",
+        PAYMENT,
+        PIPELINE,
+        "probe(",
+        ".reconcile(",
+        "reload(",
+    );
 }
 
 #[test]
 fn each_mainnet_pipeline_verifies_its_enablement_before_any_client() {
-    for (file, source, pipeline) in MAINNET_VERBS {
-        // The pass settles, so the enablement verifies the snapshot's hosts
-        // before the client that serves the probe and the pass is built.
-        let client_call = match *file {
-            "payment.rs" => {
-                let checked = item(file, source, "pub struct CheckedPayment");
-                let workflow = function_body(file, source, pipeline);
-                for local in ["profiles_dir", "timeout"] {
-                    assert!(
-                        !checked.contains(local) && !workflow.contains(local),
-                        "{local} belongs in run_checked"
-                    );
-                }
-                "network.primary_client()"
-            }
-            _ => "context.primary_client()",
-        };
-        assert_called_between(
-            file,
-            source,
-            pipeline,
-            if *file == "payment.rs" {
-                "context.network_context()"
-            } else {
-                "mainnet_profiles_dir()"
-            },
-            if *file == "payment.rs" {
-                "load()?"
-            } else {
-                "load_mainnet_policy_engine("
-            },
-            client_call,
+    let checked = item("payment.rs", PAYMENT, "pub struct CheckedPayment");
+    let workflow = function_body("payment.rs", PAYMENT, PIPELINE);
+    for local in ["profiles_dir", "timeout"] {
+        assert!(
+            !checked.contains(local) && !workflow.contains(local),
+            "{local} belongs in run_checked"
         );
     }
+    // The pass settles, so the enablement verifies the snapshot's hosts
+    // before the client that serves the probe and the pass is built.
+    assert_called_between(
+        "payment.rs",
+        PAYMENT,
+        PIPELINE,
+        "context.network_context()",
+        "load()?",
+        "network.primary_client()",
+    );
 }
 
 #[test]
 fn each_mainnet_pipeline_checks_the_audit_writer_between_the_fee_cap_and_the_witness() {
-    for (file, source, pipeline) in MAINNET_VERBS {
-        assert_called_between(
-            file,
-            source,
-            pipeline,
-            "check_classic_fee_cap_signed(",
-            "audit_acquisition::for_origin(",
-            "obtain_classic_witness_bound(",
-        );
-    }
+    assert_called_between(
+        "payment.rs",
+        PAYMENT,
+        PIPELINE,
+        "check_classic_fee_cap_signed(",
+        "audit_acquisition::for_origin(",
+        "obtain_classic_witness_bound(",
+    );
 }
 
 #[test]
 fn no_mainnet_step_builds_a_context_from_the_profile() {
-    for (file, source, pipeline) in MAINNET_VERBS {
-        let pipeline = item(file, source, pipeline);
-        assert!(
-            !pipeline.contains("NetworkContext::from_profile("),
-            "{file}: the mainnet pipeline takes its context from the write context"
-        );
-    }
+    assert!(
+        !item("payment.rs", PAYMENT, PIPELINE).contains("NetworkContext::from_profile("),
+        "payment.rs: the mainnet pipeline takes its context from the write context"
+    );
     assert!(
         !production_half(MAINNET_WRITE).contains("NetworkContext::from_profile("),
         "common/mainnet_write.rs: the shared steps take their context from the write context"

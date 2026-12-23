@@ -273,6 +273,8 @@ struct PayResult {
 
 pub(super) struct PaymentFlags<'a> {
     pub source: Option<&'a str>,
+    /// The flag that names `source` in a refusal.
+    pub source_flag: &'static str,
     pub sign_with_ledger: bool,
     pub secret_env: Option<&'a str>,
     pub account_index: u32,
@@ -286,6 +288,7 @@ impl PayArgs {
     fn flags(&self) -> PaymentFlags<'_> {
         PaymentFlags {
             source: self.source.as_deref(),
+            source_flag: "--source",
             sign_with_ledger: self.sign_with_ledger,
             secret_env: self.secret_env.as_deref(),
             account_index: self.account_index,
@@ -673,6 +676,9 @@ pub(super) async fn run_payment(
             async || match request {
                 Request::Pay(_) => payment_signer(args, profile, name, "pay-commit").await,
                 Request::Claim(_) => payment_signer(args, profile, name, "claim-commit").await,
+                Request::Create(_) => {
+                    payment_signer(args, profile, name, "create-account-commit").await
+                }
                 Request::Trustline(trustline) => {
                     let signer =
                         enrolled_keyring_signer(name, profile, trustline.source, None).await?;
@@ -711,7 +717,7 @@ pub(super) async fn run_payment(
 /// The code of a policy engine that cannot be built.
 fn engine_code(request: Request<'_>) -> &'static str {
     match request {
-        Request::Pay(_) | Request::Claim(_) => "policy.engine_unavailable",
+        Request::Pay(_) | Request::Claim(_) | Request::Create(_) => "policy.engine_unavailable",
         Request::Trustline(_) => "trustline.policy_engine_unavailable",
     }
 }
@@ -779,9 +785,10 @@ pub(super) async fn payment_signer(
                 profile_name,
                 profile,
                 stellar_agent_network::keyring::EnrolledRole::Agent,
-                Some((source, "--source")),
+                Some((source, args.source_flag)),
             )?;
-            ledger_signer_after_preflight(&identity, args.account_index, source, "--source").await?
+            ledger_signer_after_preflight(&identity, args.account_index, source, args.source_flag)
+                .await?
         }
         (false, Some(var_name)) => {
             let identity = runtime_env_signer_preflight(profile)?;
@@ -790,7 +797,7 @@ pub(super) async fn payment_signer(
             let derived = signer.public_key().await?.to_string().to_string();
             if derived != source {
                 return Err(AuthError::SignerKeyMismatch {
-                    what: "--source",
+                    what: args.source_flag,
                     expected: source.to_owned(),
                     got: derived,
                 }
@@ -985,18 +992,20 @@ where
     let verb = payment.verb();
     let tool = payment.tool();
     let engine_code = engine_code(payment);
-    let (consumer, source_flag, recheck) = match payment {
-        Request::Pay(_) => (ClassicCliConsumer::Pay, "--source", None),
-        Request::Claim(_) => (ClassicCliConsumer::Claim, "--source", None),
-        Request::Trustline(trustline) => (
-            ClassicCliConsumer::Trustline,
-            "--from",
-            Some(&*trustline.recheck),
-        ),
+    let (consumer, recheck) = match payment {
+        Request::Pay(_) => (ClassicCliConsumer::Pay, None),
+        Request::Claim(_) => (ClassicCliConsumer::Claim, None),
+        Request::Trustline(trustline) => (ClassicCliConsumer::Trustline, Some(&*trustline.recheck)),
+        Request::Create(_) => (ClassicCliConsumer::CreateAccount, None),
     };
-    let pay = matches!(payment, Request::Pay(_));
-    require_v1_engine(verb, &context)?;
-    if !pay {
+    // The terms of a creation answer before the engine check, and those of a
+    // payment and a creation before the keyring.
+    let creates = matches!(payment, Request::Create(_));
+    let late_keyring = creates || matches!(payment, Request::Pay(_));
+    if !creates {
+        require_v1_engine(verb, &context)?;
+    }
+    if !late_keyring {
         init_keyring()?;
     }
     let profiles_dir = mainnet_profiles_dir()?;
@@ -1005,7 +1014,10 @@ where
         payment.checked(
             &context,
             || {
-                if pay {
+                if creates {
+                    require_v1_engine(verb, &context)?;
+                }
+                if late_keyring {
                     init_keyring()?;
                 }
                 Ok(load_mainnet_policy_engine(
@@ -1044,7 +1056,7 @@ where
                     probe_deadline: stellar_agent_network::PRE_SEND_BUDGET,
                     submit_timeout: submit_timeout(args.timeout_seconds, profile),
                     source: prepared.source,
-                    source_flag,
+                    source_flag: args.source_flag,
                     signer,
                     policy: prepared.policy,
                     evaluation: prepared.evaluation,
@@ -2018,7 +2030,7 @@ pub(crate) mod tests {
         })
     }
 
-    fn fee_stats_result(p95: &str, p99: &str) -> serde_json::Value {
+    pub(crate) fn fee_stats_result(p95: &str, p99: &str) -> serde_json::Value {
         serde_json::json!({
             "sorobanInclusionFee": fee_stat_json("300", "400"),
             "inclusionFee": fee_stat_json(p95, p99),
@@ -2177,8 +2189,28 @@ pub(crate) mod tests {
                 bounds::terms(&standard.envelope_xdr, &protected.envelope_xdr);
             }
         }
+        let creation = stellar_agent_network::payment::Creation {
+            business_id: None,
+            source: SOURCE_G,
+            fee: Some("137"),
+            balance: Box::new(|| Ok(StellarAmount::from_stroops(20_000_000))),
+            account: Box::new(|| Ok(DEST_G.to_owned())),
+        };
+        let create = async |profile: &Profile| {
+            let source = stellar_agent_network::fetch_account(&client, SOURCE_G, &[]).await;
+            creation
+                .build_for_test(&client, &context, profile, source.unwrap())
+                .await
+                .map_err(|error| payment_error(error, "accounts create"))
+        };
+        let standard_profile = bounds::profile(false, SOURCE_G, &context.rpc_url);
+        let standard = create(&standard_profile).await.unwrap();
+        let protected = create(&profile).await.unwrap();
+        bounds::terms(&standard.envelope_xdr, &protected.envelope_xdr);
         drop(clock);
         let _failure = stellar_agent_network::clock::set_clock_error_for_test();
+        let error = create(&profile).await.err().unwrap();
+        assert_eq!(error.error.unwrap().code, "wallet.clock_error");
         let error = args
             .payment()
             .build_unsigned_envelope(
@@ -5122,6 +5154,7 @@ pub(crate) mod tests {
         #[tokio::test]
         #[serial_test::serial]
         async fn changed_policy_before_record_refuses_full_and_submit_without_reserving() {
+            use crate::commands::accounts::create;
             let _isolation = zero_config();
             let (_ledger, calls) = counted_ledger();
             let source = enrolled_test_g();
@@ -5129,10 +5162,11 @@ pub(crate) mod tests {
             args.source = Some(source.clone());
             args.destination = DEST_G.into();
             let mut signed = None;
-            for (name, changed, submit) in [
-                ("ledger-payment", false, false),
-                ("changed-payment", true, false),
-                ("changed-submit", true, true),
+            for (name, changed, submit, creates) in [
+                ("ledger-payment", false, false, false),
+                ("changed-payment", true, false, false),
+                ("changed-submit", true, true, false),
+                ("changed-creation", true, false, true),
             ] {
                 args.sign_with_ledger = !submit;
                 if submit {
@@ -5140,6 +5174,8 @@ pub(crate) mod tests {
                 }
                 let tool = if submit {
                     "stellar_pay_commit"
+                } else if creates {
+                    "stellar_create_account"
                 } else {
                     "stellar_pay"
                 };
@@ -5157,15 +5193,34 @@ pub(crate) mod tests {
                 crate::test_rpc::install_signed_policy(&profile, name, &body);
                 if changed {
                     let before = calls.get();
-                    let code = run_admitted(
-                        &args,
-                        &ResolvedProfileName::from_flag(name),
-                        &profile,
-                        ProfileOrigin::Persisted,
-                        &context,
-                        || Ok(()),
-                    )
-                    .await;
+                    let resolved = ResolvedProfileName::from_flag(name);
+                    let origin = ProfileOrigin::Persisted;
+                    let code = if creates {
+                        let args = create::tests::try_parse_create(&[
+                            "create",
+                            DEST_G,
+                            "--sponsor",
+                            &source,
+                            "--starting-balance",
+                            "1 XLM",
+                            "--sign-with-ledger",
+                            "--output",
+                            "json",
+                        ])
+                        .unwrap();
+                        create::run_admitted(
+                            &args,
+                            &source,
+                            &resolved,
+                            &profile,
+                            origin,
+                            &context,
+                            || Ok(()),
+                        )
+                        .await
+                    } else {
+                        run_admitted(&args, &resolved, &profile, origin, &context, || Ok(())).await
+                    };
                     let response = last_rendered();
                     assert_eq!(code, 1, "{response}");
                     let refusal = &response["error"];
@@ -5173,13 +5228,12 @@ pub(crate) mod tests {
                         refusal["code"], "submission.record_unavailable",
                         "{response}"
                     );
-                    assert!(
-                        refusal["message"]
-                            .as_str()
-                            .unwrap()
-                            .contains("the signed policy changed after pay evaluated it")
-                    );
-                    assert_eq!(calls.get() - before, usize::from(!submit));
+                    let verb = if creates { "accounts create" } else { "pay" };
+                    assert!(refusal["message"].as_str().unwrap().contains(&format!(
+                        "the signed policy changed after {verb} evaluated it"
+                    )));
+                    // A creation prepares its record before it asks the signer.
+                    assert_eq!(calls.get() - before, usize::from(!submit && !creates));
                     assert!(!sent(&primary).await);
                     assert!(audit_rows(&profile, "value_action_pending").is_empty());
                     assert!(
@@ -6349,16 +6403,9 @@ pub(crate) mod tests {
 
         /// The payment the endpoint was asked to send.
         async fn sent_payment(server: &MockServer) -> PaymentOp {
-            let sends: Vec<serde_json::Value> = server
-                .received_requests()
-                .await
-                .unwrap()
-                .iter()
-                .filter_map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).ok())
-                .filter(|body| body["method"] == "sendTransaction")
-                .collect();
+            let sends = crate::test_rpc::sent_envelopes(server).await;
             assert_eq!(sends.len(), 1, "one send");
-            payment_of(sends[0]["params"]["transaction"].as_str().unwrap())
+            payment_of(&sends[0])
         }
 
         /// A primary and an oracle that both report the signer, the
@@ -11030,7 +11077,11 @@ pub(crate) mod tests {
                 .as_str()
                 .unwrap_or_else(|| panic!("{}", run.envelope));
             assert_eq!(
-                i64::from(crate::commands::policy_engine::envelope_total_fee(xdr).unwrap()),
+                i64::from(
+                    stellar_agent_network::operation_entry::envelope_facts(xdr)
+                        .unwrap()
+                        .total_fee_stroops
+                ),
                 ENVELOPE_FEE,
                 "the returned envelope carries the fee the margin leaves room for"
             );

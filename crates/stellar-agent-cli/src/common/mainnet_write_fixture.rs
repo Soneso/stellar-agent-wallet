@@ -1373,15 +1373,7 @@ impl MainnetFixture {
 
     /// The envelopes the primary was asked to send, base64.
     pub(crate) async fn sent_envelopes(&self) -> Vec<String> {
-        self.primary
-            .received_requests()
-            .await
-            .unwrap()
-            .iter()
-            .map(|request| serde_json::from_slice::<Value>(&request.body).unwrap())
-            .filter(|body| body["method"] == "sendTransaction")
-            .map(|body| body["params"]["transaction"].as_str().unwrap().to_owned())
-            .collect()
+        crate::test_rpc::sent_envelopes(&self.primary).await
     }
 
     /// Asserts that `envelope` carries exactly one signature, verifying

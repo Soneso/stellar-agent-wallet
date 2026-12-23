@@ -560,8 +560,8 @@ impl Verb {
         .await
     }
 
-    /// Runs the verb on `fixture` under `business_id` for `intent`; a
-    /// testnet fixture signs from the seed in [`AGENT_VAR`].
+    /// Runs the verb on `fixture` under `business_id` for `intent` with
+    /// the `auto` fee; a testnet fixture signs from the seed in [`AGENT_VAR`].
     async fn run(
         self,
         fixture: &MainnetFixture,
@@ -575,6 +575,7 @@ impl Verb {
         let (code, envelope) = match self {
             Self::Pay => {
                 let mut args = pay::mainnet_args(fixture);
+                args.fee = Some("auto".to_owned());
                 args.business_id = business_id;
                 args.secret_env = signer;
                 if other {
@@ -585,6 +586,7 @@ impl Verb {
             }
             Self::Claim => {
                 let mut args = claim::mainnet_args(fixture);
+                args.fee = Some("auto".to_owned());
                 args.business_id = business_id;
                 args.secret_env = signer;
                 if other {
@@ -597,6 +599,7 @@ impl Verb {
             }
             Self::CreateAccount => {
                 let mut args = create::mainnet_args(fixture);
+                args.fee = Some("auto".to_owned());
                 args.business_id = business_id;
                 args.secret_env = signer;
                 if other {
@@ -607,6 +610,7 @@ impl Verb {
             }
             Self::Trustline => {
                 let mut args = trustline::mainnet_args(fixture);
+                args.classic_base = Some("auto".to_owned());
                 args.business_id = business_id;
                 if testnet {
                     args.asset = testnet_asset();
@@ -717,14 +721,13 @@ impl Effects {
 
 /// The primary requests a rerun sends before its lookup answers. They are the
 /// endpoint identity and readiness checks, then the reads each verb makes under
-/// the readiness deadline. A payment and a claim, whose identity the arguments
-/// name, read nothing. An account creation reads the sponsor, and a trustline
-/// reads the issuer and the source.
+/// the readiness deadline. A payment, an account creation and a claim, whose
+/// identity the arguments name, read nothing. A trustline reads the issuer and
+/// the source.
 fn methods_before_lookup(verb: Verb) -> Vec<String> {
     let checks = ["getNetwork", "getHealth", "getLedgers"];
     let reads: &[&str] = match verb {
-        Verb::Pay | Verb::Claim => &[],
-        Verb::CreateAccount => &["getLedgerEntries"],
+        Verb::Pay | Verb::CreateAccount | Verb::Claim => &[],
         Verb::Trustline => &["getLedgerEntries"; 2],
     };
     checks
@@ -778,7 +781,7 @@ async fn every_value_verb_replays_its_business_id() {
         assert_eq!(
             fixture.primary_methods().await[requests..],
             methods_before_lookup(verb),
-            "{verb:?}: the rerun builds nothing"
+            "{verb:?}: the rerun reads no fee and builds nothing"
         );
         let data = &retried.envelope["data"];
         assert_eq!(
@@ -1150,8 +1153,14 @@ async fn every_value_verb_refuses_another_intent_under_its_business_id() {
         let first = verb.run(&fixture, Some(&id), Intent::Default, false).await;
         assert_eq!(first.code, 0, "{verb:?}: {}", first.envelope);
         let before = Effects::of(&fixture).await;
+        let requests = fixture.primary_methods().await.len();
 
         let other = verb.run(&fixture, Some(&id), Intent::Other, false).await;
+        assert_eq!(
+            fixture.primary_methods().await[requests..],
+            methods_before_lookup(verb),
+            "{verb:?}: the conflict reads no fee and builds nothing"
+        );
         assert_eq!(other.code, 1, "{verb:?}: {}", other.envelope);
         assert_eq!(
             other.error_code(),

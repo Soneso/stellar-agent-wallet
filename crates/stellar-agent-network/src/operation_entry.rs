@@ -5,8 +5,9 @@
 //! helpers here build the canonical intent of a classic request and the record
 //! slot that binds it, look the record up and open it, and render the answer a
 //! retry of a retained operation receives. Standard testnet echoes supplied
-//! ids. Behind the protected testnet write latch, CLI `pay`, the classic MCP
-//! tools and both x402 payment tools also retain operations on testnet.
+//! ids. Behind the protected testnet write latch, CLI `pay`, `claim`,
+//! `trustline` and sponsored `accounts create`, the classic MCP tools and both
+//! x402 payment tools also retain operations on testnet.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};

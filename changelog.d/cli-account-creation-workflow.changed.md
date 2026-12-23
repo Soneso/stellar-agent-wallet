@@ -1,0 +1,3 @@
+- Run sponsored `accounts create` through the payment workflow of the network crate, which `pay`, `claim`, and `trustline` use.
+- On mainnet, look up a sponsored `accounts create` business id before reading the sponsor account and the fee. A completed or conflicting id answers without those reads.
+- Name the mainnet protections of the profile when `accounts create --generate` refuses. The code `accounts.create.generate_refused_on_mainnet` stays.

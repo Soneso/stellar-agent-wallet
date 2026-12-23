@@ -445,7 +445,7 @@
 # The matrix covers standard/protected requirements, actual/mismatched/custom passphrases,
 # millisecond boundaries, clock errors, explicit bounds and the legacy adapter.
 # stellar-agent-cli / bin:stellar-agent / commands::pay::tests::protected_pay_build_uses_profile_bounds
-# stellar-agent-cli / bin:stellar-agent / commands::accounts::create::tests::protected_create_build_uses_profile_bounds
+# The pay test also covers sponsored account creation.
 # stellar-agent-cli / bin:stellar-agent / commands::claim::tests::protected_claim_build_uses_profile_bounds
 # stellar-agent-cli / bin:stellar-agent / commands::trustline::tests::protected_trustline_build_uses_profile_bounds
 # These compare standard/protected testnet assembly, errors, terms and hashes.
@@ -1634,8 +1634,7 @@ tests = [
 # signer: a writer held from the start refuses at the business id lookup
 # of classic_start, and a writer taken after that lookup, on a resumed
 # operation, refuses at the audit preflight before the witness
-# (`checked` in crates/stellar-agent-network/src/payment.rs for the
-# trustline, `run_mainnet_pipeline` in commands/accounts/create.rs).
+# (`checked` in crates/stellar-agent-network/src/payment.rs).
 
 [[cell]]
 claim = "audit.writer_before_signer_mainnet"

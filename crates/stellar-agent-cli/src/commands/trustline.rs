@@ -281,6 +281,7 @@ impl TrustlineArgs {
     fn flags(&self) -> PaymentFlags<'_> {
         PaymentFlags {
             source: Some(&self.from),
+            source_flag: "--from",
             sign_with_ledger: false,
             secret_env: None,
             account_index: 0,

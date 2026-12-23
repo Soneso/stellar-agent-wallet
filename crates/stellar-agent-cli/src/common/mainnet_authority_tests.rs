@@ -1102,14 +1102,10 @@ async fn cli_policy_refusals_render_once_at_the_boundary() {
     assert!(!body.contains("unexpected_decision()"));
     assert!(body.contains("MainnetAuthority::from_decision(&decision, None)"));
     assert!(body.contains("AuthorityRefusal::Internal(error)"));
-    for source in [
-        include_str!("../commands/pay.rs"),
-        include_str!("../commands/accounts/create.rs"),
-    ] {
-        let start = source.find("evaluate_mainnet_policy(").unwrap();
-        let boundary = &source[start..start + source[start..].find("\n}").unwrap()];
-        assert_eq!(boundary.matches("render_authority_refusal(").count(), 1);
-    }
+    let source = include_str!("../commands/pay.rs");
+    let start = source.find("evaluate_mainnet_policy(").unwrap();
+    let boundary = &source[start..start + source[start..].find("\n}").unwrap()];
+    assert_eq!(boundary.matches("render_authority_refusal(").count(), 1);
 }
 
 /// Under a decision that requires approval, every mainnet value verb refuses

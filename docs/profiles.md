@@ -1631,7 +1631,7 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 | `approval.origin_profile_mismatch` | The profile RP differs from the signed origin's host. |
 | `approval.listener_busy` | The configured socket of a one-shot consent or enrollment listener is occupied; use the running inbox. Persistent serve reports the bind failure as `internal.unexpected_state`. |
 | `approve.yes_refused_on_mainnet` | On mainnet, `--yes` refuses before store access in either build. |
-| `accounts.create.generate_refused_on_mainnet` | Mainnet creation requires a destination public key. Generated-key creation is a testnet convenience. |
+| `accounts.create.generate_refused_on_mainnet` | Creation on a profile with mainnet protections requires a destination public key. Generated keys are for standard testnet. |
 
 Policy denials retain their `policy.deny.*` codes, and balance floor denials
 retain their `account.*` codes. The installed skill

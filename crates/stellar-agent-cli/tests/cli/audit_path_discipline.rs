@@ -774,139 +774,113 @@ fn signing_verbs_acquire_the_writer_before_submit() {
 fn value_verbs_evaluate_policy_before_the_audit_preflight() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
 
-    for (file, policy_calls, preflight_calls, sign_calls, witness_calls) in [
+    let file = "../../stellar-agent-network/src/payment.rs";
+    let source = std::fs::read_to_string(src.join(file)).expect("read source");
+    let production = production_half(&source);
+    let staged = stellar_agent_test_support::source_order::function_body(
+        file,
+        production,
+        "Mode::Sign(xdr) | Mode::Submit(xdr) => {",
+    );
+    assert!(
+        staged.contains(".supplied("),
+        "Sign and Submit must check the supplied envelope"
+    );
+
+    use stellar_agent_test_support::source_order::assert_calls_in_order;
+    for (function, calls) in [
         (
-            "../../stellar-agent-network/src/payment.rs",
-            &["evaluate(", ".supplied("][..],
-            &["audit_acquisition::for_origin("][..],
-            &[
-                "attach_signature(",
-                "submit_transaction_and_wait(",
-                "execute(",
-            ][..],
-            &[][..],
+            "fn check_guards(",
+            &["check.await?", "cap()?", ".check_native_spendable("][..],
         ),
         (
-            "commands/accounts/create.rs",
-            &["evaluate_create_policy(", "evaluate_mainnet_policy("][..],
-            &["audit_acquisition::for_origin("][..],
-            &["sponsored_create(", "authorize_and_submit("][..],
-            &["obtain_classic_witness("][..],
+            "fn run<",
+            &[
+                ".evaluate(",
+                ".check_affordable(",
+                ".check_guards(",
+                "check_built_fee_cap(",
+                ".witness(",
+                "audit_acquisition::for_origin(",
+                "build_recorder(",
+                "signer()",
+                "submit_transaction_and_wait(",
+            ][..],
+        ),
+        (
+            "(Request::Claim(_) | Request::Create(_), Mode::Full) => {",
+            &["prepare(now_ms)", "sign(&mut result.envelope_xdr)"],
+        ),
+        (
+            "Mode::Sign(xdr) | Mode::Submit(xdr) => {",
+            &[
+                "check_envelope_address_forms(",
+                "init()",
+                "checked_client(",
+                ".reconcile(",
+                "load_gate()",
+                ".supplied(",
+            ],
+        ),
+        (
+            "fn checked<",
+            &[
+                "claimable_balance_ids(",
+                "evaluate(",
+                ".check_affordable(",
+                ".check_guards(",
+                "check_classic_fee_cap_signed(",
+                "obtain_classic_witness_bound(",
+                "witnessed_claim_payload(",
+                "require_retained_witnessed_claim(",
+                "execute(",
+            ],
         ),
     ] {
-        let source = std::fs::read_to_string(src.join(file)).expect("read source");
-        let production = production_half(&source);
-        if file == "../../stellar-agent-network/src/payment.rs" {
-            let staged = stellar_agent_test_support::source_order::function_body(
-                file,
-                production,
-                "Mode::Sign(xdr) | Mode::Submit(xdr) => {",
-            );
-            assert!(
-                staged.contains(".supplied("),
-                "Sign and Submit must check the supplied envelope"
-            );
+        assert_calls_in_order(file, production, function, calls);
+    }
+    assert_calls_in_order(
+        "entry.rs",
+        include_str!("../../../stellar-agent-claimable/src/entry.rs"),
+        "fn guard_claim(",
+        &[
+            "require_claimant(",
+            "require_predicate_satisfied(",
+            "fetch_trustline_state(",
+            "check_trustline(",
+        ],
+    );
+    let policies = call_indices(production, &["evaluate(", ".supplied("]);
+    let preflights = call_indices(production, &["audit_acquisition::for_origin("]);
+    let signs = call_indices(
+        production,
+        &[
+            "attach_signature(",
+            "submit_transaction_and_wait(",
+            "execute(",
+        ],
+    );
 
-            use stellar_agent_test_support::source_order::assert_calls_in_order;
-            for (function, calls) in [
-                (
-                    "fn check_guards(",
-                    &["check.await?", "cap()?", ".check_native_spendable("][..],
-                ),
-                (
-                    "fn run<",
-                    &[
-                        ".evaluate(",
-                        ".check_guards(",
-                        "check_built_fee_cap(",
-                        ".witness(",
-                        "audit_acquisition::for_origin(",
-                        "build_recorder(",
-                        "signer()",
-                        "submit_transaction_and_wait(",
-                    ][..],
-                ),
-                (
-                    "(Request::Claim(_), Mode::Full) => {",
-                    &["prepare(now_ms)", "sign(&mut result.envelope_xdr)"],
-                ),
-                (
-                    "Mode::Sign(xdr) | Mode::Submit(xdr) => {",
-                    &[
-                        "check_envelope_address_forms(",
-                        "init()",
-                        "checked_client(",
-                        ".reconcile(",
-                        "load_gate()",
-                        ".supplied(",
-                    ],
-                ),
-                (
-                    "fn checked<",
-                    &[
-                        "claimable_balance_ids(",
-                        "evaluate(",
-                        ".check_guards(",
-                        "check_classic_fee_cap_signed(",
-                        "obtain_classic_witness_bound(",
-                        "witnessed_claim_payload(",
-                        "require_retained_witnessed_claim(",
-                        "execute(",
-                    ],
-                ),
-            ] {
-                assert_calls_in_order(file, production, function, calls);
-            }
-            assert_calls_in_order(
-                "entry.rs",
-                include_str!("../../../stellar-agent-claimable/src/entry.rs"),
-                "fn guard_claim(",
-                &[
-                    "require_claimant(",
-                    "require_predicate_satisfied(",
-                    "fetch_trustline_state(",
-                    "check_trustline(",
-                ],
-            );
-        }
-        let policies = call_indices(production, policy_calls);
-        let preflights = call_indices(production, preflight_calls);
-        let signs = call_indices(production, sign_calls);
-        if !witness_calls.is_empty() {
-            let witnesses = call_indices(production, witness_calls);
-            assert_eq!(witnesses.len(), 1, "{file}: one witness call");
-            let witness = witnesses[0];
-            assert!(
-                policies.iter().any(|&p| p < witness),
-                "{file}: policy before witness"
-            );
-            assert!(
-                signs.iter().all(|&s| witness < s),
-                "{file}: witness before signer"
-            );
-        }
+    assert!(
+        !preflights.is_empty(),
+        "{file}: no audit pre-flight call found"
+    );
 
+    let mut prev_preflight = 0usize;
+    for &preflight in &preflights {
         assert!(
-            !preflights.is_empty(),
-            "{file}: no audit pre-flight call found"
-        );
-
-        let mut prev_preflight = 0usize;
-        for &preflight in &preflights {
-            assert!(
-                policies
-                    .iter()
-                    .any(|&p| p > prev_preflight && p < preflight),
-                "{file}: the pre-flight at byte {preflight} has no policy-eval \
+            policies
+                .iter()
+                .any(|&p| p > prev_preflight && p < preflight),
+            "{file}: the pre-flight at byte {preflight} has no policy-eval \
                  call in its own stage before it (deny-first violated)"
-            );
-            assert!(
-                signs.iter().any(|&s| s > preflight),
-                "{file}: the pre-flight at byte {preflight} has no signing \
+        );
+        assert!(
+            signs.iter().any(|&s| s > preflight),
+            "{file}: the pre-flight at byte {preflight} has no signing \
                  step after it"
-            );
-            prev_preflight = preflight;
-        }
+        );
+        prev_preflight = preflight;
     }
     let source =
         std::fs::read_to_string(src.join("commands/pool/init.rs")).expect("pool init source");
