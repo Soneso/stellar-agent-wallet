@@ -179,7 +179,7 @@ use crate::common::profile_access::{
     ProfileOrigin, init_keyring_for_origin, injected_profile_load,
     load_profile_or_synthesize_testnet_with,
 };
-use crate::common::render::{print_table_error, render_json, sanitize_for_table};
+use crate::common::render::{print_error, render_json, sanitize_for_table};
 use crate::common::signer_ceremony::{
     MainnetSignerChoice, SignerCeremonyOutcome, ledger_signer_after_preflight,
     require_enrolled_signer, runtime_env_signer_preflight, runtime_signer_preflight,
@@ -942,18 +942,6 @@ fn destination_lines(destinations: &DestinationFields) -> Vec<String> {
                 )
             })
             .collect(),
-    }
-}
-
-fn print_error(envelope: &Envelope<()>, format: OutputFormat) {
-    match format {
-        OutputFormat::Table => {
-            if let Some(err) = &envelope.error {
-                print_table_error(&err.code, " — ", &sanitize_for_table(&err.message));
-            }
-        }
-        // Json and all unknown formats: delegate to shared render_json.
-        _ => render_json(envelope),
     }
 }
 

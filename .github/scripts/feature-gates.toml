@@ -20,7 +20,7 @@ crate = [
   {name = "stellar-agent-mcp", positive = 42, negative = 7, mixed = 0, cfg_attr = 0, cfg_macro = 3, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-mcp-macros", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-mpp", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
-  {name = "stellar-agent-network", positive = 85, negative = 5, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-network", positive = 84, negative = 5, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-nonce", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-pool", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-sep10", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
@@ -95,7 +95,6 @@ retained = [
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/context::enum Mainnet", change = "checked-write-context", reason = "The mainnet marker is exhaustive and empty without mainnet write support."},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/context::struct Mainnet", change = "checked-write-context", reason = "Only checked construction mints the mainnet marker with mainnet write support."},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/context::impl MainnetWriteContext::fn checked", change = "checked-write-context", reason = "The compatibility entry refuses before effects without mainnet write support."},
-  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/context::impl MainnetWriteContext::fn build", change = "checked-write-context", reason = "The mainnet marker mint requires mainnet write support."},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/context::enum Mainnet", change = "typed-authorization-header", reason = "The empty off marker supports authorization_header_mainnet_not_constructible_off and authorization_mainnet_not_constructible_off without granting construction."},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::mod enabled::impl EvaluationFrame<'a, C>::fn hydrate", change = "policy-dispatch-snapshot", reason = "The Mainnet-only observer of the image instant is test-only; the production frame is shared."},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::mod enabled::impl Pending<'_, C>::fn mint", change = "classic-authorization-mint", reason = "The existing Mainnet contender observer remains test-only; shared contention uses the ledger seam."},
@@ -446,6 +445,7 @@ ungated = [
   {crate = "stellar-agent-cli", identity = "stellar-agent-cli:src/common/mainnet_confirm::fn shown_summaries", change = "classic-execution-core"},
   {crate = "stellar-agent-cli", identity = "stellar-agent-cli:src/test_rpc::impl ClassicRpc::fn advance_sequence", change = "classic-execution-core"},
   {crate = "stellar-agent-cli", identity = "stellar-agent-cli:src/test_rpc::impl ClassicRpc::fn with_close_clock", change = "classic-execution-core"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/context::impl MainnetWriteContext::fn build", change = "checked-write-context"},
 ]
 moved = [
   {crate = "stellar-agent-x402", from = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign", to = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign_and_timeout", change = "x402-authority-hooks"},

@@ -108,7 +108,9 @@ impl WalletServer {
             .map_err(Ok)?;
         // Enforce primary operational readiness after replay lookup and before
         // any execution account or ancillary reads on this commit.
-        if let Err(error) = self.check_write_endpoint_ready(&client, deadline).await {
+        if let Err(error) =
+            stellar_agent_network::operational::operational_check(&client, deadline).await
+        {
             return Err(Ok(crate::tools::common::endpoint_refusal_result(&error)));
         }
         Ok((client, target, deadline))

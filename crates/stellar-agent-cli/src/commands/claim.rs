@@ -24,18 +24,21 @@
 //! (`ledger.insufficient_balance`). Claiming credits the account, so the
 //! affordability check covers only the transaction fee, not the claimed amount.
 //!
-//! # Mainnet
+//! # Protected profiles
 //!
-//! On a mainnet profile only the full pipeline runs: `--build-only`,
-//! `--sign-only` and `--submit-only` refuse with
-//! `network.mainnet_write_forbidden` before the write context, the keyring
-//! and any request; the profile and the selection variable are read earlier.
+//! On a protected profile only the full pipeline runs: `--build-only`,
+//! `--sign-only` and `--submit-only` refuse before the write context, the
+//! keyring and any request; the profile and the selection variable are read
+//! earlier. Mainnet refuses with `network.mainnet_write_forbidden`, and testnet
+//! with mainnet protections with `profile.protected_writes_unavailable`.
 //! A build without the `mainnet-write` feature refuses every mainnet run with
-//! that code. With the feature, the run takes the stored profile of an
-//! explicit `--profile` selection, a verified signed policy with a
-//! `[mainnet]` table and its enablement, the enrolled signer, and the
-//! independent witness the effective witness rule requires. Under `allow` the
-//! run signs with policy authority and no passkey ceremony. An
+//! `network.mainnet_write_forbidden`. Checked execution requires
+//! `--business-id` and uses the stored profile of an explicit `--profile`
+//! selection, a verified signed policy with a `[protections]` or `[mainnet]`
+//! table and its enablement, the enrolled signer, and the independent witness
+//! the effective witness rule requires. A retry with the same id resumes an
+//! operation that can still go on, or returns its stored state. Under `allow`
+//! the run signs with policy authority and no passkey ceremony. An
 //! `approval_above` escalation or a `require_approval` rule runs the passkey
 //! ceremony, which records consent from an approval credential in the signed
 //! policy. The seed is read and the Ledger opened only after the wallet claims
@@ -60,8 +63,8 @@
 //! `resolve_software_signer_from_env`) or `--sign-with-ledger` (hardware
 //! signer; no seed ever in process memory). The public key derived from the
 //! signer is compared against `--source` before any signing. A protected
-//! profile refuses `--secret-env` before identity preflight; on mainnet,
-//! omitting signer flags signs with the enrolled seed in the keyring.
+//! profile refuses `--secret-env` before identity preflight, and signs with
+//! the enrolled seed in the keyring when no signer flag is given.
 //!
 //! # Operator policy evaluation
 //!
@@ -278,7 +281,7 @@ pub(crate) struct ClaimArgs {
     pub fee: Option<String>,
 
     /// Name of the environment variable that holds the S-strkey secret key.
-    /// Protected profiles refuse this flag. Mainnet can use the enrolled seed.
+    /// Protected profiles refuse this flag and can use the enrolled seed.
     #[arg(long, value_name = "VAR", group = "signer_group")]
     pub secret_env: Option<String>,
 

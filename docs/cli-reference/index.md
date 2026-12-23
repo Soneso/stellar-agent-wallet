@@ -167,9 +167,9 @@ Without a signed approval origin, mainnet and protected Stellar Testnet profiles
 Both builds support this consent without granting transaction-signing authority.
 Protected-testnet remote selection uses the verified current policy's signed origin and the shared protected remote admission checks.
 Mainnet signed-origin consent retains its HTTPS listener.
-Headless consent on a local protected profile requires operator-open mode. Local protected consent refuses `--yes` and `--no-open`. Mainnet remote consent requires a signed approval origin.
+Headless consent on a local protected profile requires operator-open mode. Local protected consent refuses `--yes` and `--no-open`. Protected remote consent requires a signed approval origin.
 Without a display, local protected consent needs `--open-by-operator`, which prints the localhost URL once without invoking a browser opener.
-For mainnet with a signed approval origin, the HTTPS listener serves consent using an owner-pinned credential.
+For a protected profile with a signed approval origin, the HTTPS listener serves consent using an owner-pinned credential.
 The CLI prints the signed approval link without opening a browser or requiring a display.
 Ledger signing also requires this passkey ceremony when the CLI policy requires approval.
 After the ceremony the CLI verifies the consent against its durable record and exits 1 before signing on any refusal.

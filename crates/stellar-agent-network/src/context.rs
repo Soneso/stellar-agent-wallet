@@ -405,18 +405,23 @@ impl MainnetWriteContext {
     ) -> Result<Self, WalletError> {
         #[cfg(feature = "mainnet-write")]
         {
-            MainnetWriteContext::build(merged, resolved, profiles_dir, flags).map_err(|error| {
-                match error {
-                    crate::mainnet::refusal::AuthorizedPathError::Refused(precondition) => {
-                        tracing::warn!(
-                            path = "mainnet_write_context",
-                            precondition = precondition.label(),
-                            "mainnet write context refused"
-                        );
-                        stellar_agent_core::error::NetworkError::MainnetWriteForbidden.into()
-                    }
-                    crate::mainnet::refusal::AuthorizedPathError::Wallet(error) => error,
+            Self::from_selected(
+                Mainnet { _private: () },
+                merged,
+                resolved,
+                profiles_dir,
+                flags,
+            )
+            .map_err(|error| match error {
+                crate::mainnet::refusal::AuthorizedPathError::Refused(precondition) => {
+                    tracing::warn!(
+                        path = "mainnet_write_context",
+                        precondition = precondition.label(),
+                        "mainnet write context refused"
+                    );
+                    stellar_agent_core::error::NetworkError::MainnetWriteForbidden.into()
                 }
+                crate::mainnet::refusal::AuthorizedPathError::Wallet(error) => error,
             })
         }
         #[cfg(not(feature = "mainnet-write"))]
@@ -424,21 +429,6 @@ impl MainnetWriteContext {
             let _ = (merged, resolved, profiles_dir, flags);
             Err(stellar_agent_core::error::NetworkError::MainnetWriteForbidden.into())
         }
-    }
-    #[cfg(feature = "mainnet-write")]
-    fn build(
-        merged: &Profile,
-        resolved: &stellar_agent_core::profile::name::ResolvedProfileName,
-        profiles_dir: &std::path::Path,
-        flags: MainnetEndpointFlags,
-    ) -> Result<Self, crate::mainnet::refusal::AuthorizedPathError> {
-        Self::from_selected(
-            Mainnet { _private: () },
-            merged,
-            resolved,
-            profiles_dir,
-            flags,
-        )
     }
 }
 
@@ -2078,7 +2068,15 @@ mod tests {
         dir: &std::path::Path,
         flags: MainnetEndpointFlags,
     ) -> crate::mainnet::MainnetPrecondition {
-        match MainnetWriteContext::build(profile, resolved, dir, flags).unwrap_err() {
+        match MainnetWriteContext::from_selected(
+            Mainnet { _private: () },
+            profile,
+            resolved,
+            dir,
+            flags,
+        )
+        .unwrap_err()
+        {
             crate::mainnet::refusal::AuthorizedPathError::Refused(p) => p,
             error => unreachable!("{error:?}"),
         }
@@ -2363,7 +2361,8 @@ mod tests {
             crate::mainnet::MainnetPrecondition::DiskViewMismatch
         );
         assert!(
-            MainnetWriteContext::build(
+            MainnetWriteContext::from_selected(
+                Mainnet { _private: () },
                 &profile,
                 &resolved,
                 dir.path(),

@@ -194,8 +194,8 @@ pub struct StellarPayArgs {
 ///    `simulation.divergence`.
 /// 3. **Replay prevention:** the full 48-byte nonce (salt and tag) is
 ///    recorded in the in-memory `ReplayWindow` after verification.
-/// 4. **Mainnet admission:** a mainnet commit needs the V1 engine, a verified
-///    mainnet policy, and verified enablement. A missing requirement refuses
+/// 4. **Protected admission:** a protected commit needs the V1 engine, a verified
+///    matching policy, and verified enablement. A missing requirement refuses
 ///    with `network.mainnet_write_forbidden`.
 ///
 /// # SEP-29 re-check at commit time
@@ -289,7 +289,7 @@ pub struct StellarPayCommitArgs {
     /// Wallet-issued approval nonce from the simulate-step `approval` block.
     ///
     /// Required when the simulate step returned an `approval` block. On
-    /// mainnet a supplied nonce is verified under `Allow` too.
+    /// protected profiles a supplied nonce is verified under `Allow` too.
     /// The server checks an ordinary approval against the envelope hash and
     /// verifies a protected approval against its durable record.
     #[serde(default)]
@@ -301,9 +301,9 @@ pub struct StellarPayCommitArgs {
     /// <approval_nonce> --profile <name>` after the operator approves. On
     /// standard testnet, the operator confirms at a terminal or on the
     /// `approve serve` page. The server verifies the HMAC in constant time.
-    /// On mainnet, the operator approves with a passkey. The server checks
-    /// the durable approval and its presence receipt. A protected nonce
-    /// cannot authorize a standard testnet commit.
+    /// On protected profiles, the operator approves with a passkey. The
+    /// server checks the durable approval and its presence receipt. A
+    /// protected nonce cannot authorize a standard testnet commit.
     ///
     /// Required alongside `approval_nonce` when the policy engine requires
     /// approval. An absent, invalid, or expired proof returns
@@ -1874,8 +1874,8 @@ impl WalletServer {
     ///    `simulation.divergence`.
     /// 4. **Replay prevention:** the full 48-byte nonce (salt and tag) is
     ///    recorded in the in-memory `ReplayWindow` after verification.
-    /// 5. **Mainnet admission:** a mainnet commit needs the V1 engine, a
-    ///    verified mainnet policy, and verified enablement. A missing
+    /// 5. **Protected admission:** a protected commit needs the V1 engine, a
+    ///    verified matching policy, and verified enablement. A missing
     ///    requirement refuses with `network.mainnet_write_forbidden`.
     ///
     /// # Policy-evaluation order
@@ -1950,7 +1950,7 @@ impl WalletServer {
     #[tool(
         name = "stellar_pay_commit",
         description = "Sign and submit a Payment transaction (commit step). \
-                       On mainnet, ok:true and ledger describe the primary endpoint observation; \
+                       On a protected profile, ok:true and ledger describe the primary endpoint observation; \
                        the receipt stays unresolved until checked stellar_transaction_status recovery. \
                        An unresolved source and sequence refuses before signing with \
                        submission.tx_already_submitted and the blocking transaction hash. \

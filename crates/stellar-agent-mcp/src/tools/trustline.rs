@@ -183,7 +183,7 @@ pub struct StellarTrustlineCommitArgs {
     /// Wallet-issued approval nonce from the simulate-step `approval` block.
     ///
     /// Required when the simulate step returned an `approval` block. On
-    /// mainnet a supplied nonce is verified under `Allow` too.
+    /// protected profiles a supplied nonce is verified under `Allow` too.
     #[serde(default)]
     pub approval_nonce: Option<String>,
 
@@ -596,7 +596,7 @@ impl WalletServer {
                        The result carries operational {latest_ledger, close_time_unix, \
                        close_lag_seconds}, the endpoint ledger the readiness check observed. \
                        The approval response includes profile and chain_id. \
-                       On mainnet, a matching balance_floor rule adds an endpoint readiness \
+                       A matching balance_floor rule adds an endpoint readiness \
                        check and an operating account read. \
                        For an envelope commit, pass the envelope, expiry and nonce to stellar_trustline_commit. \
                        USDT is refused unconditionally. \
@@ -665,7 +665,7 @@ impl WalletServer {
         }
 
         // ── Business id ───────────────────────────────────────────────────────
-        // A mainnet call names its operation; the id is checked after the
+        // A protected call names its operation; the id is checked after the
         // argument and endpoint refusals above, so their codes stay.
         let business_id = match self.entry_business_id(&args.chain_id, args.business_id.as_deref())
         {
@@ -868,7 +868,7 @@ impl WalletServer {
     #[tool(
         name = "stellar_trustline_commit",
         description = "Sign and submit a ChangeTrust transaction (commit step). \
-                       On mainnet, ok:true and ledger describe the primary endpoint observation; \
+                       On a protected profile, ok:true and ledger describe the primary endpoint observation; \
                        the receipt stays unresolved until checked stellar_transaction_status recovery. \
                        An unresolved source and sequence refuses before signing with \
                        submission.tx_already_submitted and the blocking transaction hash. \
@@ -882,7 +882,7 @@ impl WalletServer {
                        returned an approval block. Pass business_id on a protected profile. Checks \
                        the envelope and issuer consent under current policy, \
                        obtains the cross-check witness, signs via keyring, and submits. \
-                       On mainnet, a matching balance_floor rule adds an endpoint readiness \
+                       A matching balance_floor rule adds an endpoint readiness \
                        check and an operating account read. \
                        Returns {tx_hash, ledger, cross_check}. \
                        On submission.tx_timeout the outcome is unknown: pass \

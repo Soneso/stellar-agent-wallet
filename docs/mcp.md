@@ -430,7 +430,7 @@ subsecond remainder remains usable, and an expired interval refuses before
 issuing a protocol nonce. Mainnet signing authority also ends at the earlier
 of the captured decision end and the operator witness expiry.
 
-On mainnet, `stellar_pay`, `stellar_create_account`, `stellar_trustline` and
+On a protected profile, `stellar_pay`, `stellar_create_account`, `stellar_trustline` and
 `stellar_claim` store the lasting intent under the business id. Their commits
 rebuild the envelope from that intent with a fresh sequence and deadline, so
 `nonce`, `expires_at_unix_ms` and `envelope_xdr` are optional there and a
@@ -442,12 +442,12 @@ arguments must name the stored intent, or it refuses with
 these are the source, the destination as supplied (a G account, or an M
 address with its ID), the asset, the amount and the memo. A payment through a
 toolset, a commit of an operation recorded with its exact envelope, and every
-commit off mainnet require all three fields; an omitted one answers the
+commit on standard testnet require all three fields; an omitted one answers the
 tool's fixed argument refusal.
 Canonical toolset commits verify that triple against the original bytes, then
 sign a fresh candidate from the stored intent under the exact grant.
 
-A retried mainnet preparation, and a commit of an operation recorded with its
+A retried protected preparation, and a commit of an operation recorded with its
 exact envelope, use the retained envelope, including the original sequence.
 On resume, the four classic preparation tools use the stored fee for the cap, policy and balance checks.
 Fee selection still runs and supplies the percentile label of every tool but `stellar_claim`. A selection error
@@ -496,7 +496,7 @@ recovery binding.
 
 For retained payloads, expired, rejected, or consumed approvals keep their
 refusal while their recovery binding remains stored. A missing or collected
-linked mainnet payload follows the `approval.not_found` rule above. An off-mainnet
+linked payload follows the `approval.not_found` rule above. On standard testnet, a
 binding marked collected retains its expiry refusal. A recorded terminal state stays terminal
 if the clock moves backward. Operation-linked bindings (required on protected
 profiles on either chain) last through the operation's waiting window; completed
@@ -582,12 +582,12 @@ Default builds enable the `mainnet-write` feature. The MCP server in these build
 `stellar_claim_commit`, `stellar_create_account_commit`, and
 `stellar_trustline_commit` after setup.
 Both prepare and commit policy names need matching rules. Under Allow, a
-mainnet commit signs without an approval. Under RequireApproval, it needs a
-verified approval. On mainnet a commit evaluates both its own name and its
+protected commit signs without an approval. Under RequireApproval, it needs a
+verified approval. On a protected profile a commit evaluates both its own name and its
 preparation's name, and the stricter decision governs.
-For a direct Testnet commit, its own rule decides, so a commit rule needs its own
+For a direct standard testnet commit, its own rule decides, so a commit rule needs its own
 `decision = "require_approval"` to require an approval.
-On mainnet a pending approval uses the shorter lifetime from the two evaluations. Allow
+On a protected profile a pending approval uses the shorter lifetime from the two evaluations. Allow
 contributes 600 seconds; RequireApproval supplies its configured lifetime.
 Authorization defaults to 120 seconds and cannot outlive the governing
 decision.
@@ -616,14 +616,14 @@ lease.
 On mainnet, the toolset dispatcher admits only the exact `stellar_pay` and
 `stellar_pay_commit` actions.
 
-On an admitted mainnet server, an x402 payment under Allow returns the payment
+On an admitted protected server, an x402 payment under Allow returns the payment
 in one call. Under RequireApproval it takes two calls. [x402](#x402) describes
 both.
 
 Paired preparation refuses an undecodable envelope with `simulation.divergence`.
 A denied rule retains `policy.deny.*` or the balance floor's `account.*` code; an unknown decision uses
 `policy.unexpected_decision`. None of these refusals persists an approval.
-On mainnet, each commit evaluates both names before attestation validation. A
+On a protected profile, each commit evaluates both names before attestation validation. A
 proof supplied there under Allow to a classic commit or an x402 payment tool verifies
 against its approval's durable record and is spent like a required one. A proof
 without a durable record refuses and stays unspent. On standard testnet, classic commits
@@ -684,7 +684,7 @@ On mainnet, the server returns `network.mainnet_write_forbidden` for unsupported
 writes or missing requirements. These include the V1 engine, verified policy,
 enablement, checked profile and profiles directory. A stored
 or merged `oracle_provider_url` that is absent or names another host than the
-signed `[mainnet].oracle_host` fails enablement, so startup aborts with
+signed `oracle_host` fails enablement, so startup aborts with
 `profile.mainnet_enablement_invalid` naming `on_disk_oracle_host` or
 `merged_oracle_host`. Admission also refuses a context profile without
 `oracle_provider_url` with `profile.mainnet_oracle_required`, before signing.
@@ -697,9 +697,9 @@ For a wallet-owned mainnet transaction, status returns the verified result
 or `UNKNOWN`. Only an unrecorded hash uses the primary endpoint directly.
 
 After `profile enable-mainnet` or `profile sign-policy`, restart the MCP server.
-Startup refuses a mainnet policy whose `[mainnet]` table lists no approval
+Startup refuses a protected policy whose `[protections]` or `[mainnet]` table lists no approval
 credentials, read-only use included, with `policy.mainnet_minimum_unmet` and
-`requirement=approval_credentials`. A signed policy without a `[mainnet]`
+`requirement=approval_credentials`. On mainnet, a signed policy without either
 table needs no approval credentials to start, and serves no mainnet write; see
 [Approval credentials](profiles.md#approval-credentials).
 Freshness compares current policy and enablement facts without advancing the pin.
@@ -722,23 +722,24 @@ It returns `operation.business_id_conflict` and says the operation is already cl
 A compacted canonical account creation needs its original envelope and terms.
 Otherwise it returns the same code and asks for the original envelope.
 In each case, check `stellar_transaction_status` with that `business_id` before using a new one.
-Both x402 mainnet entries check freshness before opening an operation; their
+On a protected profile both x402 entries check freshness before opening an operation; their
 later approval and authority checkpoints remain in place.
 A changed binding reports `network.mainnet_write_forbidden` with
 `enablement or policy changed, restart the server`. Missing startup authority
 instead names the missing prerequisite.
 
 Missing, invalid, expired, or unverifiable approvals use
-`policy.approval_required`. On mainnet that includes every approval without a
+`policy.approval_required`. On a protected profile that includes every approval without a
 verified presence receipt: a version 4 approval, an assertion that does not
 verify or comes from a credential the signed policy does not list, and a
-receipt bound to a policy other than the current one. Mainnet consent
+receipt bound to a policy other than the current one. Protected consent
 requires a verified passkey assertion from an approval credential in the
 owner-signed policy, and the operator approves on the local passkey page or at the signed approval origin. The
 approval hint names the same `stellar-agent approve --id <nonce> --profile <name>`
-command on every network. A live rejection uses `policy.approval_rejected`. On
-testnet a live consumed approval, an approval held by a submission receipt,
-or a protected consumption marker uses `policy.approval_consumed`.
+command on every network. A live rejection uses `policy.approval_rejected`. An
+approval held by a submission receipt uses `policy.approval_consumed`. On
+standard testnet a live consumed approval or a protected consumption marker
+also uses that code.
 The protected time floor refuses a restored payload whose expiry has lapsed with `policy.approval_required`.
 It also refuses an approval that was never spent when its expiry lies at or below the floor, for example after the clock moves back. Profiles that share an attestation key share the floor.
 Standard testnet x402, SEP-43 sign-only and rule approvals consult the spent record's markers.
@@ -748,18 +749,18 @@ It reads the attestation key after these checks, with both snapshot locks releas
 Toolset invoke checks the rule approval's protected nonce marker before opening pending. For direct rule commits, x402 and SEP-43 sign-only approvals, payload expiry, including the protected floor, precedes rejection when no matching marker exists.
 Toolset invoke checks only the protected floor before matching the entry kind.
 Without a matching marker, a rejected entry above that floor returns JSON-RPC error `-32602` with `toolset.gated_missing_approval_nonce`, even if expired.
-Testnet payment, account-creation and trustline commits, including SEP-43 sign-and-submit, read only the floor, after the rejection, consumption and subject checks. An unreadable or malformed record refuses them with `policy.approval_required`.
+Standard testnet payment, account-creation and trustline commits, including SEP-43 sign-and-submit, read only the floor, after the rejection, consumption and subject checks. An unreadable or malformed record refuses them with `policy.approval_required`.
 Receipt-backed classic commits and SEP-43 sign-and-submit use receipts.
 Classic MCP commits decode arguments, check addresses, probe the endpoint and apply policy before checking consumption.
 On standard testnet under `Allow`, classic commits ignore ordinary proofs.
 They refuse a nonce from a protected approval or one whose history they cannot read.
 Under the same policy, x402 and SEP-43 tools ignore any proof without spending it.
 Expired tombstones without that evidence use `policy.approval_required`.
-On mainnet a repeated proof of a completed payment
+On a protected profile a repeated proof of a completed payment
 answers `policy.approval_required`; only a submission receipt or a proof of
 another operation answers `policy.approval_consumed`.
 
-On mainnet a commit verifies the presented attestation against the wallet's
+On a protected profile a commit verifies the presented attestation against the wallet's
 durable approval record, never against the approval inbox. An approval
 without a record uses `policy.approval_required`, also when the inbox holds a
 consent for it. Removing, locking or editing the inbox entry changes no
@@ -848,24 +849,24 @@ operation lookup, and the source-account read with sequence catch-up (including
 the requested trustline) shares that same
 30-second entry deadline on both supplied-envelope and canonical routes.
 The issuer read shares this deadline. Other ancillary reads remain outside it. Immediately before signing,
-mainnet classic commits enforce a fresh operational readiness check and pass that
+protected classic commits enforce a fresh operational readiness check and pass that
 checked report to post-mint submission observation, whose optional oracle read
 is bounded to the earlier of two seconds and half the remaining authority
 lifetime. On standard testnet, the entry readiness check after operation lookup
 is the last readiness check, and no submission observation runs. On testnet and mainnet, a matched balance-floor rule gets its own
 deadline for readiness and its observed operating-account read with retained
 reservations.
-Off mainnet, direct pay, claim, trustline, and create-account commits select floors
+On standard testnet, direct pay, claim, trustline, and create-account commits select floors
 from their own rule. A floor only on the preparation rule adds no floor read.
 Toolset payment preparation and commit also select the outer invocation rule and
 share one selected floor source across their evaluations.
-On testnet, the early outer gate evaluates provisionally and defers
+On standard testnet, the early outer gate evaluates provisionally and defers
 `balance_floor` and `minimum_reserve`. The routed preparation and envelope commit
 then evaluate the same outer rule strictly, over the authoritative payment
 facts, the same raw toolset and action names, and that shared source, in the
 routed snapshot. A refusal precedes policy approval and nonce work. The early
 outcome's approval requirement and absolute end still bound the result.
-On mainnet, the commit considers both preparation and commit rules.
+On a protected profile, the commit considers both preparation and commit rules.
 The mainnet authorization resolver's probe gets another 30-second budget.
 Submission then shares a fresh pre-send budget between identity and signer-set
 reads, capped by any persisted per-attempt `send_by_ms` (`maxTime - 30s`, capped
@@ -943,7 +944,7 @@ malformed nonce. It also precedes validations that depend on a read.
 Mainnet classic commits check the chain before the endpoint probe. Direct payment
 commits check the asset, amount and contract restrictions before that chain check.
 Toolset payment approval follows the composed policies and precedes nonce
-consumption. On mainnet a read-only lookup of the issued nonce supplies its
+consumption. On a protected profile a read-only lookup of the issued nonce supplies its
 prepared operation identity before consent is queued. This lookup is process-local.
 If its clock cannot be read, it returns `wallet.clock_error` without queueing or consuming the nonce.
 The same business result answers an unreadable approval-insertion clock on any
@@ -970,12 +971,12 @@ How a `RequireApproval` verdict is satisfied depends on the tool shape:
   `stellar_trustline`, `stellar_claim`, each paired with a `*_commit`) split into a simulate step
   and a commit step. A matching retry can return status alone. A simulation builds
   or reuses an envelope and mints a single-use nonce. It records a pending approval when policy requires approval for either
-  the simulate tool or its paired commit tool. On mainnet the simulate step
+  the simulate tool or its paired commit tool. On a protected profile the simulate step
   also opens a durable approval record linked to the operation of its
   `business_id`. The envelope commit verifies the
   [attestation](./concepts.md), byte-compares the envelope against a fresh rebuild,
-  verifies the protocol nonce, signs from the keyring, and submits. On testnet
-  it verifies the HMAC-SHA256 attestation minted at approve time. On mainnet it
+  verifies the protocol nonce, signs from the keyring, and submits. On standard testnet
+  it verifies the HMAC-SHA256 attestation minted at approve time. On a protected profile it
   verifies the approval witness against the current signed policy. It re-evaluates its own tool name against current
   state and can still deny an approved request. An exhausted cap returns
   `policy.deny.per_period_cap_exceeded`. The loaded policy document stays fixed
@@ -984,12 +985,13 @@ How a `RequireApproval` verdict is satisfied depends on the tool shape:
   rejection recorded via the approval inbox is reported as
   `policy.approval_rejected`, so the agent stops retrying. An approval already
   spent on a submission is reported as `policy.approval_consumed`; reconcile
-  that transaction instead of retrying. A revoked mainnet approval is reported
-  as `approval.revoked`. Off mainnet, an entry whose stored payment destination
-  is not a canonical G account or M address, or whose payment recovery binding
-  is inconsistent, is reported as `approval.entry_inconsistent`. A verified
-  mainnet approval whose queued consent row has no exact Delivered evidence is
-  reported as `approval.consent_undelivered`.
+  that transaction instead of retrying. On a protected profile, a revoked approval
+  is reported as `approval.revoked`. A verified approval whose queued consent
+  row has no exact Delivered evidence is reported there as
+  `approval.consent_undelivered`. On standard testnet, an entry whose stored
+  payment destination is not a canonical G account or M address, or whose
+  payment recovery binding is inconsistent, is reported as
+  `approval.entry_inconsistent`.
 - One-shot signing verbs sign in a single call. If the policy returns
   `RequireApproval` for one of these tools, the call is refused fail-closed with
   `policy.approval_required_unsupported`; the wallet never signs without a
@@ -1003,8 +1005,8 @@ How a `RequireApproval` verdict is satisfied depends on the tool shape:
   A `requires_operator_approval` field reports the propose-time policy
   verdict, but this is informational only: `stellar_rule_create_commit`
   always requires operator attestation, regardless of this
-  field's value or of the policy engine's verdict at commit time. On testnet,
-  an `Allow` verdict on a classic commit lets the call proceed without an
+  field's value or of the policy engine's verdict at commit time. An
+  `Allow` verdict on a classic commit lets the call proceed without an
   attestation. An `Allow` verdict on rule creation would let the agent grant
   itself permanent, potentially account-wide authority, which this feature's
   contract forbids. The agent never holds rule-write authority at any point
@@ -1105,7 +1107,7 @@ removes decided, unexpired approvals from the approval inbox and revokes toolset
 grants before recording the loss. A queue under owner state authenticates each
 row by its tag and commits delivered batches. A dropped tail of queued rows that
 carry no reference, such as halt and resume rows, is not detected before
-delivery. A mainnet commit whose queued consent row was not delivered refuses
+delivery. A protected commit whose queued consent row was not delivered refuses
 with `approval.consent_undelivered`. A consent row `stellar-agent approve` queued while this
 server held the writer enters the log there. A commit that consumes an approval
 therefore has its consent row in the log before the signing key loads.
@@ -1771,7 +1773,7 @@ that `stellar_sep24_interactive_url` consumes; it has no standalone tool. See
 Both x402 payment tools use the retained mainnet payment flow on protected testnet in either build.
 On a protected profile, reuse the same `business_id` to resume a pending payment or retrieve its recorded outcome.
 
-These approval steps apply to mainnet and standard testnet.
+These approval steps apply to protected profiles and standard testnet.
 Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.
 On standard testnet, a clock reading before approval creation refuses the approval without consuming it.
 
@@ -1784,7 +1786,7 @@ Queueing reads no signing seed and runs no SEP-10 exchange.
 The approval binds the network, asset, payer, payee including its mux id, and amount.
 The authenticated tool also binds the home domain.
 On a protected profile, a call that reuses a retained business id for a different payment intent, x402 tool or home domain answers `operation.business_id_conflict`.
-On mainnet, reusing a completed payment's id and intent returns the recorded outcome before proof verification.
+On a protected profile, reusing a completed payment's id and intent returns the recorded outcome before proof verification.
 A proof that fails verification because its terms changed or it expired answers `policy.approval_required` and signs nothing. Final verification follows attestation and payer-key reads,
 immediately before the signing primitive, with no intervening I/O or await.
 
@@ -1792,11 +1794,11 @@ An approval releases at most one signed authorization.
 A failed or interrupted call can spend it without returning a payment payload.
 On standard testnet a protected spent marker answers `policy.approval_consumed`, including after payload collection or restoration.
 Expired markers can be pruned; the protected time floor refuses a restored expired payload with `policy.approval_required`.
-On mainnet, a submission receipt or a proof belonging to another operation can return `policy.approval_consumed`.
+On a protected profile, a submission receipt or a proof belonging to another operation can return `policy.approval_consumed`.
 The authorization expires within 60 ledgers of the paying call's simulation ledger.
 The protocol estimates five seconds per ledger.
 
-On mainnet, Allow without approval arguments pays in one call under policy authority.
+On a protected profile, Allow without approval arguments pays in one call under policy authority.
 A supplied proof must verify, even under Allow.
 On standard testnet, Allow pays without owner approval and ignores supplied approval arguments for valid terms.
 Owner approval is required only when the policy requires it.
@@ -1806,7 +1808,7 @@ asset, amount, or payee terms, including a W payee on an unsupported protocol.
 A later protocol refusal keeps `x402.muxed_contract_protocol_unsupported`.
 On standard testnet, without approval arguments, an address mismatch under RequireApproval
 answers `policy.approval_required_unsupported`. Nothing is queued or signed.
-On mainnet, an address mismatch refuses with `x402.invalid_payment_required`
+On a protected profile, an address mismatch refuses with `x402.invalid_payment_required`
 before the policy decision.
 
 Rejected consent respects the owner's refusal. Expiry bounds consent lifetime.
@@ -1816,15 +1818,15 @@ The store, audit log, and RPC share no atomic transaction.
 A spent approval does not prove the RPC receives a signature.
 The counterparty can stop honoring requirements while the owner waits.
 Account-identity criteria lack account-view inputs and fail closed.
-Both mainnet payment tools read the enrolled payer for `minimum_reserve` and `balance_floor`. On standard testnet `minimum_reserve` fails closed and a matched `balance_floor` refuses with `account.unread`.
+On a protected profile both payment tools read the enrolled payer for `minimum_reserve` and `balance_floor`. On standard testnet `minimum_reserve` fails closed and a matched `balance_floor` refuses with `account.unread`.
 The SEP-43 auth-entry and message tools, SEP-53 signing, and the DeFi tools refuse an approval requirement with `policy.approval_required_unsupported`.
 
 
 | Tool | Purpose | Gating |
 | --- | --- | --- |
-| `stellar_x402_create_payment` | Construct and sign an x402 v2 Exact Stellar `PAYMENT-SIGNATURE` from a `PaymentRequirements` object; obtain the cross-check witness before signing; return the payment signature, its fields, and `cross_check`. The wallet does not submit. On an admitted mainnet server, Allow without proof pays in one call after the wallet records release. Under RequireApproval, call 1 returns approval instructions, and call 2 verifies approval and releases the payload. | Signs the payment authorization entry; does not submit. |
+| `stellar_x402_create_payment` | Construct and sign an x402 v2 Exact Stellar `PAYMENT-SIGNATURE` from a `PaymentRequirements` object; obtain the cross-check witness before signing; return the payment signature, its fields, and `cross_check`. The wallet does not submit. On an admitted protected server, Allow without proof pays in one call after the wallet records release. Under RequireApproval, call 1 returns approval instructions, and call 2 verifies approval and releases the payload. | Signs the payment authorization entry; does not submit. |
 | `stellar_x402_parse_receipt` | Decode an x402 v2 `PAYMENT-RESPONSE` into a structured settlement receipt. Text fields are escaped and cut at 200 characters. | Read-only; no keyring, no network. No `chain_id`. |
-| `stellar_x402_authenticated_payment` | Verify primary endpoint identity, payee protocol, and shared operational readiness before running the SEP-10 identity gate against a `home_domain` (stellar.toml, SSRF bind, ephemeral challenge/response, JWT), then construct the `PAYMENT-SIGNATURE` with the cross-check witness and bounded signed re-simulation. An initial readiness or identity failure stops payment before signing. On an admitted mainnet server, Allow without proof pays in one call after the wallet records release. Under RequireApproval, call 1 returns approval instructions, and call 2 verifies approval, checks readiness, runs SEP-10, and releases the payload. | Signs the payment authorization entry; does not submit. |
+| `stellar_x402_authenticated_payment` | Verify primary endpoint identity, payee protocol, and shared operational readiness before running the SEP-10 identity gate against a `home_domain` (stellar.toml, SSRF bind, ephemeral challenge/response, JWT), then construct the `PAYMENT-SIGNATURE` with the cross-check witness and bounded signed re-simulation. An initial readiness or identity failure stops payment before signing. On an admitted protected server, Allow without proof pays in one call after the wallet records release. Under RequireApproval, call 1 returns approval instructions, and call 2 verifies approval, checks readiness, runs SEP-10, and releases the payload. | Signs the payment authorization entry; does not submit. |
 
 The `chain_id` argument of both payment tools takes the wallet's spelling,
 `stellar:testnet` or `stellar:mainnet`. The x402 requirement `network` spells
@@ -1833,8 +1835,8 @@ mainnet `stellar:pubnet`; that spelling is not a valid `chain_id`.
 Both payment tools take `business_id` as described under
 [Business ids](#business-ids).
 
-A mainnet profile refuses with `network.mainnet_write_forbidden` unless the
-server admits mainnet writes. See [Mainnet x402 calls](#mainnet-x402-calls)
+A protected profile refuses with `network.mainnet_write_forbidden` unless the
+server admits its writes. See [Mainnet x402 calls](#mainnet-x402-calls)
 for the order on an admitted server.
 
 Both tools follow these steps on standard testnet.
@@ -1900,19 +1902,19 @@ deadline, margin, clock, witness, protocol, policy, and audit refusals and
 answers every other build failure with `x402.payment_build_failed`.
 
 On standard testnet, initial endpoint and readiness failures precede window admission. Later failures keep the admitted spend.
-On mainnet, intent minting reserves capacity and intent consumption records the debit.
+On a protected profile, intent minting reserves capacity and intent consumption records the debit.
 Only the authenticated tool runs SEP-10.
 
 Results include `cross_check`, and the `x402_payment_authorized` row carries a
 passed witness when the payment required one. The row also records
 `signature_expiration_ledger`, the last ledger at which the signed
 authorization is valid. Below the asset's threshold, the result reports
-`not_required`. On mainnet the oracle still bounds the ledger of such a
+`not_required`. On a protected profile the oracle still bounds the ledger of such a
 payment: it answers `getNetwork` and `getLatestLedger`, and its ledger must
 trail the primary's simulation by at most two ledgers and lie before the
 expiration ledger, or the payment refuses with `simulation.divergence`. A
-mainnet profile without `oracle_provider_url` refuses every bound x402 payment with
-`network.witness_unavailable` before the payer signs. On standard testnet, a payment
+protected profile without `oracle_provider_url` refuses both payment tools at write
+admission with `profile.mainnet_oracle_required`. On standard testnet, a payment
 below the threshold sends no oracle request, with or without an oracle, and a
 payment at or above the threshold without an oracle reports `skipped`.
 An asset without a threshold reports `skipped` on standard testnet, with or without
@@ -1920,7 +1922,7 @@ an oracle.
 
 #### Mainnet x402 calls
 
-On an admitted mainnet server, an x402 payment under Allow takes one call
+On an admitted protected server, an x402 payment under Allow takes one call
 without approval arguments, and that call signs and pays. Under
 RequireApproval it takes two calls: call 1 stores the pending approval, and
 call 2 presents it and pays. On a protected profile, call 2 reuses call 1's `business_id`
@@ -1953,9 +1955,9 @@ only one approval argument returns `policy.approval_required`.
 Call 1 runs these checks. Under Allow it pays, and under RequireApproval it
 stores the pending approval:
 
-1. After build and halt admission, mainnet authority checks refuse with
+1. After build and halt admission, write authority checks refuse with
    `network.mainnet_write_forbidden`.
-   They require the server's mainnet context, an admitted tool, the V1 engine,
+   They require an admitted tool, the V1 engine,
    the verified policy and enablement, the enabled context, and the profiles
    directory.
 2. The `payment_required` input is decoded and validated. An invalid field
@@ -1989,9 +1991,9 @@ request, and performs no signing. For W payees, it checks W eligibility with
 `instructions`. `summary` contains `payTo`, `amount`, and `asset`.
 
 Run `stellar-agent approve --id <nonce> --profile <name>` to approve the payment.
-On mainnet, confirm in the local browser or at the signed-origin HTTPS listener.
+On a protected profile, confirm in the local browser or at the signed-origin HTTPS listener.
 Standard testnet also supports terminal approval.
-The mainnet local inbox also supports this approval kind when no signed origin is configured.
+On a protected profile the local inbox also supports this approval kind when no signed origin is configured.
 For an x402 payment, `stellar-agent approve` shows the payee, amount, and asset,
 and a `Home domain:` line that reads `none` for the plain tool.
 The authenticated approval subject binds the payment intent digest and home
@@ -2026,11 +2028,12 @@ both approval arguments:
    The seed is read only at signing.
 8. On that same primary client, under one cumulative 30-second preparation
    budget (independent of `submit_timeout_seconds`), the library verifies
-   mainnet endpoint identity, runs shared operational readiness, unsigned
+   the endpoint's network identity, runs shared operational readiness, unsigned
    simulation, the oracle height/witness check, later shared operational
-   readiness, and a pre-mint `getLatestLedger` headroom check. Mainnet
+   readiness, and a pre-mint `getLatestLedger` headroom check. Protected
    payments require at least 6 ledgers of headroom, counted from the highest
-   of that read, both readiness ledgers, and the unsigned simulation's ledger (5
+   ledger seen: that read, the unsigned simulation, both readiness checks, the
+   oracle, and any earlier ledger the tool passes to the library (5
    ledgers refuses with `Margin` -> `network.mainnet_authorization_refused`; 6
    ledgers yields
    `send_by_ms == observed_at_ms` and refuses before mint with zero
@@ -2043,8 +2046,8 @@ both approval arguments:
    original preparation deadline and `send_by_ms` are rechecked after the
    persistence and pre-sign callbacks return (immediately before signing), and
    the payer signs the one authorization entry.
-10. A post-sign `getLatestLedger` headroom check, counted from the highest of
-    that read, both readiness ledgers, and the unsigned simulation's ledger, and
+10. A post-sign `getLatestLedger` headroom check, counted from the highest
+    of that read and the ledgers of step 8, and
     a wall-clock `send_by_ms` check run before `before_transmit` (unexposed
     cleanup on refusal). The
     `x402_payment_authorized` audit row is then written and anchored.
@@ -2081,7 +2084,7 @@ payment-build failures use `x402.payment_build_failed`. The tool maps the
 identity library's `identity.mainnet_signing_forbidden` and
 `identity.mainnet_authorization_refused` to `network.mainnet_write_forbidden`
 and `network.mainnet_authorization_refused`, respectively. Its two withholding
-messages are:
+messages are as follows; on protected testnet they omit the word `mainnet`:
 
 ```text
 the mainnet authorization for this SEP-10 authentication was refused; no signed challenge was submitted
@@ -2090,7 +2093,7 @@ the mainnet authorization for this payment was refused; the payment payload was 
 
 A withheld payment payload does not establish that no signature exists. The
 configured RPC can already have received the signed authorization during
-re-simulation. After the signed simulation starts, each mainnet x402 error reply
+re-simulation. After the signed simulation starts, each protected x402 error reply
 appends this sentence, where `<L>` is the `signature_expiration_ledger` of the
 audit row of step 10. The row can precede a failed exposure write. Only the
 error details identify a transmitted payment authorization. A signed sign-in

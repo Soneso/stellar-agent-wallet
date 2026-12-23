@@ -116,7 +116,7 @@ pub struct StellarCreateAccountArgs {
 /// - Before the signature, the nonce is HMAC-verified against the envelope XDR
 ///   and expiry (`NonceMint::verify`). A stored protected intent needs no nonce,
 ///   and a retained operation answers before this check.
-/// - A mainnet commit needs the V1 engine, a verified mainnet policy, and
+/// - A protected commit needs the V1 engine, a verified matching policy, and
 ///   verified enablement. A missing requirement refuses with
 ///   `network.mainnet_write_forbidden`.
 ///
@@ -180,7 +180,7 @@ pub struct StellarCreateAccountCommitArgs {
     /// Wallet-issued approval nonce from the simulate-step `approval` block.
     ///
     /// Required when the simulate step returned an `approval` block. On
-    /// mainnet a supplied nonce is verified under `Allow` too.
+    /// protected profiles a supplied nonce is verified under `Allow` too.
     /// The server checks an ordinary approval against the envelope hash and
     /// verifies a protected approval against its durable record.
     #[serde(default)]
@@ -192,9 +192,9 @@ pub struct StellarCreateAccountCommitArgs {
     /// <approval_nonce> --profile <name>` after the operator approves. On
     /// standard testnet, the operator confirms at a terminal or on the
     /// `approve serve` page. The server verifies the HMAC in constant time.
-    /// On mainnet, the operator approves with a passkey. The server checks
-    /// the durable approval and its presence receipt. A protected nonce
-    /// cannot authorize a standard testnet commit.
+    /// On protected profiles, the operator approves with a passkey. The
+    /// server checks the durable approval and its presence receipt. A
+    /// protected nonce cannot authorize a standard testnet commit.
     ///
     /// Required alongside `approval_nonce` when the policy engine requires
     /// approval. An absent, invalid, or expired proof returns
@@ -492,7 +492,7 @@ impl WalletServer {
                        The result carries operational {latest_ledger, close_time_unix, \
                        close_lag_seconds}, the endpoint ledger the readiness check observed. \
                        The approval response includes profile and chain_id. \
-                       On mainnet, a matching balance_floor rule adds an endpoint readiness \
+                       A matching balance_floor rule adds an endpoint readiness \
                        check and an operating account read. \
                        Pass all three to stellar_create_account_commit to sign \
                        and submit; a commit of a stored protected operation leaves them out. \
@@ -712,8 +712,8 @@ impl WalletServer {
     ///    verification; a second call that reaches the check with the same
     ///    nonce returns `nonce.replayed`. A retained operation under the
     ///    `business_id` answers before it.
-    /// 4. **Mainnet admission:** a mainnet commit needs the V1 engine, a
-    ///    verified mainnet policy, and verified enablement. A missing
+    /// 4. **Protected admission:** a protected commit needs the V1 engine, a
+    ///    verified matching policy, and verified enablement. A missing
     ///    requirement refuses with `network.mainnet_write_forbidden`.
     ///
     /// # Security
@@ -809,7 +809,7 @@ impl WalletServer {
     #[tool(
         name = "stellar_create_account_commit",
         description = "Sign and submit a CreateAccount transaction (commit step). \
-                       On mainnet, ok:true and ledger describe the primary endpoint observation; \
+                       On a protected profile, ok:true and ledger describe the primary endpoint observation; \
                        the receipt stays unresolved until checked stellar_transaction_status recovery. \
                        An unresolved source and sequence refuses before signing with \
                        submission.tx_already_submitted and the blocking transaction hash. \
@@ -821,7 +821,7 @@ impl WalletServer {
                        approval_nonce and approval_attestation when the simulate step \
                        returned an approval block. Pass business_id on a protected profile. Re-builds \
                        the envelope, obtains the cross-check witness, signs via keyring, \
-                       and submits. On mainnet, a matching balance_floor rule adds an \
+                       and submits. A matching balance_floor rule adds an \
                        endpoint readiness check and an operating account read. \
                        Returns {tx_hash, ledger, cross_check}. \
                        On submission.tx_timeout the outcome is unknown: pass \

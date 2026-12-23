@@ -638,7 +638,7 @@ or moved to another host runs no reconciliation. `tx status`, `tx receipt
 clear` and the value verbs refuse with `profile.mainnet_enablement_invalid`,
 or with `profile.mainnet_oracle_required` for a value verb whose oracle was
 removed, and the reservation stays until the URL is restored. A mainnet profile whose
-signed policy has no `[mainnet]` table runs no reconciliation either; `tx
+signed policy has no `[protections]` or `[mainnet]` table runs no reconciliation either; `tx
 status` uses checked stored evidence, or `UNKNOWN` for a wallet-owned mainnet subject; only an unrecorded hash uses the primary lookup.
 For each reservation the legacy pass examines, accounting expiry runs before any primary lookup.
 See [accounting horizons](concepts.md#accounting-horizons) for exposure expiry,
@@ -939,24 +939,17 @@ for the refused verbs and tools.
 
 ## Retire a profile
 
-No wallet command deletes a profile. To retire one, remove its files and its
-keyring entries by hand, in this order:
+`stellar-agent profile delete <NAME>` removes the profile's keyring entries and
+owned files. [Deleting a profile](#deleting-a-profile) describes what stays in
+place, and [profile delete](cli-reference/profile-and-governance.md#profile-delete-name---protected)
+the preview, resume rules, and error codes. Before you run it:
 
-1. Secure what the deletion destroys. Move the funds you keep out of the
-   signer account, and keep a copy of the signer seed if the account stays in
-   use. Copy the audit log and every file whose name begins with it out of
-   the data directory if you need its records.
-2. Stop every process that uses the profile, such as its `stellar-agent-mcp`
-   server and `stellar-agent approve serve`.
-3. Run `stellar-agent profile show <name>` and note `audit_log_path`, each key
-   reference (`mcp_signer_default`, `mcp_nonce_key_alias`, and the `*_key_id`
-   fields), and each `[providers.<role>].credential`. A reference the file sets
-   replaces the default coordinate in the keyring table below.
-4. Delete the profile's files.
-5. Delete the profile's keyring entries with the platform keyring tool, such
-   as Keychain Access on macOS, Seahorse on Linux, or Credential Manager on
-   Windows. Delete the entries under the default coordinates as well as those
-   under the configured references.
+- Secure what the deletion destroys. Move the funds you keep out of the
+  signer account, and keep a copy of the signer seed if the account stays in
+  use. Copy the audit log and every file whose name begins with it out of
+  the data directory if you need its records.
+- Stop every process that uses the profile, such as its `stellar-agent-mcp`
+  server and `stellar-agent approve serve`.
 
 The keyring holds the only copy of the pool master seed
 (`stellar-agent-pool-<name>` / `master`). The channel accounts start with a
@@ -964,20 +957,11 @@ zero balance, and the signer account sponsors their reserves. No `pool`
 command recovers those reserves. Deleting the seed gives up the channel
 accounts and the reserves the signer account sponsors for them.
 
-With `STELLAR_AGENT_KEYRING_BACKEND` set, the entries of every profile live in
-one file, `headless-keyring/store.keyring` in the data directory. No wallet
-command deletes one entry of that store, and deleting the file removes the
-keys of every profile. Leave that file in place and give the next profile a
-new name.
-
-Delete the policy pin and the mainnet enablement nonce together. A pin left
-behind binds a new profile of the same name to the old owner and sequence. A
-policy that another owner signs then refuses with
-`policy.owner_rotation_required`, and a policy below the old sequence refuses
-with `policy.sequence_rollback`. An enablement nonce left behind without its
-pin refuses every mainnet write with `policy.pin_absent`. A profile whose
-`policy_window_state_key_id` names another entry can still hold a nonce at the
-default `stellar-agent-policy-window-<name>` entry, and the wallet checks both.
+With `STELLAR_AGENT_KEYRING_BACKEND` set, the keys of every profile live in one
+file, `headless-keyring/store.keyring` in the data directory. Never delete that
+file by hand. Run `profile delete` with the same keyring variables as the
+profile's other commands. Without them it looks in the platform keyring and
+leaves the keys in the file.
 
 The files live in the data directory, the directory that holds `profiles/` in
 [File location and selection](#file-location-and-selection). In the audit and
@@ -1000,12 +984,10 @@ digit, `_`, or `-` becomes `_`.
 | `remote-approval-tls/<name>-cert.pem` and `remote-approval-tls/<name>-key.pem` | Remote approval TLS certificate and key |
 | `mpp/<digest>.state` | MPP state, where `<digest>` is the lowercase hex SHA-256 of the profile name |
 
-In each of these directories, delete every lock file whose name begins with
-`<name>.` as well, such as `receipts/<name>.json.lock`,
-`profiles/<name>.pool-init.lock`, `approvals/<name>.producer.lock`, and
-`policies/<name>.toml.authoring.lock`. A `policy/policy-state-<digest>.lock`
-file takes its name from the window key, not from the profile. Once the pin and the enablement nonce are gone, a lock
-file left behind refuses nothing.
+Lock files whose names begin with `<name>.` sit in the same directories, such as
+`receipts/<name>.json.lock` and `profiles/<name>.pool-init.lock`. A
+`policy/policy-state-<digest>.lock` file takes its name from the window key, not
+from the profile.
 
 The keyring entries under their default coordinates:
 
@@ -1028,8 +1010,8 @@ from it keep that service, and their accounts begin with the reference's
 account. For example, the pin of a window key reference is that account with
 `-policy-pin` appended. The signer identity is always the `enrolled-identity`
 account of the signer reference's service. The `stellar-agent-owner-<name>`,
-`stellar-agent-auditbinding-<name>`, and `stellar-agent-mpp-state-<name>`
-entries belong to the profile whatever its file sets.
+`stellar-agent-auditbinding-<name>`, `stellar-agent-mpp-state-<name>`, and
+`stellar-agent-policy-window-<name>` entries belong to the profile whatever its file sets.
 
 ## Migration and key rotation
 
@@ -1429,7 +1411,7 @@ the operating balance of the plan in the asset, and `R` in XLM.
 
 #### Approval origin configuration
 
-The signed origin and certificate pin admit mainnet and protected Stellar Testnet consent through the HTTPS library listener.
+The signed origin and certificate pin admit mainnet and protected Stellar Testnet consent through the HTTPS listener.
 Stored scope, profile identity, enabled RP configuration, current policy and actual TLS bytes are checked before binding, including after preparation.
 Standalone one-shot presence retains its admitted configuration through TLS preparation and startup.
 The requested backend may differ from stored `bind`; both are validated and neither changes the signed public origin.
@@ -1487,7 +1469,7 @@ nothing.
    It prints an enrollment code for the page and still asks for the page's confirmation code at the terminal.
    The operator runs it in the provisioning tier.
 2. Review the credential and add the entry to `approval_credentials` in the
-   `[mainnet]` table.
+   `[protections]` or `[mainnet]` table.
 3. Sign the policy with `profile sign-policy`, which assigns a higher sequence,
    then restart the MCP server and every `approve serve` inbox of the profile.
 

@@ -371,8 +371,8 @@ A toolset commit
 whose composed decision has another lifetime than the one the record's
 approval took refuses that approval with `policy.approval_required`; a direct
 commit of the record completes it. A policy-required commit queues before
-consuming its protocol nonce; an unknown nonce queues nothing on mainnet. On
-mainnet the queued consent binds the operation that the running server
+consuming its protocol nonce; an unknown nonce queues nothing on a protected profile. There
+the queued consent binds the operation that the running server
 prepared for the nonce. A supplied operation target must name that same operation;
 identical envelope bytes do not make different business IDs interchangeable.
 An unreadable nonce-lookup clock returns `wallet.clock_error` without queueing or consuming the nonce.
@@ -387,8 +387,8 @@ payloads and recovery bindings. Pending, attested, rejected, consumed and expire
 payloads count. A payload and its binding count once. A binding without a
 payload still counts until its retention ends. A new consent at the cap refuses
 with an internal error. Its message starts with `approval.store_error` for a
-direct `stellar_pay` or a mainnet toolset payment. It starts with
-`toolset.gated_approval_create` for a toolset payment off mainnet. A
+direct `stellar_pay` or a toolset payment on a protected profile. It starts with
+`toolset.gated_approval_create` for a toolset payment on standard testnet. A
 first-invoke gate at the cap refuses with an internal error whose message starts
 `toolset.enforcement_error: toolset.io_error: approval_store_insert:`.
 Run `stellar-agent approve gc --profile <profile>` to collect expired payloads;

@@ -336,7 +336,7 @@ A version 2 policy's `memo_binding` criterion can also require an exact memo kin
   versions with `network.unsupported_protocol_version`. Standard testnet and
   matching custom-passphrase probes log a warning instead.
   See [Submit-layer network binding](index.md#submit-layer-network-binding).
-- Submission record: Before the transaction is sent, the command records it as submitted with an unknown outcome: a submission receipt, a spending-window reservation under a policy with a stateful criterion, and a `value_action_pending` audit row. On mainnet, a primary-only `SUCCESS` answer is an observation: the receipt remains `pending` without a final ledger and the operation remains `sent_outcome_unknown` until checked paired recovery establishes the outcome. A submission that ends without a confirmed outcome exits 1 with `submission.tx_timeout` and keeps that record: the confirmation deadline passed, the endpoint reported an unexpected status, or a transport failure struck during or after the send. The transaction may still apply, and the message says to settle it by its transaction hash and not to resubmit. Resolve it with `stellar-agent tx status <HASH>`, never by rebuilding and re-sending: on standard testnet, a second submission for the same source account and sequence is refused with `submission.tx_already_submitted` while the first stands, and so is a resend of the same signed bytes that the spending window already holds. On mainnet, a new operation at an unresolved source and sequence refuses before signing with `submission.tx_already_submitted`, carrying only the blocking owner's full `error.details.tx_hash` (including an owner without a receipt) and `recovery.retry_time_unavailable: "MissingBound"`, with no losing `envelope_hash` or losing bound. For timeouts, hash mismatches, and exact-signed resends whose signed envelope matches `error.details.tx_hash`, `error.details` carries both the full transaction hash and the envelope hash the operator verbs take. See [`stellar-agent tx`](#stellar-agent-tx).
+- Submission record: Before the transaction is sent, the command records it as submitted with an unknown outcome: a submission receipt, a spending-window reservation under a policy with a stateful criterion, and a `value_action_pending` audit row. On a protected profile, a primary-only `SUCCESS` answer is an observation: the receipt remains `pending` without a final ledger and the operation remains `sent_outcome_unknown` until checked paired recovery establishes the outcome. A submission that ends without a confirmed outcome exits 1 with `submission.tx_timeout` and keeps that record: the confirmation deadline passed, the endpoint reported an unexpected status, or a transport failure struck during or after the send. The transaction may still apply, and the message says to settle it by its transaction hash and not to resubmit. Resolve it with `stellar-agent tx status <HASH>`, never by rebuilding and re-sending: on standard testnet, a second submission for the same source account and sequence is refused with `submission.tx_already_submitted` while the first stands, and so is a resend of the same signed bytes that the spending window already holds. On mainnet, a new operation at an unresolved source and sequence refuses before signing with `submission.tx_already_submitted`, carrying only the blocking owner's full `error.details.tx_hash` (including an owner without a receipt) and `recovery.retry_time_unavailable: "MissingBound"`, with no losing `envelope_hash` or losing bound. For timeouts, hash mismatches, and exact-signed resends whose signed envelope matches `error.details.tx_hash`, `error.details` carries both the full transaction hash and the envelope hash the operator verbs take. See [`stellar-agent tx`](#stellar-agent-tx).
 - Fee cap: After the policy gate, every stage checks the per-operation fee
   against the effective signed/profile `classic_max_fee_per_op_stroops`. The full pipeline and
   `--build-only` check the fee they selected: auto-selected with `--fee
@@ -940,14 +940,14 @@ every mainnet target and a protected testnet target, then reconciles,
 recovers and releases only after the profile's enablement verifies, with the
 primary and oracle clients built from the profile whose hosts the signed
 policy binds. When the signed policy has a
-`[mainnet]` table and the enablement does not verify, for example because the
+`[protections]` or `[mainnet]` table and the enablement does not verify, for example because the
 stored `rpc_url` or `oracle_provider_url` names another host, the verb refuses
 with `profile.mainnet_enablement_invalid` before any endpoint is asked. When
 the owner key or the signed policy does not load and the installation holds
 an enablement nonce, the verb refuses with that load's code, for example
 `policy.engine_unavailable` or `policy.owner_signature_invalid`, before any
 endpoint is asked. A profile without an enablement record, because
-its verified policy has no `[mainnet]` table or its installation holds no
+its verified policy has no `[protections]` or `[mainnet]` table or its installation holds no
 enablement nonce, runs none of these steps: the reservation stays as stored,
 and the answer uses checked stored evidence, or `UNKNOWN` for a wallet-owned mainnet subject or protected testnet target; any other hash uses the primary lookup. A
 protected testnet target under a profile whose current requirements are
@@ -1008,7 +1008,7 @@ projects it onto the receipt. A `pending` or `ambiguous` receipt becomes
 decision identifier as `settlement_decision_id`. A missing receipt is restored
 in that form. The chain outcome stays unknown.
 
-Classic mainnet envelopes carry a deadline at most 120 seconds after they are
+Classic envelopes of protected profiles carry a deadline at most 120 seconds after they are
 built. The operator's consent covers the stored intent, not one envelope. After
 the confirmation the CLI verbs `pay`, `claim`, `trustline` and sponsored
 `accounts create` rebuild the envelope from that intent with the account's
@@ -1021,9 +1021,9 @@ signature. Run the command again under the same `--business-id` once the fee
 is under the cap, and the consent is reused. The new deadline lies before the
 end of the approval's execution window or of the policy decision's authority.
 Deadline expiry ends future execution; accounting continues through each
-affected spending window. Testnet envelopes can carry no bound. A transaction whose deadline passed before signing refuses with
+affected spending window. Standard testnet envelopes can carry no bound. A transaction whose deadline passed before signing refuses with
 `network.mainnet_authorization_refused` (`deadline_elapsed`); run the command
-again for a fresh envelope. Each mainnet attempt persists its fixed `send_by_ms`
+again for a fresh envelope. Each protected attempt persists its fixed `send_by_ms`
 (`maxTime - 30s`, capped by authority expiry and unchanged across restart). A
 send that starts within 30 seconds of the deadline (or at or after `send_by_ms`)
 refuses with `network.mainnet_authorization_refused` (`deadline_within_margin`);
@@ -1168,7 +1168,7 @@ refused under the same code: a transaction still in flight is exactly the case
 in which an operator's decision can be wrong. For a protected exposure, every
 mainnet one and a protected testnet one, the verb first requires the
 profile's enablement to verify once the target is selected. Without it, for
-example when the signed policy has no `[mainnet]` table or the stored `rpc_url` or
+example when the signed policy has no `[protections]` or `[mainnet]` table or the stored `rpc_url` or
 `oracle_provider_url` names a host the policy does not bind, the verb refuses
 with `profile.mainnet_enablement_invalid` before any endpoint is asked, and
 nothing is reconciled, released or written. A profile whose current

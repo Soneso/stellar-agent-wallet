@@ -863,7 +863,7 @@ On the ordinary path, the tool prepares the cross-check witness before the signe
 The checked Soroban library retains an oracle ledger observation below threshold and returns `not_required`, without a full simulation witness. See the [protected bound-payment requirement](../protocols.md#x402-v2-exact-stellar-payer-side) for the operator consequence and API contract.
 
 The transmit gate writes the row under the writer guard and requires a current anchor before and after it. The `x402_payment_authorized` rows record the governing Allow or RequireApproval decision, the payment value leg, network, scheme, any required witness, and `signature_expiration_ledger`.
-That ledger bounds the signed authorization's validity. After the signed simulation starts, each mainnet x402 error reply appends a sentence that names that ledger. The signed authorization may have reached the configured RPC, and the host accepts it through that ledger whatever the wallet does next. A failure withholds the authorization with the mapped audit refusal. A failure after the row adds an `x402_authorization_withheld` row with the same `request_id` and a `failure_stage` label. The labels are `anchor_unavailable`, `resimulation`, `response_processing`, `encoding`, `payload_release`, `terminal_approval`, and `release_record`. On standard testnet, the anchor stage precedes transmission and keeps admitted spend. On mainnet, it precedes intent consumption, and the claimed intent keeps its spend counted. A missing or undecodable re-simulation result is stage `resimulation`. The same stage covers restoration requests and results outside the fee or ledger bounds. Re-simulated entries other than the signed entries are stage `response_processing`. Intent consumption or exposure recording can fail after the gate and before the signed request. Both failures use `response_processing`. A failed send-by check or release consumption uses `payload_release`.
+That ledger bounds the signed authorization's validity. After the signed simulation starts, each protected x402 error reply appends a sentence that names that ledger. The signed authorization may have reached the configured RPC, and the host accepts it through that ledger whatever the wallet does next. A failure withholds the authorization with the mapped audit refusal. A failure after the row adds an `x402_authorization_withheld` row with the same `request_id` and a `failure_stage` label. The labels are `anchor_unavailable`, `resimulation`, `response_processing`, `encoding`, `payload_release`, `terminal_approval`, and `release_record`. On standard testnet, the anchor stage precedes transmission and keeps admitted spend. On mainnet, it precedes intent consumption, and the claimed intent keeps its spend counted. A missing or undecodable re-simulation result is stage `resimulation`. The same stage covers restoration requests and results outside the fee or ledger bounds. Re-simulated entries other than the signed entries are stage `response_processing`. Intent consumption or exposure recording can fail after the gate and before the signed request. Both failures use `response_processing`. A failed send-by check or release consumption uses `payload_release`.
 A failure to consume a pending approval after child consumption uses `terminal_approval`.
 The withheld row is best-effort. The wallet logs a write failure at `error`.
 
@@ -882,7 +882,7 @@ The x402 library accepts a checked testnet context in both builds. A mainnet con
 
 On mainnet, the authenticated tool consumes the Message authorization before the SEP-10 signature. The payment intent is consumed before the signed simulation. The submit authorization is consumed before payload release. See [Authorization records and recovery](#authorization-records-and-recovery) for message receipt facts, ownership, and continuation.
 
-On mainnet, the tool consumes any pending approval after it consumes the release authorization. A failed or absent pending-record consume withholds the payload. The `payment withheld at terminal approval` prefix marks a refusal after the signed re-simulation. The x402 tombstone's `tx_hash` contains the lowercase final-envelope digest. The digest hashes the final envelope's base64 text, rather than a chain transaction.
+On a protected profile, the tool consumes any pending approval after it consumes the release authorization. A failed or absent pending-record consume withholds the payload. The `payment withheld at terminal approval` prefix marks a refusal after the signed re-simulation. The x402 tombstone's `tx_hash` contains the lowercase final-envelope digest. The digest hashes the final envelope's base64 text, rather than a chain transaction.
 
 | Surface | Verb / tool | Row |
 | --- | --- | --- |
@@ -944,7 +944,7 @@ The wire mapping depends on the entry point:
 
 New transaction time conversions are checked even without holds or pending entries, before any write.
 Diagnostic reads that do not evaluate that horizon remain available.
-Authorized rows use the window formats described below. The highest supported version is 22.
+Authorized rows use the window formats described below. The highest supported version is 23.
 
 `opaque_signing_opted_in` reads the first matching rule's flag.
 It defaults to false and returns true for the Noop engine.
@@ -1623,8 +1623,9 @@ User verification proves the authenticator's verification ceremony, not that the
 A compromised authenticator or browser, or operator error, can defeat consent.
 The wallet does not certify authenticator hardware.
 
-The relying party comes from the signed `[mainnet]` section of the verified
-policy, never from a request or a profile setting. A policy without
+The relying party comes from the signed table of the verified policy, never from
+a request or a profile setting. The table is `[protections]` or its older name
+`[mainnet]`, never both. A policy without
 `approval_origin` selects the relying-party ID `localhost` and the origin
 `http://localhost:<port>` of the bound listener. A policy that signs
 `approval_origin` and `approval_cert_spki_sha256` selects the origin's host as
@@ -1661,7 +1662,7 @@ the policy and before the row, it refuses every receipt whose listener
 identity names a policy digest or pin other than the current policy's with
 `approval.listener_policy_stale`.
 The HTTPS listener verifies the served leaf SPKI against the startup identity before binding.
-Mainnet and protected Stellar Testnet use this signed transport in the library.
+Mainnet and protected Stellar Testnet use this signed transport.
 Prepared remote serving repeats admission of stored scope and configuration; standalone one-shot presence retains its admission snapshots through preparation and startup.
 Startup rebuilds the actual TLS configuration from the supplied PEM bytes.
 Live authorization retains the admitted chain, protection, profile, RP, origin and leaf pin.
@@ -1878,7 +1879,8 @@ Every refusal that follows a read comes after the endpoint check. Those are acco
 
 The cross-check witness uses `oracle_provider_url` and checks its endpoint identity
 before reading. The oracle must serve the primary's chain.
-On mainnet the owner-signed `[mainnet]` section binds both endpoints:
+On mainnet the owner-signed policy table, `[protections]` or its older name
+`[mainnet]`, never both, binds both endpoints:
 `endpoint_host` the primary and `oracle_host` the oracle. `profile
 enable-mainnet` stages each as `normalize_endpoint_host` returns it.
 `verify_enablement_bindings` refuses a stored or merged `oracle_provider_url`
@@ -1925,13 +1927,13 @@ After reconciliation they reload policy, refusing any changed policy digest.
 
 CLI status and receipt clear first select the target from authenticated state, then check enablement for targets opened with protections.
 The check loads signed policy without advancing its pin.
-It treats a verified policy without a `[mainnet]` table as disabled.
+It treats a verified policy without a protections table, `[protections]` or its older name `[mainnet]`, as disabled.
 An owner or policy load failure counts as disabled only when the installation has no enablement nonce; otherwise that failure refuses before client creation.
 Status skips settlement for a protected testnet target when the current profile is standard.
 
 MCP dispatch uses its startup clients.
-Mainnet settlement requires the startup context, verified policy, enablement record, profile directory, and a successful freshness check.
-MCP status never settles a protected testnet target; other targets use the dispatch readiness rule.
+Settlement on a protected profile requires the startup context, verified policy, enablement record, profile directory, and a successful freshness check.
+MCP status skips settlement for a protected target when the current profile is standard; other targets use the dispatch readiness rule.
 Disabled settlement leaves status available without recovery; readiness errors refuse with their own code.
 Receipt clear requires enablement and returns `profile.mainnet_enablement_invalid` when absent; load or verification errors keep their own codes.
 
@@ -1958,8 +1960,8 @@ An MCP commit's early check refuses without consuming the nonce. The commit read
 Each witnessed stage compares the entries its decision read on the primary.
 The witness follows the policy decision and fee-cap check.
 On protected profiles, CLI pay, claim, and sponsored create check audit
-readiness before witnessing and staging. On standard testnet these commands, and
-legacy MCP classic commits off mainnet, witness before the audit pre-flight. CLI trustline and pool init witness after their
+readiness before witnessing and staging. On standard testnet these commands and
+the MCP classic commits witness before the audit pre-flight. CLI trustline and pool init witness after their
 pre-flight and before the signer load that sends.
 Pool init permits its fresh funder identity load and checkpoint recovery before
 the witness. Recovery includes seed and receipt settlement writes.
@@ -2805,9 +2807,10 @@ signature before submission. Its precondition labels for these refusals are
 shows only its account and home domain. The verified session redacts its JWT to
 the first and last eight characters.
 
-A live consumed testnet approval, an approval held by a submission receipt, or a
-mainnet proof of another operation reports `policy.approval_consumed`. A
-repeated mainnet proof of a completed payment reports `policy.approval_required`.
+An approval held by a submission receipt reports `policy.approval_consumed`. So
+does a live consumed approval on standard testnet, or a proof of another
+operation on a protected profile. There, a repeated proof of a completed payment
+reports `policy.approval_required`.
 If recording fails after authorization consumption, the wallet keeps the
 receipt and reports an unknown outcome. The same `business_id` returns the
 stored outcome. Reusing the approval under another `business_id` returns
@@ -3369,7 +3372,7 @@ Nonce, kind, subject, signed times, policy digest and receipt digest each
 have a distinct refusal. Receipt mismatches use `approval_receipt_mismatch`
 under `network.mainnet_authorization_refused`.
 
-The MCP mainnet commit gate admits a supplied proof from the durable record
+The MCP protected commit gate admits a supplied proof from the durable record
 alone. A submission receipt holding the nonce refuses first, and an
 unreadable receipt store refuses before any record read. The gate then runs
 `verify_durable_approval` over the record's facts, the admitted operation ID
@@ -4163,7 +4166,7 @@ Smart-account audit constructors require their strkey and hash fields to be pre-
 
 ## x402 owner approval
 
-These approval steps apply to mainnet and standard testnet.
+These approval steps apply to protected profiles and standard testnet.
 Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.
 On standard testnet, a clock reading before approval creation refuses the approval without consuming it.
 
@@ -4175,8 +4178,8 @@ Queueing reads no signing seed and runs no SEP-10 exchange.
 
 The approval binds the network, asset, payer, payee including its mux id, and amount.
 The authenticated tool also binds the home domain.
-On mainnet, a call that reuses a retained business id for a different payment intent, x402 tool or home domain answers `operation.business_id_conflict`.
-On mainnet, reusing a completed payment's id and intent returns the recorded outcome before proof verification.
+On a protected profile, a call that reuses a retained business id for a different payment intent, x402 tool or home domain answers `operation.business_id_conflict`.
+On a protected profile, reusing a completed payment's id and intent returns the recorded outcome before proof verification.
 A proof that fails verification because its terms changed or it expired answers `policy.approval_required` and signs nothing. Final verification follows attestation and payer-key reads,
 immediately before the signing primitive, with no intervening I/O or await.
 
@@ -4184,11 +4187,11 @@ An approval releases at most one signed authorization.
 A failed or interrupted call can spend it without returning a payment payload.
 On standard testnet a protected spent marker answers `policy.approval_consumed`, including after payload collection or restoration.
 Expired markers can be pruned; the protected time floor refuses a restored expired payload with `policy.approval_required`.
-On mainnet, if verification runs, a repeated proof of a completed payment answers `policy.approval_required`. Only a submission receipt or a proof of another operation answers `policy.approval_consumed`.
+On a protected profile, if verification runs, a repeated proof of a completed payment answers `policy.approval_required`. Only a submission receipt or a proof of another operation answers `policy.approval_consumed`.
 The authorization expires within 60 ledgers of the paying call's simulation ledger.
 The protocol estimates five seconds per ledger.
 
-On mainnet, Allow without approval arguments pays in one call under policy authority.
+On a protected profile, Allow without approval arguments pays in one call under policy authority.
 A supplied proof must verify, even under Allow.
 On standard testnet, Allow pays without owner approval and ignores supplied approval arguments for valid terms.
 Owner approval is required only when the policy requires it.
@@ -4198,14 +4201,14 @@ asset, amount, or payee terms, including a W payee on an unsupported protocol.
 A later protocol refusal keeps `x402.muxed_contract_protocol_unsupported`.
 On standard testnet, without approval arguments, an address mismatch under RequireApproval
 answers `policy.approval_required_unsupported`. Nothing is queued or signed.
-On mainnet, an address mismatch refuses with `x402.invalid_payment_required`
+On a protected profile, an address mismatch refuses with `x402.invalid_payment_required`
 before the policy decision.
 
 The CLI labels spent x402 approvals with `payment digest`.
-On mainnet, this hashes the final envelope's base64 text.
+On a protected profile, this hashes the final envelope's base64 text.
 On standard testnet, this hashes the XDR vector of signed authorization entries.
 Standard testnet spends approval inside the transmit gate before its authorized audit row and signed RPC request.
-Mainnet payments retain consumption in authorization state after releasing the consent payload.
+Protected payments retain consumption in authorization state after releasing the consent payload.
 
 ## Signer identity before key access
 

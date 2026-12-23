@@ -540,8 +540,7 @@ pub(super) async fn check_x402_entry_ready(
         .map_err(|error| endpoint_refusal_result(&error))?;
     stellar_agent_x402::exact::check_payee_protocol(pay_to, &identity)
         .map_err(|error| x402_error_to_tool_result(&error))?;
-    server
-        .check_write_endpoint_ready(client, deadline)
+    stellar_agent_network::operational::operational_check(client, deadline)
         .await
         .map_err(|error| endpoint_refusal_result(&error))
 }
@@ -3615,7 +3614,7 @@ impl WalletServer {
         self.probe_write_endpoint(client, deadline)
             .await
             .map_err(|error| ToolError::Business(endpoint_refusal_result(&error)))?;
-        self.check_write_endpoint_ready(client, deadline)
+        stellar_agent_network::operational::operational_check(client, deadline)
             .await
             .map_err(|error| ToolError::Business(endpoint_refusal_result(&error)))?;
         stellar_agent_network::operational::read_within_readiness_deadline(

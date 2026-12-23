@@ -1633,7 +1633,7 @@ protected consent time as `attested_at_ms`. Durable records can supply
 `waiting_expires_at_ms`, `execution_expires_at_ms`, an operation-linked
 `business_id`, and `open_attempt`. Missing optional facts are omitted.
 Preparation populates the inbox.
-Mainnet preparation in the CLI and MCP also opens a durable pending record.
+On a protected profile, preparation in the CLI and MCP also opens a durable pending record.
 Durable facts appear only for authenticated durable records, including after inbox cleanup.
 
 Payment, claim, trustline, and x402 approvals expose `verification` with
@@ -1648,8 +1648,8 @@ Proof bytes, assertions, credential IDs, and link tokens are excluded.
 
 Envelope approvals use `binding: "legacy-envelope"`; durable intent approvals
 use `binding: "canonical-intent"`. A canonical intent exists only for a
-mainnet payment, account creation, claim, or trustline prepared under a business id, so every
-testnet approval reports `legacy-envelope`. Status grants no signing or retry authority
+payment, account creation, claim, or trustline prepared on a protected profile under a business id, so every
+standard testnet approval reports `legacy-envelope`. Status grants no signing or retry authority
 and reports `reusable:false` with `reuse_kind:"none"`.
 It consumes, repairs, collects, and extends nothing.
 Expiry is a read-only view at the supplied time, so clock rollback can revive
@@ -1672,9 +1672,9 @@ stellar-agent approve revoke --id <nonce> --profile default --output table
 ```
 
 Revokes an existing authenticated durable approval selected by its inbox nonce.
-Mainnet approval preparation in the CLI and MCP opens a durable pending record.
+On a protected profile, approval preparation in the CLI and MCP opens a durable pending record.
 The command acts only on existing durable records.
-Public testnet preparation opens no durable record, so those nonces return `approval.not_found`.
+Standard testnet preparation opens no durable record, so those nonces return `approval.not_found`.
 Retained protected-testnet records can be revoked.
 The profile owner can revoke a pending record at any time, also after its waiting expiry,
 and a consumed record inside its active window, also after inbox collection.
@@ -1771,7 +1771,7 @@ JSON uses `summary.kind: "trustline"` with the full holder and issuer.
 Its `limit_stroops` is a decimal string, or `null` for unlimited.
 
 For a consumed x402 approval, the tombstone's `tx_hash` holds the payment digest.
-It is not a chain transaction hash. Mainnet payments hash the final envelope's base64 text.
+It is not a chain transaction hash. Protected payments hash the final envelope's base64 text.
 Standard testnet hashes the signed authorization entries' XDR vector. JSON reports it redacted in `summary.tx_hash_redacted`.
 Its table row reads
 `spent (X402Payment), payment digest <redacted digest>, outcome <outcome>`.
@@ -2325,19 +2325,19 @@ Key rotation backs this loop. After `rotate-attestation-key`, attestations minte
 
 ## x402 owner approval
 
-These approval steps apply to mainnet and standard testnet.
+These approval steps apply to protected profiles and standard testnet.
 Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.
 On standard testnet, a clock reading before approval creation refuses the approval without consuming it.
 
 When the policy requires approval, the x402 tools queue the payment and return
 `data.approval`. The owner approves with `stellar-agent approve`.
 Repeat with `approval_nonce` and `approval_attestation` to pay once.
-Each mainnet x402 payment call also needs `business_id`.
+Each x402 payment call on a protected profile also needs `business_id`.
 Queueing signs nothing, reads no signing seed, and runs no SEP-10.
-On mainnet, Allow without proof pays in one call; a supplied proof must verify.
+On a protected profile, Allow without proof pays in one call; a supplied proof must verify.
 
 The CLI labels spent x402 approvals with `payment digest`.
-On mainnet, this hashes the final envelope's base64 text.
+On a protected profile, this hashes the final envelope's base64 text.
 On standard testnet, this hashes the XDR vector of signed authorization entries.
 Standard testnet spends approval inside the transmit gate before its authorized audit row and signed RPC request.
-Mainnet payments retain consumption in authorization state after releasing the consent payload.
+Protected payments retain consumption in authorization state after releasing the consent payload.

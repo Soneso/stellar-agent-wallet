@@ -77,8 +77,9 @@ rustup component add llvm-tools-preview
 
 ## Building
 
-The `mainnet-write` Cargo feature controls authorization representation,
-enabled-policy checks, and build reporting. `stellar-agent-cli` and
+The `mainnet-write` Cargo feature decides whether the `Mainnet` marker has
+values and whether the build admits writes on the real mainnet. Build reporting
+and protected testnet support are in both builds. `stellar-agent-cli` and
 `stellar-agent-mcp` enable it by default; the other library crates leave it
 off. The `stellar-agent` executable reports its state as
 `STELLAR_AGENT_BUILD_MAINNET_WRITE=off` or `=on` on the second line of

@@ -2183,23 +2183,6 @@ impl WalletServer {
             .await
         }
     }
-
-    /// Checks operational readiness of `client` under `deadline` through the
-    /// shared network operational check.
-    ///
-    /// Commits run this after operation-replay lookup and before any new
-    /// execution account read, sharing the same `deadline` with
-    /// [`Self::probe_write_endpoint`] and bounded source-account reads.
-    pub(crate) async fn check_write_endpoint_ready(
-        &self,
-        client: &stellar_agent_network::StellarRpcClient,
-        deadline: tokio::time::Instant,
-    ) -> Result<
-        stellar_agent_network::operational::OperationalReport,
-        stellar_agent_core::WalletError,
-    > {
-        stellar_agent_network::operational::operational_check(client, deadline).await
-    }
 }
 
 #[cfg(test)]

@@ -565,7 +565,7 @@ where
             // Envelope execution acquires a fresh post-consent readiness report
             // before consent drain, mint, or attempt begin; never reuse the
             // pre-consent report across a potentially slow ceremony.
-            let report = super::network::check_endpoint_ready(
+            let report = stellar_agent_network::operational::operational_check(
                 client,
                 stellar_agent_network::operational::readiness_deadline(),
             )

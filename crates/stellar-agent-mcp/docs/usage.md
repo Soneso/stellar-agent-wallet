@@ -22,12 +22,12 @@ audit writer, and the reset refuses while that writer is held.
 A feature-enabled server admits `stellar_pay_commit`, `stellar_claim_commit`,
 `stellar_create_account_commit`, and `stellar_trustline_commit` after setup.
 Both prepare and commit policy names need matching rules. Under Allow, a
-mainnet commit signs without an approval. Under RequireApproval, it needs a
-verified approval. On mainnet a commit evaluates both its own name and its
+protected commit signs without an approval. Under RequireApproval, it needs a
+verified approval. On a protected profile a commit evaluates both its own name and its
 preparation's name, and the stricter decision governs.
-On testnet the commit's own rule alone decides, so a commit rule needs its own
+On standard testnet the commit's own rule alone decides, so a commit rule needs its own
 `decision = "require_approval"` to require an approval.
-On mainnet a pending approval uses the shorter lifetime from the two evaluations. Allow
+On a protected profile a pending approval uses the shorter lifetime from the two evaluations. Allow
 contributes 600 seconds; RequireApproval supplies its configured lifetime.
 Authorization defaults to 120 seconds and cannot outlive the governing
 decision.
@@ -35,7 +35,7 @@ decision.
 Paired preparation refuses an undecodable envelope with `simulation.divergence`.
 A denied rule retains `policy.deny.*`; an unknown decision uses
 `policy.unexpected_decision`. None of these refusals persists an approval.
-On mainnet, each commit evaluates both names before attestation validation. A
+On a protected profile, each commit evaluates both names before attestation validation. A
 proof supplied there under Allow to a classic commit or an x402 payment tool verifies
 against its approval's durable record and is spent like a required one. A proof
 without a durable record refuses and stays unspent. On standard testnet, classic commits
@@ -58,7 +58,7 @@ On mainnet, the server returns `network.mainnet_write_forbidden` for unsupported
 writes or missing requirements. These include the V1 engine, verified policy,
 enablement, checked profile and profiles directory. A stored
 or merged `oracle_provider_url` that is absent or names another host than the
-signed `[mainnet].oracle_host` fails enablement. Startup then aborts with
+signed `oracle_host` fails enablement. Startup then aborts with
 `profile.mainnet_enablement_invalid`, naming `on_disk_oracle_host` or
 `merged_oracle_host`. Admission also refuses a context profile without
 `oracle_provider_url` with `profile.mainnet_oracle_required`, before signing.
@@ -103,11 +103,11 @@ Endpoint refusals preserve `network.endpoint_network_mismatch`,
 `network.envelope_signed_for_mainnet` means a signature fails under the endpoint network but verifies under mainnet.
 
 Missing, invalid, expired, or unverifiable approvals use `policy.approval_required`.
-A live rejection uses `policy.approval_rejected`. On testnet a live consumed
+A live rejection uses `policy.approval_rejected`. On standard testnet a live consumed
 approval or an approval held by a submission receipt uses
 `policy.approval_consumed`, and expired tombstones use `policy.approval_required`.
 
-On mainnet a commit verifies the presented attestation against the wallet's
+On a protected profile a commit verifies the presented attestation against the wallet's
 durable approval record, never against the approval inbox. A revoked approval
 returns `approval.revoked`. A verified approval whose queued consent has no
 delivered evidence returns `approval.consent_undelivered`. A submission receipt
@@ -213,7 +213,7 @@ Commit step: checks policy and fee cap, rebuilds and compares the envelope, obta
 
 **Annotations:** `readOnlyHint=false`, `destructiveHint=true`.
 
-**Submission record:** Before the transaction is sent, the wallet records it as submitted with an unknown outcome: a submission receipt, a spending-window reservation under a policy with a stateful criterion, and a `value_action_pending` audit row. On standard testnet, success is recorded as a report and an endpoint answer alone releases no reservation. On mainnet, a primary-only success answer is an observation: the receipt stays `pending` without a final ledger and the operation stays `sent_outcome_unknown` until checked recovery establishes the outcome, and an unresolved source and sequence refuses before signing with `submission.tx_already_submitted` carrying only the blocking owner's `error.details.tx_hash`. A submission that ends without a confirmed outcome keeps the record and returns `submission.tx_timeout`. On that code the outcome is unknown: pass `error.details.tx_hash` to `stellar_transaction_status`, and never resubmit. See "Unresolved submissions" below.
+**Submission record:** Before the transaction is sent, the wallet records it as submitted with an unknown outcome: a submission receipt, a spending-window reservation under a policy with a stateful criterion, and a `value_action_pending` audit row. On standard testnet, success is recorded as a report and an endpoint answer alone releases no reservation. On a protected profile, a primary-only success answer is an observation: the receipt stays `pending` without a final ledger and the operation stays `sent_outcome_unknown` until checked recovery establishes the outcome, and an unresolved source and sequence refuses before signing with `submission.tx_already_submitted` carrying only the blocking owner's `error.details.tx_hash`. A submission that ends without a confirmed outcome keeps the record and returns `submission.tx_timeout`. On that code the outcome is unknown: pass `error.details.tx_hash` to `stellar_transaction_status`, and never resubmit. See "Unresolved submissions" below.
 
 **Fee cap:** Before signing, the presented envelope's per-operation fee is
 checked against the effective signed/profile `classic_max_fee_per_op_stroops`. A fee above the
@@ -319,7 +319,7 @@ Canonical commits obtain one witness over the final rebuilt envelope, and exact-
 
 **Annotations:** `readOnlyHint=false`, `destructiveHint=true`.
 
-**Submission record:** Before the transaction is sent, the wallet records it as submitted with an unknown outcome: a submission receipt, a spending-window reservation under a policy with a stateful criterion, and a `value_action_pending` audit row. On standard testnet, success is recorded as a report and an endpoint answer alone releases no reservation. On mainnet, a primary-only success answer is an observation: the receipt stays `pending` without a final ledger and the operation stays `sent_outcome_unknown` until checked recovery establishes the outcome, and an unresolved source and sequence refuses before signing with `submission.tx_already_submitted` carrying only the blocking owner's `error.details.tx_hash`. A submission that ends without a confirmed outcome keeps the record and returns `submission.tx_timeout`. On that code the outcome is unknown: pass `error.details.tx_hash` to `stellar_transaction_status`, and never resubmit. See "Unresolved submissions" below.
+**Submission record:** Before the transaction is sent, the wallet records it as submitted with an unknown outcome: a submission receipt, a spending-window reservation under a policy with a stateful criterion, and a `value_action_pending` audit row. On standard testnet, success is recorded as a report and an endpoint answer alone releases no reservation. On a protected profile, a primary-only success answer is an observation: the receipt stays `pending` without a final ledger and the operation stays `sent_outcome_unknown` until checked recovery establishes the outcome, and an unresolved source and sequence refuses before signing with `submission.tx_already_submitted` carrying only the blocking owner's `error.details.tx_hash`. A submission that ends without a confirmed outcome keeps the record and returns `submission.tx_timeout`. On that code the outcome is unknown: pass `error.details.tx_hash` to `stellar_transaction_status`, and never resubmit. See "Unresolved submissions" below.
 
 **Destination read:** Only an absent destination account counts as absent; any
 other failed destination read refuses with the read's own code.
@@ -564,7 +564,8 @@ Accounting expiry runs before the legacy pass considers any chain request, so an
 
 On a protected profile the wallet's payment tools build classic envelopes with
 a deadline at most 120 seconds after the build. Standard testnet payments
-have no such deadline. A presented envelope, such as one the SEP-43 tool submits, can carry a
+have no such deadline. Protected commits send an envelope only with more than
+30 seconds left. A presented envelope, such as one the SEP-43 tool submits, can carry a
 time bound, and so can the inner transaction of a fee-bump.
 
 A `release_code` is display data and releases nothing by itself: a receipt

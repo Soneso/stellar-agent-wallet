@@ -948,7 +948,7 @@ Supply `approval_nonce` with `approval_attestation` when the policy requires app
 the enrolled signer at startup. Both builds run these checks on protected testnet.
 On mainnet, only builds with `mainnet-write` run them.
 If a required check fails, the server does not start. Both builds verify protected policies and installation records.
-Mainnet without the feature and protected testnet in either build allow reads only.
+Mainnet without the feature allows reads only.
 
 After `profile enable-mainnet` or `profile sign-policy`, restart the MCP server.
 A changed startup binding refuses with `network.mainnet_write_forbidden` and
@@ -1049,7 +1049,7 @@ does not mean the configured RPC saw no signed authorization. For authenticated
 x402, a refusal after the identity exchange does not mean the web-auth server
 saw nothing: the wallet can already have submitted the signed SEP-10 challenge.
 
-After the signed simulation starts, each mainnet x402 error reply appends
+After the signed simulation starts, each protected x402 error reply appends
 `; the signed authorization may have reached the configured RPC and is valid
 through ledger <L>`. The error details name `signature_expiration_ledger`.
 The `x402_payment_authorized` row alone proves only that the gate recorded the authorization. The authorization can still settle until ledger

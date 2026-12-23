@@ -774,36 +774,18 @@ Consequences:
 
 ## Retire a profile
 
-No wallet command deletes a profile; the operator removes its files and its
-keyring entries by hand, in this order:
+`stellar-agent profile delete <NAME>` removes the profile's keyring entries and
+owned files. [Deleting a profile](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/profiles.md#deleting-a-profile)
+describes what stays in place, and
+[profile delete](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/cli-reference/profile-and-governance.md#profile-delete-name---protected)
+the preview, resume rules, and error codes. Before the operator runs it:
 
-1. Secure what the deletion destroys. Move the funds the operator keeps out of
-   the signer account, and keep a copy of the signer seed if the account stays
-   in use. Copy the audit log and every file whose name begins with it out of
-   the data directory if its records are needed.
-2. Stop every process that uses the profile, such as its `stellar-agent-mcp`
-   server and `stellar-agent approve serve`.
-3. Read `stellar-agent profile show <name>` for `audit_log_path`, the key
-   references, and the provider credentials. A reference the file sets
-   replaces the default coordinate.
-4. Delete the files: in the data directory, `profiles/<name>.toml` and
-   `<name>.halt`, `policies/<name>.toml`, `policy/<name>.window`, the audit
-   log and every file whose name begins with it, `receipts/<name>.json`,
-   `approvals/<name>.toml` and `<name>.toolset_grants.toml`,
-   `passkeys/<name>.toml`, `operator-approval-credentials/<name>.toml`,
-   `counterparty/<name>/`, `remote-approval-tls/<name>-cert.pem` and
-   `<name>-key.pem`, and `mpp/<sha256 hex of the name>.state`. In each of
-   these directories, delete every lock file whose name begins with `<name>.`
-   too, such as `profiles/<name>.pool-init.lock` and
-   `approvals/<name>.producer.lock`.
-5. With the platform keyring tool, delete every entry of the default services
-   `stellar-agent-signer-<name>`, `-nonce-`, `-audit-`, `-auditbinding-`,
-   `-owner-`, `-attestation-`, `-counterparty-`, `-policy-window-`,
-   `-mpp-state-`, `-pool-`, and `-rpc-`, each followed by the name. Delete
-   them even when the file configures other references. For a configured
-   reference, also delete the entries of its service whose accounts begin with
-   its account. The signer identity is always the `enrolled-identity` account
-   of the signer reference's service.
+- Secure what the deletion destroys. Move the funds the operator keeps out of
+  the signer account, and keep a copy of the signer seed if the account stays
+  in use. Copy the audit log and every file whose name begins with it out of
+  the data directory if its records are needed.
+- Stop every process that uses the profile, such as its `stellar-agent-mcp`
+  server and `stellar-agent approve serve`.
 
 The keyring holds the only copy of the pool master seed
 (`stellar-agent-pool-<name>` / `master`). The channel accounts start with a
@@ -811,20 +793,11 @@ zero balance, and the signer account sponsors their reserves. No `pool`
 command recovers those reserves. Deleting the seed gives up the channel
 accounts and the reserves the signer account sponsors for them.
 
-With `STELLAR_AGENT_KEYRING_BACKEND` set, the entries of every profile live in
-one file, `headless-keyring/store.keyring` in the data directory. No wallet
-command deletes one entry of that store, and deleting the file removes the
-keys of every profile. Leave that file in place and give the next profile a
-new name.
-
-Delete the policy pin (`default-policy-pin`) and the mainnet enablement nonce
-(`default-mainnet-enablement`) together. A pin left behind binds a new profile
-of the same name to the old owner and sequence. A policy of another owner then
-refuses with `policy.owner_rotation_required`, and a policy below the old
-sequence with `policy.sequence_rollback`. A nonce left behind without its pin
-refuses every mainnet write with `policy.pin_absent`. A profile whose window
-key reference names another entry can still hold a nonce at the default
-entry, and the wallet checks both.
+With `STELLAR_AGENT_KEYRING_BACKEND` set, the keys of every profile live in one
+file, `headless-keyring/store.keyring` in the data directory. Never delete that
+file by hand. Run `profile delete` with the same keyring variables as the
+profile's other commands. Without them it looks in the platform keyring and
+leaves the keys in the file.
 
 ## Halt marker
 
@@ -1276,7 +1249,7 @@ nothing.
    [dedicated-user deployment](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/dedicated-user.md#provisioning-orders),
    never as a runtime service.
 2. Review the credential and add the entry to `approval_credentials` in the
-   `[mainnet]` table.
+   `[protections]` or `[mainnet]` table.
 3. Sign the policy with `profile sign-policy`, which assigns a higher sequence,
    then restart the MCP server and every `approve serve` inbox of the profile.
 

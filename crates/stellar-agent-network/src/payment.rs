@@ -2489,7 +2489,8 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
         })
     }
 
-    /// The caller must enforce build refusal, the halt marker and freshness, then verify endpoint identity before calling.
+    /// The caller must enforce build refusal, the halt marker and freshness,
+    /// then verify endpoint identity before calling.
     /// The caller also validates the addresses, and an account creation's minimum
     /// with [`check_starting_balance`].
     /// On protected profiles pass both the signed cap and the business ID.

@@ -8,8 +8,10 @@
 //! Required flags: `--sponsor <G-strkey>` and `--starting-balance <amount>`.
 //! On standard testnet a signer source (`--secret-env <VAR>` or
 //! `--sign-with-ledger`) is required. Protected profiles refuse
-//! `--secret-env` before identity preflight; on mainnet, omitting signer
-//! flags signs with the enrolled seed in the keyring.
+//! `--secret-env` before identity preflight, and sign with the enrolled seed
+//! in the keyring when no signer flag is given. They also require
+//! `--business-id`. A retry with the same id resumes an operation that can
+//! still go on, or returns its stored state.
 //!
 //! The new account public key is supplied as a positional `<new-G-strkey>`
 //! argument OR generated in-process with `--generate`. The sponsor's public
@@ -23,13 +25,13 @@
 //! with `network.mainnet_write_forbidden`. A protected profile refuses
 //! `--generate` with `accounts.create.generate_refused_on_mainnet`. The run
 //! takes the stored profile of an explicit `--profile` selection, a verified
-//! signed policy with a `[mainnet]` table and its enablement, the enrolled
-//! sponsor signer, and the independent witness the effective witness rule
-//! requires. Under `allow` the run signs with policy authority and no passkey
-//! ceremony. An `approval_above` escalation or a `require_approval` rule runs
-//! the passkey ceremony, which records consent from an approval credential in
-//! the signed policy. The seed is read and the Ledger opened only after the
-//! wallet claims the authorization.
+//! signed policy with a `[protections]` or `[mainnet]` table and its
+//! enablement, the enrolled sponsor signer, and the independent witness the
+//! effective witness rule requires. Under `allow` the run signs with policy
+//! authority and no passkey ceremony. An `approval_above` escalation or a
+//! `require_approval` rule runs the passkey ceremony, which records consent
+//! from an approval credential in the signed policy. The seed is read and the
+//! Ledger opened only after the wallet claims the authorization.
 //!
 //! ## Mode B: Friendbot
 //!

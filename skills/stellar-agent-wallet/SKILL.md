@@ -432,7 +432,7 @@ commit actions. See `references/toolsets-feature.md`.
   `accounts create`, `trustline`, and sending `pool init` paths. The x402
   payment tools are covered by a second simulation on the oracle, which
   simulates and compares the same unsigned transfer before the payer signs.
-  Mainnet x402 witnesses use the signed policy's threshold, which a profile
+  Protected x402 witnesses use the signed policy's threshold, which a profile
   threshold can only lower.
   Opaque staged envelopes and the SEP-43 signing tools remain uncovered.
   `fees.percentile_exceeds_cap` and
@@ -452,7 +452,7 @@ commit actions. See `references/toolsets-feature.md`.
   Builds with the feature on admit them after setup, as
   [classic MCP authorization](references/mcp-tools.md#classic-mainnet-authorization)
   describes. Enabled setup also admits the exact toolset payment pair; toolset
-  rule creation remains excluded. On an admitted mainnet server, an x402 payment
+  rule creation remains excluded. On an admitted protected server, an x402 payment
   under Allow returns the payment in one call. Under RequireApproval it takes
   two calls.
 - In builds without `mainnet-write`, the four classic prepare tools also refuse

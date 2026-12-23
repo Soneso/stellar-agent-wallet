@@ -451,13 +451,12 @@ where
             .map_err(render)?;
         // Mandatory late primary readiness check before resolver/mint: any
         // failure stops execution before authorization mint or signing.
-        let report = server
-            .check_write_endpoint_ready(
-                client,
-                stellar_agent_network::operational::readiness_deadline(),
-            )
-            .await
-            .map_err(render)?;
+        let report = stellar_agent_network::operational::operational_check(
+            client,
+            stellar_agent_network::operational::readiness_deadline(),
+        )
+        .await
+        .map_err(render)?;
         let signer = server.mainnet_enrolled_signer(guard).map_err(render)?;
         let handle = stellar_agent_network::keyring::lazy_signer_from_keyring(
             signer.seed_entry(),
