@@ -53,6 +53,10 @@ SUBCASES_RUN = 0
 HISTORY_CLEANUP = None
 UNMERGED_REMEDY = "CHANGELOG.md differs from the clean three-way merge; a maintainer resolves and merges it."
 FRAGMENT_REMEDY = "Move entries to new fragments and remove edits from branch history."
+# A fragment name whose second line is a workflow command, its C quoting for Git, and its form in messages.
+FORGED_NAME = "old\n::error::.fixed.md"
+QUOTED_NAME = '"' + FORGED_NAME.replace("\n", "\\n") + '"'
+CLEAN_NAME = FORGED_NAME.replace("\n", " ")
 
 
 def subcase():
@@ -263,10 +267,12 @@ def cases(mod):
 
     def c05():
         for name, kind in scenarios(("notes.txt", "file"), (".hidden", "file"), ("README2.md", "file"),
-                           ("nested", "directory"), ("linked.added.md", "symlink")):
+                           ("nested", "directory"), ("linked.added.md", "symlink"),
+                           (FORGED_NAME, "file"), (FORGED_NAME, "directory")):
             fs = Memory({name: "- Entry.\n"})
             fs.kinds[name] = kind
-            invalid(mod, lambda: mod.load_fragments(fs.root))
+            invalid(mod, lambda: mod.load_fragments(fs.root),
+                    f"changelog.d/{CLEAN_NAME if name == FORGED_NAME else name}: ")
 
     def c06():
         fs = Memory({})
@@ -319,11 +325,15 @@ def cases(mod):
             with patch.object(mod, "check", lambda root: operation(Memory({}).root)):
                 rc, _, err = cli(mod, ["check"])
             require(rc == 2 and "changelog.d/:" in err, "directory failure must return 2 with relative path")
-        subcase()
-        with patch.object(MemoryPath, "is_file", side_effect=OSError("inspection refused")):
-            with patch.object(mod, "check", lambda root: operation(Memory({}).root)):
-                rc, _, err = cli(mod, ["check"])
-            require(rc == 2 and "changelog.d/README.md:" in err, "inspection failure must return 2 with relative path")
+        for name, shown, bodies in scenarios(("README.md", "README.md", {}), (FORGED_NAME, CLEAN_NAME, {FORGED_NAME: ""})):
+            def refuse(path):
+                if path.name == name:
+                    raise OSError("inspection refused")
+                return True
+            with patch.object(MemoryPath, "is_file", refuse):
+                with patch.object(mod, "check", lambda root: operation(Memory(bodies).root)):
+                    rc, _, err = cli(mod, ["check"])
+                require(rc == 2 and f"changelog.d/{shown}:" in err, "inspection failure must return 2 with relative path")
 
     def c13():
         fs = Memory({"line.added.md": "- CRLF.\r\n  More.\r- Final."})
@@ -547,8 +557,21 @@ def cases(mod):
 
     def g10():
         h = History()
+        subcase()
         err = h.assert_guard(mod, h.initial, h.initial, 2, main_ref="refs/remotes/origin/missing")
         require("git rev-parse fails: fatal: " in err, "a failing Git command must report Git's own error")
+        for code, stderr, detail in scenarios(
+                (128, b"error: a\r\n\x1b[31m::error::b\xff\n", r"error: a [31m::error::b\xff"),
+                (-9, b"", "exit -9"), (128, b" \r\n\t", "exit 128")):
+            failure = subprocess.CompletedProcess([], code, b"", stderr)
+            with patch.dict(os.environ, LC_ALL="de_DE.UTF-8", CHANGELOG_TEST="kept"), \
+                    patch.object(mod.subprocess, "run", return_value=failure) as git_run:
+                err = h.assert_guard(mod, h.initial, h.initial, 2)
+                require(git_run.call_args.kwargs.get("env") == dict(os.environ, LC_ALL="C"),
+                        "Git must inherit the environment with LC_ALL=C")
+            require(err == f"changelog: guard: git rev-parse fails: {detail}; "
+                           "check Git support, restore complete history, and retry\n",
+                    "a failing Git command must report one clean line: " + repr(err))
 
     def g11():
         h = History()
@@ -711,26 +734,26 @@ def cases(mod):
                                      f"a maintainer resolves and merges it. {FRAGMENT_REMEDY}"],
                 "a conflicting merge must keep its refusal text")
 
-    def fragment_history():
+    def fragment_history(name="old.fixed.md"):
         h = History()
-        entries = {"old.fixed.md": b"- Original.\n", "README.md": b"Rules.\n"}
+        entries = {name: b"- Original.\n", "README.md": b"Rules.\n"}
         base = h.fragment_commit(entries, h.initial)
         h.main(base)
         return h, entries, base
 
     def assert_fragment(h, base, head, path, message):
         err = h.assert_guard(mod, base, head, 1)
-        require(f"{head}: changelog.d/{path}: {message}" in err,
+        require(err == f"{head}: changelog.d/{path}: {message}\n",
                 "guard must name the refused fragment and reason: " + err)
 
     def g25():
         for value in scenarios(b"- Edited.\n", None, ("100755", b"- Original.\n"), ("120000", b"target")):
-            h, entries, base = fragment_history()
-            changed = entries | {"old.fixed.md": value}
+            h, entries, base = fragment_history(QUOTED_NAME)
+            changed = entries | {QUOTED_NAME: value}
             if value is None:
-                del changed["old.fixed.md"]
+                del changed[QUOTED_NAME]
             edit = h.fragment_commit(changed, base)
-            assert_fragment(h, base, edit, "old.fixed.md", "protected path changes outside a sync merge")
+            assert_fragment(h, base, edit, CLEAN_NAME, "protected path changes outside a sync merge")
 
     def g26():
         for value in scenarios(b"Edited rules.\n", None, ("100755", b"Rules.\n"), ("120000", b"target")):
@@ -880,18 +903,16 @@ def cases(mod):
         err = h.assert_guard(mod, left, merge, 1)
         require("fragment merge conflicts" in err, "a type change must fail even when text merges cleanly")
         for theirs in scenarios(b"- Conflict.\n", None, ("120000", b"target")):
-            h, entries, base = fragment_history()
-            left_entries = entries | {"old.fixed.md": b"- Next.\n"}
+            h, entries, base = fragment_history(QUOTED_NAME)
+            left_entries = entries | {QUOTED_NAME: b"- Next.\n"}
             left = h.fragment_commit(left_entries, base)
-            right_entries = entries | {"old.fixed.md": theirs}
+            right_entries = entries | {QUOTED_NAME: theirs}
             if theirs is None:
-                del right_entries["old.fixed.md"]
+                del right_entries[QUOTED_NAME]
             right = h.fragment_commit(right_entries, base)
             h.main(right)
             merge = h.fragment_commit(left_entries, left, right)
-            err = h.assert_guard(mod, left, merge, 1)
-            require(f"{merge}: changelog.d/old.fixed.md: fragment merge conflicts" in err,
-                    "conflicting fragment merge must name the decoded path")
+            assert_fragment(h, left, merge, CLEAN_NAME, "fragment merge conflicts")
 
     def g40():
         # A base-only addition does not protect a fragment created on this PR.
@@ -1016,14 +1037,16 @@ def cases(mod):
 
     def g48():
         # Git refuses to merge content with a NUL byte.
-        h = History(b"- Initial.\0\n")
-        base = h.commit(b"- Integration.\0\n", h.initial)
-        main = h.commit(b"- Main.\0\n", h.initial)
-        h.main(main)
-        merge = h.commit(b"- Main.\0\n", base, main)
-        err = h.assert_guard(mod, base, merge, 2)
-        require("git merge-file fails: error: Cannot merge binary files" in err and len(err.splitlines()) == 1,
-                "a failing merge must name merge-file and Git's error on one line")
+        h = History()
+        for commit in scenarios(h.commit, lambda body, *parents: h.fragment_commit({"entry.fixed.md": body}, *parents)):
+            base = commit(b"- Initial.\0\n", h.initial)
+            left = commit(b"- Integration.\0\n", base)
+            right = commit(b"- Main.\0\n", base)
+            h.main(right)
+            merge = commit(b"- Main.\0\n", left, right)
+            err = h.assert_guard(mod, left, merge, 2)
+            require("git merge-file fails: error: Cannot merge binary files" in err and len(err.splitlines()) == 1,
+                    "a failing merge must name merge-file and Git's error on one line")
 
     def d01():
         for path in scenarios("CONTRIBUTING.md", "changelog.d/README.md"):
@@ -1125,8 +1148,8 @@ MUTATIONS = {
     "C09": ('if not seen:', 'if False:'),
     "C10": ('if not line[2:].strip():', 'if False:'),
     "C11": ('def check(root):', 'def check(root):\n    read_changelog(root)'),
-    "C12": ('raise OSError(f"changelog.d/{path.name}: cannot read UTF-8 content")',
-            'raise Invalid(f"changelog.d/{path.name}: cannot read UTF-8 content")'),
+    "C12": ('raise OSError(f"{shown}: cannot read UTF-8 content")',
+            'raise Invalid(f"{shown}: cannot read UTF-8 content")'),
     "C13": ('body = body.replace("\\r\\n", "\\n").replace("\\r", "\\n")', 'body = body'),
     "C14": ('enumerate(text.split("\\n"), 1)', 'enumerate(text.splitlines(), 1)'),
     "P01": ('print(rendered, end="", file=sys.stdout)', 'print(rendered + "".join(lines[end:end + 1]), end="", file=sys.stdout)'),
@@ -1166,6 +1189,7 @@ MUTATIONS = {
 }
 
 CONSTANT_SUBJECTS = {
+    "one_line": ["C05", "C12", "G10", "G25", "G39"],
     "validate_fragment_name": ["C01", "C02", "C07"],
     "validate_fragment_body": ["C03", "C04", "C08", "C09", "C10", "C14"],
     "load_fragments": ["C05", "C06", "C13", "R05"],

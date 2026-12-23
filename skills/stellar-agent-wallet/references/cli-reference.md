@@ -828,6 +828,11 @@ It requires terminals on stdin and stderr, accepts no `--profile`, and resolves 
 Mainnet and protected testnet require `--protected`; standard testnet refuses that unused flag.
 Stop every MCP server and command using the profile first; deletion cannot stop a running server.
 Keep a signer backup if you need the seed again.
+Deletion searches only the active keyring backend, which the preview and `backend` in the result name; copies in another store stay.
+`removed` lists a keyring entry only when that backend held it. `not_found` names an owned, enrolled signer that it did not hold.
+Before the prompt, the preview warns about such a signer.
+If its key is in the headless store, cancel and set the profile's usual keyring variables; if it is in the platform keyring, cancel and unset `STELLAR_AGENT_KEYRING_BACKEND`.
+A resumed deletion stays with the recorded backend; an interrupted run may already have removed the signer key.
 Shared resources, installation state, external files, and unlocatable temporary files stay.
 Audit paths that are empty, contain dot segments, or name custom locations inside the data root refuse deletion.
 Relative audit paths delete only when they resolve to the default path.

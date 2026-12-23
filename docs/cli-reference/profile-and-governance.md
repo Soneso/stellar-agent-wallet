@@ -56,9 +56,15 @@ A different answer, end of input, read failure, or interrupt leaves state unchan
 
 Stop every MCP server and command using the profile first.
 The command cannot stop a running MCP server.
-Deletion removes the signer seed unless you hold a backup.
-The preview shows the network, protections, signer address or `unenrolled` label, halt state, resources to delete, shared resources and their users, external files, and unlocatable files.
+Deletion removes the signer seed; hold a backup if you need it again.
+Deletion searches only the active keyring backend; copies in another store stay.
+The preview shows the network, protections, signer address or `unenrolled` label, halt state, active keyring backend, resources to delete, shared resources and their users, external files, and unlocatable files.
 An unreadable halt marker is displayed and can be deleted.
+When the profile owns an enrolled signer and the active backend does not hold its key, the preview says so before the prompt.
+With the platform keyring active and the deletion not resumed, it also names an existing `headless-keyring/store.keyring` file in the data root.
+If the profile's keys are in that file, cancel and set the profile's usual keyring variables.
+With a headless backend active and the keys in the platform keyring, cancel and unset `STELLAR_AGENT_KEYRING_BACKEND`.
+Confirming deletes the profile and leaves those keys behind; no later `profile delete` finds them without the profile document.
 
 Deletion preserves sibling references, both first-run default profiles, and installation state.
 It compares case-folded keyring aliases and outbox families, resolved parent directories, and existing file identities.
@@ -98,6 +104,8 @@ While the record exists, loading, synthesizing, initializing, and saving that pr
 Run the same `profile delete <NAME>` command to resume, using the recorded backend, storage directory, and protection flag.
 A matching document may remain after interruption; a different document refuses.
 Resume checks current sharing and requires typed confirmation again.
+Resume refuses another backend, so changing the keyring variables helps only before the first confirmation.
+When the recorded backend does not hold the signer key, the resumed preview says that the interrupted run may have removed it or that it is in another store.
 The record disappears only after verification finds no remaining owned resources.
 A referenced profile document keeps the deletion record until that reference is removed.
 
@@ -105,7 +113,13 @@ A command or MCP server that loaded the profile before its document was removed 
 The final verification deletes resources that reappear once, including writes observed until that verification.
 Later writes remain possible; stop every user of the profile first.
 
-The JSON data contains `profile`, `removed`, `kept_as_shared`, `left_external`, `unlocatable`, and `still_present`.
+The JSON data contains `profile`, `backend`, `removed`, `not_found`, `kept_as_shared`, `left_external`, `unlocatable`, and `still_present`.
+`backend` labels the searched keyring backend: `platform`, `headless-env`, or `headless-dpapi`.
+A refused run reports `unrecognized` when `STELLAR_AGENT_KEYRING_BACKEND` names no known backend.
+`removed` lists a keyring entry only when that backend held it and deletion removed it.
+`not_found` lists the enrolled signer's entry when the profile owns it and that backend did not hold it.
+A resumed run also lists a signer there that the interrupted run removed.
+Other absent entries are not reported.
 Shared items include their user.
 Errors keep this data and exit `1`; successful deletion exits `0`.
 

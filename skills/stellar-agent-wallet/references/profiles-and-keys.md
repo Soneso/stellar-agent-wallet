@@ -797,7 +797,11 @@ With `STELLAR_AGENT_KEYRING_BACKEND` set, the keys of every profile live in one
 file, `headless-keyring/store.keyring` in the data directory. Never delete that
 file by hand. Run `profile delete` with the same keyring variables as the
 profile's other commands. Without them it looks in the platform keyring and
-leaves the keys in the file.
+leaves the keys in the file. If the profile owns an enrolled signer, the preview
+then says that the platform keyring does not hold the signer key and, unless
+the deletion is resumed, names the file. Cancel there and set the variables.
+After a confirmed deletion that signer stands under `not_found` in the result,
+and its key is still in the file.
 
 ## Halt marker
 

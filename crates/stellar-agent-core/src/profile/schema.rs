@@ -2646,7 +2646,8 @@ pub(super) fn check_rpc_credential_entry(
 }
 
 /// The case-insensitive target name used by keyring stores that join both parts.
-pub(crate) fn keyring_entry_alias(entry: &KeyringEntryRef) -> String {
+#[must_use]
+pub fn keyring_entry_alias(entry: &KeyringEntryRef) -> String {
     format!("{}.{}", entry.account, entry.service).to_ascii_lowercase()
 }
 

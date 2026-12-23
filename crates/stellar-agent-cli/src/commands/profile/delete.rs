@@ -24,7 +24,7 @@ use stellar_agent_core::profile::{
     schema::*,
 };
 use stellar_agent_network::keyring::{
-    active_keyring_backend, delete_profile_entry, deletion_storage_directory,
+    KeyringBackend, active_keyring_backend, delete_profile_entry, deletion_storage_directory,
     init_platform_keyring_store, read_for_deletion,
 };
 
@@ -46,7 +46,14 @@ pub(crate) struct DeleteArgs {
 #[derive(Default, Serialize)]
 struct DeleteData {
     profile: String,
+    /// The keyring backend that `removed` and `not_found` speak about.
+    backend: &'static str,
     removed: Vec<String>,
+    /// The owned, enrolled signer entry when the backend did not hold it.
+    not_found: Vec<String>,
+    /// Whether this run deleted the signer entry; decides `not_found` across both passes.
+    #[serde(skip)]
+    signer_deleted: bool,
     kept_as_shared: Vec<Kept>,
     left_external: Vec<String>,
     unlocatable: Vec<String>,
@@ -68,12 +75,21 @@ struct DeletionRecord {
     document_sha256: String,
     protection_level: stellar_agent_core::profile::ProtectionSetting,
     chain: stellar_agent_core::profile::caip2::Caip2,
-    signer_label: String,
+    /// The enrolled signer, for the preview and the report only; `None` is unenrolled.
+    signer: Option<KeyringEntryRef>,
     backend: String,
     storage_scope: Option<PathBuf>,
     external_tls: Vec<PathBuf>,
     inventory: ProfileInventory,
     kept_as_shared: Vec<Kept>,
+}
+
+impl DeletionRecord {
+    fn is_signer(&self, entry: &KeyringEntryRef) -> bool {
+        self.signer
+            .as_ref()
+            .is_some_and(|signer| keyring_entry_alias(signer) == keyring_entry_alias(entry))
+    }
 }
 
 pub(crate) async fn run(name: &str, protected: bool) -> i32 {
@@ -106,6 +122,7 @@ where
 {
     let mut data = DeleteData {
         profile: name.to_owned(),
+        backend: active_keyring_backend().label(),
         ..DeleteData::default()
     };
     let result = delete_confirmed(
@@ -207,11 +224,7 @@ where
             document_sha256: document.sha256.clone(),
             protection_level: document.protections.setting(),
             chain: document.chain,
-            signer_label: if document.signer.is_signer_placeholder() {
-                "unenrolled".to_owned()
-            } else {
-                document.signer.account.clone()
-            },
+            signer: (!document.signer.is_signer_placeholder()).then(|| document.signer.clone()),
             backend: active_keyring_backend().label().to_owned(),
             storage_scope: None,
             external_tls: document.external_tls.clone(),
@@ -293,7 +306,7 @@ where
     }
     retain_shared(&mut record, &root, &configured_root, &document_path)?;
     copy_report(&record, data);
-    show_preview(&mut record, data, &root, stderr)?;
+    show_preview(&mut record, data, &root, resume, stderr)?;
     let interrupt = interrupted(interrupt);
     tokio::pin!(interrupt);
     let answer = tokio::select! {
@@ -341,7 +354,14 @@ where
                 .push(record.inventory.display_path(&document_path));
         }
         checkpoint("document")?;
-        remove_inventory(&execution_inventory, &root, &mut locks, data, checkpoint)?;
+        remove_inventory(
+            &record,
+            &execution_inventory,
+            &root,
+            &mut locks,
+            data,
+            checkpoint,
+        )?;
         let mut reappeared = remaining_inventory(&mut record, &root)?;
         if document_kept {
             reappeared
@@ -350,7 +370,14 @@ where
         }
         validate_record(&mut record, name, &root, false)?;
         let mut retry_locks = take_locks(&record.inventory.locks, &root)?;
-        remove_inventory(&reappeared, &root, &mut retry_locks, data, checkpoint)?;
+        remove_inventory(
+            &record,
+            &reappeared,
+            &root,
+            &mut retry_locks,
+            data,
+            checkpoint,
+        )?;
         data.still_present = remaining(&mut record, &root)?;
         if !data.still_present.is_empty() {
             return Err(WalletError::Validation(
@@ -375,6 +402,7 @@ where
     Ok(())
 }
 
+const HEADLESS_STORAGE_DIRECTORY: &str = "headless-keyring";
 const HEADLESS_STORAGE_FILES: [&str; 3] =
     ["store.keyring", "store.keyring.lock", "store.keyring.tmp"];
 
@@ -888,7 +916,7 @@ fn retain_shared(
         root.join(TOOLSET_PIN_KEY_LOCK_FILE_NAME),
     ];
     let mut installation_dirs = Vec::new();
-    for path in [root.join("toolsets"), root.join("headless-keyring")] {
+    for path in [root.join("toolsets"), root.join(HEADLESS_STORAGE_DIRECTORY)] {
         match path.canonicalize() {
             Ok(path) => installation_dirs.push(path),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -1010,6 +1038,7 @@ fn show_preview(
     record: &mut DeletionRecord,
     data: &DeleteData,
     root: &Path,
+    resume: bool,
     stderr: &mut dyn Write,
 ) -> Result<(), WalletError> {
     let halted = match stellar_agent_core::profile::halt::read_halt(root, &record.name) {
@@ -1017,10 +1046,15 @@ fn show_preview(
         Ok(None) => "running",
         Err(_) => "unreadable",
     };
+    let backend = active_keyring_backend();
+    let signer = record
+        .signer
+        .as_ref()
+        .map_or("unenrolled", |signer| signer.account.as_str());
     writeln!(
         stderr,
-        "Delete profile {:?}\nNetwork: {}\nProtections: {}\nSigner: {}\nHalt state: {}",
-        record.name, record.chain, record.protection_level, record.signer_label, halted
+        "Delete profile {:?}\nNetwork: {}\nProtections: {}\nSigner: {signer}\nHalt state: {halted}\nKeyring backend: {} (copies in another store stay)",
+        record.name, record.chain, record.protection_level, backend.label()
     )
     .map_err(|_| WalletError::Validation(ValidationError::ProfileDeleteIo))?;
     let mut preview = remaining_inventory(record, root)?;
@@ -1050,7 +1084,43 @@ fn show_preview(
         writeln!(stderr, "Cannot locate: {item}")
             .map_err(|_| WalletError::Validation(ValidationError::ProfileDeleteIo))?;
     }
-    writeln!(stderr, "Stop every MCP server and command using this profile before continuing. This command cannot stop them.\nThe signer seed is gone after deletion unless you hold a backup.").map_err(|_| WalletError::Validation(ValidationError::ProfileDeleteIo))?;
+    writeln!(stderr, "Stop every MCP server and command using this profile before continuing. This command cannot stop them.").map_err(|_| WalletError::Validation(ValidationError::ProfileDeleteIo))?;
+    let is_signer = |entry: &KeyringEntryRef| record.is_signer(entry);
+    if preview.entries.iter().any(is_signer) {
+        writeln!(
+            stderr,
+            "The signer seed is gone after deletion unless you hold a backup."
+        )
+        .map_err(|_| WalletError::Validation(ValidationError::ProfileDeleteIo))?;
+    } else if record.inventory.entries.iter().any(is_signer) {
+        let advice = if resume {
+            "An earlier interrupted run may have removed it, or it is in another store. A resumed deletion stays with the recorded backend.".to_owned()
+        } else if backend == KeyringBackend::Platform {
+            let file = root
+                .join(HEADLESS_STORAGE_DIRECTORY)
+                .join(HEADLESS_STORAGE_FILES[0]);
+            let hint = if check_deletion_path(&file, root, "headless storage file").is_ok()
+                && file
+                    .symlink_metadata()
+                    .is_ok_and(|metadata| metadata.is_file())
+            {
+                format!(", such as {}", file.display())
+            } else {
+                String::new()
+            };
+            format!(
+                "If this profile's keys are in another store{hint}, cancel and set the profile's usual keyring variables."
+            )
+        } else {
+            "If this profile's keys are in the platform keyring, cancel and unset STELLAR_AGENT_KEYRING_BACKEND.".to_owned()
+        };
+        writeln!(
+            stderr,
+            "The {} keyring backend does not hold the signer key. Deletion searches only this backend and leaves keys elsewhere behind.\n{advice}",
+            backend.label()
+        )
+        .map_err(|_| WalletError::Validation(ValidationError::ProfileDeleteIo))?;
+    }
     write!(stderr, "Type the profile name to confirm: ")
         .map_err(|_| WalletError::Validation(ValidationError::ProfileDeleteIo))?;
     stderr
@@ -1175,6 +1245,7 @@ fn remaining_inventory(
     Ok(result)
 }
 fn remove_inventory(
+    record: &DeletionRecord,
     inventory: &ProfileInventory,
     root: &Path,
     locks: &mut Vec<HeldFileLock>,
@@ -1182,8 +1253,18 @@ fn remove_inventory(
     checkpoint: &mut impl FnMut(&str) -> Result<(), WalletError>,
 ) -> Result<(), WalletError> {
     for entry in &inventory.entries {
-        delete_profile_entry(entry)?;
-        data.removed.push(coordinate_label(entry));
+        let item = coordinate_label(entry);
+        let is_signer = record.is_signer(entry);
+        if is_signer {
+            // The second pass replaces the answer of the first.
+            data.not_found.clear();
+        }
+        if delete_profile_entry(entry)? {
+            data.signer_deleted |= is_signer;
+            data.removed.push(item);
+        } else if is_signer && !data.signer_deleted {
+            data.not_found.push(item);
+        }
         checkpoint("entry")?;
     }
     for path in &inventory.files {

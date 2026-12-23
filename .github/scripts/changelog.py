@@ -3,6 +3,7 @@
 
 import argparse
 from collections import namedtuple
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -23,10 +24,17 @@ class Unmerged(Invalid):
     """The merge result differs from the clean three-way merge."""
 
 
+def one_line(data):
+    # GitHub runs a log line as a command when "::" is its first text after optional white space.
+    text = data.decode(errors="backslashreplace")
+    return " ".join("".join(char if char.isprintable() else " " for char in text).split())
+
+
 def validate_fragment_name(name):
     match = NAME.fullmatch(name)
     if not match:
-        raise Invalid(f"changelog.d/{name}: invalid filename or category")
+        shown = one_line(os.fsencode(f"changelog.d/{name}"))
+        raise Invalid(f"{shown}: invalid filename or category")
     return match[2].title()
 
 
@@ -59,24 +67,25 @@ def load_fragments(root):
         raise Invalid("changelog.d/README.md: required file is missing")
     fragments = []
     for path in entries:
+        shown = one_line(os.fsencode(f"changelog.d/{path.name}"))
         try:
             regular = not path.is_symlink() and path.is_file()
         except OSError as error:
-            raise OSError(f"changelog.d/{path.name}: cannot inspect entry") from error
+            raise OSError(f"{shown}: cannot inspect entry") from error
         if not regular:
-            raise Invalid(f"changelog.d/{path.name}: expected a regular file")
+            raise Invalid(f"{shown}: expected a regular file")
         if path.name == "README.md":
             continue
         category = validate_fragment_name(path.name)
         try:
             body = path.read_bytes().decode("utf-8")
         except (OSError, UnicodeError) as error:
-            raise OSError(f"changelog.d/{path.name}: cannot read UTF-8 content") from error
+            raise OSError(f"{shown}: cannot read UTF-8 content") from error
         body = body.replace("\r\n", "\n").replace("\r", "\n")
         try:
             validate_fragment_body(body)
         except Invalid as error:
-            raise Invalid(f"changelog.d/{path.name}: {error}") from error
+            raise Invalid(f"{shown}: {error}") from error
         fragments.append(Fragment(path, category, body if body.endswith("\n") else body + "\n"))
     return fragments
 
@@ -204,10 +213,10 @@ def release(root, version):
 def git(root, *args, allowed=(0,)):
     result = subprocess.run(["git", "--no-replace-objects", "--no-optional-locks",
                              "-c", "merge.conflictStyle=merge", *args],
-                            cwd=root, capture_output=True, check=False)
+                            cwd=root, capture_output=True, check=False,
+                            env=dict(os.environ, LC_ALL="C"))
     if result.returncode not in allowed:
-        text = result.stderr.decode(errors="backslashreplace")
-        detail = " ".join("".join(char if char.isprintable() else " " for char in text).split())
+        detail = one_line(result.stderr) or f"exit {result.returncode}"
         raise OSError(f"guard: git {args[0]} fails: {detail}; check Git support, restore complete history, and retry")
     return result
 
@@ -303,12 +312,12 @@ def guard_fragments(root, base, head, main, commits):
                 else:
                     # Merge regular text blobs only; conflicts and type changes need a maintainer.
                     if any(value is None or value[0] != b"100644" for value in (left, ancestor_value, right)):
-                        raise Invalid(f"{commit}: {path.decode(errors='backslashreplace')}: fragment merge conflicts")
+                        raise Invalid(f"{commit}: {one_line(path)}: fragment merge conflicts")
                     merged = git(root, "merge-file", "-p", "--object-id",
                                  left[1].decode(), ancestor_value[1].decode(), right[1].decode(),
                                  allowed=tuple(range(128)))
                     if merged.returncode:
-                        raise Invalid(f"{commit}: {path.decode(errors='backslashreplace')}: fragment merge conflicts")
+                        raise Invalid(f"{commit}: {one_line(path)}: fragment merge conflicts")
                     if merged.stderr:
                         raise OSError("guard: unexpected merge output; check Git support and retry")
                     if result[0] != b"100644" or git(
@@ -318,7 +327,7 @@ def guard_fragments(root, base, head, main, commits):
                 if result != expected:
                     reason = "fragment differs from the clean three-way merge"
             if reason:
-                raise Invalid(f"{commit}: {path.decode(errors='backslashreplace')}: {reason}")
+                raise Invalid(f"{commit}: {one_line(path)}: {reason}")
         if sync or update:
             current.update(theirs.keys() - original.keys())
         inherited[commit] = current
