@@ -750,7 +750,7 @@ impl Fixture {
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn restricted_resolution_binds_inner_and_outer_floors() {
     for (inner, outer) in [
@@ -866,7 +866,7 @@ fn restricted_resolution_binds_inner_and_outer_floors() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn shadowed_later_rule_floor_is_neither_read_nor_checked() {
     use crate::policy_state::{
@@ -1044,7 +1044,7 @@ async fn shadowed_later_rule_floor_is_neither_read_nor_checked() {
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn outer_floor_with_approval_authority_refuses_like_policy() {
     use crate::policy_state::ApprovalStatus;
@@ -1469,49 +1469,49 @@ fn no_floor_half_restriction(path: &str, binding_only: bool) {
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn bind_floor_without_floor_refuses_binding_without_end() {
     no_floor_half_restriction("singleton", true);
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn bind_floor_without_floor_refuses_end_without_binding() {
     no_floor_half_restriction("singleton", false);
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn bind_classic_floor_without_floor_refuses_binding_without_end() {
     no_floor_half_restriction("classic", true);
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn bind_classic_floor_without_floor_refuses_end_without_binding() {
     no_floor_half_restriction("classic", false);
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn bind_composed_classic_floor_without_floor_refuses_binding_without_end() {
     no_floor_half_restriction("composed", true);
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn bind_composed_classic_floor_without_floor_refuses_end_without_binding() {
     no_floor_half_restriction("composed", false);
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn checked_resolver_accounting_is_available_on_both_chains() {
     let f = Fixture::new(&[], &[]);
@@ -1663,7 +1663,7 @@ fn checked_resolver_accounting_is_available_on_both_chains() {
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn composed_floor_rechecks_locked_exposure_atomically() {
     for (inner, outer) in [
@@ -1731,7 +1731,7 @@ fn composed_floor_rechecks_locked_exposure_atomically() {
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn resolver_lifetime_and_restriction_ownership_do_not_extend() {
     for cap in [
@@ -1826,7 +1826,7 @@ fn resolver_lifetime_and_restriction_ownership_do_not_extend() {
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn checked_invalidation_preserves_claims_and_primary_refusal() {
     for (stage, reason) in [
@@ -1917,7 +1917,7 @@ fn checked_invalidation_preserves_claims_and_primary_refusal() {
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn checked_invalidation_retains_claimed_holds_and_warns_once() {
     let f = Fixture::new(&[], &[]);
@@ -1990,7 +1990,7 @@ fn checked_invalidation_retains_claimed_holds_and_warns_once() {
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn composed_floor_rejects_foreign_scope_and_bad_observation() {
     use stellar_agent_core::policy::v1::ObservedAccount;

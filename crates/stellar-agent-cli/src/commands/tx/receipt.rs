@@ -9903,7 +9903,7 @@ mod tests {
         /// the cancelled business ID non-resumable, and unlocks a fresh
         /// independent payment only after checked release.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn cleared_unknown_receipt_remains_recoverable() {
             use crate::commands::pay::tests::protected_full as pay;

@@ -189,7 +189,7 @@ const CLI_REPLAY: &[&str] = &[NETWORK, HEALTH, LEDGERS];
 const SIGN: &[&str] = &[HEALTH, LEDGERS, SOURCE, NETWORK, SOURCE];
 
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn checked_classic_rows() {
     use Verb::*;

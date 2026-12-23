@@ -3292,7 +3292,7 @@ pub(crate) mod tests {
     use crate::clock::{TestClockGuard, set_now_ms_for_test};
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn revocation_waits_for_the_mint_commit() {
         use super::super::approvals::{
@@ -3942,21 +3942,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn mint_prechecks_without_floor_refuses_binding_without_end() {
         no_floor_half_restriction(true);
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn mint_prechecks_without_floor_refuses_end_without_binding() {
         no_floor_half_restriction(false);
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_claim_moves_an_open_record_and_keeps_its_holds() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3988,7 +3988,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn checked_pair_admission_survives_restart_and_handoff() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4157,7 +4157,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn checked_pair_admission_is_atomic_before_signing() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4244,7 +4244,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn an_invalidation_after_the_claim_keeps_the_holds() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4269,7 +4269,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_claim_after_the_invalidation_refuses() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4290,7 +4290,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn an_expired_claim_keeps_its_spend_counted() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4402,7 +4402,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_reopened_store_cannot_claim_twice_or_mint_the_approval_again() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4432,7 +4432,7 @@ pub(crate) mod tests {
     /// open authorization and one that holds a claimed one, refuses every
     /// mainnet read and write and stays as restored.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_restored_older_file_refuses_every_read_and_write() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4486,7 +4486,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_claim_round_trips_under_the_claim_version() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4540,7 +4540,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_claim_time_on_an_open_record_is_refused() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4558,7 +4558,7 @@ pub(crate) mod tests {
     /// A claim time belongs to a claimed record or to the used or expired
     /// record a claim settles into, and lies inside the record's lifetime.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn claim_times_follow_the_record_state_and_lifetime() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4618,7 +4618,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_claimed_content_refuses_a_duplicate_mint() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4637,7 +4637,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn claimed_records_count_toward_the_open_limit() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4656,7 +4656,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_claim_holds_to_the_lifetime_on_the_store_clock() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4685,7 +4685,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_claim_compares_operation_without_an_intent() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4715,7 +4715,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_claim_refuses_a_mismatched_expectation() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4765,7 +4765,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_claim_refuses_a_changed_policy_pin() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4796,7 +4796,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn claim_persistence_faults_reopen_the_committed_generation() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5063,7 +5063,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn generic_authorization_claim_is_single_winner() {
         use crate::checked::authorization::*;
@@ -5271,7 +5271,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn generic_authorization_consumption_preserves_exact_expectation() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5727,7 +5727,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn generic_authorization_refuses_invalidated_and_foreign_parent() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5794,7 +5794,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn generic_authorization_expiry_reads_fresh_decision_time() {
         use super::super::approvals::lifecycle_tests::{
@@ -5897,7 +5897,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn generic_authorization_preserves_store_refusals() {
         use crate::checked::CheckedAuthorizationError as A;
@@ -6101,7 +6101,7 @@ pub(crate) mod tests {
     // ── mint ─────────────────────────────────────────────────────────────
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn consumption_overflow_commits_no_accounting() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6219,7 +6219,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn zero_hold_consumption_checks_max_time() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6275,7 +6275,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn testnet_native_views_count_authorizations_once() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6416,7 +6416,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_mint_records_the_authorization_its_holds_and_its_reservation() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6470,7 +6470,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn mint_caps_the_authorization_at_the_chain_deadline() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6486,7 +6486,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn the_lifetime_is_the_earlier_of_the_ttl_and_the_approval_expiry() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6520,7 +6520,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_mint_requires_the_actual_profile_chain() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6549,7 +6549,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_mint_requires_a_present_matching_pin() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6587,7 +6587,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_duplicate_open_content_refuses_until_the_record_settles() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6648,7 +6648,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn an_approval_nonce_is_single_use_within_retention() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6693,7 +6693,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn approval_mint_without_a_record_refuses_not_found() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6729,7 +6729,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn at_most_sixteen_authorizations_are_open() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6752,7 +6752,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_domain_without_holds_refuses_entries_and_records_no_reservation() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6781,7 +6781,7 @@ pub(crate) mod tests {
     // ── admission and accounting ────────────────────────────────────────
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn holds_count_against_spend_pending_records_and_other_holds() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6811,7 +6811,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn hydration_and_reconciliation_exclude_ordinary_authorization_holds() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6835,7 +6835,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn expiry_at_equality_drops_only_the_expired_holds() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6881,7 +6881,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial]
     fn fresh_restricted_mint_sweeps_expired_capacity() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6923,7 +6923,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial]
     fn restricted_mint_recovers_composed_holds_at_each_commit_write() {
         use super::super::store::{
@@ -7026,7 +7026,7 @@ pub(crate) mod tests {
     // ── consumption ─────────────────────────────────────────────────────
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_transaction_consume_converts_its_holds_into_the_submission() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7076,7 +7076,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_second_consume_refuses() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7105,7 +7105,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_consume_compares_every_expectation() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7275,7 +7275,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_consume_checks_the_binding_against_the_domain_facts() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7377,7 +7377,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_consume_rereads_the_pin_under_its_lock() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7407,7 +7407,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_consume_holds_to_the_lifetime_on_the_store_clock() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7439,7 +7439,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_soroban_consume_retains_its_holds_as_authorized_spend() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7499,7 +7499,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn an_x402_submission_continues_its_used_intent_once() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7531,7 +7531,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_continuation_breaking_a_requirement_refuses() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7624,7 +7624,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_release_checks_its_parent_and_payload() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7711,7 +7711,7 @@ pub(crate) mod tests {
     /// signing claim refuses at the consumption, before its bytes are sent,
     /// and writes nothing: the record stays claimed.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_revoked_approval_refuses_the_transaction_consumption() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7735,7 +7735,7 @@ pub(crate) mod tests {
     /// revoked, after the store's earlier refusals, and writes nothing.
     /// Another approval's revoked record does not refuse it.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_release_refuses_its_revoked_approval() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7784,7 +7784,7 @@ pub(crate) mod tests {
     // ── fee bumps and batches ───────────────────────────────────────────
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn the_fee_bump_roles_split_value_and_fee_holds() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7863,7 +7863,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_fee_bump_consume_checks_its_role_facts() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7925,7 +7925,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_batch_consume_is_all_or_nothing() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7982,7 +7982,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_consume_of_an_envelope_the_window_holds_is_a_duplicate() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8015,7 +8015,7 @@ pub(crate) mod tests {
     /// A consumed binding preserves ownership even when it reserved no window
     /// entries. The duplicate check runs before authorization expectations.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_consumed_envelope_without_holds_is_a_duplicate() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8084,7 +8084,7 @@ pub(crate) mod tests {
     // ── contention, invalidation, pruning, versions ─────────────────────
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn concurrent_mints_of_one_content_yield_one_open_record() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8123,7 +8123,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn an_invalidation_releases_the_holds_and_never_reopens() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8171,7 +8171,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn settled_history_is_pruned_after_retention_and_the_version_follows() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8289,7 +8289,7 @@ pub(crate) mod tests {
     /// the store clock, so its nonce stays single use. Reset refuses while an
     /// Open or Claimed record is effective, in either build.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_reset_keeps_every_record_whose_approval_can_be_presented() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8390,7 +8390,7 @@ pub(crate) mod tests {
     /// A record whose approval ends at or before the store clock does not
     /// survive the reset, and the store clock, not the caller's, decides.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_reset_drops_records_whose_approval_expired() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8439,7 +8439,7 @@ pub(crate) mod tests {
     /// pruning keeps it while its approval can still be presented, even when
     /// the settlement lies before its retention window.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_reset_settles_a_record_minted_ahead_of_the_store_clock() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8487,7 +8487,7 @@ pub(crate) mod tests {
     /// A reset keeps a used intent and its child, so the intent continues
     /// once.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_reset_keeps_a_continued_intent_and_its_child() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8527,7 +8527,7 @@ pub(crate) mod tests {
     /// A reset keeps the acknowledged, unprojected expiry records and the
     /// presentable authorization records together.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_reset_keeps_both_retained_collections() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8567,7 +8567,7 @@ pub(crate) mod tests {
     /// reset and `record` never runs.
     #[cfg(feature = "mainnet-write")]
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn the_snapshot_refusals_precede_the_owner_consent() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8828,7 +8828,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn open_authorizations_reads_without_writing() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8871,7 +8871,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn mint_computes_the_reservation_aggregate() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8894,7 +8894,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn mint_refuses_a_supplied_reservation() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8913,7 +8913,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn an_absent_pin_mints_no_window_key() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8945,7 +8945,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_future_hold_refuses_before_key_creation() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8981,7 +8981,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn soroban_mint_requires_an_x402_consumer() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9080,7 +9080,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_message_record_is_minted_only_for_the_authenticated_consumer() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9100,7 +9100,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn an_authenticated_intent_continues_its_used_message_once() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9115,7 +9115,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn an_authenticated_continuation_breaking_a_requirement_refuses() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9241,7 +9241,7 @@ pub(crate) mod tests {
     /// A message consume compares the recomputed content digest before the
     /// consumption binding.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_message_consume_compares_the_content_before_the_binding() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9281,7 +9281,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn an_open_soroban_consume_checks_the_intent() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9312,7 +9312,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_changed_audit_segment_refuses_even_after_the_count_recovers() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9350,7 +9350,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn consume_refuses_another_profile_name() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9378,7 +9378,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn consume_refuses_another_profile_chain() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9405,7 +9405,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn invalidate_refuses_another_profile_name() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9428,7 +9428,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn invalidate_refuses_another_profile_chain() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9450,7 +9450,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn every_fee_bump_fact_is_compared_at_consumption() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9550,7 +9550,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn only_the_inner_hash_carried_by_the_envelope_consumes() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9572,7 +9572,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_held_lock_refuses_a_mint() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9609,7 +9609,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_second_path_over_one_entry_cannot_mint_while_the_first_holds_the_lock() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9632,7 +9632,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_second_path_over_one_entry_cannot_admit_cancel_or_bind_while_the_first_holds_the_lock() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9709,7 +9709,7 @@ pub(crate) mod tests {
     /// the nonce check nor the duplicate content check of the other's file
     /// can stop the second mint. The lock of the entry is what stops it.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn two_paths_mint_one_approval_once() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9753,7 +9753,7 @@ pub(crate) mod tests {
     /// Each transition through a second path refuses while the entry's lock is
     /// held through the first, and neither file nor the commitment moves.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn every_store_transition_takes_the_entry_lock() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9966,7 +9966,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     fn a_wrong_pin_guard_is_an_invalid_request() {
         assert!(matches!(
             pin_refusal(PinError::WrongGuard),
@@ -10053,7 +10053,7 @@ pub(crate) mod tests {
         }
     }
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn consumption_requires_the_submission_scope() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10271,7 +10271,7 @@ pub(crate) mod tests {
     /// An open record blocks the same domain and content under either
     /// authority until it settles.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_duplicate_open_policy_content_refuses_until_the_record_settles() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10324,7 +10324,7 @@ pub(crate) mod tests {
     /// parent. A policy child of a policy parent under the same authority
     /// continues it.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn policy_child_under_approval_parent_refuses() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10368,7 +10368,7 @@ pub(crate) mod tests {
     /// expiry, or a policy authority. Every other shape refuses the read, and
     /// a mainnet load reports the state unverifiable.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn wire_authorization_refuses_both_projections() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10461,7 +10461,7 @@ pub(crate) mod tests {
     /// authority, and reading a policy authority below
     /// `WIRE_VERSION_POLICY_AUTHORITY` refuses.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn policy_authority_requires_at_least_its_introducing_version() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10599,7 +10599,7 @@ pub(crate) mod tests {
     /// variant or another policy authority refuses, the record's own
     /// proceeds.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_policy_record_compares_its_authority() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10658,7 +10658,7 @@ pub(crate) mod tests {
     /// refuses, and a consumption refuses a record that outlives its
     /// authority.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_policy_record_lives_within_its_governing_end() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10729,7 +10729,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn first_mint_consumes_the_record_for_its_operation() {
         use super::super::approvals::{ApprovalState, tests::Fx};
@@ -10763,7 +10763,7 @@ pub(crate) mod tests {
     /// A mint persists its native amounts with or without window entries,
     /// zero amounts included, and refuses negative amounts unwritten.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn mint_persists_native_amounts_including_zero_buckets() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10824,7 +10824,7 @@ pub(crate) mod tests {
     /// epochs. A row releases only at or past its bound. `used` alone
     /// releases nothing, and an absent observation keeps bounded rows.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn native_amounts_count_once_per_reservation() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10903,7 +10903,7 @@ pub(crate) mod tests {
     /// Consumption keeps the authorization's native amounts and writes no
     /// release row.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn consumption_keeps_native_amounts() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10935,7 +10935,7 @@ pub(crate) mod tests {
     /// A remint under the same operation stores the successor's amounts and
     /// leaves the retired record's amounts beside it.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn remint_carries_native_amounts() {
         use super::super::approvals::tests::Fx;
@@ -10995,7 +10995,7 @@ pub(crate) mod tests {
     /// A record minted without amounts keeps them absent: its bytes hold no
     /// amount field and round-trip unchanged.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn legacy_authorization_without_amounts_keeps_its_bytes() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11023,7 +11023,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn remint_under_the_same_operation_passes() {
         use super::super::approvals::tests::Fx;
@@ -11067,7 +11067,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn mint_without_an_operation_link_refuses_under_a_record() {
         use super::super::approvals::tests::Fx;
@@ -11085,7 +11085,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn consume_key_refuses_conflicting_identities_before_a_record_read() {
         use super::super::approvals::tests::Fx;
@@ -11213,7 +11213,7 @@ pub(crate) mod tests {
     /// untouched: the window file keeps its bytes and generation, another
     /// operation still refuses, and so does a revoked record.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn inbox_gc_leaves_the_durable_approval_record() {
         use super::super::approvals::{ApprovalState, ApprovalStatus, tests::Fx};
@@ -11323,7 +11323,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn revoked_record_refuses_every_mint() {
         use super::super::approvals::{ApprovalState, tests::Fx};
@@ -11367,7 +11367,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn pending_record_without_consent_refuses_the_mint() {
         use super::super::approvals::tests::Fx;
@@ -11385,7 +11385,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn execution_boundary_is_exclusive() {
         use super::super::approvals::tests::Fx;
@@ -11429,7 +11429,7 @@ pub(crate) mod tests {
     /// operation the window does not hold, or to an attempt outside the
     /// allowance, refuses without a write.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn mint_stores_the_operation_link() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11773,7 +11773,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn testnet_total_epochs_survive_every_transition() {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11844,7 +11844,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn testnet_hydration_excludes_only_expired_unclaimed_total_holds() {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11899,7 +11899,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn testnet_native_and_classic_contract_total_identity() {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11967,7 +11967,7 @@ pub(crate) mod tests {
         // ── probes on the mainnet route ──────────────────────────────────
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn total_survives_the_mcp_refresh() {
             let _guard_home = sandbox_home();
@@ -11993,7 +11993,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn total_survives_a_reopen_past_every_horizon() {
             let _guard_home = sandbox_home();
@@ -12013,7 +12013,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_new_epoch_starts_at_zero() {
             let _guard_home = sandbox_home();
@@ -12029,7 +12029,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn an_expired_signed_claim_stays_counted() {
             let _guard_home = sandbox_home();
@@ -12048,7 +12048,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn an_unresolved_send_stays_counted() {
             let _guard_home = sandbox_home();
@@ -12073,7 +12073,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn an_unused_hold_releases() {
             let _guard_home = sandbox_home();
@@ -12089,7 +12089,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn concurrent_admissions_admit_one() {
             let _guard_home = sandbox_home();
@@ -12172,7 +12172,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn total_rows_survive_successful_pruning() {
             let _guard_home = sandbox_home();
@@ -12190,7 +12190,7 @@ pub(crate) mod tests {
         /// Authorized spend of 2 and a retained Soroban consumption of 4 are
         /// final charges; a transaction consumption of 3 stays pending.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn each_writer_marks_only_its_final_charges() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -12227,7 +12227,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn assets_are_isolated_within_one_digest() {
             let _guard_home = sandbox_home();
@@ -12239,7 +12239,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn open_holds_stay_in_their_epoch() {
             let _guard_home = sandbox_home();
@@ -12251,7 +12251,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn an_invalidated_hold_releases() {
             let _guard_home = sandbox_home();
@@ -12266,7 +12266,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_mint_binds_the_hold_epoch() {
             let _guard_home = sandbox_home();
@@ -12284,7 +12284,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn equality_at_the_limit_passes() {
             let _guard_home = sandbox_home();
@@ -12299,7 +12299,7 @@ pub(crate) mod tests {
         // ── reset ────────────────────────────────────────────────────────
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn reset_retains_a_claimed_total_once() {
             let _guard_home = sandbox_home();
@@ -12333,7 +12333,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn reset_converts_each_hold_once() {
             let _guard_home = sandbox_home();
@@ -12393,7 +12393,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn earlier_build_content_is_not_relabelled() {
             let _guard_home = sandbox_home();
@@ -12438,7 +12438,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn retirement_refuses_a_total_mint() {
             let _guard_home = sandbox_home();
@@ -12469,7 +12469,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn hydration_and_admission_agree_on_the_sum() {
             let _guard_home = sandbox_home();
@@ -12527,7 +12527,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn hydration_samples_one_clock() {
             let _guard_home = sandbox_home();
@@ -12620,7 +12620,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn equivalent_asset_spellings_share_one_total() {
             for (chain, protected) in chain_tests::CHAINS {
@@ -12659,7 +12659,7 @@ pub(crate) mod tests {
         /// name taken from the policy text, counts in the one bucket that
         /// both spellings name.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn stored_rows_of_either_spelling_count_together() {
             let _guard_home = sandbox_home();
@@ -12724,7 +12724,7 @@ pub(crate) mod tests {
         /// refuses: the shape refusal wins, and no key, file, or counter is
         /// created.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_malformed_mint_creates_no_key() {
             let _guard_home = sandbox_home();
@@ -12804,7 +12804,7 @@ pub(crate) mod tests {
         // ── shape checks of the mint ─────────────────────────────────────
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_mint_refuses_an_amount_limit_on_a_total_key() {
             let _guard_home = sandbox_home();

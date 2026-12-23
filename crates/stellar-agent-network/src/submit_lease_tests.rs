@@ -1086,7 +1086,7 @@ pub(crate) async fn runtime_lease_cases<C: CheckedChain>(
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn runtime_lease_reaches_checked_payment_submission() {
     if peer() {
@@ -1402,7 +1402,7 @@ pub(crate) async fn outcome_lease_cases<C: CheckedChain>(
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn writers_stay_excluded_until_outcome_completion() {
     if peer() {
@@ -1787,7 +1787,7 @@ async fn local_refusal<C: CheckedChain>(
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn refusal_and_cancellation_release_only_local_lease() {
     if peer() {
@@ -2064,7 +2064,7 @@ pub(crate) async fn approval_lease_cases<C: CheckedChain>(
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn restricted_submission_consumes_its_approval_after_the_lease_drops() {
     if peer() {
@@ -2225,7 +2225,7 @@ pub(crate) async fn scope_refusal_cases<C: CheckedChain>(
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn restricted_scope_refuses_before_execution() {
     if peer() {

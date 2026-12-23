@@ -347,7 +347,7 @@ mod producers {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn preinsert_inbox_failures_use_the_protocol_channel() {
         for tool in Tool::ALL {
@@ -426,7 +426,7 @@ mod producers {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn mcp_simulate_opens_one_durable_record_per_tool() {
         use super::super::common::tests::mainnet::{ledger, require_approval_rules};
@@ -521,7 +521,7 @@ mod producers {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn retried_preparation_reuses_the_linked_entry() {
         for tool in TOOLS {
@@ -610,7 +610,7 @@ mod producers {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn rerun_removes_the_orphan_and_keeps_one_nonce() {
         for tool in TOOLS {
@@ -695,7 +695,7 @@ mod producers {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn open_error_cleanup_follows_the_read_by_operation() {
         for tool in TOOLS {
@@ -768,7 +768,7 @@ mod producers {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn concurrent_preparations_converge_on_the_winner() {
         const CHILD: &str = "MCP_PRODUCER_LOCK_PROBE";
@@ -818,7 +818,7 @@ mod producers {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn producer_lock_exhaustion_keeps_its_code() {
         use stellar_agent_core::file_lock::HeldFileLock;
@@ -848,7 +848,7 @@ mod producers {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn producer_preconditions_and_competing_open_keep_their_codes() {
         let run = ClassicRun::new(Tool::Claim).await;
@@ -1071,7 +1071,7 @@ mod producers {
     /// so the next operation finds the scope full.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn mcp_classic_requests_reserve_before_exposure() {
         for tool in [Tool::CreateAccount, Tool::Pay, Tool::Trustline, Tool::Claim] {
@@ -1175,7 +1175,7 @@ mod producers {
     /// Soroban continuation under the same rules.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn activation_matrix_requires_complete_paths() {
         use stellar_agent_network::policy_state::approvals::{
@@ -1281,7 +1281,7 @@ mod producers {
     /// intent digest, and the entry keeps its recovery binding.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn a_published_canonical_payment_binds_the_intent_digest() {
         use stellar_agent_core::approval::subject::SubjectKind;
@@ -1325,7 +1325,7 @@ mod producers {
     /// interval the operation deadline shortens reserves that interval.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn classic_retry_admission_uses_winner_facts() {
         use super::super::common::tests::mainnet::require_approval_rules;
@@ -1504,7 +1504,7 @@ mod producers {
     /// before exposure. Neither retry writes the inbox.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn a_record_opened_before_publication_admits_on_retry() {
         for tool in Tool::ALL {
@@ -1558,7 +1558,7 @@ mod producers {
     /// consent for its own operation under enforcement.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn x402_requests_keep_scope_and_admission() {
         use super::super::common::tests::mainnet::require_approval_rules;
@@ -1715,7 +1715,7 @@ mod producers {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn x402_shared_delivery_refusal_precedes_seed() {
         use super::super::common::tests::mainnet::approval_business_id;
@@ -1939,7 +1939,7 @@ mod producers {
     /// classic repeat with the evidence restored answers `approval.not_found`.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn producer_adapters_preserve_refusal_codes() {
         use super::super::common::tests::mainnet::require_approval_rules;
@@ -2118,7 +2118,7 @@ mod producers {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn payment_opens_one_record_with_its_signed_interval() {
             use super::super::super::common::tests::mainnet::{ledger, require_approval_rules};
@@ -2197,7 +2197,7 @@ mod producers {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn payment_retry_checks_the_linked_entry() {
             let mut run = ClassicRun::new(Tool::Pay).await;
@@ -2372,7 +2372,7 @@ mod producers {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn payment_linked_entry_matches_its_operation() {
             use stellar_xdr::{Limits, ReadXdr as _, TransactionEnvelope, WriteXdr as _};
@@ -2408,7 +2408,7 @@ mod producers {
         /// a retry recovers the same nonce.
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn payment_open_error_with_an_unreadable_status_keeps_the_pair() {
             let mut run = ClassicRun::new(Tool::Pay).await;
@@ -2474,7 +2474,7 @@ mod producers {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn payment_retry_keeps_terminal_decisions() {
             for decision in ["rejected", "revoked"] {
@@ -2534,7 +2534,7 @@ mod producers {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn payment_open_errors_keep_the_recovered_pair() {
             let mut run = ClassicRun::new(Tool::Pay).await;
@@ -2601,7 +2601,7 @@ mod producers {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn payment_adopts_no_unindexed_entry() {
             let run = ClassicRun::new(Tool::Pay).await;
@@ -2633,7 +2633,7 @@ mod producers {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn payment_winners_pass_the_linked_check() {
             let run = ClassicRun::new(Tool::Pay).await;
@@ -3152,7 +3152,7 @@ fn enroll_remote_credential() {
 /// the presence-backed consent of the same run commits.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn mainnet_commit_rejects_a_genuine_local_v4_attestation() {
     let run = ClassicRun::with(
@@ -3195,7 +3195,7 @@ async fn mainnet_commit_rejects_a_genuine_local_v4_attestation() {
 /// preparation reports what the readiness check observed.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn mainnet_prepare_checks_readiness_before_the_account_read() {
     for tool in Tool::ALL {
@@ -3218,7 +3218,7 @@ async fn mainnet_prepare_checks_readiness_before_the_account_read() {
 /// payment.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn mainnet_commit_requires_the_pinned_assertion_for_every_kind() {
     let diagnostics = Diagnostics::install();
@@ -3317,7 +3317,7 @@ async fn gate_of_running_server(run: &ClassicRun) -> serde_json::Value {
 /// A re-sign keeps the record unauthorized at the MCP commit boundary.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn signed_origin_resign_between_issuance_and_persistence_refuses() {
     use stellar_agent_core::approval::{
@@ -3468,7 +3468,7 @@ async fn signed_origin_resign_between_issuance_and_persistence_refuses() {
 /// not, leaves the durable record's proof admitted, and the commit sends once.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn mainnet_commit_rechecks_consent_after_policy_change() {
     let diagnostics = Diagnostics::install();
@@ -3612,7 +3612,7 @@ async fn refused_commit(run: &ClassicRun, args: serde_json::Value) -> serde_json
 /// rejected and a consumed approval keep their own codes.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn presence_failures_are_indistinguishable() {
     let run = ClassicRun::new(Tool::Pay).await;
@@ -3903,7 +3903,7 @@ const EXPECTED: &str = include_str!("require_approval_results.txt");
 /// its partial proof with the same texts.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn require_approval_mainnet_results_stay_byte_identical() {
     let mut actual = Vec::new();
@@ -3993,7 +3993,7 @@ fn allow_rules(raw: &str, tools: &[&str]) -> String {
 /// approval block and leaves the approval store bytes unchanged.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn allow_prepare_records_no_pending_approval_for_every_kind() {
     for tool in Tool::ALL {
@@ -4027,7 +4027,7 @@ async fn allow_prepare_records_no_pending_approval_for_every_kind() {
 /// consent row; the pending row records `allow` with its provenance.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn allow_commit_signs_without_an_approval_for_every_kind() {
     for tool in Tool::ALL {
@@ -4068,7 +4068,7 @@ async fn allow_commit_signs_without_an_approval_for_every_kind() {
 /// `policy.approval_required` before anything is minted or signed.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn require_approval_commit_without_proof_refuses_for_every_kind() {
     for tool in Tool::ALL {
@@ -4094,7 +4094,7 @@ async fn require_approval_commit_without_proof_refuses_for_every_kind() {
 /// commit signs under its approval and records `require_approval`.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn commit_requires_approval_when_either_name_requires_it() {
     for tool in Tool::ALL {
@@ -4136,7 +4136,7 @@ async fn commit_requires_approval_when_either_name_requires_it() {
 /// attestation refuses with the uniform envelope before anything signs.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn allow_with_supplied_proof_without_a_record_refuses() {
     for tool in Tool::ALL {
@@ -4175,7 +4175,7 @@ async fn allow_with_supplied_proof_without_a_record_refuses() {
 /// and nothing is minted.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn partial_proof_refuses_under_both_decisions() {
     for tool in Tool::ALL {
@@ -4206,7 +4206,7 @@ async fn partial_proof_refuses_under_both_decisions() {
 /// A real loopback ceremony records a correlated row before the commit signer.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn mcp_approve_browser_round_trip_records_before_signing() {
     use stellar_agent_approval_ui::{
@@ -4420,7 +4420,7 @@ mod durable_gate {
     /// the uniform envelope.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn mcp_commit_uses_durable_facts_after_collection() {
         for tool in Tool::ALL {
@@ -4507,7 +4507,7 @@ mod durable_gate {
     /// corrupt window and another profile's proof stay uniform.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn mcp_durable_state_envelopes() {
         for case in ["revoked", "revoked and expired"] {
@@ -4589,7 +4589,7 @@ mod durable_gate {
     /// durable record is read.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn mcp_reuse_keeps_receipt_and_operation_boundaries() {
         let run = ClassicRun::new(Tool::Pay).await.envelope_route();
@@ -4656,7 +4656,7 @@ mod durable_gate {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn durable_operation_binding_reaches_both_surfaces() {
         use base64::Engine as _;
@@ -4725,7 +4725,7 @@ mod durable_gate {
     /// would expire.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn classic_commit_identity_is_read_only() {
         use stellar_agent_network::operation_entry::{self, OpenedEntry};
@@ -4794,7 +4794,7 @@ mod durable_gate {
     /// under `Allow` signs under that approval.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn policy_path_reads_no_record() {
         let run = ClassicRun::allowed(Tool::Pay).await.envelope_route();
@@ -4831,7 +4831,7 @@ mod durable_gate {
     /// wall time is still inside it. An unenforced kind decides at wall time.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn mcp_durable_verifier_uses_fresh_floor() {
         use stellar_agent_core::approval::witness::ApprovedKind;
@@ -4904,7 +4904,7 @@ mod durable_gate {
     /// approval inbox is collected, with the same reply and no new send.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn collected_inbox_keeps_the_stored_replay() {
         for tool in Tool::ALL {
@@ -4934,7 +4934,7 @@ mod durable_gate {
     /// read.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn mcp_gate_lineage_receipt_passes_the_receipt_check() {
         use crate::tools::common::verify_attestation_subject_gate;
@@ -5044,7 +5044,7 @@ fn assert_mainnet_forbidden(context: &str, result: &serde_json::Value) {
 /// commits.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn missing_signed_policy_or_enablement_refuses_every_kind() {
     for tool in Tool::ALL {
@@ -5142,7 +5142,7 @@ fn windows(record: &stellar_agent_network::policy_state::WireApproval) -> (u64, 
 /// and the restarted server refuses a second commit under it.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn durable_approval_keeps_state_and_windows_across_restart_for_every_kind() {
     use stellar_agent_network::policy_state::ApprovalState;
@@ -5388,7 +5388,7 @@ fn assert_signed_origin_row(context: &str, f: &Fixture, nonce: &str) {
 /// with that attestation signs and spends the approval.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn signed_origin_consent_commits_every_kind() {
     for tool in Tool::ALL {

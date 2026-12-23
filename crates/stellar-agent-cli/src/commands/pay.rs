@@ -1186,7 +1186,7 @@ pub(crate) mod tests {
     /// separate `approve`. Every changed fact fails the proof.
     #[cfg(feature = "testnet-acceptance")]
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn protected_testnet_pays_once_after_a_separate_consent() {
         use crate::common::payment_proof::{
@@ -2067,7 +2067,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn protected_pay_build_uses_profile_bounds() {
         use crate::test_rpc::bounds;
@@ -6890,7 +6890,7 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn cli_primary_success_keeps_receipt_unresolved() {
             use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
@@ -7036,7 +7036,7 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn cli_unresolved_pair_refuses_before_signing() {
             use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
@@ -7116,7 +7116,7 @@ pub(crate) mod tests {
         }
 
         #[tokio::test(flavor = "current_thread", start_paused = true)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn cli_primary_success_sequence_counterexample() {
             use std::sync::{Arc, Mutex};
@@ -7609,7 +7609,7 @@ pub(crate) mod tests {
         /// mainnet payload, consumes its authorization, keeps its
         /// confirmation entry's tombstone owed and never reaches the oracle.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_time_bounds_pay() {
             // The status rule lets `tx status` reconcile the send below.
@@ -8780,7 +8780,7 @@ pub(crate) mod tests {
         /// stored intent: the verb signs an envelope rebuilt with a deadline
         /// from the confirmation time, once, and logs no refusal.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn a_confirmation_slower_than_the_deadline_signs_a_rebuilt_envelope() {
             let mut fixture = Spec::new("mainnet-pay-slow-confirm").build().await;
@@ -9157,7 +9157,7 @@ pub(crate) mod tests {
         /// holds. A pre-claim refusal on an unexpired open authorization
         /// invalidates with `"sign_refused"` before ending the attempt.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn an_expired_authorization_refuses_at_the_attach() {
             let name = "mainnet-pay-expired-attach";
@@ -9277,7 +9277,7 @@ pub(crate) mod tests {
 
         /// An expiry inside the signer discards its late signature at the attach.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn an_expiry_inside_the_signer_is_the_attach_refusal() {
             let fixture = Spec::new("mainnet-pay-gate-expiry")
@@ -9318,7 +9318,7 @@ pub(crate) mod tests {
         /// Same-code submit stages: an expiry inside the pre-send hook is the
         /// hook's refusal.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn an_expiry_inside_the_pre_send_hook_is_the_hooks_refusal() {
             let started_at = now();
@@ -9484,7 +9484,7 @@ pub(crate) mod tests {
         /// obligations.
         #[cfg(unix)]
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn admission_write_and_cleanup_faults_preserve_obligations() {
             use std::os::unix::fs::PermissionsExt as _;
@@ -9916,7 +9916,7 @@ pub(crate) mod tests {
         /// submit's code stays. A failed mark identifies the envelope by hash
         /// without claiming an unknown outcome.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn a_refused_send_after_the_consume_keeps_the_submit_code() {
             let fixture = Spec::new("mainnet-pay-consumed")
@@ -10341,7 +10341,7 @@ pub(crate) mod tests {
         /// confirms, records, nor sends. A funded one signs and sends once,
         /// through the resolver's locked floor admission.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn the_floor_reads_the_observed_account_on_mainnet() {
             for (name, min_stroops, code) in [
@@ -11233,7 +11233,7 @@ pub(crate) mod tests {
         }
     }
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn early_observation_precedes_window_gate() {
         use crate::commands::submission_record::intent_gate_fixture::{IntentGateState, home};
@@ -11617,7 +11617,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn classic_floor_refusals_preserve_effect_boundary() {
         use crate::test_rpc::EnvSigner;

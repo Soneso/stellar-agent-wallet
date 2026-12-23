@@ -2360,7 +2360,7 @@ mod tests {
     /// a ready control.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn toolset_pay_commit_readiness_matrix() {
         use std::sync::Arc;

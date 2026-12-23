@@ -174,7 +174,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     fn toolset_candidate_accepts_the_clipped_margin_plus_one_ms() {
         let _clock = stellar_agent_network::clock::set_now_ms_for_test(NOW);
         let maximum = stellar_agent_network::operation_entry::canonical_max_time_s(NOW, 1_031_001);
@@ -184,7 +184,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     fn toolset_candidate_clock_failure_is_a_business_refusal() {
         let (intent, envelope) = candidate(1_120);
         let _clock = stellar_agent_network::clock::set_clock_error_for_test();
@@ -196,7 +196,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     fn toolset_candidate_deadline_refusal_logs_the_precondition() {
         let _clock = stellar_agent_network::clock::set_now_ms_for_test(NOW + 1);
         let capture = stellar_agent_test_support::CaptureWriter::new();
@@ -219,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     fn toolset_candidate_mismatch_is_divergence() {
         use stellar_xdr::{
             Limits, Memo, MuxedAccount, OperationBody, ReadXdr, TransactionEnvelope, Uint256,

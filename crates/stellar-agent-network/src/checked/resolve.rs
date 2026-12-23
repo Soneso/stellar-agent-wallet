@@ -3249,21 +3249,21 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn tx_refuses_an_envelope_without_a_deadline() {
         deadline_refusal(0, None, P::DeadlineMissing).await;
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn tx_refuses_an_elapsed_deadline() {
         deadline_refusal(0, Some(-1), P::DeadlineElapsed).await;
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn tx_refuses_a_deadline_beyond_the_ceiling() {
         deadline_refusal(
@@ -3275,7 +3275,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn tx_refuses_a_min_time_bound() {
         deadline_refusal(
@@ -3287,7 +3287,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn resolve_tx_sign_accepts() {
         let f = ResolverFixture::new();
@@ -3353,7 +3353,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn clock_unavailable_refuses() {
         let f = ResolverFixture::new();
@@ -3377,7 +3377,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn resolver_mainnet_compatibility_and_order_are_preserved() {
         let f = ResolverFixture::new();
@@ -3431,7 +3431,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn classic_checked_consumer_preserves_memo_witness_requirement() {
         let mut f = ResolverFixture::new();
@@ -3452,7 +3452,7 @@ mod tests {
 
     /// Each classic consumer reaches the fee check only after its decoded source matches.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn classic_identity_reaches_fee_stage_for_each_consumer() {
         use stellar_xdr::{TransactionEnvelope, WriteXdr as _};
@@ -3520,7 +3520,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn classic_operation_overrides_preserve_account_key_identity() {
         for (muxed, foreign) in [(false, false), (true, false), (true, true)] {
@@ -3900,7 +3900,7 @@ mod tests {
     endpoint_case!(account_read_failure_refuses, "account", AccountUnavailable);
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn classic_resolver_refuses_x402_consumer() {
         let f = ResolverFixture::new();
@@ -3935,7 +3935,7 @@ mod tests {
         );
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn allow_rule_bounds_approval_to_confirmation_ttl() {
         approval_time_refusal(
@@ -3948,7 +3948,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn future_created_approval_refuses() {
         let mut f = ResolverFixture::new();
@@ -3985,7 +3985,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn expired_approval_refuses() {
         let mut f = ResolverFixture::new();
@@ -4189,7 +4189,7 @@ mod tests {
 
     /// The intent's evaluation arguments name the checked Mainnet chain.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn intent_evaluation_args_name_mainnet() {
         let f = ResolverFixture::new();
@@ -4200,7 +4200,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn resolve_soroban_intent_accepts() {
         let f = soroban_fixture();
@@ -4219,7 +4219,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn specialized_identity_checks_keep_execution_order() {
         for case in 0..3 {
@@ -4268,14 +4268,14 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn resolve_muxed_payees_preserves_full_destination() {
         assert_muxed_payees(false).await;
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn resolve_muxed_unlisted_budget_records_and_requires_approval_beyond_it() {
         assert_muxed_payees(true).await;
@@ -4562,7 +4562,7 @@ mod tests {
     );
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn authorization_mainnet_compatibility_contract() {
         use super::super::authorization::{
@@ -4743,7 +4743,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn consume_soroban_intent_returns_receipt() {
         let f = soroban_fixture();
@@ -4778,7 +4778,7 @@ mod tests {
         assert_eq!(lease.strong_count(), leases_before - 1);
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn other_intent_refuses() {
         let f = soroban_fixture();
@@ -4797,7 +4797,7 @@ mod tests {
         );
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn expired_intent_refuses_consume() {
         let f = soroban_fixture();
@@ -4821,7 +4821,7 @@ mod tests {
         );
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn resolve_soroban_submit_accepts() {
         let f = soroban_fixture();
@@ -4853,7 +4853,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn submit_receipt_profile_and_chain_precede_derivation() {
         // Case 0 pairs a foreign profile and chain with a malformed envelope:
@@ -4888,7 +4888,7 @@ mod tests {
         }
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn x402_chain_retains_one_debit() {
         let f = soroban_fixture();
@@ -4927,7 +4927,7 @@ mod tests {
         assert_eq!(wire["authorizations"][1]["state"], "used");
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn release_consume_refuses_other_envelope() {
         let f = soroban_fixture();
@@ -5209,25 +5209,25 @@ mod tests {
         }
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn required_witness_accepts() {
         witness_case("required", None).await;
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn witness_subject_refuses() {
         witness_case("subject", Some(P::WitnessSubject)).await;
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn same_host_witness_refuses_before_oracle_binding() {
         witness_case("same_host", Some(P::WitnessSameHost)).await;
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn witness_oracle_binding_refuses() {
         witness_case("third_host", Some(P::WitnessOracleUnbound)).await;
@@ -5235,7 +5235,7 @@ mod tests {
     /// A witness from the oracle the profile names refuses when that host is
     /// not the owner-signed `oracle_host`.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn witness_from_an_unsigned_profile_oracle_refuses() {
         witness_case("profile_oracle", Some(P::WitnessOracleUnbound)).await;
@@ -5245,7 +5245,7 @@ mod tests {
     /// host and an absent URL refuse with
     /// `network.mainnet_authorization_refused`.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn the_write_oracle_client_requires_the_signed_oracle_host() {
         let mut f = ResolverFixture::new();
@@ -5269,13 +5269,13 @@ mod tests {
         }
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn not_required_witness_still_checked() {
         witness_case("not_required", Some(P::WitnessSubject)).await;
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn test_transport_keeps_profile_authority() {
         let f = large_payment_fixture(true);
@@ -5352,13 +5352,13 @@ mod tests {
         );
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn witness_required_refuses() {
         requirement_refusal(true, P::WitnessRequired).await;
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn witness_oracle_missing_refuses() {
         requirement_refusal(false, P::WitnessOracleMissing).await;
@@ -5417,7 +5417,7 @@ mod tests {
     /// lift the native threshold above the floor, so the 1000 XLM payment
     /// still needs the oracle witness.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn an_unsigned_profile_threshold_keeps_the_witness() {
         raised_profile_threshold_refusal(
@@ -5433,7 +5433,7 @@ mod tests {
 
     /// Under a signed native threshold the same profile edit refuses too.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn a_signed_threshold_keeps_the_witness() {
         raised_profile_threshold_refusal(
@@ -5449,7 +5449,7 @@ mod tests {
     /// A token threshold set only in the profile is no threshold on mainnet:
     /// the intent refuses as if the profile named none.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn an_unsigned_profile_token_threshold_is_no_threshold() {
         let token = token();
@@ -5502,7 +5502,7 @@ mod tests {
     /// A resolved native payment stores the payment amount as its native
     /// debit and the signed envelope's own fee, not a default, as its fee.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn resolved_native_payment_derives_its_debit_and_envelope_fee() {
         let f = ResolverFixture::new();
@@ -5531,7 +5531,7 @@ mod tests {
     /// A resolved x402 intent on the fixture's non-native token contract
     /// reserves no native debit and no native fee.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn resolved_non_native_x402_intent_reserves_no_native_amount() {
         let f = soroban_fixture();
@@ -5654,7 +5654,7 @@ mod tests {
     /// up to `i64::MAX`, and refuses `policy.accounting_overflow` above it;
     /// another contract, and the testnet native SAC on mainnet, count zero.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn intent_native_debit_limits_and_spellings() {
         use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
@@ -5722,7 +5722,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn resolver_counts_the_envelope_fee_in_reserve() {
         let f = ResolverFixture::configured(
@@ -5751,7 +5751,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn policy_denial_keeps_policy_code() {
         let f = ResolverFixture::configured(
@@ -5781,7 +5781,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn admission_refusal_keeps_policy_code() {
         let f = ResolverFixture::configured(
@@ -5817,7 +5817,7 @@ mod tests {
         assert_eq!(f.wire(), before);
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn duplicate_open_refuses() {
         let f = ResolverFixture::new();
@@ -5881,13 +5881,13 @@ mod tests {
         );
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn policy_pin_absent_refuses() {
         pin_refusal(false, P::PolicyPinAbsent).await;
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn policy_pin_mismatch_refuses() {
         pin_refusal(true, P::PolicyPinMismatch).await;
@@ -6013,7 +6013,7 @@ mod tests {
     /// call with the approval's own kind passes, so the kind is the only
     /// difference.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn approval_kind_refuses() {
         use stellar_agent_core::approval::witness::ApprovedKind;
@@ -6079,7 +6079,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn audit_at_its_ttl_accepts() {
         let f = ResolverFixture::new();
@@ -6098,7 +6098,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn tx_audit_future_refuses_and_exact_now_accepts() {
         let f = ResolverFixture::new();
@@ -6202,19 +6202,19 @@ mod tests {
         }
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn lagging_anchor_refuses_intent_consume() {
         anchor_consume(false, false).await;
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn repaired_anchor_passes_intent_consume() {
         anchor_consume(true, false).await;
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn release_consume_refuses_lagging_anchor() {
         anchor_consume(false, true).await;
@@ -6310,7 +6310,7 @@ mod tests {
     );
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn invalidate_unconsumed_records_stage() {
         for (stage, reason) in [
@@ -6345,7 +6345,7 @@ mod tests {
         }
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn invalidate_unconsumed_refuses_used_record() {
         let f = soroban_fixture();
@@ -6370,7 +6370,7 @@ mod tests {
     }
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn invalidate_unconsumed_reports_store_failure() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -6400,7 +6400,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn bound_witness_identifies_mainnet_oracle() {
         let f = large_payment_fixture(true);
@@ -6413,7 +6413,7 @@ mod tests {
         assert_eq!(witness.authority(), "https://oracle.example.invalid");
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn legacy_witness_still_refuses_mainnet_oracle() {
         use crate::cross_check::{
@@ -6457,7 +6457,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn soroban_fixture_verifies_its_proofs() {
         let f = soroban_fixture();
@@ -6505,19 +6505,19 @@ mod tests {
         assert_refused(resolve_tx_sign(req).await, expected, &f, &before);
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn policy_without_protections_body_refuses() {
         policy_binding_refusal("body", P::PolicyNotMainnet).await;
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn policy_profile_refuses() {
         policy_binding_refusal("name", P::ProfileMismatch).await;
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn enablement_sequence_refuses() {
         policy_binding_refusal("sequence", P::EnablementSequenceMismatch).await;
@@ -6588,20 +6588,20 @@ mod tests {
         }
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn enablement_profile_refuses() {
         enablement_binding_refusal(true).await;
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn enablement_host_refuses() {
         enablement_binding_refusal(false).await;
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn policy_evaluation_error_refuses() {
         let f = ResolverFixture::new();
@@ -6644,7 +6644,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn snapshot_ignores_merged_threshold() {
         let f = ResolverFixture::configured(
@@ -6687,7 +6687,7 @@ mod tests {
         assert_refused(resolve_tx_sign(req).await, P::WitnessRequired, &f, &before);
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn witness_threshold_missing_refuses() {
         let token = token();
@@ -6722,7 +6722,7 @@ mod tests {
     /// refuses under the re-signed policy: the consent names the policy it
     /// was verified against, whatever lifetime the new rule would allow.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn approval_before_a_shortened_rule_refuses_as_another_policy() {
         let mut f = ResolverFixture::configured(
@@ -6787,7 +6787,7 @@ mod tests {
         );
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn open_authorization_limit_refuses() {
         let f = ResolverFixture::configured(
@@ -6822,7 +6822,7 @@ mod tests {
     }
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn mint_store_failure_refuses() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -6848,7 +6848,7 @@ mod tests {
         assert_refused(result, P::StoreUnavailable, &f, &before);
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn signer_coordinate_refuses() {
         use stellar_agent_core::profile::signer_identity::SignerIdentityRecord;
@@ -6898,7 +6898,7 @@ mod tests {
         );
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn soroban_future_created_approval_refuses() {
         let f = soroban_fixture();
@@ -6944,7 +6944,7 @@ mod tests {
         );
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn nonce_held_in_any_state_refuses_root_mint() {
         use super::super::{
@@ -7325,7 +7325,7 @@ mod tests {
     macro_rules! soroban_witness_case_test {
         ($name:ident, $case:literal, $expected:expr) => {
             #[tokio::test]
-            #[serial_test::serial(mainnet_clock)]
+            #[serial_test::serial(clock)]
             #[serial_test::serial]
             async fn $name() {
                 soroban_witness_case($case, $expected).await;
@@ -7556,7 +7556,7 @@ mod tests {
     /// latest ledger, and simulates nothing; a current ledger passes as
     /// `NotRequired`.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn below_threshold_mainnet_payment_reads_the_oracle_ledger() {
         let (outcome, primary, oracle) =
@@ -7575,7 +7575,7 @@ mod tests {
     /// An oracle three ledgers behind the primary's simulation cannot vouch
     /// for it: a primary that inflates its ledger is refused before signing.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn below_threshold_oracle_three_ledgers_behind_refuses() {
         let (outcome, _, oracle) = below_threshold_case(BelowThresholdOracle::Ledger(997)).await;
@@ -7588,7 +7588,7 @@ mod tests {
 
     /// An oracle already at the signature expiration ledger refuses.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn below_threshold_oracle_at_the_expiration_refuses() {
         let (outcome, _, _) = below_threshold_case(BelowThresholdOracle::Ledger(1060)).await;
@@ -7601,7 +7601,7 @@ mod tests {
     /// A mainnet profile without an oracle refuses a payment below the
     /// threshold before any request, naming `oracle_provider_url`.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn below_threshold_mainnet_without_an_oracle_refuses() {
         let (outcome, primary, oracle) =
@@ -7628,7 +7628,7 @@ mod tests {
     /// An oracle that reports another network refuses at its identity check
     /// and is never asked for its ledger.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn below_threshold_oracle_on_another_network_refuses() {
         let (outcome, _, oracle) = below_threshold_case(BelowThresholdOracle::Testnet).await;
@@ -7654,7 +7654,7 @@ mod tests {
         );
     }
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn changed_audit_provenance_refuses_intent_consume() {
         let f = soroban_fixture();
@@ -7689,7 +7689,7 @@ mod tests {
     const EPHEMERAL: [u8; 32] = [0xe1; 32];
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn message_mint_preserves_mainnet_bindings_and_bytes() {
         for approved in [false, true] {
@@ -7743,7 +7743,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn message_challenge_preserves_mainnet_network_diagnostics() {
         use super::super::message::{ChallengeFacts, check_challenge_against_receipt};
@@ -7798,7 +7798,7 @@ mod tests {
     /// `authorization_ttl_seconds`, the default, and an approval that
     /// expires first.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn message_resolver_mints_a_zero_value_record() {
         use super::super::digest::bindings_digest;
@@ -8041,7 +8041,7 @@ mod tests {
     message_case!(message_audit_stale_refuses, "audit_stale", AuditStale);
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn message_audit_future_refuses_and_exact_now_accepts() {
         let f = x402_fixture();
@@ -8076,7 +8076,7 @@ mod tests {
     /// the creation repair moves the clock to the approval's expiry, and the
     /// expiry repair moves it to the approval's creation.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn message_resolver_refusals_follow_the_check_order() {
         use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
@@ -8190,7 +8190,7 @@ mod tests {
     /// An approval created after the resolver's clock refuses: the creation
     /// time is checked against the clock before the expiry.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn message_future_created_approval_refuses() {
         use stellar_agent_core::approval::subject::{
@@ -8227,7 +8227,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn message_clock_unavailable_refuses() {
         let f = x402_fixture();
@@ -8247,7 +8247,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn message_consumers_precede_policy_and_network() {
         for outer in [false, true] {
@@ -8282,7 +8282,7 @@ mod tests {
     /// is single use, an open content cannot be minted twice, and the policy
     /// pin must name the authorization's policy.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn message_mint_keeps_the_store_rules() {
         let f = x402_fixture();
@@ -8332,7 +8332,7 @@ mod tests {
     /// The consume returns the receipt of the record it settles, also after
     /// an anchored append grew the log between the mint and the consume.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn consume_message_sign_returns_the_receipt() {
         consume_message_receipt_contract();
@@ -8394,7 +8394,7 @@ mod tests {
     /// A consume that the audit refuses invalidates its record with the
     /// reason `consume_refused`.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn audit_refusal_at_the_message_consume_invalidates_the_record() {
         use stellar_agent_core::audit_log::{AuditWriter, tip_anchor::InMemoryTipAnchorStore};
@@ -8462,7 +8462,7 @@ mod tests {
     /// A record consumed already refuses with `NotOpen` and stays used.
     /// Shared cleanup finds no expired peer here, so only the refusal is logged.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn consuming_a_used_message_record_refuses_without_cleanup() {
         let f = x402_fixture();
@@ -8519,7 +8519,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn message_consume_mainnet_identity_order_and_warnings() {
         message_consume_identity_cases(&[
@@ -8539,7 +8539,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn message_receipt_mainnet_store_precedes_continuation_requests() {
         let foreign_dir = tempfile::TempDir::new().unwrap();
@@ -8719,7 +8719,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn message_revocation_before_consumption_refuses() {
         let f = x402_fixture();
@@ -8835,7 +8835,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn message_mainnet_settled_cleanup_commits_peer_expiry() {
         let f = x402_fixture();
@@ -8912,7 +8912,7 @@ mod tests {
     /// The cleanup leaves a used record and an unknown identity as they
     /// are, and logs nothing for either.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn the_message_cleanup_ignores_settled_and_unknown_records() {
         let f = x402_fixture();
@@ -8933,7 +8933,7 @@ mod tests {
     /// refusal and one cleanup failure, and leaves the record open.
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn a_failed_message_cleanup_keeps_the_primary_refusal() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -9067,7 +9067,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn authenticated_intent_names_its_message_parent() {
         let f = x402_fixture();
@@ -9132,7 +9132,7 @@ mod tests {
     /// The authenticated intent evaluates the authenticated tool's rule: it
     /// denies while the create tool's rule allows the same payment.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn authenticated_intent_evaluates_the_authenticated_rule() {
         let f = ResolverFixture::configured(
@@ -9219,7 +9219,7 @@ mod tests {
     /// generic code, log `fresh_decision_requires_approval`, and mint
     /// nothing.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn policy_authority_refuses_when_the_fresh_decision_requires_approval() {
         let edits: [fn(&str) -> String; 2] = [
@@ -9267,7 +9267,7 @@ mod tests {
     /// scope refuse and log `authority_scope_mismatch`; the matching scope
     /// mints a record bound to that authority.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn policy_authority_refuses_a_scope_mismatch() {
         let f = x402_fixture();
@@ -9327,7 +9327,7 @@ mod tests {
     /// and mints nothing, while the same witness under the matching scope
     /// mints.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn message_approval_refuses_a_classic_scope_decision() {
         let f = x402_fixture();
@@ -9371,7 +9371,7 @@ mod tests {
     /// final resolution under both authority kinds with `not_yet_valid`,
     /// while the witness itself is already valid, and mints nothing.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn final_resolution_refuses_a_clock_before_the_decision_instant() {
         let f = ResolverFixture::new();
@@ -9422,7 +9422,7 @@ mod tests {
     /// `clock_unavailable` before any request or evaluation, under the
     /// generic code, and mints nothing.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn resolver_clock_failure_refuses_as_clock_unavailable() {
         let f = ResolverFixture::new();
@@ -9457,7 +9457,7 @@ mod tests {
     /// policy denies, while at the host clock the entry would have aged out.
     /// The engine's own store holds no entry.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn resolver_evaluates_at_its_resolve_instant() {
         for contract in [false, true] {
@@ -9505,7 +9505,7 @@ mod tests {
     /// chain, policy digest and sequence. An authorization that outlives its
     /// governing end is inconsistent.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn policy_authority_requires_governing_until() {
         use stellar_agent_core::approval::witness::ApprovedKind;
@@ -9670,7 +9670,7 @@ mod tests {
     /// a thirty-second governing end. Its holds are those of the same
     /// action under an approval.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn allow_without_witness_mints_within_the_authorization_ttl() {
         let f = ResolverFixture::new();
@@ -9732,7 +9732,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn resolve_tx_sign_preserves_repeated_windowed_criteria() {
         let f = ResolverFixture::configured(
@@ -9767,7 +9767,7 @@ mod tests {
 
     /// Both authorities keep a captured end through delay, durable reopen and header checks.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn captured_authority_ends_survive_resolution_and_reopen() {
         use stellar_agent_core::policy::{McpToolRegistration, ToolDescriptor, ToolValueKind};
@@ -9887,14 +9887,14 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn captured_approval_end_bounds_intent() {
         captured_end_for_shared_domain(false).await;
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn captured_approval_end_bounds_message() {
         captured_end_for_shared_domain(true).await;

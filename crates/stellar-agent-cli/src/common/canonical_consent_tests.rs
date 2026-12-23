@@ -1414,14 +1414,14 @@ fn cli_outbox_refuses_revoked_before_reacquisition() {
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn cli_outbox_refuses_expired_before_reacquisition() {
     assert_outbox_refuses_before_reacquisition(true);
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn integrated_admission_preserves_expiry_without_payload() {
     let (fixture, context, envelope) = confirmation_fixture("expired-admission");

@@ -80,7 +80,7 @@ fn value(result: &CallToolResult) -> Value {
 
 #[tokio::test]
 #[serial(keyring)]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn approval_status_dispatch_uses_one_snapshot_and_preserves_refusals() {
     let root = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -255,7 +255,7 @@ async fn approval_status_dispatch_uses_one_snapshot_and_preserves_refusals() {
 /// call is outside the hour and the status answers.
 #[tokio::test]
 #[serial(keyring)]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn approval_status_frame_feeds_a_real_policy_at_the_read_instant() {
     use stellar_agent_core::policy::v1::PolicyEngineV1;
@@ -350,7 +350,7 @@ async fn approval_status_frame_feeds_a_real_policy_at_the_read_instant() {
 
 #[tokio::test]
 #[serial(keyring)]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn approval_status_retires_an_earlier_build_window_in_memory() {
     let root = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();

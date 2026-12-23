@@ -111,7 +111,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn reset_writes_nothing_when_the_clock_cannot_be_read() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("home");

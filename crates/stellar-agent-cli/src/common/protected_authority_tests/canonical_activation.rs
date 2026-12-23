@@ -1107,7 +1107,7 @@ async fn an_envelope_record_summary_names_the_ledger() {
 /// the resolver with `deadline_elapsed` before any signer is resolved. In
 /// neither case is anything sent.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn an_elapsed_envelope_record_refuses_before_signing() {
     use crate::common::protected_write_fixture::{PinnedClock, refusal_warnings};

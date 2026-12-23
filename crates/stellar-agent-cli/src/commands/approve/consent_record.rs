@@ -314,7 +314,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn durable_consents_uses_shared_completion_refusal() {
         use stellar_agent_network::operation_entry::consent_test_seam::{Stage, refuse_once};
@@ -343,7 +343,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn inbox_precheck_requires_a_real_record_in_both_listeners() {
         for signed in [false, true] {
@@ -412,7 +412,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn retained_testnet_origin_refuses_public_ordinary_consent() {
         use stellar_agent_core::approval::{
@@ -490,7 +490,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn protected_testnet_decision_publishes_all_durable_kinds() {
         use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
@@ -526,7 +526,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn protected_local_consent_completes_once_before_response() {
         use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
@@ -567,7 +567,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn durable_revocation_probe_refuses_corrupt_state() {
         let f = Fixture::new();
@@ -585,7 +585,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn revoked_consent_refuses_before_attestation_audit() {
         use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
@@ -645,7 +645,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn protected_local_revocation_survives_switch_and_race() {
         use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
@@ -697,7 +697,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn operator_status_of_local_protected_consent_is_read_only() {
         use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
@@ -745,7 +745,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn local_decision_status_is_read_only_on_both_surfaces() {
         use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
@@ -925,7 +925,7 @@ mod tests {
     /// also commits its verified direct delivery; a compatibility consent
     /// commits none.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn serve_installs_the_consent_adapter_for_both_listeners() {
         for (signed, published) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -989,7 +989,7 @@ mod tests {
     /// The consent commit runs after the inbox store is released: inside the
     /// window commit, another handle opens the inbox store.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn consent_paths_hold_no_inbox_lock_across_the_window_commit() {
         let f = Fixture::new();
@@ -1014,7 +1014,7 @@ mod tests {
     /// approve completes the consent from the stored receipt as `recovered`,
     /// writes no second row, and keeps its refusal.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn a_crashed_consent_commit_recovers_without_a_second_row() {
         let f = Fixture::new();
@@ -1060,7 +1060,7 @@ mod tests {
     /// the lock itself at that moment, so the completion's commit finds both
     /// released.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn consent_requests_no_window_lock_while_the_inbox_is_held() {
         for published in [true, false] {
@@ -1156,7 +1156,7 @@ mod tests {
     /// attests and commits one consent; the two rows name the same nonce.
     /// A published consent behaves the same and commits its direct delivery.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn a_crash_after_the_row_approves_again_with_one_consent() {
         for published in [false, true] {
@@ -1205,7 +1205,7 @@ mod tests {
     /// attested entry. The stored page recovers the consent from the stored
     /// receipt once; a second page writes nothing and no route writes a row.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn a_crash_after_the_attestation_recovers_once() {
         let f = Fixture::new();
@@ -1234,7 +1234,7 @@ mod tests {
     /// the approve reports no attestation. A repeated approve changes nothing
     /// and keeps its refusal.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn a_crash_after_the_commit_keeps_one_consent() {
         let f = Fixture::new();
@@ -1265,7 +1265,7 @@ mod tests {
     /// under the later one the record reads expired and no mint admits it.
     /// Neither writes a row.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn a_restart_clock_neither_revives_nor_releases_early() {
         for later in [false, true] {
@@ -1302,7 +1302,7 @@ mod tests {
     /// Two stored pages served at once both recover the same consent: one
     /// consent, both pages show the blob, and no row is written.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn competing_recoveries_record_one_consent() {
         let f = Fixture::new();
@@ -1328,7 +1328,7 @@ mod tests {
     /// the record keeps every lifecycle path, a revocation lookup and a no-op
     /// repeat, while its mint refuses as revoked.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn an_unusable_record_hides_the_blob_and_keeps_its_lifecycle() {
         let f = Fixture::new();
@@ -1367,7 +1367,7 @@ mod tests {
     /// `routed_admission_refuses_pins_and_orphans` pins. The missing record
     /// is `inbox_precheck_requires_a_real_record_in_both_listeners`.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn inbox_challenge_requires_reservation_in_both_listeners() {
         for kind in listed_kinds() {
@@ -1433,7 +1433,7 @@ mod tests {
     /// a ready scope issues it, the consent answers `attested`, and its
     /// record holds direct delivery.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn activation_matrix_listener_rows() {
         use stellar_agent_network::policy_state::approvals::delivery_enforced;

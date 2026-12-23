@@ -9,7 +9,7 @@ fn mint_refusal<T: std::fmt::Debug>(
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn mint_refusals_follow_the_record_order() {
     for case in ["revoked", "waiting-ended", "other-operation"] {
@@ -68,7 +68,7 @@ fn mint_refusals_follow_the_record_order() {
 /// A revoked record refuses the first mint inside its execution window,
 /// where the same request without the revocation mints.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn a_revoked_record_refuses_the_mint_inside_its_window() {
     for revoked in [false, true] {
@@ -192,7 +192,7 @@ fn locked_mint_order(consumed: bool, case: &str, operation: Option<OperationId>)
 macro_rules! locked_mint_order_test {
     ($name:ident, $consumed:expr, $case:literal, $operation:expr) => {
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn $name() {
             locked_mint_order($consumed, $case, $operation);
@@ -227,7 +227,7 @@ locked_mint_order_test!(locked_pending_none_released, false, "released", None);
 locked_mint_order_test!(locked_pending_none_early, false, "early", None);
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn mint_caps_at_the_record_execution_expiry() {
     for offset in [
@@ -328,7 +328,7 @@ pub(super) fn x402_child_request(fx: &Fx, mut request: MintRequest) -> MintReque
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn envelope_mint_caps_at_the_signed_expiry() {
     for child in [false, true] {
@@ -424,7 +424,7 @@ pub(in crate::policy_state) fn begin_step_mint(
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn operation_mint_uses_admitted_identity() {
     let mut fx = Fx::new(86_400_000);
@@ -505,7 +505,7 @@ fn operation_mint_uses_admitted_identity() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn missing_record_refuses_with_its_own_precondition() {
     use super::super::operations::{AttemptAuthorization, AttemptEnvelope, AttemptRequest};
@@ -591,7 +591,7 @@ fn missing_record_refuses_with_its_own_precondition() {
 /// release refuses the child's mint with `ApprovalRevoked` and writes
 /// nothing; without the revocation the same child mints.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn a_revocation_refuses_the_x402_payload_release_child() {
     for revoked in [false, true] {
@@ -617,7 +617,7 @@ fn a_revocation_refuses_the_x402_payload_release_child() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn consent_keeps_waiting_until_first_mint() {
     for route in ["begin", "adopt-live", "sweep", "waiting-expiry"] {
@@ -673,7 +673,7 @@ fn consent_keeps_waiting_until_first_mint() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn remint_runs_only_through_the_operation_route() {
     let mut fx = Fx::new(86_400_000);
@@ -713,7 +713,7 @@ fn remint_runs_only_through_the_operation_route() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn approval_and_authorization_commit_together_after_restart() {
     use super::super::store::commit_faults::{
@@ -766,7 +766,7 @@ fn approval_and_authorization_commit_together_after_restart() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn malformed_approval_images_refuse_inspection_and_mint() {
     use hmac::{Hmac, KeyInit as _, Mac as _};

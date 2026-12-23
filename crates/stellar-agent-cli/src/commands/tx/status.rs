@@ -618,7 +618,7 @@ pub(crate) mod tests {
     /// same recovery object.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn status_handlers_forward_retry_on_a_managed_attempt() {
         use crate::commands::pay::tests::protected_full as pay;
@@ -858,7 +858,7 @@ pub(crate) mod tests {
     /// The control is a tombstone with stored standard provenance, which
     /// keeps one `getTransaction` per surface.
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn cancelled_status_preserves_protected_obligations() {
         use crate::common::selection_fixture::TestnetFixture;
@@ -1268,7 +1268,7 @@ pub(crate) mod tests {
     /// settlement and answers from cached results; a hash no operation
     /// exposed keeps its primary lookup on both surfaces.
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn status_target_precedes_settlement_readiness() {
         use crate::common::selection_fixture::TestnetFixture;
@@ -1418,7 +1418,7 @@ pub(crate) mod tests {
     /// provenance, the stored provenance is unchanged and nothing is sent. A
     /// protected-origin hash answers UNKNOWN with no request in every state.
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn retained_status_survives_disable_reenable() {
         use crate::common::selection_fixture::TestnetFixture;
@@ -2745,7 +2745,7 @@ pub(crate) mod tests {
         /// transition row with the evidence digest and both ledgers, and the
         /// hold gone from the pending list.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mcp_status_settles_an_agreed_success_at_the_due_time() {
             let paid = Paid::new("settle-mcp").await;
@@ -2763,7 +2763,7 @@ pub(crate) mod tests {
 
         /// The same settlement through `tx status` with no server.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn cli_status_settles_an_agreed_success_at_the_due_time() {
             let paid = Paid::new("settle-cli").await;
@@ -2784,7 +2784,7 @@ pub(crate) mod tests {
         /// exits 0 with UNKNOWN and keeps the hold. After the holder
         /// releases the log, the same command settles it.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn cli_status_with_a_held_audit_writer_refuses_then_settles() {
             let paid = Paid::new("settle-cli-locked").await;
@@ -2829,7 +2829,7 @@ pub(crate) mod tests {
         /// and maxTime + 6 s as `earliest_retry_ms`, keeps the hold and
         /// writes no `succeeded` row.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn status_before_the_due_time_keeps_the_hold() {
             let paid = Paid::new("settle-early").await;
@@ -2868,7 +2868,7 @@ pub(crate) mod tests {
         /// status` reads the oracle's answer once, stops on `Disagreement`,
         /// writes no `succeeded` row and keeps the hold.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn cli_status_with_an_absent_oracle_answer_keeps_the_hold() {
             let paid = Paid::new("settle-oracle-absent-cli").await;
@@ -2887,7 +2887,7 @@ pub(crate) mod tests {
         /// own payment: the tool reads the oracle's answer once, stops on
         /// `Disagreement`, writes no `succeeded` row and keeps the hold.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mcp_status_with_an_absent_oracle_answer_keeps_the_hold() {
             let paid = Paid::new("settle-oracle-absent-mcp").await;
@@ -2993,7 +2993,7 @@ pub(crate) mod tests {
         /// via verified unsigned identity, project its receipt without inventing
         /// an operation record, and unlock its `(source, sequence)` pair.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn checked_pair_admission_survives_restart_and_handoff() {
             use stellar_agent_core::profile::caip2::Caip2;
@@ -3187,7 +3187,7 @@ pub(crate) mod tests {
         /// nonce and owner key, report `UNKNOWN` with the compacted
         /// projection, no recovery object and no primary or oracle request.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_tombstone_status_sends_no_primary_request() {
             let paid = Paid::new("status-tombstone").await;
@@ -3291,7 +3291,7 @@ pub(crate) mod tests {
         /// `WireRecord`-verified legacy orphan receipt on paired inclusion
         /// without creating a business-operation record.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn legacy_orphan_receipt_checked_recovery_releases_pair() {
             use stellar_agent_core::policy::v1::criteria::state_store::{

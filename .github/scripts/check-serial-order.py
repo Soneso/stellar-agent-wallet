@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Check test serial keys per binary: keyring > mainnet_clock > default.
+"""Check test serial keys per binary: keyring > clock > default.
 
-Every test body naming the ClassicRun token holds mainnet_clock. Comments,
+Every test body naming the ClassicRun token holds clock. Comments,
 literals and non-test helpers create no such obligation. Other keys must have
 a consistent order within each binary. Module, path and include edges retain
 the owning binary, including inline tests and macro-generated functions.
@@ -15,7 +15,7 @@ import tomllib
 
 HERE = pathlib.Path(__file__).resolve().parent
 RUST = runpy.run_path(str(HERE / 'check-consolidation.py'))
-ORDER = ('keyring', 'mainnet_clock', 'default')
+ORDER = ('keyring', 'clock', 'default')
 MINT_PATH = 'crates/stellar-agent-network/src/policy_state/approvals/mint_tests.rs'
 MINT_NAMES = {'mint_caps_at_the_record_execution_expiry', 'consent_keeps_waiting_until_first_mint'}
 TOKEN = re.compile(r'"[^"]*"|\' +\'|(?:r#)?[A-Za-z_]\w*|::|\S')
@@ -164,13 +164,13 @@ def check(root):
             tests, edges = parsed[path]
             for name, line, keys, body in tests:
                 needs_clock = 'ClassicRun' in body or relative == MINT_PATH and name in MINT_NAMES
-                if needs_clock and 'mainnet_clock' not in keys:
-                    errors.append(f'{relative}:{line}: {name} requires mainnet_clock')
+                if needs_clock and 'clock' not in keys:
+                    errors.append(f'{relative}:{line}: {name} requires clock')
                 for a, b in zip(keys, keys[1:]):
                     graph.setdefault(a, set()).add(b)
                 known = [ORDER.index(key) for key in keys if key in ORDER]
                 if known != sorted(known):
-                    errors.append(f'{relative}:{line}: serial keys must follow keyring > mainnet_clock > default')
+                    errors.append(f'{relative}:{line}: serial keys must follow keyring > clock > default')
             for kind, value, modules in edges:
                 if kind == 'mod':
                     here = module_dir.joinpath(*modules)

@@ -2679,7 +2679,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn preparation_memo_errors_keep_their_wrapper() {
             use crate::tools::common::bounds_test_support as support;
@@ -2706,7 +2706,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn preparation_operation_errors_keep_their_wrapper() {
             use crate::tools::common::bounds_test_support as support;
@@ -2733,7 +2733,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn explicit_deadline_bypasses_default_and_clock() {
             use crate::tools::common::bounds_test_support as support;
@@ -2755,7 +2755,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn preparation_build_errors_keep_their_wrapper() {
             use crate::tools::common::bounds_test_support as support;
@@ -2789,7 +2789,7 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn protected_pay_prepare_uses_profile_bounds() {
             use crate::tools::common::bounds_test_support as support;
@@ -2837,7 +2837,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn preparation_reuse_and_explicit_deadline_are_not_refreshed() {
             use crate::tools::common::bounds_test_support as support;
@@ -3072,28 +3072,28 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn published_direct_selects_original_payment() {
         published_payment_selection(false, "retained");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn published_toolset_selects_original_payment() {
         published_payment_selection(true, "retained");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn published_payment_refuses_expired_recovery_before_open() {
         published_payment_selection(true, "expired");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn published_payment_absence_builds_and_binds_once() {
         published_payment_selection(false, "fresh");
@@ -3296,7 +3296,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     #[allow(clippy::unwrap_used, reason = "test fixtures and assertions")]
     async fn payment_writer_uses_captured_time() {
@@ -3880,7 +3880,7 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[allow(clippy::unwrap_used, reason = "test fixtures and assertions")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn pay_memo_policy_prepare_commit_parity() {
         use crate::tools::common::tests::mainnet::{ClassicRun, Tool, authorizations, wire};
@@ -4019,7 +4019,7 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[allow(clippy::unwrap_used, reason = "test assertions")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn a_malformed_payment_leg_refuses_before_exposure() {
         use crate::tools::common::tests::mainnet::{ClassicRun, Tool, authorizations};
@@ -4592,7 +4592,7 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     #[allow(
         clippy::unwrap_used,

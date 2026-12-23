@@ -1150,7 +1150,7 @@ mod tests {
     /// Both payload kinds check the interval before and after the key exchange.
     /// An invalid initial time sends no command; expiry during access sends no signature command.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn transaction_signing_rechecks_the_authorization_after_the_key_exchange() {
         let own_key = [7; 32];

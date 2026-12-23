@@ -980,42 +980,42 @@ async fn check_pay_refusal(refusal: PayRefusal) {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn pay_total_budget_exhausted_wire_text() {
     check_pay_refusal(PayRefusal::TotalBudgetExhausted).await;
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn pay_unlisted_budget_exceeded_wire_text() {
     check_pay_refusal(PayRefusal::UnlistedBudgetExceeded).await;
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn pay_memo_binding_mismatch_wire_text() {
     check_pay_refusal(PayRefusal::MemoBindingMismatch).await;
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn pay_account_floor_refused_wire_text() {
     check_pay_refusal(PayRefusal::AccountFloorRefused).await;
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn pay_account_unread_wire_text() {
     check_pay_refusal(PayRefusal::AccountUnread).await;
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn pay_account_stale_wire_text() {
     check_pay_refusal(PayRefusal::AccountStale).await;
@@ -1144,7 +1144,7 @@ fn assert_no_floor_read(methods: &[String], expected_ledger_entry_reads: usize) 
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn pay_commit_skips_prepare_only_floor_on_standard_testnet() {
     let _root = crate::common::isolated_data_root();
@@ -1211,7 +1211,7 @@ async fn pay_commit_skips_prepare_only_floor_on_standard_testnet() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn pay_commit_evaluates_commit_floor_on_standard_testnet() {
     let _root = crate::common::isolated_data_root();
@@ -1282,7 +1282,7 @@ async fn pay_commit_evaluates_commit_floor_on_standard_testnet() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn claim_commit_skips_prepare_only_floor_on_standard_testnet() {
     let _root = crate::common::isolated_data_root();
@@ -1334,7 +1334,7 @@ async fn claim_commit_skips_prepare_only_floor_on_standard_testnet() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn trustline_commit_skips_prepare_only_floor_on_standard_testnet() {
     let _root = crate::common::isolated_data_root();
@@ -1386,7 +1386,7 @@ async fn trustline_commit_skips_prepare_only_floor_on_standard_testnet() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn create_account_commit_skips_prepare_only_floor_on_standard_testnet() {
     let _root = crate::common::isolated_data_root();

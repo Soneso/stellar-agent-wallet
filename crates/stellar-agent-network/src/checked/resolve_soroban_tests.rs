@@ -1191,7 +1191,7 @@ fn intent_evaluation_args_name_the_checked_chain() {
 /// chain retained by every value.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn soroban_checked_entries_are_chain_typed() {
     use stellar_agent_soroban_auth::{AuthCredentialsVersion, build_auth_preimage};
@@ -1268,7 +1268,7 @@ async fn soroban_checked_entries_are_chain_typed() {
 /// native reservation follows the actual network's native asset contract.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn soroban_intent_evaluates_and_mints_on_actual_chain() {
     let mut cases = Vec::new();
@@ -1377,7 +1377,7 @@ async fn soroban_intent_evaluates_and_mints_on_actual_chain() {
 /// and the locked mint refuses there, and only that debit is stored.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn soroban_intent_floor_reads_and_admits_on_actual_chain() {
     use stellar_agent_core::policy::DenyReason;
@@ -1473,7 +1473,7 @@ async fn soroban_intent_floor_reads_and_admits_on_actual_chain() {
 /// profile and chain refuse before any request.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn soroban_intent_refuses_before_mint_on_actual_chain() {
     let create = Payment::new("soroban-refuse-create", CheckedConsumer::X402Create).await;
@@ -1658,7 +1658,7 @@ type ConsumeFault = fn(&mut Authorization<Testnet, SignedSorobanIntent>, &mut So
 /// a refusal.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn soroban_consumption_retains_entry_and_use_identity() {
     for consumer in [
@@ -1930,7 +1930,7 @@ fn unrelated(p: &Payment) -> SorobanAuthorizationEntry {
 /// ledger before the child mint.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn soroban_submit_rejects_substituted_entry_facts() {
     // Address and AddressV2 credentials of the enrolled account derive the
@@ -2259,7 +2259,7 @@ type ReleaseFault = fn(&mut Authorization<Testnet, X402Submit>);
 /// the used intent keeps its spend, and no refusal releases or frees it.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn soroban_continuation_consumes_once_without_cross_chain_release() {
     for consumer in [
@@ -2503,7 +2503,7 @@ fn derive(
 /// and the used intent keeps its one child, its spend and the spent consent.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn soroban_continuation_replays_refuse_after_reopening() {
     for consumer in CONSUMERS {
@@ -2563,7 +2563,7 @@ async fn soroban_continuation_replays_refuse_after_reopening() {
 /// once.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn soroban_continuation_write_failures_commit_nothing() {
     use crate::policy_state::store::fail_store_writes;
@@ -2644,7 +2644,7 @@ async fn soroban_continuation_write_failures_commit_nothing() {
 /// sweeps the expired child.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn soroban_continuation_expiry_refuses_each_boundary() {
     for consumer in CONSUMERS {
@@ -2732,7 +2732,7 @@ async fn soroban_continuation_expiry_refuses_each_boundary() {
 /// child, so a second child refuses.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn soroban_continuation_revocation_refuses_each_boundary() {
     for consumer in CONSUMERS {

@@ -1058,7 +1058,7 @@ pub(super) mod bounds_test_support {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn presented_bounds_extraction_is_clock_free() {
             let _clock = stellar_agent_network::clock::set_clock_error_for_test();
@@ -1078,7 +1078,7 @@ pub(super) mod bounds_test_support {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn protected_commit_deadline_boundary_matrix() {
             let now = NOW - NOW % 1000;
@@ -1218,32 +1218,32 @@ pub(super) mod bounds_test_support {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn pay_commit_operation_errors_keep_nonce_wire() {
             error_case("payment");
         }
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn pay_commit_memo_errors_keep_nonce_wire() {
             error_case("memo");
         }
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn create_commit_operation_errors_keep_nonce_wire() {
             error_case("create");
         }
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn trustline_commit_operation_errors_keep_nonce_wire() {
             error_case("trustline");
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn classic_commit_build_errors_keep_nonce_wire() {
             let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1378,32 +1378,32 @@ pub(super) mod bounds_test_support {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn protected_pay_commit_preserves_presented_bounds() {
             preserves("stellar_pay_commit");
         }
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn protected_create_commit_preserves_presented_bounds() {
             preserves("stellar_create_account_commit");
         }
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn protected_claim_commit_preserves_presented_bounds() {
             preserves("stellar_claim_commit");
         }
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn protected_trustline_commit_preserves_presented_bounds() {
             preserves("stellar_trustline_commit");
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn classic_commit_standard_compatibility_and_divergence() {
             let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1527,7 +1527,7 @@ pub(super) mod bounds_test_support {
         }
 
         #[tokio::test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn classic_commit_bounds_preserve_routes_and_actual_chain() {
             let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1573,7 +1573,7 @@ pub(super) mod bounds_test_support {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn protected_commit_deadlines_do_not_spend_protocol_nonce() {
             {
@@ -1606,7 +1606,7 @@ pub(super) mod bounds_test_support {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn classic_commit_changed_deadline_keeps_nonce_binding() {
             nonce_case(false).await;
@@ -1615,7 +1615,7 @@ pub(super) mod bounds_test_support {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn routed_pay_changed_deadline_keeps_nonce_binding() {
             nonce_case(true).await;
@@ -5457,7 +5457,7 @@ mod signed_intent_observation_tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn dispatch_observation_is_optional_but_verification_is_required() {
         use stellar_agent_core::policy::v1::criteria::{
@@ -5933,7 +5933,7 @@ pub(crate) mod tests {
     /// The default guard also excludes clock readers serialized by that key.
     #[test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn a_presented_envelope_of_the_wrong_shape_names_the_shape() {
         use stellar_xdr::{
@@ -5971,7 +5971,7 @@ pub(crate) mod tests {
     /// valid one returns its `max_time`.
     #[test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn a_presented_deadline_refuses_with_its_label() {
         let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
@@ -6005,7 +6005,7 @@ pub(crate) mod tests {
     /// `deadline_within_margin`; one just outside the margin passes.
     #[test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn a_presented_deadline_refuses_inside_the_margin() {
         use stellar_agent_network::checked::resolve::PROTECTED_SEND_MARGIN_SECONDS;
@@ -6033,7 +6033,7 @@ pub(crate) mod tests {
     /// error, not a deadline label.
     #[test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn a_presented_deadline_keeps_the_clock_error() {
         let now_s = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1000;
@@ -6647,7 +6647,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn shared_classic_floor_delegate_preserves_observed_source() {
         use super::classic_floor_cases::{Fixture, SOURCE};
@@ -6664,7 +6664,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn shared_classic_floor_delegate_refusal_codes() {
         use super::classic_floor_cases::{Fixture, SOURCE};
@@ -11799,7 +11799,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn dispatch_carries_evaluation_ttls_and_exact_confirmation_scope() {
             /// Asserts that `outcome` of `tool` is `Allow` with 600,000 ms
@@ -12127,7 +12127,7 @@ pub(crate) mod tests {
         /// toolset rule, so the rules are substituted below the validator.
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn toolset_outer_rule_evaluates_in_the_routed_frame() {
             use ed25519_dalek::Signer as _;
@@ -12246,7 +12246,7 @@ pub(crate) mod tests {
         /// Every public classic pair acquires its frame once.
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn classic_public_pairs_acquire_one_frame_per_handler() {
             async fn account_reads(rpc: &wiremock::MockServer, account: &str) -> usize {
@@ -12528,7 +12528,7 @@ pub(crate) mod tests {
         /// or refusal.
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn protected_authority_maps_every_case() {
             let cases = authority_cases().await;
@@ -12563,7 +12563,7 @@ pub(crate) mod tests {
         /// consent and no tombstone.
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn protected_authority_never_writes_the_approval_store() {
             // Each case compares the store bytes before and after its call.
@@ -12615,7 +12615,7 @@ pub(crate) mod tests {
         /// of the two rules and the reason of the governing rule.
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn paired_preparation_persists_the_minimum_lifetime_and_reason() {
             for (prepare, commit, ttl_ms, reason) in [
@@ -12683,7 +12683,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn resumed_payment_retains_envelope_facts_and_waiting_end() {
             use stellar_xdr::{
@@ -12821,7 +12821,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_gate_returns_a_real_classic_witness_and_checks_subject() {
             use stellar_agent_core::approval::subject::approval_subject_classic;
@@ -12917,7 +12917,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_gate_checks_kind_age_terminal_states_and_keys() {
             use stellar_agent_core::approval::{ConsumedOutcome, PendingApprovalStore};
@@ -15382,7 +15382,7 @@ pub(crate) mod tests {
 
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mcp_shared_delivery_refusal_precedes_seed() {
             use stellar_agent_core::approval::witness::ApprovedKind;
@@ -15418,7 +15418,7 @@ pub(crate) mod tests {
 
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mcp_delivery_gate_precedes_seed() {
             use base64::Engine as _;
@@ -15791,7 +15791,7 @@ pub(crate) mod tests {
         /// row, before the seed read when the row is dropped.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mcp_canonical_delivery_gate_precedes_seed() {
             use stellar_agent_core::approval::witness::ApprovedKind;
@@ -16191,7 +16191,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn pay_preparation_caps_the_deadline_to_its_governing_interval() {
             let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
@@ -16229,7 +16229,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_previews_carry_the_deadline() {
             let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
@@ -16245,7 +16245,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_time_bounds_prepare_and_commit_preserve_the_deadline() {
             let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
@@ -16278,7 +16278,7 @@ pub(crate) mod tests {
         /// commit refuses at the approval gate.
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_time_bounds_commit_after_the_deadline_signs_nothing() {
             use stellar_agent_network::checked::resolve::PROTECTED_CLASSIC_DEADLINE_SECONDS;
@@ -16323,7 +16323,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn commit_refuses_an_untimed_envelope() {
             let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
@@ -16446,7 +16446,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_pay_accepts_and_consumes_once() {
             accept(Tool::Pay).await;
@@ -16455,7 +16455,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn payment_process_recovery_and_replay() {
             use stellar_agent_core::approval::fixtures::{
@@ -16981,7 +16981,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn preparation_refusal_preserves_prior_settlement() {
             use stellar_agent_network::policy_state::{
@@ -17087,7 +17087,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn payment_recovery_concurrent_retries_after_commit_replay_with_one_effect() {
             let run = ClassicRun::new(Tool::Pay).await;
@@ -17141,7 +17141,7 @@ pub(crate) mod tests {
         /// consults the oracle.
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn delayed_replay_skips_unrelated_due_recovery() {
             use stellar_xdr::{
@@ -17270,7 +17270,7 @@ pub(crate) mod tests {
         /// nothing.
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn payment_recovery_mainnet_witness_refuses_at_the_signed_expiry() {
             use base64::Engine as _;
@@ -17339,7 +17339,7 @@ pub(crate) mod tests {
             // The commit decides on the mainnet authorization clock just past
             // the signed expiry, where the consent's execution window is
             // still open: the durable proof refuses with the uniform envelope.
-            let _mainnet_clock = stellar_agent_network::clock::set_now_ms_for_test(end + 1);
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(end + 1);
             let result = run.commit().await;
             assert_eq!(
                 result["error"],
@@ -17351,21 +17351,21 @@ pub(crate) mod tests {
         }
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_claim_accepts_and_consumes_once() {
             accept(Tool::Claim).await;
         }
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_create_account_accepts_and_consumes_once() {
             accept(Tool::CreateAccount).await;
         }
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_trustline_accepts_and_consumes_once() {
             accept(Tool::Trustline).await;
@@ -17413,7 +17413,7 @@ pub(crate) mod tests {
         /// unattested and writes no audit row.
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn a_remote_listener_records_no_mainnet_consent() {
             use base64::Engine as _;
@@ -17507,7 +17507,7 @@ pub(crate) mod tests {
         /// commits on the same server state once that writer drops.
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn a_held_listener_writer_refuses_a_mainnet_commit_until_it_drops() {
             let run = ClassicRun::with(Tool::Pay, |raw| raw, |_| {}, |_| {}).await;
@@ -17606,7 +17606,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_changed_enablement_or_policy() {
             for tool in Tool::ALL {
@@ -17635,7 +17635,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_malformed_envelopes_and_mismatched_arguments() {
             for tool in Tool::ALL {
@@ -17681,7 +17681,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn payment_freshness_precedes_amount_validation() {
             let run = ClassicRun::new(Tool::Pay).await;
@@ -17715,7 +17715,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_probe_the_endpoint_before_reading() {
             for tool in Tool::ALL {
@@ -17762,7 +17762,7 @@ pub(crate) mod tests {
         /// account read, attempt, reservation, receipt, signature or send.
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mcp_envelope_unready_primary_counterexample() {
             use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
@@ -17869,7 +17869,7 @@ pub(crate) mod tests {
         /// account read, signing, or send, and succeed against ready controls.
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mcp_classic_entry_readiness_matrix() {
             let apply_mode = |control: &RpcControl, mode: &str| {
@@ -17982,7 +17982,7 @@ pub(crate) mod tests {
         /// 1-second `submit_timeout_seconds`.
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mcp_classic_budget_is_independent_of_submit_timeout() {
             // 1. All four prepares with 1s submit timeout and 1.2s health probe succeed.
@@ -18040,7 +18040,7 @@ pub(crate) mod tests {
         /// all four canonical commits.
         #[tokio::test(flavor = "current_thread", start_paused = true)]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn classic_public_send_margin_matrix() {
             use stellar_agent_test_support::timing::ClockHold;
@@ -18192,7 +18192,7 @@ pub(crate) mod tests {
         /// without extending `send_by_ms`.
         #[tokio::test(flavor = "current_thread", start_paused = true)]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn classic_public_attempt_send_by_matrix() {
             use std::sync::{Mutex, mpsc};
@@ -18414,7 +18414,7 @@ pub(crate) mod tests {
         /// without collapsing to `endpoint_not_ready` or `payment_build_failed`.
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn public_readiness_clock_failure_matrix() {
             let install_armed_clock = |flag: Arc<AtomicBool>| {
@@ -18542,7 +18542,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_require_their_approval_before_the_protocol_nonce() {
             for tool in Tool::ALL {
@@ -18703,7 +18703,7 @@ pub(crate) mod tests {
         /// prepares. A preparation neither mints nor sends.
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_classic_preparations_read_the_floor_source() {
             preparation_floor_matrix(&[Tool::Claim, Tool::CreateAccount, Tool::Trustline]).await;
@@ -18770,7 +18770,7 @@ pub(crate) mod tests {
         /// prepares, commits and sends once.
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_floored_removal_of_a_held_trustline_adds_no_reserve() {
             use stellar_agent_test_support::xdr_fixtures::{
@@ -18978,7 +18978,7 @@ pub(crate) mod tests {
         /// `account.floor_refused`, and a funded one prepares.
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mcp_pay_preparation_reads_the_floor_source() {
             // The floor reads the source, not the payee: the payee holds
@@ -19096,7 +19096,7 @@ pub(crate) mod tests {
         /// before signing.
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mcp_pay_commit_reads_its_own_floor_source() {
             // Balance, minus payments of 10 and 9 and their 100 fees, falls
@@ -19227,7 +19227,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mcp_pay_commit_reads_prepare_floor_source_on_mainnet() {
             // Mainnet keeps reading floor facts when only the prepare rule carries balance_floor.
@@ -19292,7 +19292,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_a_commit_time_denial_or_evaluation_failure() {
             for tool in Tool::ALL {
@@ -19340,7 +19340,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn deadline_refusals_keep_handler_nonce() {
             let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
@@ -19384,7 +19384,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_signed_fee_and_rebuild_changes() {
             for tool in Tool::ALL {
@@ -19527,7 +19527,7 @@ pub(crate) mod tests {
         /// then admits a new trustline preparation.
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_changed_ledger_state() {
             use stellar_xdr::*;
@@ -19603,7 +19603,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_a_disagreeing_witness() {
             for tool in [Tool::Pay, Tool::Claim, Tool::Trustline] {
@@ -19630,7 +19630,7 @@ pub(crate) mod tests {
         /// carries a memo and pays exactly the floor.
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_pay_requires_a_bound_oracle_witness() {
             let floor = stellar_agent_core::profile::schema::MINIMUM_FLOOR;
@@ -19660,7 +19660,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_without_audit_readiness() {
             // The canonical lookup runs under the operation recorder, whose
@@ -19693,7 +19693,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_changed_protocol_nonces() {
             for tool in Tool::ALL {
@@ -19776,7 +19776,7 @@ pub(crate) mod tests {
         /// nonce reads it on both sides of the consumption.
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_read_the_enrollment_twice_only_with_a_nonce() {
             for tool in Tool::ALL {
@@ -19834,7 +19834,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_a_changed_enrollment() {
             use stellar_agent_core::profile::signer_identity::SignerIdentityRecord;
@@ -19888,7 +19888,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_classic_recorder_preparation_refuses_before_mint() {
             for tool in Tool::ALL {
@@ -19931,7 +19931,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_classic_resolver_refusals_keep_their_codes() {
             for tool in Tool::ALL {
@@ -19971,7 +19971,7 @@ pub(crate) mod tests {
         /// the source balance dropped, before anything is authorized.
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_classic_resolver_reevaluates_the_policy_atomically() {
             use stellar_xdr::*;
@@ -20025,7 +20025,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_lazy_signer_failure_keeps_the_claimed_spend() {
             for tool in Tool::ALL {
@@ -20060,7 +20060,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_classic_pre_send_failure_keeps_the_primary_error_and_the_claim() {
             for tool in Tool::ALL {
@@ -20084,7 +20084,7 @@ pub(crate) mod tests {
         /// claim.
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_submit_expiry_refuses_before_pre_send() {
             for tool in Tool::ALL {
@@ -20137,7 +20137,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_submit_passphrase_change_refuses_before_pre_send() {
             for tool in Tool::ALL {
@@ -20156,7 +20156,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_classic_refused_send_keeps_the_converted_rows() {
             for tool in Tool::ALL {
@@ -20207,7 +20207,7 @@ pub(crate) mod tests {
         /// pending: a reported failure does not release possible spending.
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_classic_failure_the_oracle_confirms_keeps_the_converted_rows() {
             for tool in Tool::ALL {
@@ -20242,7 +20242,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_classic_consumption_without_send_keeps_the_primary_error_and_spends_the_approval_nonce()
          {
@@ -20333,7 +20333,7 @@ pub(crate) mod tests {
         /// keeps its holds.
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_classic_cleanup_failure_keeps_the_primary_error() {
             for tool in Tool::ALL {
@@ -20393,7 +20393,7 @@ pub(crate) mod tests {
         #[cfg(unix)]
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_classic_receipt_held_approval_refuses_a_replay() {
             for tool in Tool::ALL {
@@ -22582,7 +22582,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_gate_preserves_overlong_approval_for_resolver_refusal() {
             use stellar_agent_network::checked::resolve::{TxSignRequest, resolve_tx_sign};
@@ -23356,7 +23356,7 @@ pub(super) mod restricted_nonce_tests {
     /// records the nonce once.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn restricted_nonce_expiry_does_not_consume_replay_state() {
         nonce_wait_case(false).await;
@@ -23364,7 +23364,7 @@ pub(super) mod restricted_nonce_tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn restricted_nonce_expiry_during_hmac_does_not_consume_replay_state() {
         nonce_wait_case(true).await;
@@ -23372,7 +23372,7 @@ pub(super) mod restricted_nonce_tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn canonical_candidate_wait_preserves_grant_and_nonce_order() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -23447,7 +23447,7 @@ pub(super) mod restricted_nonce_tests {
     /// The canonical nonce clock keeps the wallet envelope and records nothing.
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn canonical_nonce_clock_error_keeps_wallet_envelope() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -23508,7 +23508,7 @@ pub(super) mod restricted_nonce_tests {
     /// records the nonce once.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn unrestricted_candidate_is_timed_after_the_replay_lock() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -23559,7 +23559,7 @@ pub(super) mod restricted_nonce_tests {
     /// timely candidate records the nonce once.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn restricted_candidate_is_timed_after_the_replay_lock() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -23710,7 +23710,7 @@ pub(super) mod restricted_nonce_tests {
     /// nothing; the same nonce then records once on a readable clock.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn restriction_clock_failure_is_business_before_replay() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -24067,7 +24067,7 @@ pub(super) mod restricted_nonce_tests {
     /// `network.mainnet_write_forbidden` before any RPC, signing, or state effect.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn feature_off_mainnet_readiness_deadline_refusal_matrix() {
         if stellar_agent_core::build_info::MAINNET_WRITE {
@@ -24107,7 +24107,7 @@ pub(super) mod restricted_nonce_tests {
     /// any RPC, signing, receipt, window, or audit effect.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn feature_off_mainnet_receipt_safety_refusal_matrix() {
         if stellar_agent_core::build_info::MAINNET_WRITE {
@@ -24177,7 +24177,7 @@ pub(super) mod restricted_nonce_tests {
     /// Direct calls in both commit forms need verified enablement before RPC.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn protected_testnet_requires_write_evidence() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -24214,7 +24214,7 @@ pub(super) mod restricted_nonce_tests {
     /// and succeeding when a health probe is slower than a 1s submit timeout.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn public_entries_share_readiness_and_deadline_contract() {
         use base64::Engine as _;
@@ -24869,7 +24869,7 @@ pub(super) mod restricted_nonce_tests {
     /// while a faster control succeeds on both tools.
     #[tokio::test(start_paused = true)]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn x402_early_deadline_accumulates_across_w_and_entry() {
         use base64::Engine as _;

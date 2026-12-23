@@ -209,7 +209,7 @@ impl SubmissionRecorder for Recorder<'_> {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn submission_anchor_survives_consumption_and_reopen() {
     let c = case("submit-anchor", CheckedConsumer::CliPay).await;
@@ -255,7 +255,7 @@ async fn submission_anchor_survives_consumption_and_reopen() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn optional_and_zero_ledger_witnesses_do_not_invent_an_anchor() {
     for (optional, zero) in [(true, false), (false, true)] {
@@ -296,7 +296,7 @@ async fn optional_and_zero_ledger_witnesses_do_not_invent_an_anchor() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn mismatching_produced_witness_is_refused_before_submission() {
     use stellar_xdr::WriteXdr as _;
@@ -333,7 +333,7 @@ async fn mismatching_produced_witness_is_refused_before_submission() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn restriction_is_held_until_outcome_callback_finishes() {
     for (tamper, cancel, send, poll) in lease_scenarios() {
@@ -345,7 +345,7 @@ async fn restriction_is_held_until_outcome_callback_finishes() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn restriction_is_held_during_send_and_poll_pauses() {
     let c = ClassicCase::restricted(&unique_name("submit-rpc-lease"), |f| Ok(checked(f)))
@@ -469,7 +469,7 @@ fn lease_scenarios() -> [(Option<u8>, bool, &'static str, &'static str); 10] {
 
 #[cfg(feature = "mainnet-write")]
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn mainnet_restriction_is_held_until_outcome_callback_finishes() {
     for (tamper, cancel, send, poll) in lease_scenarios() {
@@ -558,7 +558,7 @@ async fn lease_case<C: CheckedChain>(
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn restriction_survives_presend_pause_expiry_and_cancellation() {
     use std::sync::atomic::Ordering;
@@ -625,7 +625,7 @@ async fn restriction_survives_presend_pause_expiry_and_cancellation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn restricted_retry_expiry_keeps_bytes_and_durable_obligations() {
     use std::sync::{Arc, atomic::Ordering};
@@ -743,7 +743,7 @@ async fn reads_send_and_poll_keep_distinct_absolute_deadlines() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn shared_workflow_reads_and_recording_leave_the_full_send_timeout() {
     use stellar_agent_test_support::timing::{ClockHold, drive_call, wait_until};
@@ -803,7 +803,7 @@ async fn shared_workflow_reads_and_recording_leave_the_full_send_timeout() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn shared_workflow_two_reads_exhaust_one_budget() {
     use stellar_agent_test_support::timing::{ClockHold, drive_call, wait_until};
@@ -858,7 +858,7 @@ async fn shared_workflow_two_reads_exhaust_one_budget() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn shared_workflow_send_by_clips_reads_at_equality() {
     use stellar_agent_test_support::timing::{ClockHold, drive_call, wait_until};
@@ -921,7 +921,7 @@ async fn shared_workflow_send_by_clips_reads_at_equality() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn authorized_first_send_refuses_at_exact_margin() {
     use stellar_agent_test_support::timing::{ClockHold, drive_call};
@@ -957,7 +957,7 @@ async fn authorized_first_send_refuses_at_exact_margin() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn authorized_zero_timeout_keeps_the_existing_first_attempt() {
     let c = case("submit-zero-timeout", CheckedConsumer::CliPay).await;
@@ -1005,7 +1005,7 @@ async fn authorized_zero_timeout_keeps_the_existing_first_attempt() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn shared_workflow_rejects_late_answers_and_deadline_sleeps() {
     use stellar_agent_test_support::timing::{ClockHold, drive_call, wait_until};
@@ -1139,7 +1139,7 @@ fn workflow_error_adapters_preserve_every_error_channel() {
 
 #[cfg(feature = "mainnet-write")]
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn mainnet_compatibility_entry_and_erased_capability_keep_the_same_owner() {
     let c = ClassicCase::new(
@@ -1179,7 +1179,7 @@ async fn mainnet_compatibility_entry_and_erased_capability_keep_the_same_owner()
 
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn authorized_mark_and_window_failures_prevent_send_with_durable_disposition() {
     for mark in [false, true] {
@@ -1225,7 +1225,7 @@ async fn authorized_mark_and_window_failures_prevent_send_with_durable_dispositi
 
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn restricted_recorder_refusals_release_the_lease_without_consumption() {
     use std::sync::atomic::Ordering;
@@ -1360,7 +1360,7 @@ async fn ordinary_entry_uses_shared_workflow() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn checked_muxed_payments_preserve_destination_provenance() {
     for credit in [false, true] {
@@ -1404,7 +1404,7 @@ async fn checked_muxed_payments_preserve_destination_provenance() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn clock_refusal_precedes_decode_and_consumption() {
     let c = case("submit-clock", CheckedConsumer::CliPay).await;
@@ -1492,7 +1492,7 @@ impl SubmissionRecorder for RouteRecorder {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn ordinary_and_exposed_entries_select_exactly_one_callback() {
     for mode in ["absent", "ordinary", "exposed"] {
@@ -1574,7 +1574,7 @@ async fn missing_exposure_recorder_precedes_mainnet_decode_and_clock() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn bound_recorder_forwards_genuine_checked_consumption() {
     let c = case("submit-bound-authorized", CheckedConsumer::CliPay).await;
@@ -1674,7 +1674,7 @@ where
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn checked_submit_uses_actual_chain_for_every_binding() {
     let c = case("submit-binding", CheckedConsumer::CliPay).await;
@@ -1753,7 +1753,7 @@ async fn checked_submit_uses_actual_chain_for_every_binding() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn local_refusals_precede_decode_record_and_rpc() {
     local_refusal_cases(None).await;
@@ -1859,7 +1859,7 @@ async fn local_refusal_cases(only: Option<&str>) {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn network_facts_refuse_before_consumption() {
     use stellar_agent_test_support::{EchoIdResponder, signed_envelope::get_network_result};
@@ -2028,7 +2028,7 @@ async fn network_facts_refuse_before_consumption() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn authorized_envelope_refusals_precede_reads_and_consumption() {
     for fault in [
@@ -2147,7 +2147,7 @@ async fn authorized_envelope_refusals_precede_reads_and_consumption() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn consume_and_record_complete_before_any_send() {
     proof_mismatch_cases(None).await;
@@ -2206,7 +2206,7 @@ async fn proof_mismatch_cases(only: Option<u8>) {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn unsupported_authorized_recorder_refuses_without_effects() {
     struct Unsupported;
@@ -2247,7 +2247,7 @@ async fn unsupported_authorized_recorder_refuses_without_effects() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn authorized_recorder_completion_precedes_the_first_send() {
     let c = case("submit-barrier", CheckedConsumer::CliPay).await;
@@ -2280,7 +2280,7 @@ async fn authorized_recorder_completion_precedes_the_first_send() {
 
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn authorized_append_failure_retains_the_grant_and_sends_nothing() {
     struct Reset;
@@ -2324,7 +2324,7 @@ async fn authorized_append_failure_retains_the_grant_and_sends_nothing() {
 
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn authorized_retries_preserve_bytes_and_consume_once() {
     struct Reset;
@@ -2378,7 +2378,7 @@ async fn authorized_retries_preserve_bytes_and_consume_once() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn protected_negative_answers_never_use_primary_or_foreign_chain_proof() {
     // `None` is no oracle, `wrong-host` a loopback oracle outside the signed
@@ -2447,7 +2447,7 @@ async fn protected_negative_answers_never_use_primary_or_foreign_chain_proof() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn all_submit_entries_use_one_workflow() {
     WORKFLOW_ENTRIES
@@ -2895,7 +2895,7 @@ async fn confirmed_case(
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn protected_oracle_policy_follows_grant_chain() {
     for consumer in CONSUMERS {
@@ -2934,7 +2934,7 @@ async fn protected_oracle_policy_follows_grant_chain() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn all_authorized_adapters_share_oracle_outcome_owner() {
     use crate::endpoint_identity::SUBMIT_ORACLE_READS;
@@ -2973,7 +2973,7 @@ async fn all_authorized_adapters_share_oracle_outcome_owner() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn oracle_identity_uses_actual_chain_and_strict_protocol() {
     let supported = *crate::SUPPORTED_PROTOCOL_VERSIONS.start();
@@ -3010,7 +3010,7 @@ async fn oracle_identity_uses_actual_chain_and_strict_protocol() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn substituted_oracle_host_never_certifies_failure() {
     for url in [
@@ -3066,7 +3066,7 @@ async fn substituted_oracle_host_never_certifies_failure() {
 
 /// The clock stands still, so the send deadline never ends a loopback read.
 #[tokio::test(start_paused = true)]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn oracle_negative_classification_uses_only_usable_oracle_evidence() {
     use stellar_agent_test_support::timing::{ClockHold, drive_call};
@@ -3189,7 +3189,7 @@ async fn oracle_record_case(answer_for: impl FnOnce(&str, &str) -> OracleTx) -> 
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn oracle_failure_without_a_hash_stays_unknown() {
     oracle_record_case(|_, _| failed_naming(None))
@@ -3198,7 +3198,7 @@ async fn oracle_failure_without_a_hash_stays_unknown() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn oracle_failure_with_a_malformed_hash_stays_unknown() {
     for spelled in ["zz".repeat(32), "ab".to_owned()] {
@@ -3209,7 +3209,7 @@ async fn oracle_failure_with_a_malformed_hash_stays_unknown() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn oracle_failure_for_another_transaction_stays_unknown() {
     // The same envelope hashed for Mainnet, then an unrelated transaction.
@@ -3222,7 +3222,7 @@ async fn oracle_failure_for_another_transaction_stays_unknown() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn oracle_failure_hash_compares_parsed_bytes() {
     let upper = |local: &str| local.to_ascii_uppercase();
@@ -3251,7 +3251,7 @@ async fn oracle_failure_hash_compares_parsed_bytes() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn oracle_failure_without_a_result_stays_unknown() {
     oracle_record_case(|_, _| OracleTx::Echo("FAILED", None))
@@ -3260,7 +3260,7 @@ async fn oracle_failure_without_a_result_stays_unknown() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn oracle_failure_with_an_undecodable_result_stays_unknown() {
     oracle_record_case(|_, _| OracleTx::Echo("FAILED", Some("AAAA".to_owned())))
@@ -3269,7 +3269,7 @@ async fn oracle_failure_with_an_undecodable_result_stays_unknown() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn oracle_failure_with_a_success_result_stays_unknown() {
     let success = result_b64(TransactionResultResult::TxSuccess(
@@ -3281,7 +3281,7 @@ async fn oracle_failure_with_a_success_result_stays_unknown() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn oracle_failure_with_an_inner_success_result_stays_unknown() {
     use stellar_xdr::{
@@ -3303,7 +3303,7 @@ async fn oracle_failure_with_an_inner_success_result_stays_unknown() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn protected_send_refusal_and_confirmed_failure_keep_exposure() {
     for (send, poll, reason) in [
@@ -3345,7 +3345,7 @@ async fn protected_send_refusal_and_confirmed_failure_keep_exposure() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn oracle_deadline_and_outcome_keep_original_lease() {
     use std::sync::atomic::Ordering;
@@ -3541,7 +3541,7 @@ async fn oracle_deadline_and_outcome_keep_original_lease() {
 /// The oracle then holds its identity or its lookup, so only the deadline ends
 /// the wait, and the outcome reaches the recorder at that instant.
 #[tokio::test(start_paused = true)]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn the_send_deadline_ends_a_late_oracle_identity_and_lookup() {
     use stellar_agent_test_support::timing::{ClockHold, drive_call, wait_until, wake_at};
@@ -3589,7 +3589,7 @@ async fn the_send_deadline_ends_a_late_oracle_identity_and_lookup() {
 
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn acceptance_hook_runs_the_production_oracle_verifier() {
     let deadline = || tokio::time::Instant::now() + Duration::from_secs(5);
@@ -3629,7 +3629,7 @@ async fn acceptance_hook_runs_the_production_oracle_verifier() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn oracle_submission_checks_do_not_change_read_capabilities() {
     use stellar_agent_core::profile::schema::{PrimaryProviderRecord, ProviderRecord};

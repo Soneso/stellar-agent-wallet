@@ -4245,7 +4245,7 @@ decision = "allow"
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn shared_classic_floor_delegate_preserves_observed_source() {
         use super::classic_floor_cases::{Fixture, SOURCE};
@@ -4272,7 +4272,7 @@ decision = "allow"
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn shared_classic_floor_delegate_refusal_codes() {
         use super::classic_floor_cases::{Fixture, SOURCE};

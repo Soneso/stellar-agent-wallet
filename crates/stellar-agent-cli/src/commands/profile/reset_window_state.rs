@@ -1348,7 +1348,7 @@ mod tests {
     /// Refusals preserve file bytes and generation and append no reset row.
     /// A successful reset renders its data, records a row, and advances generation.
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn reset_command_preserves_integrity_and_obligation_codes() {
         use base64::Engine as _;

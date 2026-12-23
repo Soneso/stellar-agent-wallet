@@ -1594,7 +1594,7 @@ mod tests {
     /// value verbs refuse a mainnet profile with `network.mainnet_write_forbidden`
     /// before any RPC request, signing, or state mutation.
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn feature_off_mainnet_readiness_deadline_refusal_matrix() {
         if stellar_agent_core::build_info::MAINNET_WRITE {
@@ -1663,7 +1663,7 @@ mod tests {
     /// `network.mainnet_write_forbidden` before any RPC request, signer
     /// resolution, receipt write, window mutation, or audit row.
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn feature_off_mainnet_receipt_safety_refusal_matrix() {
         if stellar_agent_core::build_info::MAINNET_WRITE {
@@ -1814,7 +1814,7 @@ mod tests {
     /// authority and a passkey approval, whose consent is published before the
     /// mint, each sign and send one testnet transaction.
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn protected_testnet_signs_and_submits_through_the_checked_body() {
         use crate::commands::{accounts::create, pay};
@@ -2081,7 +2081,7 @@ mod tests {
 
     /// Protected writes check the stored oracle before RPC or signer access.
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn protected_testnet_requires_write_evidence() {
         use clap::Parser as _;
@@ -2171,7 +2171,7 @@ mod tests {
     /// endpoints before account reads/signing/sending, and completing a probe slower
     /// than a 1s submit timeout when ready.
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn public_entries_share_readiness_and_deadline_contract() {
         use std::sync::Arc;

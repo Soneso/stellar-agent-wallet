@@ -107,7 +107,7 @@ pub(crate) fn audit(f: &ProtectedConsentFixture) -> AuditReadiness {
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn resolver_final_agreement_refuses_mixed_enablement_and_future_audit() {
     let f = fixture("final-audit");
@@ -662,7 +662,7 @@ record_cases! {
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn resolver_authority_binds_current_scope_receipt_and_operation() {
     use crate::policy_state::ApprovalStatus;
@@ -938,7 +938,7 @@ fn resolver_authority_binds_current_scope_receipt_and_operation() {
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn resolver_intent_approval_keeps_execution_expiry() {
     use stellar_agent_core::approval::witness::verify_intent_approval;
@@ -1231,7 +1231,7 @@ fn final_case(case: &str) {
 macro_rules! final_cases {
     ($($name:ident => $case:literal),+ $(,)?) => {$(
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn $name() { final_case($case); }
     )+};
@@ -1431,7 +1431,7 @@ async fn run_classic_shared_checks(
 /// mint on protected Testnet, including every classic consumer.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn classic_resolution_mints_for_checked_chain() {
     classic_checked_chains(false).await;
@@ -1439,7 +1439,7 @@ async fn classic_resolution_mints_for_checked_chain() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn classic_credit_and_muxed_resolution_mints_for_checked_chain() {
     let testnet = classic_checked_cases(ClassicCaseMatrix::Assets, Caip2::Testnet, |f| {
@@ -1471,7 +1471,7 @@ async fn classic_credit_and_muxed_resolution_mints_for_checked_chain() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn canonical_begin_mints_one_attempt_atomically_on_both_chains() {
     classic_checked_chains(true).await;
@@ -1482,7 +1482,7 @@ async fn canonical_begin_mints_one_attempt_atomically_on_both_chains() {
 /// and on Mainnet with `mainnet-write`.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn classic_mint_header_anchor_and_lineage_bind_rebuilt_bytes() {
     assert!(header_anchor_cases(Caip2::Testnet, |f| Ok(checked(f))).await);
@@ -1902,7 +1902,7 @@ async fn header_anchor_cases<C: CheckedChain + Send + Sync>(
 /// The complete-evidence control resolves and begins.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn canonical_claim_rebuild_matches_witnessed_balance() {
     assert!(claim_witness_cases(Caip2::Testnet, |f| Ok(checked(f))).await);
@@ -3571,7 +3571,7 @@ async fn consumer_final_case(consumer: CheckedConsumer, future: bool) {
 macro_rules! consumer_final_cases {
     ($($name:ident => ($consumer:expr, $future:literal)),+ $(,)?) => {$(
         #[tokio::test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn $name() {
             consumer_final_case($consumer, $future).await;

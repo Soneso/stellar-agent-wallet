@@ -33,7 +33,7 @@ fn hex(n: u8) -> Option<String> {
 /// bucket hold, and a tombstone's empty attempts. No amount is serialized
 /// and nothing is written.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn operation_projection_state_matrix() {
     let (_guard, _home) = homed();
@@ -190,7 +190,7 @@ fn operation_projection_state_matrix() {
 /// An operation parked by a durable approval names the approval by its
 /// public nonce, and the view at a later clock reports it expired.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn operation_projection_awaiting_approval() {
     let mut fx = super::super::super::approvals::tests::Fx::new(300_000);
@@ -225,7 +225,7 @@ fn operation_projection_awaiting_approval() {
 /// unknown, a hash alone finds its operation or none, and an operation
 /// without an exposed hash or a tombstone targets no hash.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn status_selection_matrix() {
     let (_guard, _home) = homed();
@@ -351,7 +351,7 @@ fn status_selection_matrix() {
 /// return `None` provenance for unowned hashes, leave files unchanged, and
 /// support ephemeral status reads.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn status_selects_retained_provenance() {
     use stellar_agent_core::profile::ProtectionSetting;

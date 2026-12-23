@@ -3812,7 +3812,7 @@ mod tests {
     /// close time and zeroes the other amount. Both write a settled row at
     /// the inclusion ledger and keep the stored observation's clock out.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_success_keeps_debit_and_failure_keeps_only_fee_and_counts() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3898,7 +3898,7 @@ mod tests {
     /// native amount counted and name the evidenced release code on the
     /// audit row.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_non_inclusion_releases_all_holds_and_native_amounts() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4236,7 +4236,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn zero_inclusion_ledger_keeps_recovery_pending() {
         use super::super::ledger::{DomainBinding, NativeReservation};
@@ -4673,7 +4673,7 @@ mod tests {
     /// Recorded history loss disables complete history across restart and
     /// eviction, and account non-inclusion still decides.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_history_loss_disables_only_complete_history() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4814,7 +4814,7 @@ mod tests {
     /// answers leave it. The committed state survives restart, and an
     /// evaluation that is never committed changes nothing.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_counter_and_pass_state_follow_evidence_classification() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4923,7 +4923,7 @@ mod tests {
     /// across restart for an attempt whose sequence release is already
     /// recorded, and complete-history non-inclusion stays undecided.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_transaction_pruning_sets_sticky_history_loss() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4984,7 +4984,7 @@ mod tests {
     /// A pruned transaction answer read from one endpoint persists the
     /// sticky history loss when the other endpoint's read fails.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_partial_pruned_answer_sets_sticky_history_loss() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5174,7 +5174,7 @@ mod tests {
 
     /// A success after accounting expiry commits and resurrects no charge.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_success_after_accounting_expiry_commits() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5190,7 +5190,7 @@ mod tests {
 
     /// A failure after accounting expiry commits and charges no fee again.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_failure_after_accounting_expiry_commits() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5210,7 +5210,7 @@ mod tests {
     /// An account non-inclusion after accounting expiry commits and
     /// releases no expired row twice.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_account_non_inclusion_after_accounting_expiry_commits() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5227,7 +5227,7 @@ mod tests {
     /// A complete-history non-inclusion after accounting expiry commits and
     /// releases no expired row twice.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_history_non_inclusion_after_accounting_expiry_commits() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5254,7 +5254,7 @@ mod tests {
     /// outcome stays unknown, the attempt stays selected for recovery, and
     /// its native reservation keeps counting without a release row.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_bucket_horizon_keeps_classic_outcome_and_native_obligation_open() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5543,7 +5543,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_partial_sequence_failure_reports_verified_progress() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5644,7 +5644,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_sequence_failure_keeps_unavailable_state_unknown() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5688,7 +5688,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_sequence_failure_reads_the_commit_point() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5753,7 +5753,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_entry_reports_progress_after_counter_commit() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5822,7 +5822,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_dispatch_store_context_precedes_repair_refusal() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5876,7 +5876,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_progress_counts_only_matched_stored_releases() {
         let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5917,7 +5917,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_stale_snapshot_cannot_replace_a_newer_commit() {
         let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5986,7 +5986,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_interrupted_batch_keeps_the_latest_observation() {
         let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6051,7 +6051,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_sequence_release_audited_without_new_rows() {
         let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6122,7 +6122,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_state_only_update_appends_nothing() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6163,7 +6163,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_release_append_failure_commits_nothing() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6182,7 +6182,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_outcome_classes_and_pass_time_survive_restart() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6323,7 +6323,7 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_submission_readiness_persists_last_observation() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6378,7 +6378,7 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_sequence_reuse_keeps_replay_approval_and_hold_guards() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6498,7 +6498,7 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_claim_takes_window_then_receipt_and_one_claim_wins() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6583,7 +6583,7 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_pass_persists_last_observation() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6642,7 +6642,7 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_legacy_stage_runs_unchanged_before_recovery() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6757,7 +6757,7 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_idle_stage_sends_no_request() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6816,7 +6816,7 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_refused_stage_keeps_the_legacy_report() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6939,7 +6939,7 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_empty_pass_acquires_one_writer() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6994,7 +6994,7 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_targeted_status_evaluates_only_the_requested_attempt() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7078,7 +7078,7 @@ mod tests {
     /// reads or a release sweep. Its recovery state stays unchanged.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn unsettled_status_runs_no_recovery_stage() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7185,7 +7185,7 @@ mod tests {
     /// result stays durable.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_status_shares_one_writer_and_keeps_committed_recovery() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7298,7 +7298,7 @@ mod tests {
     /// to the caller's batch.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn flow_batches_keep_dispatch_decisions() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7348,7 +7348,7 @@ mod tests {
     /// verified progress, and the status lookup still answers.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_status_logs_a_driver_refusal_and_answers() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7428,7 +7428,7 @@ mod tests {
     /// again, recovery sends nothing, and the status lookup still answers.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_status_caches_a_writer_refusal() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7502,7 +7502,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_status_labels_missing_sequence_evidence() {
         let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7657,7 +7657,7 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_interrupted_attempt_keeps_its_state() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7780,7 +7780,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn run_records_preserve_driver_requests_and_evidence_bytes() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7939,7 +7939,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_pair_construction_sends_nothing_and_verifies_each_identity_once() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8129,7 +8129,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn singleton_history_cannot_grant_complete_history_proof() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8216,7 +8216,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_unadmissible_health_reports_lagging() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8316,7 +8316,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_unmatched_stored_release_keeps_debit_when_target_unreadable() {
         let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8400,7 +8400,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_unmatched_stored_release_reads_target_once_then_decides() {
         let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8508,7 +8508,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_not_found_without_latest_records_missing_field() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8606,7 +8606,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_account_read_below_its_health_tip_refuses() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8645,7 +8645,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_missing_and_undecodable_accounts_keep_their_reasons() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8790,7 +8790,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_reads_one_measured_ledger() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8974,7 +8974,7 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_released_attempts_free_their_slots() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9100,7 +9100,7 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_endpoint_identity_refusal_refuses_the_pass() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9145,7 +9145,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_oracle_behind_the_primary_keeps_its_bound() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9219,7 +9219,7 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_release_admits_a_second_envelope_through_the_recorder() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9322,7 +9322,7 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_status_keeps_its_answer_when_recovery_refuses() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9458,7 +9458,7 @@ mod tests {
     /// receipt store, the receipt of the first call's attempt.
     #[cfg(all(feature = "mainnet-write", feature = "test-helpers"))]
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn retry_fixture_refuses_a_claim_that_records_no_receipt() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9725,7 +9725,7 @@ mod tests {
     /// the pair without an outcome or spending refund. Detached receipt repair
     /// survives reopen and is idempotent.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     #[allow(
         clippy::too_many_lines,
@@ -10334,7 +10334,7 @@ mod tests {
     /// leaves the outcome unknown. A `LegacySigned` release does not match an
     /// unsigned-bearing record.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     #[allow(
         clippy::too_many_lines,
@@ -10694,7 +10694,7 @@ mod tests {
     /// Under that policy, operator clear alone leaves
     /// ownership intact across reopen.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_pair_gate_checks_every_claimant_and_release() {
         use stellar_agent_core::policy::v1::criteria::state_store::{
@@ -11031,7 +11031,7 @@ mod tests {
     /// to `SentOutcomeUnknown` on crash recovery without releasing pair
     /// ownership or budget holds, and settles once paired finality is proved.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn exposed_sending_crash_recovers_to_unknown_and_settles() {
         use stellar_agent_core::policy::v1::criteria::state_store::{
@@ -11418,7 +11418,7 @@ mod tests {
     /// authenticated identities. The release retains both `Unsigned` and
     /// `LegacySigned` tags, and the pair admits a successor.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn legacy_consumed_orphan_recovery_upgrades_row_and_unblocks_successor() {
         use stellar_agent_core::policy::v1::criteria::state_store::{
@@ -11601,7 +11601,7 @@ mod tests {
     /// bound from consumption and `WireRecord` so timed sequence-only recovery
     /// releases both tags and unblocks B, while conflicting bounds fail closed.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn legacy_consumed_orphan_timed_sequence_only_recovery_keeps_bound() {
         use stellar_agent_core::policy::v1::criteria::state_store::{
@@ -11839,7 +11839,7 @@ mod tests {
     /// emits a `LegacySigned` release tag so its legacy receipt on disk releases
     /// and unblocks a successor on the same `(source, sequence)`.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn legacy_stateless_consumed_orphan_releases_legacy_signed_receipt() {
         use stellar_agent_core::profile::receipt::{
@@ -11992,7 +11992,7 @@ mod tests {
     /// Conflicting authorization/consumption/row bounds must never fall through
     /// to row-only detached recovery, record a pair release, or release holds.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn conflicting_authorization_bounds_yield_no_row_only_release() {
         use stellar_agent_core::policy::v1::criteria::state_store::{

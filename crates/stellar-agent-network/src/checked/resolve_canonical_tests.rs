@@ -24,7 +24,7 @@ struct CanonicalFx {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn canonical_resolver_refuses_stored_chain_mismatch_without_sockets() {
     use stellar_xdr::{ReadXdr, TransactionEnvelope};
@@ -104,7 +104,7 @@ async fn canonical_resolver_refuses_stored_chain_mismatch_without_sockets() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn final_canonical_match_refuses_changed_payment_without_sockets() {
     use stellar_xdr::{OperationBody, ReadXdr, TransactionEnvelope, WriteXdr};
@@ -194,7 +194,7 @@ fn clipped_canonical_deadline_has_a_strict_millisecond_margin_without_sockets() 
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn canonical_toolset_deadline_past_grant_refuses_before_mint() {
     use stellar_agent_core::protected::toolset_grant::{ToolsetGrantEvidence, ToolsetGrantFacts};
@@ -280,7 +280,7 @@ fn claim_policy(raw: &str) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn canonical_signed_fee_cap_refuses_before_intent_comparison() {
     let fx = CanonicalFx::new(false, 900_000, str::to_owned);
@@ -772,7 +772,7 @@ impl CanonicalFx {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn canonical_begin_rejects_envelope_not_bound_to_pending() {
     let fx = CanonicalFx::new(false, 900_000, str::to_owned);
@@ -807,7 +807,7 @@ async fn canonical_begin_rejects_envelope_not_bound_to_pending() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn canonical_resolver_binds_intent_and_envelope() {
     let fx = CanonicalFx::new(false, 900_000, str::to_owned);
@@ -851,7 +851,7 @@ async fn canonical_resolver_binds_intent_and_envelope() {
 /// the refused deadline in milliseconds equals the end, and the one that
 /// signs is the second before it.
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_canonical_deadline_lies_strictly_before_the_authority_end() {
     let wall = stellar_agent_core::timefmt::now_unix_ms().unwrap();
@@ -895,7 +895,7 @@ async fn a_canonical_deadline_lies_strictly_before_the_authority_end() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn canonical_resolver_rereads_the_claim() {
     for changed in [
@@ -1042,7 +1042,7 @@ async fn claim_reread(changed: &'static str) -> Option<P> {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn canonical_claim_witness_order_preserves_oracle_and_subject_refusals() {
     for case in [
@@ -1148,7 +1148,7 @@ async fn canonical_claim_witness_order_preserves_oracle_and_subject_refusals() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn intent_clock_reaches_real_signing() {
     for ttl in [300_000, 900_000] {
@@ -1261,7 +1261,7 @@ async fn intent_clock_reaches_real_signing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn rebuilt_policy_governs() {
     for (allowed, required, approval) in [
@@ -1374,7 +1374,7 @@ async fn rebuilt_policy_governs() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn consented_unminted_intent_survives_waiting_end() {
     use crate::policy_state::{OperationState, PersistedWindowStore};
@@ -1543,7 +1543,7 @@ async fn consented_unminted_intent_survives_waiting_end() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn canonical_header_binds_attempt_and_intent() {
     use super::super::super::types::AuthorizationId;
@@ -1665,7 +1665,7 @@ async fn canonical_header_binds_attempt_and_intent() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn legacy_binding_is_never_promoted() {
     // An unrecorded approval refuses `ApprovalNotFound`. A recorded approval
@@ -1761,7 +1761,7 @@ async fn legacy_binding_is_never_promoted() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn bad_canonical_slots_refuse_only_use() {
     use crate::policy_state::OperationState;
@@ -1822,7 +1822,7 @@ async fn bad_canonical_slots_refuse_only_use() {
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn consented_waiters_keep_capacity_until_execution_end() {
     let fx = CanonicalFx::new(false, 900_000, str::to_owned);
@@ -1869,7 +1869,7 @@ fn consented_waiters_keep_capacity_until_execution_end() {
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn revoked_consent_wins_over_stale_process_handle() {
     use crate::policy_state::operations::tests::{
@@ -1993,7 +1993,7 @@ async fn canonical_divergence_renders_at_the_resolver_exit() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn canonical_resolver_checks_final_agreement_before_begin() {
     for future in [false, true] {
@@ -2028,7 +2028,7 @@ async fn canonical_resolver_checks_final_agreement_before_begin() {
 
 /// The original grant also caps a canonical envelope while broader authority remains live.
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn canonical_deadline_preserves_original_restriction_end() {
     let fx = CanonicalFx::new(false, 900_000, |raw| {

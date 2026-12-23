@@ -5029,7 +5029,7 @@ async fn source_selection_survives_admission_crash() {
 /// signer sets are read again: a newly listed stranger's 100 counts.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn selected_usage_keeps_existing_expiry() {
     let rules = || pay_rule(vec![per_day(10 * i128::from(XLM))]);

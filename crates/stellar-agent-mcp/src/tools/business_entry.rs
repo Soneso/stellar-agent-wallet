@@ -1726,7 +1726,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn classic_writer_uses_one_captured_time() {
         use std::sync::{
@@ -2058,7 +2058,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     #[allow(clippy::panic, reason = "test assertions")]
     fn published_admission_refusal_does_not_reconcile_unpersisted_nonce() {
@@ -2481,7 +2481,7 @@ mod tests {
         ($name:ident, $kind:ident) => {
             #[test]
             #[serial_test::serial(keyring)]
-            #[serial_test::serial(mainnet_clock)]
+            #[serial_test::serial(clock)]
             #[serial_test::serial]
             fn $name() {
                 retained_winner_adapter(ApprovedKind::$kind, false);
@@ -2494,7 +2494,7 @@ mod tests {
     winner_adapter!(x402_winner_validates_fresh_and_existing, X402Payment);
     #[test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn competing_winner_validates_before_return() {
         retained_winner_adapter(ApprovedKind::Payment, true);

@@ -1479,7 +1479,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn mainnet_time_bounds_builder_sets_the_window_on_mainnet_only() {
         use stellar_agent_core::profile::caip2::{MAINNET_PASSPHRASE, TESTNET_PASSPHRASE};
@@ -1514,7 +1514,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn protected_classic_default_bounds_matrix() {
         use stellar_agent_core::profile::{ProtectionRequirements, ProtectionSetting, caip2::*};
@@ -1576,7 +1576,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn protected_default_clock_failure_is_atomic() {
         use stellar_agent_core::profile::{ProtectionRequirements, ProtectionSetting, caip2::*};
@@ -1625,7 +1625,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn protected_bounds_keep_actual_network_and_transaction_terms() {
         use sha2::{Digest as _, Sha256};

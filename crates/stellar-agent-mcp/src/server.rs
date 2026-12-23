@@ -3146,7 +3146,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn selected_enabled_profiles_preserve_read_only_startup() {
         selected_profiles_startup(false, None).await;

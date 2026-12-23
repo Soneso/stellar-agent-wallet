@@ -195,7 +195,7 @@ fn start(profile: &Profile) -> WalletServer {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn public_mainnet_payment_uses_shared_submission_and_preserves_receipt_identity() {
     use serde_json::{Value, json};

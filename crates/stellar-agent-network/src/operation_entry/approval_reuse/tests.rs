@@ -199,7 +199,7 @@ impl WinnerFixture {
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn missing_payload_expired_record_refuses_after_restart() {
     for (kind, canonical) in [
@@ -727,7 +727,7 @@ fn reconcile_persistence_failure(case: &str) {
 macro_rules! reconciliation {
     ($name:ident, $case:literal) => {
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn $name() {
             reconcile_case($case);
@@ -1118,7 +1118,7 @@ fn winner_caller_start() {
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn winner_uses_caller_clock_for_all_interval_checks() {
     let fx = WinnerFixture::new(ApprovedKind::Payment, false);
@@ -1147,7 +1147,7 @@ fn winner_uses_caller_clock_for_all_interval_checks() {
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn caller_interval_persists_binding_expiry_after_authenticated_consent() {
     use crate::policy_state::ApprovalRecorder;
@@ -1441,7 +1441,7 @@ fn missing_payload_refusal(case: &str) {
 macro_rules! missing_payload_test {
     ($name:ident, $case:literal) => {
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn $name() {
             missing_payload_refusal($case);

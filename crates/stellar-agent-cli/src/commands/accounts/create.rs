@@ -2994,7 +2994,7 @@ pub(crate) mod tests {
         }
 
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn cli_primary_success_keeps_receipt_unresolved() {
             use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
@@ -3040,7 +3040,7 @@ pub(crate) mod tests {
         }
 
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn cli_unresolved_pair_refuses_before_signing() {
             let agent =
@@ -3232,7 +3232,7 @@ pub(crate) mod tests {
         /// summary, runs no ceremony, leaves the waiting entry as it was,
         /// resolves no signer and sends nothing.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn the_create_preflight_refuses_a_writer_taken_after_the_lookup() {
             use stellar_agent_core::error::{ApprovalFailure, WalletError};
@@ -3430,7 +3430,7 @@ pub(crate) mod tests {
         /// is sent once with the enrolled key's signature, and settles its
         /// authorization and its confirmation entry.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_time_bounds_sponsored_accounts_create() {
             for (name, fee, stroops) in [
@@ -3489,7 +3489,7 @@ pub(crate) mod tests {
         /// time and the Ledger signs it once; no refusal is logged and
         /// nothing is invalidated.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_time_bounds_sponsored_accounts_create_elapsed_rebuilds_after_consent() {
             let mut fixture = Spec::new("mainnet-create-elapsed").build().await;
@@ -3792,7 +3792,7 @@ pub(crate) mod tests {
         /// the starting balance and the fee take the observed balance below a
         /// floor at that balance.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn the_floor_reads_the_observed_account_on_mainnet() {
             let agent =
@@ -4015,7 +4015,7 @@ pub(crate) mod tests {
         );
     }
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn early_observation_precedes_window_gate() {
         use crate::commands::submission_record::intent_gate_fixture::{IntentGateState, home};
@@ -4379,7 +4379,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn classic_floor_refusals_preserve_effect_boundary() {
         use crate::test_rpc::EnvSigner;

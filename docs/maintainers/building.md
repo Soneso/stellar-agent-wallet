@@ -556,10 +556,10 @@ two doctest rows, which need `--no-suites`.
    select `consolidation`, which runs `check-consolidation.py base` with the
    preflight base, and its self-test `test-check-consolidation.py --mutations`.
    They also select `serial-order` and its normal and `--mutations` self-tests.
-   In each test binary, shared serial keys follow `keyring` > `mainnet_clock` > `default`.
-   Every test body naming `ClassicRun` holds `mainnet_clock`; comments and literals do not count.
+   In each test binary, shared serial keys follow `keyring` > `clock` > `default`.
+   Every test body naming `ClassicRun` holds `clock`; comments and literals do not count.
    Other named keys retain a consistent order within the binary.
-   The checker also requires `mint_tests.rs` and both named mint tests, each holding `mainnet_clock`.
+   The checker also requires `mint_tests.rs` and both named mint tests, each holding `clock`.
 4. Three self-tests, each on a change to itself or to a file in its list:
    - `test-check-binary-marker.sh`: `check-binary-marker.sh`
    - `test-release-checks.sh`: `check-binary-marker.sh`,

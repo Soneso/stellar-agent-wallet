@@ -5548,7 +5548,7 @@ mod tests {
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn x402_preparation_reserve_and_floor_matrix() {
         use crate::tools::common::tests::mainnet::{
@@ -5612,7 +5612,7 @@ mod tests {
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn x402_native_sac_floor_and_allow_rows() {
         use crate::tools::common::tests::mainnet::{
@@ -5797,7 +5797,7 @@ mod tests {
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn mainnet_x402_gate_refuses_changed_intents_and_authenticated_subjects() {
         use crate::tools::common::{

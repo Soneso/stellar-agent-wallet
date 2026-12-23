@@ -2682,7 +2682,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn publication_completion_delegates_under_admission() {
         for queued in [false, true] {
@@ -2715,7 +2715,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn protected_testnet_consent_restart_keeps_one_authority() {
         use stellar_agent_core::approval::inspection::{
@@ -2989,7 +2989,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn publication_envelope_completion_preserves_non_admitted_mode() {
         for queued in [false, true] {
@@ -3007,7 +3007,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn publication_completion_shared_refusal_preserves_original_consent() {
         for canonical in [false, true] {
@@ -3032,7 +3032,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn witnessed_publication_uses_the_shared_completion_boundary() {
         use stellar_agent_core::approval::protected_fixtures::ATTESTATION_KEY;
@@ -3103,7 +3103,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn publication_row_refuses_a_foreign_subject() {
         use stellar_agent_core::approval::attest::{
@@ -3173,7 +3173,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn only_compatibility_completion_allows_a_missing_record() {
         use stellar_agent_core::approval::attest::{
@@ -3366,7 +3366,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn protected_delivery_preserves_refusals() {
         use stellar_agent_core::profile::caip2::Caip2;
@@ -3504,7 +3504,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn claim_rebuild_requires_witnessed_intent_equality() {
         use crate::cross_check::{
@@ -3701,7 +3701,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn require_retained_witnessed_claim_checks_canonical_slots_only() {
         use std::sync::Arc;
@@ -3944,7 +3944,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn an_operation_period_cap_denial_keeps_its_policy_code() {
         use stellar_agent_core::audit_log::AuditWriter;
@@ -4531,7 +4531,7 @@ pub(crate) mod tests {
     /// Shared replay JSON and committed batches distinguish retained ids
     /// from absent ephemeral ids without fabricating an id.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn retained_and_absent_ids_render_distinctly() {
         use crate::policy_state::{
@@ -5017,7 +5017,7 @@ pub(crate) mod tests {
     /// before the deadline clock is read.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn rebuild_reads_after_consent_and_rebinds_oracle() {
         rebuild_reads_after_consent_and_rebinds_oracle_case().await;
@@ -5028,7 +5028,7 @@ pub(crate) mod tests {
     /// authorization clock.
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn rebuild_reads_after_consent_survives_whole_second_boundary() {
         let start_reads = crate::clock::test_reads::count();
@@ -5318,7 +5318,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn canonical_rebuild_preserves_fee_source_matrix() {
         canonical_rebuild_fee_cases(false).await;
@@ -5326,7 +5326,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn canonical_rebuild_readiness_failure_prevents_source_fee_and_oracle() {
         canonical_rebuild_fee_cases(true).await;
@@ -5583,7 +5583,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn canonical_rebuild_uses_checked_identity_and_fresh_facts() {
         use crate::account::{AccountView, AssetView, BalanceView, ThresholdsView};
@@ -5961,7 +5961,7 @@ pub(crate) mod tests {
     /// So does a creation whose stored fee exceeds the signed cap.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn a_stored_commit_refuses_foreign_terms_before_the_first_read() {
         use crate::payment::{CommitTerms, PreparationError};
@@ -6209,7 +6209,7 @@ pub(crate) mod tests {
         /// edges it commits; a refused second entry commits nothing and
         /// keeps the batch's earlier edges.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn attempt_wrappers_preserve_commits_on_success_and_refusal() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();

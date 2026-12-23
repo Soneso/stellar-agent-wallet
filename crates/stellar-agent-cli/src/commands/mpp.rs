@@ -1615,7 +1615,7 @@ pub(in crate::commands) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn prune_writes_nothing_when_the_clock_cannot_be_read() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("home");
@@ -2212,7 +2212,7 @@ pub(in crate::commands) mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn early_observation_precedes_window_gate() {
         use crate::commands::submission_record::intent_gate_fixture::IntentGateState;

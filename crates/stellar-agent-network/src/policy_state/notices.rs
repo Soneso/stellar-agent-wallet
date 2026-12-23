@@ -163,7 +163,7 @@ mod tests {
     /// corruption surfaces the typed protected integrity refusal instead of
     /// returning an absent view.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn watch_integrity_and_notices_follow_retained_state() {
         use OperationState as S;

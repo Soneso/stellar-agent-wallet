@@ -2,7 +2,7 @@
 /// for policy and approval authority. The lease spans nonce verification,
 /// resolution and submission, and is released exactly once.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn toolset_canonical_continuation_rebuilds_inside_original_grant() {
     use stellar_agent_core::approval::{ToolsetGrantStore, build_attested_grant};
@@ -136,7 +136,7 @@ async fn toolset_canonical_continuation_rebuilds_inside_original_grant() {
 /// Stored canonical facts changed during source reads cannot renew the
 /// canonical operation or authorize a different payment.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn toolset_canonical_changed_stored_facts_refuse_without_renewal() {
     use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
@@ -293,7 +293,7 @@ async fn toolset_canonical_changed_stored_facts_refuse_without_renewal() {
 /// of a toolset, which releases its grant once, and of a direct commit of an
 /// envelope record.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn payment_late_failure_keeps_nonce_usable() {
     use stellar_agent_network::policy_state::{BusinessId, OperationStatus};

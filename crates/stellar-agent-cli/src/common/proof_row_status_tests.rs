@@ -707,7 +707,7 @@ fn bucket_rows(fixture: &ProtectedWriteFixture) -> std::collections::BTreeMap<St
 /// obligation, read from the window, crosses it. Every bucket of the window
 /// keeps the one record of the sent call, and the refusal adds none.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn every_cli_row_sizes_its_second_call_from_persisted_accounting() {
     let mut checks = Checks::default();

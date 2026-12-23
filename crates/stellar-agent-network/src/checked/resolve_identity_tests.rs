@@ -254,7 +254,7 @@ pub(super) fn classic_identity<C: CheckedChain>(context: &CheckedWriteContext<C>
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn specialized_request_identity_is_actual_chain_bound() {
     inputs(|context, store, request, minted, audit, present| {
@@ -454,7 +454,7 @@ fn resolver_continuation_types_keep_chain_and_ownership() {
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn resolver_requests_carry_checked_chain() {
     use stellar_agent_core::{

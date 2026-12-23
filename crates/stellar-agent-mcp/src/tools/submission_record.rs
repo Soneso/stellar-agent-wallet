@@ -784,7 +784,7 @@ mod tests {
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_mcp_build_stores_the_minimum_bound_or_none() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1967,7 +1967,7 @@ mod tests {
     /// signed under a testnet authorization and sent once.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn protected_testnet_signs_and_submits_under_its_guard() {
         use crate::server::WriteContext;
@@ -2079,7 +2079,7 @@ mod tests {
     /// for the same operation without a second send.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn protected_testnet_commits_a_payment_once_on_either_way() {
         use crate::tools::toolsets::StellarToolsetInvokeArgs;
@@ -2212,7 +2212,7 @@ mod tests {
     /// request twice.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn protected_testnet_classic_commits_consume_consent_once() {
         use crate::tools::mainnet_entry_refusal_tests::{call_direct, startup_write_cases};

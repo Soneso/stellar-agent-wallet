@@ -1119,7 +1119,7 @@ async fn resolver_witness_requires_subject_and_signed_independent_oracle() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn resolver_observed_floor_precedes_permitting_decisions() {
     use crate::policy_state::FloorSource;

@@ -9,7 +9,7 @@
 //! consumes it as it consumes a resolved grant.
 //!
 //! The fixture fixes the process-wide mainnet clock and installs the
-//! in-memory keyring while it lives. Every caller holds the `mainnet_clock`
+//! in-memory keyring while it lives. Every caller holds the `clock`
 //! serial key beside its other serial keys.
 //! A fixture that cannot be set up or inspected panics with the cause, so
 //! the calling test fails.

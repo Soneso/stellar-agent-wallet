@@ -751,7 +751,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn muxed_contract_challenge_refuses_before_state() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("home");
@@ -914,7 +914,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn every_mpp_tool_refuses_mainnet_before_state_or_keyring_access() {
         #[allow(clippy::unwrap_used, reason = "fixture sandbox setup must succeed")]
@@ -1069,7 +1069,7 @@ pub(crate) mod tests {
     /// the two surfaces answer this case identically by construction.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn every_id_lookup_reports_not_found_on_a_profile_with_no_mpp_state() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");
@@ -1146,7 +1146,7 @@ pub(crate) mod tests {
     /// see.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn an_unknown_id_on_a_minted_empty_store_reports_not_found() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");
@@ -1219,7 +1219,7 @@ pub(crate) mod tests {
     /// under an existing store cannot be answered as "nothing was ever here".
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn a_state_file_without_its_key_still_refuses() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");

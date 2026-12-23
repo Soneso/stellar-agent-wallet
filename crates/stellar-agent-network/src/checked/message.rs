@@ -309,7 +309,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn message_challenge_rejects_a_corrupted_header_chain() {
         use crate::checked::resolve::soroban_tests::Payment;
@@ -344,7 +344,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn message_receipt_corruption_refuses_before_soroban_effects() {
         use crate::checked::resolve::{resolve_soroban_intent, soroban_tests::Payment};
@@ -400,7 +400,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn message_challenge_retains_authority_and_decision_time() {
         use crate::checked::resolve::soroban_tests::{Authority, Payment};
@@ -655,7 +655,7 @@ pub(super) mod tests {
         ($name:ident, $case:literal, $expected:ident) => {
             #[cfg(feature = "mainnet-write")]
             #[test]
-            #[serial_test::serial(mainnet_clock)]
+            #[serial_test::serial(clock)]
             #[serial_test::serial]
             fn $name() {
                 assert_eq!(
@@ -668,7 +668,7 @@ pub(super) mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn the_challenge_of_the_receipt_passes() {
         assert_eq!(challenge_case("accept"), Ok(()));
@@ -745,7 +745,7 @@ pub(super) mod tests {
     /// domain; no key, no digest and no other bound fact.
     #[cfg(feature = "mainnet-write")]
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn the_receipt_prints_no_key_and_no_digest() {
         use super::super::fixtures::{MESSAGE_HOME_DOMAIN, message_facts, x402_fixture, x402_root};

@@ -2521,7 +2521,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn protected_claim_build_uses_profile_bounds() {
         use crate::test_rpc::bounds;
@@ -3438,7 +3438,7 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn protected_credit_claim_build_uses_profile_bounds() {
             use crate::test_rpc::bounds;
@@ -4120,7 +4120,7 @@ decision = "allow"
         }
 
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn cli_primary_success_keeps_receipt_unresolved() {
             use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
@@ -4163,7 +4163,7 @@ decision = "allow"
         }
 
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn cli_unresolved_pair_refuses_before_signing() {
             let primary = ledger(true, 100_000_000);
@@ -5339,7 +5339,7 @@ decision = "allow"
         /// once with the enrolled key's signature, and settles its
         /// authorization and its confirmation entry.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_time_bounds_claim() {
             let fixture = spec("mainnet-claim-accept").build().await;
@@ -5372,7 +5372,7 @@ decision = "allow"
         /// time and the Ledger signs it once; no refusal is logged and
         /// nothing is invalidated.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_time_bounds_claim_elapsed_rebuilds_after_consent() {
             let mut fixture = spec("mainnet-claim-elapsed").build().await;
@@ -5881,7 +5881,7 @@ decision = "allow"
         /// A matched balance floor reads the operating account: the claim's
         /// fee takes the observed balance below a floor at that balance.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn the_floor_reads_the_observed_account_on_mainnet() {
             let fixture = Spec::new("mainnet-claim-floor")
@@ -6110,7 +6110,7 @@ decision = "allow"
     }
 
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn early_observation_precedes_window_gate() {
         use crate::commands::submission_record::intent_gate_fixture::{IntentGateState, home};
@@ -6374,7 +6374,7 @@ decision = "allow"
     }
 
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn classic_floor_refusals_preserve_effect_boundary() {
         use crate::test_rpc::classic_floor_fixture::{CliFloorFixture, FloorCase};

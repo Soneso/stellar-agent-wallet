@@ -3151,7 +3151,7 @@ mod tests {
 
     /// Each submission entry future boxes the workflow future so its stack frame stays bounded.
     #[test]
-    #[serial_test::serial(keyring, mainnet_clock)]
+    #[serial_test::serial(keyring, clock)]
     #[serial_test::serial]
     fn submission_entry_futures_box_the_workflow() {
         use crate::checked::authorization::tests::typed_header::{
@@ -3221,7 +3221,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(keyring, mainnet_clock)]
+    #[serial_test::serial(keyring, clock)]
     #[serial_test::serial]
     async fn entry_refuses_unrepresentable_timeout_before_recording() {
         super::shared_tests::authorized_timeout_refuses_before_recording().await;
@@ -3348,7 +3348,7 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn muxed_contract_authorized_submit_refuses_without_recording() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4998,7 +4998,7 @@ mod tests {
         const NOW: u64 = 1_800_000_000_000;
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn detaching_restriction_retains_lease_after_grant_drop() {
             use stellar_agent_core::protected::toolset_grant::{
@@ -5564,7 +5564,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         #[cfg(feature = "test-hooks")]
         async fn shared_presend_authorized_append_failure_prevents_send() {
@@ -5630,7 +5630,7 @@ mod tests {
 
         /// The valid grant is consumed once and the envelope sent once.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_valid_grant_sends_once() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5681,7 +5681,7 @@ mod tests {
         /// grant is consumed once for both sends.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_resent_envelope_is_consumed_once() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5713,7 +5713,7 @@ mod tests {
         /// A grant for another client of the same endpoint is refused before
         /// any request.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_grant_for_another_client_is_refused_before_any_request() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5738,7 +5738,7 @@ mod tests {
         /// A grant for another endpoint authority is refused before any
         /// request.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_grant_for_another_authority_is_refused_before_any_request() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5762,7 +5762,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_grant_on_testnet_is_refused_before_any_request() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5792,7 +5792,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn another_consumer_is_refused_before_any_request() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5822,7 +5822,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn an_expired_grant_is_refused_before_any_request() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5846,7 +5846,7 @@ mod tests {
         /// An endpoint that reports another network is refused after the
         /// probe and before any send.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn an_endpoint_on_another_network_is_refused_before_the_send() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5871,7 +5871,7 @@ mod tests {
 
         /// A grant over another transaction hash is refused before the send.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn another_transaction_hash_is_refused_before_the_send() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5902,7 +5902,7 @@ mod tests {
         /// signature the network binding accepts, is refused because the
         /// grant's signer did not sign it.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn an_envelope_without_the_grant_signer_is_refused_before_the_send() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5974,7 +5974,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_proof_of_another_envelope_is_refused_before_the_send() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5989,7 +5989,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_proof_of_other_content_is_refused_before_the_send() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6004,7 +6004,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_proof_of_another_authorization_is_refused_before_the_send() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6022,7 +6022,7 @@ mod tests {
         /// oracle reports applied settles nothing: the reservation keeps the
         /// debit and the caller gets the timeout shape.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_failed_confirmation_the_oracle_reports_applied_keeps_the_reservation() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6058,7 +6058,7 @@ mod tests {
         /// oracle's result, and the submission stands: a reported failure does
         /// not release possible spending and writes no failed row.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_failed_confirmation_the_oracle_confirms_returns_the_oracle_code_and_stands() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6135,7 +6135,7 @@ mod tests {
         /// A grant without a signed oracle scope confirms nothing, and its
         /// oracle receives no request.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_failed_confirmation_without_an_oracle_scope_asks_no_oracle() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6149,7 +6149,7 @@ mod tests {
         /// primary's operator fails the profile's provider rules, confirms
         /// nothing, and receives no request.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_failed_confirmation_through_a_refused_oracle_provider_asks_no_oracle() {
             use stellar_agent_core::profile::schema::{PrimaryProviderRecord, ProviderRecord};
@@ -6179,7 +6179,7 @@ mod tests {
         /// A `FAILED` confirmation with an oracle whose read fails, and with
         /// no oracle at all, settles nothing.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_failed_confirmation_without_an_oracle_answer_keeps_the_reservation() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6233,7 +6233,7 @@ mod tests {
         /// `FAILED` for the same hash does not settle the submission, and its
         /// transaction is never asked.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_failed_confirmation_an_oracle_on_another_network_reports_keeps_the_reservation()
         {
@@ -6272,7 +6272,7 @@ mod tests {
         /// deadline, before the oracle's late `FAILED`, and the reservation
         /// stands.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_failed_confirmation_the_oracle_confirms_after_the_deadline_keeps_the_reservation()
          {
@@ -6328,7 +6328,7 @@ mod tests {
         /// deadline, the call returns the timeout shape, the transaction is
         /// never asked, and the reservation stands.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_failed_confirmation_whose_oracle_identity_answers_after_the_deadline_keeps_the_reservation()
          {
@@ -6383,7 +6383,7 @@ mod tests {
         /// mainnet: the reservation and the pending receipt stand, and the
         /// sequence stays held against a second submission.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_refused_send_keeps_the_reservation_and_the_sequence() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6460,7 +6460,7 @@ mod tests {
         /// any request: at exactly the margin, and inside it. Nothing is
         /// recorded and the authorization stays open.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn authorized_submission_refuses_inside_the_margin_before_any_request() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6500,7 +6500,7 @@ mod tests {
         /// converted holds are released, the pending row is closed, the
         /// receipt is removed, and the authorization stays used.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn authorized_submission_sends_by_the_margin() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6545,7 +6545,7 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn authorized_submission_resend_past_margin_keeps_records() {
             use std::sync::atomic::AtomicBool;
@@ -6646,7 +6646,7 @@ mod tests {
         /// instant: the envelope's deadline less the send margin, in Unix
         /// milliseconds.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn the_intent_carries_the_attempt_send_by() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6673,7 +6673,7 @@ mod tests {
         /// A refusal leaves the public entry point as the generic mainnet
         /// authorization refusal.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_refused_grant_reports_the_authorization_refusal() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();

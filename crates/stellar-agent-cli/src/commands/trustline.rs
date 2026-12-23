@@ -792,7 +792,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn protected_trustline_build_uses_profile_bounds() {
         use crate::test_rpc::bounds;
@@ -2651,7 +2651,7 @@ pub(crate) mod tests {
         }
 
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn cli_primary_success_keeps_receipt_unresolved() {
             use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
@@ -2693,7 +2693,7 @@ pub(crate) mod tests {
         }
 
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn cli_unresolved_pair_refuses_before_signing() {
             let primary = ledger(true, 0);
@@ -3001,7 +3001,7 @@ pub(crate) mod tests {
         /// Accept: the trustline is witnessed through the routed oracle,
         /// signed through the keyring handle and sent once.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_time_bounds_trustline() {
             let fixture = spec("mainnet-trustline-accept").build().await;
@@ -3033,7 +3033,7 @@ pub(crate) mod tests {
         /// time and signs it once; no refusal is logged and nothing is
         /// invalidated.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_time_bounds_trustline_elapsed_rebuilds_after_consent() {
             let mut fixture = spec("mainnet-trustline-elapsed").build().await;
@@ -3282,7 +3282,7 @@ pub(crate) mod tests {
         /// confirms refuses after the rebuild. No authorization opens, no signer
         /// resolves and nothing is sent.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn an_opt_in_lost_during_the_confirmation_withholds_the_signature() {
             for (name, removed, expired) in [
@@ -3466,7 +3466,7 @@ pub(crate) mod tests {
         /// Rendering: a refusal inside the submit renders the after-signing
         /// text under the generic code.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn a_submit_refusal_renders_the_after_signing_text() {
             let started_at = now();
@@ -3607,7 +3607,7 @@ pub(crate) mod tests {
         /// floor source, which requests the trustline too: removing the
         /// held trustline at 1.6 XLM against 1.5 XLM signs and sends.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn removing_a_held_trustline_under_a_floor_adds_no_reserve() {
             let agent = agent();
@@ -3673,7 +3673,7 @@ pub(crate) mod tests {
         /// trustline's fee takes the observed balance below a floor at that
         /// balance.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn the_floor_reads_the_observed_account_on_mainnet() {
             let fixture = Spec::new("mainnet-trustline-floor")
@@ -3843,7 +3843,7 @@ pub(crate) mod tests {
         }
     }
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn early_observation_precedes_window_gate() {
         use crate::commands::submission_record::intent_gate_fixture::{IntentGateState, home};
@@ -4052,7 +4052,7 @@ pub(crate) mod tests {
     /// On protected testnet two runs name one opt-in request, and after the
     /// owner's passkey consents to it the next run sends.
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn a_protected_testnet_repeat_names_the_waiting_opt_in() {
         use crate::common::presence::driver;
@@ -4271,7 +4271,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn classic_floor_refusals_preserve_effect_boundary() {
         use crate::test_rpc::classic_floor_fixture::{CliFloorFixture, FloorCase};

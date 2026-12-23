@@ -1186,7 +1186,7 @@ mod floor_source_tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn shared_classic_floor_reads_requested_source_once() {
         use serde_json::json;

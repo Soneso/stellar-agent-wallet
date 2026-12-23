@@ -1,5 +1,5 @@
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn message_foreign_chain_precedes_policy_kind_and_subject() {
     let foreign = stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::on_chain(
@@ -22,7 +22,7 @@ fn message_foreign_chain_precedes_policy_kind_and_subject() {
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn message_final_agreement_preserves_audit_and_host_order() {
     for case in [
@@ -168,7 +168,7 @@ fn message_final_agreement_preserves_audit_and_host_order() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn resolver_shared_checks_preserve_routes_order_and_capability_barriers() {
     for future in [false, true] {

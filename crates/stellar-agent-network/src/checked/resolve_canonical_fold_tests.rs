@@ -1,5 +1,5 @@
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn canonical_begin_delivered_approval_contends_and_reopens() {
     fold_atomic_cases(Caip2::Testnet, |f| Ok(checked(f))).await;
@@ -219,7 +219,7 @@ async fn fold_atomic_cases<C: CheckedChain + Send + Sync>(
 
 /// Genuine resolution precedes each independent begin-time mismatch.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn canonical_begin_rechecks_lineage_store_profile_and_pin() {
     use crate::operation_entry::{begin_canonical_attempt, next_attempt_link};
@@ -402,7 +402,7 @@ async fn canonical_begin_rechecks_lineage_store_profile_and_pin() {
 /// verify, so the begin-time provenance check refuses, and nothing is
 /// appended, committed or written.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn canonical_begin_refuses_changed_protection_provenance() {
     use crate::operation_entry::{begin_canonical_attempt, next_attempt_link};
@@ -525,7 +525,7 @@ async fn canonical_begin_refuses_changed_protection_provenance() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn canonical_begin_rejects_half_set_restrictions_without_floor() {
     use crate::operation_entry::{begin_canonical_attempt, next_attempt_link};
@@ -612,7 +612,7 @@ async fn canonical_begin_rejects_half_set_restrictions_without_floor() {
 /// A header refusal after the atomic record commits retains the attempt and
 /// debit. The genuine pending authority releases its audit ownership once.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn canonical_begin_assembly_refusal_keeps_committed_obligations() {
     use crate::operation_entry::next_attempt_link;

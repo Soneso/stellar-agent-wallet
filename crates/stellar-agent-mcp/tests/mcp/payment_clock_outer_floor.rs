@@ -327,7 +327,7 @@ fn check(
 /// reaches the nonce, and a direct preparation under the same policy is not
 /// governed by the outer rule.
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn testnet_toolset_prepare_strictly_checks_outer_floor() {
     let mut failures = Vec::new();
@@ -373,7 +373,7 @@ async fn testnet_toolset_prepare_strictly_checks_outer_floor() {
 /// or sending, with and without a genuine approval; an exactly sufficient
 /// floor sends once.
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn testnet_toolset_envelope_commit_strictly_checks_outer_floor() {
     let mut cases: Vec<(Case, bool)> = outer_cases()
@@ -442,7 +442,7 @@ async fn testnet_toolset_envelope_commit_strictly_checks_outer_floor() {
 /// A newly retained native obligation makes a previously funded preparation
 /// fail its outer floor at commit, without consuming its nonce or approval.
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn testnet_toolset_commit_counts_exposure_retained_after_preparation() {
     use stellar_agent_network::checked::{CheckedConsumer, digest::BindingFacts};
@@ -570,7 +570,7 @@ async fn testnet_toolset_commit_counts_exposure_retained_after_preparation() {
 /// Only first matching rules select a floor observation. Routed and outer
 /// minima share that observation at each stage, including equal minima.
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn testnet_toolset_floor_selection_matrix() {
     async fn source_reads(h: &Harness) -> usize {

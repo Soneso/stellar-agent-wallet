@@ -4289,7 +4289,7 @@ async fn x402_preparation_budget_cap_and_default_post_sign_timeout() {
 /// request is sent and the flow refuses with `X402Error::Deadline`. When the
 /// clock stays 1 ms before `send_by_ms`, the busy retry proceeds and succeeds.
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn x402_signed_simulation_busy_retry_cuts_off_at_send_by() {
     use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -4448,7 +4448,7 @@ async fn x402_signed_simulation_busy_retry_cuts_off_at_send_by() {
 /// `X402Error::Deadline` immediately before signing, producing zero signatures
 /// and zero signed re-simulations.
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn x402_slow_pre_sign_callback_refuses_without_signing() {
     use std::sync::atomic::{AtomicBool, AtomicU64};

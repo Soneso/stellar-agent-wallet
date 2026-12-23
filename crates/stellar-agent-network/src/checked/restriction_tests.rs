@@ -274,7 +274,7 @@ fn refused(result: Result<impl Sized, CheckedAuthorizationError>) -> P {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn restricted_resolution_binds_the_checked_invocation() {
     let f = ResolverFixture::new();
@@ -576,7 +576,7 @@ fn fixture_facts(f: &ResolverFixture) -> Facts {
 /// earlier build's total budget without a policy pin, and an authentic hold
 /// whose accounting horizon overflows.
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn restricted_payment_keeps_the_code_of_an_unloadable_window() {
     for code in [
@@ -616,7 +616,7 @@ async fn restricted_payment_keeps_the_code_of_an_unloadable_window() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn restricted_pair_uses_one_final_frame_and_checks_both_decisions() {
     let f = ResolverFixture::new();
@@ -681,7 +681,7 @@ async fn restricted_pair_uses_one_final_frame_and_checks_both_decisions() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn unrestricted_resolution_keeps_literal_singleton_facts() {
     let f = ResolverFixture::new();
@@ -752,7 +752,7 @@ async fn unrestricted_resolution_keeps_literal_singleton_facts() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn restricted_pair_observes_one_frame_despite_shared_state_changes() {
     let f = ResolverFixture::new();
@@ -835,7 +835,7 @@ async fn restricted_pair_observes_one_frame_despite_shared_state_changes() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn restricted_outer_memo_and_absent_identity_use_authoritative_facts() {
     let f = ResolverFixture::new();
@@ -875,7 +875,7 @@ async fn restricted_outer_memo_and_absent_identity_use_authoritative_facts() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn restricted_composition_holds_the_outer_only_cap() {
     let f = ResolverFixture::new();
@@ -914,7 +914,7 @@ async fn restricted_composition_holds_the_outer_only_cap() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn restricted_authorization_keeps_the_original_grant_end() {
     let f = ResolverFixture::new();
@@ -963,7 +963,7 @@ async fn restricted_authorization_keeps_the_original_grant_end() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn restriction_facts_change_bindings_without_changing_none() {
     let f = ResolverFixture::new();
@@ -1042,7 +1042,7 @@ async fn restriction_facts_change_bindings_without_changing_none() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn restricted_authorization_keeps_lease_until_drop() {
     let f = ResolverFixture::new();
@@ -1082,7 +1082,7 @@ async fn restricted_authorization_keeps_lease_until_drop() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn restriction_never_bypasses_routed_authority() {
     let f = ResolverFixture::new();
@@ -1112,7 +1112,7 @@ async fn restriction_never_bypasses_routed_authority() {
 
 /// The resolver compares captured requirements before it attempts an endpoint probe.
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn restricted_resolution_checks_requirements_before_endpoint() {
     let f = ResolverFixture::new();
@@ -1183,7 +1183,7 @@ fn mainnet(
 /// The real runtime lease restricts Mainnet payments through checked
 /// resolution and submission, as `submit::lease_tests` proves on Testnet.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn mainnet_runtime_lease_reaches_checked_payment_submission() {
     if crate::submit::lease_tests::peer() {
@@ -1198,7 +1198,7 @@ async fn mainnet_runtime_lease_reaches_checked_payment_submission() {
 
 /// The real runtime lease excludes every writer through each Mainnet outcome.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn mainnet_writers_stay_excluded_until_outcome_completion() {
     if crate::submit::lease_tests::peer() {
@@ -1213,7 +1213,7 @@ async fn mainnet_writers_stay_excluded_until_outcome_completion() {
 
 /// Mainnet refusals and cancellations release only the local real lease.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn mainnet_refusal_and_cancellation_release_only_local_lease() {
     if crate::submit::lease_tests::peer() {
@@ -1228,7 +1228,7 @@ async fn mainnet_refusal_and_cancellation_release_only_local_lease() {
 
 /// A Mainnet restricted approval is consumed only after the real lease drops.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn mainnet_restricted_submission_consumes_its_approval_after_the_lease_drops() {
     if crate::submit::lease_tests::peer() {
@@ -1244,7 +1244,7 @@ async fn mainnet_restricted_submission_consumes_its_approval_after_the_lease_dro
 /// Real runtime leases of a foreign scope refuse in Mainnet's checked
 /// resolver, a protected Testnet lease among them, with no chain conversion.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn mainnet_restricted_scope_refuses_before_execution() {
     if crate::submit::lease_tests::peer() {

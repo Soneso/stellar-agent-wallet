@@ -2235,7 +2235,7 @@ mod tests {
     /// `NotSent`.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn reconcile_pass_runs_expire_due() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -2269,7 +2269,7 @@ mod tests {
     /// Full and legacy passes retain Mainnet and disabled protected Testnet
     /// expiry edges in both feature builds.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn flow_batches_keep_retained_expiry_edges() {
         use crate::operation_entry::tests::{StoreLinked, batch_edges};
@@ -2345,7 +2345,7 @@ mod tests {
     /// the caller's batch.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn flow_batches_keep_expiry_edges() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -2608,7 +2608,7 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn stage_marked_recorder_marks_only_the_authorized_pre_send() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();

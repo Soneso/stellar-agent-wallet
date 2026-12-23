@@ -2097,7 +2097,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn authorization_testnet_accessors_share_header() {
             for field in ["id", "expiry", "key", "endpoint"] {
@@ -2110,7 +2110,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn authorization_debug_retains_redaction() {
             observe("debug");
@@ -2617,7 +2617,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn testnet_header_rejects_inconsistent_stored_chain() {
             inputs(|c, s, r, m, audit, present| {
@@ -2635,7 +2635,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn generic_authorization_compares_every_header_fact() {
             for binding in use_bindings() {
@@ -2787,7 +2787,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn generic_authorization_checks_each_use_and_phase() {
             for binding in use_bindings() {
@@ -2947,7 +2947,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn generic_authorization_expiry_obeys_authority_and_wall_order() {
             for binding in use_bindings() {
@@ -3236,7 +3236,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn authorization_header_transfer_has_no_effects() {
             use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3610,7 +3610,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn authorization_read_deadline_uses_expiry() {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3715,7 +3715,7 @@ pub(crate) mod tests {
         /// An approval authorization whose record of an enforced kind lives in
         /// a real window store checks its expiry at the fresh evidence floor.
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn approval_expiry_uses_the_fresh_floor() {
             use crate::policy_state::approvals::lifecycle_tests::{
@@ -4182,7 +4182,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn authorization_debug_retains_redaction() {
             mainnet_debug_labels();
@@ -4747,7 +4747,7 @@ pub(crate) mod tests {
         /// the ledger untouched, so nothing reaches a signer. The same
         /// requests under the policy the consent named resolve.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn mainnet_authorization_rejects_receipt_from_another_policy() {
             use crate::checked::CheckedAuthorizationError;
@@ -4816,7 +4816,7 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn consume_expect_matches_the_minted_record() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4826,7 +4826,7 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn real_proofs_compose_with_inner_holds() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4836,7 +4836,7 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn real_proofs_compose_with_outer_holds() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4846,7 +4846,7 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn real_proofs_compose_with_intent_holds() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4856,7 +4856,7 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn real_proofs_compose_without_holds() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4915,7 +4915,7 @@ pub(crate) mod tests {
         /// boundary row and one more row, is refused after a rotation by its
         /// segment, while the new segment's count reaches the recorded one.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn rotation_refuses_authority_recorded_at_one_or_two() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();

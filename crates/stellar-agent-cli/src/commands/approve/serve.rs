@@ -894,7 +894,7 @@ pub(crate) mod tests {
     /// its used parent authorization; the child mint reads the durable record.
     #[cfg(feature = "mainnet-write")]
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn surface_revocation_refuses_child_mint_under_used_parent() {
         use stellar_agent_approval_ui::decision::RevocationAccess as _;
@@ -975,7 +975,7 @@ pub(crate) mod tests {
     /// revocation keeps its lifetime.
     #[cfg(feature = "mainnet-write")]
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn revocation_refuses_the_payment_authorization_under_a_used_message() {
         use stellar_agent_approval_ui::decision::RevocationAccess as _;

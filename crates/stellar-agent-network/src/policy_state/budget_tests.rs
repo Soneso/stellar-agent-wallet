@@ -21,7 +21,7 @@ pub(crate) mod budget {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn total_intent_receipt_and_sum_overflow() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -110,7 +110,7 @@ pub(crate) mod budget {
     /// Project rules use the engine's cached project even after the
     /// environment changes, retaining document order and inactive scopes.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn budget_rules_use_cached_project_scope() {
         use stellar_agent_test_support::env_guard::ScopedEnvVar;
@@ -166,7 +166,7 @@ pub(crate) mod budget {
     /// release at equality; one below each, they count. A used authorization
     /// and an earlier epoch's reservation stay counted once per authorization.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn budget_native_observation_matrix() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();

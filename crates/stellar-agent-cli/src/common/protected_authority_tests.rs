@@ -1543,7 +1543,7 @@ impl SignedBrowser {
 /// the approval unconsumed; the repair at the operation's execution end
 /// writes its tombstone.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn every_value_verb_commits_on_consent_at_the_signed_origin() {
     for (verb, name) in Verb::ALL.into_iter().zip([
@@ -2131,7 +2131,7 @@ fn assert_one_revocation_row(context: &str, fixture: &ProtectedWriteFixture, non
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn pay_with_expired_consent_withholds_the_signature() {
     let mut fixture = Verb::Pay.spec("expired-pay").build().await;

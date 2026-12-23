@@ -1354,7 +1354,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     async fn testnet_receipt_authenticates_the_served_account() {
         let (fixture, client) = testnet_completion("sep10-session").await;
         let double = Sep10Double::start(TESTNET, None, 1, 1).await;
@@ -1377,7 +1377,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     async fn testnet_receipt_refuses_before_signing() {
         use Case::{
             ClockError, CompletedOnMainnet, Expired, OtherConsumer, OtherPreparation,
@@ -1451,7 +1451,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     async fn testnet_receipt_refuses_a_corrupted_signature_before_submission() {
         let (fixture, client) = testnet_completion("sep10-corrupt").await;
         let double = Sep10Double::start(TESTNET, None, 1, 0).await;

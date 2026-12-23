@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn mcp_claim_concurrent_different_digest_keeps_business_id_conflict() {
     use crate::tools::common::tests::mainnet::{ClassicRun, Tool, wire};
@@ -30,7 +30,7 @@ async fn mcp_claim_concurrent_different_digest_keeps_business_id_conflict() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn resumed_mcp_claim_envelope_keeps_stored_envelope_without_prepare_witness() {
     use crate::tools::common::tests::mainnet::{ClassicRun, Tool, wire};
@@ -55,7 +55,7 @@ async fn resumed_mcp_claim_envelope_keeps_stored_envelope_without_prepare_witnes
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn unstaged_canonical_resume_refuses_unexpected_state() {
     use crate::tools::common::tests::mainnet::{ClassicRun, Tool, wire};
@@ -158,7 +158,7 @@ fn claim_entries_with(
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn repeated_mcp_claim_prepare_requires_witnessed_intent_equality() {
     use crate::tools::common::tests::mainnet::{ClassicRun, Tool, wire};
@@ -179,7 +179,7 @@ async fn repeated_mcp_claim_prepare_requires_witnessed_intent_equality() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn repeated_mcp_claim_prepare_after_sequence_advance() {
     use crate::tools::common::tests::mainnet::{ClassicRun, Tool, wire, stored_approval};
@@ -205,7 +205,7 @@ async fn repeated_mcp_claim_prepare_after_sequence_advance() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn claim_payload_is_created_only_from_witnessed_record() {
     use crate::tools::common::tests::mainnet::{ClassicRun, Tool, wire};
@@ -233,7 +233,7 @@ async fn claim_payload_is_created_only_from_witnessed_record() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn claim_wrong_balance_refuses_before_approval() {
     use crate::tools::common::tests::mainnet::{ClassicRun, Tool, fixture_entries, wire};
@@ -267,7 +267,7 @@ async fn claim_wrong_balance_refuses_before_approval() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn claim_prepare_rejects_noncanonical_asset() {
     use crate::tools::common::tests::mainnet::{ClassicRun, Tool, fixture_entries, wire};
@@ -301,7 +301,7 @@ async fn claim_prepare_rejects_noncanonical_asset() {
 
 #[test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn published_direct_selects_canonical_payment() {
     use crate::tools::common::tests::mainnet::Fixture;
@@ -475,7 +475,7 @@ fn published_direct_selects_canonical_payment() {
 }
 #[test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn producer_clock_failures_precede_writes() {
     use std::sync::Arc;
@@ -584,7 +584,7 @@ fn producer_clock_failures_precede_writes() {
 
 #[test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn authenticated_x402_uses_captured_insertion_time() {
     use std::sync::Arc;

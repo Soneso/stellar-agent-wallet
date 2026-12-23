@@ -346,7 +346,7 @@ mod tests {
     macro_rules! protected_join {
         ($name:ident, $state:ident, $collect:expr) => {
             #[tokio::test]
-            #[serial_test::serial(mainnet_clock)]
+            #[serial_test::serial(clock)]
             #[serial]
             async fn $name() {
                 protected_join_case(ApprovalState::$state, $collect).await;
@@ -960,7 +960,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn retained_entry_evidence_excludes_floor_collection_without_durable_record() {
         use stellar_agent_core::approval::{
@@ -1020,7 +1020,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn protected_testnet_floor_retains_tombstones_after_setting_change() {
         use stellar_agent_core::approval::witness::ApprovedKind;
@@ -1103,7 +1103,7 @@ mod tests {
     /// A mainnet tombstone at the floor stays; a testnet one in the same home goes.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn a_lapsed_mainnet_tombstone_stays() {
         use stellar_agent_core::approval::{RuleApprovalSpentStore, SpentSet};

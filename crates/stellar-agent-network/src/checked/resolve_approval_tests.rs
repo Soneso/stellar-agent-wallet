@@ -145,7 +145,7 @@ fn revoke_record(f: &ResolverFixture, witness: &ApprovalWitness) {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn consumed_resolver_refusals_precede_expiry_for_another_operation() {
     use crate::policy_state::{OperationRecorder, OperationState, TransitionEvidence};
@@ -263,7 +263,7 @@ fn durable_envelope_authority_keeps_signed_expiry() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn resolver_state_matrix() {
     for soroban in [false, true] {
@@ -382,7 +382,7 @@ async fn resolver_state_matrix() {
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn facts_comparisons_refuse_alone() {
     use stellar_agent_core::approval::witness::ApprovalFacts;
@@ -453,7 +453,7 @@ fn facts_comparisons_refuse_alone() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn legacy_envelope_keeps_its_rule_bound() {
     let f = current_record_fixture(false);
@@ -476,7 +476,7 @@ async fn legacy_envelope_keeps_its_rule_bound() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn gates_never_fall_back_to_the_inbox() {
     let f = current_record_fixture(false);
@@ -552,7 +552,7 @@ async fn gates_never_fall_back_to_the_inbox() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn released_payload_refuses_as_expired() {
     use crate::policy_state::{
@@ -620,7 +620,7 @@ async fn released_payload_refuses_as_expired() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn policy_path_reads_no_record() {
     let f = ResolverFixture::new();
@@ -651,7 +651,7 @@ async fn policy_path_reads_no_record() {
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn authorization_typed_header_mainnet_compatibility_contract() {
     use super::super::digest::BindingFacts;
@@ -777,7 +777,7 @@ fn authorization_typed_header_mainnet_compatibility_contract() {
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn intent_restart_seam() {
     use crate::policy_state::{
@@ -1526,7 +1526,7 @@ fn second_message_mint_refuses_reuse() {
 /// that authorization at the signing claim: the claim refuses with
 /// `ApprovalRevoked`, the signer is never asked, and the record stays open.
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_revoked_approval_at_the_classic_claim_never_reaches_the_signer() {
     let f = ResolverFixture::new();
@@ -1568,7 +1568,7 @@ async fn a_revoked_approval_at_the_classic_claim_never_reaches_the_signer() {
 /// claim, never reaches the signer, and stays open. A message authorization
 /// refuses at its consumption and is not used.
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn an_authorization_minted_before_a_resign_is_refused_at_the_claim() {
     for approval in [false, true] {

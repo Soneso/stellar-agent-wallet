@@ -1,5 +1,5 @@
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn toolset_canonical_post_hook_mismatch_keeps_consumed_proof() {
     use stellar_xdr::{

@@ -1875,7 +1875,7 @@ async fn an_enrollment_revoked_at_the_nonce_blocks_the_signature() {
 /// nonce; the same commit then submits on a current clock. Each commit
 /// acquires the lease once and drops it once.
 #[tokio::test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn grant_end_is_checked_again_at_the_nonce() {
     use stellar_agent_core::approval::TOOLSET_GRANT_DEFAULT_TTL_MS;

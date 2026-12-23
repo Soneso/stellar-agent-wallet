@@ -50,7 +50,7 @@ mod chain_tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn ledger_accounting_uses_actual_chain() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -122,7 +122,7 @@ mod chain_tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn invalid_profile_refuses_before_ledger_effects() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -164,7 +164,7 @@ mod chain_tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn settled_writers_validate_profiles_before_effects() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -204,7 +204,7 @@ mod chain_tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn signed_intent_entries_validate_profiles_before_effects() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -246,7 +246,7 @@ mod chain_tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn empty_intent_cancellation_validates_profile() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -276,7 +276,7 @@ mod chain_tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn mismatched_request_refuses_before_ledger_effects() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -296,7 +296,7 @@ mod chain_tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn existing_accounting_rejects_invalid_profile_passphrases() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -356,7 +356,7 @@ mod chain_tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn each_chain_claims_and_consumes_holds_once() {
         use crate::policy_state::operations::{
@@ -591,7 +591,7 @@ mod chain_tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn each_chain_releases_only_the_proved_obligation() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -698,7 +698,7 @@ mod chain_tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn each_chain_invalidation_releases_only_its_holds() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();

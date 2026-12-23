@@ -103,7 +103,7 @@ fn assert_receipt_and_hold(
 
 /// A child loses its response after durable exposure; a fresh process replays it.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn payment_process_lost_response_replays_without_effects() {
     use crate::commands::tx::status::tests::{STATUS_RULE, cli_status_of};
@@ -1034,7 +1034,7 @@ fn expiring_balance(expired: &Arc<AtomicBool>) -> ClassicRpc {
 /// runs once the stored attempt is due, so the recovery driver reserves one
 /// automatic run for it and stores a stop with an automatic retry time.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn claim_replays_its_business_id_after_the_predicate_expires() {
     let expired = Arc::new(AtomicBool::new(false));
@@ -1294,7 +1294,7 @@ fn replay_exit_codes_follow_the_state() {
 /// stores a time bound 120 seconds ahead. A replay 61 seconds later and one
 /// past the bound each send both endpoints the base requests of a replay.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_delayed_replay_runs_no_recovery_stage() {
     delayed_replay_runs_no_recovery_stage_case(Row::Delayed, &Verb::ALL, |_| {}).await;
@@ -1303,7 +1303,7 @@ async fn a_delayed_replay_runs_no_recovery_stage() {
 /// Wall-clock drift between the start of the first run and the canonical
 /// rebuild does not move the stored deadline when the test pins its clock.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_delayed_replay_pins_the_clock_across_wall_drift() {
     use std::sync::atomic::AtomicU64;
@@ -1376,7 +1376,7 @@ async fn delayed_replay_runs_no_recovery_stage_case(
 /// with zero authorization, attempt, signature or send; a ready 65 s control
 /// commits cleanly.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn cli_value_later_readiness_failure_blocks_signing() {
     use stellar_agent_core::approval::IntentPayload;
@@ -1705,7 +1705,7 @@ async fn cli_value_later_readiness_failure_blocks_signing() {
 /// (unhealthy, stale close time, future/invalid close time) before any account
 /// read, consent prompt, signer resolution, or send; a ready control commits.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn cli_value_readiness_before_account_matrix() {
     use stellar_agent_network::policy_state::{OperationStatus, PersistedWindowStore};
@@ -1852,7 +1852,7 @@ async fn cli_value_readiness_before_account_matrix() {
 /// independently of `submit_timeout_seconds` (1 s submit timeout permits a 1.3 s
 /// readiness probe; an over-budget probe refuses before account reads/signing).
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn cli_value_budget_is_independent_of_submit_timeout() {
     const OK_NAMES: [&str; 4] = [
@@ -1949,7 +1949,7 @@ async fn cli_value_budget_is_independent_of_submit_timeout() {
 /// signing/send), and canonical authority shortening refuses when remaining
 /// authority falls within the 30-second margin.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn classic_public_send_margin_matrix() {
     use stellar_agent_core::approval::IntentPayload;
@@ -2165,7 +2165,7 @@ async fn classic_public_send_margin_matrix() {
 /// forbid first send when recording crosses `send_by_ms`, and cut off
 /// `TRY_AGAIN_LATER` retries once the clock reaches `send_by_ms`.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn classic_public_attempt_send_by_matrix() {
     use crate::common::protected_write_fixture::ClockHand;
@@ -2427,7 +2427,7 @@ async fn classic_public_attempt_send_by_matrix() {
 /// `wallet.clock_error` across all four CLI value verbs before account reads,
 /// signing, or sending.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_readiness_clock_failure_matrix() {
     use std::sync::atomic::AtomicBool;

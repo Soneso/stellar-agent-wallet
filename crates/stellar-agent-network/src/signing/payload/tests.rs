@@ -542,7 +542,7 @@ mod checked_testnet {
 /// and lifetime, redacted `Debug`, and trait absence in both feature states.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn checked_payload_types_preserve_chain_and_ownership() {
     use crate::Testnet;
@@ -763,7 +763,7 @@ async fn checked_payload_types_preserve_chain_and_ownership() {
 /// Raw payload constructors refuse mainnet in exact refusal order while
 /// accepting testnet, Futurenet, and custom networks.
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn raw_payload_domains_keep_ordered_refusals() {
     use crate::signing::test_doubles::CountingSigner;
@@ -850,7 +850,7 @@ async fn raw_payload_domains_keep_ordered_refusals() {
 /// Checked-Testnet signing shares the claim and terminal interval checks in both builds.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn checked_testnet_signing_claims_and_checks_intervals() {
     use crate::checked::refusal::AuthorizedPathError;
@@ -990,7 +990,7 @@ fn signing_dependencies_preserve_recovery_and_payload_owners() {
 /// avoids clock, signer, and store effects.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn checked_transaction_payload_uses_capability_chain() {
     use crate::policy_state::DomainBinding;
@@ -1148,7 +1148,7 @@ async fn checked_transaction_payload_uses_capability_chain() {
 /// the inner payload in both builds.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn checked_soroban_payload_preserves_binding_and_order() {
     use crate::policy_state::DomainBinding;
@@ -1764,7 +1764,7 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
 /// literal vectors and signatures, including checked testnet transfers.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn all_signed_payload_kinds_keep_fixed_bytes() {
     use ed25519_dalek::{Signature as DalekSignature, VerifyingKey};
@@ -2466,7 +2466,7 @@ fn assert_payload_constructors_have_no_signing_primitives() {
 /// invokes no signing primitives.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn checked_payload_construction_has_no_signing_effects() {
     // Classic Testnet authorized construction: Open record and obligations unchanged,
@@ -2694,7 +2694,7 @@ async fn checked_payload_construction_has_no_signing_effects() {
 /// message-receipt continuation and claim-store ownership (`StoreMismatch`).
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn payload_migration_preserves_predecessor_authority() {
     use crate::checked::resolve::{
@@ -3027,7 +3027,7 @@ mod authorized {
 
     /// An authorization for another transaction hash builds no payload.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn another_transaction_hash_is_refused() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3049,7 +3049,7 @@ mod authorized {
     /// An authorization bound to a chain other than mainnet builds no
     /// payload.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_non_mainnet_authorization_is_refused() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3067,7 +3067,7 @@ mod authorized {
     /// A fee bump is a domain of its own and builds no transaction
     /// payload under a transaction authorization.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_fee_bump_is_refused_under_a_transaction_authorization() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3086,7 +3086,7 @@ mod authorized {
     /// signature over `SHA-256` of the preimage's XDR, and hands back the
     /// signed intent of the same authorization.
     #[tokio::test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     async fn the_approved_preimage_signs_once_and_yields_the_signed_intent() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3123,7 +3123,7 @@ mod authorized {
     /// another invocation, nonce, expiration ledger, network, consumer, or
     /// preimage type.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_preimage_the_authorization_does_not_name_is_refused() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3205,7 +3205,7 @@ mod authorized {
     /// authorization's signer is refused before the expected signer is
     /// compared, so a mismatch of both reports the address.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_preimage_bound_to_another_address_is_refused_first() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3236,7 +3236,7 @@ mod authorized {
     /// An expected signer other than the authorization's builds no
     /// payload.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn another_expected_signer_is_refused() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3262,7 +3262,7 @@ mod authorized {
     /// call is accepted at the issue time, refused before it and at the
     /// expiry, and fails when the clock cannot be read.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn the_constructor_reads_the_authorization_clock() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3298,7 +3298,7 @@ mod authorized {
     /// authorization's after one public-key call and before any
     /// signature.
     #[tokio::test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     async fn the_signing_call_refuses_another_signer_key() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3395,7 +3395,7 @@ mod authorized {
 
     /// A transaction callback forwards only to the authorization's signer key.
     #[tokio::test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     async fn forwarding_a_mainnet_transaction_checks_the_software_key() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3440,7 +3440,7 @@ mod authorized {
     /// The trusted target checks the authorization's signer binding even
     /// when the callback reports the authorized key itself.
     #[tokio::test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     async fn forwarding_a_mainnet_payload_to_another_software_key_is_refused() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3473,7 +3473,7 @@ mod authorized {
     /// Forwarding within the callback to the authorized key returns the
     /// same signature as the consuming wrapper.
     #[tokio::test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     async fn forwarding_a_mainnet_payload_to_the_same_software_key_matches() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3508,7 +3508,7 @@ mod authorized {
 
     /// A payload held until expiry refuses before the signing callback.
     #[tokio::test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     async fn the_signing_call_rechecks_freshness_on_the_authorization_clock() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3536,7 +3536,7 @@ mod authorized {
     }
 
     #[tokio::test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     async fn an_invalidated_soroban_payload_never_reaches_the_signer() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3570,7 +3570,7 @@ mod authorized {
     }
 
     #[tokio::test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     async fn a_soroban_claim_that_fails_to_persist_never_reaches_the_signer() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3600,7 +3600,7 @@ mod authorized {
     }
 
     #[tokio::test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     async fn a_late_soroban_signature_is_discarded() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3630,7 +3630,7 @@ mod authorized {
     /// A signature that does not verify under the authorization's signer
     /// is refused after the one signing call.
     #[tokio::test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     async fn a_signature_that_does_not_verify_is_refused() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3660,7 +3660,7 @@ mod authorized {
     /// address, and before comparing the expected signer.
     #[test]
     #[serial(keyring)]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn mainnet_soroban_chain_refusal_precedes_clock() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3836,7 +3836,7 @@ mod authorized {
     /// `mainnet-write` enabled.
     #[tokio::test]
     #[serial(keyring)]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     async fn mainnet_payload_alias_debug_and_fixed_bytes() {
         use ed25519_dalek::{Signature as DalekSignature, VerifyingKey};

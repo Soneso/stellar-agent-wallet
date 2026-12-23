@@ -110,7 +110,7 @@ pub(super) fn publish(
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn shared_delivery_requires_the_full_queued_reference() {
     for field in ["g", "s", "digest"] {
@@ -227,7 +227,7 @@ fn tombstone(fx: &mut Fx) {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn release_authority_follows_terminal_operation_states() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -265,7 +265,7 @@ fn release_authority_follows_terminal_operation_states() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn terminal_release_requires_committed_authority() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -341,7 +341,7 @@ fn terminal_release_requires_committed_authority() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn failed_release_keeps_the_committed_revocation() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -366,7 +366,7 @@ fn failed_release_keeps_the_committed_revocation() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn release_retries_after_terminal_commit() {
     use super::super::operations::{
@@ -494,7 +494,7 @@ fn release_retries_after_terminal_commit() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn maintenance_keeps_live_outcomes_and_reads_nothing_unenforced() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -555,7 +555,7 @@ fn maintenance_keeps_live_outcomes_and_reads_nothing_unenforced() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn consent_floor_uses_current_authenticated_scope() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -617,7 +617,7 @@ fn consent_floor_uses_current_authenticated_scope() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn mint_refreshes_floor_after_validation() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -773,7 +773,7 @@ fn continuation_after_floor(offset: i64) -> Result<MintedRecord, WindowStoreErro
 /// on a record of that kind decides at a floor above wall time, and
 /// maintenance reads the evidence.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn every_enforced_kind_reads_the_floor() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -852,7 +852,7 @@ fn every_enforced_kind_reads_the_floor() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn decision_time_selects_the_records_enforced_kind() {
     for kind in ENFORCED_KINDS {
@@ -881,7 +881,7 @@ fn decision_time_selects_the_records_enforced_kind() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn decision_time_reads_protected_storage_and_absent_ownership() {
     use super::super::operations::OperationProvenance;
@@ -1101,7 +1101,7 @@ fn use_after_floor(
 /// past the floor succeeds; X402Payment is listed, so that half covers the
 /// x402 fixture's test opt-out, not a production state.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn issued_authorization_cannot_outlive_the_floor() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();

@@ -295,7 +295,7 @@ fn leased_restriction(root: &Path, grants: &Path) -> ToolsetRestriction {
 }
 
 #[tokio::test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn attached_restriction_holds_the_lease_until_submission_returns() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -502,7 +502,7 @@ async fn restricted_approved_submission<'a>(
 /// A restricted submission leaves its approval unconsumed on disk while the
 /// restriction holds the grant lease, and consumes it once the lease drops.
 #[tokio::test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn restricted_submission_consumes_its_approval_after_the_lease_drops() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -534,7 +534,7 @@ async fn restricted_submission_consumes_its_approval_after_the_lease_drops() {
 /// consumption leaves it owed in the receipt, and the receipt repair the
 /// status call runs completes it.
 #[tokio::test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn owed_approval_consumption_is_completed_by_the_receipt_repair() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();

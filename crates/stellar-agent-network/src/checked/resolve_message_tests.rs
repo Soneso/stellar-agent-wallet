@@ -191,7 +191,7 @@ fn foreign_approval_witness(
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn message_entries_are_checked_chain_typed() {
     for authority in [Authority::Policy, Authority::Approval] {
@@ -234,7 +234,7 @@ async fn message_entries_are_checked_chain_typed() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn message_mint_binds_actual_chain_and_scoped_authority() {
     for authority in [Authority::Policy, Authority::Approval] {
@@ -742,7 +742,7 @@ async fn message_mint_binds_actual_chain_and_scoped_authority() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn message_consume_checks_identity_before_audit_and_cleanup() {
     for case in [
@@ -900,7 +900,7 @@ async fn message_consume_checks_identity_before_audit_and_cleanup() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn message_challenge_binds_network_key_domains_and_expiry() {
     let p = Payment::new("message-challenge", CheckedConsumer::X402Authenticated).await;
@@ -1016,7 +1016,7 @@ async fn message_challenge_binds_network_key_domains_and_expiry() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn message_receipt_is_single_use_across_restart_and_continuation() {
     use stellar_agent_core::policy::v1::criteria::state_store::{PolicyStateStore, WindowLimit};
@@ -1371,7 +1371,7 @@ async fn message_receipt_is_single_use_across_restart_and_continuation() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn message_receipt_owner_precedes_continuation_requests() {
     let p = Payment::new("message-owner", CheckedConsumer::X402Authenticated).await;
@@ -1404,7 +1404,7 @@ async fn message_receipt_owner_precedes_continuation_requests() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn authenticated_intent_names_its_message_parent() {
     let p = Payment::new("message-parent", CheckedConsumer::X402Authenticated).await;
@@ -1458,7 +1458,7 @@ macro_rules! pairing_case {
     ($name:ident, $case:literal, $expected:ident) => {
         #[tokio::test]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn $name() {
             pairing_refusal($case, P::$expected).await;
@@ -1489,7 +1489,7 @@ pairing_case!(
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn policy_authority_refuses_a_scope_mismatch() {
     use stellar_agent_core::protected::decision::{AuthorityScope, ProtectedDecision};
@@ -1544,7 +1544,7 @@ async fn policy_authority_refuses_a_scope_mismatch() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn captured_approval_end_bounds_message() {
     let mut p = Payment::unconsumed("message-original-end", Authority::Approval).await;
@@ -1575,7 +1575,7 @@ async fn captured_approval_end_bounds_message() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn missing_record_refuses_with_its_own_precondition() {
     let mut p = Payment::matching_payment_tools("message-missing-record").await;
@@ -1608,7 +1608,7 @@ async fn missing_record_refuses_with_its_own_precondition() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn message_mint_without_identity_refuses() {
     let p = Payment::unconsumed("message-no-operation", Authority::Approval).await;
@@ -1642,7 +1642,7 @@ async fn message_mint_without_identity_refuses() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn second_message_mint_refuses_reuse() {
     let p = Payment::unconsumed("message-nonce-replay", Authority::Approval).await;
@@ -1672,7 +1672,7 @@ async fn second_message_mint_refuses_reuse() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn used_parent_payment_refuses_after_revocation() {
     for case in [
@@ -1776,7 +1776,7 @@ async fn used_parent_payment_refuses_after_revocation() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn message_mint_leaves_the_operation_waiting() {
     let p = Payment::new("message-waiting", CheckedConsumer::X402Authenticated).await;
@@ -1829,7 +1829,7 @@ async fn message_mint_leaves_the_operation_waiting() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn authenticated_intent_evaluates_the_authenticated_rule() {
     let mut p = Payment::denying_authenticated("message-evaluated-tool").await;
@@ -1867,7 +1867,7 @@ async fn authenticated_intent_evaluates_the_authenticated_rule() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn message_branch_state_matrix() {
     for (case, expected) in [
@@ -1951,7 +1951,7 @@ async fn message_branch_state_matrix() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn message_revocation_refuses_before_consumption() {
     let p = Payment::unconsumed("message-revoked-consume", Authority::Approval).await;
@@ -1974,7 +1974,7 @@ async fn message_revocation_refuses_before_consumption() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn message_store_failures_preserve_authority() {
     for kind in [Authority::Policy, Authority::Approval] {
@@ -2006,7 +2006,7 @@ async fn message_store_failures_preserve_authority() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn message_expiry_and_invalidation_preserve_consent() {
     for kind in [Authority::Policy, Authority::Approval] {
@@ -2035,7 +2035,7 @@ async fn message_expiry_and_invalidation_preserve_consent() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn message_settled_cleanup_commits_peer_expiry() {
     let p = Payment::unconsumed("message-settled-maintenance", Authority::Policy).await;
@@ -2076,7 +2076,7 @@ async fn message_settled_cleanup_commits_peer_expiry() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn message_consume_foreign_profiles_precede_audit() {
     for poison in [false, true] {

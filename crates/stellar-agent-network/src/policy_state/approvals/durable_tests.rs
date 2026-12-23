@@ -64,7 +64,7 @@ fn refusal(result: Result<ApprovalWitness, WalletError>, code: &str, message: &s
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn durable_witness_requires_the_admitted_operation() {
     for kind in [
@@ -208,7 +208,7 @@ fn durable_witness_requires_the_admitted_operation() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn durable_operation_binding_preserves_policy_precedence() {
     let mut fx = Fx::new(300_000);
@@ -369,7 +369,7 @@ fn intent_proof_precedence(operation: Option<&[u8; 16]>, presence: bool) {
 macro_rules! durable_proof_order_test {
     ($name:ident, $verify:ident, $operation:expr, $presence:expr) => {
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn $name() {
             $verify($operation, $presence);
@@ -428,7 +428,7 @@ durable_proof_order_test!(
 );
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn durable_intent_proof_and_policy_precede_operation_binding() {
     let fx = IntentFx::new(300_000);
@@ -496,7 +496,7 @@ fn durable_intent_proof_and_policy_precede_operation_binding() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn locked_record_preserves_binding_and_refusal_order() {
     for consumed in [false, true] {
@@ -530,7 +530,7 @@ fn locked_record_preserves_binding_and_refusal_order() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn durable_facts_match_the_record_and_read_without_writing() {
     let mut fx = Fx::new(300_000);
@@ -659,7 +659,7 @@ fn durable_facts_match_the_record_and_read_without_writing() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn durable_witness_state_matrix() {
     let mut fx = Fx::new(300_000);
@@ -731,7 +731,7 @@ fn durable_witness_state_matrix() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn durable_scope_and_policy_are_current() {
     let mut fx = Fx::new(300_000);
@@ -873,7 +873,7 @@ fn durable_scope_and_policy_are_current() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn presented_attestation_must_match_the_record() {
     let mut fx = Fx::new(300_000);
@@ -959,7 +959,7 @@ fn presented_attestation_must_match_the_record() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn durable_envelope_bounds_refuse_alone() {
     for ttl in [300_000, 86_400_000] {
@@ -1013,7 +1013,7 @@ fn durable_envelope_bounds_refuse_alone() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn missing_intent_challenge_refuses_before_retention() {
     let mut fx = Fx::new(300_000);
@@ -1053,7 +1053,7 @@ fn missing_intent_challenge_refuses_before_retention() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn durable_x402_envelope_record_verifies() {
     let mut fx = Fx::x402(300_000);
@@ -1323,7 +1323,7 @@ impl IntentFx {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn durable_intent_clocks_and_signed_digest_survive_retry() {
     use sha2::Digest as _;
@@ -1388,7 +1388,7 @@ fn durable_intent_clocks_and_signed_digest_survive_retry() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn durable_intent_allow_preserves_approval_and_producer_contract() {
     use crate::checked::authority::ProtectedAuthority;
@@ -1449,7 +1449,7 @@ fn durable_intent_allow_preserves_approval_and_producer_contract() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn durable_subject_dispatch_and_receipt_challenge() {
     let fx = IntentFx::new(300_000);
@@ -1700,7 +1700,7 @@ fn scope_proof(
 /// consent, the durable verifier and the mint check refuse the record as
 /// revoked, and a lookup does not keep its operation waiting.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn a_revocation_after_the_waiting_expiry_stops_a_late_consent() {
     use super::super::operations::{BusinessId, LookupOutcome, OperationRecorder, OperationState};
@@ -1800,7 +1800,7 @@ fn a_revocation_after_the_waiting_expiry_stops_a_late_consent() {
 /// repeated commit of the same receipt with `approval.revoked` and keeps its
 /// file unchanged.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn a_revoked_record_refuses_a_repeat_of_its_consent() {
     let (fx, mut parts) = IntentFx::unconsented(300_000);
@@ -1844,7 +1844,7 @@ fn a_revoked_record_refuses_a_repeat_of_its_consent() {
 /// Under the current policy the intent, bound to the earlier digest, no
 /// longer matches the policy the decision names.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn durable_intent_consent_refuses_after_a_resign() {
     let fx = IntentFx::new(300_000);

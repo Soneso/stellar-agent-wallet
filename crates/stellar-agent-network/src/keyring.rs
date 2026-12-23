@@ -3129,7 +3129,7 @@ mod tests {
     /// Both payload kinds check the interval before and after the secret read.
     /// Interval failure skips the caller check; its guard otherwise spans signing.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn transaction_signing_rechecks_the_authorization_after_the_secret_read() {
         use crate::signing::software::KEY_ADDRESSES;

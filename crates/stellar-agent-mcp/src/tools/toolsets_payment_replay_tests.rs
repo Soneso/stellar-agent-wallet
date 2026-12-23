@@ -3,7 +3,7 @@ use super::super::pay::PreparedPaymentNonce;
 use stellar_xdr::Memo;
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn consumed_preparation_precedes_refreshed_envelope_binding() {
     consumed_preparation_binding_cases(&[]).await;
@@ -12,7 +12,7 @@ async fn consumed_preparation_precedes_refreshed_envelope_binding() {
 macro_rules! binding_refusal_test {
     ($name:ident, $case:literal) => {
         #[tokio::test]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring, clock)]
         #[serial_test::serial]
         async fn $name() {
             consumed_preparation_binding_cases(&[$case]).await;

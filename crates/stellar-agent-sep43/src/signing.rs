@@ -1875,7 +1875,7 @@ mod tests {
     /// authorization id in both builds.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn sign_soroban_auth_entry_authorized_signs_checked_testnet_v1_and_v2() {
         use ed25519_dalek::VerifyingKey;
@@ -1917,7 +1917,7 @@ mod tests {
     /// their exact wire code.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn sign_soroban_auth_entry_authorized_refuses_mismatched_bindings_before_key_access() {
         use stellar_agent_network::signing::test_support::TESTNET_SIGNER_SEED;
@@ -2029,7 +2029,7 @@ mod tests {
     /// check refuses it rather than `sep43.invalid_xdr`.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn sign_soroban_auth_entry_authorized_admitted_passes_muxed_to_authorization() {
         use stellar_agent_network::signing::test_support::TESTNET_SIGNER_SEED;
