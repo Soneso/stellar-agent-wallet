@@ -2074,7 +2074,7 @@ where
 /// alphabet, `JSON.parse`); when the input is not valid base64, falls back to
 /// direct raw-JSON parse. Returns an x402 error if both paths fail.
 ///
-/// Used by `x402_create_payment.rs` and `x402_authenticated_payment.rs`.
+/// Used by `x402_create_payment.rs` for both x402 payment tools.
 ///
 /// # Errors
 ///
@@ -2155,8 +2155,7 @@ pub(super) fn x402_canonical_asset(
 /// `network.mainnet_write_forbidden`), so an agent can branch on the specific
 /// failure instead of a single collapsed code.
 ///
-/// Used by `x402_create_payment.rs`, `x402_authenticated_payment.rs`, and
-/// `x402_parse_receipt.rs`.
+/// Used by `x402_create_payment.rs` and `x402_parse_receipt.rs`.
 ///
 /// # Redaction
 ///
@@ -22794,7 +22793,7 @@ pub(crate) mod tests {
         /// Family-(b) tool names: the handler decodes once and builds legs via a
         /// shared builder before calling `dispatch_gate_with_value`. Mirrors the
         /// `value_kind = "moves_value"` handlers in `dex_trade.rs`,
-        /// `vault.rs`, `x402_create_payment.rs`, `x402_authenticated_payment.rs`.
+        /// `vault.rs`, `x402_create_payment.rs`.
         const FAMILY_B_TOOLS: &[&str] = &[
             "stellar_dex_trade",
             "stellar_defindex_vault_deposit",

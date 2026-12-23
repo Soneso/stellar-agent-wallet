@@ -123,7 +123,10 @@ pub fn approval_subject_x402_authenticated(
     hasher.finalize().into()
 }
 
-fn x402_kind_subject(intent_digest: &[u8; 32], home_domain: Option<&str>) -> [u8; 32] {
+/// The approval subject of an x402 payment: [`approval_subject_x402_authenticated`]
+/// when `home_domain` is `Some`, and [`approval_subject_x402`] when it is `None`.
+#[must_use]
+pub fn x402_kind_subject(intent_digest: &[u8; 32], home_domain: Option<&str>) -> [u8; 32] {
     match home_domain {
         Some(domain) => approval_subject_x402_authenticated(intent_digest, domain),
         None => approval_subject_x402(intent_digest),
