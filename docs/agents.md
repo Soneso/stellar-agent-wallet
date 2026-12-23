@@ -247,12 +247,12 @@ Policy denials retain `policy.deny.*`. A balance floor denial retains
 After `network.protected_authorization_refused`, report the refusal to the operator.
 Do not switch networks. A retry requires fresh preparation and fresh approval.
 The operator reads the failed check in the `precondition` field of the warn-level
-log entry `mainnet authorization refused`.
+log entry `protected authorization refused`.
 
 The CLI words its refusals by stage; see
 [Mainnet write behavior](cli-reference/index.md#mainnet-write-behavior).
 Classic MCP uses
-`the mainnet write was refused before submission; nothing was sent`.
+`the protected write was refused before submission; nothing was sent`.
 A submission timeout has an unknown outcome. Reconcile it with
 `stellar_transaction_status`; do not apply authorization-refusal retry guidance.
 
@@ -330,7 +330,7 @@ server transaction instead. The complete testnet-only workflow is in
 
 A process that runs as the operator's OS user holds the operator's authority.
 Through the CLI it can re-enroll the owner key of an installation that holds no
-owner continuity records, a policy pin or a mainnet enablement nonce, and then
+owner continuity records, a policy pin or an enablement nonce, and then
 sign a policy of its own. With direct access to files and keyring entries it can
 delete the halt marker, and on Linux and Windows read the keyring entries. The
 wallet does not distinguish such a process from the operator.

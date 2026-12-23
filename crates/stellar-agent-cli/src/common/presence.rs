@@ -4,7 +4,7 @@
 //! protected consent records: a fresh assertion with user presence and user
 //! verification from an approval credential in the owner-signed policy,
 //! over a challenge the core issues for one pending entry. Bare `approve`
-//! and the direct confirmation of a classic mainnet write call it after
+//! and the direct confirmation of a protected classic write call it after
 //! they release the pending store, then reopen the store, read the current
 //! policy again and attest.
 //!
@@ -71,7 +71,7 @@ pub(crate) fn stored_intent(
     )
 }
 
-/// How the operator receives a mainnet ceremony URL.
+/// How the operator receives a passkey ceremony URL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OpenMode {
     Private,
@@ -174,7 +174,7 @@ pub(crate) async fn acquire_presence_with_mode(
         .await
         .map_err(|error| {
             if let Some(pair) = error.loopback_pair() {
-                crate::common::log_pair_refusal("mainnet presence", pair);
+                crate::common::log_pair_refusal("passkey consent", pair);
             }
             WalletError::Approval(
                 error

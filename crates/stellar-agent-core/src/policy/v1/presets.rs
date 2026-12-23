@@ -5131,7 +5131,7 @@ mod tests {
                         outcome.status,
                         RequirementStatus::Failed {
                             rules: vec![],
-                            detail: "the [mainnet] table is missing".to_owned(),
+                            detail: "the [protections] or [mainnet] table is missing".to_owned(),
                         },
                         "{} {}",
                         input.preset.name,

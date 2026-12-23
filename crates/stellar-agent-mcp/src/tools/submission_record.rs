@@ -222,8 +222,8 @@ pub(super) struct CommitRecord<'a> {
     pub(super) approval_dir: Option<std::path::PathBuf>,
     /// The caller's clock in unix milliseconds.
     pub(super) now_ms: u64,
-    /// The provenance of the governing mainnet decision, which the pending
-    /// audit row records; `None` off mainnet.
+    /// The provenance of the governing protected decision, which the pending
+    /// audit row records; `None` on standard testnet.
     pub(super) provenance: Option<stellar_agent_core::protected::decision::ProtectedProvenance>,
 }
 
@@ -1817,7 +1817,7 @@ mod tests {
             .seen()
             .into_iter()
             .filter(|fields| {
-                fields.get("message").map(String::as_str) == Some("mainnet authorization refused")
+                fields.get("message").map(String::as_str) == Some("protected authorization refused")
             })
             .map(|fields| {
                 (

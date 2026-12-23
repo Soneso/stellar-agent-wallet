@@ -3,7 +3,7 @@
 //! [`PresenceApprovalAuthority`] names a persisted protected profile;
 //! [`PresenceApprovalAuthority::load_current`] reads that profile's owner key,
 //! signed policy, pin and enablement from the wallet's own locations and
-//! returns the verified policy whose `mainnet.approval_credentials` decide
+//! returns the verified policy whose `approval_credentials` decide
 //! which assertions are protected consent on its actual chain. No HTTP request, overlay, or caller
 //! path enters the load, and no constructor accepts a path or a key.
 //!
@@ -159,7 +159,7 @@ pub fn same_policy(a: &VerifiedPolicy, b: &VerifiedPolicy) -> bool {
 }
 
 /// Checks a protected policy's loader-retained scope before interpreting consent
-/// and returns its mainnet body.
+/// and returns its protections body.
 pub(super) fn require_policy_scope<'a>(
     policy: &'a VerifiedPolicy,
     binding: &super::AttestationBinding<'_>,
@@ -394,7 +394,7 @@ impl PresenceApprovalAuthority {
         )
         .map_err(|error| unavailable(error.code()))?;
         // `protected::enablement::verify_enablement_bindings` already refuses a
-        // policy without a mainnet body, and `parse_approval_credentials`
+        // policy without a protections body, and `parse_approval_credentials`
         // refuses fewer than `PRESENCE_APPROVAL_CREDENTIALS_MIN` credentials;
         // this check restates that the returned policy lists a credential and
         // fails closed.

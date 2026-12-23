@@ -119,7 +119,7 @@
 //! profile's `classic_max_fee_per_op_stroops`: the selected fee in the full
 //! pipeline and `--build-only`, and the decoded envelope fee for decoded
 //! payments in `--sign-only` and `--submit-only` (opaque staged envelopes skip
-//! this fee cap and witness path). A mainnet profile without the cap refuses.
+//! this fee cap and witness path). A protected profile without the cap refuses.
 //! The signing and submitting stages then obtain the cross-check witness for
 //! built and decoded payments: the oracle re-reads the source account, the
 //! destination, the SEP-29 flag when it was read, and the source trustline of
@@ -8349,7 +8349,7 @@ pub(crate) mod tests {
                 .await;
             assert!(
                 run.message()
-                    .contains("A Ledger key cannot be enrolled as the mainnet signer"),
+                    .contains("A Ledger key cannot be enrolled as the profile's signer"),
                 "{}",
                 run.message()
             );
@@ -8964,7 +8964,7 @@ pub(crate) mod tests {
                 .into_iter()
                 .filter(|event| {
                     event.get("message").map(String::as_str)
-                        == Some("mainnet authorization refused")
+                        == Some("protected authorization refused")
                 })
                 .collect();
             assert_eq!(all.len(), 1, "{all:?}");

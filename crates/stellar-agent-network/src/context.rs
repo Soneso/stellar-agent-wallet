@@ -622,7 +622,7 @@ impl<C: CheckedChain> CheckedWriteContext<C> {
             tracing::warn!(
                 path = "mainnet_oracle_client",
                 precondition = P::WitnessOracleUnbound.label(),
-                "mainnet authorization refused"
+                "protected authorization refused"
             );
             return Err(CheckedAuthorizationError::Refused(P::WitnessOracleUnbound).into());
         }

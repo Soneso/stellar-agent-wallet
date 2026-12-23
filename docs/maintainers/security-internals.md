@@ -1711,7 +1711,7 @@ challenge = SHA-256(
 `lp(x)` is `u32be(len(x)) || x`. `tag(x)` is `0x00` when `x` is absent and
 `0x01 || x` when present. The intent digest is `ClassicIntent::digest()`. The
 subject is the classic envelope subject, the x402 subject with its home
-domain, or the trustline clawback opt-in digest; other kinds have no mainnet
+domain, or the trustline clawback opt-in digest; other kinds have no passkey
 consent path. The challenge lives for the shorter of 120 seconds and the
 entry's remaining life, on the monotonic and the wall clock, and verifies at
 most once. `crossOrigin` must be absent or false, and `topOrigin` absent.
@@ -2465,8 +2465,8 @@ digest and signature. A mainnet profile accepts an absent `chain` or
 with `chain = "stellar:testnet"`, and a standard testnet profile refuses the
 table under either name.
 
-The signed optional `mainnet.approval_origin` and
-`mainnet.approval_cert_spki_sha256` fields follow the credentials in canonical
+The signed optional `approval_origin` and
+`approval_cert_spki_sha256` fields follow the credentials in canonical
 scalar order. Omitted fields emit no bytes; policy version remains 2.
 The document digest covers both fields, so the policy fact digest needs no
 additional markers or fields.
@@ -2481,7 +2481,7 @@ signed values. Protected presence reads them: both fields select the
 relying-party ID, the exact origin, and the certificate pin that a ceremony
 binds, and their absence selects `localhost`.
 
-Every build requires `mainnet.approval_credentials` with 1 to 16 credentials
+Every build requires `approval_credentials` with 1 to 16 credentials
 in any policy with a `[protections]` or `[mainnet]` table; the loader, the minimum evaluator, the
 profile-body validator, and the canonicalizer share one parser, and the
 canonical form sorts the entries by raw credential ID.
@@ -3376,7 +3376,7 @@ The MCP protected commit gate admits a supplied proof from the durable record
 alone. A submission receipt holding the nonce refuses first, and an
 unreadable receipt store refuses before any record read. The gate then runs
 `verify_durable_approval` over the record's facts, the admitted operation ID
-and the presented attestation bytes. Its decision time is the mainnet authorization clock of
+and the presented attestation bytes. Its decision time is the protected authorization clock of
 the resolver and the mint, raised to the consent evidence floor for a kind
 that enforces delivery. Expiry is decided at that time, so clock rollback can
 revive an observed expiry because no durable watermark is stored. The verified record
@@ -3846,13 +3846,13 @@ reset unchanged. Status uses authenticated inspection and writes nothing.
 ### Operator authorization logs
 
 Each reported primary authorization refusal emits one warn-level entry with `path`,
-`precondition`, and message `mainnet authorization refused`. `precondition`
+`precondition`, and message `protected authorization refused`. `precondition`
 uses stable snake-case labels from `CheckedPrecondition`. The labels identify
 failed checks, not separate public wire codes. The public code remains
 `network.protected_authorization_refused`. Context entry refusal instead logs
 `mainnet write context refused`. The MCP identity mapper of the authenticated
 x402 tool does not log that refusal again. A failed cleanup after a refused
-Message consumption emits `mainnet authorization cleanup failed`. It is separate
+Message consumption emits `protected authorization cleanup failed`. It is separate
 from the primary refusal. Every other identity failure of the authenticated tool
 logs one warn-level `x402_authenticated_payment: mainnet identity gate aborted before payment`
 entry with `error_code`. On protected testnet, the text omits `mainnet`. A failed SEP-10 exchange also logs

@@ -73,16 +73,18 @@ enum Commands {
     /// Run the MCP stdio server.
     Mcp(commands::mcp::McpArgs),
 
-    /// Approve a pending approval: a terminal prompt on testnet, a pinned passkey on mainnet.
+    /// Approve a pending approval: a terminal prompt on standard testnet, a pinned passkey with mainnet protections.
     ///
     /// Provides:
     /// - `approve --id <nonce> --profile <name>`: read a pending approval from the store,
-    ///   render a wallet-controlled summary, and record the approval. A testnet
-    ///   profile prompts y/n at the terminal. A mainnet profile approves with a
-    ///   passkey, in the local browser or at the signed approval origin.
+    ///   render a wallet-controlled summary, and record the approval. A standard
+    ///   testnet profile prompts y/n at the terminal. A mainnet or protected
+    ///   testnet profile approves with a passkey, in the local browser or at the
+    ///   signed approval origin.
     /// - `approve --id <nonce> --profile <name> --yes`: approves without a prompt
-    ///   on testnet. A mainnet profile refuses it with
-    ///   `approve.yes_refused_on_mainnet`.
+    ///   on standard testnet. Mainnet refuses it with
+    ///   `approve.yes_refused_on_mainnet`, and protected testnet with
+    ///   `approval.presence_required`.
     /// - Subcommands: `revoke`, `gc`, `list`, `status`, `serve`, `operator`, and
     ///   `credential`.
     Approve(commands::approve::ApproveArgs),
@@ -111,7 +113,7 @@ enum Commands {
     ///
     /// Provides:
     /// - `accounts create` — create a new Stellar account on-chain via
-    ///   sponsored `CreateAccount` op or Friendbot (testnet only).
+    ///   sponsored `CreateAccount` op or Friendbot (standard testnet only).
     /// - `accounts deploy-c` — deploy a new OZ smart-account (C-account)
     ///   contract instance via Soroban `CreateContractV2`.
     Accounts(commands::accounts::AccountsArgs),
@@ -144,10 +146,11 @@ enum Commands {
 
     /// Send a payment from source to destination.
     ///
-    /// Enforces SEP-29 memo-required destinations. On mainnet only the full
-    /// pipeline runs, under the mainnet authorization; the staged modes, and
-    /// every mainnet run of a build without `mainnet-write`, refuse with
-    /// `network.mainnet_write_forbidden` before any RPC call. Protected testnet
+    /// Enforces SEP-29 memo-required destinations. With mainnet
+    /// protections only the full pipeline runs, under the checked authorization.
+    /// On mainnet the staged modes, and every run of a build without
+    /// `mainnet-write`, refuse with `network.mainnet_write_forbidden` before any
+    /// RPC call. Protected testnet
     /// refuses the staged modes with `profile.protected_writes_unavailable`.
     /// Supports three-stage pipeline: `--build-only`, `--sign-only <xdr>`,
     /// `--submit-only <xdr>`. Default: build → sign → submit atomically.

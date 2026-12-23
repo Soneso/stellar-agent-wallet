@@ -2541,7 +2541,7 @@ mod tests {
         assert!(
             outcome
                 .message()
-                .contains("mainnet.installation_nonce_sha256 must be a string"),
+                .contains("policy file parse failed: installation_nonce_sha256 must be a string"),
             "{}",
             outcome.message()
         );

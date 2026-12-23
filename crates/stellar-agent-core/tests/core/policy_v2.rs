@@ -956,7 +956,7 @@ fn mainnet_refuses_a_foreign_signed_chain() {
     assert!(
         matches!(
             err,
-            PolicyError::PolicyFileParseFailed { ref detail } if detail == "mainnet.chain must be a string"
+            PolicyError::PolicyFileParseFailed { ref detail } if detail == "chain must be a string"
         ),
         "{err:?}"
     );
@@ -3377,7 +3377,7 @@ fn threshold_aliases_and_duplicate_identities_refuse() {
     let error = refusal(&doc);
     assert_eq!(
         error,
-        "policy file parse failed: mainnet.cross_check_thresholds: multiple entries name the \
+        "policy file parse failed: cross_check_thresholds: multiple entries name the \
          same asset; configure one threshold per asset"
     );
     assert!(!error.contains(&sac));
@@ -3397,7 +3397,7 @@ fn threshold_aliases_and_duplicate_identities_refuse() {
     let error = refusal(&doc);
     assert_eq!(
         error,
-        "policy file parse failed: mainnet.cross_check_thresholds: an entry names the native \
+        "policy file parse failed: cross_check_thresholds: an entry names the native \
          asset's contract; set the native key instead"
     );
     assert!(!error.contains(&native_sac));
@@ -3801,7 +3801,7 @@ fn minimum_report_lists_every_requirement_with_its_status() {
         {
             RequirementStatus::Failed {
                 rules: vec![],
-                detail: "the [mainnet] table is missing".into(),
+                detail: "the [protections] or [mainnet] table is missing".into(),
             }
         } else {
             RequirementStatus::Passed
@@ -3820,12 +3820,12 @@ fn minimum_report_lists_every_requirement_with_its_status() {
         (
             "approval_cert_spki_sha256",
             "approval.cert_pin_without_origin",
-            "mainnet.approval_cert_spki_sha256 requires mainnet.approval_origin",
+            "approval_cert_spki_sha256 requires approval_origin",
         ),
         (
             "approval_origin",
             "approval.origin_without_cert_pin",
-            "mainnet.approval_origin requires mainnet.approval_cert_spki_sha256",
+            "approval_origin requires approval_cert_spki_sha256",
         ),
     ] {
         let mut singleton = FULL.parse::<DocumentMut>().unwrap();
@@ -4061,7 +4061,7 @@ fn bootstrap(doc: &DocumentMut) -> Bootstrap {
 }
 
 /// Asserts that `result` is a `PolicyFileParseFailed` error whose detail starts
-/// with `mainnet.{field} must be`.
+/// with `{field} must be`.
 fn assert_field_refused(result: &Bootstrap, field: &str, case: &str) {
     assert!(result.is_err(), "{case}: {result:?}");
     if let Err(error) = result {
@@ -4070,9 +4070,9 @@ fn assert_field_refused(result: &Bootstrap, field: &str, case: &str) {
 }
 
 /// Asserts that `error` is a `PolicyFileParseFailed` error whose detail starts
-/// with `mainnet.{field} must be`.
+/// with `{field} must be`.
 fn assert_field_error(error: &PolicyError, field: &str, case: &str) {
-    let prefix = format!("mainnet.{field} must be");
+    let prefix = format!("{field} must be");
     assert!(
         matches!(error, PolicyError::PolicyFileParseFailed { detail } if detail.starts_with(&prefix)),
         "{case}: {error:?}"
@@ -4484,7 +4484,7 @@ fn approval_fields_validate_at_policy_boundaries() {
     let mut unknown = bootstrap_doc;
     unknown["mainnet"]["mode"] = value("remote");
     assert!(
-        matches!(bootstrap(&unknown), Err(PolicyError::PolicyFileParseFailed { ref detail }) if detail.starts_with("mainnet: unknown key"))
+        matches!(bootstrap(&unknown), Err(PolicyError::PolicyFileParseFailed { ref detail }) if detail.starts_with("unknown key; the table of the mainnet protections accepts "))
     );
 }
 
@@ -4612,7 +4612,7 @@ fn approval_origin_closed_keys_precede_signature() {
         )
         .unwrap_err();
         assert!(
-            matches!(error, PolicyError::PolicyFileParseFailed { ref detail } if detail.starts_with("mainnet: unknown key")),
+            matches!(error, PolicyError::PolicyFileParseFailed { ref detail } if detail.starts_with("unknown key; the table of the mainnet protections accepts ")),
             "{error:?}"
         );
     }
@@ -4667,7 +4667,7 @@ fn runtime_binding_requirements_unchanged() {
             assert_eq!(
                 strict.to_string(),
                 PolicyError::PolicyFileParseFailed {
-                    detail: format!("mainnet.{missing} must be a string"),
+                    detail: format!("{missing} must be a string"),
                 }
                 .to_string()
             );

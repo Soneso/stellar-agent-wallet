@@ -176,7 +176,7 @@ pub enum AuthorityError {
     ApprovalRequired,
     /// The decision cannot be authority: a decision this build does not
     /// map, or a governing end that overflows.
-    #[error("mainnet authority internal error: {detail}")]
+    #[error("authority internal error: {detail}")]
     Internal {
         /// Non-secret diagnostic.
         detail: String,
@@ -196,7 +196,7 @@ pub enum AuthorityRefusal<E> {
     },
     /// The caller's gate refused.
     Gate(E),
-    /// The mainnet evaluation produced no decision.
+    /// The protected evaluation produced no decision.
     Refusal(ProtectedRefusal),
     /// The decision gives no authority.
     Internal(AuthorityError),
@@ -250,7 +250,7 @@ impl<'w> ProtectedAuthority<'w> {
             }
             (Decision::RequireApproval(_), None) => Err(AuthorityError::ApprovalRequired),
             _ => Err(AuthorityError::Internal {
-                detail: "the policy decision gives no mainnet authority".to_owned(),
+                detail: "the policy decision gives no authority".to_owned(),
             }),
         }
     }

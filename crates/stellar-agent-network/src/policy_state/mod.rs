@@ -489,9 +489,9 @@ pub enum WindowStoreError {
         stellar_agent_core::policy::pin::PinError,
     ),
 
-    /// The mainnet enablement nonce cannot be read. The reset changes no
+    /// The enablement nonce cannot be read. The reset changes no
     /// window state.
-    #[error("the mainnet enablement nonce cannot be read for the window state reset: {0}")]
+    #[error("the enablement nonce cannot be read for the window state reset: {0}")]
     ResetEnablementUnreadable(
         /// The nonce read failure.
         stellar_agent_core::error::ValidationError,
@@ -526,9 +526,9 @@ pub enum WindowStoreError {
     #[error("the authorization ledger already consumed these signed bytes")]
     DuplicateConsumption,
 
-    /// A mainnet authorization transition refused: a precondition of the mint,
+    /// A protected authorization transition refused: a precondition of the mint,
     /// the consumption, or the invalidation does not hold. The store file is not written.
-    #[error("the mainnet authorization ledger refused: {precondition}")]
+    #[error("the authorization ledger refused: {precondition}")]
     AuthorizationRefused {
         /// The broken precondition.
         precondition: crate::checked::CheckedPrecondition,

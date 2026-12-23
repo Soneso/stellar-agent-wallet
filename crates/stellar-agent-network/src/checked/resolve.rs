@@ -1263,7 +1263,7 @@ fn invalidate_after_refused_consume<C: CheckedChain>(
                 path = "consume_message_sign",
                 precondition,
                 id = ?id,
-                "mainnet authorization cleanup failed"
+                "protected authorization cleanup failed"
             );
         }
     }
@@ -1296,7 +1296,7 @@ fn report_detail<T>(
             path,
             precondition = precondition.label(),
             detail,
-            "mainnet authorization refused"
+            "protected authorization refused"
         );
     }
     result
@@ -8450,7 +8450,7 @@ mod tests {
         }
     }
 
-    /// The warnings the mainnet module logs while `f` runs.
+    /// The warnings the checked module logs while `f` runs.
     fn checked_warnings<T>(
         f: impl FnOnce() -> T,
     ) -> (T, Vec<std::collections::BTreeMap<String, String>>) {
@@ -8511,7 +8511,7 @@ mod tests {
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert_eq!(
             field(&warnings[0], "message"),
-            "mainnet authorization refused"
+            "protected authorization refused"
         );
         assert_eq!(field(&warnings[0], "path"), "consume_message_sign");
         assert_eq!(field(&warnings[0], "precondition"), "not_open");
@@ -8831,7 +8831,7 @@ mod tests {
             assert_eq!(warnings.len(), 1, "{case}: {warnings:?}");
             assert_eq!(
                 field(&warnings[0], "message"),
-                "mainnet authorization refused"
+                "protected authorization refused"
             );
             assert_eq!(field(&warnings[0], "path"), "consume_message_sign");
             assert_eq!(field(&warnings[0], "precondition"), expected.label());
@@ -8981,13 +8981,13 @@ mod tests {
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert_eq!(
             field(&warnings[0], "message"),
-            "mainnet authorization refused"
+            "protected authorization refused"
         );
         assert_eq!(field(&warnings[0], "path"), "consume_message_sign");
         assert_eq!(field(&warnings[0], "precondition"), "audit_not_anchored");
         assert_eq!(
             field(&warnings[1], "message"),
-            "mainnet authorization cleanup failed"
+            "protected authorization cleanup failed"
         );
         assert_eq!(field(&warnings[1], "path"), "consume_message_sign");
         assert_eq!(field(&warnings[1], "precondition"), "store_unavailable");

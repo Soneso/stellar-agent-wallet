@@ -437,7 +437,7 @@ impl WalletError {
                 reason: WitnessUnavailableReason::EnvelopeMismatch { part },
             }) => envelope_mismatch(part),
             Self::Network(NetworkError::ProtectedAuthorizationRefused) => {
-                "the mainnet write was refused".into()
+                "the protected write was refused".into()
             }
             Self::Network(NetworkError::PreSendTimeout { read, budget_secs }) => {
                 format!("the {read} did not answer within the pre-send budget of {budget_secs} s")
@@ -804,8 +804,8 @@ pub enum ApprovalFailure {
     #[error("{}", Self::PRESENCE_INVALID)]
     PresenceInvalid,
     /// The consent details a page renders differ from the current entry or
-    /// policy: when a mainnet challenge is requested or its assertion
-    /// returns, and when an approval on any other chain arrives from the
+    /// policy: when a protected challenge is requested or its assertion
+    /// returns, and when an approval on standard testnet arrives from the
     /// local or remote inbox with a view digest that is absent or is not the
     /// digest of the current entry. Nothing is attested.
     ///
@@ -2447,7 +2447,7 @@ pub enum ValidationError {
         minimum: crate::StellarAmount,
     },
 
-    /// A mainnet value call names no business id.
+    /// A protected value call names no business id.
     ///
     /// # Wire code
     ///
@@ -2509,7 +2509,7 @@ pub enum ValidationError {
         detail: &'static str,
     },
 
-    /// A mainnet status call names a business id that no retained operation
+    /// A status call names a business id that no retained operation
     /// or tombstone carries.
     ///
     /// # Wire code
@@ -2634,13 +2634,13 @@ impl ProtectedOracleGap {
     pub const fn text(self) -> &'static str {
         match self {
             Self::UrlMissing => {
-                "the mainnet profile sets no oracle_provider_url; mainnet enablement and \
-                 mainnet writes require an oracle endpoint run by another operator; set \
+                "the profile sets no oracle_provider_url; enablement and protected \
+                 writes require an oracle endpoint run by another operator; set \
                  oracle_provider_url and its providers.oracle record in the profile file"
             }
             Self::RecordMissing => {
-                "the mainnet profile sets oracle_provider_url without a providers.oracle \
-                 record; mainnet enablement and mainnet writes require the record; add \
+                "the profile sets oracle_provider_url without a providers.oracle \
+                 record; enablement and protected writes require the record; add \
                  providers.oracle with the oracle's operator and host and \
                  independent_of_primary = true to the profile file"
             }
@@ -3079,7 +3079,7 @@ pub enum NetworkError {
     /// that the authorization was refused. Distinct from
     /// [`NetworkError::MainnetWriteForbidden`], which a build without mainnet
     /// writes reports before any authorization exists.
-    #[error("the mainnet write was refused before submission; nothing was sent")]
+    #[error("the protected write was refused before submission; nothing was sent")]
     ProtectedAuthorizationRefused,
 
     /// The process uses a headless keyring backend, and a profile with mainnet
@@ -3384,8 +3384,8 @@ pub enum WitnessUnavailableReason {
     /// may use the profile threshold table.
     #[error(
         "cross-check unavailable: no cross-check threshold applies to asset '{asset}'; for \
-         a protected profile add it to [mainnet.cross_check_thresholds] of the signed policy, \
-         for any other to [cross_check_thresholds] in the profile file"
+         a protected profile add it to cross_check_thresholds in the signed policy, \
+         for any other to the [cross_check_thresholds] table of the profile file"
     )]
     NoThresholdForAsset {
         /// Canonical asset without a threshold.
@@ -4047,7 +4047,7 @@ pub enum WalletStateError {
 
     /// The system clock cannot supply a Unix timestamp in milliseconds.
     ///
-    /// Raised by the clock the mainnet authorization store, the signing
+    /// Raised by the clock the protected authorization store, the signing
     /// points, and the submit gate share. The wire code is the one every
     /// command reports for a clock it cannot read.
     ///
@@ -5552,8 +5552,8 @@ mod tests {
             .to_string(),
             format!(
                 "cross-check unavailable: no cross-check threshold applies to asset '{asset}'; \
-                 for a protected profile add it to [mainnet.cross_check_thresholds] of the signed policy, \
-                 for any other to [cross_check_thresholds] in the profile file"
+                 for a protected profile add it to cross_check_thresholds in the signed policy, \
+                 for any other to the [cross_check_thresholds] table of the profile file"
             )
         );
     }
@@ -7536,7 +7536,7 @@ mod tests {
             .any(|phrase| lower.contains(phrase))
         };
         let mut cases = vec![
-            (refused, "the mainnet write was refused"),
+            (refused, "the protected write was refused"),
             (
                 WalletError::Network(NetworkError::PreSendTimeout {
                     read: "probe".into(),
@@ -7602,7 +7602,7 @@ mod tests {
         }
         assert_eq!(
             text,
-            "the mainnet write was refused before submission; nothing was sent"
+            "the protected write was refused before submission; nothing was sent"
         );
         for forbidden_word in [
             "precondition",

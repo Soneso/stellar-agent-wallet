@@ -90,8 +90,8 @@ requirements! {
     OriginWithoutCertPin => "approval.origin_without_cert_pin",
 }
 
-/// The detail of every `[mainnet]` table requirement when the table is absent.
-const MISSING_TABLE: &str = "the [mainnet] table is missing";
+/// The detail of every requirement on the protections table when the table is absent.
+const MISSING_TABLE: &str = "the [protections] or [mainnet] table is missing";
 
 /// How a policy body fares against one requirement.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,7 +239,10 @@ pub fn evaluate(
         (!version_ok).then(|| "version must be 2 with a positive integer sequence".to_owned()),
     );
     let (mainnet, table_failure) = match super::schema::protections_item(doc) {
-        Ok(Some(item)) => (item.as_table_like(), "mainnet is not a table"),
+        Ok(Some(item)) => (
+            item.as_table_like(),
+            "[protections] or [mainnet] is not a table",
+        ),
         Ok(None) => (None, MISSING_TABLE),
         Err(_) => (None, super::schema::BOTH_PROTECTIONS_TABLES_DETAIL),
     };
@@ -313,11 +316,11 @@ pub fn evaluate(
             for (requirement, detail) in [
                 (
                     Requirement::CertPinWithoutOrigin,
-                    "mainnet.approval_cert_spki_sha256 requires mainnet.approval_origin",
+                    "approval_cert_spki_sha256 requires approval_origin",
                 ),
                 (
                     Requirement::OriginWithoutCertPin,
-                    "mainnet.approval_origin requires mainnet.approval_cert_spki_sha256",
+                    "approval_origin requires approval_cert_spki_sha256",
                 ),
             ] {
                 let failed = matches!(

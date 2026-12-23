@@ -5,14 +5,14 @@
 
 use stellar_agent_core::error::{NetworkError, WalletError};
 
-/// One precondition a mainnet authorization check or ledger transition found
+/// One precondition a protected authorization check or ledger transition found
 /// broken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum CheckedPrecondition {
     /// The profile name was not selected by a flag.
     NameSourceNotFlag,
-    /// The default profile cannot authorize mainnet writes.
+    /// The default profile cannot authorize protected writes.
     DefaultProfile,
     /// An endpoint override is forbidden.
     EndpointFlagRefused,
@@ -407,7 +407,7 @@ impl std::fmt::Display for CheckedPrecondition {
     }
 }
 
-/// A mainnet authorization refusal.
+/// A refusal of a protected authorization.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum CheckedAuthorizationError {
@@ -424,7 +424,7 @@ pub enum CheckedAuthorizationError {
     #[error("this build has no mainnet writes")]
     FeatureDisabled,
     /// A precondition does not hold.
-    #[error("mainnet authorization refused: {0}")]
+    #[error("authorization refused: {0}")]
     Refused(CheckedPrecondition),
     /// The durable total-budget accounting refuses the authorization's holds.
     #[error("{0}")]
@@ -650,7 +650,7 @@ impl AuthorizedPathError {
                 tracing::warn!(
                     path,
                     precondition = precondition.label(),
-                    "mainnet authorization refused"
+                    "protected authorization refused"
                 );
                 CheckedAuthorizationError::Refused(precondition).into()
             }

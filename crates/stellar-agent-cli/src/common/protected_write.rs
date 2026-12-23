@@ -1,5 +1,5 @@
-//! The steps every classic CLI verb takes on mainnet from the signer choice
-//! to the submit.
+//! The steps every classic CLI verb takes on a protected profile from the
+//! signer choice to the submit.
 //!
 //! [`authorize_and_submit`] takes mainnet and protected testnet through
 //! [`CheckedWriteContext`].
@@ -92,7 +92,7 @@ const WITHHELD_SENTENCE: &str = "The signature was withheld and nothing was sent
 const AUTHORIZATION_REFUSED: &str = "network.protected_authorization_refused";
 
 /// The sentence the enrolled-signer refusal gains for the Ledger choice.
-const LEDGER_ENROLLMENT_SENTENCE: &str = "A Ledger key cannot be enrolled as the mainnet signer: \
+const LEDGER_ENROLLMENT_SENTENCE: &str = "A Ledger key cannot be enrolled as the profile's signer: \
                                           profile enroll-signer takes --secret-env only.";
 
 /// Checks retained provenance and delivery before readiness or signing.
@@ -334,7 +334,7 @@ fn refusal_stage(step: PipelineStep) -> Option<InvalidationStage> {
     }
 }
 
-/// Renders a mainnet refusal from the post-confirmation rebuild or readiness
+/// Renders a protected refusal from the post-confirmation rebuild or readiness
 /// check on.
 ///
 /// `envelope` is the submit path's, so a policy denial keeps its

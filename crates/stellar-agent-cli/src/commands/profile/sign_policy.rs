@@ -144,7 +144,7 @@ pub(crate) struct SignPolicyArgs {
     /// Profile whose policy file should be signed.
     ///
     /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
-    /// A mainnet profile must be named with this flag.
+    /// A profile with mainnet protections must be named with this flag.
     #[arg(long = "profile", value_name = "NAME")]
     pub(crate) profile: Option<String>,
 
@@ -197,7 +197,7 @@ struct SignPolicyData {
     /// Maximum of the input sequence and the installed pin.
     #[serde(skip_serializing_if = "Option::is_none")]
     previous_sequence: Option<i64>,
-    /// Actions needed before mainnet writes or the next policy load.
+    /// Actions needed before protected writes or the next policy load.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
 }
@@ -694,7 +694,9 @@ pub(super) fn prepare_policy(
         prepared_raw = body.to_string();
     } else {
         if profile.chain_id.is_mainnet() {
-            warnings.push("Mainnet writes require a v2 policy body with [mainnet].".into());
+            warnings.push(
+                "Mainnet writes require a v2 policy body with [protections] or [mainnet].".into(),
+            );
         }
         if let Some(pinned) = pin {
             return Err((
@@ -3256,22 +3258,22 @@ pub(super) mod tests {
             (
                 with_list(&list(&invalid_id)),
                 "sign_policy.canonicalization_failed",
-                "mainnet.approval_credentials contains an invalid credential id",
+                "approval_credentials contains an invalid credential id",
             ),
             (
                 with_list(&list(&format!("{entry}, {entry}"))),
                 "sign_policy.canonicalization_failed",
-                "mainnet.approval_credentials contains a duplicate credential id",
+                "approval_credentials contains a duplicate credential id",
             ),
             (
                 with_list(&list(&invalid_key)),
                 "sign_policy.canonicalization_failed",
-                "mainnet.approval_credentials contains an invalid P-256 public key",
+                "approval_credentials contains an invalid P-256 public key",
             ),
             (
                 with_list(&list(&unknown)),
                 "sign_policy.canonicalization_failed",
-                "mainnet.approval_credentials contains an unknown field",
+                "approval_credentials contains an unknown field",
             ),
         ];
         for (body, code, detail) in cases {
@@ -3281,6 +3283,10 @@ pub(super) mod tests {
             assert_eq!(envelope["error"]["code"], code, "{detail}: {envelope}");
             let message = envelope["error"]["message"].as_str().unwrap();
             assert!(message.contains(detail), "{detail}: {message}");
+            assert!(
+                !message.contains("mainnet.approval_credentials"),
+                "{detail}: {message}"
+            );
             assert_eq!(after, body, "{detail}: the file is left byte-identical");
             assert!(
                 !stellar_agent_core::profile::schema::default_policy_window_state_path_for(
@@ -3966,12 +3972,9 @@ pub(super) mod tests {
                     assert_eq!(after, body);
                     if nonce == "present" {
                         assert_eq!(output["error"]["code"], "policy.policy_file_parse_failed");
-                        assert!(
-                            output["error"]["message"]
-                                .as_str()
-                                .unwrap()
-                                .contains("mainnet.installation_nonce_sha256 must be a string")
-                        );
+                        assert!(output["error"]["message"].as_str().unwrap().contains(
+                            "policy file parse failed: installation_nonce_sha256 must be a string"
+                        ));
                     } else {
                         assert_eq!(
                             output["error"]["code"],
@@ -4085,7 +4088,7 @@ pub(super) mod tests {
                     assert_eq!(
                         data["warnings"],
                         serde_json::json!([
-                            "Mainnet writes require a v2 policy body with [mainnet]."
+                            "Mainnet writes require a v2 policy body with [protections] or [mainnet]."
                         ])
                     );
                     assert!(data.get("sequence").is_none());
@@ -4298,7 +4301,9 @@ pub(super) mod tests {
         assert_eq!(status, 0, "{output}");
         assert_eq!(
             output["data"]["warnings"],
-            serde_json::json!(["Mainnet writes require a v2 policy body with [mainnet]."])
+            serde_json::json!([
+                "Mainnet writes require a v2 policy body with [protections] or [mainnet]."
+            ])
         );
         assert_eq!(
             load_signed_policy(&path, "operator", &owner, &mainnet.network_passphrase)

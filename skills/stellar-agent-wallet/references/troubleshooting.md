@@ -204,7 +204,7 @@ not switch networks. Report it to the operator.
 After `network.protected_authorization_refused`, report the refusal to the operator.
 Do not switch networks. A retry requires fresh preparation and fresh approval.
 The operator reads the failed check in the `precondition` field of the warn-level
-log entry `mainnet authorization refused`. Its `path` identifies the consumer.
+log entry `protected authorization refused`. Its `path` identifies the consumer.
 The stable snake-case precondition labels are not additional wire codes.
 `STELLAR_AGENT_LOG` overrides `RUST_LOG`; the default is `info` on stderr.
 
@@ -214,7 +214,7 @@ Stale policy or enablement reports `network.protected_write_refused` with
 instead identifies its prerequisite.
 
 The core and classic MCP message is
-`the mainnet write was refused before submission; nothing was sent`.
+`the protected write was refused before submission; nothing was sent`.
 For `network.protected_authorization_refused`, the CLI identifies the stage that refused the write.
 
 - At the signature stage, it reports `the protected write was refused; the signature was withheld and nothing was sent`.
@@ -419,7 +419,7 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 | `policy.protections_table_on_standard` | The policy contains `[protections]` or `[mainnet]` on a standard testnet profile. |
 | `policy.protections_chain_mismatch` | Protected testnet refuses an absent protections table or an absent `chain` key. A supplied `chain` must match the actual profile chain. Mainnet permits an absent table chain. |
 | `policy.sequence_rollback` | The policy is older than the installation pin, or uses v1 after a pin exists. |
-| `policy.pin_absent` | An installation with a mainnet enablement nonce has no readable pin, so every mainnet write and `profile enable-mainnet` refuse; no wallet command establishes a missing pin. Not agent-recoverable. When the message names a missing policy-state lock file, the pin entry still exists: a command that builds the V1 policy engine, such as starting the MCP server, recreates the lock file, and the nonce stays. When the pin itself is missing, the operator removes the keyring entry with service `stellar-agent-policy-window-<NAME>` and account `default-mainnet-enablement` with the platform keyring tool, runs `profile enable-mainnet --profile <NAME>`, which pins the installed signed policy and stores a new nonce, and signs the rebound policy at a higher sequence. That enablement trusts the installed signed policy and its owner, as a first enablement does. |
+| `policy.pin_absent` | An installation with an enablement nonce has no readable pin, so every protected write and `profile enable-mainnet` refuse; no wallet command establishes a missing pin. Not agent-recoverable. When the message names a missing policy-state lock file, the pin entry still exists: a command that builds the V1 policy engine, such as starting the MCP server, recreates the lock file, and the nonce stays. When the pin itself is missing, the operator removes the keyring entry with service `stellar-agent-policy-window-<NAME>` and account `default-mainnet-enablement` with the platform keyring tool, runs `profile enable-mainnet --profile <NAME>`, which pins the installed signed policy and stores a new nonce, and signs the rebound policy at a higher sequence. That enablement trusts the installed signed policy and its owner, as a first enablement does. |
 | `policy.owner_rotation_required` | A higher sequence changes owner without a previous-owner statement. Sign with `--previous-owner-secret-env` and install the policy before enrollment. |
 | `policy.owner_rotation_invalid` | The statement names other owners or does not verify for this policy body. Review and sign it with the pinned owner's seed. |
 | `enroll_owner_key.rotation_statement_required` | Enrolling a key other than the pinned owner requires an installed policy signed by the new owner and carrying a valid statement from the pinned owner. The message names the cause. No owner entry changes. Re-enrolling the pinned owner key needs no statement. Lock, pin, keyring and policy errors keep their own codes. |

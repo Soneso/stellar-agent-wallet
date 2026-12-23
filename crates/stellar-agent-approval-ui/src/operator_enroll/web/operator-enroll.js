@@ -1,5 +1,5 @@
 // Stellar Agent Wallet: interactive enrollment ceremony, for an operator
-// credential or a mainnet approval credential, on a loopback server or at a
+// credential or an approval credential, on a loopback server or at a
 // signed HTTPS origin.
 //
 // Same-origin, no build step. Served only after the operator's browser holds
@@ -62,8 +62,9 @@
       codeDomain: "stellar-agent-mainnet-approval-enrollment-confirmation:v1",
       confirmed:
         "The terminal prints the policy entry only after it accepts the code. The " +
-        "credential approves mainnet consent only after the owner adds it to " +
-        "mainnet.approval_credentials and signs the policy.",
+        "credential approves protected writes only after the owner adds it to " +
+        "[protections].approval_credentials (legacy [mainnet].approval_credentials " +
+        "is also accepted) and signs the policy.",
     },
   };
 

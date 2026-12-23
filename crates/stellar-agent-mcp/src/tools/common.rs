@@ -153,7 +153,7 @@ impl DispatchOutcome {
         }
     }
 
-    /// Lowers the governing lifetime of the carried mainnet decision to at
+    /// Lowers the governing lifetime of the carried protected decision to at
     /// most `ttl_ms`.
     fn bound_governing_ttl(&mut self, ttl_ms: u64) {
         let decision = match self {
@@ -253,7 +253,7 @@ impl GateEvaluation {
         }
     }
 
-    /// The gate evaluation of a mainnet decision; the effects move out of
+    /// The gate evaluation of a protected decision; the effects move out of
     /// the decision into the evaluation.
     fn protected(mut decision: ProtectedDecision) -> Self {
         Self {
@@ -264,7 +264,7 @@ impl GateEvaluation {
         }
     }
 
-    /// The gate evaluation of a mainnet denial.
+    /// The gate evaluation of a protected denial.
     fn denied(reason: DenyReason) -> Self {
         Self {
             decision: Decision::Deny(reason),
@@ -2940,7 +2940,7 @@ impl WalletServer {
     /// pass runs accounting expiry for each selected reservation before that
     /// reservation's endpoint reads.
     ///
-    /// On a mainnet profile the gate calls the pass only when
+    /// On a protected profile the gate calls the pass only when
     /// [`WalletServer::settlement_allowed`] holds, so its clients are the
     /// startup snapshot's, whose hosts the enablement binds.
     /// The recovery stage checks primary and oracle evidence for authenticated classic attempts through the committed recovery driver.
@@ -3639,7 +3639,7 @@ impl WalletServer {
     /// Shared gate core. `value` is `Some` for the value-carrying path
     /// ([`Self::dispatch_gate_with_value`]) and `None` for the args-derived path
     /// ([`Self::dispatch_gate`] / [`Self::dispatch_gate_with_views`]). `scope`
-    /// is the scope a mainnet evaluation covers.
+    /// is the scope a protected evaluation covers.
     ///
     /// The evaluation reads one instant, sampled through [`policy_now_ms`]
     /// right before it; a clock that cannot be read refuses with
@@ -4309,7 +4309,7 @@ pub(super) async fn protected_authority<'w>(
     };
     let Some(decision) = outcome.protected_decision() else {
         return Err(AuthorityRefusal::Internal(AuthorityError::Internal {
-            detail: "an admitted mainnet call carries no mainnet decision".to_owned(),
+            detail: "an admitted protected call carries no protected decision".to_owned(),
         }));
     };
     if proof.is_absent() {
@@ -4359,15 +4359,15 @@ pub(super) fn authority_refusal_result(
         }
         AuthorityRefusal::Gate(result) => result,
         AuthorityRefusal::Refusal(error) => {
-            tracing::debug!(error = ?error, "mainnet authority refused");
+            tracing::debug!(error = ?error, "protected authority refused");
             ledger_err_result(&WalletError::Internal(
                 stellar_agent_core::error::InternalError::UnexpectedState {
-                    detail: "unexpected mainnet evaluation refusal".to_owned(),
+                    detail: "unexpected protected evaluation refusal".to_owned(),
                 },
             ))
         }
         AuthorityRefusal::Internal(error) => {
-            tracing::debug!(error = %error, "mainnet authority refused");
+            tracing::debug!(error = %error, "protected authority refused");
             ledger_err_result(&WalletError::Internal(
                 stellar_agent_core::error::InternalError::UnexpectedState {
                     detail: error.to_string(),
@@ -4802,7 +4802,7 @@ pub(super) async fn verify_attestation_subject_gate(
     Ok(None)
 }
 
-/// Decides a complete mainnet proof of `nonce` for the call's admitted
+/// Decides a complete protected proof of `nonce` for the call's admitted
 /// `operation` and returns its witness.
 ///
 /// [`durable_proof_witness`] verifies the presented bytes against the
@@ -4906,7 +4906,7 @@ async fn protected_proof_gate(
 /// and binds it to the call's admitted `operation`. The approval inbox is not
 /// read.
 ///
-/// The decision time is the mainnet authorization clock the resolver and the
+/// The decision time is the protected authorization clock the resolver and the
 /// mint read, raised to the consent evidence floor when the record's kind
 /// enforces delivery. The record's operation
 /// must be `operation`; a consumed record of that operation still verifies
@@ -5022,7 +5022,7 @@ impl WalletServer {
     }
 
     /// The cross-check thresholds of the profile and the verified
-    /// mainnet policy.
+    /// protected policy.
     pub(super) fn protected_thresholds<'a>(
         &'a self,
         profile: &'a stellar_agent_core::profile::Profile,
@@ -6030,7 +6030,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// A mainnet clock that cannot be read refuses with the wallet's clock
+    /// An authorization clock that cannot be read refuses with the wallet's clock
     /// error, not a deadline label.
     #[test]
     #[serial_test::serial(keyring)]
@@ -7542,7 +7542,7 @@ pub(crate) mod tests {
     /// A gate whose evaluation instant cannot be read refuses with
     /// `wallet.clock_error` on each dispatch path, although the same calls
     /// allow under a readable clock and no criterion reads time; an allowed
-    /// testnet outcome carries its instant and no mainnet decision.
+    /// testnet outcome carries its instant and no protected decision.
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
@@ -9564,7 +9564,7 @@ pub(crate) mod tests {
             assert!(is_err);
             assert_eq!(code, "internal.unexpected_state");
             assert!(
-                message.contains("unexpected mainnet evaluation refusal"),
+                message.contains("unexpected protected evaluation refusal"),
                 "unexpected message: {message}"
             );
         }
@@ -11469,7 +11469,7 @@ pub(crate) mod tests {
             /// On the protected chain the consent is the production one: a challenge
             /// issued under the current owner-signed policy, an assertion of
             /// the test-support fixture credential over it, the core verifier
-            /// and the mainnet attester, for the operator's binding. For
+            /// and the protected attester, for the operator's binding. For
             /// another profile the returned blob is the version 5 HMAC of
             /// the same record under that profile's binding, which no gate of
             /// this profile accepts. A foreign testnet binding records the standard
@@ -11956,7 +11956,7 @@ pub(crate) mod tests {
         async fn dispatch_carries_evaluation_ttls_and_exact_confirmation_scope() {
             /// Asserts that `outcome` of `tool` is `Allow` with 600,000 ms
             /// under an allowing rule, and otherwise the rule's approval
-            /// requirement of 300 seconds; both carry the mainnet decision.
+            /// requirement of 300 seconds; both carry the protected decision.
             fn assert_carried(tool: &str, require: bool, outcome: &DispatchOutcome) {
                 assert!(outcome.protected_decision().is_some(), "{tool}");
                 match outcome {
@@ -12237,7 +12237,7 @@ pub(crate) mod tests {
         }
 
         /// An `Allow` preparation paired with an `Allow` commit stays `Allow`
-        /// on mainnet, with its 600,000 ms and its mainnet decision.
+        /// on mainnet, with its 600,000 ms and its protected decision.
         #[tokio::test]
         #[serial_test::serial(keyring)]
         #[serial_test::serial]
@@ -12628,7 +12628,7 @@ pub(crate) mod tests {
                     );
                     cases.push((format!("{decision} {proof}"), case));
                 }
-                // An outcome without a mainnet decision, and a decision whose
+                // An outcome without a protected decision, and a decision whose
                 // governing end overflows.
                 let overflow = stellar_agent_core::protected::decision::ProtectedDecision::for_test(
                     Decision::Allow,
@@ -17333,7 +17333,7 @@ pub(crate) mod tests {
         /// refuses with `policy.approval_required` and the exported witness
         /// refuses with `approval.expired`: the clock comparison at the signed
         /// expiry decides, with no observation recorded before it. One
-        /// millisecond past `end` on the mainnet authorization clock, the
+        /// millisecond past `end` on the protected authorization clock, the
         /// commit refuses with the uniform envelope, reads no seed and sends
         /// nothing.
         #[tokio::test]
@@ -17404,7 +17404,7 @@ pub(crate) mod tests {
                 "exported witness refuses at the signed expiry"
             );
             drop(store);
-            // The commit decides on the mainnet authorization clock just past
+            // The commit decides on the protected authorization clock just past
             // the signed expiry, where the consent's execution window is
             // still open: the durable proof refuses with the uniform envelope.
             let _clock = stellar_agent_network::clock::set_now_ms_for_test(end + 1);
@@ -20018,7 +20018,7 @@ pub(crate) mod tests {
                     .into_iter()
                     .filter(|fields| {
                         fields.get("message").is_some_and(|message| {
-                            message.contains("mainnet authorization refused")
+                            message.contains("protected authorization refused")
                         })
                     })
                     .collect();
@@ -22001,7 +22001,7 @@ pub(crate) mod tests {
                 .filter(|fields| {
                     fields
                         .get("message")
-                        .is_some_and(|message| message.contains("mainnet authorization refused"))
+                        .is_some_and(|message| message.contains("protected authorization refused"))
                 })
                 .map(|fields| {
                     (
@@ -22352,7 +22352,7 @@ pub(crate) mod tests {
                 .filter(|fields| {
                     fields
                         .get("message")
-                        .is_some_and(|message| message.contains("mainnet authorization refused"))
+                        .is_some_and(|message| message.contains("protected authorization refused"))
                 })
                 .collect();
             assert_eq!(refusals.len(), 1, "one log of the refusal: {refusals:?}");

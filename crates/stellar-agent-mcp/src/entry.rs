@@ -164,8 +164,8 @@ Options:
   -V, --version         Print the version and exit.
 
 The selected profile binds at startup and stays bound for the life of the
-process. A mainnet profile needs `--profile <NAME>`, including `--profile default`.
-STELLAR_AGENT_PROFILE never selects a mainnet profile."
+process. A profile with mainnet protections needs `--profile <NAME>`, including
+`--profile default`. STELLAR_AGENT_PROFILE never selects one."
     )
 }
 
@@ -1178,8 +1178,8 @@ mod tests {
         let usage = super::usage(super::INVOKED_NAME_ROUTE);
         assert!(usage.contains("--profile <NAME>"));
         assert!(usage.contains("STELLAR_AGENT_PROFILE"));
-        assert!(usage.contains("A mainnet profile needs `--profile <NAME>`"));
-        assert!(usage.contains("STELLAR_AGENT_PROFILE never selects a mainnet profile"));
+        assert!(usage.contains("A profile with mainnet protections needs `--profile <NAME>`"));
+        assert!(usage.contains("STELLAR_AGENT_PROFILE never selects one"));
         assert!(
             !usage.contains("Takes no arguments"),
             "the help text must not claim the binary takes no arguments"

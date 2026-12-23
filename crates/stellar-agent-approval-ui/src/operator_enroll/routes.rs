@@ -32,7 +32,7 @@
 //! against the challenge `enroll_challenge_post` issued (see
 //! `super::registration`) and hands the verified credential to the CLI. It
 //! never writes the credential store: the CLI persists an operator
-//! credential, or exports a mainnet approval credential, only after the
+//! credential, or exports an approval credential, only after the
 //! operator types the page's confirmation code at the terminal.
 //!
 //! # Error responses are distinguishable, not collapsed
@@ -553,7 +553,7 @@ fn verify_against_ceremony(
 /// 5. For an operator credential, a credential ID the store already holds
 ///    answers `409` `duplicate_credential_id`. The read takes no store lock,
 ///    and [`super::ConfirmedOperatorEnrollment::persist`] refuses a duplicate
-///    again under the store's write lock. A mainnet approval ceremony has no
+///    again under the store's write lock. An approval credential ceremony has no
 ///    store; the owner-signed policy parser refuses a duplicate ID.
 ///
 /// # Single-use enforcement

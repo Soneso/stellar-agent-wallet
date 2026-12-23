@@ -3,7 +3,7 @@
 //!
 //! Mainnet consent requires a verified assertion from an approval credential
 //! in the owner-signed policy, so a mainnet policy without
-//! `mainnet.approval_credentials` is incomplete: the server, read-only or
+//! `approval_credentials` is incomplete: the server, read-only or
 //! enabled for writes, refuses to start on it and names the missing
 //! requirement. The same body signed again with a credential starts.
 //!

@@ -113,7 +113,7 @@ pub(super) fn parse_thresholds(
     };
     let table = item
         .as_table_like()
-        .ok_or_else(|| parse_error("mainnet.cross_check_thresholds must be a table"))?;
+        .ok_or_else(|| parse_error("cross_check_thresholds must be a table"))?;
     let mut result = BTreeMap::new();
     let mut identities = Vec::new();
     for (key, value) in table.iter() {
@@ -134,11 +134,11 @@ pub(super) fn parse_thresholds(
     if let Some(conflict) = threshold_identity_conflict(&identities, passphrase) {
         return Err(parse_error(match conflict {
             ThresholdIdentityConflict::NativeContract { .. } => {
-                "mainnet.cross_check_thresholds: an entry names the native asset's contract; \
+                "cross_check_thresholds: an entry names the native asset's contract; \
                  set the native key instead"
             }
             ThresholdIdentityConflict::SameAsset { .. } => {
-                "mainnet.cross_check_thresholds: multiple entries name the same asset; \
+                "cross_check_thresholds: multiple entries name the same asset; \
                  configure one threshold per asset"
             }
         }));
@@ -161,7 +161,7 @@ pub fn check_signed_chain(
         Some(item) => {
             let chain = item
                 .as_str()
-                .ok_or_else(|| parse_error("mainnet.chain must be a string"))?;
+                .ok_or_else(|| parse_error("chain must be a string"))?;
             if chain == expected {
                 Ok(())
             } else {
@@ -198,7 +198,7 @@ fn parse_protections_fields(
     }
     let table = item
         .as_table_like()
-        .ok_or_else(|| parse_error("mainnet must be a table"))?;
+        .ok_or_else(|| parse_error("[protections] or [mainnet] must be a table"))?;
     check_signed_chain(table, requirements)?;
     let (approval_origin, approval_cert_spki_sha256) = super::approval_origin::parse_fields(table)?;
     let text = |key| {
@@ -206,14 +206,14 @@ fn parse_protections_fields(
             .get(key)
             .and_then(Item::as_str)
             .map(str::to_owned)
-            .ok_or_else(|| parse_error(format!("mainnet.{key} must be a string")))
+            .ok_or_else(|| parse_error(format!("{key} must be a string")))
     };
     let integer = |key| {
         table
             .get(key)
             .and_then(Item::as_integer)
             .and_then(|v| u32::try_from(v).ok())
-            .ok_or_else(|| parse_error(format!("mainnet.{key} must be a u32")))
+            .ok_or_else(|| parse_error(format!("{key} must be a u32")))
     };
     let unbound = allow_unbound
         && [
@@ -647,7 +647,7 @@ fn advances(
         PinState::Absent => {
             if crate::protected::enablement::has_enablement_nonce(profile).map_err(|_| {
                 PolicyError::PinUnusable {
-                    detail: "mainnet enablement unreadable".into(),
+                    detail: "enablement unreadable".into(),
                 }
             })? {
                 return Err(PolicyError::PinAbsent);
@@ -1530,7 +1530,7 @@ mod tests {
                     ),
                     Err(PolicyError::PolicyFileParseFailed { ref detail })
                         if detail
-                            == "mainnet.approval_cert_spki_sha256 must be 64 lowercase hex characters"
+                            == "approval_cert_spki_sha256 must be 64 lowercase hex characters"
                 ),
                 "{bad}"
             );

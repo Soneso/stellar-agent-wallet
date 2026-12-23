@@ -358,7 +358,8 @@ impl WalletServer {
                        after setup; every other action refuses. Payment commits exclude an \
                        unresolved source and sequence before signing. ok:true describes the \
                        primary endpoint observation; checked stellar_transaction_status recovery \
-                       establishes mainnet receipt finality. A toolset adds these gates; \
+                       establishes receipt finality on mainnet and protected testnet. \
+                       A toolset adds these gates; \
                        it does not restrict the native tools this server also exposes.",
         annotations(read_only_hint = false, destructive_hint = true)
     )]

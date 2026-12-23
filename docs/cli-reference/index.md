@@ -208,7 +208,7 @@ context has no admitted path, or the mainnet policy has no protections table.
 policy, enablement, or profile context, or one of them changed since the start.
 The message names the prerequisite. Resolver refusal uses
 `network.protected_authorization_refused`. Its core message is
-`the mainnet write was refused before submission; nothing was sent`.
+`the protected write was refused before submission; nothing was sent`.
 
 `network.protected_keyring_backend_unsupported` means
 `STELLAR_AGENT_KEYRING_BACKEND` is set to any value. `profile enable-mainnet`

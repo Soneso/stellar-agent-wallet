@@ -823,14 +823,10 @@ async fn checked_case(
                 [r#""deadline_within_margin""#],
                 "{name} submit deadline"
             );
+            let message = result["error"]["message"].as_str().unwrap();
+            assert!(!message.contains("mainnet"), "{name} {result}");
             if !mcp {
-                assert!(
-                    result["error"]["message"]
-                        .as_str()
-                        .unwrap()
-                        .contains("after signing"),
-                    "{name} {result}"
-                );
+                assert!(message.contains("after signing"), "{name} {result}");
             }
             // At expiry the sweep converts claimed holds to confirmed spend at claim time.
             let auth = &body["authorizations"][0];
@@ -1090,7 +1086,7 @@ pub(super) async fn dispatch(cli: crate::Cli) -> (i32, Value) {
         _ => unreachable!(),
     }
 }
-/// The `precondition` field of each warning whose message is the mainnet
+/// The `precondition` field of each warning whose message is the protected
 /// refusal log line and whose `path` is `path`.
 pub(crate) fn refusal_warnings(
     capture: &stellar_agent_test_support::WarningCapture,
@@ -1100,7 +1096,7 @@ pub(crate) fn refusal_warnings(
         .seen()
         .into_iter()
         .filter(|event| {
-            event.get("message").map(String::as_str) == Some("mainnet authorization refused")
+            event.get("message").map(String::as_str) == Some("protected authorization refused")
                 && event.get("path").map(String::as_str) == Some(&format!("{path:?}"))
         })
         .map(|event| event.get("precondition").cloned().unwrap_or_default())

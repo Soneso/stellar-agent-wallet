@@ -473,7 +473,7 @@ Exits `1` on refusal:
 - `enroll_owner_key.expected_address_mismatch`: `--expected-address` does not match.
 - `enroll_owner_key.entry_exists`: an owner key exists without `--force`.
 - `enroll_owner_key.rotation_statement_required`: the installed policy lacks a valid previous-owner statement or a signature from the key being enrolled. The message names the cause (`policy.owner_rotation_required`, `policy.owner_rotation_invalid`, or `policy.owner_signature_invalid`).
-- `policy.pin_absent`: the installation holds a mainnet enablement nonce or a policy pin, but its policy-state lock file or its pin is missing. The message names which one. Directory and lock restoration depend on successful earlier checks; see [Policy-state restoration](#policy-state-restoration) for the conditions and pin advancement. A pin under another window key needs that key configured again. For a missing pin, follow the recovery under [`profile enable-mainnet`](#profile-enable-mainnet).
+- `policy.pin_absent`: the installation holds an enablement nonce or a policy pin, but its policy-state lock file or its pin is missing. The message names which one. Directory and lock restoration depend on successful earlier checks; see [Policy-state restoration](#policy-state-restoration) for the conditions and pin advancement. A pin under another window key needs that key configured again. For a missing pin, follow the recovery under [`profile enable-mainnet`](#profile-enable-mainnet).
 - `profile.protections_enablement_invalid`: the enablement nonce cannot be read.
 - `policy.state_lock_busy`, `policy.state_lock_io`, `policy.pin_unusable`, and the verified-load codes such as `policy.sequence_rollback` or `policy.policy_file_load_failed` keep their own codes.
 - A keyring error: the platform keyring is unavailable.
@@ -643,7 +643,7 @@ Additional refusals:
   `requirement=approval_credentials` in either build.
 - `sign_policy.canonicalization_failed` also reports an empty or malformed
   `approval_credentials` list with a fixed detail, such as
-  `mainnet.approval_credentials contains an invalid P-256 public key`.
+  `approval_credentials contains an invalid P-256 public key`.
 - `policy.state_lock_busy`: the policy-state lock stays held through three
   attempts. The pin read before the seed waits for a writer. The publication
   takes the lock exclusively, so a reader, such as a running load, also holds
@@ -809,7 +809,7 @@ authority; strict loading still requires the binding fields.
 The nonce recheck and absent-pin write hold the state lock.
 A pin that appears during verification stays unchanged.
 A v1 policy refuses with `profile.enable_protections_precondition` and
-`sign a v2 policy before enabling mainnet`; an unsigned policy refuses with
+`sign a v2 policy before enabling the protections`; an unsigned policy refuses with
 `policy.policy_file_parse_failed`. Neither writes a nonce, pin, or audit row.
 An existing pin stays in place, including during nonce rotation.
 The ceremony records `mainnet_enablement_minted` through the
