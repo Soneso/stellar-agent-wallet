@@ -3316,6 +3316,7 @@ mod tests {
     #[serial_test::serial]
     async fn add_and_batch_add_pass_pin_overrides_to_the_manager() {
         use stellar_agent_core::audit_log::AuditEntry;
+        use stellar_agent_core::audit_log::test_helpers::testnet_rule_account;
         use stellar_agent_core::profile::schema::Profile;
         use stellar_agent_test_support::{StellarAgentHomeGuard, keyring_mock};
 
@@ -3406,13 +3407,12 @@ mod tests {
             .lock()
             .unwrap()
             .write_entry(AuditEntry::new_sa_context_rule_created_v2(
-                redact_strkey_first5_last5(ACCOUNT),
+                &testnet_rule_account(ACCOUNT),
                 1,
                 "default",
                 1,
                 0,
                 None,
-                "stellar:testnet",
                 "pins",
                 vec![],
                 vec![],

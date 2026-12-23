@@ -88,7 +88,7 @@
 //!   point at which a still-absent file is reported as a gap.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -104,7 +104,9 @@ use super::{
     entry::AuditEntry,
     rotation::{oldest_retained_seed, read_prune_marker},
     schema::{EventKind, ExecutableRefPin, ExecutableRefPinFirst8, ValueLegRecord, WasmHashPin},
-    signer_set::{ObservedSignerSet, SignerSetSnapshotV2, SignerSetView, SignerSetViewPayload},
+    signer_set::{
+        ObservedSignerSet, RuleAccount, SignerSetSnapshotV2, SignerSetView, SignerSetViewPayload,
+    },
     verify::{VerifyError, WalkedRows},
     writer::{
         AuditWriter, collect_sorted_rotated_siblings, prune_marker_path, utf8_log_file_name,
@@ -116,7 +118,9 @@ use super::{
 /// hash in full, the executable-reference pins aligned with them, and the
 /// override flags.
 ///
-/// Read from the rule's newest pin row when that row is a version-2 row
+/// Read from the rule's selected pin row (see
+/// [`AuditReader::find_latest_context_rule_pinned_hashes`]) when it is a
+/// version-2 row
 /// (`SaContextRuleCreatedV2`, `SaContextRulePinsUpdatedV2`), or a version-1
 /// row that pins no hash. The signing-time drift check compares a live
 /// executable with these hashes in all 32 bytes.
@@ -195,13 +199,13 @@ pub struct IncompletePinRecord {
     pub pinned_policy_executable_refs: Vec<Option<ExecutableRefPinFirst8>>,
 }
 
-/// The pin record of one rule, as its newest pin row records it.
+/// The pin record of one rule, as its selected pin row records it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ContextRulePinRecord {
     /// Every pinned hash is known in full.
     Complete(PinnedHashesRecord),
-    /// The newest pin row is a version-1 row that pins at least one hash by
+    /// The selected pin row is a version-1 row that pins at least one hash by
     /// its first eight bytes only.
     Incomplete(IncompletePinRecord),
 }
@@ -228,7 +232,8 @@ enum PinRowLists<'a> {
 /// `SaContextRulePinsUpdated` or `SaContextRulePinsUpdatedV2` row.
 struct PinRow<'a> {
     rule_id: u32,
-    smart_account: &'a str,
+    /// The account and network the row names.
+    account: RowAccount,
     /// Wire tag of the row kind, named in parse-error details.
     row_kind: &'static str,
     mutable_override: bool,
@@ -237,10 +242,10 @@ struct PinRow<'a> {
 }
 
 impl<'a> PinRow<'a> {
-    /// Returns the pin fields of `event_kind` when it is one of the four row
-    /// kinds that carry a rule's pin record, `None` for every other kind.
-    fn from_event_kind(event_kind: &'a EventKind) -> Option<Self> {
-        match event_kind {
+    /// Returns the pin fields of `entry` when it is one of the four row kinds
+    /// that carry a rule's pin record, `None` for every other kind.
+    fn from_entry(entry: &'a AuditEntry) -> Option<Self> {
+        match &entry.event_kind {
             EventKind::SaContextRuleCreated {
                 rule_id,
                 smart_account,
@@ -253,7 +258,7 @@ impl<'a> PinRow<'a> {
                 ..
             } => Some(Self {
                 rule_id: *rule_id,
-                smart_account,
+                account: RowAccount::new(entry, smart_account, None),
                 row_kind: "sa_context_rule_created",
                 mutable_override: *mutable_override,
                 unknown_override: *unknown_override,
@@ -276,7 +281,7 @@ impl<'a> PinRow<'a> {
                 ..
             } => Some(Self {
                 rule_id: *rule_id,
-                smart_account,
+                account: RowAccount::new(entry, smart_account, None),
                 row_kind: "sa_context_rule_pins_updated",
                 mutable_override: *mutable_override,
                 unknown_override: *unknown_override,
@@ -296,10 +301,11 @@ impl<'a> PinRow<'a> {
                 unknown_override,
                 pinned_verifier_executable_refs,
                 pinned_policy_executable_refs,
+                account_digest,
                 ..
             } => Some(Self {
                 rule_id: *rule_id,
-                smart_account,
+                account: RowAccount::new(entry, smart_account, *account_digest),
                 row_kind: "sa_context_rule_created_v2",
                 mutable_override: *mutable_override,
                 unknown_override: *unknown_override,
@@ -319,10 +325,11 @@ impl<'a> PinRow<'a> {
                 unknown_override,
                 pinned_verifier_executable_refs,
                 pinned_policy_executable_refs,
+                account_digest,
                 ..
             } => Some(Self {
                 rule_id: *rule_id,
-                smart_account,
+                account: RowAccount::new(entry, smart_account, *account_digest),
                 row_kind: "sa_context_rule_pins_updated_v2",
                 mutable_override: *mutable_override,
                 unknown_override: *unknown_override,
@@ -478,6 +485,109 @@ impl<'a> PinRow<'a> {
             });
         }
         Ok(())
+    }
+}
+
+/// The smart account and network a context-rule row names.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct RowAccount {
+    /// Smart-account C-strkey, redacted first-5-last-5.
+    smart_account_redacted: String,
+    /// `None` for a row of a release without the digest.
+    account_digest: Option<[u8; 32]>,
+    /// CAIP-2 chain id of the entry.
+    chain_id: Option<String>,
+}
+
+impl RowAccount {
+    /// The account and network the context-rule row in `entry` names.
+    fn new(
+        entry: &AuditEntry,
+        smart_account_redacted: &str,
+        account_digest: Option<[u8; 32]>,
+    ) -> Self {
+        Self {
+            smart_account_redacted: smart_account_redacted.to_owned(),
+            account_digest,
+            chain_id: entry.chain_id.clone(),
+        }
+    }
+
+    /// Whether a row that names `self` counts for `account`: the account of a
+    /// caller, or the one another row names.
+    ///
+    /// A row with a digest counts on the digest alone. A row without one
+    /// counts on the redacted account, and on the chain id where both sides
+    /// have one; it can belong to another account with the same redacted form.
+    fn counts_for(&self, account: &Self) -> bool {
+        if self.account_digest.is_some() {
+            return self.account_digest == account.account_digest;
+        }
+        self.smart_account_redacted == account.smart_account_redacted
+            && match (&self.chain_id, &account.chain_id) {
+                (Some(row), Some(chain_id)) => row == chain_id,
+                _ => true,
+            }
+    }
+
+    /// The group of the row among the rows of its rule id.
+    fn group(&self) -> RowGroup {
+        match self.account_digest {
+            Some(digest) => RowGroup::Digest(digest),
+            None => RowGroup::Redacted(self.smart_account_redacted.clone(), self.chain_id.clone()),
+        }
+    }
+}
+
+/// What the rows of one rule share in a scan over all accounts.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum RowGroup {
+    /// The account digest.
+    Digest([u8; 32]),
+    /// The redacted account and the chain id of rows without a digest.
+    Redacted(String, Option<String>),
+}
+
+impl From<&RuleAccount> for RowAccount {
+    fn from(account: &RuleAccount) -> Self {
+        Self {
+            smart_account_redacted: account.smart_account_redacted.clone(),
+            account_digest: Some(account.account_digest),
+            chain_id: Some(account.chain_id.clone()),
+        }
+    }
+}
+
+/// The accounts the `SaContextRuleDeleted` rows of a walk name, by rule id.
+///
+/// Rule ids are never reused on an account, so a deletion is final wherever
+/// its row lies in the log.
+#[derive(Default)]
+struct DeletedRules(HashMap<u32, Vec<RowAccount>>);
+
+impl DeletedRules {
+    /// Adds the deletion `entry` records, if it is a deletion row.
+    fn collect(&mut self, entry: &AuditEntry) {
+        if let EventKind::SaContextRuleDeleted {
+            rule_id,
+            smart_account,
+            account_digest,
+        } = &entry.event_kind
+        {
+            self.0.entry(*rule_id).or_default().push(RowAccount::new(
+                entry,
+                smart_account,
+                *account_digest,
+            ));
+        }
+    }
+
+    /// Whether a deletion removes a row of rule `rule_id` that names `row`: a
+    /// row counts for the account of the deletion as it does for a caller's.
+    fn removes(&self, rule_id: u32, row: &RowAccount) -> bool {
+        self.0
+            .get(&rule_id)
+            .is_some_and(|deletions| deletions.iter().any(|deletion| row.counts_for(deletion)))
     }
 }
 
@@ -655,24 +765,29 @@ impl AuditReader {
         Ok(None)
     }
 
-    /// Scans the rotated chain for the rule's pin record: the most-recent
-    /// pin row matching `(rule_id, smart_account_redacted)`, of either
-    /// version (`SaContextRuleCreated`, `SaContextRulePinsUpdated`,
-    /// `SaContextRuleCreatedV2`, `SaContextRulePinsUpdatedV2`).
+    /// Scans the rotated chain for the rule's pin record: the newest pin row
+    /// of `rule_id` with the digest of `account`, in any file. Only when the
+    /// log holds none, it is the newest pin row without a digest that names the
+    /// redacted account and, where the entry has one, the chain id. Pin rows are
+    /// `SaContextRuleCreated`, `SaContextRulePinsUpdated`,
+    /// `SaContextRuleCreatedV2` and `SaContextRulePinsUpdatedV2`.
+    ///
+    /// A row without a digest comes from an earlier release and can belong to
+    /// another account with the same redacted form, so a newer one never
+    /// replaces a row with the digest.
     ///
     /// Used by `managers::verifiers::verify_pinned_verifier_against_chain` and
     /// `verify_pinned_policy_against_chain` to derive the audit-log-expected hash
-    /// at signing time. Only the newest matching row inside the writer's
-    /// bound is the record: an incomplete newest row is returned as such and
-    /// never replaced by an older row, and a row past the writer's verified
-    /// tip or a quarantined row is never read.
+    /// at signing time. An incomplete record is returned as such and never
+    /// replaced by an older row without a digest, and a row past the writer's
+    /// verified tip or a quarantined row is never read.
     ///
     /// # Returns
     ///
-    /// - `Ok(Some(ContextRulePinRecord::Complete(record)))`: the newest pin
-    ///   row is a version-2 row, or a version-1 row that pins no hash; the
+    /// - `Ok(Some(ContextRulePinRecord::Complete(record)))`: the selected row
+    ///   is a version-2 row, or a version-1 row that pins no hash; the
     ///   record carries every pinned hash in full. Either list may be empty.
-    /// - `Ok(Some(ContextRulePinRecord::Incomplete(record)))`: the newest pin
+    /// - `Ok(Some(ContextRulePinRecord::Incomplete(record)))`: the selected
     ///   row is a version-1 row that pins at least one hash by its first
     ///   eight bytes.
     /// - `Ok(None)`: no matching row of any pin kind found. Callers treat this
@@ -691,43 +806,48 @@ impl AuditReader {
     pub fn find_latest_context_rule_pinned_hashes(
         &self,
         rule_id: u32,
-        smart_account_redacted: &str,
+        account: &RuleAccount,
     ) -> Result<Option<ContextRulePinRecord>, AuditLogIntegrityError> {
+        let account = RowAccount::from(account);
         let writer = self.lock_writer()?;
+        let mut without_digest = None;
         for file in bounded_files(&writer, self.hmac_key.as_ref())? {
-            let file = file?;
-            if let Some(record) = latest_pin_record(&file, rule_id, smart_account_redacted)? {
-                return Ok(Some(record));
+            let latest = latest_pin_records(&file?, rule_id, &account)?;
+            if latest.with_digest.is_some() {
+                return Ok(latest.with_digest);
             }
+            without_digest = without_digest.or(latest.without_digest);
         }
-        Ok(None)
+        Ok(without_digest)
     }
 
     /// Scans the full rotated chain and returns the pin records of installed
-    /// rules (the pin rows of both versions), deduplicated to the most-recent
-    /// row per `(rule_id, smart_account_redacted)`.
+    /// rules (the pin rows of both versions), one per rule.
     ///
     /// Reads the writer's bounded walk, so rows past the writer's verified tip
     /// and quarantined rows are not part of the result. Unlike
-    /// `find_latest_context_rule_pinned_hashes`, this method does NOT filter by
-    /// a specific `(rule_id, smart_account_redacted)` pair: it collects all
-    /// installed rules across the full log chain.
+    /// `find_latest_context_rule_pinned_hashes`, this method takes no account:
+    /// it collects all installed rules across the full log chain.
     ///
-    /// # Deduplication
+    /// # Grouping
     ///
-    /// If the same `(rule_id, smart_account_redacted)` appears more than once
-    /// (a pins-updated row after the created row), the MOST RECENT row wins.
-    /// Scan order is newest-file-first, newest-entry-last-within-file, the same
-    /// as the other `find_latest_*` methods.
+    /// Rows with an account digest belong to one rule when they share the rule
+    /// id and the digest. Rows without one belong to one rule when they share
+    /// the rule id, the redacted account and the entry's `chain_id`. The most
+    /// recent row of each rule gives its record and account. A record without a
+    /// digest is left out when one with a digest has the same rule id and
+    /// redacted account, and the row without a digest names the same chain or
+    /// none.
     ///
     /// # Returns
     ///
     /// A `Vec` of `(rule_id, smart_account_redacted, ContextRulePinRecord)` tuples,
-    /// deduplicated to the most-recent row per `(rule_id, smart_account)` (the
-    /// newest file wins on conflict) and sorted by `(rule_id, smart_account)`
-    /// ascending for deterministic output. A rule with an
-    /// `SaContextRuleDeleted` row for the same rule id and smart account is
-    /// left out; rule ids are never reused, so a deletion is final. Empty when
+    /// sorted by `(rule_id, smart_account)` ascending for deterministic output.
+    /// Two accounts with the same redacted form give two tuples with equal
+    /// first and second fields. A rule is left out when a
+    /// `SaContextRuleDeleted` row removes it: a deletion with a digest removes
+    /// the rows with that digest and the rows without one that count for its
+    /// account, a deletion without a digest only rows without one. Empty when
     /// the log is absent, contains no pin-record rows, or every pinned rule has
     /// been deleted.
     ///
@@ -744,14 +864,14 @@ impl AuditReader {
     }
 
     /// Returns the set of context-rule IDs that the local audit log records as
-    /// installed on `sa_address_redacted` but NOT subsequently deleted.
+    /// installed on `account` but NOT subsequently deleted.
     ///
     /// Reads the writer's bounded walk for all `SaContextRuleCreated` and
-    /// `SaContextRuleCreatedV2` rows whose `smart_account` field matches
-    /// `sa_address_redacted`, then subtracts any
-    /// `rule_id` that also has a matching `SaContextRuleDeleted` row for the
-    /// same address. The result is the audit-log's best view of "live" rule IDs
-    /// on this smart account.
+    /// `SaContextRuleCreatedV2` rows with the digest of `account`, and for
+    /// those without a digest that name its redacted form and chain id. It
+    /// leaves out each row that a `SaContextRuleDeleted` row removes, as
+    /// [`AuditReader::scan_all_context_rule_pin_records`] describes. The result
+    /// is the audit-log's best view of "live" rule IDs on this smart account.
     ///
     /// Used by `ContextRuleManager::list_active_context_rules` to cross-check
     /// the on-chain enumeration against the local audit record: a malicious RPC
@@ -761,9 +881,8 @@ impl AuditReader {
     /// # Returns
     ///
     /// - `Ok(ids)`: sorted `Vec<u32>` of rule IDs the audit log believes are
-    ///   installed. Empty when no matching rows exist or when every
-    ///   `SaContextRuleCreated` entry for this address has a corresponding
-    ///   `SaContextRuleDeleted` entry.
+    ///   installed. Empty when no matching rows exist or when a deletion
+    ///   removes each of them.
     /// - `Err(AuditLogIntegrityError)`: integrity violation or I/O error; MUST
     ///   NOT be silently mapped to `Ok(vec![])`.
     ///
@@ -774,39 +893,32 @@ impl AuditReader {
     /// snapshot validation.
     pub fn find_installed_context_rule_ids(
         &self,
-        sa_address_redacted: &str,
+        account: &RuleAccount,
     ) -> Result<Vec<u32>, AuditLogIntegrityError> {
+        let account = RowAccount::from(account);
         let writer = self.lock_writer()?;
-        let mut created_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        let mut deleted_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut created: BTreeSet<(u32, RowAccount)> = BTreeSet::new();
+        let mut deleted = DeletedRules::default();
         for file in bounded_files(&writer, self.hmac_key.as_ref())? {
             for (_, entry) in &file?.rows {
-                match &entry.event_kind {
-                    EventKind::SaContextRuleCreated {
-                        rule_id,
-                        smart_account,
-                        ..
-                    }
-                    | EventKind::SaContextRuleCreatedV2 {
-                        rule_id,
-                        smart_account,
-                        ..
-                    } if smart_account == sa_address_redacted => {
-                        created_ids.insert(*rule_id);
-                    }
-                    EventKind::SaContextRuleDeleted {
-                        rule_id,
-                        smart_account,
-                    } if smart_account == sa_address_redacted => {
-                        deleted_ids.insert(*rule_id);
-                    }
-                    _ => {}
+                deleted.collect(entry);
+                if matches!(
+                    entry.event_kind,
+                    EventKind::SaContextRuleCreated { .. }
+                        | EventKind::SaContextRuleCreatedV2 { .. }
+                ) && let Some(row) = PinRow::from_entry(entry)
+                    && row.account.counts_for(&account)
+                {
+                    created.insert((row.rule_id, row.account));
                 }
             }
         }
-        let mut live: Vec<u32> = created_ids.difference(&deleted_ids).copied().collect();
-        live.sort_unstable();
-        Ok(live)
+        let live: BTreeSet<u32> = created
+            .into_iter()
+            .filter(|(rule_id, row)| !deleted.removes(*rule_id, row))
+            .map(|(rule_id, _)| rule_id)
+            .collect();
+        Ok(live.into_iter().collect())
     }
 
     /// Scans the audit log for pending timelock operations on a given timelock
@@ -890,57 +1002,55 @@ impl AuditReader {
     }
 }
 
-/// Collects the pin records of installed rules in `files`, deduplicated to the
-/// newest row per `(rule_id, smart_account_redacted)` and sorted by that key.
-/// A rule with an `SaContextRuleDeleted` row for the same rule id and smart
-/// account is left out; rule ids are never reused, so a deletion is final.
+/// Collects the pin records of installed rules in `files`, grouped and sorted
+/// as [`AuditReader::scan_all_context_rule_pin_records`] documents.
 ///
-/// Files come newest first; within a file the last row of a key wins, and
+/// Files come newest first; within a file the last row of a rule wins, and
 /// across files the newest file's.
 fn all_pin_records(
     files: BoundedFiles<'_>,
 ) -> Result<Vec<(u32, String, ContextRulePinRecord)>, AuditLogIntegrityError> {
-    let mut latest: std::collections::HashMap<(u32, String), ContextRulePinRecord> =
-        std::collections::HashMap::new();
-    let mut deleted: std::collections::HashSet<(u32, String)> = std::collections::HashSet::new();
+    let mut latest: BTreeMap<(u32, RowGroup), (RowAccount, ContextRulePinRecord)> = BTreeMap::new();
+    let mut deleted = DeletedRules::default();
     for file in files {
         let file = file?;
-        let mut this_file: std::collections::HashMap<(u32, String), ContextRulePinRecord> =
-            std::collections::HashMap::new();
+        let mut this_file = BTreeMap::new();
         for (span, entry) in &file.rows {
-            if let Some(row) = PinRow::from_event_kind(&entry.event_kind) {
-                this_file.insert(
-                    (row.rule_id, row.smart_account.to_owned()),
-                    row.record(span.line)?,
-                );
-            } else if let EventKind::SaContextRuleDeleted {
-                rule_id,
-                smart_account,
-            } = &entry.event_kind
-            {
-                deleted.insert((*rule_id, smart_account.clone()));
+            deleted.collect(entry);
+            if let Some(row) = PinRow::from_entry(entry) {
+                let record = row.record(span.line)?;
+                this_file.insert((row.rule_id, row.account.group()), (row.account, record));
             }
         }
         // Keep the first-seen (newest) row per key, so a pins update in a
         // newer file wins over an older file's row.
-        for (key, record) in this_file {
-            latest.entry(key).or_insert(record);
+        for (key, newest) in this_file {
+            latest.entry(key).or_insert(newest);
         }
     }
-    let mut result: Vec<(u32, String, ContextRulePinRecord)> = latest
+    let (with_digest, mut records): (Vec<_>, Vec<_>) = latest
         .into_iter()
-        .filter(|(key, _)| !deleted.contains(key))
-        .map(|((rule_id, account), record)| (rule_id, account, record))
-        .collect();
-    result.sort_by_key(|(rule_id, account, _)| (*rule_id, account.clone()));
-    Ok(result)
+        .map(|((rule_id, _), (row, record))| (rule_id, row, record))
+        .filter(|(rule_id, row, _)| !deleted.removes(*rule_id, row))
+        .partition(|(_, row, _)| row.account_digest.is_some());
+    records.retain(|(rule_id, row, _)| {
+        !with_digest
+            .iter()
+            .any(|(id, account, _)| id == rule_id && row.counts_for(account))
+    });
+    records.extend(with_digest);
+    records.sort_by(|(a_id, a, _), (b_id, b, _)| {
+        (a_id, &a.smart_account_redacted).cmp(&(b_id, &b.smart_account_redacted))
+    });
+    Ok(records
+        .into_iter()
+        .map(|(rule_id, row, record)| (rule_id, row.smart_account_redacted, record))
+        .collect())
 }
 
 /// Pin records of installed rules in the log at `log_path`, as
 /// [`AuditReader::scan_all_context_rule_pin_records`] returns them, read
-/// without a writer and without its bound. A rule with an
-/// `SaContextRuleDeleted` row for the same rule id and smart account is left
-/// out; rule ids are never reused, so a deletion is final.
+/// without a writer and without its bound.
 ///
 /// Takes no lock: it serves the startup advisory when no writer can be
 /// opened, for example on a keyed log whose key did not load, and its result
@@ -1572,25 +1682,37 @@ fn latest_signer_set_view(
     Ok(best)
 }
 
-/// The pin record of the newest pin row of `file` for
-/// `(rule_id, smart_account_redacted)`, of either version.
-fn latest_pin_record(
+/// The newest pin records of one rule in one file, by the form of their row.
+#[derive(Default)]
+struct LatestPinRecords {
+    with_digest: Option<ContextRulePinRecord>,
+    without_digest: Option<ContextRulePinRecord>,
+}
+
+/// The records of the newest pin rows of `file`, of either version, for rule
+/// `rule_id` that count for `account`.
+fn latest_pin_records(
     file: &BoundedFile,
     rule_id: u32,
-    smart_account_redacted: &str,
-) -> Result<Option<ContextRulePinRecord>, AuditLogIntegrityError> {
-    let mut best = None;
+    account: &RowAccount,
+) -> Result<LatestPinRecords, AuditLogIntegrityError> {
+    let mut latest = LatestPinRecords::default();
     for (span, entry) in &file.rows {
         // The file is read oldest to newest, so the last match is the newest
         // record.
-        if let Some(row) = PinRow::from_event_kind(&entry.event_kind)
+        if let Some(row) = PinRow::from_entry(entry)
             && row.rule_id == rule_id
-            && row.smart_account == smart_account_redacted
+            && row.account.counts_for(account)
         {
-            best = Some(row.record(span.line)?);
+            let record = Some(row.record(span.line)?);
+            if row.account.account_digest.is_some() {
+                latest.with_digest = record;
+            } else {
+                latest.without_digest = record;
+            }
         }
     }
-    Ok(best)
+    Ok(latest)
 }
 
 /// The keys a signer-set state row is matched on: the rule, the redacted
@@ -2775,6 +2897,9 @@ mod tests {
     )]
     use super::*;
     use crate::audit_log::chain::ZERO_BLOCK_HASH;
+    use crate::audit_log::test_helpers::{
+        COLLIDING_ACCOUNTS, context_rule_created_row, testnet_rule_account, without_account_digest,
+    };
     use crate::audit_log::{
         entry::{AuditEntry, NewToolInvocation},
         schema::PolicyDecision,
@@ -2787,6 +2912,7 @@ mod tests {
         },
     };
     use crate::observability::RedactedStrkey;
+    use crate::profile::caip2::MAINNET_PASSPHRASE;
     use std::cell::RefCell;
     use std::rc::Rc;
     use std::sync::Arc;
@@ -3964,13 +4090,18 @@ mod tests {
                     }
                 }
                 "context_rule_pinned_hashes" => {
-                    match reader.find_latest_context_rule_pinned_hashes(1, "CDABC...12345") {
+                    match reader.find_latest_context_rule_pinned_hashes(
+                        1,
+                        &testnet_rule_account("CDABC...12345"),
+                    ) {
                         Err(AuditLogIntegrityError::ChainBroken { .. }) => {}
                         other => panic!("expected ChainBroken for tampered hash, got: {other:?}"),
                     }
                 }
                 "installed_context_rule_ids" => {
-                    match reader.find_installed_context_rule_ids("CDABC...12345") {
+                    match reader
+                        .find_installed_context_rule_ids(&testnet_rule_account("CDABC...12345"))
+                    {
                         Err(AuditLogIntegrityError::ChainBroken { .. }) => {}
                         other => panic!("expected ChainBroken for tampered hash, got: {other:?}"),
                     }
@@ -4254,6 +4385,7 @@ mod tests {
             unknown_override,
             pinned_verifier_executable_refs: vec![],
             pinned_policy_executable_refs: vec![],
+            account_digest: None,
         }
     }
 
@@ -4321,6 +4453,7 @@ mod tests {
         EventKind::SaContextRuleDeleted {
             smart_account: sa_redacted.to_owned(),
             rule_id,
+            account_digest: None,
         }
     }
 
@@ -4470,7 +4603,7 @@ mod tests {
         let reader = AuditReader::new(Arc::clone(&writer), None);
         let record = complete(
             reader
-                .find_latest_context_rule_pinned_hashes(5, "CDABC...12345")
+                .find_latest_context_rule_pinned_hashes(5, &testnet_rule_account("CDABC...12345"))
                 .unwrap(),
         );
         assert_eq!(record.pinned_verifier_hashes[0].as_bytes(), &pinned);
@@ -4553,7 +4686,7 @@ mod tests {
         let reader = AuditReader::new(Arc::clone(&writer), None);
         let record = complete(
             reader
-                .find_latest_context_rule_pinned_hashes(5, "CDABC...12345")
+                .find_latest_context_rule_pinned_hashes(5, &testnet_rule_account("CDABC...12345"))
                 .unwrap(),
         );
         assert_eq!(
@@ -4661,7 +4794,7 @@ mod tests {
             }
             let reader = AuditReader::new(Arc::clone(&writer), None);
             let err = reader
-                .find_latest_context_rule_pinned_hashes(5, "CDABC...12345")
+                .find_latest_context_rule_pinned_hashes(5, &testnet_rule_account("CDABC...12345"))
                 .expect_err(case);
             assert!(
                 matches!(err, AuditLogIntegrityError::ParseError { line: 1, .. }),
@@ -4697,7 +4830,7 @@ mod tests {
         std::fs::write(&path, serde_json::to_string(&value).unwrap() + "\n").unwrap();
         let reader = AuditReader::new(Arc::clone(&writer), None);
         let err = reader
-            .find_latest_context_rule_pinned_hashes(5, "CDABC...12345")
+            .find_latest_context_rule_pinned_hashes(5, &testnet_rule_account("CDABC...12345"))
             .expect_err("a prefix hash in a version-2 row is refused");
         assert!(
             matches!(err, AuditLogIntegrityError::ParseError { line: 1, .. }),
@@ -4728,7 +4861,7 @@ mod tests {
         let reader = AuditReader::new(Arc::clone(&writer), None);
         let record = complete(
             reader
-                .find_latest_context_rule_pinned_hashes(7, "CDABC...12345")
+                .find_latest_context_rule_pinned_hashes(7, &testnet_rule_account("CDABC...12345"))
                 .unwrap(),
         );
 
@@ -4768,6 +4901,7 @@ mod tests {
             pinned_verifier_executable_refs: verifier_refs,
             pinned_policy_executable_refs: vec![],
             reason,
+            account_digest: None,
         }
     }
 
@@ -4840,7 +4974,7 @@ mod tests {
         let reader = AuditReader::new(Arc::clone(&writer), None);
         let record = complete(
             reader
-                .find_latest_context_rule_pinned_hashes(5, "CDABC...12345")
+                .find_latest_context_rule_pinned_hashes(5, &testnet_rule_account("CDABC...12345"))
                 .unwrap(),
         );
         assert_eq!(record.pinned_verifier_hashes, vec![h(0xbb)]);
@@ -4893,7 +5027,7 @@ mod tests {
         let reader = AuditReader::new(Arc::clone(&writer), None);
         let record = complete(
             reader
-                .find_latest_context_rule_pinned_hashes(5, "CDABC...12345")
+                .find_latest_context_rule_pinned_hashes(5, &testnet_rule_account("CDABC...12345"))
                 .unwrap(),
         );
         assert_eq!(record.pinned_verifier_hashes, vec![h(0xaa)]);
@@ -4933,7 +5067,7 @@ mod tests {
         let reader = AuditReader::new(Arc::clone(&writer), None);
         let record = complete(
             reader
-                .find_latest_context_rule_pinned_hashes(4, "CDABC...12345")
+                .find_latest_context_rule_pinned_hashes(4, &testnet_rule_account("CDABC...12345"))
                 .unwrap(),
         );
         assert_eq!(record.pinned_verifier_hashes, vec![h(0xaa)]);
@@ -4994,7 +5128,10 @@ mod tests {
             let reader = AuditReader::new(Arc::clone(&writer), None);
             let record = complete(
                 reader
-                    .find_latest_context_rule_pinned_hashes(1, "CDABC...12345")
+                    .find_latest_context_rule_pinned_hashes(
+                        1,
+                        &testnet_rule_account("CDABC...12345"),
+                    )
                     .unwrap(),
             );
             assert_eq!(record.pinned_verifier_hashes, vec![h(0xbb)], "{label}");
@@ -5041,7 +5178,7 @@ mod tests {
         }
         let reader = AuditReader::new(Arc::clone(&writer), None);
         let err = reader
-            .find_latest_context_rule_pinned_hashes(5, "CDABC...12345")
+            .find_latest_context_rule_pinned_hashes(5, &testnet_rule_account("CDABC...12345"))
             .expect_err("a malformed newer record is refused");
         assert!(
             matches!(err, AuditLogIntegrityError::ParseError { line: 2, .. }),
@@ -5084,7 +5221,7 @@ mod tests {
         }
         let reader = AuditReader::new(Arc::clone(&writer), None);
         let err = reader
-            .find_latest_context_rule_pinned_hashes(5, "CDABC...12345")
+            .find_latest_context_rule_pinned_hashes(5, &testnet_rule_account("CDABC...12345"))
             .expect_err("an inconsistent record is refused");
         match err {
             AuditLogIntegrityError::ParseError { line: 1, detail } => assert!(
@@ -5136,7 +5273,7 @@ mod tests {
         let reader = AuditReader::new(Arc::clone(&writer), None);
         let record = incomplete(
             reader
-                .find_latest_context_rule_pinned_hashes(5, "CDABC...12345")
+                .find_latest_context_rule_pinned_hashes(5, &testnet_rule_account("CDABC...12345"))
                 .unwrap(),
         );
         assert_eq!(record.row_kind, "sa_context_rule_created");
@@ -5153,7 +5290,7 @@ mod tests {
 
         let empty = complete(
             reader
-                .find_latest_context_rule_pinned_hashes(6, "CDABC...12345")
+                .find_latest_context_rule_pinned_hashes(6, &testnet_rule_account("CDABC...12345"))
                 .unwrap(),
         );
         assert!(empty.pinned_verifier_hashes.is_empty());
@@ -5162,7 +5299,7 @@ mod tests {
 
         let policy_only = incomplete(
             reader
-                .find_latest_context_rule_pinned_hashes(7, "CDABC...12345")
+                .find_latest_context_rule_pinned_hashes(7, &testnet_rule_account("CDABC...12345"))
                 .unwrap(),
         );
         assert_eq!(policy_only.row_kind, "sa_context_rule_pins_updated");
@@ -5174,9 +5311,10 @@ mod tests {
         assert!(matches!(all[2].2, ContextRulePinRecord::Incomplete(_)));
     }
 
-    /// Selection takes the newest pin row across both versions, in one file
-    /// and across rotation, and an incomplete newest record is returned as
-    /// such: the read never falls back to an older complete row.
+    /// Among rows without a digest, selection takes the newest across both
+    /// versions, in one file and across rotation, and an incomplete newest
+    /// record is returned as such: the read never falls back to an older
+    /// complete row.
     #[test]
     fn pin_record_selection_spans_both_versions_without_fallback() {
         use crate::audit_log::schema::PinsUpdateReason;
@@ -5234,7 +5372,10 @@ mod tests {
             let reader = AuditReader::new(Arc::clone(&writer), None);
             let record = incomplete(
                 reader
-                    .find_latest_context_rule_pinned_hashes(5, "CDABC...12345")
+                    .find_latest_context_rule_pinned_hashes(
+                        5,
+                        &testnet_rule_account("CDABC...12345"),
+                    )
                     .unwrap(),
             );
             assert_eq!(
@@ -5254,7 +5395,10 @@ mod tests {
             let reader = AuditReader::new(Arc::clone(&writer), None);
             let record = complete(
                 reader
-                    .find_latest_context_rule_pinned_hashes(5, "CDABC...12345")
+                    .find_latest_context_rule_pinned_hashes(
+                        5,
+                        &testnet_rule_account("CDABC...12345"),
+                    )
                     .unwrap(),
             );
             assert_eq!(
@@ -5290,7 +5434,7 @@ mod tests {
         let reader = AuditReader::new(Arc::clone(&writer), None);
         // Different rule_id: must not match.
         let result = reader
-            .find_latest_context_rule_pinned_hashes(99, "CDABC...12345")
+            .find_latest_context_rule_pinned_hashes(99, &testnet_rule_account("CDABC...12345"))
             .unwrap();
         assert!(result.is_none());
     }
@@ -5334,7 +5478,7 @@ mod tests {
         let reader = AuditReader::new(Arc::clone(&writer), None);
         let record = complete(
             reader
-                .find_latest_context_rule_pinned_hashes(1, "CDABC...12345")
+                .find_latest_context_rule_pinned_hashes(1, &testnet_rule_account("CDABC...12345"))
                 .unwrap(),
         );
 
@@ -5522,6 +5666,311 @@ mod tests {
         }
     }
 
+    // ── 17b. Rows of another account or network ───────────────────────────────
+
+    /// The caller's account, a second account with the same redacted form on
+    /// the same network, and the caller's account on the other network.
+    fn caller_twin_and_other_network() -> [RuleAccount; 3] {
+        let [account, twin] = COLLIDING_ACCOUNTS;
+        [
+            testnet_rule_account(account),
+            testnet_rule_account(twin),
+            RuleAccount::new(MAINNET_PASSPHRASE, "stellar:mainnet", account),
+        ]
+    }
+
+    /// `row` in the form with or without a digest.
+    fn in_form(row: AuditEntry, digest: bool) -> AuditEntry {
+        if digest {
+            row
+        } else {
+            without_account_digest(row)
+        }
+    }
+
+    /// What the three readers return over a log of `rows`: the first byte of
+    /// the verifier pin selected for `caller`, whether rule 7 is installed on
+    /// it, and the first bytes the scan lists, sorted.
+    fn read_rule_7(rows: Vec<AuditEntry>, caller: &RuleAccount) -> (Option<u8>, bool, Vec<u8>) {
+        let dir = TempDir::new().unwrap();
+        let writer = open_writer(tmp_log(&dir));
+        for row in rows {
+            writer.lock().unwrap().write_entry(row).unwrap();
+        }
+        let first_byte = |record| complete(Some(record)).pinned_verifier_hashes[0].as_bytes()[0];
+        let reader = AuditReader::new(writer, None);
+        let selected = reader
+            .find_latest_context_rule_pinned_hashes(7, caller)
+            .unwrap()
+            .map(first_byte);
+        let installed = reader.find_installed_context_rule_ids(caller).unwrap();
+        assert!(installed.is_empty() || installed == [7], "{installed:?}");
+        let mut listed: Vec<u8> = reader
+            .scan_all_context_rule_pin_records()
+            .unwrap()
+            .into_iter()
+            .map(|(rule_id, account, record)| {
+                assert_eq!((rule_id, account.as_str()), (7, "CAAAA...ABSC4"));
+                first_byte(record)
+            })
+            .collect();
+        listed.sort_unstable();
+        (selected, !installed.is_empty(), listed)
+    }
+
+    /// A row of the twin or of the other network counts for the caller only
+    /// when it has no digest and names the caller's chain, and then replaces
+    /// only a row without a digest. The caller's row pins `0xaa`, the other
+    /// `0xbb`.
+    #[test]
+    fn pin_readers_separate_accounts_and_networks() {
+        let [caller, twin, mainnet] = caller_twin_and_other_network();
+        const OWN: u8 = 0xaa;
+        const OTHER: u8 = 0xbb;
+        // (other, caller's row has a digest, other row has one, selected when
+        // the other row is newer, listed when it is newer, listed when it is
+        // older). The caller's row is always selected when it is newer.
+        for (other, own_digest, other_digest, selected, listed_newer, listed_older) in [
+            (&twin, true, true, OWN, vec![OWN, OTHER], vec![OWN, OTHER]),
+            (&twin, true, false, OWN, vec![OWN], vec![OWN]),
+            (&twin, false, true, OWN, vec![OTHER], vec![OTHER]),
+            (&twin, false, false, OTHER, vec![OTHER], vec![OWN]),
+            (
+                &mainnet,
+                true,
+                true,
+                OWN,
+                vec![OWN, OTHER],
+                vec![OWN, OTHER],
+            ),
+            (
+                &mainnet,
+                true,
+                false,
+                OWN,
+                vec![OWN, OTHER],
+                vec![OWN, OTHER],
+            ),
+            (
+                &mainnet,
+                false,
+                true,
+                OWN,
+                vec![OWN, OTHER],
+                vec![OWN, OTHER],
+            ),
+            (
+                &mainnet,
+                false,
+                false,
+                OWN,
+                vec![OWN, OTHER],
+                vec![OWN, OTHER],
+            ),
+        ] {
+            let case = format!("{other:?}, digests {own_digest} {other_digest}");
+            let own_row = || {
+                in_form(
+                    context_rule_created_row(&caller, 7, vec![h(OWN)]),
+                    own_digest,
+                )
+            };
+            let other_row = || {
+                in_form(
+                    context_rule_created_row(other, 7, vec![h(OTHER)]),
+                    other_digest,
+                )
+            };
+            assert_eq!(
+                read_rule_7(vec![own_row(), other_row()], &caller),
+                (Some(selected), true, listed_newer),
+                "other row newer: {case}"
+            );
+            assert_eq!(
+                read_rule_7(vec![other_row(), own_row()], &caller),
+                (Some(OWN), true, listed_older),
+                "other row older: {case}"
+            );
+        }
+        for (other, digest, counts) in [
+            (&twin, true, false),
+            (&twin, false, true),
+            (&mainnet, true, false),
+            (&mainnet, false, false),
+        ] {
+            assert_eq!(
+                read_rule_7(
+                    vec![in_form(
+                        context_rule_created_row(other, 7, vec![h(OTHER)]),
+                        digest
+                    )],
+                    &caller
+                ),
+                (counts.then_some(OTHER), counts, vec![OTHER]),
+                "other row alone: {other:?}, digest {digest}"
+            );
+        }
+    }
+
+    /// The walk passes a file whose only rows have no digest: the row with the
+    /// caller's digest in the oldest file is the record. Without one, the
+    /// newest file's row is.
+    #[test]
+    fn a_row_with_the_digest_in_an_older_file_is_the_record() {
+        let [caller, twin, _] = caller_twin_and_other_network();
+        for (own_digest, selected) in [(true, 0xaa), (false, 0xcc)] {
+            let dir = TempDir::new().unwrap();
+            let writer = open_writer(tmp_log(&dir));
+            {
+                let mut w = writer.lock().unwrap();
+                w.write_entry(in_form(
+                    context_rule_created_row(&caller, 7, vec![h(0xaa)]),
+                    own_digest,
+                ))
+                .unwrap();
+                for byte in [0xbb, 0xcc] {
+                    w.force_rotate_for_test().unwrap();
+                    w.write_entry(in_form(
+                        context_rule_created_row(&twin, 7, vec![h(byte)]),
+                        false,
+                    ))
+                    .unwrap();
+                }
+            }
+            let record = AuditReader::new(writer, None)
+                .find_latest_context_rule_pinned_hashes(7, &caller)
+                .unwrap();
+            assert_eq!(
+                complete(record).pinned_verifier_hashes,
+                vec![h(selected)],
+                "own row with digest {own_digest}"
+            );
+        }
+    }
+
+    /// A record with a digest hides one without a digest that names no chain.
+    #[test]
+    fn the_scan_leaves_out_a_record_without_digest_and_chain() {
+        let [caller, twin, _] = caller_twin_and_other_network();
+        let mut other = in_form(context_rule_created_row(&twin, 7, vec![h(0xbb)]), false);
+        other.chain_id = None;
+        assert_eq!(
+            read_rule_7(
+                vec![context_rule_created_row(&caller, 7, vec![h(0xaa)]), other],
+                &caller
+            ),
+            (Some(0xaa), true, vec![0xaa])
+        );
+    }
+
+    /// Rows with one digest are one rule whatever chain they name. The newest
+    /// gives the record and the account.
+    #[test]
+    fn the_scan_groups_rows_with_a_digest_by_the_digest() {
+        let [caller, ..] = caller_twin_and_other_network();
+        let own = context_rule_created_row(&caller, 7, vec![h(0xaa)]);
+        let mut other = context_rule_created_row(&caller, 7, vec![h(0xbb)]);
+        other.chain_id = Some("stellar:mainnet".to_owned());
+        let EventKind::SaContextRuleCreatedV2 { smart_account, .. } = &mut other.event_kind else {
+            panic!("the fixture is a created row");
+        };
+        *smart_account = "CBBBB...BBBBB".to_owned();
+        for (rows, account, byte) in [
+            ([&own, &other], "CBBBB...BBBBB", 0xbb),
+            ([&other, &own], "CAAAA...ABSC4", 0xaa),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let writer = open_writer(tmp_log(&dir));
+            for row in rows {
+                writer.lock().unwrap().write_entry(row.clone()).unwrap();
+            }
+            let mut listed = AuditReader::new(writer, None)
+                .scan_all_context_rule_pin_records()
+                .unwrap();
+            assert_eq!(listed.len(), 1, "newest row {byte:#x}");
+            let (rule_id, listed_account, record) = listed.remove(0);
+            assert_eq!((rule_id, listed_account.as_str()), (7, account));
+            assert_eq!(complete(Some(record)).pinned_verifier_hashes, vec![h(byte)]);
+        }
+    }
+
+    /// A deletion with a digest removes the rows with that digest and the rows
+    /// without one that name its redacted account and chain; a deletion
+    /// without a digest removes only rows without one. The selected record
+    /// reads no deletion.
+    #[test]
+    fn a_deletion_removes_the_rows_its_form_covers() {
+        let [caller, twin, mainnet] = caller_twin_and_other_network();
+        // (deleted account, deletion has a digest, removes the caller's row
+        // with a digest, removes the caller's row without one)
+        for (deleted, digest, removes_digest_row, removes_plain_row) in [
+            (&caller, true, true, true),
+            (&caller, false, false, true),
+            (&twin, true, false, true),
+            (&twin, false, false, true),
+            (&mainnet, true, false, false),
+            (&mainnet, false, false, false),
+        ] {
+            for (row_digest, removed) in [(true, removes_digest_row), (false, removes_plain_row)] {
+                let row = || {
+                    in_form(
+                        context_rule_created_row(&caller, 7, vec![h(0xaa)]),
+                        row_digest,
+                    )
+                };
+                let deletion = || {
+                    in_form(
+                        AuditEntry::new_sa_context_rule_deleted(deleted, 7, "req-deleted"),
+                        digest,
+                    )
+                };
+                let listed = if removed { vec![] } else { vec![0xaa] };
+                for rows in [vec![row(), deletion()], vec![deletion(), row()]] {
+                    assert_eq!(
+                        read_rule_7(rows, &caller),
+                        (Some(0xaa), !removed, listed.clone()),
+                        "deletion of {deleted:?} with digest {digest}, row digest {row_digest}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A pin update with a digest over a created row of an earlier release:
+    /// the scan shows the update alone, the twin still reads the created row,
+    /// and one deletion with the digest removes both rows.
+    #[test]
+    fn a_pin_update_with_a_digest_continues_a_row_without_one() {
+        let [caller, twin, _] = caller_twin_and_other_network();
+        let rows = || {
+            vec![
+                in_form(context_rule_created_row(&caller, 7, vec![h(0xaa)]), false),
+                AuditEntry::new_sa_context_rule_pins_updated_v2(
+                    &caller,
+                    7,
+                    crate::audit_log::schema::PinsUpdateReason::VerifierMigrated,
+                    "req-updated",
+                    vec![h(0xbb)],
+                    vec![],
+                    false,
+                    false,
+                    vec![],
+                    vec![],
+                ),
+            ]
+        };
+        assert_eq!(read_rule_7(rows(), &caller), (Some(0xbb), true, vec![0xbb]));
+        assert_eq!(read_rule_7(rows(), &twin), (Some(0xaa), true, vec![0xbb]));
+
+        let mut deleted = rows();
+        deleted.push(AuditEntry::new_sa_context_rule_deleted(
+            &caller,
+            7,
+            "req-deleted",
+        ));
+        assert_eq!(read_rule_7(deleted, &caller), (Some(0xbb), false, vec![]));
+    }
+
     // ── 18. scan_all_context_rule_pin_records: nonempty log without pin rows ──
 
     #[test]
@@ -5570,7 +6019,7 @@ mod tests {
 
         let reader = AuditReader::new(Arc::clone(&writer), None);
         let live_ids = reader
-            .find_installed_context_rule_ids("CDABC...12345")
+            .find_installed_context_rule_ids(&testnet_rule_account("CDABC...12345"))
             .unwrap();
 
         assert_eq!(live_ids, vec![1, 3], "rule 2 deleted; rules 1 and 3 live");
@@ -5595,7 +6044,7 @@ mod tests {
 
         let reader = AuditReader::new(Arc::clone(&writer), None);
         let live_ids = reader
-            .find_installed_context_rule_ids("CDABC...12345")
+            .find_installed_context_rule_ids(&testnet_rule_account("CDABC...12345"))
             .unwrap();
 
         assert!(
@@ -5623,7 +6072,7 @@ mod tests {
 
         let reader = AuditReader::new(Arc::clone(&writer), None);
         let live_ids = reader
-            .find_installed_context_rule_ids("CDABC...12345")
+            .find_installed_context_rule_ids(&testnet_rule_account("CDABC...12345"))
             .unwrap();
 
         assert!(
@@ -5788,7 +6237,7 @@ mod tests {
         );
 
         let pins = reader
-            .find_latest_context_rule_pinned_hashes(1, "CDABC...12345")
+            .find_latest_context_rule_pinned_hashes(1, &testnet_rule_account("CDABC...12345"))
             .unwrap();
         assert!(
             pins.is_none(),
@@ -5802,7 +6251,7 @@ mod tests {
         );
 
         let ids = reader
-            .find_installed_context_rule_ids("CDABC...12345")
+            .find_installed_context_rule_ids(&testnet_rule_account("CDABC...12345"))
             .unwrap();
         assert!(
             ids.is_empty(),
@@ -5888,7 +6337,7 @@ mod tests {
 
         let reader = AuditReader::new(Arc::clone(&writer), None);
         let ids = reader
-            .find_installed_context_rule_ids("CDABC...12345")
+            .find_installed_context_rule_ids(&testnet_rule_account("CDABC...12345"))
             .unwrap();
 
         assert_eq!(ids, vec![1, 2, 3], "result must be sorted ascending");
@@ -6407,7 +6856,7 @@ mod tests {
         let reader = AuditReader::new(Arc::clone(&writer), None);
         let record = complete(
             reader
-                .find_latest_context_rule_pinned_hashes(1, "CDABC...12345")
+                .find_latest_context_rule_pinned_hashes(1, &testnet_rule_account("CDABC...12345"))
                 .unwrap(),
         );
         assert_eq!(record.pinned_verifier_hashes, vec![h(0x11)]);
@@ -6435,7 +6884,7 @@ mod tests {
             .unwrap();
         let all_pins = reader.scan_all_context_rule_pin_records().unwrap();
         let rule_ids = reader
-            .find_installed_context_rule_ids("CDABC...12345")
+            .find_installed_context_rule_ids(&testnet_rule_account("CDABC...12345"))
             .unwrap();
         let timelock = reader
             .find_pending_timelock_operations("CDTLK...54321")
@@ -6482,7 +6931,7 @@ mod tests {
         );
         assert_eq!(
             reader
-                .find_installed_context_rule_ids("CDABC...12345")
+                .find_installed_context_rule_ids(&testnet_rule_account("CDABC...12345"))
                 .unwrap(),
             rule_ids
         );
@@ -6522,9 +6971,11 @@ mod tests {
         std::fs::remove_file(crate::audit_log::writer::hmac_sidecar_path(oldest)).unwrap();
         for key in [None, Some(KEYED_READER_KEY)] {
             let reader = AuditReader::new(Arc::clone(&writer), key);
-            assert!(matches!(reader.find_installed_context_rule_ids("account"),
+            assert!(
+                matches!(reader.find_installed_context_rule_ids(&testnet_rule_account("account")),
                 Err(AuditLogIntegrityError::ChainBroken { line: 1, reason, .. })
-                    if reason == OLDEST_ROOT_MISMATCH_REASON));
+                    if reason == OLDEST_ROOT_MISMATCH_REASON)
+            );
         }
         assert!(
             matches!(scan_all_context_rule_pin_records_unanchored(&path),
@@ -6553,9 +7004,11 @@ mod tests {
         }
         for key in [None, Some(KEYED_READER_KEY)] {
             let reader = AuditReader::new(Arc::clone(&writer), key);
-            assert!(matches!(reader.find_installed_context_rule_ids("account"),
+            assert!(
+                matches!(reader.find_installed_context_rule_ids(&testnet_rule_account("account")),
                 Err(AuditLogIntegrityError::ChainBroken { line: 1, reason, .. })
-                    if reason == OLDEST_ROOT_MISMATCH_REASON));
+                    if reason == OLDEST_ROOT_MISMATCH_REASON)
+            );
         }
     }
 
@@ -6602,7 +7055,7 @@ mod tests {
 
         let reader = AuditReader::new(Arc::clone(&writer), None);
         let err = reader
-            .find_installed_context_rule_ids("CDABC...12345")
+            .find_installed_context_rule_ids(&testnet_rule_account("CDABC...12345"))
             .unwrap_err();
         assert!(
             matches!(
@@ -6650,7 +7103,7 @@ mod tests {
         let reader = AuditReader::new(Arc::clone(&writer), None);
         assert_eq!(
             reader
-                .find_latest_context_rule_pinned_hashes(1, "CDABC...12345")
+                .find_latest_context_rule_pinned_hashes(1, &testnet_rule_account("CDABC...12345"))
                 .unwrap(),
             None
         );
@@ -6662,7 +7115,7 @@ mod tests {
         );
         assert!(
             reader
-                .find_installed_context_rule_ids("CDABC...12345")
+                .find_installed_context_rule_ids(&testnet_rule_account("CDABC...12345"))
                 .unwrap()
                 .is_empty()
         );
@@ -6754,14 +7207,14 @@ mod tests {
         let reader = AuditReader::new(Arc::clone(&writer), Some(KEYED_READER_KEY));
         assert!(
             reader
-                .find_installed_context_rule_ids("CDABC...12345")
+                .find_installed_context_rule_ids(&testnet_rule_account("CDABC...12345"))
                 .unwrap()
                 .is_empty(),
             "the earlier genuine quarantine row still drops the forged pin row"
         );
         assert_eq!(
             reader
-                .find_latest_context_rule_pinned_hashes(1, "CDABC...12345")
+                .find_latest_context_rule_pinned_hashes(1, &testnet_rule_account("CDABC...12345"))
                 .unwrap(),
             None
         );
@@ -6928,7 +7381,7 @@ mod tests {
         let reader = AuditReader::new(Arc::clone(&writer), Some(KEYED_READER_KEY));
         assert!(
             reader
-                .find_installed_context_rule_ids("CDABC...12345")
+                .find_installed_context_rule_ids(&testnet_rule_account("CDABC...12345"))
                 .unwrap()
                 .is_empty()
         );

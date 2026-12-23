@@ -90,6 +90,7 @@ use crate::signing::ledger_witness::{
     ResolvedKeySigner, WitnessRequest, WitnessedLedgerBound, checked_secondary_rpc_url,
     witness_signing_ledger,
 };
+use stellar_agent_core::audit_log::signer_set::RuleAccount;
 use stellar_agent_network::{
     AuthSubject, IntentSubject, SignedIntentPlan, SignerDescriptor, SigningAdmission,
     SigningPayload,
@@ -216,9 +217,9 @@ pub struct Ed25519RuleSigner<'a> {
 /// 3. runs the pinned-hash drift check: it fetches the rule's verifier and
 ///    policy addresses from chain through both endpoints of
 ///    `signers_manager`, which must agree on the rule, then compares each
-///    live executable against the rule's pin record, the newest
-///    `SaContextRuleCreated` or `SaContextRulePinsUpdated` row. One per-call
-///    cache of observed executables is shared across the rules, so a
+///    live executable against the rule's pin record, the row that
+///    `AuditReader::find_latest_context_rule_pinned_hashes` selects. One
+///    per-call cache of observed executables is shared across the rules, so a
 ///    contract referenced by several rules is fetched once;
 /// 4. compares the rule's signer set, observed through both endpoints of
 ///    `signers_manager`, with the state row.
@@ -2702,7 +2703,9 @@ async fn run_pin_check(
     smart_account: &ScAddress,
     budget: PreSubmitBudget,
 ) -> Result<CheckedSigningRules, SaError> {
-    let smart_account_redacted = redact_strkey_first5_last5(&scaddress_to_strkey(smart_account)?);
+    let account = pin_check
+        .signers_manager
+        .rule_account(&scaddress_to_strkey(smart_account)?);
     let mut cache = HashMap::new();
     for &rule_id in rule_ids {
         if rule_id == 0 {
@@ -2716,7 +2719,7 @@ async fn run_pin_check(
                 pin_check,
                 smart_account,
                 rule_id,
-                &smart_account_redacted,
+                &account,
                 &mut cache,
                 budget,
             ),
@@ -2740,14 +2743,14 @@ async fn run_pin_check(
         };
         tracing::warn!(
             rule_id,
-            smart_account = %smart_account_redacted,
+            smart_account = %account.smart_account_redacted(),
             error_code = inner.wire_code(),
             "pinned-hash drift check could not run; refusing before signing"
         );
         return Err(SaError::PinCheckUnavailable {
             rule_id,
             smart_account_redacted: RedactedStrkey::from_already_redacted(
-                smart_account_redacted.as_str(),
+                account.smart_account_redacted(),
             ),
             reason: pin_check_reason(&inner),
             request_id: pin_check.request_id.to_owned(),
@@ -2774,7 +2777,7 @@ async fn check_rule_pins(
     pin_check: &PinCheck<'_>,
     smart_account: &ScAddress,
     rule_id: u32,
-    smart_account_redacted: &str,
+    account: &RuleAccount,
     cache: &mut HashMap<Vec<u8>, crate::managers::signers::ObservedExecutable>,
     budget: PreSubmitBudget,
 ) -> Result<(), SaError> {
@@ -2784,7 +2787,7 @@ async fn check_rule_pins(
             smart_account,
             rule_id,
             None,
-            smart_account_redacted,
+            account.smart_account_redacted(),
             pin_check.request_id,
         )
         .await?;
@@ -2799,7 +2802,7 @@ async fn check_rule_pins(
                 manager,
                 verifier_addr,
                 rule_id,
-                smart_account_redacted,
+                account,
                 pin_check.request_id,
                 cache,
                 crate::managers::verifiers::VerifierStatusGate::Refuse,
@@ -2813,7 +2816,7 @@ async fn check_rule_pins(
             manager,
             policy_addr.clone(),
             rule_id,
-            smart_account_redacted,
+            account,
             pin_check.request_id,
             cache,
         )
@@ -2823,7 +2826,7 @@ async fn check_rule_pins(
     verify_policy_pins_present(
         manager,
         rule_id,
-        smart_account_redacted,
+        account,
         pin_check.request_id,
         &policy_addrs,
     )?;

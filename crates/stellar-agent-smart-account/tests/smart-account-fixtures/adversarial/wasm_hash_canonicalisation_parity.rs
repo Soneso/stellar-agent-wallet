@@ -96,8 +96,7 @@ use wiremock::{
 
 use super::combined_rpc_responder::JsonRpcResultResponder;
 use super::rpc_mock_helpers::{
-    ZERO_CONTRACT_REDACTED, build_ledger_entries_contract_instance, manager_one_url,
-    tmp_audit_writer,
+    build_ledger_entries_contract_instance, manager_one_url, tmp_audit_writer, zero_account,
 };
 
 // ── Address helpers ───────────────────────────────────────────────────────────
@@ -144,13 +143,12 @@ async fn wasm_hash_canonicalisation_parity_byte_identical_no_drift_and_idempoten
     let request_id = Uuid::new_v4().to_string();
 
     let pin_entry = AuditEntry::new_sa_context_rule_created_v2(
-        ZERO_CONTRACT_REDACTED,
+        &zero_account(),
         rule_id,
         "default",
         1,
         0,
         None,
-        "stellar:testnet",
         &request_id,
         vec![WasmHashPin::new(pinned_hash)],
         vec![],
@@ -172,7 +170,7 @@ async fn wasm_hash_canonicalisation_parity_byte_identical_no_drift_and_idempoten
         &manager,
         verifier.clone(),
         rule_id,
-        ZERO_CONTRACT_REDACTED,
+        &zero_account(),
         &request_id,
         &mut cache,
     )
@@ -189,7 +187,7 @@ async fn wasm_hash_canonicalisation_parity_byte_identical_no_drift_and_idempoten
         &manager,
         verifier.clone(),
         rule_id,
-        ZERO_CONTRACT_REDACTED,
+        &zero_account(),
         &request_id,
         &mut cache2,
     )
@@ -280,13 +278,12 @@ async fn wasm_hash_cache_carries_bytes_unmodified_from_rpc() {
     let request_id = Uuid::new_v4().to_string();
 
     let pin_entry = AuditEntry::new_sa_context_rule_created_v2(
-        ZERO_CONTRACT_REDACTED,
+        &zero_account(),
         rule_id,
         "default",
         1,
         0,
         None,
-        "stellar:testnet",
         &request_id,
         vec![WasmHashPin::new(pinned_hash)],
         vec![],
@@ -307,7 +304,7 @@ async fn wasm_hash_cache_carries_bytes_unmodified_from_rpc() {
         &manager,
         verifier.clone(),
         rule_id,
-        ZERO_CONTRACT_REDACTED,
+        &zero_account(),
         &request_id,
         &mut cache,
     )

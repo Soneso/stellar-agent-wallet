@@ -101,6 +101,7 @@ use stellar_agent_core::audit_log::schema::ContractKind;
 use stellar_agent_core::audit_log::schema::{
     ExecutableRefPin, PinsUpdateReason, WasmHashPin, executable_refs_or_empty,
 };
+use stellar_agent_core::audit_log::signer_set::RuleAccount;
 use stellar_agent_core::observability::{RedactedStrkey, redact_strkey_first5_last5};
 use stellar_agent_network::{ExternalRefExecutable, StellarRpcClient};
 use stellar_xdr::{LedgerKey, ScAddress, ScMap, ScVal};
@@ -213,26 +214,21 @@ impl PinResult {
 
     /// Builds the `SaContextRuleCreatedV2` audit row that records this pin,
     /// with every hash in full, for the installed rule `rule_id`.
-    ///
-    /// `smart_account_redacted` MUST be the first-5-last-5 redacted
-    /// smart-account strkey.
     #[must_use]
     pub fn context_rule_created_entry(
         &self,
-        smart_account_redacted: &str,
+        account: &RuleAccount,
         rule_id: u32,
         rule_definition: &ContextRuleDefinition,
-        chain_id: &str,
         request_id: &str,
     ) -> AuditEntry {
         AuditEntry::new_sa_context_rule_created_v2(
-            smart_account_redacted,
+            account,
             rule_id,
             rule_definition.context_type_label(),
             rule_definition.signers_count(),
             rule_definition.policies_count(),
             rule_definition.valid_until,
-            chain_id,
             request_id,
             self.pinned_verifier_hashes(),
             self.pinned_policy_hashes(),
@@ -635,7 +631,7 @@ impl PlannedPinUpdate {
 /// can then be the previous one or `record`.
 pub(super) fn write_pins_updated_row(
     signers_manager: &SignersManager,
-    smart_account_redacted: &str,
+    account: &RuleAccount,
     rule_id: u32,
     reason: PinsUpdateReason,
     record: &PinnedHashesRecord,
@@ -644,10 +640,9 @@ pub(super) fn write_pins_updated_row(
     signers_manager
         .write_state_row(|_| {
             AuditEntry::new_sa_context_rule_pins_updated_v2(
-                smart_account_redacted,
+                account,
                 rule_id,
                 reason,
-                signers_manager.chain_id(),
                 request_id,
                 record.pinned_verifier_hashes.clone(),
                 record.pinned_policy_hashes.clone(),
@@ -1053,7 +1048,7 @@ pub(super) fn scaddress_cache_key(addr: &ScAddress) -> Result<Vec<u8>, SaError> 
 // ── Drift-detection re-fetch at signing time ──────────────────────────────────
 
 /// Reads the pinned verifier and policy wasm-hash record for
-/// `(rule_id, smart_account_redacted)` from the audit log.
+/// rule `rule_id` of `account` from the audit log.
 ///
 /// Wraps [`AuditReader::find_latest_context_rule_pinned_hashes`] with the
 /// shared `Arc<Mutex<AuditWriter>>` from `SignersManager`. Every reader of a
@@ -1062,14 +1057,15 @@ pub(super) fn scaddress_cache_key(addr: &ScAddress) -> Result<Vec<u8>, SaError> 
 ///
 /// # Returns
 ///
-/// - `Ok(Some(record))`: the rule's pin record, its newest pin row of either
-///   version, holds full hashes; the returned [`PinnedHashesRecord`] carries
+/// - `Ok(Some(record))`: the rule's pin record, selected as
+///   `AuditReader::find_latest_context_rule_pinned_hashes` documents, holds
+///   full hashes; the returned [`PinnedHashesRecord`] carries
 ///   all 32 bytes of each pinned hash plus the override flags.
 /// - `Ok(None)`: no matching rule entry found; drift-detection is skipped.
 ///
 /// # Errors
 ///
-/// - [`SaError::WasmPinIncomplete`]: the newest pin row holds eight-byte
+/// - [`SaError::WasmPinIncomplete`]: the selected pin row holds eight-byte
 ///   hash prefixes. No older row is used in its place and no override flag
 ///   bypasses the refusal.
 /// - [`SaError::AuditLog`]: audit-log integrity error (chain break, rotation gap,
@@ -1078,12 +1074,13 @@ pub(super) fn scaddress_cache_key(addr: &ScAddress) -> Result<Vec<u8>, SaError> 
 pub(super) fn read_pinned_hashes_for_rule(
     signers_manager: &SignersManager,
     rule_id: u32,
-    smart_account_redacted: &str,
+    account: &RuleAccount,
     request_id: &str,
 ) -> Result<Option<PinnedHashesRecord>, SaError> {
+    let smart_account_redacted = account.smart_account_redacted();
     let reader = AuditReader::new(signers_manager.audit_writer(), None);
     let record = reader
-        .find_latest_context_rule_pinned_hashes(rule_id, smart_account_redacted)
+        .find_latest_context_rule_pinned_hashes(rule_id, account)
         .map_err(SaError::AuditLog)?;
     match record {
         None => Ok(None),
@@ -1227,9 +1224,8 @@ pub(crate) enum VerifierStatusGate {
 /// Verify a rule's pinned verifier against the live on-chain contract at
 /// signing time.
 ///
-/// Reads the pin from the audit log (the newest `SaContextRuleCreated` or
-/// `SaContextRulePinsUpdated` row for `rule_id`), fetches the live executable
-/// via
+/// Reads the pin of `rule_id` from the rule's pin record in the audit log,
+/// fetches the live executable via
 /// [`fetch_observed_executable`][crate::managers::signers::fetch_observed_executable]
 /// through both endpoints, and compares kind, reference and hash as described
 /// on `compare_against_pin`. When the pin matches, `VerifierStatusGate::Refuse`
@@ -1245,8 +1241,8 @@ pub(crate) enum VerifierStatusGate {
 /// - `signers_manager`: provides RPC clients and audit writer.
 /// - `verifier_addr`: the verifier contract address to check.
 /// - `rule_id`: the context rule whose pinned verifier to compare.
-/// - `smart_account_redacted`: pre-computed first-5-last-5 of the
-///   smart-account strkey (for audit fields).
+/// - `account`: the rule's smart account and network; it selects the pin
+///   record, and audit fields carry its redacted form.
 /// - `request_id`: caller-supplied UUID for forensic correlation.
 /// - `wasm_hash_cache`: shared per-call cache of observed executables keyed
 ///   by verifier `ScAddress` XDR bytes.
@@ -1281,17 +1277,17 @@ pub(crate) async fn verify_pinned_verifier_against_chain(
     signers_manager: &SignersManager,
     verifier_addr: ScAddress,
     rule_id: u32,
-    smart_account_redacted: &str,
+    account: &RuleAccount,
     request_id: &str,
     wasm_hash_cache: &mut HashMap<Vec<u8>, ObservedExecutable>,
     status_gate: VerifierStatusGate,
 ) -> Result<(), SaError> {
+    let smart_account_redacted = account.smart_account_redacted();
     let verifier_strkey = xdr_scaddress_to_strkey_or_sentinel(&verifier_addr);
     let verifier_redacted = redact_strkey_first5_last5(&verifier_strkey);
 
     // Read the pin from the audit log.
-    let Some(record) =
-        read_pinned_hashes_for_rule(signers_manager, rule_id, smart_account_redacted, request_id)?
+    let Some(record) = read_pinned_hashes_for_rule(signers_manager, rule_id, account, request_id)?
     else {
         // No pin record: the rule was installed outside the wallet, and the
         // wallet does not pin against non-wallet installs; skip drift-detect.
@@ -1427,8 +1423,8 @@ pub(crate) async fn verify_pinned_verifier_against_chain(
 /// - `signers_manager`: provides RPC clients and audit writer.
 /// - `policy_addr`: the policy contract address to verify.
 /// - `rule_id`: the context rule whose pinned policy to compare.
-/// - `smart_account_redacted`: pre-computed first-5-last-5 of the
-///   smart-account strkey (for audit fields).
+/// - `account`: the rule's smart account and network; it selects the pin
+///   record, and audit fields carry its redacted form.
 /// - `request_id`: caller-supplied UUID for forensic correlation.
 /// - `wasm_hash_cache`: shared per-call cache of observed executables keyed
 ///   by policy `ScAddress` XDR bytes.
@@ -1445,16 +1441,16 @@ pub(crate) async fn verify_pinned_policy_against_chain(
     signers_manager: &SignersManager,
     policy_addr: ScAddress,
     rule_id: u32,
-    smart_account_redacted: &str,
+    account: &RuleAccount,
     request_id: &str,
     wasm_hash_cache: &mut HashMap<Vec<u8>, ObservedExecutable>,
 ) -> Result<(), SaError> {
+    let smart_account_redacted = account.smart_account_redacted();
     let policy_strkey = xdr_scaddress_to_strkey_or_sentinel(&policy_addr);
     let policy_redacted = redact_strkey_first5_last5(&policy_strkey);
 
     // Read the pin from the audit log.
-    let Some(record) =
-        read_pinned_hashes_for_rule(signers_manager, rule_id, smart_account_redacted, request_id)?
+    let Some(record) = read_pinned_hashes_for_rule(signers_manager, rule_id, account, request_id)?
     else {
         debug!(
             rule_id,
@@ -1597,16 +1593,16 @@ pub(crate) async fn verify_pinned_policy_against_chain(
 pub(crate) fn verify_policy_pins_present(
     signers_manager: &SignersManager,
     rule_id: u32,
-    smart_account_redacted: &str,
+    account: &RuleAccount,
     request_id: &str,
     policy_addrs: &[ScAddress],
 ) -> Result<(), SaError> {
     if !policy_addrs.is_empty() {
         return Ok(());
     }
-    let pinned_count =
-        read_pinned_hashes_for_rule(signers_manager, rule_id, smart_account_redacted, request_id)?
-            .map_or(0, |record| record.pinned_policy_hashes.len());
+    let smart_account_redacted = account.smart_account_redacted();
+    let pinned_count = read_pinned_hashes_for_rule(signers_manager, rule_id, account, request_id)?
+        .map_or(0, |record| record.pinned_policy_hashes.len());
     if pinned_count == 0 {
         debug!(
             rule_id,
@@ -2078,6 +2074,7 @@ mod tests {
 
     use std::sync::{Arc, Mutex};
 
+    use stellar_agent_core::audit_log::test_helpers::COLLIDING_ACCOUNTS;
     use stellar_agent_core::audit_log::writer::AuditWriter;
     use stellar_xdr::{ContractId, Hash};
 
@@ -2962,6 +2959,7 @@ mod tests {
                 "stellar:testnet".to_owned(),
             ))
             .unwrap();
+            let account = manager.rule_account(COLLIDING_ACCOUNTS[0]);
 
             let signers = match kind {
                 PinnedKind::Verifier => vec![ContextRuleSignerInput::External {
@@ -2988,16 +2986,15 @@ mod tests {
                 .lock()
                 .unwrap()
                 .write_entry(pin_result.context_rule_created_entry(
-                    "CAAAA...ABSC4",
+                    &account,
                     5,
                     &definition,
-                    "stellar:testnet",
                     "probe",
                 ))
                 .unwrap();
             let reader = AuditReader::new(Arc::clone(&writer), None);
             let Some(ContextRulePinRecord::Complete(created)) = reader
-                .find_latest_context_rule_pinned_hashes(5, "CAAAA...ABSC4")
+                .find_latest_context_rule_pinned_hashes(5, &account)
                 .unwrap()
             else {
                 panic!("the created row reads as a complete record");
@@ -3025,7 +3022,7 @@ mod tests {
             update.append_pin(kind, added);
             write_pins_updated_row(
                 &manager,
-                "CAAAA...ABSC4",
+                &account,
                 6,
                 PinsUpdateReason::SignerAdded,
                 &update.record,
@@ -3033,7 +3030,7 @@ mod tests {
             )
             .unwrap();
             let Some(ContextRulePinRecord::Complete(updated)) = reader
-                .find_latest_context_rule_pinned_hashes(6, "CAAAA...ABSC4")
+                .find_latest_context_rule_pinned_hashes(6, &account)
                 .unwrap()
             else {
                 panic!("the pins-updated row reads as a complete record");
@@ -3196,7 +3193,7 @@ mod tests {
         let write_pins = |manager: &SignersManager| {
             write_pins_updated_row(
                 manager,
-                "CAAAA...ABSC4",
+                &manager.rule_account(COLLIDING_ACCOUNTS[0]),
                 7,
                 PinsUpdateReason::SignerAdded,
                 &PinnedHashesRecord::default(),
@@ -4262,6 +4259,7 @@ pub mod test_helpers {
     use crate::SaError;
     use crate::managers::signers::{ObservedExecutable, SignersManager};
     use stellar_agent_core::audit_log::reader::PinnedHashesRecord;
+    use stellar_agent_core::audit_log::signer_set::RuleAccount;
 
     /// Reads the rule's pinned hashes from the manager's audit log for
     /// adversarial fixture tests.
@@ -4273,15 +4271,10 @@ pub mod test_helpers {
     pub fn read_pinned_hashes_for_rule(
         signers_manager: &SignersManager,
         rule_id: u32,
-        smart_account_redacted: &str,
+        account: &RuleAccount,
         request_id: &str,
     ) -> Result<Option<PinnedHashesRecord>, SaError> {
-        super::read_pinned_hashes_for_rule(
-            signers_manager,
-            rule_id,
-            smart_account_redacted,
-            request_id,
-        )
+        super::read_pinned_hashes_for_rule(signers_manager, rule_id, account, request_id)
     }
 
     /// Exposed version of [`super::verify_pinned_verifier_against_chain`] for
@@ -4295,7 +4288,7 @@ pub mod test_helpers {
         signers_manager: &SignersManager,
         verifier_addr: ScAddress,
         rule_id: u32,
-        smart_account_redacted: &str,
+        account: &RuleAccount,
         request_id: &str,
         wasm_hash_cache: &mut HashMap<Vec<u8>, ObservedExecutable>,
     ) -> Result<(), SaError> {
@@ -4303,7 +4296,7 @@ pub mod test_helpers {
             signers_manager,
             verifier_addr,
             rule_id,
-            smart_account_redacted,
+            account,
             request_id,
             wasm_hash_cache,
             super::VerifierStatusGate::Refuse,
@@ -4322,7 +4315,7 @@ pub mod test_helpers {
         signers_manager: &SignersManager,
         policy_addr: ScAddress,
         rule_id: u32,
-        smart_account_redacted: &str,
+        account: &RuleAccount,
         request_id: &str,
         wasm_hash_cache: &mut HashMap<Vec<u8>, ObservedExecutable>,
     ) -> Result<(), SaError> {
@@ -4330,7 +4323,7 @@ pub mod test_helpers {
             signers_manager,
             policy_addr,
             rule_id,
-            smart_account_redacted,
+            account,
             request_id,
             wasm_hash_cache,
         )

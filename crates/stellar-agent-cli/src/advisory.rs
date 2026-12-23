@@ -10,9 +10,10 @@
 //! retired entry is never assigned that entry's status. A rule whose pin
 //! record holds eight-byte hash prefixes gets an advisory naming
 //! `sa.wasm_pin_incomplete` and its recovery instead: a prefix cannot name
-//! an allowlist entry. The scan leaves out every rule with an
-//! `SaContextRuleDeleted` row for the same rule id and smart account in the
-//! local audit log.
+//! an allowlist entry. The scan leaves out every rule that an
+//! `SaContextRuleDeleted` row in the local audit log removes. It leaves
+//! out a record without an account digest when one with a digest has the same
+//! rule id and redacted account, and the first names the same chain or none.
 //!
 //! # No-network invariant
 //!
@@ -72,15 +73,15 @@ use stellar_agent_smart_account::verifier_allowlist::{
 #[non_exhaustive]
 pub(super) struct AdvisoryResult {
     /// IDs of rules that referenced a `Revoked` or `Retired` verifier hash and
-    /// have no `SaContextRuleDeleted` row in the audit log.
+    /// that no `SaContextRuleDeleted` row in the audit log removes.
     ///
     /// Empty when no such rule exists, or when the audit log is absent or
     /// unreadable.
     triggered_rule_ids: Vec<u32>,
     /// IDs of rules whose pin record holds eight-byte hash prefixes, which
-    /// signing refuses with `sa.wasm_pin_incomplete`, and that have no
-    /// `SaContextRuleDeleted` row in the audit log. No allowlist status is
-    /// looked up for them.
+    /// signing refuses with `sa.wasm_pin_incomplete`, and that no
+    /// `SaContextRuleDeleted` row in the audit log removes. No allowlist
+    /// status is looked up for them.
     incomplete_pin_rule_ids: Vec<u32>,
 }
 
@@ -131,7 +132,7 @@ pub(super) fn run_startup_advisory(
 /// 1. If the audit-log file is absent or empty, return early.
 /// 2. Read the newest pin record of each rule without a writer through
 ///    `scan_all_context_rule_pin_records_unanchored`, which leaves out a rule
-///    with an `SaContextRuleDeleted` row.
+///    that an `SaContextRuleDeleted` row removes.
 /// 3. Keep `open_writer` for the first finding that needs an audit row.
 /// 4. For a record of eight-byte hash prefixes, emit one `[advisory]` stderr
 ///    line naming `sa.wasm_pin_incomplete` and the recovery, record the rule
@@ -385,6 +386,9 @@ mod tests {
 
     use stellar_agent_core::audit_log::entry::{AuditEntry, NewToolInvocation};
     use stellar_agent_core::audit_log::schema::{EventKind, PolicyDecision};
+    use stellar_agent_core::audit_log::test_helpers::{
+        COLLIDING_ACCOUNTS, context_rule_created_row, testnet_rule_account, without_account_digest,
+    };
     use stellar_agent_core::audit_log::tip_anchor::{
         InMemoryTipAnchorStore, KeyedAuditAccess, TipAnchorStore,
     };
@@ -434,6 +438,7 @@ mod tests {
             unknown_override: false,
             pinned_verifier_executable_refs: vec![],
             pinned_policy_executable_refs: vec![],
+            account_digest: None,
         };
         writer.lock().unwrap().write_entry(entry).unwrap();
     }
@@ -475,12 +480,11 @@ mod tests {
         rule_id: u32,
         smart_account: &str,
     ) {
-        let entry = AuditEntry::new_sa_context_rule_deleted(
-            smart_account,
+        let entry = without_account_digest(AuditEntry::new_sa_context_rule_deleted(
+            &testnet_rule_account(smart_account),
             rule_id,
-            Option::<String>::None,
             Uuid::new_v4().to_string(),
-        );
+        ));
         writer.lock().unwrap().write_entry(entry).unwrap();
     }
 
@@ -1491,6 +1495,48 @@ mod tests {
             before,
             "audit log must remain unchanged"
         );
+    }
+
+    /// A rule of this release on testnet does not silence the revoked verifier
+    /// of an earlier release's record that shares its rule id and redacted
+    /// account and names another network.
+    #[test]
+    fn advisory_keeps_a_record_without_digest_of_another_network() {
+        use stellar_agent_core::audit_log::signer_set::RuleAccount;
+        use stellar_agent_core::profile::caip2::Caip2;
+
+        let dir = TempDir::new().unwrap();
+        let path = tmp_log(&dir);
+        let writer = open_writer(path.clone());
+        let mainnet = RuleAccount::new(
+            Caip2::Mainnet.network_passphrase(),
+            Caip2::Mainnet.caip2_str(),
+            COLLIDING_ACCOUNTS[0],
+        );
+        for row in [
+            without_account_digest(context_rule_created_row(&mainnet, 1, vec![h(0xab)])),
+            context_rule_created_row(
+                &testnet_rule_account(COLLIDING_ACCOUNTS[0]),
+                1,
+                vec![h(0xcd)],
+            ),
+        ] {
+            writer.lock().unwrap().write_entry(row).unwrap();
+        }
+        drop(writer);
+        let allowlist = [VerifierAllowlistEntry::new_for_test(
+            [0xAB; 32],
+            VerifierAuditStatus::Revoked {
+                revoked_at: "2026-01-01",
+                reason: "other network fixture",
+            },
+        )];
+
+        let result = run_startup_advisory_with_allowlist(&path, &allowlist, || {
+            Ok(open_writer(path.clone()))
+        });
+
+        assert_eq!(result.triggered_rule_ids, vec![1]);
     }
 
     // ── Advisory fires on Revoked entry (trigger-path test) ──────────────────

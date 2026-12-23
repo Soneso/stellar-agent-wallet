@@ -102,7 +102,7 @@ use stellar_agent_core::audit_log::health::{AuditWriterHealth, AuditWriterHealth
 use stellar_agent_core::audit_log::reader::PinnedHashesRecord;
 use stellar_agent_core::audit_log::schema::{ContractKind, PinsUpdateReason, WasmHashPin};
 use stellar_agent_core::audit_log::signer_set::{
-    BaselineReason, ObservedSignerSet, SignerEntryV2, SignerIdentityV2, SignerPubkey,
+    BaselineReason, ObservedSignerSet, RuleAccount, SignerEntryV2, SignerIdentityV2, SignerPubkey,
     SignerSetSnapshotV2, SignerSetView, SignerSetViewPayload, ThresholdObservation, account_digest,
     compute_signer_set_digest, compute_signer_set_digest_v2,
 };
@@ -839,6 +839,16 @@ impl SignersManager {
         &self.chain_id
     }
 
+    /// The account and network that the pin rows of `smart_account_strkey`,
+    /// a full C-strkey, are written for and matched on.
+    pub(crate) fn rule_account(&self, smart_account_strkey: &str) -> RuleAccount {
+        RuleAccount::new(
+            &self.network_passphrase,
+            &self.chain_id,
+            smart_account_strkey,
+        )
+    }
+
     /// Returns the Stellar network passphrase.
     ///
     /// Used by [`crate::managers::migration::MigrationPlanner`] to
@@ -1044,15 +1054,13 @@ impl SignersManager {
         })?;
         check_remove_preconditions(&compared[0], signer_id, &smart_account_redacted, request_id)
             .map_err(without_pending_add)?;
+        let account = self.rule_account(&smart_account_strkey);
         // A record of eight-byte prefixes refuses before the removal is sent:
         // the repoint after the send would otherwise replace a record whose
         // pins never authenticated the code they name.
         if let Err(error @ SaError::WasmPinIncomplete { .. }) =
             crate::managers::verifiers::read_pinned_hashes_for_rule(
-                self,
-                rule_id,
-                &smart_account_redacted,
-                request_id,
+                self, rule_id, &account, request_id,
             )
         {
             return Err(without_pending_add(error));
@@ -1095,13 +1103,8 @@ impl SignersManager {
                     } => {
                         // The unknown outcome stays the pair's error; a
                         // refused repoint is a warning in the log.
-                        let _ = self.repoint_migrated_pins(
-                            rule_id,
-                            &smart_account_redacted,
-                            to_hash,
-                            None,
-                            request_id,
-                        );
+                        let _ = self
+                            .repoint_migrated_pins(rule_id, &account, to_hash, None, request_id);
                         Some(pending(tx_hash, false))
                     }
                     _ => None,
@@ -1136,13 +1139,8 @@ impl SignersManager {
             .await;
         // The removal is on chain: the record names the destination whatever
         // its recording returned.
-        let repointed = self.repoint_migrated_pins(
-            rule_id,
-            &smart_account_redacted,
-            to_hash,
-            Some(&removed),
-            request_id,
-        );
+        let repointed =
+            self.repoint_migrated_pins(rule_id, &account, to_hash, Some(&removed), request_id);
         recorded.map_err(stopped)?;
         // A record that can still pin the source stops the pair: the add
         // would append the destination as a second pin.
@@ -1299,16 +1297,13 @@ impl SignersManager {
     fn repoint_migrated_pins(
         &self,
         rule_id: u32,
-        smart_account_redacted: &str,
+        account: &RuleAccount,
         to_hash: WasmHashPin,
         submitted: Option<&crate::submit::SubmitInvokeResult>,
         request_id: &str,
     ) -> Result<(), SaError> {
         match crate::managers::verifiers::read_pinned_hashes_for_rule(
-            self,
-            rule_id,
-            smart_account_redacted,
-            request_id,
+            self, rule_id, account, request_id,
         ) {
             Ok(Some(record)) => {
                 if record.pinned_verifier_hashes == [to_hash]
@@ -1327,7 +1322,7 @@ impl SignersManager {
                 update.record.pinned_verifier_executable_refs = Vec::new();
                 self.write_pin_rows(
                     rule_id,
-                    smart_account_redacted,
+                    account,
                     Some(update),
                     PinsUpdateReason::VerifierMigrated,
                     submitted,
@@ -1352,7 +1347,7 @@ impl SignersManager {
                 );
                 Err(pin_record_write_failed(
                     rule_id,
-                    smart_account_redacted,
+                    account.smart_account_redacted(),
                     submitted,
                     baseline_observe_reason(&e),
                     request_id,
@@ -2011,10 +2006,11 @@ impl SignersManager {
             }
         };
 
+        let account = self.rule_account(&smart_account_strkey);
         let pin_update = self
             .plan_refresh_pin_update(
                 rule_id,
-                &smart_account_redacted,
+                &account,
                 &observation.snapshot,
                 PinOverrides {
                     accept_mutable_verifier: options.accept_mutable_verifier(),
@@ -2040,7 +2036,7 @@ impl SignersManager {
         )?;
         self.write_pin_rows(
             rule_id,
-            &smart_account_redacted,
+            &account,
             pin_update,
             PinsUpdateReason::BaselineRefreshed,
             None,
@@ -2093,7 +2089,7 @@ impl SignersManager {
     async fn plan_refresh_pin_update(
         &self,
         rule_id: u32,
-        smart_account_redacted: &str,
+        account: &RuleAccount,
         observed: &SignerSetSnapshotV2,
         overrides: PinOverrides,
         request_id: &str,
@@ -2108,10 +2104,7 @@ impl SignersManager {
             }
         }
         let Some(record) = crate::managers::verifiers::read_pinned_hashes_for_rule(
-            self,
-            rule_id,
-            smart_account_redacted,
-            request_id,
+            self, rule_id, account, request_id,
         )?
         else {
             debug!(
@@ -2140,7 +2133,7 @@ impl SignersManager {
                 verifier,
                 PinnedKind::Verifier,
                 rule_id,
-                smart_account_redacted,
+                account.smart_account_redacted(),
                 overrides.accept_mutable_verifier,
                 overrides.accept_unknown_verifier,
                 request_id,
@@ -2166,7 +2159,7 @@ impl SignersManager {
                     rule_id,
                     count: 2,
                     smart_account_redacted: RedactedStrkey::from_already_redacted(
-                        smart_account_redacted,
+                        account.smart_account_redacted(),
                     ),
                     request_id: request_id.to_owned(),
                 });
@@ -2305,12 +2298,12 @@ impl SignersManager {
     ///
     /// # Pin record
     ///
-    /// A rule's pin record is its newest `SaContextRuleCreated` or
-    /// `SaContextRulePinsUpdated` row. When the new signer is `External` (a
-    /// passkey signer included) and the rule has a pin record, the add keeps
-    /// the record in step with the rule's live verifier set. The
-    /// signing-time drift check then does not refuse the rule the wallet
-    /// itself changed:
+    /// A rule's pin record is the row that
+    /// `AuditReader::find_latest_context_rule_pinned_hashes` selects. When the
+    /// new signer is `External` (a passkey signer included) and the rule has a
+    /// pin record, the add keeps the record in step with the rule's live
+    /// verifier set. The signing-time drift check then does not refuse the rule
+    /// the wallet itself changed:
     ///
     /// - before submission, each new verifier address not already live on
     ///   the rule is identified and probed with the checks rule install
@@ -2437,7 +2430,6 @@ impl SignersManager {
             "add_signer",
             rule_id,
             &smart_account_strkey,
-            &smart_account_redacted,
             confirmed,
             &request_id,
         )?;
@@ -2865,13 +2857,14 @@ impl SignersManager {
             None
         };
 
+        let account = self.rule_account(smart_account_strkey);
         let pin_update = bound_pre_submit_stage(
             budget,
             "pin_plan",
             "auth_payload",
             self.plan_policy_add_pin_update(
                 rule_id,
-                smart_account_redacted,
+                &account,
                 compared[0].policies(),
                 policy,
                 overrides,
@@ -2928,7 +2921,7 @@ impl SignersManager {
         };
         let pinned = self.write_pin_rows(
             rule_id,
-            smart_account_redacted,
+            &account,
             pin_update,
             PinsUpdateReason::PolicyAdded,
             Some(&submitted),
@@ -3103,12 +3096,13 @@ impl SignersManager {
             });
         }
 
+        let account = self.rule_account(smart_account_strkey);
         // The plan's only read is a synchronous scan: the wrapper records the
         // `pin_plan` stage's timing, and the plan checks the budget itself.
         let pin_record = bound_pre_submit_stage(budget, "pin_plan", "auth_payload", async {
             self.plan_policy_remove_pin_update(
                 rule_id,
-                smart_account_redacted,
+                &account,
                 policy_id,
                 observation.effective_hash.as_ref(),
                 rule_policy_count,
@@ -3143,7 +3137,7 @@ impl SignersManager {
         };
         let pinned = self.write_pin_rows(
             rule_id,
-            smart_account_redacted,
+            &account,
             pin_record.map(PlannedPinUpdate::unchanged),
             PinsUpdateReason::PolicyRemoved,
             Some(&submitted),
@@ -3256,12 +3250,13 @@ impl SignersManager {
             });
         }
 
+        let account = self.rule_account(smart_account_strkey);
         // The plan's only read is a synchronous scan: the wrapper records the
         // `pin_plan` stage's timing, and the plan checks the budget itself.
         let pin_record = bound_pre_submit_stage(budget, "pin_plan", "auth_payload", async {
             self.plan_policy_remove_pin_update(
                 rule_id,
-                smart_account_redacted,
+                &account,
                 policy_id,
                 Some(&removed_hash),
                 rule_policy_count,
@@ -3289,7 +3284,7 @@ impl SignersManager {
             .await;
         let pinned = self.write_pin_rows(
             rule_id,
-            smart_account_redacted,
+            &account,
             pin_record.map(PlannedPinUpdate::unchanged),
             PinsUpdateReason::PolicyRemoved,
             Some(&submitted),
@@ -3357,17 +3352,14 @@ impl SignersManager {
     async fn plan_policy_add_pin_update(
         &self,
         rule_id: u32,
-        smart_account_redacted: &str,
+        account: &RuleAccount,
         live_policies: &[ScAddress],
         policy: &ScAddress,
         overrides: PinOverrides,
         request_id: &str,
     ) -> Result<Option<PlannedPinUpdate>, SaError> {
         let Some(record) = crate::managers::verifiers::read_pinned_hashes_for_rule(
-            self,
-            rule_id,
-            smart_account_redacted,
-            request_id,
+            self, rule_id, account, request_id,
         )?
         else {
             debug!(
@@ -3385,7 +3377,7 @@ impl SignersManager {
             policy,
             PinnedKind::Policy,
             rule_id,
-            smart_account_redacted,
+            account.smart_account_redacted(),
             overrides.accept_mutable_verifier,
             overrides.accept_unknown_verifier,
             request_id,
@@ -3437,7 +3429,7 @@ impl SignersManager {
     fn plan_policy_remove_pin_update(
         &self,
         rule_id: u32,
-        smart_account_redacted: &str,
+        account: &RuleAccount,
         policy_id: u32,
         removed_hash: Option<&[u8; 32]>,
         rule_policy_count: usize,
@@ -3445,10 +3437,7 @@ impl SignersManager {
         request_id: &str,
     ) -> Result<Option<PinnedHashesRecord>, SaError> {
         let record = crate::managers::verifiers::read_pinned_hashes_for_rule(
-            self,
-            rule_id,
-            smart_account_redacted,
-            request_id,
+            self, rule_id, account, request_id,
         )?;
         budget.check_at("pin_plan", "auth_payload")?;
         let Some(mut record) = record else {
@@ -5124,7 +5113,6 @@ impl SignersManager {
             "batch_add_signers",
             rule_id,
             &smart_account_strkey,
-            &smart_account_redacted,
             confirmed,
             &request_id,
         )
@@ -5195,7 +5183,7 @@ impl SignersManager {
         let pin_update = self
             .plan_signer_add_pin_update(
                 rule_id,
-                smart_account_redacted,
+                &self.rule_account(smart_account_strkey),
                 before,
                 &external_verifiers(added.iter()),
                 overrides,
@@ -6682,11 +6670,11 @@ impl SignersManager {
         verb: &str,
         rule_id: u32,
         smart_account_strkey: &str,
-        smart_account_redacted: &str,
         confirmed: ConfirmedSignerAdd<Ids>,
         request_id: &str,
     ) -> Result<Ids, SaError> {
-        let account = account_digest(&self.network_passphrase, smart_account_strkey);
+        let account = self.rule_account(smart_account_strkey);
+        let smart_account_redacted = account.smart_account_redacted();
         let recorded = confirmed
             .outcome
             .inspect_err(|err| warn_failed(verb, smart_account_redacted, err))
@@ -6702,7 +6690,7 @@ impl SignersManager {
                                 rule_id,
                                 *signer_id,
                                 &mutation.resulting,
-                                account,
+                                *account.account_digest(),
                                 RedactedStrkey::from_already_redacted(smart_account_redacted),
                                 self.chain_id.as_str(),
                                 request_id,
@@ -6714,7 +6702,7 @@ impl SignersManager {
             });
         let pinned = self.write_pin_rows(
             rule_id,
-            smart_account_redacted,
+            &account,
             confirmed.pin_update,
             PinsUpdateReason::SignerAdded,
             recorded.as_ref().ok().map(|(_, submitted)| submitted),
@@ -6740,7 +6728,7 @@ impl SignersManager {
     fn write_pin_rows(
         &self,
         rule_id: u32,
-        smart_account_redacted: &str,
+        account: &RuleAccount,
         pin_update: Option<PlannedPinUpdate>,
         reason: PinsUpdateReason,
         submitted: Option<&crate::submit::SubmitInvokeResult>,
@@ -6749,6 +6737,7 @@ impl SignersManager {
         let Some(update) = pin_update else {
             return Ok(());
         };
+        let smart_account_redacted = account.smart_account_redacted();
         let overrides = crate::managers::verifiers::write_pending_override_rows(
             self,
             smart_account_redacted,
@@ -6758,7 +6747,7 @@ impl SignersManager {
         );
         let pins = crate::managers::verifiers::write_pins_updated_row(
             self,
-            smart_account_redacted,
+            account,
             rule_id,
             reason,
             &update.record,
@@ -6911,7 +6900,7 @@ impl SignersManager {
         let pin_update = self
             .plan_signer_add_pin_update(
                 rule_id,
-                smart_account_redacted,
+                &self.rule_account(smart_account_strkey),
                 before,
                 &external_verifiers(std::iter::once(&added)),
                 overrides,
@@ -7075,7 +7064,7 @@ impl SignersManager {
     async fn plan_signer_add_pin_update(
         &self,
         rule_id: u32,
-        smart_account_redacted: &str,
+        account: &RuleAccount,
         live: &SignerSetSnapshotV2,
         new_verifiers: &[ScAddress],
         overrides: PinOverrides,
@@ -7084,6 +7073,7 @@ impl SignersManager {
         if new_verifiers.is_empty() {
             return Ok(None);
         }
+        let smart_account_redacted = account.smart_account_redacted();
         for verifier in new_verifiers {
             let observation = self
                 .observe_contract(
@@ -7107,10 +7097,7 @@ impl SignersManager {
             }
         }
         let Some(record) = crate::managers::verifiers::read_pinned_hashes_for_rule(
-            self,
-            rule_id,
-            smart_account_redacted,
-            request_id,
+            self, rule_id, account, request_id,
         )?
         else {
             debug!(

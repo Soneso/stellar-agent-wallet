@@ -41,7 +41,7 @@ use stellar_agent_core::audit_log::entry::AuditEntry;
 use stellar_agent_core::audit_log::health::AuditWriterHealthHandle;
 use stellar_agent_core::audit_log::schema::{ExecutableRefPin, WasmHashPin};
 use stellar_agent_core::audit_log::signer_set::{
-    SignerIdentityV2, SignerSetView, ThresholdObservation,
+    RuleAccount, SignerIdentityV2, SignerSetView, ThresholdObservation,
 };
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::observability::{RedactedStrkey, redact_strkey_first5_last5};
@@ -795,6 +795,16 @@ impl ContextRuleManager {
         Ok(())
     }
 
+    /// The account and network that the context-rule rows of
+    /// `smart_account_strkey`, a full C-strkey, are written for and matched on.
+    fn rule_account(&self, smart_account_strkey: &str) -> RuleAccount {
+        RuleAccount::new(
+            &self.network_passphrase,
+            &self.chain_id,
+            smart_account_strkey,
+        )
+    }
+
     /// Runs the local checks that precede audit-row context in rule mutations
     /// ([`Self::install_rule`], [`Self::delete_rule`], [`Self::add_policy`],
     /// [`Self::remove_policy`]):
@@ -1175,10 +1185,9 @@ impl ContextRuleManager {
             &pin_result.pending_overrides,
         );
         let created = pin_result.context_rule_created_entry(
-            &smart_account_redacted,
+            &self.rule_account(&smart_account_strkey),
             rule_id,
             &rule_definition,
-            &self.chain_id,
             &request_id,
         );
         let created = self.write_audit_entry(
@@ -1631,9 +1640,9 @@ impl ContextRuleManager {
         request_id: String,
     ) -> Result<(), SaError> {
         let MutationLocalHeader {
+            smart_account_strkey,
             smart_account_redacted,
             auth_rule_ids_count,
-            ..
         } = self.preflight_mutation_header(&smart_account, &auth_rule_ids)?;
 
         let outcome = self
@@ -1652,9 +1661,8 @@ impl ContextRuleManager {
         match &outcome {
             Ok(()) => {
                 let deleted = AuditEntry::new_sa_context_rule_deleted(
-                    &smart_account_redacted,
+                    &self.rule_account(&smart_account_strkey),
                     rule_id,
-                    &self.chain_id,
                     &request_id,
                 );
                 let _ = self.write_audit_entry(
@@ -1794,12 +1802,12 @@ impl ContextRuleManager {
     ///
     /// # Pin record
     ///
-    /// When the rule has a pin record (the newest `SaContextRuleCreated` or
-    /// `SaContextRulePinsUpdated` row), the add keeps the record in step with
-    /// the rule's live policy set. The signing-time drift check then neither
-    /// refuses the rule the wallet itself changed nor leaves the new policy
-    /// unchecked. The record is read and the live policy set taken from the
-    /// comparison under the rule's lock:
+    /// When the rule has a pin record (the row that
+    /// `AuditReader::find_latest_context_rule_pinned_hashes` selects), the add
+    /// keeps the record in step with the rule's live policy set. The
+    /// signing-time drift check then neither refuses the rule the wallet itself
+    /// changed nor leaves the new policy unchecked. The record is read and the
+    /// live policy set taken from the comparison under the rule's lock:
     ///
     /// - before submission, a policy address not already live on the rule is
     ///   identified and probed with the checks rule install applies: a hash
@@ -2615,8 +2623,7 @@ impl ContextRuleManager {
     /// # Algorithm (mirrors the canonical context-rule enumeration scan)
     ///
     /// 1. Fetch `active_count` via [`Self::get_rules_count`].
-    /// 2. Early-exit with an empty enumeration if `active_count == 0`.
-    /// 3. Scan `rule_id in 0..max_scan_id` calling [`Self::get_rule`].
+    /// 2. Scan `rule_id in 0..max_scan_id` calling [`Self::get_rule`].
     ///    - `Ok(Some(scval))` → parse the summary; with an `audit_writer`,
     ///      read the rule's signer-set baseline state ([`BaselineState`]) in
     ///      one audit-log scan and check the scan budget after it; increment
@@ -2624,15 +2631,15 @@ impl ContextRuleManager {
     ///    - `Ok(None)` → gap (deleted or never allocated); increment `gaps_seen`.
     ///    - `Err(_)` → log the failure, increment `skipped`, and continue.
     ///    - Early-exit when `returned >= active_count`.
-    /// 4. If `max_scan_id` is exhausted before all rules are found, return
+    /// 3. If `max_scan_id` is exhausted before all rules are found, return
     ///    `SaError::DeploymentFailed` with `phase = "simulate"` (`"simulate"` is
     ///    the correct closed-set value for scan-bound exhaustion;
     ///    `"enumerate_rules"` is NOT in the closed `SaError::DeploymentFailed`
     ///    phase set in `error.rs`).
-    /// 5. Audit-log cross-check: if `audit_writer` is configured, query
+    /// 4. Audit-log cross-check: if `audit_writer` is configured, query
     ///    `AuditReader::find_installed_context_rule_ids`. IDs present in the
     ///    audit log but absent from the on-chain enumeration populate
-    ///    `audit_log_missing`.
+    ///    `audit_log_missing`, also when the endpoint reports no active rule.
     ///
     /// # Source account
     ///
@@ -2660,27 +2667,15 @@ impl ContextRuleManager {
         source_account_strkey: Option<&str>,
         max_scan_id: u32,
     ) -> Result<ActiveContextRuleEnumeration, SaError> {
-        let smart_account_strkey = scaddress_to_strkey(&smart_account)?;
-        let smart_account_redacted = redact_strkey_first5_last5(&smart_account_strkey);
+        let account = self.rule_account(&scaddress_to_strkey(&smart_account)?);
+        let smart_account_redacted = account.smart_account_redacted();
 
         // ── Step 1: fetch active rule count ───────────────────────────────────
         let active_count = self
             .get_rules_count_with_source(smart_account.clone(), source_account_strkey)
             .await?;
 
-        // ── Step 2: early-exit on empty ───────────────────────────────────────
-        if active_count == 0 {
-            return Ok(ActiveContextRuleEnumeration {
-                rules: vec![],
-                active_count_on_chain: 0,
-                rules_skipped: 0,
-                gaps_seen: 0,
-                scanned_id_range_end: 0,
-                audit_log_missing: vec![],
-            });
-        }
-
-        // ── Step 3: sparse-ID scan ────────────────────────────────────────────
+        // ── Step 2: sparse-ID scan ────────────────────────────────────────────
         // `skipped` counts only ANOMALOUS skips (`Err(_)` from `get_rule`).
         // `gaps_seen` counts LEGITIMATE sparse gaps (`Ok(None)`, deleted
         // rules).  Operator-facing envelope shows `rules_skipped` only;
@@ -2711,10 +2706,6 @@ impl ContextRuleManager {
         let baseline_reader = self.audit_writer.as_ref().map(|writer| {
             stellar_agent_core::audit_log::reader::AuditReader::new(Arc::clone(writer), None)
         });
-        let smart_account_digest = stellar_agent_core::audit_log::signer_set::account_digest(
-            &self.network_passphrase,
-            &smart_account_strkey,
-        );
 
         for rule_id in 0..max_scan_id {
             // Early-exit when all active rules are found.
@@ -2767,8 +2758,8 @@ impl ContextRuleManager {
                         BaselineState::read(
                             reader,
                             rule_id,
-                            &smart_account_redacted,
-                            &smart_account_digest,
+                            smart_account_redacted,
+                            account.account_digest(),
                         )
                     });
                     if let Some(baseline) = scanned {
@@ -2793,7 +2784,7 @@ impl ContextRuleManager {
             }
         }
 
-        // ── Step 4: exhaustion check ──────────────────────────────────────────
+        // ── Step 3: exhaustion check ──────────────────────────────────────────
         // `phase: "simulate"`: exhaustion is a simulate-phase failure (the
         // per-rule simulate loop did not collect all active rules before the
         // scan bound). "enumerate_rules" is not in the closed
@@ -2824,7 +2815,7 @@ impl ContextRuleManager {
             });
         }
 
-        // ── Step 5: audit-log cross-check ────────────────────────────────────
+        // ── Step 4: audit-log cross-check ────────────────────────────────────
         // Compare returned rule IDs against the local audit log's installed set.
         // A non-empty difference indicates on-chain / audit-log desync.
         let returned_ids: std::collections::HashSet<u32> =
@@ -2835,7 +2826,7 @@ impl ContextRuleManager {
                 Arc::clone(writer_arc),
                 None,
             );
-            match reader.find_installed_context_rule_ids(&smart_account_redacted) {
+            match reader.find_installed_context_rule_ids(&account) {
                 Ok(installed) => {
                     let mut missing: Vec<u32> = installed
                         .into_iter()
@@ -2969,11 +2960,9 @@ impl ContextRuleManager {
             .await?;
 
         // Read pinned hashes from the audit log.
+        let account = self.rule_account(&smart_account_strkey);
         let pin_record = match crate::managers::verifiers::read_pinned_hashes_for_rule(
-            sm,
-            rule_id,
-            &smart_account_redacted,
-            request_id,
+            sm, rule_id, &account, request_id,
         ) {
             Ok(Some(r)) => r,
             Ok(None) => {
@@ -3034,7 +3023,7 @@ impl ContextRuleManager {
             verifier_addrs,
             sm,
             rule_id,
-            &smart_account_redacted,
+            &account,
             request_id,
             &mut wasm_hash_cache,
         )
@@ -3044,7 +3033,7 @@ impl ContextRuleManager {
             policy_addrs,
             sm,
             rule_id,
-            &smart_account_redacted,
+            &account,
             request_id,
             &mut wasm_hash_cache,
         )
@@ -6359,7 +6348,7 @@ async fn verify_kind_pins(
     addrs: Vec<ScAddress>,
     signers_manager: &SignersManager,
     rule_id: u32,
-    smart_account_redacted: &str,
+    account: &RuleAccount,
     request_id: &str,
     wasm_hash_cache: &mut std::collections::HashMap<
         Vec<u8>,
@@ -6379,7 +6368,7 @@ async fn verify_kind_pins(
             PinnedKind::Policy => match crate::managers::verifiers::verify_policy_pins_present(
                 signers_manager,
                 rule_id,
-                smart_account_redacted,
+                account,
                 request_id,
                 &addrs,
             ) {
@@ -6404,7 +6393,7 @@ async fn verify_kind_pins(
                     signers_manager,
                     addr,
                     rule_id,
-                    smart_account_redacted,
+                    account,
                     request_id,
                     wasm_hash_cache,
                     crate::managers::verifiers::VerifierStatusGate::Skip,
@@ -6416,7 +6405,7 @@ async fn verify_kind_pins(
                     signers_manager,
                     addr,
                     rule_id,
-                    smart_account_redacted,
+                    account,
                     request_id,
                     wasm_hash_cache,
                 )

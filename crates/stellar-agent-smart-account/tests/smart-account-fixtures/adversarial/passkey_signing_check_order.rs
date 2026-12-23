@@ -32,7 +32,10 @@ use std::time::Duration;
 
 use stellar_agent_core::audit_log::entry::AuditEntry;
 use stellar_agent_core::audit_log::schema::{EventKind, WasmHashPin};
-use stellar_agent_core::audit_log::test_helpers::verified_audit_entries;
+use stellar_agent_core::audit_log::test_helpers::{
+    COLLIDING_ACCOUNTS, context_rule_created_row, testnet_rule_account, verified_audit_entries,
+    without_account_digest,
+};
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
@@ -98,6 +101,64 @@ fn signers_manager(
     )
 }
 
+/// The diversification gate reads the record of the signing account: its one
+/// verifier refuses, although newer rows of an account with the same redacted
+/// form, with and without the account digest, pin two.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_colliding_account_does_not_satisfy_the_diversification_gate() {
+    stellar_agent_test_support::keyring_mock::install().unwrap();
+    let (audit_writer, audit_log_path, dir) = tmp_audit_writer();
+    let [account, twin] = COLLIDING_ACCOUNTS;
+    let twin_row = context_rule_created_row(
+        &testnet_rule_account(twin),
+        RULE_ID,
+        vec![PINNED_VERIFIER_HASH, WasmHashPin::new([0x43; 32])],
+    );
+    for row in [
+        context_rule_created_row(
+            &testnet_rule_account(account),
+            RULE_ID,
+            vec![PINNED_VERIFIER_HASH],
+        ),
+        twin_row.clone(),
+        without_account_digest(twin_row),
+    ] {
+        audit_writer.lock().unwrap().write_entry(row).unwrap();
+    }
+
+    let result = CredentialsManager::new(dir.path().join("passkeys"), "default", "localhost", None)
+        .sign_with_passkey_rule(
+            &stellar_agent_smart_account::signing::intent_test_helpers::gate(vec![]),
+            "laptop-passkey",
+            &testnet_entry(),
+            // The gate precedes every RPC.
+            signers_manager(
+                "http://127.0.0.1:1",
+                Arc::clone(&audit_writer),
+                audit_log_path,
+                Duration::from_secs(5),
+            ),
+            "127.0.0.1:0".parse().expect("socket addr parses"),
+            Duration::from_millis(10),
+            |_| panic!("no ceremony may start"),
+            false,
+        )
+        .await;
+    let Err(CredentialsError::DiversificationRequired { source }) = result else {
+        panic!("the diversification gate must refuse: {result:?}");
+    };
+    // A rule without a record refuses with an empty hash.
+    assert!(
+        matches!(
+            &*source,
+            SaError::VerifierDiversificationRequired { verifier_hash_first8, .. }
+                if *verifier_hash_first8 == PINNED_VERIFIER_HASH.first8_display()
+        ),
+        "{source:?}"
+    );
+}
+
 /// A rule whose verifier drifted from its pin record and which has no
 /// signer-set state row refuses at the baseline read, before any RPC: no
 /// drift row is written and the endpoint is never contacted.
@@ -107,25 +168,13 @@ async fn a_missing_baseline_refuses_before_the_drift_check_reads_the_chain() {
     stellar_agent_test_support::keyring_mock::install().unwrap();
     let (audit_writer, audit_log_path, dir) = tmp_audit_writer();
     let smart_account_strkey = format!("{}", stellar_strkey::Contract([0u8; 32]));
-    let smart_account_redacted = redact_strkey_first5_last5(&smart_account_strkey);
     audit_writer
         .lock()
         .expect("audit writer poisoned")
-        .write_entry(AuditEntry::new_sa_context_rule_created_v2(
-            &smart_account_redacted,
+        .write_entry(context_rule_created_row(
+            &testnet_rule_account(&smart_account_strkey),
             RULE_ID,
-            "default",
-            1,
-            0,
-            None,
-            "stellar:testnet",
-            uuid::Uuid::new_v4().to_string(),
             vec![PINNED_VERIFIER_HASH],
-            vec![],
-            false,
-            false,
-            vec![],
-            vec![],
         ))
         .expect("context-rule-created row must write");
 

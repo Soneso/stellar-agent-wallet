@@ -80,9 +80,31 @@ The identifiers are `stellar_smart_account_rules`, `stellar_smart_account_signer
 
 A write verb whose `--auth-rule-id` names a rule other than `0` compares its signer-set baseline and any executable pins with the chain. Where a pin is checked, all 32 bytes of the live code hash must equal the pinned hash. An external reference must also match its pinned owner, tag, and full resolved hash. Changes to a verifier, policy, or signer outside the wallet can refuse the rule's own administration. Authorize the repair through rule `0`, or reinstall the rule.
 
-The pin record is the newest `SaContextRuleCreatedV2`, `SaContextRulePinsUpdatedV2`, `SaContextRuleCreated` or `SaContextRulePinsUpdated` row for the rule. The wallet writes only the full-hash `V2` rows; an older row with hashes is a prefix record, selected as the newest row like any other and refused with `sa.wasm_pin_incomplete`, never passed over for an earlier record. `smart-account migrate-verifier`, `signers add`, `signers batch-add`, `rules add-policy` and `rules remove-policy` write a `SaContextRulePinsUpdatedV2` row when they change the verifier or policy set of a pinned rule (see those verbs). The check therefore follows the wallet's own changes. The signer verbs, the policy verbs and `migrate-verifier` read the record and write their row under the rule's lock, so two of them on one rule never overwrite each other's pins. `smart-account signers refresh` writes one when it pins the live verifier of a record that pins none. `smart-account rules verify-pins` runs the same comparison on demand without signing, and reports a live verifier the record does not pin as verifier `drift`, and a live policy under a record that pins no policy as policy `drift`.
+The pin record is one `SaContextRuleCreatedV2`, `SaContextRulePinsUpdatedV2`, `SaContextRuleCreated` or `SaContextRulePinsUpdated` row: the newest one with the account digest of the rule, or without such a row the newest one that names the rule in the older form (see [Account and network of a pin record](#account-and-network-of-a-pin-record)). The wallet writes only the full-hash `V2` rows. A selected `SaContextRuleCreated` or `SaContextRulePinsUpdated` row with hashes is a prefix record and refuses with `sa.wasm_pin_incomplete`. `smart-account migrate-verifier`, `signers add`, `signers batch-add`, `rules add-policy` and `rules remove-policy` write a `SaContextRulePinsUpdatedV2` row when they change the verifier or policy set of a pinned rule (see those verbs). The check therefore follows the wallet's own changes. The signer verbs, the policy verbs and `migrate-verifier` read the record and write their row under the rule's lock, so two of them on one rule never overwrite each other's pins. `smart-account signers refresh` writes one when it pins the live verifier of a record that pins none. `smart-account rules verify-pins` runs the same comparison on demand without signing, and reports a live verifier the record does not pin as verifier `drift`, and a live policy under a record that pins no policy as policy `drift`.
 
 Every read of a rule's signer set decodes the whole set. The wallet cannot decode an unknown signer kind, a malformed signer, or an `External` signer with empty key data. A rule holding such a signer is refused for every operation that reads it, including this check and the signer-set baseline, with `sa.deployment_failed` and the signer's index in the reason. When this check refuses a signing verb, `sa.pin_check_unavailable` carries that code and reason. A signer delegated to a contract address is readable, and [`rules create --signer-delegated`](#smart-account-rules-create) installs one. Only a comparison with a version 1 signer-set baseline cannot represent it (see [`signers refresh`](#smart-account-signers-refresh)). Remove such a rule with `smart-account rules delete --rule-id N --auth-rule-id M`, where rule `M` is one the wallet can read; `--auth-rule-id` defaults to the deleted rule.
+
+### Account and network of a pin record
+
+The rows of a pin record show the smart account by its first and last five characters only. `SaContextRuleCreatedV2`, `SaContextRulePinsUpdatedV2` and `SaContextRuleDeleted` therefore also hold `account_digest`, a SHA-256 digest of the network passphrase and the full account address. The wallet writes it in each of these rows.
+
+The account, the rule ID and the network passphrase of the command decide which rows belong to a rule. The wallet reads none of them from the log.
+
+- The newest row with the rule ID and the digest of the command is the pin record. It wins over every row without a digest, also over a newer one.
+- A row without a digest comes from an older release. It counts only while the log holds no pin row of the rule with the digest. Its rule ID, its ten visible account characters and, where it has one, its `chain_id` must then be equal to those of the command.
+- A deletion with a digest removes the rows with that digest, and the rows without one that show its account and chain. A deletion without a digest removes only rows without one.
+
+A pin update that an older release writes for a rule of this release does not count: signing refuses the changed code until the pins are refreshed, for example by a reinstall.
+
+Two accounts can share the ten visible characters. For a rule that an older release installed, three limits then stay until it is reinstalled:
+
+- The pin record can be that of the other account. The check can then refuse the right code, or accept code that the rule was not installed with. A pin update starts from the same record, so the limit stays after it.
+- A deletion under the other account can hide the rule from `audit_log_missing` in `rules list` and from the warning that `migrate-verifier` logs.
+- The startup advisory leaves out a record without a digest when one with a digest has the same rule ID and visible characters, unless the two name different chains.
+
+If a profile holds several accounts, reinstall each such rule through another rule such as rule `0`.
+
+The digest does not authenticate a row. The chain-root key and the [tip anchor](../maintainers/security-internals.md#keyring-held-tip-anchor) do that where the profile has them.
 
 ### Policy without a pin
 
@@ -118,11 +140,12 @@ A profile that points to another audit log finds no pin record either, so its si
 
 ### Audit row order
 
-The rows a confirmed verb writes, in order. A row that does not apply is skipped. A rule without a pin record gets no pin rows, and an override row exists only for an applied override flag. A confirmed transaction whose result was not the intended change writes a `SaSignerSetDiverged` row in place of its state row (see each verb). The signer verbs, the policy verbs, `signers refresh` and `migrate-verifier` write every row up to and including the pins row under the rule's lock; `migrate-verifier` holds it through each pair's last row.
+The rows a confirmed verb writes, in order. A row that does not apply is skipped. A rule without a pin record gets no pin rows, and an override row exists only for an applied override flag. A confirmed transaction whose result was not the intended change writes a `SaSignerSetDiverged` row in place of its state row (see each verb). The signer verbs, the policy verbs, `signers refresh` and `migrate-verifier` write every row up to and including the pins row under the rule's lock; `migrate-verifier` holds it through each pair's last row. The created, pins and deleted rows of a rule hold the [account digest](#account-and-network-of-a-pin-record).
 
 | Verb | Rows |
 |---|---|
 | `rules create` | override rows, `SaContextRuleCreatedV2`, `SaSignerSetBaselinedV2` (reason `confirmed_install`), `SaRawInvocation` |
+| `rules delete` | `SaContextRuleDeleted`, `SaRawInvocation` |
 | `signers add`, `signers batch-add` | one `SaSignerAddedV2` row per added signer, override rows, `SaContextRulePinsUpdatedV2` (reason `signer_added`) |
 | `signers remove`, `signers set-threshold` | `SaSignerRemovedV2` / `SaThresholdChangedV2` |
 | `signers refresh` | `SaSignerSetDiverged` (a changed set accepted with `--accept-divergence`), `SaSignerSetBaselinedV2`, override rows and `SaContextRulePinsUpdatedV2` (reason `baseline_refreshed`) when it pins the live verifier |

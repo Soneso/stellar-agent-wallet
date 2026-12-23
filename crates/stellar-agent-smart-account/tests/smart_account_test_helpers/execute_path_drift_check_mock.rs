@@ -46,10 +46,13 @@ use stellar_agent_core::audit_log::schema::{
     EventKind, ExecutableRefPin, PinsUpdateReason, WasmHashPin,
 };
 use stellar_agent_core::audit_log::signer_set::{
-    BaselineReason, ObservedSignerSet, SignerEntryV2, SignerIdentityV2, SignerPubkey,
+    BaselineReason, ObservedSignerSet, RuleAccount, SignerEntryV2, SignerIdentityV2, SignerPubkey,
     SignerSetSnapshotV2, SignerSetView, ThresholdObservation, account_digest,
 };
-use stellar_agent_core::audit_log::test_helpers::verified_audit_entries_from_path;
+use stellar_agent_core::audit_log::test_helpers::{
+    COLLIDING_ACCOUNTS, testnet_rule_account, verified_audit_entries_from_path,
+    without_account_digest,
+};
 use stellar_agent_core::audit_log::tip_anchor::{InMemoryTipAnchorStore, TipAnchorStore};
 use stellar_agent_core::audit_log::writer::{AuditWriter, WriterError};
 use stellar_agent_core::observability::{RedactedStrkey, redact_strkey_first5_last5};
@@ -159,6 +162,26 @@ const FOREIGN_HASH: WasmHashPin = WasmHashPin::new([0x01; 32]);
 
 fn smart_account_redacted() -> String {
     redact_strkey_first5_last5(&strkey(&smart_account()))
+}
+
+fn rule_account() -> RuleAccount {
+    testnet_rule_account(&strkey(&smart_account()))
+}
+
+/// An account whose strkey has the redacted form of [`smart_account`]. The
+/// strkey checksum is linear, so the bytes in which `COLLIDING_ACCOUNTS`
+/// differ make every contract address collide.
+fn twin_account() -> RuleAccount {
+    let [zero, twin] = COLLIDING_ACCOUNTS.map(|account| {
+        stellar_strkey::Contract::from_string(account)
+            .expect("contract strkey")
+            .0
+    });
+    let bytes = std::array::from_fn(|i| contract_id(&smart_account())[i] ^ zero[i] ^ twin[i]);
+    let account = testnet_rule_account(&stellar_strkey::Contract(bytes).to_string());
+    assert_eq!(account.smart_account_redacted(), smart_account_redacted());
+    assert_ne!(account, rule_account());
+    account
 }
 
 // ── Ledger entries ────────────────────────────────────────────────────────────
@@ -1586,7 +1609,8 @@ impl Harness {
             .unwrap();
     }
 
-    /// Writes the `SaContextRuleCreatedV2` pin record of `rule_id`.
+    /// Writes the `SaContextRuleCreatedV2` pin record of `rule_id` on
+    /// [`smart_account`].
     fn pin_created(
         &self,
         rule_id: u32,
@@ -1595,14 +1619,34 @@ impl Harness {
         verifier_refs: Vec<Option<ExecutableRefPin>>,
         policy_refs: Vec<Option<ExecutableRefPin>>,
     ) {
+        self.pin_created_on(
+            &rule_account(),
+            rule_id,
+            verifier_hashes,
+            policy_hashes,
+            verifier_refs,
+            policy_refs,
+        );
+    }
+
+    /// Writes the `SaContextRuleCreatedV2` pin record of `rule_id` on
+    /// `account`.
+    fn pin_created_on(
+        &self,
+        account: &RuleAccount,
+        rule_id: u32,
+        verifier_hashes: Vec<WasmHashPin>,
+        policy_hashes: Vec<WasmHashPin>,
+        verifier_refs: Vec<Option<ExecutableRefPin>>,
+        policy_refs: Vec<Option<ExecutableRefPin>>,
+    ) {
         self.write(AuditEntry::new_sa_context_rule_created_v2(
-            smart_account_redacted(),
+            account,
             rule_id,
             "default",
             1,
             u32::try_from(policy_hashes.len()).unwrap(),
             None,
-            CHAIN_ID,
             "req-install",
             verifier_hashes,
             policy_hashes,
@@ -1611,6 +1655,14 @@ impl Harness {
             verifier_refs,
             policy_refs,
         ));
+    }
+
+    /// Writes a pin record of rule 1 on [`twin_account`] twice: as this
+    /// release writes it, then without the account digest.
+    fn pin_newer_twin_rows(&self, verifiers: Vec<WasmHashPin>, policies: Vec<WasmHashPin>) {
+        self.pin_created_on(&twin_account(), 1, verifiers, policies, vec![], vec![]);
+        let row = self.rows().pop().unwrap();
+        self.write(without_account_digest(row));
     }
 
     /// The rows of the verified audit chain, in chain order. Tests poison the
@@ -2499,10 +2551,9 @@ async fn a_newer_pins_updated_row_is_the_record_the_check_reads() {
         vec![],
     );
     h.write(AuditEntry::new_sa_context_rule_pins_updated_v2(
-        smart_account_redacted(),
+        &rule_account(),
         1,
         PinsUpdateReason::VerifierMigrated,
-        CHAIN_ID,
         "req-migration",
         vec![full(&ed25519_hash())],
         vec![full(&KNOWN_WASM_HASH)],
@@ -2513,6 +2564,96 @@ async fn a_newer_pins_updated_row_is_the_record_the_check_reads() {
     ));
     h.submit(&[1], Some("req-after-update")).await.unwrap();
     assert_eq!(h.sends(), 1);
+}
+
+/// The refusal of a signature under rule 1 of `h` whose pin record is
+/// `verifier` and `policies`, after an account with the same redacted form
+/// recorded the live code of its rule 1 in newer rows. Nothing is sent.
+async fn refusal_beside_a_newer_twin_row(
+    h: &Harness,
+    verifier: WasmHashPin,
+    policies: Vec<WasmHashPin>,
+    live_policies: Vec<WasmHashPin>,
+) -> SaError {
+    h.baseline_v2(1);
+    h.pin_created(1, vec![verifier], policies, vec![], vec![]);
+    h.pin_newer_twin_rows(vec![full(&webauthn_hash())], live_policies);
+    let err = h.submit(&[1], Some("req-twin")).await.unwrap_err();
+    assert_eq!(h.sends(), 0);
+    err
+}
+
+/// The verifier pin of the signing account decides, not the newer row of an
+/// account with the same redacted form that pins the live verifier.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_newer_row_of_a_colliding_account_does_not_replace_the_verifier_pin() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    stellar_agent_test_support::keyring_mock::install().unwrap();
+    let h = Harness::new(chain_with_rule_one(webauthn_hash())).await;
+    let live_policy = vec![full(&KNOWN_WASM_HASH)];
+    let err =
+        refusal_beside_a_newer_twin_row(&h, FOREIGN_HASH, live_policy.clone(), live_policy).await;
+    assert!(
+        matches!(err, SaError::VerifierHashDrift { rule_id: 1, pinned_hash, .. } if pinned_hash == FOREIGN_HASH),
+        "{err:?}"
+    );
+}
+
+/// The policy pin of the signing account decides, not the newer row of an
+/// account with the same redacted form that pins the live policy.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_newer_row_of_a_colliding_account_does_not_replace_the_policy_pin() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    stellar_agent_test_support::keyring_mock::install().unwrap();
+    let h = Harness::new(chain_with_rule_one(webauthn_hash())).await;
+    let err = refusal_beside_a_newer_twin_row(
+        &h,
+        full(&webauthn_hash()),
+        vec![FOREIGN_HASH],
+        vec![full(&KNOWN_WASM_HASH)],
+    )
+    .await;
+    assert!(
+        matches!(err, SaError::PolicyHashDrift { rule_id: 1, pinned_hash, .. } if pinned_hash == FOREIGN_HASH),
+        "{err:?}"
+    );
+}
+
+/// The presence check counts the policy pins of the signing account: the
+/// newer row of an account with the same redacted form, which pins no policy,
+/// does not make a rule that lost its policy sign.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_newer_row_of_a_colliding_account_does_not_hide_an_absent_policy() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    stellar_agent_test_support::keyring_mock::install().unwrap();
+    let h = policy_harness(vec![]).await;
+    let err = refusal_beside_a_newer_twin_row(
+        &h,
+        full(&webauthn_hash()),
+        vec![full(&KNOWN_WASM_HASH)],
+        vec![],
+    )
+    .await;
+    assert!(
+        matches!(
+            err,
+            SaError::PinnedPolicyAbsent {
+                rule_id: 1,
+                pinned_count: 1,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
 }
 
 /// One observation per contract per call: a verifier shared by two checked
@@ -2804,6 +2945,28 @@ async fn a_signer_on_the_existing_verifier_keeps_the_pins_and_writes_the_row() {
     assert_eq!(policies, vec![full(&KNOWN_WASM_HASH)]);
     assert!(!unknown_override);
     assert_eq!(reason, PinsUpdateReason::SignerAdded);
+}
+
+/// A signer add plans its pins from the record of its own account, not from
+/// the newer rows of an account with the same redacted form.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_signer_add_beside_a_newer_colliding_record_keeps_its_own_pins() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    stellar_agent_test_support::keyring_mock::install().unwrap();
+    let h = signer_add_harness(true).await;
+    h.pin_newer_twin_rows(vec![FOREIGN_HASH], vec![]);
+    add_external_signer(&h, &verifier_v(), "req-add-twin", false)
+        .await
+        .unwrap();
+
+    let rows = h.pins_updated_rows();
+    assert_eq!(rows.len(), 1);
+    let (verifiers, policies, ..) = pins_updated_fields(&rows[0]);
+    assert_eq!(verifiers, vec![full(&webauthn_hash())]);
+    assert_eq!(policies, vec![full(&KNOWN_WASM_HASH)]);
 }
 
 /// An External signer added on a second distinct verifier writes a two-pin
@@ -3750,13 +3913,12 @@ async fn the_dead_pin_drop_keeps_the_policy_pins_references_and_override_flags()
     h.baseline_v2(1);
     let policy_refs = vec![Some(reference_pin(KNOWN_WASM_HASH))];
     h.write(AuditEntry::new_sa_context_rule_created_v2(
-        smart_account_redacted(),
+        &rule_account(),
         1,
         "default",
         2,
         1,
         None,
-        CHAIN_ID,
         "req-install-references",
         vec![full(&webauthn_hash())],
         vec![full(&KNOWN_WASM_HASH)],

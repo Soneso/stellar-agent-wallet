@@ -15,6 +15,7 @@ use stellar_agent_core::audit_log::schema::WasmHashPin;
 use stellar_agent_core::constants::SIMULATE_SENTINEL_G;
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 
+use stellar_agent_core::audit_log::test_helpers::testnet_rule_account;
 use stellar_agent_smart_account::error::SaError;
 use stellar_agent_smart_account::managers::rules::{
     ContextRuleManager, ContextRuleManagerConfig, PinStatus, parse_c_strkey_to_smart_account,
@@ -367,13 +368,12 @@ async fn verify_pins_mixed_drift_and_unavailable_preserves_both_statuses_and_cod
             .lock()
             .unwrap()
             .write_entry(AuditEntry::new_sa_context_rule_created_v2(
-                redact_strkey_first5_last5(ACCOUNT),
+                &testnet_rule_account(ACCOUNT),
                 7,
                 "default",
                 1,
                 1,
                 None,
-                CHAIN_ID,
                 "pins",
                 vec![WasmHashPin::new([0x11; 32])],
                 vec![WasmHashPin::new([0x22; 32])],
@@ -580,13 +580,12 @@ async fn single_verifier_report(
 /// A rule-created row pinning `verifier_hashes` for rule 7.
 fn created_v2(verifier_hashes: Vec<WasmHashPin>, request_id: &str) -> AuditEntry {
     AuditEntry::new_sa_context_rule_created_v2(
-        redact_strkey_first5_last5(ACCOUNT),
+        &testnet_rule_account(ACCOUNT),
         7,
         "default",
         1,
         0,
         None,
-        CHAIN_ID,
         request_id,
         verifier_hashes,
         vec![],

@@ -36,6 +36,8 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::observability::redact_strkey_first5_last5;
+
 // ── Canonical-body error ──────────────────────────────────────────────────────
 
 /// Error type for [`signer_pubkey_canonical_body`], [`canonical_scaddress`],
@@ -731,14 +733,16 @@ pub const DOMAIN_SA_ACCOUNT_ID_V1: [u8; 16] = {
 
 // ── hex32 serde ───────────────────────────────────────────────────────────────
 
-/// Serde helpers for the 32-byte fields of the version-2 signer-set rows.
+/// Serde helpers for the 32-byte fields of the version-2 signer-set rows and
+/// the account digest of the context-rule rows.
 ///
 /// A 32-byte field serializes as a 64-character lowercase hex string. The
 /// deserializer refuses an uppercase hex digit so every value has exactly
 /// one accepted spelling, and a row re-serializes to the text it was read
 /// from; the audit chain hashes that text. The module also holds
 /// `required_threshold`, which makes the threshold-observation field required
-/// on read: `null` is `None`, and a row without the key is refused.
+/// on read: `null` is `None`, and a row without the key is refused. Its
+/// `option` module serves a field that is left out when absent.
 pub(super) mod hex32 {
     use super::ThresholdObservation;
     use serde::{Deserialize, Deserializer, Serializer};
@@ -779,6 +783,32 @@ pub(super) mod hex32 {
         d: D,
     ) -> Result<Option<ThresholdObservation>, D::Error> {
         Option::<ThresholdObservation>::deserialize(d)
+    }
+
+    /// The optional form, for a field with `default` and
+    /// `skip_serializing_if = "Option::is_none"`: absence is a missing key,
+    /// and `null` is refused, so a row re-serializes to the text it was read
+    /// from.
+    pub(in crate::audit_log) mod option {
+        use serde::{Deserializer, Serializer};
+
+        /// Serializes a present value as [`super::serialize`] does.
+        pub(in crate::audit_log) fn serialize<S: Serializer>(
+            bytes: &Option<[u8; 32]>,
+            s: S,
+        ) -> Result<S::Ok, S::Error> {
+            match bytes {
+                Some(bytes) => super::serialize(bytes, s),
+                None => s.serialize_none(),
+            }
+        }
+
+        /// Deserializes a present key as [`super::deserialize`] does.
+        pub(in crate::audit_log) fn deserialize<'de, D: Deserializer<'de>>(
+            d: D,
+        ) -> Result<Option<[u8; 32]>, D::Error> {
+            super::deserialize(d).map(Some)
+        }
     }
 }
 
@@ -1179,6 +1209,61 @@ fn account_digest_preimage(network_passphrase: &str, smart_account: &str) -> Vec
     preimage.extend_from_slice(network_passphrase.as_bytes());
     preimage.extend_from_slice(smart_account.as_bytes());
     preimage
+}
+
+// ── RuleAccount ───────────────────────────────────────────────────────────────
+
+/// The smart account and network of a context rule.
+///
+/// The constructors of the created, pins-updated and deleted rows take it, and
+/// the pin readers match rows on it. All three values derive from one account:
+/// its redacted form, its [`account_digest`] and the CAIP-2 chain id.
+///
+/// # Examples
+///
+/// ```
+/// use stellar_agent_core::audit_log::signer_set::RuleAccount;
+///
+/// let account = RuleAccount::new(
+///     "Test SDF Network ; September 2015",
+///     "stellar:testnet",
+///     "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+/// );
+/// assert_eq!(account.smart_account_redacted(), "CAAAA...AD2KM");
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleAccount {
+    /// Smart-account C-strkey, redacted first-5-last-5.
+    pub(super) smart_account_redacted: String,
+    /// The [`account_digest`] of the network passphrase and the full C-strkey.
+    pub(super) account_digest: [u8; 32],
+    /// CAIP-2 chain id.
+    pub(super) chain_id: String,
+}
+
+impl RuleAccount {
+    /// Names `smart_account`, a full C-strkey, on the network of
+    /// `network_passphrase` and `chain_id`.
+    #[must_use]
+    pub fn new(network_passphrase: &str, chain_id: &str, smart_account: &str) -> Self {
+        Self {
+            smart_account_redacted: redact_strkey_first5_last5(smart_account),
+            account_digest: account_digest(network_passphrase, smart_account),
+            chain_id: chain_id.to_owned(),
+        }
+    }
+
+    /// The smart-account C-strkey, redacted first-5-last-5.
+    #[must_use]
+    pub fn smart_account_redacted(&self) -> &str {
+        &self.smart_account_redacted
+    }
+
+    /// The [`account_digest`] of the network passphrase and the full C-strkey.
+    #[must_use]
+    pub fn account_digest(&self) -> &[u8; 32] {
+        &self.account_digest
+    }
 }
 
 // ── SignerSetView / SignerSetViewPayload ──────────────────────────────────────

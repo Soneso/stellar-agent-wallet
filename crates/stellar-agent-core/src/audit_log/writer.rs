@@ -8523,6 +8523,7 @@ mod tests {
     use crate::audit_log::entry::NewToolInvocation;
     use crate::audit_log::schema::PolicyDecision;
     use crate::audit_log::test_helpers::rotated_archives_newest_first;
+    use crate::audit_log::test_helpers::testnet_rule_account;
     use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
 
@@ -9715,6 +9716,38 @@ mod tests {
         );
     }
 
+    /// Both hash computations give a pin row or deletion of v0.2.0-alpha.2,
+    /// which has no account digest, the hash that release gave it: the row
+    /// after it names that hash.
+    #[test]
+    fn rows_without_an_account_digest_keep_their_hash() {
+        let rows: Vec<AuditEntry> =
+            include_str!("../../tests/fixtures/audit_log_v0_2_0_alpha2_pins/audit.jsonl")
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        assert_eq!(rows.len(), 5);
+        for pair in rows.windows(2) {
+            let (row, next) = (&pair[0], &pair[1]);
+            assert_eq!(
+                compute_entry_hash_streamed(row, &row.previous_entry_hash).unwrap(),
+                next.previous_entry_hash,
+                "{}",
+                row.request_id
+            );
+            assert_eq!(
+                super::super::chain::compute_entry_hash(
+                    &row.canonical_json_body().unwrap(),
+                    &row.previous_entry_hash
+                )
+                .unwrap(),
+                next.previous_entry_hash,
+                "{}",
+                row.request_id
+            );
+        }
+    }
+
     #[test]
     fn a_forged_prune_marker_refuses_the_keyed_acquisition() {
         let dir = TempDir::new().unwrap();
@@ -9735,9 +9768,11 @@ mod tests {
             )) if file == "audit.jsonl.pruned"
         ));
         let reader = super::super::reader::AuditReader::new(writer, Some(PRUNE_TEST_KEY));
-        assert!(matches!(reader.find_installed_context_rule_ids("account"),
+        assert!(
+            matches!(reader.find_installed_context_rule_ids(&testnet_rule_account("account")),
             Err(super::super::verify::VerifyError::HmacMismatch { file })
-                if file == "audit.jsonl.pruned"));
+                if file == "audit.jsonl.pruned")
+        );
     }
 
     #[test]
@@ -9799,7 +9834,7 @@ mod tests {
             let reader = super::super::reader::AuditReader::new(Arc::clone(&writer), key);
             assert!(
                 reader
-                    .find_installed_context_rule_ids("account")
+                    .find_installed_context_rule_ids(&testnet_rule_account("account"))
                     .unwrap()
                     .is_empty()
             );

@@ -48,7 +48,7 @@ use wiremock::{Request, Respond, ResponseTemplate};
 use super::rpc_mock_helpers::{
     KNOWN_WASM_HASH, SOURCE_G, ZERO_CONTRACT_REDACTED, assert_refusal_holds_no_marker,
     contract_instance_key_xdr, manager_one_url, mcp_error_envelope, tmp_audit_writer,
-    wallet_traced,
+    wallet_traced, zero_account,
 };
 
 // ── Fixture values ────────────────────────────────────────────────────────────
@@ -392,13 +392,8 @@ async fn external_ref_installs_with_accept_mutable_verifier() {
 
         // The created row records the full resolved hash and the pin at the
         // same position, and the reader returns them.
-        let created = pin_result.context_rule_created_entry(
-            ZERO_CONTRACT_REDACTED,
-            4,
-            &definition,
-            "stellar:testnet",
-            &request_id,
-        );
+        let created =
+            pin_result.context_rule_created_entry(&zero_account(), 4, &definition, &request_id);
         let EventKind::SaContextRuleCreatedV2 {
             pinned_verifier_wasm_hashes,
             pinned_policy_wasm_hashes,
@@ -435,7 +430,7 @@ async fn external_ref_installs_with_accept_mutable_verifier() {
             .expect("created row writes");
         let Some(ContextRulePinRecord::Complete(record)) =
             AuditReader::new(Arc::clone(&audit_writer), None)
-                .find_latest_context_rule_pinned_hashes(4, ZERO_CONTRACT_REDACTED)
+                .find_latest_context_rule_pinned_hashes(4, &zero_account())
                 .expect("reader succeeds")
         else {
             panic!("{kind}: the created row reads as a complete record");
@@ -493,10 +488,9 @@ async fn external_ref_pin_refuses_the_same_reference_resolving_to_a_suffix_twin(
             .lock()
             .expect("audit writer")
             .write_entry(pin_result.context_rule_created_entry(
-                ZERO_CONTRACT_REDACTED,
+                &zero_account(),
                 4,
                 &definition,
-                "stellar:testnet",
                 &request_id,
             ))
             .expect("created row writes");
@@ -510,7 +504,7 @@ async fn external_ref_pin_refuses_the_same_reference_resolving_to_a_suffix_twin(
                         &manager,
                         contract_addr(),
                         4,
-                        ZERO_CONTRACT_REDACTED,
+                        &zero_account(),
                         &request_id,
                         &mut cache,
                     )
@@ -520,7 +514,7 @@ async fn external_ref_pin_refuses_the_same_reference_resolving_to_a_suffix_twin(
                         &manager,
                         contract_addr(),
                         4,
-                        ZERO_CONTRACT_REDACTED,
+                        &zero_account(),
                         &request_id,
                         &mut cache,
                     )

@@ -500,8 +500,8 @@ pub enum SaError {
     /// or policy kind, which is not yet supported (single hash only).
     ///
     /// Fired at signing time by `verify_pinned_verifier_against_chain` or
-    /// `verify_pinned_policy_against_chain` when the audit-log pin record for
-    /// `(rule_id, smart_account_redacted)` contains more than one entry in the
+    /// `verify_pinned_policy_against_chain` when the audit-log pin record of
+    /// the rule contains more than one entry in the
     /// `pinned_verifier_wasm_hashes` or `pinned_policy_wasm_hashes` list.  Multi-hash rules can arise if a future install path creates
     /// multiple distinct verifier or policy addresses in a single rule.
     ///

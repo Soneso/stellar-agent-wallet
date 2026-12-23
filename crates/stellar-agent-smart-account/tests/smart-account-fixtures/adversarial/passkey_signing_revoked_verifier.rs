@@ -28,7 +28,7 @@ use super::combined_rpc_responder::SequencedSimulate;
 use super::rpc_mock_helpers::{
     build_context_rule_scval_xdr, build_ledger_entries_account,
     build_ledger_entries_contract_instance, build_simulate_response, policy_sc_address,
-    signer_set_n_of_n, tmp_audit_writer, write_baseline,
+    signer_set_n_of_n, tmp_audit_writer, write_baseline, zero_account,
 };
 
 const RULE_ID: u32 = 1;
@@ -131,13 +131,12 @@ async fn sign_with_live_verifier(
         .lock()
         .unwrap()
         .write_entry(AuditEntry::new_sa_context_rule_created_v2(
-            &smart_account_redacted,
+            &zero_account(),
             RULE_ID,
             "default",
             1,
             0,
             None,
-            "stellar:testnet",
             "revoked-passkey",
             vec![WasmHashPin::new([0xee; 32])],
             vec![],

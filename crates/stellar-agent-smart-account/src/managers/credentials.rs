@@ -2180,6 +2180,7 @@ impl CredentialsManager {
             // request_id correlates the rows in the audit log.
             let override_acknowledged_at = stellar_agent_core::timefmt::current_iso8601_utc();
 
+            let account = sm.rule_account(smart_account);
             for &rule_id in &rule_ids {
                 if rule_id == 0 {
                     // Rule 0, the bootstrap rule, is exempt from the rule
@@ -2190,7 +2191,7 @@ impl CredentialsManager {
 
                 // Read audit-log-derived pinned hashes for this rule.
                 let pinned_hashes = match audit_reader
-                    .find_latest_context_rule_pinned_hashes(rule_id, &smart_account_redacted)
+                    .find_latest_context_rule_pinned_hashes(rule_id, &account)
                 {
                     Ok(Some(
                         stellar_agent_core::audit_log::reader::ContextRulePinRecord::Complete(ph),
@@ -2350,7 +2351,6 @@ impl CredentialsManager {
             smart_account,
             &sc_addr,
             &checked_rule_ids,
-            &smart_account_redacted,
             &divergence_request_id,
             budget,
         )
@@ -2753,7 +2753,6 @@ async fn check_passkey_rules(
     smart_account: &str,
     sc_addr: &stellar_xdr::ScAddress,
     rule_ids: &[u32],
-    smart_account_redacted: &str,
     request_id: &str,
     budget: PreSubmitBudget,
 ) -> Result<(), CredentialsError> {
@@ -2785,6 +2784,7 @@ async fn check_passkey_rules(
     }
 
     // Step 3: the pinned-hash drift checks.
+    let account = sm.rule_account(smart_account);
     let mut wasm_hash_cache: HashMap<Vec<u8>, crate::managers::signers::ObservedExecutable> =
         HashMap::new();
     for rule_id in guards.iter().map(RuleLockGuard::rule_id) {
@@ -2796,7 +2796,7 @@ async fn check_passkey_rules(
                 sc_addr,
                 rule_id,
                 None,
-                smart_account_redacted,
+                account.smart_account_redacted(),
                 request_id,
             ),
         )
@@ -2822,7 +2822,7 @@ async fn check_passkey_rules(
                     sm,
                     verifier_addr,
                     rule_id,
-                    smart_account_redacted,
+                    &account,
                     request_id,
                     &mut wasm_hash_cache,
                     crate::managers::verifiers::VerifierStatusGate::Refuse,
@@ -2842,7 +2842,7 @@ async fn check_passkey_rules(
                     sm,
                     policy_addr.clone(),
                     rule_id,
-                    smart_account_redacted,
+                    &account,
                     request_id,
                     &mut wasm_hash_cache,
                 ),
@@ -2857,7 +2857,7 @@ async fn check_passkey_rules(
         crate::managers::verifiers::verify_policy_pins_present(
             sm,
             rule_id,
-            smart_account_redacted,
+            &account,
             request_id,
             &policy_addrs,
         )

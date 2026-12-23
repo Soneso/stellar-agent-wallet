@@ -31,7 +31,7 @@ use stellar_agent_core::audit_log::entry::AuditEntry;
 use stellar_agent_core::audit_log::schema::{
     EventKind, ExecutableRefPin, ExecutableRefPinFirst8, WasmHashPin,
 };
-use stellar_agent_core::audit_log::test_helpers::verified_audit_entries;
+use stellar_agent_core::audit_log::test_helpers::{testnet_rule_account, verified_audit_entries};
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
@@ -94,15 +94,13 @@ async fn malformed_pin_record_routes_to_drift_check_unavailable() {
         for accept_single_verifier in [false, true] {
             let (audit_writer, audit_log_path, dir) = tmp_audit_writer();
             let smart_account_strkey = format!("{}", stellar_strkey::Contract([0u8; 32]));
-            let smart_account_redacted = redact_strkey_first5_last5(&smart_account_strkey);
             let created = AuditEntry::new_sa_context_rule_created_v2(
-                &smart_account_redacted,
+                &testnet_rule_account(&smart_account_strkey),
                 RULE_ID,
                 "default",
                 1,
                 1,
                 None,
-                "stellar:testnet",
                 uuid::Uuid::new_v4().to_string(),
                 vec![],
                 vec![PINNED_HASH],
