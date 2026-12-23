@@ -300,7 +300,7 @@ async fn public_refreshed_commit_at_send_by_sends_nothing() {
         let result = run.commit_route(commit, true).await;
         *run.f.on_seed_read.lock().unwrap() = None;
         assert_eq!(
-            result["error"]["code"], "network.mainnet_authorization_refused",
+            result["error"]["code"], "network.protected_authorization_refused",
             "{result}"
         );
         assert!(
@@ -625,7 +625,7 @@ async fn public_refreshed_candidate_waiting_for_replay_lock_consumes_nothing() {
             if grant_expired {
                 "toolset.grant_expired"
             } else {
-                "network.mainnet_authorization_refused"
+                "network.protected_authorization_refused"
             },
             "{result}"
         );
@@ -701,7 +701,7 @@ async fn public_refreshed_toolset_deadline_respects_authority_and_send_margin() 
                 .commit_route(run.commit_args(args, &prepared), true)
                 .await;
             assert_eq!(
-                result["error"]["code"], "network.mainnet_authorization_refused",
+                result["error"]["code"], "network.protected_authorization_refused",
                 "{case}: {result}"
             );
             assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
@@ -1452,7 +1452,7 @@ async fn public_refreshed_toolset_deadline_clips_to_grant_end() {
                 );
                 assert!(run.f.server.replay_window.lock().await.is_empty());
                 assert_eq!(
-                    result["error"]["code"], "network.mainnet_authorization_refused",
+                    result["error"]["code"], "network.protected_authorization_refused",
                     "{result}"
                 );
                 assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
@@ -1816,11 +1816,11 @@ async fn public_toolset_rebuilt_intent_mismatch_signs_nothing() {
             if edit.is_some() {
                 let (code, precondition) = match label {
                     "amount" | "destination" | "mux-id" | "issuer" | "code" | "asset-kind" => (
-                        "network.mainnet_authorization_refused",
+                        "network.protected_authorization_refused",
                         "toolset_restriction_mismatch",
                     ),
-                    "source" => ("network.mainnet_authorization_refused", "source_account"),
-                    "fee" => ("network.mainnet_authorization_refused", "fee_above_cap"),
+                    "source" => ("network.protected_authorization_refused", "source_account"),
+                    "fee" => ("network.protected_authorization_refused", "fee_above_cap"),
                     _ => ("simulation.divergence", "intent_divergence"),
                 };
                 assert_eq!(result["error"]["code"], code, "{label}: {result}");
@@ -2811,7 +2811,7 @@ async fn mainnet_refusals_precede_the_contract_payment_refusal() {
     for (case, expected) in [
         (
             "not admitted",
-            "network.mainnet_write_forbidden: protected writes require verified enablement",
+            "network.protected_write_refused: protected writes require verified enablement",
         ),
         ("stale", "enablement or policy changed, restart the server"),
     ] {
@@ -2858,7 +2858,7 @@ async fn mainnet_refusals_precede_the_contract_payment_refusal() {
             };
             assert_eq!(
                 refusal,
-                format!("\"network.mainnet_write_forbidden\" \"{expected}\""),
+                format!("\"network.protected_write_refused\" \"{expected}\""),
                 "{case}, {route}"
             );
         }
@@ -2927,7 +2927,7 @@ async fn mainnet_refusals_precede_the_muxed_contract_payment_refusal() {
     for (case, expected) in [
         (
             "not admitted",
-            "network.mainnet_write_forbidden: protected writes require verified enablement",
+            "network.protected_write_refused: protected writes require verified enablement",
         ),
         ("stale", "enablement or policy changed, restart the server"),
     ] {
@@ -2973,7 +2973,7 @@ async fn mainnet_refusals_precede_the_muxed_contract_payment_refusal() {
             };
             assert_eq!(
                 refusal,
-                format!("\"network.mainnet_write_forbidden\" \"{expected}\""),
+                format!("\"network.protected_write_refused\" \"{expected}\""),
                 "{case}, {route}"
             );
         }
@@ -4139,9 +4139,9 @@ async fn exact_payment_actions_require_complete_mainnet_context() {
             assert_eq!(
                 result["error"]["code"],
                 if missing == "oracle" {
-                    "profile.mainnet_oracle_required"
+                    "profile.protected_oracle_required"
                 } else {
-                    "network.mainnet_write_forbidden"
+                    "network.protected_write_refused"
                 },
                 "{missing}/{action}: {result}"
             );
@@ -6838,7 +6838,7 @@ async fn public_toolset_tombstone_replay_is_status_only() {
         policy.set(now + 3_600_000);
         run.oracle_control.clear();
         assert_eq!(
-            refused["error"]["code"], "network.mainnet_authorization_refused",
+            refused["error"]["code"], "network.protected_authorization_refused",
             "{refused}"
         );
         let status =

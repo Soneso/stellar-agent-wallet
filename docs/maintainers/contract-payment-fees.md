@@ -54,7 +54,7 @@ Absence returns `validation.contract_transfer_fee_cap_required` on protected pro
 and the 1,000,000 stroop default on standard testnet.
 `contract_transfer_fee_cap` delegates using default protections for `chain`.
 `select_signed_classic_fee_cap` requires a signed classic cap on protected profiles even when the profile sets one,
-returning `validation.mainnet_fee_cap_required` when absent.
+returning `validation.classic_fee_cap_required` when absent.
 A profile's classic fee cap cannot supply contract transfer fee consent.
 
 The checker widens the cap to u64. Equality passes; any greater total returns

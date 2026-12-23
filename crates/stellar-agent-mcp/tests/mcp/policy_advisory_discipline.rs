@@ -287,7 +287,7 @@ async fn selected_startup_verifies_the_installation_binding() {
             |source| build_selected_server(profile.clone(), source, BindingCheck::Enforce);
         let refusal = |binding| {
             BuildRegistryError::PolicyEngineError {
-                detail: ValidationError::MainnetEnablementInvalid { binding }.to_string(),
+                detail: ValidationError::ProtectionsEnablementInvalid { binding }.to_string(),
             }
             .to_string()
         };
@@ -409,7 +409,7 @@ async fn assert_selected_tools(server: WalletServer, profile: &Profile) {
                 assert_eq!(
                     envelope["error"]["code"],
                     if profile.chain_id.is_mainnet() {
-                        "network.mainnet_write_forbidden"
+                        crate::common::UNADMITTED_MAINNET_CODE
                     } else {
                         "validation.business_id_required"
                     },

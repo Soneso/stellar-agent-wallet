@@ -312,7 +312,7 @@ fn protected_signer_preflight(
 ///
 /// # Errors
 ///
-/// `validation.mainnet_secret_env_refused` when `requirements.is_protected()`,
+/// `validation.protected_secret_env_refused` when `requirements.is_protected()`,
 /// `sign_with_ledger` is `false`, and `secret_env` is `Some`.
 fn check_runtime_signer_source(
     requirements: ProtectionRequirements,
@@ -320,7 +320,7 @@ fn check_runtime_signer_source(
     secret_env: Option<&str>,
 ) -> Result<(), WalletError> {
     if requirements.is_protected() && !sign_with_ledger && secret_env.is_some() {
-        return Err(ValidationError::MainnetSecretEnvRefused.into());
+        return Err(ValidationError::ProtectedSecretEnvRefused.into());
     }
     Ok(())
 }
@@ -337,13 +337,13 @@ pub(crate) struct EnvSignerPreflight<'a> {
 /// Checks runtime environment-source admissibility for `profile` without I/O.
 ///
 /// Standard testnet passes without reading disk or keyring state. Both
-/// protected chains refuse with `validation.mainnet_secret_env_refused` before
+/// protected chains refuse with `validation.protected_secret_env_refused` before
 /// directory acquisition, identity evidence, keyring initialization, or
 /// environment reads.
 ///
 /// # Errors
 ///
-/// `validation.mainnet_secret_env_refused` when
+/// `validation.protected_secret_env_refused` when
 /// `profile.protection_requirements().is_protected()` is `true`.
 pub(crate) fn runtime_env_signer_preflight(
     profile: &Profile,
@@ -394,7 +394,7 @@ pub(crate) async fn ledger_signer_after_preflight(
 /// # Errors
 ///
 /// - `validation.signer_source_required` when neither flag is supplied.
-/// - `validation.mainnet_secret_env_refused` when a protected profile uses
+/// - `validation.protected_secret_env_refused` when a protected profile uses
 ///   `--deployer-secret-env`.
 /// - `validation.secret_env_not_set` or `validation.secret_env_invalid` for an
 ///   absent or invalid seed, and `wallet_state.unlock_failed` when the unlock
@@ -502,7 +502,7 @@ impl ProtectedSignerChoice {
     ///
     /// # Errors
     ///
-    /// `validation.mainnet_secret_env_refused` when `secret_env` is given
+    /// `validation.protected_secret_env_refused` when `secret_env` is given
     /// without `sign_with_ledger`.
     pub(crate) fn from_flags(
         sign_with_ledger: bool,
@@ -1043,7 +1043,7 @@ pub(crate) mod test_fixtures {
                     if !hardware {
                         assert_eq!(
                             error.code(),
-                            "validation.mainnet_secret_env_refused",
+                            "validation.protected_secret_env_refused",
                             "{chain:?} {case} env-only: {error}"
                         );
                         assert_eq!(
@@ -1115,7 +1115,7 @@ pub(crate) mod test_fixtures {
                             )
                             .await
                             .unwrap_err();
-                            assert_eq!(error.code(), "validation.mainnet_secret_env_refused");
+                            assert_eq!(error.code(), "validation.protected_secret_env_refused");
                             assert_eq!(
                                 error.to_string(),
                                 "runtime signing for a profile with mainnet protections does not read a seed from the environment"
@@ -1314,7 +1314,7 @@ mod tests {
                 payload: &TxSigningPayload,
             ) -> Result<[u8; 64], WalletError> {
                 let error = self.target.sign_tx_payload(payload).await.unwrap_err();
-                assert_eq!(error.code(), "network.mainnet_authorization_refused");
+                assert_eq!(error.code(), "network.protected_authorization_refused");
                 Err(error)
             }
 
@@ -1667,7 +1667,7 @@ mod tests {
     fn protected_choice_maps_the_three_flag_cases() {
         let refused = ProtectedSignerChoice::from_flags(false, 0, Some("PROBE_SEED_VAR"))
             .expect_err("an environment seed is refused on mainnet");
-        assert_eq!(refused.code(), "validation.mainnet_secret_env_refused");
+        assert_eq!(refused.code(), "validation.protected_secret_env_refused");
         assert!(
             !refused.message().contains("PROBE_SEED_VAR"),
             "the refusal names no variable: {refused}"
@@ -2115,7 +2115,7 @@ mod tests {
                 Ok(_) => panic!("protected env-only must refuse"),
                 Err(err) => err,
             };
-            assert_eq!(err.code(), "validation.mainnet_secret_env_refused");
+            assert_eq!(err.code(), "validation.protected_secret_env_refused");
             assert_eq!(
                 err.to_string(),
                 "runtime signing for a profile with mainnet protections does not read a seed from the environment"
@@ -2135,7 +2135,7 @@ mod tests {
         // The mainnet choice applies the requirements-aware source policy.
         let refused = ProtectedSignerChoice::from_flags(false, 0, Some("PROBE_SECRET_VAR"))
             .expect_err("mainnet env-only must refuse");
-        assert_eq!(refused.code(), "validation.mainnet_secret_env_refused");
+        assert_eq!(refused.code(), "validation.protected_secret_env_refused");
         assert_eq!(refused.to_string(), expected_msg);
         assert!(!refused.to_string().contains("PROBE_SECRET_VAR"));
         assert_eq!(
@@ -2158,7 +2158,7 @@ mod tests {
         ] {
             let err =
                 check_runtime_signer_source(requirements, false, Some("NEVER_READ")).unwrap_err();
-            assert_eq!(err.code(), "validation.mainnet_secret_env_refused");
+            assert_eq!(err.code(), "validation.protected_secret_env_refused");
             assert_eq!(err.to_string(), expected_msg);
             assert!(check_runtime_signer_source(requirements, true, Some("NEVER_READ")).is_ok());
             assert!(check_runtime_signer_source(requirements, false, None).is_ok());

@@ -158,7 +158,7 @@ fn resolver_descriptor_and_policy_scope_follow_checked_chain() {
     let unbound = VerifiedPolicy::for_test(policy.digest(), policy.engine());
     refused(
         policy_body(&context, &unbound, &enablement),
-        P::PolicyNotMainnet,
+        P::ProtectedPolicyMismatch,
     );
     let next_body = f.policy_body(2, &[&fixture_authenticator()]);
     f.write_signed(&next_body);
@@ -191,7 +191,7 @@ fn resolver_descriptor_and_policy_scope_follow_checked_chain() {
     );
     refused(
         policy_body(&context, &unbound, &foreign_enablement),
-        P::PolicyNotMainnet,
+        P::ProtectedPolicyMismatch,
     );
 
     let mainnet = ProtectedConsentFixture::on_chain("admission", Caip2::Mainnet);
@@ -268,7 +268,7 @@ fn resolver_descriptor_and_policy_scope_follow_checked_chain() {
     let standard_policy = load(raw).unwrap();
     refused(
         policy_body(&context, &standard_policy, &foreign_enablement),
-        P::PolicyNotMainnet,
+        P::ProtectedPolicyMismatch,
     );
     assert!(
         load(
@@ -376,7 +376,7 @@ async fn resolver_endpoint_matches_checked_chain_and_enabled_host() {
                 );
             }
             "mainnet" | "unknown" | "chain-authority-host" => {
-                refused(result, P::EndpointNotMainnet)
+                refused(result, P::EndpointNetworkMismatch)
             }
             "protocol" => refused(result, P::EndpointProtocolUnsupported),
             "authority" | "authority-host" => refused(result, P::EndpointAuthority),

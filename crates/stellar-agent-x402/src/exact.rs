@@ -919,9 +919,9 @@ impl<C: CheckedChain> Drop for OpenAuthorization<'_, C> {
 /// - [`X402Error::Readiness`]: the shared operational readiness check or host
 ///   clock failed (`network.endpoint_not_ready` or `wallet.clock_error`).
 /// - [`X402Error::Deadline`]: the preparation budget, post-sign timeout, or
-///   fixed send-by bound elapsed (`network.mainnet_authorization_refused`).
+///   fixed send-by bound elapsed (`network.protected_authorization_refused`).
 /// - [`X402Error::Margin`]: the signature expiration does not leave the
-///   required ledger headroom (`network.mainnet_authorization_refused`).
+///   required ledger headroom (`network.protected_authorization_refused`).
 /// - [`X402Error::CrossCheck`]: the cross-check witness refused before
 ///   anything was signed: `simulation.divergence`,
 ///   `network.witness_unavailable`, or `network.rpc_credential_refused`.
@@ -3093,7 +3093,7 @@ mod tests {
             E::SignerUnavailable {
                 detail: "wallet state error".to_owned(),
             },
-            E::MainnetAuthorizationRefused,
+            E::ProtectedAuthorizationRefused,
             E::InvalidXdr {
                 detail: "XDR codec operation failed".to_owned(),
             },

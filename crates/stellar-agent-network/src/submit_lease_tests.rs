@@ -1483,7 +1483,7 @@ pub(crate) async fn refusal_lease_cases<C: CheckedChain>(
     .await
     .unwrap_err();
     clock.set(case.now);
-    assert_eq!(error.code(), "network.mainnet_authorization_refused");
+    assert_eq!(error.code(), "network.protected_authorization_refused");
     local_refusal(&case, &rec, &drops, &writers, "grant end").await;
 
     // A persistence refusal of the record.
@@ -1520,7 +1520,7 @@ pub(crate) async fn refusal_lease_cases<C: CheckedChain>(
     )
     .await
     .unwrap_err();
-    assert_eq!(error.code(), "network.mainnet_authorization_refused");
+    assert_eq!(error.code(), "network.protected_authorization_refused");
     assert!(matches!(
         rec.outcomes.lock().unwrap().as_slice(),
         [SubmissionOutcome::Rejected { .. }]
@@ -1554,7 +1554,7 @@ pub(crate) async fn refusal_lease_cases<C: CheckedChain>(
     .await
     .unwrap_err();
     clock.set(case.now);
-    assert_eq!(error.code(), "network.mainnet_authorization_refused");
+    assert_eq!(error.code(), "network.protected_authorization_refused");
     assert!(matches!(
         rec.outcomes.lock().unwrap().as_slice(),
         [SubmissionOutcome::NotSent { .. }]

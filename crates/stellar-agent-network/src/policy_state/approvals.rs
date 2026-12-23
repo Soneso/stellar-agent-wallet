@@ -863,7 +863,7 @@ impl<'a> ApprovalRecorder<'a> {
     /// Refuses inconsistent facts, conflicting identities, capacity, audit failures and store errors.
     /// Standard current requirements or a changed setting return `BusinessIdConflict`;
     /// chain disagreement returns `ChainMismatch`. Malformed retained origin returns
-    /// `MainnetStateUnverifiable { Malformed }`.
+    /// `ProtectedStateUnverifiable { Malformed }`.
     /// An operation already linked to another approval returns `UnexpectedState`.
     pub fn open_pending(
         &mut self,
@@ -3291,12 +3291,12 @@ pub(in crate::policy_state) mod tests {
         ] {
             fx.clock.set(wall);
             let error = require_consent_evidence_time(&fx.witness, floor).unwrap_err();
-            assert_eq!(error.code(), "network.mainnet_authorization_refused");
+            assert_eq!(error.code(), "network.protected_authorization_refused");
             assert!(
                 matches!(
                     error,
                     WalletError::Network(
-                        stellar_agent_core::error::NetworkError::MainnetAuthorizationRefused
+                        stellar_agent_core::error::NetworkError::ProtectedAuthorizationRefused
                     )
                 ),
                 "expired wall {wall}, floor {floor}"
@@ -5858,7 +5858,7 @@ pub(in crate::policy_state) mod tests {
             assert!(
                 matches!(
                     result,
-                    Err(WindowStoreError::MainnetStateUnverifiable {
+                    Err(WindowStoreError::ProtectedStateUnverifiable {
                         defect: super::super::store::StateDefect::MissingFileWithGeneration,
                     })
                 ),

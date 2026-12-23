@@ -314,7 +314,7 @@ async fn restricted_resolution_binds_the_checked_invocation() {
     let public = stellar_agent_core::WalletError::from(CheckedAuthorizationError::Refused(
         P::ToolsetRestrictionMismatch,
     ));
-    assert_eq!(public.code(), "network.mainnet_authorization_refused");
+    assert_eq!(public.code(), "network.protected_authorization_refused");
     assert_eq!(
         public.to_string(),
         "the mainnet write was refused before submission; nothing was sent"

@@ -1021,7 +1021,7 @@ fn refusal_status(failure: &Failure) -> StatusCode {
         | Failure::PresenceInvalid
         | Failure::PresenceBrowserRequired
         | Failure::PresenceCanceled
-        | Failure::MainnetRemoteUnsupported
+        | Failure::PresenceRemoteUnsupported
         | Failure::ListenerPolicyStale
         | Failure::OriginSignedRemote => StatusCode::FORBIDDEN,
         Failure::PresenceExpired | Failure::PresenceConsumed | Failure::PresenceChanged => {

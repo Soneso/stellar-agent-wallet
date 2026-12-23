@@ -3110,11 +3110,15 @@ mod tests {
             try_value_action_settled_row(&guard, SETTLE_ENVELOPE).unwrap(),
             None
         );
-        guard.write_entry(failed_row(SETTLE_ENVELOPE)).unwrap();
+        // The row keeps its code, also one that the wallet no longer writes.
+        let code = "network.mainnet_authorization_refused";
+        guard
+            .write_entry(failed_row_with(SETTLE_ENVELOPE, code, "req-failed"))
+            .unwrap();
         assert_eq!(
             try_value_action_settled_row(&guard, SETTLE_ENVELOPE).unwrap(),
             Some(SettledValueAction::Failed {
-                code: "submission.failed".to_owned()
+                code: code.to_owned()
             })
         );
         guard.write_entry(submitted_row(SETTLE_ENVELOPE)).unwrap();

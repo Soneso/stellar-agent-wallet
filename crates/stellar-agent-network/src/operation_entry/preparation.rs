@@ -686,7 +686,7 @@ fn with_accounting_audit<T>(
 /// # Errors
 ///
 /// `operation.business_id_conflict` for an id bound to another intent,
-/// `validation.mainnet_fee_cap_required` when no fee bound exists, and the
+/// `validation.classic_fee_cap_required` when no fee bound exists, and the
 /// store's refusals.
 pub fn classic_start(
     context: &CheckedWriteContext<impl CheckedChain>,

@@ -704,7 +704,7 @@ impl<C: CheckedChain> std::fmt::Debug for CheckedCounterpartySession<C> {
 ///
 /// - Every [`IdentityError`] of [`resolve_and_verify_counterparty`] for the
 ///   resolution, the bind and the SEP-10 exchange.
-/// - [`IdentityError::MainnetAuthorizationRefused`] when the challenge names
+/// - [`IdentityError::ProtectedAuthorizationRefused`] when the challenge names
 ///   another account, the message authorization is refused at its
 ///   resolution or consume, or the completion refuses before its
 ///   submission.
@@ -851,7 +851,7 @@ fn sep10_identity_error(
 ) -> IdentityError {
     match error {
         Sep10Error::MainnetSigningForbidden { .. } => mainnet_signing_forbidden(),
-        Sep10Error::MainnetAuthorizationRefused => IdentityError::MainnetAuthorizationRefused,
+        Sep10Error::ProtectedAuthorizationRefused => IdentityError::ProtectedAuthorizationRefused,
         other => {
             // The reason quotes the failure and names the endpoint by host and port.
             warn!(
@@ -881,7 +881,7 @@ fn authorization_identity_error(error: &CheckedAuthorizationError) -> IdentityEr
     match error {
         CheckedAuthorizationError::FeatureDisabled => mainnet_signing_forbidden(),
         // Refused, PolicyDenied, and any later variant fail closed.
-        _ => IdentityError::MainnetAuthorizationRefused,
+        _ => IdentityError::ProtectedAuthorizationRefused,
     }
 }
 
@@ -1298,12 +1298,12 @@ mod tests {
             "{forbidden:?}"
         );
         let refused = sep10_identity_error(
-            &Sep10Error::MainnetAuthorizationRefused,
+            &Sep10Error::ProtectedAuthorizationRefused,
             endpoint,
             "example.com",
         );
         assert!(
-            matches!(refused, IdentityError::MainnetAuthorizationRefused),
+            matches!(refused, IdentityError::ProtectedAuthorizationRefused),
             "{refused:?}"
         );
         assert_eq!(
@@ -1355,7 +1355,7 @@ mod tests {
         ] {
             let mapped = authorization_identity_error(&error);
             assert!(
-                matches!(mapped, IdentityError::MainnetAuthorizationRefused),
+                matches!(mapped, IdentityError::ProtectedAuthorizationRefused),
                 "{mapped:?}"
             );
             let text = mapped.to_string();

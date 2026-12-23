@@ -600,7 +600,7 @@ async fn checked_case(
         Success => None,
         Policy => Some("policy.deny.explicit_rule_deny"),
         Witness => Some("simulation.divergence"),
-        Stop => Some("network.mainnet_authorization_refused"),
+        Stop => Some("network.protected_authorization_refused"),
     };
     assert_eq!(result["ok"], sent, "{name} {result}");
     assert_eq!(result["error"]["code"].as_str(), error, "{name} {result}");

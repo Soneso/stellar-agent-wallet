@@ -1,0 +1,25 @@
+- Breaking: 21 error codes no longer say `mainnet`, because they also occur on testnet. Replace each old code in scripts and agents. Stored operations and audit rows from earlier versions keep the old codes, so a script that reads them must match both.
+  - `network.mainnet_authorization_refused`: `network.protected_authorization_refused`
+  - `sep10.mainnet_authorization_refused`: `sep10.protected_authorization_refused`
+  - `sep43.mainnet_authorization_refused`: `sep43.protected_authorization_refused`
+  - `identity.mainnet_authorization_refused`: `identity.protected_authorization_refused`
+  - `network.mainnet_keyring_backend_unsupported`: `network.protected_keyring_backend_unsupported`
+  - `profile.mainnet_oracle_required`: `profile.protected_oracle_required`
+  - `profile.mainnet_enablement_invalid`: `profile.protections_enablement_invalid`
+  - `profile.mainnet_requires_explicit_profile`: `profile.protected_requires_explicit_profile`
+  - `validation.mainnet_secret_env_refused`: `validation.protected_secret_env_refused`
+  - `validation.mainnet_fee_cap_required`: `validation.classic_fee_cap_required`
+  - `approval.mainnet_remote_unsupported`: `approval.presence_remote_unsupported`
+  - `policy.mainnet_minimum_unmet`: `policy.protected_minimum_unmet`
+  - `policy.mainnet_table_on_testnet`: `policy.protections_table_on_standard`
+  - `profile.enable_mainnet_precondition`: `profile.enable_protections_precondition`
+  - `profile.enable_mainnet_profile_flag_required`: `profile.enable_protections_profile_flag_required`
+  - `profile.enable_mainnet_default_refused`: `profile.enable_protections_default_refused`
+  - `profile.enable_mainnet_not_mainnet`: `profile.enable_protections_not_protected`
+  - `profile.enable_mainnet_nonce_exists`: `profile.enable_protections_nonce_exists`
+  - `profile.bind_signer_mainnet_required`: `profile.bind_signer_protected_required`
+  - `approve.operator_open_mainnet_required`: `approve.operator_open_protected_required`
+  - `accounts.create.generate_refused_on_mainnet`: `accounts.create.generate_refused_on_protected`
+- Breaking: Two error codes had two meanings. The old code stays for refusals that concern mainnet alone, and a new code covers the other causes.
+  - `network.protected_write_refused` (previously `network.mainnet_write_forbidden`): A write on a protected profile lacks its policy engine, signed policy, enablement, or profile context, or one of them changed after the start.
+  - `sa.quorum.network_mismatch` (previously `sa.quorum.mainnet_write_forbidden`): The quorum passphrase is not the mainnet one and differs from the network of the simulation. The code appears in the message of `sa.auth_entry_construction_failed`.

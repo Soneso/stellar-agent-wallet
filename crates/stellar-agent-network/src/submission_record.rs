@@ -391,7 +391,7 @@ pub trait SubmissionRecorder: Send + Sync {
     /// # Errors
     ///
     /// Returning an error refuses the send. The default returns
-    /// `network.mainnet_authorization_refused`; the wallet's recorder also
+    /// `network.protected_authorization_refused`; the wallet's recorder also
     /// returns it, without any effect, for a grant that does not belong to it,
     /// as [the module documentation](crate::submission_record#a-checked-chain-grant)
     /// defines, and returns the refusals of [`Self::pre_send`] and of the consumption.
@@ -402,7 +402,7 @@ pub trait SubmissionRecorder: Send + Sync {
     ) -> Result<AuthorizationConsumed, WalletError> {
         let _ = (intent, grant);
         Err(WalletError::Network(
-            NetworkError::MainnetAuthorizationRefused,
+            NetworkError::ProtectedAuthorizationRefused,
         ))
     }
 
@@ -1917,7 +1917,7 @@ fn covered_audit_facts(facts: VerifiedTipFacts) -> Option<AuditFacts> {
 /// The wire code of a mainnet authorization refusal, which the closing row of
 /// an unwound authorized submission carries.
 fn authorization_refused_code() -> &'static str {
-    WalletError::Network(NetworkError::MainnetAuthorizationRefused).code()
+    WalletError::Network(NetworkError::ProtectedAuthorizationRefused).code()
 }
 
 /// Decodes a 64-character hex hash of a submission intent.
@@ -9485,7 +9485,7 @@ mod tests {
                 .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization).into())
                 .await
                 .unwrap_err();
-            assert_eq!(error.code(), "network.mainnet_authorization_refused");
+            assert_eq!(error.code(), "network.protected_authorization_refused");
             assert!(fx.is_open(id));
             assert!(receipt(&fx, &sub.intent).is_none());
             assert_eq!(reservations(&fx), 0);
@@ -9925,7 +9925,7 @@ mod tests {
                 assert_eq!(
                     submit_undecodable(&context, recorder, authorization).await,
                     (
-                        "network.mainnet_authorization_refused",
+                        "network.protected_authorization_refused",
                         vec![precondition.to_owned()]
                     ),
                     "{fact}"
@@ -9993,7 +9993,7 @@ mod tests {
                 assert_eq!(fx_b.operation_record(attempt_b), exposed);
                 assert_eq!(reservations(&fx_b), 1);
                 assert!(fx_b.authorization_record(id_b)["native_release"].is_null());
-                assert_eq!(code, "network.mainnet_authorization_refused");
+                assert_eq!(code, "network.protected_authorization_refused");
             }
         }
 

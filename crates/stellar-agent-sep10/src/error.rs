@@ -25,7 +25,7 @@
 /// - **HTTP and JWT** (`HttpError`, `JwtParseError`, `JwtExpired`).
 /// - **Session integrity** (`SessionAccountMismatch`).
 /// - **Configuration** (`InvalidWebAuthEndpoint`).
-/// - **Mainnet** (`MainnetSigningForbidden`, `MainnetAuthorizationRefused`).
+/// - **Mainnet** (`MainnetSigningForbidden`, `ProtectedAuthorizationRefused`).
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Sep10Error {
@@ -269,7 +269,7 @@ pub enum Sep10Error {
         "the authorization for this SEP-10 authentication was refused; \
          no signed challenge was submitted"
     )]
-    MainnetAuthorizationRefused,
+    ProtectedAuthorizationRefused,
 }
 
 impl Sep10Error {
@@ -335,7 +335,7 @@ impl Sep10Error {
             Self::SessionAccountMismatch { .. } => "sep10.session_account_mismatch",
             Self::InvalidWebAuthEndpoint { .. } => "sep10.invalid_web_auth_endpoint",
             Self::MainnetSigningForbidden { .. } => "sep10.mainnet_signing_forbidden",
-            Self::MainnetAuthorizationRefused => "sep10.mainnet_authorization_refused",
+            Self::ProtectedAuthorizationRefused => "sep10.protected_authorization_refused",
         }
     }
 }
@@ -526,8 +526,8 @@ mod tests {
                 stellar_agent_core::error::MAINNET_SIGNING_REFUSAL_DETAIL
             )
         );
-        let refused = Sep10Error::MainnetAuthorizationRefused;
-        assert_eq!(refused.wire_code(), "sep10.mainnet_authorization_refused");
+        let refused = Sep10Error::ProtectedAuthorizationRefused;
+        assert_eq!(refused.wire_code(), "sep10.protected_authorization_refused");
         assert_eq!(
             refused.to_string(),
             "the authorization for this SEP-10 authentication was refused; no signed challenge was submitted"

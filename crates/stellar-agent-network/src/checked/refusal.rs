@@ -24,7 +24,7 @@ pub enum CheckedPrecondition {
     /// The authorization clock is unavailable.
     ClockUnavailable,
     /// The signed policy lacks a protected body or loader-checked protected scope.
-    PolicyNotMainnet,
+    ProtectedPolicyMismatch,
     /// The enablement names another policy sequence.
     EnablementSequenceMismatch,
     /// The endpoint identity cannot be established.
@@ -32,8 +32,7 @@ pub enum CheckedPrecondition {
     /// The endpoint protocol is unsupported.
     EndpointProtocolUnsupported,
     /// The endpoint does not report the checked context's protected network.
-    /// The legacy label also covers a Mainnet report on protected Testnet.
-    EndpointNotMainnet,
+    EndpointNetworkMismatch,
     /// The context, stored primary URL, enablement or signed primary host differs.
     EnablementHostMismatch,
     /// Fee bump resolution is forbidden.
@@ -284,11 +283,11 @@ impl CheckedPrecondition {
             Self::DerivedNameMismatch => "derived_name_mismatch",
             Self::DiskViewMismatch => "disk_view_mismatch",
             Self::ClockUnavailable => "clock_unavailable",
-            Self::PolicyNotMainnet => "policy_not_mainnet",
+            Self::ProtectedPolicyMismatch => "protected_policy_mismatch",
             Self::EnablementSequenceMismatch => "enablement_sequence_mismatch",
             Self::EndpointUnavailable => "endpoint_unavailable",
             Self::EndpointProtocolUnsupported => "endpoint_protocol_unsupported",
-            Self::EndpointNotMainnet => "endpoint_not_mainnet",
+            Self::EndpointNetworkMismatch => "endpoint_network_mismatch",
             Self::EnablementHostMismatch => "enablement_host_mismatch",
             Self::FeeBumpRefused => "fee_bump_refused",
             Self::EnvelopeShape => "envelope_shape",
@@ -602,7 +601,7 @@ impl From<CheckedAuthorizationError> for WalletError {
     /// - Contract-payment refusals retain `validation.contract_*` or
     ///   `validation.asset_contract_not_deployed`.
     /// - [`CheckedPrecondition::IntentDivergence`] returns `simulation.divergence`.
-    /// - Every other refused precondition returns `network.mainnet_authorization_refused`.
+    /// - Every other refused precondition returns `network.protected_authorization_refused`.
     ///
     /// Refused preconditions do not enter the public error; callers can log them separately.
     fn from(error: CheckedAuthorizationError) -> Self {
@@ -621,7 +620,7 @@ impl From<CheckedAuthorizationError> for WalletError {
                 WalletError::Network(NetworkError::IntentDivergence)
             }
             CheckedAuthorizationError::Refused(_) => {
-                WalletError::Network(NetworkError::MainnetAuthorizationRefused)
+                WalletError::Network(NetworkError::ProtectedAuthorizationRefused)
             }
             CheckedAuthorizationError::TotalEpoch(refusal) => refusal.validation_error().into(),
             CheckedAuthorizationError::Accounting(refusal) => refusal.validation_error().into(),
@@ -816,7 +815,7 @@ mod tests {
                 detail: "corrupt receipt file".to_owned(),
             }))
             .code(),
-            "network.mainnet_authorization_refused"
+            "network.protected_authorization_refused"
         );
         assert_eq!(
             crate::operation_entry::operation_refusal(invalid).code(),
@@ -1139,11 +1138,11 @@ mod tests {
             P::DerivedNameMismatch,
             P::DiskViewMismatch,
             P::ClockUnavailable,
-            P::PolicyNotMainnet,
+            P::ProtectedPolicyMismatch,
             P::EnablementSequenceMismatch,
             P::EndpointUnavailable,
             P::EndpointProtocolUnsupported,
-            P::EndpointNotMainnet,
+            P::EndpointNetworkMismatch,
             P::EnablementHostMismatch,
             P::FeeBumpRefused,
             P::EnvelopeShape,
@@ -1261,11 +1260,11 @@ mod tests {
                 | P::DerivedNameMismatch
                 | P::DiskViewMismatch
                 | P::ClockUnavailable
-                | P::PolicyNotMainnet
+                | P::ProtectedPolicyMismatch
                 | P::EnablementSequenceMismatch
                 | P::EndpointUnavailable
                 | P::EndpointProtocolUnsupported
-                | P::EndpointNotMainnet
+                | P::EndpointNetworkMismatch
                 | P::EnablementHostMismatch
                 | P::FeeBumpRefused
                 | P::EnvelopeShape
@@ -1393,11 +1392,11 @@ mod tests {
             "derived_name_mismatch",
             "disk_view_mismatch",
             "clock_unavailable",
-            "policy_not_mainnet",
+            "protected_policy_mismatch",
             "enablement_sequence_mismatch",
             "endpoint_unavailable",
             "endpoint_protocol_unsupported",
-            "endpoint_not_mainnet",
+            "endpoint_network_mismatch",
             "enablement_host_mismatch",
             "fee_bump_refused",
             "envelope_shape",
@@ -1517,7 +1516,7 @@ mod tests {
             let expected = if precondition == CheckedPrecondition::IntentDivergence {
                 "simulation.divergence"
             } else {
-                "network.mainnet_authorization_refused"
+                "network.protected_authorization_refused"
             };
             assert_eq!(error.code(), expected, "{precondition}");
             let text = error.to_string();

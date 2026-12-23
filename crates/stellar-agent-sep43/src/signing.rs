@@ -288,7 +288,7 @@ async fn sign_soroban_auth_entry_inner(
 ///
 /// # Errors
 ///
-/// - [`Sep43Error::MainnetAuthorizationRefused`]: a check of the
+/// - [`Sep43Error::ProtectedAuthorizationRefused`]: a check of the
 ///   authorization other than the type 10 address check fails, the preimage is
 ///   not for the authorization's checked chain, or the signature does not
 ///   verify. The broken precondition is logged.
@@ -695,8 +695,8 @@ fn wallet_error_to_sep43(e: WalletError) -> Sep43Error {
             detail: format!("XDR codec operation failed: {p}"),
         },
         WE::Network(NetworkError::MainnetWriteForbidden) => mainnet_signing_forbidden(),
-        WE::Network(NetworkError::MainnetAuthorizationRefused) => {
-            Sep43Error::MainnetAuthorizationRefused
+        WE::Network(NetworkError::ProtectedAuthorizationRefused) => {
+            Sep43Error::ProtectedAuthorizationRefused
         }
         other => Sep43Error::SignerUnavailable {
             detail: format!("signer error: {other}"),
@@ -1847,10 +1847,10 @@ mod tests {
             "got: {forbidden:?}"
         );
         let refused = wallet_error_to_sep43(WalletError::Network(
-            NetworkError::MainnetAuthorizationRefused,
+            NetworkError::ProtectedAuthorizationRefused,
         ));
         assert!(
-            matches!(refused, Sep43Error::MainnetAuthorizationRefused),
+            matches!(refused, Sep43Error::ProtectedAuthorizationRefused),
             "got: {refused:?}"
         );
     }
@@ -1930,10 +1930,10 @@ mod tests {
 
         let cases: [(&str, &str); 6] = [
             ("type10-address", "sep43.invalid_address"),
-            ("nonce", "sep43.mainnet_authorization_refused"),
-            ("expiration", "sep43.mainnet_authorization_refused"),
-            ("expected-signer", "sep43.mainnet_authorization_refused"),
-            ("foreign-network", "sep43.mainnet_authorization_refused"),
+            ("nonce", "sep43.protected_authorization_refused"),
+            ("expiration", "sep43.protected_authorization_refused"),
+            ("expected-signer", "sep43.protected_authorization_refused"),
+            ("foreign-network", "sep43.protected_authorization_refused"),
             ("passphrase-override", "sep43.invalid_network_passphrase"),
         ];
 
@@ -2054,6 +2054,6 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(signer.key_accesses(), 0);
-        assert_eq!(err.wire_code(), "sep43.mainnet_authorization_refused");
+        assert_eq!(err.wire_code(), "sep43.protected_authorization_refused");
     }
 }

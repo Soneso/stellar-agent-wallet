@@ -55,24 +55,25 @@ On mainnet, only builds with `mainnet-write` perform these extra checks.
 If a required check fails, the server does not start.
 
 On mainnet, the server returns `network.mainnet_write_forbidden` for unsupported
-writes or missing requirements. These include the V1 engine, verified policy,
+writes. On a protected profile, it returns `network.protected_write_refused` for
+missing requirements. These include the V1 engine, verified policy,
 enablement, checked profile and profiles directory. A stored
 or merged `oracle_provider_url` that is absent or names another host than the
 signed `oracle_host` fails enablement. Startup then aborts with
-`profile.mainnet_enablement_invalid`, naming `on_disk_oracle_host` or
+`profile.protections_enablement_invalid`, naming `on_disk_oracle_host` or
 `merged_oracle_host`. Admission also refuses a context profile without
-`oracle_provider_url` with `profile.mainnet_oracle_required`, before signing.
+`oracle_provider_url` with `profile.protected_oracle_required`, before signing.
 The server uses the endpoints it loaded at startup.
 Before a protected commit or settlement, it checks the policy and enablement again.
 Changing the stored RPC or oracle host makes that check fail with
-`network.mainnet_write_forbidden`.
+`network.protected_write_refused`.
 Without the required startup evidence, the server skips protected settlement.
 For a wallet-owned mainnet transaction, status returns the verified result
 or `UNKNOWN`. Only an unrecorded hash uses the primary endpoint directly.
 
 After `profile enable-mainnet` or `profile sign-policy`, restart the MCP server.
 Freshness compares current policy and enablement facts without advancing the pin.
-A changed binding reports `network.mainnet_write_forbidden` with
+A changed binding reports `network.protected_write_refused` with
 `enablement or policy changed, restart the server`. Missing startup authority
 instead names the missing prerequisite.
 
@@ -191,7 +192,7 @@ Simulate step: builds a CreateAccount transaction envelope and mints a single-us
 `fees.percentile_exceeds_cap`; the message names an auto-selected fee and its
 percentile, an explicit `fee` argument, the profile's
 `classic_fee_per_op_stroops`, or the built-in default. A mainnet action without an effective cap returns
-`validation.mainnet_fee_cap_required`.
+`validation.classic_fee_cap_required`.
 
 ## stellar_create_account_commit
 
@@ -221,10 +222,10 @@ cap returns `fees.percentile_exceeds_cap` with a message naming the envelope's
 fee. Prepare the transaction again with a fee within the cap. If an operation
 record stores the envelope, first let the record's window end, then prepare under
 a new `business_id`. A mainnet action without an effective cap returns
-`validation.mainnet_fee_cap_required`.
+`validation.classic_fee_cap_required`.
 
 **Error codes:** `nonce.expired`, `nonce.replayed`, `simulation.divergence`,
-`fees.percentile_exceeds_cap`, `validation.mainnet_fee_cap_required`,
+`fees.percentile_exceeds_cap`, `validation.classic_fee_cap_required`,
 `network.witness_unavailable`, `policy.engine_required`, `policy.approval_required`,
 `policy.approval_rejected`, `policy.approval_consumed`,
 `network.endpoint_network_mismatch`, `network.endpoint_identity_unavailable`,
@@ -284,7 +285,7 @@ Without `mainnet-write`, both refuse mainnet at entry with
 `fees.percentile_exceeds_cap`; the message names an auto-selected fee and its
 percentile, an explicit `fee` argument, the profile's
 `classic_fee_per_op_stroops`, the built-in default, or the retained envelope. A mainnet action without an effective cap returns
-`validation.mainnet_fee_cap_required`.
+`validation.classic_fee_cap_required`.
 
 ## stellar_pay_commit
 
@@ -330,10 +331,10 @@ cap returns `fees.percentile_exceeds_cap` with a message naming the envelope's
 fee. Prepare the transaction again with a fee within the cap. If an operation
 record stores the envelope, first let the record's window end, then prepare under
 a new `business_id`. A mainnet action without an effective cap returns
-`validation.mainnet_fee_cap_required`.
+`validation.classic_fee_cap_required`.
 
 **Error codes:** `nonce.expired`, `nonce.replayed`, `simulation.divergence`,
-`fees.percentile_exceeds_cap`, `validation.mainnet_fee_cap_required`,
+`fees.percentile_exceeds_cap`, `validation.classic_fee_cap_required`,
 `network.witness_unavailable`, `network.rpc_divergence`, `validation.memo_required`,
 `policy.engine_required`, `policy.approval_required`, `policy.approval_rejected`,
 `policy.approval_consumed`, `validation.memo_mutually_exclusive`, `network.endpoint_network_mismatch`,
@@ -414,10 +415,10 @@ cap returns `fees.percentile_exceeds_cap` with a message naming the envelope's
 fee. Prepare the transaction again with a fee within the cap. If an operation
 record stores the envelope, first let the record's window end, then prepare under
 a new `business_id`. A mainnet action without an effective cap returns
-`validation.mainnet_fee_cap_required`.
+`validation.classic_fee_cap_required`.
 
 **Error codes:** `nonce.expired`, `nonce.replayed`, `simulation.divergence`,
-`fees.percentile_exceeds_cap`, `validation.mainnet_fee_cap_required`,
+`fees.percentile_exceeds_cap`, `validation.classic_fee_cap_required`,
 `network.witness_unavailable`, `policy.engine_required`, `policy.approval_required`,
 `policy.approval_rejected`, `policy.approval_consumed`,
 `network.endpoint_network_mismatch`,
@@ -485,10 +486,10 @@ cap returns `fees.percentile_exceeds_cap` with a message naming the envelope's
 fee. Prepare the transaction again with a fee within the cap. If an operation
 record stores the envelope, first let the record's window end, then prepare under
 a new `business_id`. A mainnet action without an effective cap returns
-`validation.mainnet_fee_cap_required`.
+`validation.classic_fee_cap_required`.
 
 **Error codes:** `nonce.expired`, `nonce.replayed`, `simulation.divergence`,
-`fees.percentile_exceeds_cap`, `validation.mainnet_fee_cap_required`,
+`fees.percentile_exceeds_cap`, `validation.classic_fee_cap_required`,
 `network.witness_unavailable`, `policy.engine_required`, `policy.approval_required`,
 `policy.approval_rejected`, `policy.approval_consumed`,
 `network.endpoint_network_mismatch`,
@@ -523,7 +524,7 @@ The tool reconciles a submission by its receipt, or by its reservation when the 
 
 **Annotations:** `readOnlyHint=false`, `destructiveHint=false`. The call moves no value and can change the wallet's record. Legacy testnet reconciliation records success reports and accounting expiry; a failure report leaves the receipt and reservation unchanged. Checked recovery appends the `operation_transition` audit row before committing the decision and aborts on an append failure. Only the receipt projection can remain pending after the commit. Receipt display data alone selects no audit row.
 
-**Error codes:** `validation.address_invalid`, `validation.usage_error`, `operation.unknown`, `network.mainnet_write_forbidden`, `submission.record_unavailable`, `network.rpc_unreachable`, `audit.chain_key_unavailable`, `audit.tip_anchor_mismatch`.
+**Error codes:** `validation.address_invalid`, `validation.usage_error`, `operation.unknown`, `network.mainnet_write_forbidden`, `network.protected_write_refused`, `submission.record_unavailable`, `network.rpc_unreachable`, `audit.chain_key_unavailable`, `audit.tip_anchor_mismatch`.
 
 ## Unresolved submissions
 

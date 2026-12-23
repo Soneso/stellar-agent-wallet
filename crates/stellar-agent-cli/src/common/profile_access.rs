@@ -187,7 +187,7 @@ impl ProfileAccessError {
                     profile_loader::ProfileLoadError::DeletionPending { .. }
                         | profile_loader::ProfileLoadError::NonOverlayableField { .. }
                         | profile_loader::ProfileLoadError::OverlayMayOnlyTighten { .. }
-                        | profile_loader::ProfileLoadError::MainnetRequiresExplicitProfile { .. }
+                        | profile_loader::ProfileLoadError::ProtectedRequiresExplicitProfile { .. }
                         | profile_loader::ProfileLoadError::MainnetRpcUrlRequired { .. }
                         | profile_loader::ProfileLoadError::InvalidEndpointUrl { .. }
                         | profile_loader::ProfileLoadError::MainnetRequiresProtections { .. }
@@ -534,7 +534,7 @@ pub(crate) fn protected_load_errors_for_test() -> Vec<ProfileAccessError> {
             field: "mcp_disabled",
         }),
         ProfileAccessError::Load(
-            profile_loader::ProfileLoadError::MainnetRequiresExplicitProfile {
+            profile_loader::ProfileLoadError::ProtectedRequiresExplicitProfile {
                 name: "mainnet".to_owned(),
                 named_by: stellar_agent_core::profile::ProfileNameSource::Env,
             },
@@ -694,7 +694,7 @@ mod tests {
                 .map(|(p, _)| p),
         ] {
             let error = result.expect_err("implicit mainnet selection refuses");
-            assert_eq!(error.code(), "profile.mainnet_requires_explicit_profile");
+            assert_eq!(error.code(), "profile.protected_requires_explicit_profile");
         }
     }
 
@@ -742,7 +742,7 @@ mod tests {
         let error =
             load_profile_or_synthesize_testnet(&resolved("default", ProfileNameSource::Default))
                 .expect_err("implicit mainnet selection refuses");
-        assert_eq!(error.code(), "profile.mainnet_requires_explicit_profile");
+        assert_eq!(error.code(), "profile.protected_requires_explicit_profile");
     }
 
     fn resolved(name: &str, source: ProfileNameSource) -> ResolvedProfileName {
@@ -1387,13 +1387,13 @@ mod tests {
         assert!(matches!(
             err,
             ProfileAccessError::Load(
-                profile_loader::ProfileLoadError::MainnetRequiresExplicitProfile {
+                profile_loader::ProfileLoadError::ProtectedRequiresExplicitProfile {
                     ref name,
                     named_by: ProfileNameSource::Env,
                 }
             ) if name == "staging"
         ));
-        assert_eq!(err.code(), "profile.mainnet_requires_explicit_profile");
+        assert_eq!(err.code(), "profile.protected_requires_explicit_profile");
 
         let ok = reconcile_loaded_profile(Ok(profile), &ResolvedProfileName::from_flag("staging"))
             .expect("flag selection must accept protected testnet profile");

@@ -1594,7 +1594,7 @@ async fn header_anchor_cases<C: CheckedChain + Send + Sync>(
         ("hash", P::WitnessSubject),
         ("source", P::SourceAccount),
         ("sequence", P::WitnessSubject),
-        ("endpoint", P::EndpointNotMainnet),
+        ("endpoint", P::EndpointNetworkMismatch),
         ("signer", P::SignerRoleMismatch),
         ("witness_absent", P::WitnessRequired),
         ("witness_other_bytes", P::WitnessSubject),
@@ -1649,7 +1649,7 @@ async fn header_anchor_cases<C: CheckedChain + Send + Sync>(
     .unwrap_err();
     assert_eq!(
         error.code(),
-        "network.mainnet_authorization_refused",
+        "network.protected_authorization_refused",
         "{error:?}"
     );
     assert_eq!(stored(), opened, "skipped index: no write");

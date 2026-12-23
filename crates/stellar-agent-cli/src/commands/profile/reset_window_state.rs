@@ -480,7 +480,7 @@ fn store_refusal(name: &str, error: WindowStoreError) -> WalletError {
                 profile: name.to_owned(),
             })
         }
-        WindowStoreError::MainnetStateUnverifiable { defect } => {
+        WindowStoreError::ProtectedStateUnverifiable { defect } => {
             WalletError::Validation(ValidationError::WindowStateUnverifiable {
                 profile: name.to_owned(),
                 defect: defect.label(),
@@ -924,9 +924,9 @@ mod tests {
             ),
             (
                 WindowStoreError::ResetEnablementUnreadable(
-                    ValidationError::MainnetEnablementInvalid { binding: "nonce" },
+                    ValidationError::ProtectionsEnablementInvalid { binding: "nonce" },
                 ),
-                "profile.mainnet_enablement_invalid",
+                "profile.protections_enablement_invalid",
             ),
             (
                 WindowStoreError::ResetSignatureInvalid,
@@ -1122,7 +1122,7 @@ mod tests {
     fn the_mainnet_store_refusals_keep_their_codes() {
         let unverifiable = store_refusal(
             "acme",
-            WindowStoreError::MainnetStateUnverifiable {
+            WindowStoreError::ProtectedStateUnverifiable {
                 defect: stellar_agent_network::policy_state::StateDefect::GenerationMismatch,
             },
         );
@@ -1247,7 +1247,7 @@ mod tests {
         ] {
             let err = store_refusal(
                 "prot",
-                WindowStoreError::MainnetStateUnverifiable { defect },
+                WindowStoreError::ProtectedStateUnverifiable { defect },
             );
             assert_eq!(err.code(), "policy.window_state_unverifiable");
             assert_eq!(err.category(), ErrorCategory::Validation);
@@ -1258,7 +1258,7 @@ mod tests {
             assert!(!msg.to_ascii_lowercase().contains("mainnet"), "{msg}");
             let ResetRefusal::Wallet(wrapped) = reset_refusal(
                 "prot",
-                WindowStoreError::MainnetStateUnverifiable { defect },
+                WindowStoreError::ProtectedStateUnverifiable { defect },
             ) else {
                 panic!("expected Wallet refusal");
             };

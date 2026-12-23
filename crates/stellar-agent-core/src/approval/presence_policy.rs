@@ -342,9 +342,9 @@ impl PresenceApprovalAuthority {
             return Err(unavailable("policy.engine"));
         }
         if !crate::protected::enablement::has_enablement_nonce(&profile)
-            .map_err(|_| unavailable("mainnet.enablement_unreadable"))?
+            .map_err(|_| unavailable("protections.enablement_unreadable"))?
         {
-            return Err(unavailable("mainnet.not_enabled"));
+            return Err(unavailable("protections.not_enabled"));
         }
         Ok((profile, profile_dir))
     }

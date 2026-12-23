@@ -150,11 +150,11 @@ async fn toolset_canonical_post_hook_mismatch_keeps_consumed_proof() {
             if edit.is_some() {
                 let (code, precondition) = match label {
                     "amount" | "destination" | "mux-id" | "issuer" | "code" | "asset-kind" => (
-                        "network.mainnet_authorization_refused",
+                        "network.protected_authorization_refused",
                         "toolset_restriction_mismatch",
                     ),
-                    "source" => ("network.mainnet_authorization_refused", "source_account"),
-                    "fee" => ("network.mainnet_authorization_refused", "fee_above_cap"),
+                    "source" => ("network.protected_authorization_refused", "source_account"),
+                    "fee" => ("network.protected_authorization_refused", "fee_above_cap"),
                     _ => ("simulation.divergence", "intent_divergence"),
                 };
                 assert_eq!(result["error"]["code"], code, "{label}: {result}");

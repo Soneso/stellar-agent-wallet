@@ -573,7 +573,7 @@ Snapshots containing signed intents or intent links require version 9 or later. 
 
 Protected signer checks apply on actual mainnet and protected Stellar Testnet in
 both builds. Protected profiles refuse runtime environment-seed flags with
-`validation.mainnet_secret_env_refused` before identity preflight, backend
+`validation.protected_secret_env_refused` before identity preflight, backend
 initialization, or environment reads. A valid loaded pin and any required source
 flags precede keyring initialization or device access. Runtime Ledger and keyring
 CLI resolver stages read independent owner evidence and the identity record for

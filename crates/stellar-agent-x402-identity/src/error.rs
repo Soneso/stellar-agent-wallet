@@ -159,7 +159,7 @@ pub enum IdentityError {
         "the authorization for this SEP-10 authentication was refused; \
          no signed challenge was submitted"
     )]
-    MainnetAuthorizationRefused,
+    ProtectedAuthorizationRefused,
 }
 
 impl IdentityError {
@@ -189,7 +189,7 @@ impl IdentityError {
             Self::WebAuthEndpointHostMismatch { .. } => "identity.web_auth_endpoint_host_mismatch",
             Self::Sep10AuthFailed { .. } => "identity.sep10_auth_failed",
             Self::MainnetSigningForbidden { .. } => "identity.mainnet_signing_forbidden",
-            Self::MainnetAuthorizationRefused => "identity.mainnet_authorization_refused",
+            Self::ProtectedAuthorizationRefused => "identity.protected_authorization_refused",
         }
     }
 }
@@ -321,8 +321,8 @@ mod tests {
                 "identity.mainnet_signing_forbidden",
             ),
             (
-                IdentityError::MainnetAuthorizationRefused,
-                "identity.mainnet_authorization_refused",
+                IdentityError::ProtectedAuthorizationRefused,
+                "identity.protected_authorization_refused",
             ),
         ];
         for (err, code) in &variants {
@@ -331,9 +331,9 @@ mod tests {
     }
 
     #[test]
-    fn the_mainnet_authorization_refusal_names_the_withheld_challenge() {
+    fn the_protected_authorization_refusal_names_the_withheld_challenge() {
         assert_eq!(
-            IdentityError::MainnetAuthorizationRefused.to_string(),
+            IdentityError::ProtectedAuthorizationRefused.to_string(),
             "the authorization for this SEP-10 authentication was refused; no signed challenge was submitted"
         );
     }

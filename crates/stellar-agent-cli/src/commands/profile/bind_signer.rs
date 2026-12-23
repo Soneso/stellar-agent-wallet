@@ -126,7 +126,7 @@ impl<'a> ValidatedBindInput<'a> {
     fn validate(name: &'a str, profile: &'a Profile) -> Result<Self, Failure> {
         if !profile.protection_requirements().is_protected() {
             return Err(Failure::Refused(
-                "profile.bind_signer_mainnet_required",
+                "profile.bind_signer_protected_required",
                 "binding requires a profile with mainnet protections".into(),
             ));
         }
@@ -933,7 +933,7 @@ mod tests {
         let json = render::single_json_document(&output);
         assert_eq!(
             json["error"]["code"],
-            "profile.bind_signer_mainnet_required"
+            "profile.bind_signer_protected_required"
         );
         assert_eq!(
             json["error"]["message"],

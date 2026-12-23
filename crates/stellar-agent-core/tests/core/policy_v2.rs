@@ -283,7 +283,7 @@ fn protected_verification_entries(test_owner: bool) {
                             assert!(
                                 matches!(
                                     result,
-                                    Err(PolicyError::MainnetMinimumUnmet {
+                                    Err(PolicyError::ProtectedMinimumUnmet {
                                         requirement: "rule_ttl",
                                         rule: Some(0)
                                     })
@@ -413,7 +413,7 @@ fn minimum_rule_chain_uses_actual_profile_chain() {
                     assert!(
                         matches!(
                             result,
-                            Err(PolicyError::MainnetMinimumUnmet {
+                            Err(PolicyError::ProtectedMinimumUnmet {
                                 requirement: "per_tx_cap",
                                 rule: Some(0)
                             })
@@ -488,7 +488,7 @@ fn minimum_rule_chain_uses_actual_profile_chain() {
                         assert!(
                             matches!(
                                 failures.first(),
-                                Some(PolicyError::MainnetMinimumUnmet {
+                                Some(PolicyError::ProtectedMinimumUnmet {
                                     requirement: "chain",
                                     rule: Some(0)
                                 })
@@ -497,7 +497,7 @@ fn minimum_rule_chain_uses_actual_profile_chain() {
                         );
                         assert!(matches!(
                             protected_minimum::validate(&doc, &profile, "operator"),
-                            Err(PolicyError::MainnetMinimumUnmet {
+                            Err(PolicyError::ProtectedMinimumUnmet {
                                 requirement: "chain",
                                 rule: Some(0)
                             })
@@ -518,7 +518,7 @@ fn minimum_rule_chain_uses_actual_profile_chain() {
                             assert!(
                                 matches!(
                                     error,
-                                    PolicyError::MainnetMinimumUnmet {
+                                    PolicyError::ProtectedMinimumUnmet {
                                         requirement: "chain",
                                         rule: Some(0)
                                     }
@@ -565,7 +565,7 @@ fn minimum_rule_chain_uses_actual_profile_chain() {
                 PinMode::CompareOnly,
             );
             assert!(
-                matches!(result, Err(PolicyError::MainnetMinimumUnmet { requirement, rule: None }) if requirement == expected),
+                matches!(result, Err(PolicyError::ProtectedMinimumUnmet { requirement, rule: None }) if requirement == expected),
                 "{expected}: {result:?}"
             );
         }
@@ -589,7 +589,7 @@ fn minimum_rule_chain_uses_actual_profile_chain() {
                 PinMode::CompareOnly,
             );
             assert!(
-                matches!(result, Err(PolicyError::MainnetMinimumUnmet { requirement, rule: Some(0) }) if requirement == expected),
+                matches!(result, Err(PolicyError::ProtectedMinimumUnmet { requirement, rule: Some(0) }) if requirement == expected),
                 "{expected}: {result:?}"
             );
         }
@@ -1064,7 +1064,10 @@ fn a_standard_testnet_profile_refuses_the_table_under_both_names() {
         with_chain(FULL, "mainnet", value("stellar:testnet")),
     ] {
         let err = load(dir.path(), &body, &standard, &key, PinMode::CompareOnly).unwrap_err();
-        assert!(matches!(err, PolicyError::MainnetTableOnTestnet), "{err:?}");
+        assert!(
+            matches!(err, PolicyError::ProtectionsTableOnStandard),
+            "{err:?}"
+        );
     }
 }
 
@@ -1367,7 +1370,7 @@ fn protected_minimum_requires_approval_credentials() {
         assert!(
             failures.iter().any(|error| matches!(
                 error,
-                PolicyError::MainnetMinimumUnmet {
+                PolicyError::ProtectedMinimumUnmet {
                     requirement: "approval_credentials",
                     rule: None,
                 }
@@ -1423,14 +1426,14 @@ fn signed_toolset_payment_rule_loads_with_payment_minimums() {
     let wildcard = body.replace("stellar_toolset_invoke", "*");
     assert!(matches!(
         load(dir.path(), &wildcard, &profile, &key, PinMode::CompareOnly),
-        Err(PolicyError::MainnetMinimumUnmet {
+        Err(PolicyError::ProtectedMinimumUnmet {
             requirement: "tool",
             rule: Some(0)
         })
     ));
 }
 /// Each violation of the mainnet minimum on a valid baseline policy reports
-/// the expected `PolicyError::MainnetMinimumUnmet` requirement.
+/// the expected `PolicyError::ProtectedMinimumUnmet` requirement.
 #[test]
 #[serial_test::serial]
 fn protected_minimum_rejects_unmet_policy_requirements() {
@@ -1553,7 +1556,7 @@ fn protected_minimum_rejects_unmet_policy_requirements() {
         assert!(
             failures.iter().any(|error| matches!(
                 error,
-                PolicyError::MainnetMinimumUnmet {
+                PolicyError::ProtectedMinimumUnmet {
                     requirement: found,
                     ..
                 } if *found == requirement
@@ -1649,7 +1652,7 @@ fn failing_rules(doc: &DocumentMut, requirement: &str) -> Vec<Option<usize>> {
     protected_minimum::failures(doc, &profile(true), "operator")
         .into_iter()
         .filter_map(|error| match error {
-            PolicyError::MainnetMinimumUnmet {
+            PolicyError::ProtectedMinimumUnmet {
                 requirement: name,
                 rule,
             } if name == requirement => Some(rule),
@@ -1766,7 +1769,7 @@ fn minimum_cap_coverage_uses_network_identity() {
             .iter()
             .any(|e| matches!(
                 e,
-                PolicyError::MainnetMinimumUnmet {
+                PolicyError::ProtectedMinimumUnmet {
                     requirement: "per_tx_cap",
                     rule: Some(0)
                 }
@@ -2255,7 +2258,7 @@ fn standard_testnet_refuses_protections_table() {
             &key,
             PinMode::CompareOnly
         ),
-        Err(PolicyError::MainnetTableOnTestnet)
+        Err(PolicyError::ProtectionsTableOnStandard)
     ));
 }
 
@@ -2373,11 +2376,11 @@ fn protected_configuration_condition() {
         matches!(
             (&legacy_outcome, &alias_outcome),
             (
-                Err(PolicyError::MainnetMinimumUnmet {
+                Err(PolicyError::ProtectedMinimumUnmet {
                     requirement: "rule_ttl",
                     ..
                 }),
-                Err(PolicyError::MainnetMinimumUnmet {
+                Err(PolicyError::ProtectedMinimumUnmet {
                     requirement: "rule_ttl",
                     ..
                 }),
@@ -2407,7 +2410,7 @@ fn protected_configuration_condition() {
         assert!(
             matches!(
                 result,
-                Err(PolicyError::MainnetMinimumUnmet {
+                Err(PolicyError::ProtectedMinimumUnmet {
                     requirement: "rule_ttl",
                     rule: Some(0)
                 })
@@ -2868,7 +2871,7 @@ fn enablement_checks_actual_chain_and_every_binding() {
                 &early_reader
             ),
             Err(
-                stellar_agent_core::error::ValidationError::MainnetEnablementInvalid {
+                stellar_agent_core::error::ValidationError::ProtectionsEnablementInvalid {
                     binding: "default"
                 }
             )
@@ -2932,7 +2935,7 @@ fn enablement_checks_actual_chain_and_every_binding() {
                 calls.fetch_add(1, Ordering::SeqCst);
                 if case == "missing_nonce" {
                     return Err(
-                        stellar_agent_core::error::ValidationError::MainnetEnablementInvalid {
+                        stellar_agent_core::error::ValidationError::ProtectionsEnablementInvalid {
                             binding: "nonce",
                         },
                     );
@@ -2942,7 +2945,7 @@ fn enablement_checks_actual_chain_and_every_binding() {
             let error =
                 verify_enablement(&policy, name, source, &merged, dir.path(), &reader).unwrap_err();
             assert!(
-                matches!(error, stellar_agent_core::error::ValidationError::MainnetEnablementInvalid { binding: found } if found == binding),
+                matches!(error, stellar_agent_core::error::ValidationError::ProtectionsEnablementInvalid { binding: found } if found == binding),
                 "{case}: {error:?}"
             );
             assert_eq!(
@@ -2967,11 +2970,11 @@ fn enablement_name_source_and_default_refuse() {
     ] {
         let err =
             verify_enablement(&verified, name, source, &profile, dir.path(), &nonce).unwrap_err();
-        assert_eq!(err.code(), "profile.mainnet_enablement_invalid");
+        assert_eq!(err.code(), "profile.protections_enablement_invalid");
         assert!(
             matches!(
                 err,
-                stellar_agent_core::error::ValidationError::MainnetEnablementInvalid {
+                stellar_agent_core::error::ValidationError::ProtectionsEnablementInvalid {
                     binding: found
                 } if found == binding
             ),
@@ -3061,9 +3064,9 @@ fn refused_binding(
         dir,
         &nonce,
     ) {
-        Err(stellar_agent_core::error::ValidationError::MainnetEnablementInvalid { binding }) => {
-            Some(binding)
-        }
+        Err(stellar_agent_core::error::ValidationError::ProtectionsEnablementInvalid {
+            binding,
+        }) => Some(binding),
         Err(other) => Some(other.code()),
         Ok(_) => None,
     }
@@ -3163,7 +3166,7 @@ fn enablement_nonce_digest_and_absence_refuse() {
     assert!(
         matches!(
             digest,
-            stellar_agent_core::error::ValidationError::MainnetEnablementInvalid {
+            stellar_agent_core::error::ValidationError::ProtectionsEnablementInvalid {
                 binding: "nonce_digest"
             }
         ),
@@ -3181,7 +3184,7 @@ fn enablement_nonce_digest_and_absence_refuse() {
     assert!(
         matches!(
             absent,
-            stellar_agent_core::error::ValidationError::MainnetEnablementInvalid {
+            stellar_agent_core::error::ValidationError::ProtectionsEnablementInvalid {
                 binding: "nonce"
             }
         ),
@@ -3552,7 +3555,7 @@ fn home_domain_criteria_are_valid_but_fail_the_minimum() {
             assert!(
                 matches!(
                     failures.as_slice(),
-                    [PolicyError::MainnetMinimumUnmet {
+                    [PolicyError::ProtectedMinimumUnmet {
                         requirement: "home_domain",
                         rule: Some(0)
                     }]
@@ -3563,7 +3566,7 @@ fn home_domain_criteria_are_valid_but_fail_the_minimum() {
             assert!(
                 matches!(
                     result,
-                    Err(PolicyError::MainnetMinimumUnmet {
+                    Err(PolicyError::ProtectedMinimumUnmet {
                         requirement: "home_domain",
                         rule: Some(0)
                     })
@@ -3990,7 +3993,7 @@ fn period_cap_coverage_is_checked_independently_of_the_transaction_cap() {
     assert!(
         matches!(
             failures.as_slice(),
-            [PolicyError::MainnetMinimumUnmet {
+            [PolicyError::ProtectedMinimumUnmet {
                 requirement: "per_period_cap",
                 rule: Some(0)
             }]
@@ -4345,11 +4348,11 @@ fn protected_minimum_pairs_origin_and_pin() {
         if let Some(expected) = requirement {
             assert_eq!(failures.len(), 1);
             assert!(
-                matches!(&failures[0], PolicyError::MainnetMinimumUnmet { requirement, rule: None } if *requirement == expected)
+                matches!(&failures[0], PolicyError::ProtectedMinimumUnmet { requirement, rule: None } if *requirement == expected)
             );
-            assert_eq!(failures[0].wire_code(), "policy.mainnet_minimum_unmet");
+            assert_eq!(failures[0].wire_code(), "policy.protected_minimum_unmet");
             assert!(
-                matches!(bootstrap(&doc), Err(PolicyError::MainnetMinimumUnmet { requirement, rule: None }) if requirement == expected)
+                matches!(bootstrap(&doc), Err(PolicyError::ProtectedMinimumUnmet { requirement, rule: None }) if requirement == expected)
             );
         } else {
             assert!(failures.is_empty(), "{failures:?}");
@@ -4847,7 +4850,7 @@ fn nested_and_inline_criteria_produce_identical_minimum_and_schema_diagnostics()
     let failed: Vec<&str> = protected_minimum::failures(&nested_doc, &p, "operator")
         .into_iter()
         .map(|err| match err {
-            PolicyError::MainnetMinimumUnmet { requirement, .. } => Ok(requirement),
+            PolicyError::ProtectedMinimumUnmet { requirement, .. } => Ok(requirement),
             other => Err(other),
         })
         .collect::<Result<_, _>>()

@@ -125,6 +125,9 @@ Every value call on a protected profile names its operation with a business id: 
 | `operation.business_id_mismatch` | A commit names an id other than its preparation's. Nothing signs or sends. | Commit with the id the preparation used. |
 | `operation.capacity` | The profile's operation store holds no room for a new record. | Finish or reconcile waiting operations, then retry. |
 
+Older audit rows and replayed operations can hold error codes that the wallet no longer answers,
+such as `network.mainnet_authorization_refused` for `network.protected_authorization_refused`.
+
 A matching retry under a retained id succeeds with `status: "replayed"` and the stored
 `operation` instead of new work. Follow its `next`. `none` means the
 operation ended, and `wait` means it is in flight or of unknown outcome:
@@ -162,7 +165,7 @@ engine is first-match, default-deny over signed, typed criteria.
 | `policy.total_epoch_unavailable` | Total-budget accounting cannot read the policy pin. | Report it to the operator. |
 | `policy.total_epoch_retired` | The pinned policy admits no further total-budget debit from the spending window it loaded. | Report it to the operator, who signs and installs a new policy. |
 | `policy.deny.memo_binding_mismatch` | A bound destination needs the configured memo kind and exact value. MCP names the required kind; the CLI message identifies the verb and policy denial. | Re-prepare with the exact memo the destination requires. Do not guess a value. |
-| `account.unread` | A `balance_floor` lacks a usable observed balance or complete native-exposure facts: no read, a future read, deficient release coverage, an unquantifiable retained obligation, or retained history that cannot prove complete exposure. A protected MCP commit also refuses when the preparation tool's rule carries a floor and the commit tool's rule carries none, or a lower one. | A failed account read before the gate returns its own network code. The mainnet authorization resolver maps a failed readiness or account read to `network.mainnet_authorization_refused`. On a protected profile, an `account.unread` refusal after preparation can come from unequal floors: put the same floor on both tool names. On standard testnet, a direct commit selects floors from its own rule. A toolset payment also selects its outer invocation rule; on standard testnet, the routed preparation and envelope commit evaluate that rule's floor strictly against the same read. When the message ends with "the operation can be repeated after 300 seconds", repeat it then. The window store, such as that of a new profile, got its native coverage marker at this refusal or less than 300 seconds before. The repeated operation can still refuse for too little balance or a change of the store in between. Without that ending, a `--build-only`, `--sign-only` or `--submit-only` run may have met a store without the marker, which such a run does not set; a complete operation sets it. Otherwise do not retry; report it to the operator: re-signing or resetting cannot reconstruct lost history. |
+| `account.unread` | A `balance_floor` lacks a usable observed balance or complete native-exposure facts: no read, a future read, deficient release coverage, an unquantifiable retained obligation, or retained history that cannot prove complete exposure. A protected MCP commit also refuses when the preparation tool's rule carries a floor and the commit tool's rule carries none, or a lower one. | A failed account read before the gate returns its own network code. The authorization resolver maps a failed readiness or account read to `network.protected_authorization_refused`. On a protected profile, an `account.unread` refusal after preparation can come from unequal floors: put the same floor on both tool names. On standard testnet, a direct commit selects floors from its own rule. A toolset payment also selects its outer invocation rule; on standard testnet, the routed preparation and envelope commit evaluate that rule's floor strictly against the same read. When the message ends with "the operation can be repeated after 300 seconds", repeat it then. The window store, such as that of a new profile, got its native coverage marker at this refusal or less than 300 seconds before. The repeated operation can still refuse for too little balance or a change of the store in between. Without that ending, a `--build-only`, `--sign-only` or `--submit-only` run may have met a store without the marker, which such a run does not set; a complete operation sets it. Otherwise do not retry; report it to the operator: re-signing or resetting cannot reconstruct lost history. |
 | `account.stale` | The floor's account read is older than 120,000 ms. | Repeat the operation, which reads the account again. |
 | `policy.accounting_invalid` | An accounting contributor is negative, or the durable store receives a malformed native debit or fee. | Do not retry unchanged. Re-prepare from authenticated action facts; for stored history, ask the operator to inspect the record through the existing recovery commands. Re-signing does not repair invalid history. |
 | `policy.accounting_overflow` | A checked accounting amount, count, native aggregate, time conversion, or horizon exceeds its range. | Do not retry unchanged. |
@@ -176,10 +179,12 @@ engine is first-match, default-deny over signed, typed criteria.
 ### Mainnet refusal recovery
 
 `network.mainnet_write_forbidden` identifies a feature-off build, excluded
-operation, or unavailable admitted context. CLI missing engine, verified policy,
-or enablement is an entry refusal with the prerequisite named.
+operation, unavailable mainnet context, or mainnet policy without a protections
+table. `network.protected_write_refused` identifies a missing or changed V1
+engine, verified policy, enablement, or profile context. The message names the
+prerequisite.
 CLI engine construction preserves `policy.engine_selection_unsigned`,
-`profile.mainnet_enablement_invalid`, `policy.window_chain_mismatch`, and
+`profile.protections_enablement_invalid`, `policy.window_chain_mismatch`, and
 `policy.window_chain_unverifiable`.
 Enrolled Noop owner discovery preserves keyring codes.
 Other failures use `policy.engine_unavailable` or `trustline.policy_engine_unavailable`.
@@ -189,14 +194,14 @@ Unknown decisions use `policy.unexpected_decision`.
 Policy denials retain `policy.deny.*`. A balance floor denial retains
 `account.unread`, `account.stale`, or `account.floor_refused`.
 
-`network.mainnet_keyring_backend_unsupported` means
-`STELLAR_AGENT_KEYRING_BACKEND` is set to any value. Mainnet readiness and
-`profile enable-mainnet` refuse such a process before the
-keyring initializes.
-Running `profile enable-mainnet` in any mode and signing mainnet transactions, payment authorizations, or SEP-10 challenges require the platform keyring. Do not retry and do
+`network.protected_keyring_backend_unsupported` means
+`STELLAR_AGENT_KEYRING_BACKEND` is set to any value. `profile enable-mainnet`
+refuses such a process before the keyring initializes. Protected write readiness
+refuses it before any signature.
+Running `profile enable-mainnet` in any mode and signing transactions, payment authorizations, or SEP-10 challenges on a protected profile require the platform keyring. Do not retry and do
 not switch networks. Report it to the operator.
 
-After `network.mainnet_authorization_refused`, report the refusal to the operator.
+After `network.protected_authorization_refused`, report the refusal to the operator.
 Do not switch networks. A retry requires fresh preparation and fresh approval.
 The operator reads the failed check in the `precondition` field of the warn-level
 log entry `mainnet authorization refused`. Its `path` identifies the consumer.
@@ -204,13 +209,13 @@ The stable snake-case precondition labels are not additional wire codes.
 `STELLAR_AGENT_LOG` overrides `RUST_LOG`; the default is `info` on stderr.
 
 After `profile enable-mainnet` or `profile sign-policy`, restart the MCP server.
-Stale policy or enablement reports `network.mainnet_write_forbidden` with
+Stale policy or enablement reports `network.protected_write_refused` with
 `enablement or policy changed, restart the server`. Missing startup authority
 instead identifies its prerequisite.
 
 The core and classic MCP message is
 `the mainnet write was refused before submission; nothing was sent`.
-For `network.mainnet_authorization_refused`, the CLI identifies the stage that refused the write.
+For `network.protected_authorization_refused`, the CLI identifies the stage that refused the write.
 
 - At the signature stage, it reports `the protected write was refused; the signature was withheld and nothing was sent`.
 - At the submission stage, it reports `the protected write was refused; the submission was refused after signing and nothing was sent`.
@@ -250,15 +255,15 @@ The x402 payment tools report these mainnet refusals:
   with `sep10.mainnet_signing_forbidden` and `identity.mainnet_signing_forbidden`.
   Both authorized library entries accept a checked testnet context in either build.
   A mainnet context requires `mainnet-write`.
-  The identity gate reports `sep10.mainnet_authorization_refused` from SEP-10
-  completion as `identity.mainnet_authorization_refused`. The MCP tool maps these signing
+  The identity gate reports `sep10.protected_authorization_refused` from SEP-10
+  completion as `identity.protected_authorization_refused`. The MCP tool maps these signing
   and authorization refusals to `network.mainnet_write_forbidden` and
-  `network.mainnet_authorization_refused`, respectively.
+  `network.protected_authorization_refused`, respectively.
 - For the plain tool, authorization refusals use
-  `network.mainnet_authorization_refused`. Policy denials keep `policy.deny.*` or the balance floor's `account.*` code.
+  `network.protected_authorization_refused`. Policy denials keep `policy.deny.*` or the balance floor's `account.*` code.
   Other payment errors keep their own codes.
 - For the authenticated tool, authorization, deadline, and margin refusals
-  identify the withheld payment payload (`network.mainnet_authorization_refused`).
+  identify the withheld payment payload (`network.protected_authorization_refused`).
   Policy, endpoint identity, readiness (`network.endpoint_not_ready`), clock
   (`wallet.clock_error`), and witness errors keep their codes. Other genuine
   payment-build failures use `x402.payment_build_failed`. Other identity
@@ -267,11 +272,11 @@ The x402 payment tools report these mainnet refusals:
 - `the mainnet authorization for this SEP-10 authentication was refused; no signed challenge was submitted`
   means the authenticated tool withheld the SEP-10 challenge.
 - `the mainnet authorization for this payment was refused; the payment payload was withheld`
-  means the authenticated tool withheld the payment payload. A withheld payment
+  means the authenticated tool withheld the payment payload. On protected testnet, both messages omit the word `mainnet`. A withheld payment
   payload does not establish that no signature exists. The configured RPC can
   already have received the signed authorization during re-simulation.
 - Call 2 rechecks the startup binding and refuses a changed one with
-  `network.mainnet_write_forbidden`: `enablement or policy changed, restart the server`.
+  `network.protected_write_refused`: `enablement or policy changed, restart the server`.
   After `profile enable-mainnet` or `profile sign-policy`, restart the MCP server.
 - After release authorization is consumed, the tool consumes the pending
   approval. A failed or absent pending-record consume withholds the payload.
@@ -284,7 +289,7 @@ The x402 payment tools report these mainnet refusals:
   again and ask the operator for a new approval.
 - After a failed SEP-10 challenge submission, the Message record stays used and
   the approval stays pending. A repeat of the same call 2 refuses with
-  `network.mainnet_authorization_refused`. Run call 1 again and ask the operator
+  `network.protected_authorization_refused`. Run call 1 again and ask the operator
   for a fresh approval.
 - A challenge that names another client account refuses before the Message
   record is minted. The approval stays unspent, and the same call 2 can be
@@ -311,7 +316,7 @@ tool.
    - x402 under RequireApproval: call 1 sends nothing else and ends here. Under Allow, call 1 is the signing call.
    - Plain x402 call 2 sends nothing else before the payment build. Its checks up to there: requirements, `chain_id`, the approval pair, enrollment and address, local policy evaluation, forced approval, the attestation, audit readiness, the signing handle.
    - Authenticated x402 call 2 runs the same checks through the attestation, plus the home domain and the audit pre-flight. It leaves this state at the primary entry readiness check that precedes the SEP-10 identity exchange.
-   - Codes: `network.mainnet_write_forbidden`, profile and validation codes, `policy.engine_unavailable` and `trustline.policy_engine_unavailable` (CLI), keyring codes, `network.rpc_unreachable`, `network.rpc_credential_refused`, `simulation.divergence` (classic MCP), JSON-RPC invalid params, `x402.*` requirement codes, `identity.home_domain_invalid`, `policy.approval_required`, `policy.approval_rejected`, `policy.approval_consumed`, `policy.deny.*`, `policy.engine_required`, `policy.unexpected_decision`, `auth.enrolled_*`, `audit.*`, approval-store codes.
+   - Codes: `network.mainnet_write_forbidden`, `network.protected_write_refused`, profile and validation codes, `policy.engine_unavailable` and `trustline.policy_engine_unavailable` (CLI), keyring codes, `network.rpc_unreachable`, `network.rpc_credential_refused`, `simulation.divergence` (classic MCP), JSON-RPC invalid params, `x402.*` requirement codes, `identity.home_domain_invalid`, `policy.approval_required`, `policy.approval_rejected`, `policy.approval_consumed`, `policy.deny.*`, `policy.engine_required`, `policy.unexpected_decision`, `auth.enrolled_*`, `audit.*`, approval-store codes.
 2. Unsigned requests sent: the endpoint identity probe, the endpoint readiness reads, account and chain reads, the oracle simulation or latest-ledger read, the unsigned payment simulation (x402).
    - URL: endpoint identity, protocol version.
    - Entry: the remaining input decoding (CLI, classic MCP).
@@ -319,16 +324,16 @@ tool.
    - Pair admission: classic mainnet mint atomically owns the final source and sequence before signing. An unresolved owner refuses with `submission.tx_already_submitted` and only its blocking `details.tx_hash`.
    - Authorization: the attestation or the browser confirmation, audit readiness, the nonce, signer enrollment, the resolver's sealed checks (CLI, classic MCP); the payment intent authorization (x402).
    - Authenticated x402: primary endpoint readiness runs before the bound SEP-10 authentication on the lazily built primary client. The SEP-10 signed challenge then reaches the web-auth server before payment simulation. Payment audit readiness, the signing handle, and payment construction reuse that same primary client.
-   - Codes: `network.endpoint_network_mismatch`, `network.endpoint_identity_unavailable`, `network.unsupported_protocol_version`, `network.endpoint_not_ready` (CLI, classic MCP prepares/commits, x402), `wallet.clock_error`, `network.rpc_credential_refused`, `network.rpc_unreachable` (authenticated x402), read codes, keyring codes, `simulation.divergence`, `network.mainnet_write_forbidden` (CLI), `profile.mainnet_enablement_invalid`, `policy.engine_unavailable`, `trustline.policy_engine_unavailable`, `policy.deny.*`, `account.*`, `policy.engine_required`, `policy.unexpected_decision`, fee-cap codes, `trustline.*`, `network.witness_unavailable`, `approval.presence_*`, `policy.approval_required`, `policy.approval_rejected`, `policy.approval_consumed`, `audit.*`, `nonce.*`, `auth.enrolled_*`, `identity.*`, `x402.rpc_simulate_failed`, `x402.unexpected_auth_entries`, `x402.invalid_asset_address` (authenticated x402), `x402.payment_build_failed` (authenticated), `submission.tx_already_submitted`, `network.mainnet_authorization_refused`.
+   - Codes: `network.endpoint_network_mismatch`, `network.endpoint_identity_unavailable`, `network.unsupported_protocol_version`, `network.endpoint_not_ready` (CLI, classic MCP prepares/commits, x402), `wallet.clock_error`, `network.rpc_credential_refused`, `network.rpc_unreachable` (authenticated x402), read codes, keyring codes, `simulation.divergence`, `network.mainnet_write_forbidden` (CLI), `network.protected_write_refused` (CLI, x402), `profile.protections_enablement_invalid`, `policy.engine_unavailable`, `trustline.policy_engine_unavailable`, `policy.deny.*`, `account.*`, `policy.engine_required`, `policy.unexpected_decision`, fee-cap codes, `trustline.*`, `network.witness_unavailable`, `approval.presence_*`, `policy.approval_required`, `policy.approval_rejected`, `policy.approval_consumed`, `audit.*`, `nonce.*`, `auth.enrolled_*`, `identity.*`, `x402.rpc_simulate_failed`, `x402.unexpected_auth_entries`, `x402.invalid_asset_address` (authenticated x402), `x402.payment_build_failed` (authenticated), `submission.tx_already_submitted`, `network.protected_authorization_refused`.
 3. The transaction or payment is signed locally and remains in the wallet.
    - Authorization: the signer and the signature check.
    - Submission (CLI, classic MCP): the shared checks before the send: authorization, envelope shape, endpoint identity recheck, signature network binding, transaction hash, pre-send record, consumption proof.
    - x402: the entry signature, the post-sign `getLatestLedger` headroom check (protected/mainnet), wall-clock `send_by_ms` recheck, the audit row, intent consumption, and the exposure write before signed re-simulation.
-   - Codes: `network.mainnet_authorization_refused`, `network.endpoint_not_ready`, `wallet.clock_error`, keyring and signer codes, `audit.*`, `protocol.xdr_codec_failed`, endpoint and protocol codes, `submission.record_unavailable`, `submission.tx_already_submitted`, `policy.deny.*`, `x402.transaction_build_failed`, `x402.payment_build_failed` (authenticated).
+   - Codes: `network.protected_authorization_refused`, `network.endpoint_not_ready`, `wallet.clock_error`, keyring and signer codes, `audit.*`, `protocol.xdr_codec_failed`, endpoint and protocol codes, `submission.record_unavailable`, `submission.tx_already_submitted`, `policy.deny.*`, `x402.transaction_build_failed`, `x402.payment_build_failed` (authenticated).
 4. Signed material sent.
    - Submission (CLI, classic MCP): the send and the confirmation; reconcile an unknown outcome.
    - x402: the signed re-simulation sends the signed authorization to the configured RPC (checking the unchanged wall-clock `send_by_ms` before the first request and each busy retry). The wallet checks the answer, obtains the release authorization and encodes the payload. It checks the wall-clock `send_by_ms` bound before consuming the release authorization and again after consuming any pending approval. It reads no ledger after exposure. The release write must succeed before the caller receives the payload.
-   - Codes: `submission.*`, `x402.rpc_simulate_failed`, `x402.transaction_build_failed`, `x402.unexpected_auth_entries`, `x402.payment_build_failed` (authenticated), encoding codes, approval-store codes, `wallet.clock_error`, `network.mainnet_authorization_refused` (payload withheld).
+   - Codes: `submission.*`, `x402.rpc_simulate_failed`, `x402.transaction_build_failed`, `x402.unexpected_auth_entries`, `x402.payment_build_failed` (authenticated), encoding codes, approval-store codes, `wallet.clock_error`, `network.protected_authorization_refused` (payload withheld).
 
 A code can appear in more than one state. For the plain x402 tool, the message
 prefix names the stage: `payment withheld before signed transmission`,
@@ -378,23 +383,29 @@ Setup and policy cannot admit excluded signing surfaces.
 
 | Code, reason, or message | Meaning |
 |---|---|
-| `network.witness_unavailable` | A required independent witness cannot be established. Resolver-detected witness gaps instead use `network.mainnet_authorization_refused`. |
+| `network.protected_write_refused` | A write on a protected profile (mainnet or protected testnet) lacks its V1 engine, verified policy, enablement, or profile context, or one of them changed since the start. Report the prerequisite that the message names to the operator. |
+| `network.protected_authorization_refused` | An authorization on a protected profile does not match its action, or a fact it binds no longer holds. An x402 payment whose deadline or margin check fails also answers this code, on every profile, standard testnet included. Report the refusal to the operator. A retry requires fresh preparation and fresh approval. |
+| `network.protected_keyring_backend_unsupported` | A protected profile requires the platform keyring, and `STELLAR_AGENT_KEYRING_BACKEND` is set. Do not retry. Report it to the operator. |
+| `network.witness_unavailable` | A required independent witness cannot be established. Resolver-detected witness gaps instead use `network.protected_authorization_refused`. |
 | `wallet.clock_error` | The authorization clock cannot provide a valid time. |
 | `network.witness_unavailable`: `cross-check refused: the transaction's {part} does not match the observations the witness compares` | The witness binds another envelope or intent. The message names `source`, `sequence`, `operation`, `memo`, `value`, `envelope`, or `authorization` as `{part}`. The wallet refuses signing and sending. Build the action again. |
-| `validation.mainnet_secret_env_refused` | A protected profile (mainnet or protected testnet) was given a runtime environment-seed flag (`--secret-env`, `--deployer-secret-env`, `--signer-secret-env`, or `--rule-signer-ed25519-secret-env`). Protected runtime signing reads no seed from the environment; on mainnet `pay`, `claim`, and `accounts create`, omit the flag to sign with the enrolled seed in the keyring, or pass `--sign-with-ledger`. The refusal occurs before identity preflight, the write context, any keyring or environment read, or any request. The startup advisory can still read and append to the local audit log. |
+| `validation.protected_secret_env_refused` | A protected profile (mainnet or protected testnet) was given a runtime environment-seed flag (`--secret-env`, `--deployer-secret-env`, `--signer-secret-env`, or `--rule-signer-ed25519-secret-env`). Protected runtime signing reads no seed from the environment; on `pay`, `claim`, and `accounts create`, omit the flag to sign with the enrolled seed in the keyring, or pass `--sign-with-ledger`. The refusal occurs before identity preflight, the write context, any keyring or environment read, or any request. The startup advisory can still read and append to the local audit log. |
 | `wallet.process_hardening_failed` | On Linux the CLI could not mark its process non-dumpable; the command did not run. The message names the `errno`. |
 | `wallet.runtime_unavailable` | The CLI could not start its async runtime; the command did not run. |
+| `sep10.protected_authorization_refused` | The authorized SEP-10 completion refuses before it submits a signed challenge. Report the refusal to the operator. |
+| `identity.protected_authorization_refused` | The identity gate reports `sep10.protected_authorization_refused` under this code. Report the refusal to the operator. |
 | `sep43.mainnet_signing_forbidden` | An ordinary SEP-43 library signing path refuses mainnet. |
 | `sep43.protected_signing_forbidden` | The SEP-43 library transaction, auth-entry, and message methods refuse a protected testnet profile. |
-| `sep43.mainnet_authorization_refused` | The authorized SEP-43 primitive refuses its bound checked Testnet or Mainnet authority. Public SEP-43 signing tools refuse both mainnet and protected testnet. |
+| `sep43.protected_authorization_refused` | The authorized SEP-43 primitive refuses its bound checked Testnet or Mainnet authority. Public SEP-43 signing tools refuse both mainnet and protected testnet. |
 | `sep45.mainnet_signing_forbidden` | SEP-45 refuses mainnet signing in either build. |
-| `sa.quorum.mainnet_write_forbidden` | Smart-account quorum writes refuse mainnet. |
+| `sa.quorum.mainnet_write_forbidden` | Smart-account quorum writes refuse a mainnet passphrase before they compare networks. Shown inside `sa.auth_entry_construction_failed`. |
+| `sa.quorum.network_mismatch` | The passphrase of a smart-account quorum write is not mainnet and differs from the simulation's network. Shown inside `sa.auth_entry_construction_failed`. |
 | `sa.credentials.mainnet_write_forbidden` | CLI smart-account credentials refuse mainnet writes. |
 
 ### Policy and setup diagnostics
 
 These are policy-library and setup codes. CLI engine construction preserves
-`policy.engine_selection_unsigned`, `profile.mainnet_enablement_invalid`,
+`policy.engine_selection_unsigned`, `profile.protections_enablement_invalid`,
 `policy.window_chain_mismatch`, and
 `policy.window_chain_unverifiable`. Enrolled Noop owner discovery preserves keyring codes.
 Other build failures use `policy.engine_unavailable` or `trustline.policy_engine_unavailable`.
@@ -405,7 +416,7 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 | `profile.reset_window_state_owner_required` | A pin or enrolled owner requires an owner signature, including without mainnet enablement. Run reset with `--owner-secret-env <VAR>`. Use the pinned owner, or the enrolled owner when no pin exists. |
 | `policy.engine_required` | Noop refuses a destructive tool on a protected profile, on mainnet or testnet. Surface entry checks can refuse earlier. |
 | `policy.engine_unavailable` | The policy engine cannot be built. Both builds refuse `test_owner_key` before pin advancement when a protected v2 policy carries either protections table. |
-| `policy.mainnet_table_on_testnet` | The policy contains `[protections]` or `[mainnet]` on a standard testnet profile. |
+| `policy.protections_table_on_standard` | The policy contains `[protections]` or `[mainnet]` on a standard testnet profile. |
 | `policy.protections_chain_mismatch` | Protected testnet refuses an absent protections table or an absent `chain` key. A supplied `chain` must match the actual profile chain. Mainnet permits an absent table chain. |
 | `policy.sequence_rollback` | The policy is older than the installation pin, or uses v1 after a pin exists. |
 | `policy.pin_absent` | An installation with a mainnet enablement nonce has no readable pin, so every mainnet write and `profile enable-mainnet` refuse; no wallet command establishes a missing pin. Not agent-recoverable. When the message names a missing policy-state lock file, the pin entry still exists: a command that builds the V1 policy engine, such as starting the MCP server, recreates the lock file, and the nonce stays. When the pin itself is missing, the operator removes the keyring entry with service `stellar-agent-policy-window-<NAME>` and account `default-mainnet-enablement` with the platform keyring tool, runs `profile enable-mainnet --profile <NAME>`, which pins the installed signed policy and stores a new nonce, and signs the rebound policy at a higher sequence. That enablement trusts the installed signed policy and its owner, as a first enablement does. |
@@ -415,16 +426,17 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 | `policy.sequence_fork` | The pinned sequence has a different digest or owner. |
 | `policy.state_lock_busy` | The state lock remains held through the bounded acquisition attempts. |
 | `policy.state_lock_io` | The lock cannot be opened. The detail identifies the I/O failure. |
-| `policy.mainnet_minimum_unmet` | A protected version 2 policy with a protections table fails a named minimum requirement, in either build. |
+| `policy.protected_minimum_unmet` | A protected version 2 policy with a protections table fails a named minimum requirement, in either build. |
 | `policy.pin_unusable` | The installation pin cannot be read or is malformed. |
-| `profile.mainnet_enablement_invalid` | The message names the failed binding: `mainnet_table`, `profile`, `source`, `default`, `on_disk`, `chain_id`, `on_disk_host`, `merged_host`, `on_disk_oracle_host`, `merged_oracle_host`, `oracle_provider`, or `nonce_digest`. If a standard session finds that the stored profile now has mainnet protections, restart the command or server. |
-| `profile.enable_mainnet_profile_flag_required` | Supply an explicit `--profile`. |
-| `profile.enable_mainnet_default_refused` | Select a dedicated profile whose name is not `default`. |
-| `profile.enable_mainnet_not_mainnet` | Select a protected profile with an explicit nondefault name. |
-| `profile.enable_mainnet_precondition` | A ceremony prerequisite or effect failed. The message names the failed check with its accepted form or cause, or carries the underlying error text. |
-| `profile.mainnet_oracle_required` | The mainnet profile sets no `oracle_provider_url`. Enablement refuses before any keyring read, and every mainnet write before any signature; the MCP server applies an oracle change from its next start, where a removed oracle fails the enablement with `on_disk_oracle_host`. Set `oracle_provider_url` and its `providers.oracle` record in the profile file. |
-| `profile.enable_mainnet_nonce_exists` | Use `--rotate` to replace the installation nonce. |
+| `profile.protections_enablement_invalid` | The message names the failed binding: `mainnet_table`, `profile`, `source`, `default`, `on_disk`, `chain_id`, `on_disk_host`, `merged_host`, `on_disk_oracle_host`, `merged_oracle_host`, `oracle_provider`, `endpoint_host`, `oracle_host`, `nonce`, or `nonce_digest`. If a standard session finds that the stored profile now has mainnet protections, restart the command or server. |
+| `profile.enable_protections_profile_flag_required` | Supply an explicit `--profile`. |
+| `profile.enable_protections_default_refused` | Select a dedicated profile whose name is not `default`. |
+| `profile.enable_protections_not_protected` | Select a protected profile with an explicit nondefault name. |
+| `profile.enable_protections_precondition` | A ceremony prerequisite or effect failed. The message names the failed check with its accepted form or cause, or carries the underlying error text. |
+| `profile.protected_oracle_required` | The protected profile sets no `oracle_provider_url`. Enablement refuses before any keyring read, and every protected write before any signature; the MCP server applies an oracle change from its next start, where a removed oracle fails the enablement with `on_disk_oracle_host`. Set `oracle_provider_url` and its `providers.oracle` record in the profile file. |
+| `profile.enable_protections_nonce_exists` | Use `--rotate` to replace the installation nonce. |
 | `sign_policy.sequence_exhausted` | The maximum of body and pinned sequence is `i64::MAX`. |
+| `profile.bind_signer_protected_required` | `profile bind-signer` requires a protected profile. Select one; a standard testnet profile needs no binding. |
 | `profile.enroll_signer_identity_incomplete` | Follow the reported repair or enrollment remedy. |
 | `enroll_signer.repair_unpinned` | Identity repair requires the stored public-key pin. |
 | `enroll_signer.identity_conflict` | The stored identity conflicts with the enrolled signer. |
@@ -445,13 +457,14 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 | `approval.presence_policy_busy` | `approval.presence_policy_busy` means the required policy-state lock stays busy; the listener returns retriable HTTP 503 `store_busy`; retry the operation. |
 | `approval.listener_policy_stale` | The approval listener serves an earlier owner-signed protected policy; restart it under the current policy. |
 | `approval.origin_signed_remote` | The owner-signed policy serves protected consent at its approval origin; approve there. |
-| `approval.mainnet_remote_unsupported` | Protected remote approval requires a signed approval origin. |
+| `approval.presence_remote_unsupported` | Protected remote approval requires a signed approval origin. |
 | `approve.remote_tls_unavailable` | Configure both TLS paths and a readable, matching PEM pair; the message names the field. |
 | `approval.cert_pin_mismatch` | The served leaf key differs from the policy's SPKI pin. |
 | `approval.origin_profile_mismatch` | The profile RP differs from the signed origin's host. |
 | `approval.listener_busy` | The configured socket is occupied; use the running inbox. |
 | `approve.yes_refused_on_mainnet` | On mainnet, `--yes` refuses before store access in either build. |
-| `accounts.create.generate_refused_on_mainnet` | Creation on a profile with mainnet protections requires a destination public key. Generated keys are for standard testnet. |
+| `approve.operator_open_protected_required` | `approve` and `approve serve` take `--open-by-operator` only on a protected profile. On standard testnet, omit the flag. |
+| `accounts.create.generate_refused_on_protected` | Creation on a profile with mainnet protections requires a destination public key. Generated keys are for standard testnet. |
 | `approval.presence_invalid` | The passkey assertion fails verification; start a fresh consent. |
 | `approval.presence_changed` | The pending request or policy differs from the displayed consent; reload it. |
 | `approval.presence_expired` | The presence deadline expires; start a fresh consent. |
@@ -595,7 +608,7 @@ Each CLI endpoint identity check and each readiness check gets its own 30-second
 The submit layer starts a separate 30-second budget shared by its endpoint identity probe and signer-set read.
 Source-account reads that use the readiness deadline share that check's budget.
 These budgets do not cover every read before signing.
-On mainnet, an earlier signed send-by deadline ends the submit layer's budget first and returns `network.mainnet_authorization_refused`.
+On a protected profile, an earlier signed send-by deadline ends the submit layer's budget first and returns `network.protected_authorization_refused`.
 `network.pre_send_timeout` means no transaction is sent.
 A send timeout can leave a transaction that succeeds later.
 `--timeout-seconds 1` can return `submission.tx_timeout` even when the transaction succeeds.
@@ -639,11 +652,14 @@ The endpoint-report cases below apply without a checked recovery decision.
   `UNKNOWN` without falling back to a primary-only answer; only an unrecorded
   hash uses the primary lookup. The legacy reconciliation pass keeps unexpired
   mainnet reservations pending without a chain request.
-  Reconciliation runs only after the
-  enablement verifies: a stored `rpc_url` or `oracle_provider_url` removed or
-  moved to another host refuses with `profile.mainnet_enablement_invalid`
-  (`network.mainnet_write_forbidden` on a running server), and a profile
-  without an enablement record uses checked stored evidence, or `UNKNOWN` for a wallet-owned mainnet subject; only an unrecorded hash uses the primary lookup, keeping the receipt status and the reservation. A time-bounded
+  For a mainnet target and a testnet target that opened protected, reconciliation
+  runs only after the enablement verifies. In the CLI, a testnet target that opened
+  standard needs no enablement. When `rpc_url` was moved to another host, or `oracle_provider_url` was moved or removed,
+  the CLI refuses a target that opened protected
+  with `profile.protections_enablement_invalid`. A running server on an enabled
+  protected profile refuses every target that has a transaction hash
+  with `network.protected_write_refused`. A target without one answers before the check.
+  For a target that opened protected, a profile without an enablement record uses checked stored evidence, or `UNKNOWN` for a wallet-owned mainnet or protected testnet subject; only an unrecorded hash uses the primary lookup, keeping the receipt status and the reservation. A time-bounded
   reservation ends at its accounting horizon. Once its execution bound has
   passed, an eligible receipt clears with `stellar-agent tx receipt clear
   <ENVELOPE_HASH> --acknowledge`, and the bounded spend stays charged through
@@ -716,7 +732,7 @@ bound is open on this host's clock. The open hold, latest accounting expiry
 or exposed classic attempt supplies the bound, in that order. Each counts as
 sent even if the receipt lacks the mark. For mainnet and protected testnet exposures,
 the verb requires verified enablement and refuses with
-`profile.mainnet_enablement_invalid` before any request if the record is
+`profile.protections_enablement_invalid` before any request if the record is
 missing or invalid. It then asks the oracle the enablement binds. An oracle
 that cannot be reached, or does not answer by
 the verb's deadline, refuses with `network.rpc_unreachable`, and the message
@@ -842,7 +858,7 @@ to the operator. Envelope decoding and envelope rebuild also produce this code.
 The x402 witness and later operational readiness check share the cumulative
 30-second preparation budget (independent of `submit_timeout_seconds`). A
 witness or preparation step that overruns that budget refuses before signing
-with `network.mainnet_authorization_refused` in both
+with `network.protected_authorization_refused` in both
 `stellar_x402_create_payment` and `stellar_x402_authenticated_payment`.
 
 `network.witness_unavailable` means the required oracle or asset threshold is
@@ -859,7 +875,7 @@ the signed policy names the asset, so the operator signs it there. Retry after a
 | Code | Meaning | Agent action |
 |---|---|---|
 | `fees.percentile_exceeds_cap` | Fee exceeds cap. | Follow the remedy below. |
-| `validation.mainnet_fee_cap_required` | Protected classic fee cap missing. | Operator sets the signed cap. |
+| `validation.classic_fee_cap_required` | Protected classic fee cap missing. | Operator sets the signed cap. |
 | `validation.fee_total_overflow` | Pool fee overflows. | Lower the profile fee. |
 | `validation.contract_transfer_fee_exceeded` | A SEP-43 transaction's full fee, resources included, exceeds the contract transfer fee cap. Without a signed cap, the bound is 1,000,000 stroops. | Prepare the transaction again with a lower fee. |
 
@@ -881,14 +897,14 @@ with a fee within the cap. If an operation record stores that envelope, first le
 the record's window end, then prepare under a new `business_id`. Raising the cap or lowering `classic_fee_per_op_stroops` is an
 operator decision.
 
-`validation.mainnet_fee_cap_required` means a protected action lacks its required
+`validation.classic_fee_cap_required` means a protected action lacks its required
 classic fee cap. Nothing was sent. This is not agent-recoverable. On protected
 profiles, write and commit checks require a signed cap even when the
 profile sets one. When both exist, the smaller value governs, and a higher
 profile cap warns. Protected profiles require a verified policy
 before unsigned MCP preparation builds an envelope. Standard testnet uses the
 stored cap if present. The resolver independently reevaluates the signed cap.
-Resolver fee failures become `network.mainnet_authorization_refused`. Over-cap
+Resolver fee failures become `network.protected_authorization_refused`. Over-cap
 fees retain `fees.percentile_exceeds_cap`; total overflow uses
 `validation.fee_total_overflow`.
 
@@ -1121,7 +1137,7 @@ sub-code. A rotation-spanning outage can require `audit reanchor` after restart.
 | `profile.network_flag_mismatch` | `--network` names a chain other than the loaded profile's. The flag asserts the chain and never selects one. | Remove `--network`, or select a profile on that chain with `--profile <name>`. |
 | `auth.enrolled_signer_unpinned` | The protected profile's `mcp_signer_default.account` is the placeholder or malformed, so the profile has no enrolled signer identity. | Not agent-recoverable. Report it to the operator, who corrects a malformed `mcp_signer_default.account` and runs `stellar-agent profile enroll-signer --profile <name>`. |
 | `auth.enrolled_signer_mismatch` | The resolved signer's key differs from the protected profile's enrolled identity. | Do not retry with another key. Use the enrolled seed, Ledger account, or keyring entry, and report both keys in the message to the operator. |
-| `profile.mainnet_requires_explicit_profile` | The environment or the default source selected a mainnet profile or a protected testnet profile. | Pass `--profile <name>`. For a protected `default.toml`, pass `--profile default`; keep the filename because its identity binds the keyring entries. |
+| `profile.protected_requires_explicit_profile` | The environment or the default source selected a mainnet profile or a protected testnet profile. | Pass `--profile <name>`. For a protected `default.toml`, pass `--profile default`; keep the filename because its identity binds the keyring entries. |
 | `profile.key_scope_conflict` | A profile shares a wallet or derived entry with a sibling, two of its fields collide, an overlay names another scope, its owner account is not `default`, or a protected profile's `policy_window_state_key_id` is not its default entry. An unreadable selected document or profiles directory also triggers it. Protected profiles (mainnet and protected testnet) refuse; standard testnet warns. Unreadable siblings only warn. The two message-signing tools refuse a signer-scope conflict, an unreadable sibling, a sibling with an invalid `protections` value, or a signer matching a protected sibling on every chain. Backups in the profiles directory count as siblings. | Do not retry under another name. Give this profile its own entry when it claims another profile's coordinate; correct the sibling file when it claims this profile's canonical entry. Read the offending field with `profile show`. Moving an enrolled reference orphans the stored key; enroll or rotate at its replacement. |
 | `profile.name_mismatch` | The profile FILE that was loaded belongs to a different profile: its `policy_owner_key_id.service` names another profile, or carries no `stellar-agent-owner-` prefix at all. The CLI and the MCP server refuse it: the MCP server at startup, the CLI at every command that loads a profile. The refusal applies because the signed policy file and the owner-key keyring entry resolve through the name the FILE carries. The approval store, audit log, and policy-window state key on the name that was ASKED for. Almost always a copied or renamed `<name>.toml`. Distinct from `validation.config_invalid`, which covers malformed TOML, an unsupported schema version, or an out-of-range field. MCP startup refuses an invalid profile path component as usage text with exit `2`, before structured logging. None of these conditions is covered by this code. Here the file parses and the name is valid; it simply belongs to another profile. | Not agent-recoverable by retry, and do NOT retry under a different profile name. Report the message to the operator: it names the offending field and the recovery, without either profile name or the stored value. Recovery is `stellar-agent profile init --profile <name>` for a genuinely new profile, or correcting `policy_owner_key_id.service` to `stellar-agent-owner-<name>`. `stellar-agent profile show <name>` still displays the file so the field can be read. |
 
@@ -1224,7 +1240,7 @@ query authorization status and reconcile any known server transaction.
   re-run the simulate step and
   commit promptly.
 - Hard policy refusal (`policy.deny.*`, `policy.engine_required`,
-  `network.mainnet_write_forbidden`): do not retry; only the operator can change
+  `network.mainnet_write_forbidden`, `network.protected_write_refused`): do not retry; only the operator can change
   policy or network posture.
 - Halted profile (`profile.halted`, `profile.halt_unreadable`): stop and report
   the message to the operator; only the operator resumes the profile.

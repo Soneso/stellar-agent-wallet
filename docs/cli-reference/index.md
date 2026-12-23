@@ -77,7 +77,7 @@ A configured protected-profile secondary requires `providers.secondary`, a host 
 
 `--timeout-seconds <SECONDS>` bounds submission and simulation. On `pay`, `claim`, sponsored `accounts create`, and `trustline`, it bounds the send and the confirmation poll; without the flag the profile's `submit_timeout_seconds` applies, then `60`. On `pool init` the flag also bounds the endpoint identity check, which gets a budget of its own, and the default is `120`.
 
-On those four classic value commands, each CLI endpoint identity check and each readiness check gets its own 30-second budget. The submit layer starts a separate 30-second budget shared by its endpoint identity probe and signer-set read. Source-account reads that use the readiness deadline share that check's budget. These budgets do not cover every read before signing. On mainnet, an earlier signed send-by deadline ends the submit layer's budget first and returns `network.mainnet_authorization_refused`.
+On those four classic value commands, each CLI endpoint identity check and each readiness check gets its own 30-second budget. The submit layer starts a separate 30-second budget shared by its endpoint identity probe and signer-set read. Source-account reads that use the readiness deadline share that check's budget. These budgets do not cover every read before signing. On a protected profile, an earlier signed send-by deadline ends the submit layer's budget first and returns `network.protected_authorization_refused`.
 
 For those four classic value verbs, `network.pre_send_timeout` means no transaction is sent.
 A send timeout can leave a transaction that succeeds later.
@@ -97,7 +97,7 @@ require distinct checked evidence. Sequence release alone grants no retry or bud
 
 Signing commands take a mutually exclusive signer-source group. Exactly one source is selected:
 
-- The secret-env flag: the name of an environment variable holding the source account S-strkey. Set the variable as [Pass a secret seed](../getting-started.md#pass-a-secret-seed) shows; pass the variable name, never the secret itself. Its spelling is `--secret-env` on `pay`, `claim`, and `accounts create`, `--deployer-secret-env` on `accounts deploy-c` and `smart-account deploy-*`, `--signer-secret-env` on the `smart-account` commands, and `--rule-signer-ed25519-secret-env` on `smart-account execute`; the per-group pages give the exact spelling. Protected profiles (mainnet and protected testnet) refuse runtime environment seeds with `validation.mainnet_secret_env_refused` before identity preflight, keyring reads, or requests. On a protected profile, `pay`, `claim`, and `accounts create` sign with the enrolled seed in the keyring when no signer flag is given.
+- The secret-env flag: the name of an environment variable holding the source account S-strkey. Set the variable as [Pass a secret seed](../getting-started.md#pass-a-secret-seed) shows; pass the variable name, never the secret itself. Its spelling is `--secret-env` on `pay`, `claim`, and `accounts create`, `--deployer-secret-env` on `accounts deploy-c` and `smart-account deploy-*`, `--signer-secret-env` on the `smart-account` commands, and `--rule-signer-ed25519-secret-env` on `smart-account execute`; the per-group pages give the exact spelling. Protected profiles (mainnet and protected testnet) refuse runtime environment seeds with `validation.protected_secret_env_refused` before identity preflight, keyring reads, or requests. On a protected profile, `pay`, `claim`, and `accounts create` sign with the enrolled seed in the keyring when no signer flag is given.
 - `--sign-with-ledger`: sign with a connected Ledger hardware device.
 - `--account-index <INDEX>`: the BIP-44 account index for the Ledger derivation path. Default `0`.
 
@@ -202,19 +202,21 @@ Standard testnet approvals retain version 4 and their terminal and remote paths.
 Protected testnet refuses `--yes` with `approval.presence_required`:
 `approve --yes is refused on a protected testnet profile; approval requires a verified assertion from a passkey in the owner-signed policy.`
 
-`network.mainnet_write_forbidden` means the build, operation, or selected context
-has no admitted path. Missing CLI engine, verified policy, or enablement is an
-entry refusal with the prerequisite named. Resolver refusal uses
-`network.mainnet_authorization_refused`. Its core message is
+`network.mainnet_write_forbidden` means the build, operation, or selected mainnet
+context has no admitted path, or the mainnet policy has no protections table.
+`network.protected_write_refused` means the write lacks its V1 engine, verified
+policy, enablement, or profile context, or one of them changed since the start.
+The message names the prerequisite. Resolver refusal uses
+`network.protected_authorization_refused`. Its core message is
 `the mainnet write was refused before submission; nothing was sent`.
 
-`network.mainnet_keyring_backend_unsupported` means
-`STELLAR_AGENT_KEYRING_BACKEND` is set to any value. Mainnet readiness and
-`profile enable-mainnet` refuse such a process before the
-keyring initializes.
-Running `profile enable-protections` (alias `enable-mainnet`) in any mode and signing mainnet transactions, payment authorizations, or SEP-10 challenges require the platform keyring. Standard testnet is unaffected.
+`network.protected_keyring_backend_unsupported` means
+`STELLAR_AGENT_KEYRING_BACKEND` is set to any value. `profile enable-mainnet`
+refuses such a process before the keyring initializes. Protected write readiness
+refuses it before any signature.
+Running `profile enable-protections` (alias `enable-mainnet`) in any mode and signing transactions, payment authorizations, or SEP-10 challenges on a protected profile require the platform keyring. Standard testnet is unaffected.
 
-For `network.mainnet_authorization_refused`, the CLI identifies the stage that refused the write.
+For `network.protected_authorization_refused`, the CLI identifies the stage that refused the write.
 
 - At the signature stage, it reports `the protected write was refused; the signature was withheld and nothing was sent`.
 - At the submission stage, it reports `the protected write was refused; the submission was refused after signing and nothing was sent`.

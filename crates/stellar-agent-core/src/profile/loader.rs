@@ -363,7 +363,7 @@ pub enum ProfileLoadError {
         "profile `{name}` carries mainnet protections and loads only with `--profile {name}`; {}",
         named_by.selection_description()
     )]
-    MainnetRequiresExplicitProfile {
+    ProtectedRequiresExplicitProfile {
         /// The selected profile name.
         name: String,
         /// The input that supplied the profile name.
@@ -650,8 +650,8 @@ impl ProfileLoadError {
             Self::OverlayMayOnlyTighten { field } => {
                 ValidationError::ProfileOverlayMayOnlyTighten { field }
             }
-            Self::MainnetRequiresExplicitProfile { name, named_by } => {
-                ValidationError::MainnetRequiresExplicitProfile {
+            Self::ProtectedRequiresExplicitProfile { name, named_by } => {
+                ValidationError::ProtectedRequiresExplicitProfile {
                     name: name.clone(),
                     named_by: *named_by,
                 }
@@ -696,7 +696,7 @@ impl ProfileLoadError {
             Self::DeletionPending { .. }
             | Self::NonOverlayableField { .. }
             | Self::OverlayMayOnlyTighten { .. }
-            | Self::MainnetRequiresExplicitProfile { .. }
+            | Self::ProtectedRequiresExplicitProfile { .. }
             | Self::InvalidName { .. }
             | Self::VersionUnsupported { .. }
             | Self::MainnetRequiresProtections { .. }
@@ -3294,7 +3294,7 @@ mod tests {
             ProfileLoadError::OverlayMayOnlyTighten {
                 field: "mcp_disabled",
             },
-            ProfileLoadError::MainnetRequiresExplicitProfile {
+            ProfileLoadError::ProtectedRequiresExplicitProfile {
                 name: "p".to_owned(),
                 named_by: crate::profile::ProfileNameSource::Env,
             },
@@ -4446,8 +4446,8 @@ mod tests {
             let expected = match &err {
                 ProfileLoadError::NonOverlayableField { .. }
                 | ProfileLoadError::OverlayMayOnlyTighten { .. } => "profile.non_overlayable_field",
-                ProfileLoadError::MainnetRequiresExplicitProfile { .. } => {
-                    "profile.mainnet_requires_explicit_profile"
+                ProfileLoadError::ProtectedRequiresExplicitProfile { .. } => {
+                    "profile.protected_requires_explicit_profile"
                 }
                 ProfileLoadError::NotFound => "validation.profile_not_found",
                 ProfileLoadError::DeletionPending { .. } => "profile.deletion_pending",

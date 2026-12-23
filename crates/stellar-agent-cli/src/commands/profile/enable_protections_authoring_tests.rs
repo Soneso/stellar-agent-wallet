@@ -102,7 +102,7 @@ fn changed_during_preview(fixture: &Fixture, action: impl FnOnce(), detail: &str
     let failure = fixture.run_into(&mut writer).unwrap_err();
     assert_eq!(
         failure,
-        ("profile.enable_mainnet_precondition", detail.to_owned())
+        ("profile.enable_protections_precondition", detail.to_owned())
     );
     let shown: serde_json::Value = serde_json::from_slice(&writer.bytes).unwrap();
     let envelope =

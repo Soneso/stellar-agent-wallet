@@ -239,7 +239,7 @@ fn submission_progress_and_admission_share_predecessor_guards() {
         let expected = match case {
             "open" => "operation.attempt_open",
             "terminal" => "internal.unexpected_state",
-            "expired" => "network.mainnet_authorization_refused",
+            "expired" => "network.protected_authorization_refused",
             _ => "recovery.retry_refused",
         };
         assert!(!found.retry_eligible, "{case}: predecessor refuses");
@@ -482,7 +482,7 @@ fn submission_progress_limits() {
     fx.clock.set(T0 + 1);
     assert_eq!(
         progress(&fx, 1).retry_refusal.as_deref(),
-        Some("network.mainnet_authorization_refused"),
+        Some("network.protected_authorization_refused"),
         "exact expiry"
     );
     fx.clock.set(T0 + 86_400_000);

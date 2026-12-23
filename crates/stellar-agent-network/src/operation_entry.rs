@@ -113,7 +113,7 @@ impl<'a> IntentBaseFacts<'a> {
 ///
 /// # Errors
 ///
-/// `validation.mainnet_fee_cap_required` when neither the profile nor the
+/// `validation.classic_fee_cap_required` when neither the profile nor the
 /// signed policy sets a cap and the caller chose no explicit fee.
 pub fn fee_bound(
     profile_fee_cap: Option<u32>,
@@ -126,7 +126,7 @@ pub fn fee_bound(
     match (profile_fee_cap, signed_fee_cap) {
         (Some(profile), Some(signed)) => Ok(profile.min(signed)),
         (Some(cap), None) | (None, Some(cap)) => Ok(cap),
-        (None, None) => Err(ValidationError::MainnetFeeCapRequired.into()),
+        (None, None) => Err(ValidationError::ClassicFeeCapRequired.into()),
     }
 }
 
@@ -138,7 +138,7 @@ pub fn fee_bound(
 ///
 /// # Errors
 ///
-/// `validation.mainnet_fee_cap_required` from [`fee_bound`],
+/// `validation.classic_fee_cap_required` from [`fee_bound`],
 /// `validation.contract_payment_unavailable` for a contract payment, whose
 /// bound is [`contract_pay_base`]'s total cap, and `internal.unexpected_state`
 /// for facts the argument checks before this call admit but the intent refuses.
@@ -291,7 +291,7 @@ pub enum IdentityFacts {
 ///
 /// # Errors
 ///
-/// `validation.mainnet_fee_cap_required` from [`fee_bound`], and
+/// `validation.classic_fee_cap_required` from [`fee_bound`], and
 /// `internal.unexpected_state` for facts the argument checks before this
 /// call admit but the intent refuses.
 pub fn operation_identity(
@@ -727,9 +727,10 @@ pub(crate) fn checked_rebuild_intent<C: crate::CheckedChain>(
             .protections()
             .is_none_or(|body| body.profile != context.profile_name())
     {
-        return Err(
-            CheckedAuthorizationError::Refused(CheckedPrecondition::PolicyNotMainnet).into(),
-        );
+        return Err(CheckedAuthorizationError::Refused(
+            CheckedPrecondition::ProtectedPolicyMismatch,
+        )
+        .into());
     }
     canonical_slot_intent(
         intent,
@@ -765,7 +766,7 @@ pub async fn build_canonical_provisional<C: crate::CheckedChain>(
         .protections()
         .map(|body| body.classic_max_fee_per_op_stroops);
     let signed_cap = crate::fees::select_signed_classic_fee_cap(context.profile(), signed)?
-        .ok_or(ValidationError::MainnetFeeCapRequired)?;
+        .ok_or(ValidationError::ClassicFeeCapRequired)?;
     let fee = crate::fees::resolve_classic_fee_selection(
         request.client,
         (
@@ -1300,7 +1301,7 @@ fn begin_classic_attempt_committed(
 ///
 /// The refusals of [`begin_classic_attempt`] and of the mint, which write
 /// nothing. A `pending` resolved for another attempt than the operation's
-/// next one refuses `network.mainnet_authorization_refused`
+/// next one refuses `network.protected_authorization_refused`
 /// (`PredecessorMismatch`) under the window lock before any write. A begin
 /// that commits without returning its minted record refuses
 /// `submission.record_unavailable` after that commit; the `Sending` attempt
@@ -3336,7 +3337,7 @@ pub(crate) mod tests {
             "shared" => assert_eq!(checked.unwrap_err().code(), "approval.presence_changed"),
             "floor" | "ended" => assert_eq!(
                 checked.unwrap_err().code(),
-                "network.mainnet_authorization_refused"
+                "network.protected_authorization_refused"
             ),
             "corrupt" => assert_eq!(
                 checked.unwrap_err().code(),
@@ -3878,7 +3879,7 @@ pub(crate) mod tests {
                 WindowStoreError::AuthorizationRefused {
                     precondition: CheckedPrecondition::NotOpen,
                 },
-                "network.mainnet_authorization_refused",
+                "network.protected_authorization_refused",
             ),
             (
                 WindowStoreError::AuthorizationRefused {
@@ -4374,7 +4375,7 @@ pub(crate) mod tests {
             fee_bound(None, None, ClassicFeeChoice::ProfileDefault)
                 .unwrap_err()
                 .code(),
-            "validation.mainnet_fee_cap_required"
+            "validation.classic_fee_cap_required"
         );
     }
 
@@ -5693,7 +5694,7 @@ pub(crate) mod tests {
             .unwrap_err();
         assert_eq!(
             err.code(),
-            "network.mainnet_authorization_refused",
+            "network.protected_authorization_refused",
             "margin precedes the unreachable oracle"
         );
         // Every operation, native and credit assets, and exact G and M
@@ -5828,7 +5829,7 @@ pub(crate) mod tests {
                     .await
                     .err()
                     .unwrap();
-            assert_eq!(err.code(), "network.mainnet_authorization_refused");
+            assert_eq!(err.code(), "network.protected_authorization_refused");
         }
         request.authority_end_ms = u64::MAX;
         for part in [

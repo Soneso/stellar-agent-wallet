@@ -226,7 +226,7 @@ async fn toolset_canonical_changed_stored_facts_refuse_without_renewal() {
             // The gate's settlement check reloads the signed policy.
             "policy" => {
                 assert_eq!(
-                    result["error"]["code"], "network.mainnet_write_forbidden",
+                    result["error"]["code"], "network.protected_write_refused",
                     "{changed}: {result}"
                 );
                 assert_eq!(

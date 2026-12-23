@@ -194,7 +194,7 @@ fn parse_protections_fields(
         return Ok(None);
     };
     if !requirements.is_protected() {
-        return Err(PolicyError::MainnetTableOnTestnet);
+        return Err(PolicyError::ProtectionsTableOnStandard);
     }
     let table = item
         .as_table_like()

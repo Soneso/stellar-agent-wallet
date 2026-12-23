@@ -392,7 +392,7 @@ pub enum WindowStoreError {
     ///
     /// For a profile with mainnet protections in either build, this condition,
     /// like every other unverifiable state, refuses as
-    /// [`Self::MainnetStateUnverifiable`] naming its defect instead.
+    /// [`Self::ProtectedStateUnverifiable`] naming its defect instead.
     #[error(
         "policy window-state store generation mismatch, possible deletion or rollback. \
          No verb recovers such state; create a profile under a new name."
@@ -544,7 +544,7 @@ pub enum WindowStoreError {
         "policy.window_state_unverifiable: the policy window-state of this protected profile \
          cannot be verified ({defect}). No verb recovers such state; create a profile under a new name."
     )]
-    MainnetStateUnverifiable {
+    ProtectedStateUnverifiable {
         /// The defect found.
         defect: StateDefect,
     },

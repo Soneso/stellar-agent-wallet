@@ -348,7 +348,7 @@ impl Signer for HardwareSigningKey {
     /// not found, wrong app, timeout, blind signing disabled, or an
     /// unexpected response. A binding to another key, or an authorization
     /// outside its validity interval before device access or again immediately
-    /// before signing, returns `network.mainnet_authorization_refused`.
+    /// before signing, returns `network.protected_authorization_refused`.
     async fn sign_tx_payload(&self, payload: &TxSigningPayload) -> Result<[u8; 64], WalletError> {
         payload.check_authorization_interval()?;
         payload.check_authorized_signer(self).await?;
@@ -1076,7 +1076,7 @@ mod tests {
             .sign_soroban_address_auth_payload(&wrong)
             .await
             .unwrap_err();
-        assert_eq!(error.code(), "network.mainnet_authorization_refused");
+        assert_eq!(error.code(), "network.protected_authorization_refused");
         assert!(
             commands
                 .lock()
@@ -1119,7 +1119,7 @@ mod tests {
         let bytes = [0x3c; 32];
         let wrong = TxSigningPayload::bound_for_test(bytes, [0; 32]);
         let error = key.sign_tx_payload(&wrong).await.unwrap_err();
-        assert_eq!(error.code(), "network.mainnet_authorization_refused");
+        assert_eq!(error.code(), "network.protected_authorization_refused");
         assert!(
             commands
                 .lock()
@@ -1195,7 +1195,7 @@ mod tests {
                 if let Some(label) = refusal {
                     assert_eq!(
                         result.err().map(|error| error.code()),
-                        Some("network.mainnet_authorization_refused"),
+                        Some("network.protected_authorization_refused"),
                         "answered at {answered_at_ms}"
                     );
                     assert_eq!(

@@ -5580,7 +5580,7 @@ impl<'a> OperationRecorder<'a> {
     /// # Errors
     ///
     /// - `operation.capacity` with detail `envelope_size`.
-    /// - `network.mainnet_authorization_refused` with precondition `expired`
+    /// - `network.protected_authorization_refused` with precondition `expired`
     ///   for a waiting record with no remaining consent window or a record past its
     ///   execution expiry, and with precondition `policy_pin_mismatch` for a
     ///   linked successor whose policy the current pin no longer names.
@@ -9264,7 +9264,7 @@ pub(crate) mod tests {
         // Protected profiles report the authentication mismatch as an unverifiable state in either build.
         assert_eq!(
             format!("{error:?}"),
-            "MainnetStateUnverifiable { defect: HmacInvalid }"
+            "ProtectedStateUnverifiable { defect: HmacInvalid }"
         );
     }
 
@@ -16383,7 +16383,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 crate::operation_entry::operation_refusal(expired).code(),
-                "network.mainnet_authorization_refused",
+                "network.protected_authorization_refused",
                 "{case}"
             );
         }
@@ -16422,7 +16422,7 @@ pub(crate) mod tests {
             assert_eq!(precondition.label(), "policy_pin_mismatch");
             assert_eq!(
                 crate::operation_entry::operation_refusal(error).code(),
-                "network.mainnet_authorization_refused"
+                "network.protected_authorization_refused"
             );
         };
         let mut fx = Fx::new();

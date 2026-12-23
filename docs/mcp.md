@@ -112,11 +112,11 @@ payments), direct claims, account creation, trustline changes, x402, SEP-24
 and settlement in both builds. [Unsupported writes](profiles.md#unsupported-writes-on-protected-testnet)
 return `profile.protected_writes_unavailable`. If a standard server finds that
 the stored profile now has mainnet protections, it returns
-`profile.mainnet_enablement_invalid`. Restart the server with the updated profile.
+`profile.protections_enablement_invalid`. Restart the server with the updated profile.
 Protected testnet V1 initialization authors an actual-chain unsigned draft.
 Enrollment and installation enablement work in both builds.
 
-Implicit selection of a protected profile exits with `profile.mainnet_requires_explicit_profile`.
+Implicit selection of a protected profile exits with `profile.protected_requires_explicit_profile`.
 The message names the selection source and the recovery command:
 `stellar-agent-mcp --profile <name>`.
 The message leaves out the requested name, which may be a value typed into the
@@ -203,10 +203,10 @@ DPAPI needs access to the current user's master key and can fail in
 key-authenticated SSH sessions. An interactive desktop logon may help.
 A protect failure reports `auth.keyring_platform_error`, naming DPAPI and its
 numeric error code when available. The `headless-env` backend avoids this DPAPI dependency
-and requires `STELLAR_AGENT_HEADLESS_KEYRING_KEY`. The headless backends serve testnet.
-Running `profile enable-mainnet` in any mode and signing mainnet transactions, payment authorizations, or SEP-10 challenges require the platform keyring.
-Mainnet readiness refuses headless backends with
-`network.mainnet_keyring_backend_unsupported`. See
+and requires `STELLAR_AGENT_HEADLESS_KEYRING_KEY`. The headless backends serve standard testnet.
+Running `profile enable-mainnet` in any mode and signing transactions, payment authorizations, or SEP-10 challenges on a protected profile require the platform keyring.
+Protected write readiness refuses headless backends with
+`network.protected_keyring_backend_unsupported`. See
 [security-internals.md's headless keyring section](maintainers/security-internals.md#headless-keyring-store)
 for the trust model before enabling it.
 
@@ -681,24 +681,25 @@ On mainnet, only builds with `mainnet-write` perform these extra checks.
 If a required check fails, the server does not start.
 
 On mainnet, the server returns `network.mainnet_write_forbidden` for unsupported
-writes or missing requirements. These include the V1 engine, verified policy,
+writes. On a protected profile, it returns `network.protected_write_refused` for
+missing requirements. These include the V1 engine, verified policy,
 enablement, checked profile and profiles directory. A stored
 or merged `oracle_provider_url` that is absent or names another host than the
 signed `oracle_host` fails enablement, so startup aborts with
-`profile.mainnet_enablement_invalid` naming `on_disk_oracle_host` or
+`profile.protections_enablement_invalid` naming `on_disk_oracle_host` or
 `merged_oracle_host`. Admission also refuses a context profile without
-`oracle_provider_url` with `profile.mainnet_oracle_required`, before signing.
+`oracle_provider_url` with `profile.protected_oracle_required`, before signing.
 The server uses the endpoints it loaded at startup.
 Before a protected commit or settlement, it checks the policy and enablement again.
 Changing the stored RPC or oracle host makes that check fail with
-`network.mainnet_write_forbidden`.
+`network.protected_write_refused`.
 Without the required startup evidence, the server skips protected settlement.
 For a wallet-owned mainnet transaction, status returns the verified result
 or `UNKNOWN`. Only an unrecorded hash uses the primary endpoint directly.
 
 After `profile enable-mainnet` or `profile sign-policy`, restart the MCP server.
 Startup refuses a protected policy whose `[protections]` or `[mainnet]` table lists no approval
-credentials, read-only use included, with `policy.mainnet_minimum_unmet` and
+credentials, read-only use included, with `policy.protected_minimum_unmet` and
 `requirement=approval_credentials`. On mainnet, a signed policy without either
 table needs no approval credentials to start, and serves no mainnet write; see
 [Approval credentials](profiles.md#approval-credentials).
@@ -724,7 +725,7 @@ Otherwise it returns the same code and asks for the original envelope.
 In each case, check `stellar_transaction_status` with that `business_id` before using a new one.
 On a protected profile both x402 entries check freshness before opening an operation; their
 later approval and authority checkpoints remain in place.
-A changed binding reports `network.mainnet_write_forbidden` with
+A changed binding reports `network.protected_write_refused` with
 `enablement or policy changed, restart the server`. Missing startup authority
 instead names the missing prerequisite.
 
@@ -811,8 +812,8 @@ is refused with `network.endpoint_network_mismatch`. One whose
 identity cannot be established is refused with
 `network.endpoint_identity_unavailable`, and one that does not answer within
 the 30-second pre-send budget with `network.pre_send_timeout`. On authorized
-mainnet submission, an earlier signed send-by deadline ends that budget first
-with `network.mainnet_authorization_refused`. One that answers
+submission, an earlier signed send-by deadline ends that budget first
+with `network.protected_authorization_refused`. One that answers
 the identity request with HTTP 401 or 403 is refused with
 `network.rpc_credential_refused`. The probe is retried with bounded exponential
 backoff inside the pre-send budget and never falls back to the declaration; an
@@ -867,7 +868,7 @@ facts, the same raw toolset and action names, and that shared source, in the
 routed snapshot. A refusal precedes policy approval and nonce work. The early
 outcome's approval requirement and absolute end still bound the result.
 On a protected profile, the commit considers both preparation and commit rules.
-The mainnet authorization resolver's probe gets another 30-second budget.
+The authorization resolver's probe gets another 30-second budget.
 Submission then shares a fresh pre-send budget between identity and signer-set
 reads, capped by any persisted per-attempt `send_by_ms` (`maxTime - 30s`, capped
 by authority expiry and unchanged across restart). The profile's
@@ -877,10 +878,10 @@ re-simulation, and each phase of vault calls and swaps.
 A standalone prepare or commit probe timeout returns
 `network.endpoint_identity_unavailable`. Before authorization resolution, a readiness
 check or source-account read that exceeds its readiness deadline returns `network.endpoint_not_ready`.
-The mainnet authorization resolver maps failed floor readiness or account reads
-to `network.mainnet_authorization_refused`.
-A mainnet authorization resolver probe timeout returns
-`network.mainnet_authorization_refused`. These checks have no overall timer
+The authorization resolver maps failed floor readiness or account reads
+to `network.protected_authorization_refused`.
+An authorization resolver probe timeout returns
+`network.protected_authorization_refused`. These checks have no overall timer
 covering every read before signing.
 [Retries, deadlines, and failover](maintainers/security-internals.md#retries-deadlines-and-failover)
 gives the numbers. The [supported-protocol rule](cli-reference/index.md#submit-layer-network-binding)
@@ -935,8 +936,8 @@ Claim checks the cap after policy, claimant, predicate and trustline checks.
 The message names where
 the fee came from: an auto-selected fee and its percentile, an explicit
 `fee` argument, the profile's `classic_fee_per_op_stroops`, the built-in default, or the envelope.
-On protected profiles, a missing required cap returns `validation.mainnet_fee_cap_required`.
-Resolver fee failures become `network.mainnet_authorization_refused`.
+On protected profiles, a missing required cap returns `validation.classic_fee_cap_required`.
+Resolver fee failures become `network.protected_authorization_refused`.
 
 An endpoint refusal precedes a missing account or claim entry, a policy
 denial, an approval refusal, a rebuild divergence, the audit pre-flight, and a
@@ -1587,7 +1588,7 @@ refuse a protected testnet profile at entry with
 `sep43.mainnet_signing_forbidden` on mainnet, and its transaction,
 auth-entry, and message methods use `sep43.protected_signing_forbidden` on a
 protected testnet profile. Authorized library signing uses
-`sep43.mainnet_authorization_refused` when a check of its authorization fails,
+`sep43.protected_authorization_refused` when a check of its authorization fails,
 except `sep43.invalid_address` for a type 10 entry bound to another address.
 A policy `RequireApproval` verdict that a tool cannot carry to an approval
 refuses fail-closed with `policy.approval_required_unsupported`. The SEP-43
@@ -1727,7 +1728,7 @@ refusals before loading the signer:
 | --- | --- |
 | `network.mainnet_write_forbidden` | The selected profile is mainnet. |
 | `profile.protected_writes_unavailable` | This action is unsupported on protected testnet. |
-| `profile.mainnet_enablement_invalid` | Check the binding named in the message. If the stored profile gained mainnet protections, restart the command or server. |
+| `profile.protections_enablement_invalid` | Check the binding named in the message. If the stored profile gained mainnet protections, restart the command or server. |
 | `profile.non_overlayable_field` | Message signing requires `mcp_signer_default` from the profile file. Unset `STELLAR_AGENT_MCP_SIGNER_DEFAULT`. |
 | `profile.key_scope_conflict` | The signer entry or its enrolled-identity entry is out of scope, shared with a sibling, or collides with another entry of this profile, or the signer account is the signer account of a profile with mainnet protections in the same data root (`mainnet_signer_identity`). |
 | `profile.key_scope_conflict` | A sibling, selected document, or profiles directory cannot be read for the scope check, or a sibling declares an invalid `protections` value. |
@@ -1766,7 +1767,7 @@ that `stellar_sep24_interactive_url` consumes; it has no standalone tool. See
 | --- | --- | --- |
 | `stellar_sep6_deposit_info` | SEP-6 anchor capability discovery: `GET /info` only. Returns the decoded anchor capabilities, including `authentication_required` per asset. Never calls `/deposit`, `/withdraw`, or any KYC endpoint. | Read-only. |
 | `stellar_sep7_parse_uri` | Parse an inbound `web+stellar:tx?...` or `web+stellar:pay?...` URI into a structured preview, optionally fetching the `stellar.toml` and verifying the ed25519 origin signature. Never auto-signs or auto-POSTs. | Read-only. |
-| `stellar_sep24_interactive_url` | SEP-24 interactive deposit/withdraw hand-off: resolve the SEP-24 transfer server, POST the interactive endpoint with a SEP-10/45 JWT, and return the interactive URL, transaction id, and a hand-off note. The wallet never opens or scrapes the URL and never transmits KYC fields. | This tool neither signs nor submits. It has no approval route: when the policy requires approval, it returns `policy.approval_required_unsupported` before any anchor request. Under a last rule that requires approval for every tool, it needs an `allow` rule before that rule, because the first match wins. On mainnet without write evidence, it returns `network.mainnet_write_forbidden` before policy evaluation or any anchor request. This always applies on mainnet in builds without `mainnet-write`. |
+| `stellar_sep24_interactive_url` | SEP-24 interactive deposit/withdraw hand-off: resolve the SEP-24 transfer server, POST the interactive endpoint with a SEP-10/45 JWT, and return the interactive URL, transaction id, and a hand-off note. The wallet never opens or scrapes the URL and never transmits KYC fields. | This tool neither signs nor submits. It has no approval route: when the policy requires approval, it returns `policy.approval_required_unsupported` before any anchor request. Under a last rule that requires approval for every tool, it needs an `allow` rule before that rule, because the first match wins. On a protected profile without write evidence, it returns `network.protected_write_refused` before policy evaluation or any anchor request. This always applies on mainnet in builds without `mainnet-write`. |
 
 ### x402
 
@@ -1835,8 +1836,11 @@ mainnet `stellar:pubnet`; that spelling is not a valid `chain_id`.
 Both payment tools take `business_id` as described under
 [Business ids](#business-ids).
 
-A protected profile refuses with `network.mainnet_write_forbidden` unless the
-server admits its writes. See [Mainnet x402 calls](#mainnet-x402-calls)
+A protected profile refuses with `network.protected_write_refused` unless the
+server admits its writes. On mainnet, two cases answer
+`network.mainnet_write_forbidden` instead: both tools in a build without
+`mainnet-write`, and `stellar_x402_authenticated_payment` on a server without a
+write context. See [Mainnet x402 calls](#mainnet-x402-calls)
 for the order on an admitted server.
 
 Both tools follow these steps on standard testnet.
@@ -1893,7 +1897,7 @@ An identity refusal answers `network.endpoint_network_mismatch`,
 `network.rpc_credential_refused`, or `network.mainnet_write_forbidden` through
 both tools. A readiness refusal answers `network.endpoint_not_ready`, a clock
 error answers `wallet.clock_error`, and a deadline or margin refusal answers
-`network.mainnet_authorization_refused` through both tools. A witness refusal
+`network.protected_authorization_refused` through both tools. A witness refusal
 answers `simulation.divergence`, `network.witness_unavailable`,
 `network.rpc_credential_refused`, or the oracle credential read's keyring code
 (`auth.keyring_*`). Both tools refuse before the payer signs and without an
@@ -1914,7 +1918,7 @@ payment: it answers `getNetwork` and `getLatestLedger`, and its ledger must
 trail the primary's simulation by at most two ledgers and lie before the
 expiration ledger, or the payment refuses with `simulation.divergence`. A
 protected profile without `oracle_provider_url` refuses both payment tools at write
-admission with `profile.mainnet_oracle_required`. On standard testnet, a payment
+admission with `profile.protected_oracle_required`. On standard testnet, a payment
 below the threshold sends no oracle request, with or without an oracle, and a
 payment at or above the threshold without an oracle reports `skipped`.
 An asset without a threshold reports `skipped` on standard testnet, with or without
@@ -1956,7 +1960,8 @@ Call 1 runs these checks. Under Allow it pays, and under RequireApproval it
 stores the pending approval:
 
 1. After build and halt admission, write authority checks refuse with
-   `network.mainnet_write_forbidden`.
+   `network.protected_write_refused`. On mainnet, the authenticated tool answers
+   a missing enabled context with `network.mainnet_write_forbidden`.
    They require an admitted tool, the V1 engine,
    the verified policy and enablement, the enabled context, and the profiles
    directory.
@@ -2006,7 +2011,7 @@ both approval arguments:
 1. The entry checks, the requirements, `chain_id`, the approval pair, and the
    home domain run as in call 1.
 2. Startup freshness compares the current policy and enablement with the
-   startup binding. A changed binding returns `network.mainnet_write_forbidden`
+   startup binding. A changed binding returns `network.protected_write_refused`
    with `enablement or policy changed, restart the server`.
 3. Enrollment and address and local policy evaluation run as in call 1.
 4. With approval arguments, the attestation and its bound subject are
@@ -2034,7 +2039,7 @@ both approval arguments:
    payments require at least 6 ledgers of headroom, counted from the highest
    ledger seen: that read, the unsigned simulation, both readiness checks, the
    oracle, and any earlier ledger the tool passes to the library (5
-   ledgers refuses with `Margin` -> `network.mainnet_authorization_refused`; 6
+   ledgers refuses with `Margin` -> `network.protected_authorization_refused`; 6
    ledgers yields
    `send_by_ms == observed_at_ms` and refuses before mint with zero
    authorization or hold; 7 ledgers proceeds when wall-clock permits).
@@ -2075,15 +2080,15 @@ tool returns the plain fields plus `authorization`, `home_domain`, and
 `payto_anchored`. `authorization` contains the Bearer JWT companion.
 
 For the plain tool, authorization refusals use
-`network.mainnet_authorization_refused`. Policy denials keep `policy.deny.*` or the balance floor's `account.*` code.
+`network.protected_authorization_refused`. Policy denials keep `policy.deny.*` or the balance floor's `account.*` code.
 Other payment errors keep their own codes.
 
 For the authenticated tool, authorization refusals identify the withheld payment
 payload. Policy, endpoint, and witness errors keep their codes. Other
 payment-build failures use `x402.payment_build_failed`. The tool maps the
 identity library's `identity.mainnet_signing_forbidden` and
-`identity.mainnet_authorization_refused` to `network.mainnet_write_forbidden`
-and `network.mainnet_authorization_refused`, respectively. Its two withholding
+`identity.protected_authorization_refused` to `network.mainnet_write_forbidden`
+and `network.protected_authorization_refused`, respectively. Its two withholding
 messages are as follows; on protected testnet they omit the word `mainnet`:
 
 ```text
@@ -2114,7 +2119,7 @@ After `profile enable-mainnet` or `profile sign-policy`, restart the MCP server.
 
 After a failed SEP-10 challenge submission, the Message record stays used and
 the approval stays pending. A repeat of the same call 2 fetches and validates a
-new challenge, then refuses with `network.mainnet_authorization_refused` at the
+new challenge, then refuses with `network.protected_authorization_refused` at the
 Message mint. It submits no second signed challenge. The remedy is a new call 1
 and a fresh approval. A challenge that names another client account
 refuses before the Message record is minted. The approval stays unspent, and the

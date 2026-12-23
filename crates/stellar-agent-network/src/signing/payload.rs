@@ -689,7 +689,7 @@ impl TxSigningPayload {
     ///
     /// # Errors
     ///
-    /// `network.mainnet_authorization_refused` with the `not_yet_valid` or
+    /// `network.protected_authorization_refused` with the `not_yet_valid` or
     /// `expired` precondition logged, or the clock's error.
     pub(crate) fn check_authorization_interval(&self) -> Result<(), WalletError> {
         let Some(binding) = self.binding else {
@@ -1062,7 +1062,7 @@ pub enum AuthorizedPayloadError {
 
 impl AuthorizedPayloadError {
     /// The agent-facing error. A refused precondition is logged under `path`
-    /// with its label and becomes `network.mainnet_authorization_refused`; a
+    /// with its label and becomes `network.protected_authorization_refused`; a
     /// wallet error passes through unchanged.
     #[must_use]
     pub fn report(self, path: &'static str) -> WalletError {

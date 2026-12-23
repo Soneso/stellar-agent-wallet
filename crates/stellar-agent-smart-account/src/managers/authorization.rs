@@ -293,20 +293,23 @@ pub enum QuorumError {
     EmptyAuthorizationInfo,
 
     /// Quorum signing was refused before any signer key access: the
-    /// passphrase names mainnet, or the passphrase and the simulation name
-    /// different networks.
-    ///
-    /// A mismatch shares the mainnet code because the delegated G-key entries
-    /// are signed for the passphrase and the smart-account entry for the
-    /// simulation's network ID: with the two apart, the declared network does
-    /// not establish which network a signature commits to.
+    /// passphrase names mainnet.
     ///
     /// Wire code: `sa.quorum.mainnet_write_forbidden`.
-    #[error(
-        "quorum signing refused: the network is mainnet, or the passphrase and the simulation \
-         name different networks"
-    )]
+    #[error("quorum signing refused: the network is mainnet")]
     MainnetWriteForbidden,
+
+    /// Quorum signing was refused before any signer key access: the
+    /// passphrase and the simulation name different networks.
+    ///
+    /// The delegated G-key entries are signed for the passphrase and the
+    /// smart-account entry for the simulation's network ID: with the two
+    /// apart, the declared network does not establish which network a
+    /// signature commits to.
+    ///
+    /// Wire code: `sa.quorum.network_mismatch`.
+    #[error("quorum signing refused: the passphrase and the simulation name different networks")]
+    NetworkMismatch,
 }
 
 impl QuorumError {
@@ -344,6 +347,7 @@ impl QuorumError {
             Self::SignatureProductionFailed { .. } => "sa.quorum.signature_production_failed",
             Self::EmptyAuthorizationInfo => "sa.quorum.empty_authorization_info",
             Self::MainnetWriteForbidden => "sa.quorum.mainnet_write_forbidden",
+            Self::NetworkMismatch => "sa.quorum.network_mismatch",
         }
     }
 }
@@ -490,10 +494,11 @@ pub(crate) async fn plan_quorum_signatures_within_budget(
     budget: Option<PreSubmitBudget>,
 ) -> Result<QuorumPlan, QuorumFailure> {
     use stellar_agent_network::{IntentSubject, SignerDescriptor};
-    if network_passphrase == MAINNET_PASSPHRASE
-        || network_id_of(network_passphrase) != simulation.network_id
-    {
+    if network_passphrase == MAINNET_PASSPHRASE {
         return Err(QuorumError::MainnetWriteForbidden.into());
+    }
+    if network_id_of(network_passphrase) != simulation.network_id {
+        return Err(QuorumError::NetworkMismatch.into());
     }
     if authz.groups.is_empty() {
         return Err(QuorumError::EmptyAuthorizationInfo.into());
@@ -853,6 +858,10 @@ mod tests {
         assert_eq!(
             QuorumError::MainnetWriteForbidden.wire_code(),
             "sa.quorum.mainnet_write_forbidden"
+        );
+        assert_eq!(
+            QuorumError::NetworkMismatch.wire_code(),
+            "sa.quorum.network_mismatch"
         );
     }
 
@@ -1396,13 +1405,15 @@ mod tests {
 
     #[tokio::test]
     async fn plan_quorum_signatures_refuses_the_mainnet_passphrase_before_any_key_access() {
-        let (result, key_accesses) = quorum_over(MAINNET_PASSPHRASE, MAINNET_PASSPHRASE).await;
+        for simulation in [MAINNET_PASSPHRASE, TESTNET_PASSPHRASE] {
+            let (result, key_accesses) = quorum_over(MAINNET_PASSPHRASE, simulation).await;
 
-        assert!(
-            matches!(result, Err(QuorumError::MainnetWriteForbidden)),
-            "{result:?}"
-        );
-        assert_eq!(key_accesses, 0);
+            assert!(
+                matches!(result, Err(QuorumError::MainnetWriteForbidden)),
+                "{simulation}: {result:?}"
+            );
+            assert_eq!(key_accesses, 0, "{simulation}");
+        }
     }
 
     #[tokio::test]
@@ -1414,7 +1425,7 @@ mod tests {
         .await;
 
         assert!(
-            matches!(result, Err(QuorumError::MainnetWriteForbidden)),
+            matches!(result, Err(QuorumError::NetworkMismatch)),
             "{result:?}"
         );
         assert_eq!(key_accesses, 0);
@@ -1430,7 +1441,7 @@ mod tests {
         .await;
 
         assert!(
-            matches!(result, Err(QuorumError::MainnetWriteForbidden)),
+            matches!(result, Err(QuorumError::NetworkMismatch)),
             "{result:?}"
         );
         assert_eq!(key_accesses, 0);

@@ -1981,8 +1981,8 @@ impl WalletServer {
                 | CheckedConsumer::X402Authenticated
         ) {
             return Err(crate::tools::common::business_error_result(
-                "network.mainnet_write_forbidden",
-                "network.mainnet_write_forbidden: this tool has no mainnet write authority",
+                "network.protected_write_refused",
+                "network.protected_write_refused: this tool has no protected write authority",
             ));
         }
         self.write_evidence()
@@ -1994,8 +1994,8 @@ impl WalletServer {
         use crate::tools::common::business_error_result;
         let refuse = |detail: &str| {
             business_error_result(
-                "network.mainnet_write_forbidden",
-                format!("network.mainnet_write_forbidden: {detail}"),
+                "network.protected_write_refused",
+                format!("network.protected_write_refused: {detail}"),
             )
         };
         if self.profile.policy.engine != PolicyEngineKind::V1 {
@@ -2060,7 +2060,7 @@ impl WalletServer {
         use stellar_agent_core::protected::enablement::{read_enablement_nonce, verify_enablement};
         let refuse = || {
             crate::tools::common::business_error_result(
-                "network.mainnet_write_forbidden",
+                "network.protected_write_refused",
                 "enablement or policy changed, restart the server",
             )
         };
@@ -2674,7 +2674,7 @@ pub(crate) mod tests {
         let response = call_over_transport(server, tool, args).await;
         let result = serde_json::from_value(response["result"].clone()).unwrap();
         let (code, message, _) = crate::tools::common::assert_business_envelope(&result);
-        assert_eq!(code, "profile.mainnet_enablement_invalid");
+        assert_eq!(code, "profile.protections_enablement_invalid");
         assert!(
             message.contains("stored profile now has mainnet protections"),
             "{message}"
@@ -3192,7 +3192,7 @@ pub(crate) mod tests {
             ),
             // The route supports the profile and lacks the evidence of an enablement.
             (
-                Some("network.mainnet_write_forbidden"),
+                Some("network.protected_write_refused"),
                 &[
                     "stellar_claim",
                     "stellar_claim_commit",
@@ -3931,37 +3931,39 @@ reason = "operator review"
                 server.compare_startup(&guard).unwrap();
                 server.protected_enrolled_signer(&guard).unwrap();
                 assert!(server.secondary_override(Some(&profile.rpc_url)).is_err());
-                keyring_core::Entry::new(&nonce.service, &nonce.account)
-                    .unwrap()
-                    .set_password("changed")
-                    .unwrap();
-                for (tool, args) in startup_write_cases(chain) {
-                    if matches!(
-                        tool,
-                        "stellar_pay"
-                            | "stellar_pay_commit"
-                            | "stellar_claim"
-                            | "stellar_claim_commit"
-                            | "stellar_trustline"
-                            | "stellar_trustline_commit"
-                            | "stellar_create_account"
-                            | "stellar_create_account_commit"
-                            | "stellar_toolset_invoke"
-                            | "stellar_x402_create_payment"
-                            | "stellar_x402_authenticated_payment"
-                    ) {
-                        let refusal = call_direct(&server, tool, args).await;
-                        assert_eq!(
-                            crate::tools::common::assert_business_envelope(&refusal).1,
-                            "enablement or policy changed, restart the server",
-                            "{tool}"
-                        );
+                for (installation, sequence) in [("changed", 7), ("installation-nonce", 8)] {
+                    keyring_core::Entry::new(&nonce.service, &nonce.account)
+                        .unwrap()
+                        .set_password(installation)
+                        .unwrap();
+                    install(&body.replace("sequence = 7", &format!("sequence = {sequence}")));
+                    for (tool, args) in startup_write_cases(chain) {
+                        if matches!(
+                            tool,
+                            "stellar_pay"
+                                | "stellar_pay_commit"
+                                | "stellar_claim"
+                                | "stellar_claim_commit"
+                                | "stellar_trustline"
+                                | "stellar_trustline_commit"
+                                | "stellar_create_account"
+                                | "stellar_create_account_commit"
+                                | "stellar_toolset_invoke"
+                                | "stellar_x402_create_payment"
+                                | "stellar_x402_authenticated_payment"
+                        ) {
+                            let refusal = call_direct(&server, tool, args).await;
+                            let (code, message, _) =
+                                crate::tools::common::assert_business_envelope(&refusal);
+                            assert_eq!(code, "network.protected_write_refused", "{tool}");
+                            assert_eq!(
+                                message, "enablement or policy changed, restart the server",
+                                "{tool}"
+                            );
+                        }
                     }
                 }
-                keyring_core::Entry::new(&nonce.service, &nonce.account)
-                    .unwrap()
-                    .set_password("installation-nonce")
-                    .unwrap();
+                install(&body);
                 if rpc.is_some() {
                     let coord = &profile.mcp_signer_default;
                     keyring_core::Entry::new(&coord.service, &coord.account)
@@ -4075,10 +4077,10 @@ reason = "operator review"
                             "protected writes require matching policy and profile"
                         };
                         let refusal = value(&call_direct(&invalid, tool, args.clone()).await);
-                        assert_eq!(refusal["error"]["code"], "network.mainnet_write_forbidden");
+                        assert_eq!(refusal["error"]["code"], "network.protected_write_refused");
                         assert_eq!(
                             refusal["error"]["message"],
-                            format!("network.mainnet_write_forbidden: {reason}")
+                            format!("network.protected_write_refused: {reason}")
                         );
                     }
                     assert!(rpc.received_requests().await.unwrap().is_empty());
@@ -4092,11 +4094,11 @@ reason = "operator review"
                         let control = &sep10.control;
                         *control.other_account.lock().unwrap() = Some([0x77; 32]);
                         for (n, code) in [
-                            "network.mainnet_authorization_refused",
+                            "network.protected_authorization_refused",
                             "identity.sep10_auth_failed",
                             "identity.sep10_auth_failed",
                             "identity.sep10_auth_failed",
-                            "network.mainnet_write_forbidden",
+                            "network.protected_write_refused",
                         ]
                         .into_iter()
                         .enumerate()

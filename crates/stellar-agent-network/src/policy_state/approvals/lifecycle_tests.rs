@@ -1001,7 +1001,7 @@ fn decision_time_reads_protected_storage_and_absent_ownership() {
         assert!(matches!(
             fx.store
                 .approval_decision_time(&profile, &fx.facts.nonce, now),
-            Err(WindowStoreError::MainnetStateUnverifiable {
+            Err(WindowStoreError::ProtectedStateUnverifiable {
                 defect: crate::policy_state::StateDefect::Malformed
             })
         ));

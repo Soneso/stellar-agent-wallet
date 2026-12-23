@@ -153,7 +153,7 @@ pub(crate) fn parse_fields(
 /// The mainnet minimum and [`validate_bootstrap`] apply this one rule.
 ///
 /// # Errors
-/// Returns [`PolicyError::MainnetMinimumUnmet`] without a rule index, naming
+/// Returns [`PolicyError::ProtectedMinimumUnmet`] without a rule index, naming
 /// [`REQUIREMENT_PIN_WITHOUT_ORIGIN`] or [`REQUIREMENT_ORIGIN_WITHOUT_PIN`].
 pub fn validate_pair(origin_present: bool, pin_present: bool) -> Result<(), PolicyError> {
     let requirement = match (origin_present, pin_present) {
@@ -161,7 +161,7 @@ pub fn validate_pair(origin_present: bool, pin_present: bool) -> Result<(), Poli
         (true, false) => REQUIREMENT_ORIGIN_WITHOUT_PIN,
         _ => return Ok(()),
     };
-    Err(PolicyError::MainnetMinimumUnmet {
+    Err(PolicyError::ProtectedMinimumUnmet {
         requirement,
         rule: None,
     })
@@ -175,7 +175,7 @@ pub fn validate_pair(origin_present: bool, pin_present: bool) -> Result<(), Poli
 ///
 /// # Errors
 /// Returns [`PolicyError::PolicyFileParseFailed`] for an unknown key or a
-/// malformed field, and [`PolicyError::MainnetMinimumUnmet`] for a lone
+/// malformed field, and [`PolicyError::ProtectedMinimumUnmet`] for a lone
 /// origin or pin.
 pub fn validate_bootstrap(
     table: &dyn TableLike,

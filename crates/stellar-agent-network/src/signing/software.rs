@@ -182,7 +182,7 @@ impl Signer for SoftwareSigningKey {
     ///
     /// # Errors
     ///
-    /// `network.mainnet_authorization_refused` when the mainnet binding
+    /// `network.protected_authorization_refused` when the mainnet binding
     /// names another signer key or its authorization is outside its validity
     /// interval before key access.
     async fn sign_tx_payload(&self, payload: &TxSigningPayload) -> Result<[u8; 64], WalletError> {
@@ -210,7 +210,7 @@ impl Signer for SoftwareSigningKey {
     ///
     /// # Errors
     ///
-    /// `network.mainnet_authorization_refused` when the mainnet binding
+    /// `network.protected_authorization_refused` when the mainnet binding
     /// names another signer key or its authorization interval is invalid.
     async fn sign_soroban_address_auth_payload(
         &self,
@@ -320,7 +320,7 @@ mod tests {
             .sign_soroban_address_auth_payload(&wrong)
             .await
             .unwrap_err();
-        assert_eq!(error.code(), "network.mainnet_authorization_refused");
+        assert_eq!(error.code(), "network.protected_authorization_refused");
         for payload in [
             SorobanAuthPayload::from_bytes_for_test(bytes),
             SorobanAuthPayload::bound_for_test(bytes, own_key),
@@ -341,7 +341,7 @@ mod tests {
         let bytes = [0x3c; 32];
         let wrong = TxSigningPayload::bound_for_test(bytes, [0; 32]);
         let error = key.sign_tx_payload(&wrong).await.unwrap_err();
-        assert_eq!(error.code(), "network.mainnet_authorization_refused");
+        assert_eq!(error.code(), "network.protected_authorization_refused");
         for payload in [
             TxSigningPayload::from_bytes_for_test(bytes),
             TxSigningPayload::bound_for_test(bytes, own_key),
@@ -377,7 +377,7 @@ mod tests {
                 let code = result.err().map(|e| e.code());
                 assert_eq!(
                     code,
-                    Some("network.mainnet_authorization_refused"),
+                    Some("network.protected_authorization_refused"),
                     "at {now_ms}"
                 );
                 assert_eq!(

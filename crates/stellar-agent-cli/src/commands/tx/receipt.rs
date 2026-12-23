@@ -88,7 +88,7 @@
 //! same way and left for `tx status`, and so is an endpoint that cannot
 //! answer. A protected exposure, every mainnet one and a protected testnet
 //! one, first requires a verified enablement once its target is selected:
-//! without one it refuses with `profile.mainnet_enablement_invalid` before
+//! without one it refuses with `profile.protections_enablement_invalid` before
 //! any client is built, and nothing is reconciled, released or written. A
 //! profile whose current requirements are not protected cannot pass that
 //! check, so it cannot clear a protected exposure. The enablement binds the
@@ -587,7 +587,7 @@ async fn run_clear(args: &ClearArgs) -> i32 {
             Ok(Some(_)) => None,
             Ok(None) => Some(Envelope::<()>::err(
                 &stellar_agent_core::error::WalletError::Validation(
-                    stellar_agent_core::error::ValidationError::MainnetEnablementInvalid {
+                    stellar_agent_core::error::ValidationError::ProtectionsEnablementInvalid {
                         binding: "mainnet_table",
                     },
                 ),
@@ -5460,7 +5460,7 @@ mod tests {
     /// repeat clear refuses as already cleared. A cross-wired receipt leaves
     /// the other operation untouched, and one that names another transaction
     /// than its hold refuses unchanged. A protected linked operation refuses
-    /// with `profile.mainnet_enablement_invalid` before any request, also
+    /// with `profile.protections_enablement_invalid` before any request, also
     /// after the profile is switched to standard. A missing target refuses
     /// before that check, and a corrupt window with its typed code.
     #[tokio::test(flavor = "current_thread")]
@@ -5646,7 +5646,7 @@ mod tests {
             let (code, envelope) = protected.clear(&linked.envelope_hash, true, true).await;
             assert_eq!(code, 1, "current={current}: {envelope}");
             let (code, message) = refusal(&envelope);
-            assert_eq!(code, "profile.mainnet_enablement_invalid", "{envelope}");
+            assert_eq!(code, "profile.protections_enablement_invalid", "{envelope}");
             assert!(message.contains("mainnet_table"), "{message}");
             assert_eq!(protected.requests().await, Vec::<String>::new());
             assert_eq!(protected.window_bytes(), window);
@@ -5761,7 +5761,10 @@ mod tests {
         // ordinary primary-only clear without its enablement.
         let (code, envelope) = fixture.clear(&linked.envelope_hash, true, true).await;
         assert_eq!(code, 1, "{envelope}");
-        assert_eq!(refusal(&envelope).0, "profile.mainnet_enablement_invalid");
+        assert_eq!(
+            refusal(&envelope).0,
+            "profile.protections_enablement_invalid"
+        );
         assert_eq!(fixture.requests().await, Vec::<String>::new());
 
         // A standard operation selects standard requirements: no oracle.
@@ -5916,7 +5919,10 @@ mod tests {
         let (code, envelope) = wrong.clear(&linked.envelope_hash, true, true).await;
         assert_eq!(code, 1, "{envelope}");
         let (err_code, err_msg) = refusal(&envelope);
-        assert_eq!(err_code, "profile.mainnet_enablement_invalid", "{envelope}");
+        assert_eq!(
+            err_code, "profile.protections_enablement_invalid",
+            "{envelope}"
+        );
         assert!(err_msg.contains("on_disk_oracle_host"), "{err_msg}");
         assert_eq!(wrong.requests().await.len(), primary_before);
         assert_eq!(
@@ -7214,7 +7220,7 @@ mod tests {
             let envelope = assert_refused_before_any_request(
                 fixture,
                 acknowledge_unbounded,
-                "profile.mainnet_enablement_invalid",
+                "profile.protections_enablement_invalid",
                 1,
             )
             .await;

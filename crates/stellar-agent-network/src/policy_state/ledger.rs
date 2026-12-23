@@ -4470,7 +4470,7 @@ pub(crate) mod tests {
                 assert!(
                     matches!(
                         result,
-                        Err(WindowStoreError::MainnetStateUnverifiable {
+                        Err(WindowStoreError::ProtectedStateUnverifiable {
                             defect: super::super::StateDefect::GenerationMismatch
                         })
                     ),
@@ -10442,7 +10442,7 @@ pub(crate) mod tests {
             assert!(
                 matches!(
                     error,
-                    WindowStoreError::MainnetStateUnverifiable {
+                    WindowStoreError::ProtectedStateUnverifiable {
                         defect: super::super::StateDefect::Malformed
                     }
                 ),
@@ -10532,7 +10532,7 @@ pub(crate) mod tests {
         assert!(
             matches!(
                 &result,
-                Err(WindowStoreError::MainnetStateUnverifiable {
+                Err(WindowStoreError::ProtectedStateUnverifiable {
                     defect: super::super::StateDefect::Malformed
                 })
             ),

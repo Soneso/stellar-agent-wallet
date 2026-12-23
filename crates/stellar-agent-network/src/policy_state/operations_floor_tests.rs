@@ -236,7 +236,7 @@ fn floor_duplicate_operation_identity_refuses() {
     ] {
         let malformed = matches!(
             error,
-            WindowStoreError::MainnetStateUnverifiable {
+            WindowStoreError::ProtectedStateUnverifiable {
                 defect: super::super::store::StateDefect::Malformed
             }
         );

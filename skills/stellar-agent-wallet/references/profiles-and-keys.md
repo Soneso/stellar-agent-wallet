@@ -262,7 +262,7 @@ After merging, the loader resolves derived fields and validates:
 Mainnet and protected testnet selection require `--profile <NAME>`. Mainnet writes require a dedicated
 nondefault profile with matching stored chain, endpoint host, and oracle
 host. Protected profiles refuse runtime environment seeds with
-`validation.mainnet_secret_env_refused`. Mainnet `pay`, `claim`, and `accounts create`
+`validation.protected_secret_env_refused`. On protected profiles, `pay`, `claim`, and `accounts create`
 sign with the enrolled seed in the keyring when no signer flag is given; a Ledger
 signer must match the enrolled identity. `profile enroll-signer` accepts `--secret-env`
 only, so it cannot enroll a Ledger key.
@@ -321,7 +321,7 @@ secret.
 | `[cross_check_thresholds]` | table | no | empty | Asset thresholds; standard-testnet-only overlay. |
 | `classic_fee_per_op_stroops` | integer | no | unset (`100`) | Per-operation fee, in stroops, when no fee is passed. MCP `stellar_pay`, `stellar_create_account`, `stellar_trustline`, and `stellar_claim` use it without a `fee` argument. CLI `pay`, `claim`, sponsored `accounts create`, and `trustline` use it without `--fee`. `pool init` also uses it. The fallback is 100 stroops. Contract deployments and `smart-account multicall` always default to 100. |
 | `classic_max_fee_per_op_stroops` | integer | protected profiles, at action time | unset (no cap) | Per-operation fee cap, in stroops; see below. |
-| `submit_timeout_seconds` | integer | no | `60` | How long the wallet waits for the send and the confirmation poll. CLI `pay`, `claim`, sponsored `accounts create`, and `trustline` use it without `--timeout-seconds`. Vault and swap commands and their MCP tools apply it per phase, capped at 500 seconds. Swaps also cap the read and submission budgets at the time left to the swap deadline. Each CLI endpoint identity check and readiness check gets its own 30-second budget. The submit layer's identity probe and signer-set read share a separate 30-second budget. On mainnet, an earlier signed send-by deadline ends that submission budget with `network.mainnet_authorization_refused`. |
+| `submit_timeout_seconds` | integer | no | `60` | How long the wallet waits for the send and the confirmation poll. CLI `pay`, `claim`, sponsored `accounts create`, and `trustline` use it without `--timeout-seconds`. Vault and swap commands and their MCP tools apply it per phase, capped at 500 seconds. Swaps also cap the read and submission budgets at the time left to the swap deadline. Each CLI endpoint identity check and readiness check gets its own 30-second budget. The submit layer's identity probe and signer-set read share a separate 30-second budget. On a protected profile, an earlier signed send-by deadline ends that submission budget with `network.protected_authorization_refused`. |
 
 CLI `pay` and `claim` check the cap in the full pipeline, `--build-only`,
 `--sign-only`, and `--submit-only`. On protected profiles, both check it only
@@ -339,8 +339,8 @@ Protected profiles require a signed classic fee cap for write and commit checks 
 When both exist, the smaller value governs, and a higher profile cap warns.
 On protected profiles, MCP preparation requires a verified policy before building an envelope. On standard testnet, the stored cap applies if present.
 The enabled-policy minimum requires the signed cap, and the resolver checks it independently.
-A missing required cap uses `validation.mainnet_fee_cap_required`; resolver fee failures use
-`network.mainnet_authorization_refused`. `profile init --network mainnet`
+A missing required cap uses `validation.classic_fee_cap_required`; resolver fee failures use
+`network.protected_authorization_refused`. `profile init --network mainnet`
 writes `10000`. The cap never lowers the bid.
 
 #### Witness thresholds
@@ -357,8 +357,8 @@ only at or above its threshold.
 Trustline changes, claims, and pool initialization are unvalued: they require a
 witness whenever an oracle is configured. Without an oracle, standard testnet reports
 `skipped`; protected profiles refuse with `network.witness_unavailable`.
-A mainnet profile without an oracle refuses before that rule, with
-`profile.mainnet_oracle_required`.
+A protected profile without an oracle refuses before that rule, with
+`profile.protected_oracle_required`.
 The resolver independently checks the bound action and its witnesses.
 
 The classic witness covers CLI `pay`, `claim`, sponsored `accounts create`,
@@ -451,24 +451,27 @@ but mints no key material; the rotation commands mint the actual keys (see
 
 `oracle_provider_url` supplies the oracle for MCP payment and account-creation
 commits. Before signing, the oracle re-reads the ledger entries the decision used.
-Mainnet enablement and mainnet writes require the oracle; mainnet reads run
+Enablement and writes on a protected profile require the oracle; reads run
 without it. A protected profile that sets `oracle_provider_url` without its
 `providers.oracle` record does not load in either build. Commands report the
-loader's `validation.provider_attestation_invalid`. On mainnet,
-`profile enable-mainnet` reports `profile.enable_mainnet_precondition` with
+loader's `validation.provider_attestation_invalid`. `profile enable-mainnet`
+reports `profile.enable_protections_precondition` with
 the loader's message. A
-mainnet profile that loads without `oracle_provider_url` is refused with
-`profile.mainnet_oracle_required`: `profile enable-mainnet` refuses before it
-reads a keyring entry and writes no enablement state, and every mainnet
+protected profile that loads without `oracle_provider_url` is refused with
+`profile.protected_oracle_required`: `profile enable-mainnet` refuses before it
+reads a keyring entry and writes no enablement state, and every protected
 write, in the CLI and in the MCP server, refuses before any signature. An
-enabled profile whose oracle is removed refuses every CLI mainnet write until
-the oracle is set again, and `tx status` and `tx receipt clear` refuse it with
-`profile.mainnet_enablement_invalid: on_disk_oracle_host`. A running MCP
+enabled profile whose oracle is removed refuses every protected CLI write until
+the oracle is set again. For a target that opened protected,
+`tx status` and `tx receipt clear` refuse with
+`profile.protections_enablement_invalid: on_disk_oracle_host` before any endpoint
+is asked. A running MCP
 server keeps the profile it loaded at startup, and its per-call freshness
 check verifies the enablement against the stored profile again, so a removed
-or moved oracle refuses its value tools, status tool and gate pass with
-`network.mainnet_write_forbidden`. Its next start refuses the enablement with
-`profile.mainnet_enablement_invalid: on_disk_oracle_host`. On mainnet,
+or moved oracle refuses its value tools, its gate pass
+and every status target that has a transaction hash with
+`network.protected_write_refused`. Its next start refuses the enablement with
+`profile.protections_enablement_invalid: on_disk_oracle_host`. On mainnet,
 reconciliation, recovery and release run only after the enablement verifies,
 with the primary and oracle the signed policy binds; a profile without an
 enablement record runs none of them. On standard testnet the oracle is
@@ -879,10 +882,10 @@ with `auth.keyring_config_invalid` rather than switching stores. In `headless-en
 environment key is the custody boundary: whoever can read the process
 environment can decrypt the store, so scope it to the service user.
 
-The headless backends serve testnet.
-Running `profile enable-mainnet` in any mode and signing mainnet transactions, payment authorizations, or SEP-10 challenges require the platform keyring.
-Mainnet readiness and `profile
-enable-mainnet` refuse them with `network.mainnet_keyring_backend_unsupported`:
+The headless backends serve standard testnet.
+Running `profile enable-mainnet` in any mode and signing transactions, payment authorizations, or SEP-10 challenges on a protected profile require the platform keyring.
+Protected write readiness and `profile
+enable-mainnet` refuse them with `network.protected_keyring_backend_unsupported`:
 the store keeps the audit log's tip anchor in one file with no freshness
 witness, so a restored older copy of it agrees with a truncated log.
 
@@ -1257,14 +1260,14 @@ nothing.
 3. Sign the policy with `profile sign-policy`, which assigns a higher sequence,
    then restart the MCP server and every `approve serve` inbox of the profile.
 
-A missing or empty list refuses with `policy.mainnet_minimum_unmet` and
+A missing or empty list refuses with `policy.protected_minimum_unmet` and
 `requirement=approval_credentials`. A malformed list, an unknown key, a
 duplicate ID, or an invalid ID or key refuses with
 `policy.policy_file_parse_failed` and a fixed detail that names the problem.
-`sign-policy` refuses both and writes nothing. An existing mainnet policy
+`sign-policy` refuses both and writes nothing. An existing protected policy
 whose `[protections]` or `[mainnet]` table lacks the list needs it and a new
 signature before the MCP server or `approve serve` starts on that profile,
-read-only use included. A policy without that table, such as one for a profile
+read-only use included. A mainnet policy without that table, such as one for a profile
 that was never enabled, carries no such requirement, and the MCP server starts
 on it without the list. Mainnet writes and `approve serve` still need
 `profile enable-mainnet`.
@@ -1330,7 +1333,7 @@ transactions have no evaluated effects, recipient class, or amount for a budget
 or approval threshold to bind.
 
 The two pairing requirements apply together with the `[protections]` or `[mainnet]` table requirements.
-A singleton refuses with `policy.mainnet_minimum_unmet`, its requirement
+A singleton refuses with `policy.protected_minimum_unmet`, its requirement
 name, and no rule index. Both rows pass when neither field is present.
 Both rows fail with the missing-table detail when neither `[protections]` nor `[mainnet]` is present.
 Pairing applies when the enabled-policy minimum is required.

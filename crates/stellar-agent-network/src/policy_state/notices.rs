@@ -355,7 +355,7 @@ mod tests {
         assert!(
             matches!(
                 prot_hmac,
-                WindowStoreError::MainnetStateUnverifiable {
+                WindowStoreError::ProtectedStateUnverifiable {
                     defect: StateDefect::HmacInvalid
                 }
             ),
@@ -380,7 +380,7 @@ mod tests {
         assert!(
             matches!(
                 prot_malformed,
-                WindowStoreError::MainnetStateUnverifiable {
+                WindowStoreError::ProtectedStateUnverifiable {
                     defect: StateDefect::Malformed
                 }
             ),

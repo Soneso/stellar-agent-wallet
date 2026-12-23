@@ -11,6 +11,15 @@ use std::sync::{Arc, Mutex};
 use rmcp::model::CallToolResult;
 use stellar_agent_test_support::signed_envelope::{TESTNET_PASSPHRASE, get_network_result};
 
+/// The code of a write entry that a mainnet profile without complete setup
+/// meets in this build.
+#[allow(dead_code, reason = "shared across integration-test binaries")]
+pub const UNADMITTED_MAINNET_CODE: &str = if stellar_agent_core::build_info::MAINNET_WRITE {
+    "network.protected_write_refused"
+} else {
+    "network.mainnet_write_forbidden"
+};
+
 /// Signed testnet provenance for a synthetic payment-approval engine's isolated fixture.
 #[allow(dead_code, clippy::expect_used, reason = "shared test fixture")]
 pub fn payment_recovery_policy(

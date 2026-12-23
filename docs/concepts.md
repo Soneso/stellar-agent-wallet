@@ -648,6 +648,8 @@ The event-writing paths include:
 The operation's event and failure path determine when it writes. Some rows
 gate transmission or authorization; post-confirmation row failures can be
 reported after the chain action succeeds.
+Older rows and replayed operations can hold error codes that the wallet no longer answers,
+such as `network.mainnet_authorization_refused` for `network.protected_authorization_refused`.
 
 The audit log is a per-profile, append-only JSONL file. Its writer is a
 per-profile singleton holding an exclusive lock on a sidecar lock file.

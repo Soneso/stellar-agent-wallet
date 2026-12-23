@@ -617,7 +617,7 @@ fn the_environment_never_selects_a_protected_testnet_profile() {
     assert_eq!(env_run.code, 1, "{}", env_run.stdout);
     assert_eq!(
         env_run.error_code(),
-        Some("profile.mainnet_requires_explicit_profile")
+        Some("profile.protected_requires_explicit_profile")
     );
 
     let flag_run = run_in(home.path(), &["counterparty", "list", "--profile", "p"]);
@@ -693,9 +693,9 @@ fn protected_writes_check_route_support_before_signer_and_rpc() {
         let run = run_in(home.path(), &args);
         assert_eq!(run.code, 1, "{args:?}: {} {}", run.stdout, run.stderr);
         let expected = if args == pay_args("prot") {
-            "validation.mainnet_secret_env_refused"
+            "validation.protected_secret_env_refused"
         } else if args == trustline_args("prot") {
-            "profile.mainnet_oracle_required"
+            "profile.protected_oracle_required"
         } else {
             PROTECTED_WRITES_UNAVAILABLE_CODE
         };

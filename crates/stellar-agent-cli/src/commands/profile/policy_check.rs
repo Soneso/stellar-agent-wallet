@@ -21,7 +21,7 @@ const INPUT_UNAVAILABLE: (&str, &str) = (
     "The policy body cannot be read.",
 );
 const PROTECTED_REQUIRED: (&str, &str) = (
-    "approve.operator_open_mainnet_required",
+    "approve.operator_open_protected_required",
     "Operator-open requires a protected profile.",
 );
 const INVALID_BODY: &str = "The policy body fails unsigned validation.";
@@ -58,7 +58,7 @@ pub(in crate::commands) struct BootstrapPolicy {
 ///
 /// An unsigned version 2 body may omit `sequence` (validated with one without
 /// writing it), and a `[protections]` or `[mainnet]` table on a standard testnet
-/// profile is refused with `policy.mainnet_table_on_testnet`.
+/// profile is refused with `policy.protections_table_on_standard`.
 pub(in crate::commands) fn validate_bootstrap_policy(
     body: &str,
     name: &str,
@@ -80,7 +80,7 @@ pub(in crate::commands) fn validate_bootstrap_policy(
     let table_key = stellar_agent_core::policy::v1::schema::protections_table_key(&doc)?;
     let (origin, pin) = if let Some(key) = table_key {
         if !profile.protection_requirements().is_protected() {
-            return Err(PolicyError::MainnetTableOnTestnet);
+            return Err(PolicyError::ProtectionsTableOnStandard);
         }
         let table = doc[key]
             .as_table_like()
@@ -601,7 +601,7 @@ pub(crate) mod tests {
                 .error
                 .unwrap()
                 .code,
-            PROTECTED_REQUIRED.0
+            "approve.operator_open_protected_required"
         );
     }
 
@@ -693,7 +693,7 @@ pub(crate) mod tests {
     }
 
     /// `profile policy-check` refuses a `[mainnet]` table on a testnet profile
-    /// with `policy.mainnet_table_on_testnet`, matching signing.
+    /// with `policy.protections_table_on_standard`, matching signing.
     #[test]
     #[serial_test::serial]
     fn policy_check_refuses_protections_table_on_standard() {
@@ -719,7 +719,7 @@ pub(crate) mod tests {
         for text in [plain_mainnet_table, origin_mainnet_table.as_str()] {
             assert_eq!(
                 classify(text, "main", &testnet),
-                Classification::Invalid("policy.mainnet_table_on_testnet")
+                Classification::Invalid("policy.protections_table_on_standard")
             );
             for origin in [false, true] {
                 take_rendered_for_test();
@@ -736,7 +736,7 @@ pub(crate) mod tests {
                 );
                 let rendered = take_rendered_for_test();
                 assert_eq!(
-                    rendered[0]["error"]["code"], "policy.mainnet_table_on_testnet",
+                    rendered[0]["error"]["code"], "policy.protections_table_on_standard",
                     "origin={origin}: {rendered:?}"
                 );
             }
@@ -788,7 +788,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             classify(&alias, "main", &standard),
-            Classification::Invalid("policy.mainnet_table_on_testnet")
+            Classification::Invalid("policy.protections_table_on_standard")
         );
         assert_eq!(
             classify(&alias, "main", &protected),

@@ -3267,7 +3267,7 @@ async fn mcp_x402_identity_uses_shared_preparation_budget() {
         let refused = call(&short, tool).await;
         let (code, _, text) = crate::common::assert_business_envelope(&refused);
         assert_eq!(
-            code, "network.mainnet_authorization_refused",
+            code, "network.protected_authorization_refused",
             "{tool:?}: 1s submit_timeout must cut off 1.5s signed re-simulation: {text}"
         );
         assert!(!text.contains("paymentSignature"), "{tool:?}");
@@ -4314,7 +4314,7 @@ async fn x402_chain_arguments_preserve_refusal_order() {
         .expect("the structural refusal is a business envelope");
     assert_eq!(
         crate::common::assert_business_envelope(&created).0,
-        "network.mainnet_write_forbidden"
+        crate::common::UNADMITTED_MAINNET_CODE
     );
     let authenticated = mainnet
         .call_stellar_x402_authenticated_payment(X402AuthenticatedPaymentArgs {

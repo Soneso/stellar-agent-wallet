@@ -6,20 +6,20 @@
 //! `policy.pin_absent`, with and without `--rotate`, before anything is
 //! written: no wallet command establishes the pin of an enabled installation.
 //!
-//! Refusals use `profile.enable_mainnet_profile_flag_required`,
-//! `profile.enable_mainnet_default_refused`, `profile.enable_mainnet_not_mainnet`,
-//! `profile.mainnet_oracle_required`, `profile.mainnet_enablement_invalid`
+//! Refusals use `profile.enable_protections_profile_flag_required`,
+//! `profile.enable_protections_default_refused`, `profile.enable_protections_not_protected`,
+//! `profile.protected_oracle_required`, `profile.protections_enablement_invalid`
 //! for a merged oracle URL without a host (a stored one fails the profile
-//! load with `profile.enable_mainnet_precondition`),
-//! `profile.enable_mainnet_precondition`,
-//! `profile.enable_mainnet_nonce_exists`, `profile.spending_preview_unwritable`,
+//! load with `profile.enable_protections_precondition`),
+//! `profile.enable_protections_precondition`,
+//! `profile.enable_protections_nonce_exists`, `profile.spending_preview_unwritable`,
 //! `sign_policy.authoring_lock_busy`, `sign_policy.authoring_lock_io`,
 //! and `policy.pin_absent`. The pin
 //! step returns its `policy.*` verification error, such as
 //! `policy.owner_signature_invalid` or `policy.state_lock_busy`.
 //! Strict audit errors retain their own codes.
 //! A process whose keyring backend selection is not the platform keyring is
-//! refused with `network.mainnet_keyring_backend_unsupported` in every mode
+//! refused with `network.protected_keyring_backend_unsupported` in every mode
 //! before keyring initialization.
 //! The ceremony requires a usable oracle before it reads keyring entries.
 //! `--state` reads only nonce presence after profile and backend checks.
@@ -170,7 +170,7 @@ fn oracle_check(name: &str, profile: &Profile, dir: &Path) -> Check {
 /// the profile's oracle URL normalized as the endpoint host is.
 ///
 /// # Errors
-/// `profile.mainnet_enablement_invalid` naming `oracle_host` when the profile
+/// `profile.protections_enablement_invalid` naming `oracle_host` when the profile
 /// has no oracle URL or the URL has no host.
 fn staged_oracle_host(profile: &Profile) -> Result<String, Failure> {
     profile
@@ -178,7 +178,7 @@ fn staged_oracle_host(profile: &Profile) -> Result<String, Failure> {
         .as_ref()
         .and_then(|url| normalize_endpoint_host(url.as_str()).ok())
         .ok_or_else(|| {
-            let error = stellar_agent_core::error::ValidationError::MainnetEnablementInvalid {
+            let error = stellar_agent_core::error::ValidationError::ProtectionsEnablementInvalid {
                 binding: "oracle_host",
             };
             (error.code(), error.to_string())
@@ -197,7 +197,7 @@ struct Check {
 }
 
 fn precondition(detail: impl Into<String>) -> Failure {
-    ("profile.enable_mainnet_precondition", detail.into())
+    ("profile.enable_protections_precondition", detail.into())
 }
 
 /// Parses the policy body the enablement binds.
@@ -241,16 +241,16 @@ fn read_owner_key(coordinate: &KeyringEntryRef) -> Result<[u8; 32], String> {
 }
 
 const PROFILE_FLAG_REQUIRED: (&str, &str) = (
-    "profile.enable_mainnet_profile_flag_required",
+    "profile.enable_protections_profile_flag_required",
     "profile selection requires an explicit --profile <name> flag",
 );
 const DEFAULT_PROFILE_REFUSED: (&str, &str) = (
-    "profile.enable_mainnet_default_refused",
+    "profile.enable_protections_default_refused",
     "profile 'default' cannot be enabled for protections; pass a dedicated named profile with \
      --profile <name>",
 );
 const NOT_PROTECTED: (&str, &str) = (
-    "profile.enable_mainnet_not_mainnet",
+    "profile.enable_protections_not_protected",
     "enablement requires a protected profile",
 );
 
@@ -440,7 +440,7 @@ pub(super) fn execute(
         let (state, code) = match has_enablement_nonce(profile) {
             Ok(true) => ("enabled", None),
             Ok(false) => ("absent", None),
-            Err(_) => ("unreadable", Some("profile.mainnet_enablement_invalid")),
+            Err(_) => ("unreadable", Some("profile.protections_enablement_invalid")),
         };
         let mut data = serde_json::json!({
             "profile": name,
@@ -611,7 +611,7 @@ pub(super) fn execute(
     }
     if exists && !args.rotate {
         return Err((
-            "profile.enable_mainnet_nonce_exists",
+            "profile.enable_protections_nonce_exists",
             "an installation nonce is already stored; rerun with --rotate to replace it and \
              bind the policy to the new nonce"
                 .into(),
@@ -1063,7 +1063,7 @@ fn inspection_checks(
     if let Ok(PolicyInspection {
         verified:
             Err(
-                error @ PolicyError::MainnetMinimumUnmet {
+                error @ PolicyError::ProtectedMinimumUnmet {
                     requirement: "approval_credentials",
                     ..
                 },
@@ -1478,7 +1478,7 @@ mod tests {
             assert_eq!(result, 1);
             assert_eq!(
                 output[0]["error"]["code"],
-                "network.mainnet_keyring_backend_unsupported"
+                "network.protected_keyring_backend_unsupported"
             );
             assert_eq!(calls.load(Ordering::SeqCst), 0);
             assert_eq!(
@@ -1500,7 +1500,7 @@ mod tests {
         let body =
             format!("version = 2\nscope = \"profile:x\"\nsecret = {CREDENTIAL_MARKER} here\n");
         let (code, detail) = parse_policy_body(&body).unwrap_err();
-        assert_eq!(code, "profile.enable_mainnet_precondition");
+        assert_eq!(code, "profile.enable_protections_precondition");
         assert!(
             detail.starts_with("policy_file: not valid TOML: line 3, column "),
             "{detail}"
@@ -2084,7 +2084,7 @@ mod tests {
             assert_eq!(failed, ["enablement"], "{window}: {output}");
             assert_eq!(
                 check_of(&output, "enablement").1.as_deref(),
-                Some("profile.mainnet_enablement_invalid: nonce"),
+                Some("profile.protections_enablement_invalid: nonce"),
                 "{window}"
             );
             assert_eq!(fixture.listing(), listing, "{window}");
@@ -2132,8 +2132,8 @@ mod tests {
             assert_eq!(
                 staged_oracle_host(&profile).unwrap_err(),
                 (
-                    "profile.mainnet_enablement_invalid",
-                    "profile.mainnet_enablement_invalid: oracle_host".to_owned()
+                    "profile.protections_enablement_invalid",
+                    "profile.protections_enablement_invalid: oracle_host".to_owned()
                 ),
                 "{url:?}"
             );
@@ -2141,7 +2141,7 @@ mod tests {
     }
 
     /// The public entry refuses a stored oracle URL without a host at the
-    /// profile load, with `profile.enable_mainnet_precondition` and the
+    /// profile load, with `profile.enable_protections_precondition` and the
     /// loader's message, and writes nothing.
     #[test]
     #[serial]
@@ -2164,7 +2164,7 @@ mod tests {
         let output = render::take_rendered_for_test();
         assert_eq!(output.len(), 1);
         assert_eq!(
-            output[0]["error"]["code"], "profile.enable_mainnet_precondition",
+            output[0]["error"]["code"], "profile.enable_protections_precondition",
             "{}",
             output[0]
         );
@@ -2181,7 +2181,7 @@ mod tests {
     }
 
     /// `execute` refuses a merged profile whose oracle URL has no host with
-    /// `profile.mainnet_enablement_invalid: oracle_host`, before the audit
+    /// `profile.protections_enablement_invalid: oracle_host`, before the audit
     /// row, the nonce, or the policy rewrite.
     #[test]
     #[serial]
@@ -2196,8 +2196,8 @@ mod tests {
         assert_eq!(
             fixture.run().unwrap_err(),
             (
-                "profile.mainnet_enablement_invalid",
-                "profile.mainnet_enablement_invalid: oracle_host".to_owned()
+                "profile.protections_enablement_invalid",
+                "profile.protections_enablement_invalid: oracle_host".to_owned()
             )
         );
         assert_eq!(persisted(&fixture), before);
@@ -2245,7 +2245,7 @@ mod tests {
                 check_of(&output, "enablement"),
                 (
                     "failed".to_owned(),
-                    Some(format!("profile.mainnet_enablement_invalid: {binding}"))
+                    Some(format!("profile.protections_enablement_invalid: {binding}"))
                 ),
                 "{output}"
             );
@@ -2362,7 +2362,7 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         for (body, code) in [
-            ("v1", "profile.enable_mainnet_precondition"),
+            ("v1", "profile.enable_protections_precondition"),
             ("unsigned", "policy.policy_file_parse_failed"),
         ] {
             let fixture = Fixture::new();
@@ -2663,7 +2663,7 @@ mod tests {
             )
             .unwrap_err()
             .code(),
-            "profile.mainnet_enablement_invalid"
+            "profile.protections_enablement_invalid"
         );
         std::fs::write(fixture.path(), rebound).unwrap();
         fixture.sign_rewritten_and_verify(3);
@@ -2792,7 +2792,7 @@ mod tests {
                 (
                     "failed".to_owned(),
                     Some(
-                        "policy.mainnet_minimum_unmet: requirement=approval_credentials, rule=None"
+                        "policy.protected_minimum_unmet: requirement=approval_credentials, rule=None"
                             .to_owned()
                     )
                 ),
@@ -2889,7 +2889,7 @@ mod tests {
         let refused = fixture.run();
         assert_eq!(
             refused.as_ref().unwrap_err().0,
-            "profile.enable_mainnet_nonce_exists"
+            "profile.enable_protections_nonce_exists"
         );
         assert_eq!(exit_code(&refused), 1);
     }
@@ -2966,7 +2966,7 @@ mod tests {
                 );
                 assert_eq!(
                     check_of(&output, "enablement").1.as_deref(),
-                    Some("profile.mainnet_enablement_invalid: merged_oracle_host")
+                    Some("profile.protections_enablement_invalid: merged_oracle_host")
                 );
             } else {
                 assert_eq!(
@@ -2992,7 +2992,7 @@ mod tests {
     }
 
     /// The ceremony refuses a profile without a usable oracle with
-    /// `profile.mainnet_oracle_required`, for the first enablement and for a
+    /// `profile.protected_oracle_required`, for the first enablement and for a
     /// rotation, before it reads any keyring entry, and writes no pin, nonce,
     /// policy, audit row, or file. The recording store observes the reads of
     /// the successful rotation that follows once the oracle is restored.
@@ -3023,7 +3023,7 @@ mod tests {
             assert_eq!(take(), Vec::<String>::new(), "{gap:?}: keyring reads");
             assert_eq!(
                 refused,
-                ("profile.mainnet_oracle_required", gap.text().to_owned()),
+                ("profile.protected_oracle_required", gap.text().to_owned()),
                 "{gap:?}"
             );
             assert!(!audited, "{gap:?}");
@@ -3049,7 +3049,7 @@ mod tests {
             take();
             let refused = fixture.run().unwrap_err();
             assert_eq!(take(), Vec::<String>::new(), "{gap:?}: keyring reads");
-            assert_eq!(refused.0, "profile.mainnet_oracle_required", "{gap:?}");
+            assert_eq!(refused.0, "profile.protected_oracle_required", "{gap:?}");
             assert_eq!(std::fs::read(fixture.path()).unwrap(), file, "{gap:?}");
             assert_eq!(get(&fixture.nonce_ref()), nonce, "{gap:?}");
             assert_eq!(fixture.pin(), pin, "{gap:?}");
@@ -3112,7 +3112,7 @@ mod tests {
         assert_eq!(
             fixture.run().unwrap_err(),
             (
-                "profile.enable_mainnet_nonce_exists",
+                "profile.enable_protections_nonce_exists",
                 "an installation nonce is already stored; rerun with --rotate to replace it and \
                  bind the policy to the new nonce"
                     .to_owned()
@@ -3239,7 +3239,7 @@ mod tests {
         assert_eq!(
             failed.unwrap_err(),
             (
-                "profile.enable_mainnet_precondition",
+                "profile.enable_protections_precondition",
                 "policy rewrite: injected".to_owned()
             )
         );
@@ -3247,7 +3247,7 @@ mod tests {
         assert_eq!(std::fs::read(fixture.path()).unwrap(), before);
         assert_eq!(
             fixture.run().unwrap_err().0,
-            "profile.enable_mainnet_nonce_exists"
+            "profile.enable_protections_nonce_exists"
         );
         fixture.args.rotate = true;
         let output = fixture
@@ -3344,7 +3344,7 @@ mod tests {
         assert_eq!(
             fixture.run().unwrap_err(),
             (
-                "profile.enable_mainnet_precondition",
+                "profile.enable_protections_precondition",
                 "nonce write failed".to_owned()
             )
         );
@@ -3377,7 +3377,7 @@ mod tests {
             keyring_mock::install().unwrap();
             let (code, detail) = result.expect_err("a headless backend must refuse");
             assert_eq!(
-                code, "network.mainnet_keyring_backend_unsupported",
+                code, "network.protected_keyring_backend_unsupported",
                 "{detail}"
             );
             assert!(detail.contains("headless-env"), "{detail}");
@@ -3450,29 +3450,30 @@ mod tests {
             let (expected_code, expected_detail) = match defect {
                 "chain_id" => NOT_PROTECTED,
                 "disk_chain" => (
-                    "profile.enable_mainnet_precondition",
+                    "profile.enable_protections_precondition",
                     "stored and supplied protection requirements differ",
                 ),
                 "rpc_url" => (
-                    "profile.enable_mainnet_precondition",
+                    "profile.enable_protections_precondition",
                     "rpc_url: on-disk and merged rpc_url differ",
                 ),
                 "engine" => (
-                    "profile.enable_mainnet_precondition",
+                    "profile.enable_protections_precondition",
                     "engine: engine v1 required",
                 ),
                 "owner" => (
-                    "profile.enable_mainnet_precondition",
+                    "profile.enable_protections_precondition",
                     "owner_key: owner key is not a G-strkey",
                 ),
                 "owner_absent" => (
-                    "profile.enable_mainnet_precondition",
+                    "profile.enable_protections_precondition",
                     "owner_key: owner key not enrolled",
                 ),
-                "signer" | "signer_absent" => {
-                    ("profile.enable_mainnet_precondition", "enrolled_signer: ")
-                }
-                _ => ("profile.enable_mainnet_precondition", "key_scope: "),
+                "signer" | "signer_absent" => (
+                    "profile.enable_protections_precondition",
+                    "enrolled_signer: ",
+                ),
+                _ => ("profile.enable_protections_precondition", "key_scope: "),
             };
             assert_eq!(code, expected_code, "{defect}");
             if expected_detail.ends_with(": ") {
@@ -3577,18 +3578,18 @@ mod tests {
         let cases = [
             (
                 None,
-                "profile.enable_mainnet_profile_flag_required",
+                "profile.enable_protections_profile_flag_required",
                 "profile selection requires an explicit --profile <name> flag",
             ),
             (
                 Some("default".to_owned()),
-                "profile.enable_mainnet_default_refused",
+                "profile.enable_protections_default_refused",
                 "profile 'default' cannot be enabled for protections; pass a dedicated named profile \
                  with --profile <name>",
             ),
             (
                 Some("testnet-msg".to_owned()),
-                "profile.enable_mainnet_not_mainnet",
+                "profile.enable_protections_not_protected",
                 "enablement requires a protected profile",
             ),
         ];
@@ -3615,7 +3616,7 @@ mod tests {
         assert_eq!(
             fixture.run().unwrap_err(),
             (
-                "profile.enable_mainnet_not_mainnet",
+                "profile.enable_protections_not_protected",
                 "enablement requires a protected profile".to_owned()
             )
         );
@@ -3647,7 +3648,7 @@ mod tests {
                 false,
             )
             .unwrap_err();
-            assert_eq!(err.0, "profile.enable_mainnet_precondition");
+            assert_eq!(err.0, "profile.enable_protections_precondition");
             assert_eq!(err.1, expected);
         }
 
@@ -3665,7 +3666,7 @@ mod tests {
         assert_eq!(
             nonce_fixture.run().unwrap_err(),
             (
-                "profile.enable_mainnet_precondition",
+                "profile.enable_protections_precondition",
                 "nonce: the installation nonce keyring entry cannot be opened".to_owned(),
             )
         );
@@ -3682,7 +3683,7 @@ mod tests {
         let coordinate = KeyringEntryRef::default_owner_key("operator");
         keyring_mock::inject_no_logon_session(&coordinate.service, &coordinate.account).unwrap();
         let (code, detail) = fixture.run().unwrap_err();
-        assert_eq!(code, "profile.enable_mainnet_precondition");
+        assert_eq!(code, "profile.enable_protections_precondition");
         assert!(
             detail.starts_with("owner_key: owner key unreadable ("),
             "{detail}"
@@ -3852,7 +3853,7 @@ mod tests {
 
     /// `profile enable-mainnet` refuses any non-platform
     /// `STELLAR_AGENT_KEYRING_BACKEND` with
-    /// `network.mainnet_keyring_backend_unsupported` before initializing the
+    /// `network.protected_keyring_backend_unsupported` before initializing the
     /// keyring, in every mode and whether or not the headless key is valid.
     #[test]
     #[serial]
@@ -3934,7 +3935,7 @@ mod tests {
                 );
                 assert_eq!(rendered.len(), 1, "{label}, {mode_label}");
                 assert_eq!(
-                    rendered[0]["error"]["code"], "network.mainnet_keyring_backend_unsupported",
+                    rendered[0]["error"]["code"], "network.protected_keyring_backend_unsupported",
                     "{label}, {mode_label}: {}",
                     rendered[0]
                 );
@@ -3948,14 +3949,14 @@ mod tests {
                 );
 
                 // The real `run()` entrypoint (using `init_platform_keyring_store`)
-                // refuses with `network.mainnet_keyring_backend_unsupported`.
+                // refuses with `network.protected_keyring_backend_unsupported`.
                 render::take_rendered_for_test();
                 let real_exit = run(&args);
                 let real_rendered = render::take_rendered_for_test();
                 assert_eq!(real_exit, 1, "real run {label}, {mode_label}");
                 assert_eq!(
                     real_rendered[0]["error"]["code"],
-                    "network.mainnet_keyring_backend_unsupported",
+                    "network.protected_keyring_backend_unsupported",
                     "real run {label}, {mode_label}: {}",
                     real_rendered[0]
                 );
@@ -3964,7 +3965,7 @@ mod tests {
     }
 
     /// Preserves the documented refusal order: `--state` on a standard testnet
-    /// profile refuses `profile.enable_mainnet_not_mainnet` before checking the
+    /// profile refuses `profile.enable_protections_not_protected` before checking the
     /// keyring backend or initializing the keyring, while an unset
     /// `STELLAR_AGENT_KEYRING_BACKEND` (platform keyring) keeps working.
     #[test]
@@ -4019,7 +4020,7 @@ mod tests {
                     "{label}, {mode_label}: keyring must not be initialized for testnet profile"
                 );
                 assert_eq!(
-                    rendered[0]["error"]["code"], "profile.enable_mainnet_not_mainnet",
+                    rendered[0]["error"]["code"], "profile.enable_protections_not_protected",
                     "{label}, {mode_label}: {}",
                     rendered[0]
                 );
@@ -4412,7 +4413,7 @@ mod tests {
             "requires_signature"
         );
         let envelope = serde_json::to_value(failure_envelope(
-            "profile.enable_mainnet_precondition",
+            "profile.enable_protections_precondition",
             "nonce".into(),
             None,
         ))
@@ -4525,7 +4526,7 @@ mod tests {
                         )
                         .unwrap_err()
                         .0,
-                        "profile.enable_mainnet_precondition"
+                        "profile.enable_protections_precondition"
                     );
                 }
             }
@@ -4728,7 +4729,7 @@ mod tests {
                 "nonce_entry": {"service": "stellar-agent-policy-window-operator", "account": "default-mainnet-enablement"},
             });
             if state == "unreadable" {
-                data["code"] = "profile.mainnet_enablement_invalid".into();
+                data["code"] = "profile.protections_enablement_invalid".into();
             }
             assert_eq!(
                 output[0],
@@ -4747,7 +4748,7 @@ mod tests {
             render::take_rendered_for_test();
             assert_eq!(
                 run_with_keyring(&fixture.args, || Err(
-                    stellar_agent_core::error::ValidationError::MainnetEnablementInvalid {
+                    stellar_agent_core::error::ValidationError::ProtectionsEnablementInvalid {
                         binding: "nonce"
                     }
                     .into()
@@ -4758,7 +4759,7 @@ mod tests {
             assert_eq!(output[0]["ok"], false);
             assert_eq!(
                 output[0]["error"]["code"],
-                "profile.enable_mainnet_precondition"
+                "profile.enable_protections_precondition"
             );
             assert!(output[0].get("data").is_none());
             fixture.args.profile = Some("missing-profile".into());
@@ -4777,7 +4778,7 @@ mod tests {
                 assert_eq!(rendered["ok"], false);
                 assert_eq!(
                     rendered["error"]["code"],
-                    "profile.enable_mainnet_precondition"
+                    "profile.enable_protections_precondition"
                 );
                 failures.push(rendered);
             }
@@ -4944,7 +4945,7 @@ mod tests {
             let error = fixture.run().unwrap_err();
             let expected = match defect {
                 "tampered" | "wrong-owner" => "policy.owner_signature_invalid",
-                "v1" => "profile.enable_mainnet_precondition",
+                "v1" => "profile.enable_protections_precondition",
                 _ => "policy.policy_file_parse_failed",
             };
             assert_eq!(error.0, expected, "{defect}: {error:?}");
@@ -5202,7 +5203,7 @@ mod tests {
             let body = doc.to_string();
             let core_code = match defect {
                 "credentials" | "fee" | "ttl" | "thresholds" | "minimum" => {
-                    "policy.mainnet_minimum_unmet"
+                    "policy.protected_minimum_unmet"
                 }
                 _ => "policy.policy_file_parse_failed",
             };
@@ -5429,7 +5430,7 @@ mod tests {
                 run_with_keyring(&fixture.args, || {
                     initialized.set(true);
                     Err(stellar_agent_core::WalletError::Validation(
-                        stellar_agent_core::ValidationError::MainnetEnablementInvalid {
+                        stellar_agent_core::ValidationError::ProtectionsEnablementInvalid {
                             binding: "test_backend",
                         },
                     ))
@@ -5497,7 +5498,7 @@ mod tests {
             let before = persisted(&fixture);
             assert_eq!(
                 fixture.run().unwrap_err().0,
-                "profile.enable_mainnet_precondition"
+                "profile.enable_protections_precondition"
             );
             assert_eq!(persisted(&fixture), before);
             assert_eq!(
@@ -5646,8 +5647,8 @@ mod tests {
         assert_eq!(
             failure,
             (
-                "profile.mainnet_enablement_invalid",
-                "profile.mainnet_enablement_invalid: oracle_provider".into()
+                "profile.protections_enablement_invalid",
+                "profile.protections_enablement_invalid: oracle_provider".into()
             )
         );
         let shown: serde_json::Value = serde_json::from_slice(&writer.bytes).unwrap();
@@ -5761,7 +5762,7 @@ mod tests {
             assert_eq!(crate::commands::pay::run(&args).await, 1);
             assert_eq!(
                 render::take_rendered_for_test()[0]["error"]["code"],
-                "validation.mainnet_secret_env_refused"
+                "validation.protected_secret_env_refused"
             );
             let parsed = crate::Cli::try_parse_from([
                 "stellar-agent",
@@ -6155,7 +6156,7 @@ mod tests {
         assert_eq!(state.unwrap()["state"], "enabled");
         assert_eq!(
             fixture.run().unwrap_err().0,
-            "profile.enable_mainnet_nonce_exists"
+            "profile.enable_protections_nonce_exists"
         );
         assert_eq!(persisted(&fixture), snapshot);
         assert_eq!(get(&fixture.nonce_ref()), nonce);
@@ -6314,7 +6315,7 @@ mod tests {
         assert_eq!(state.unwrap()["state"], "enabled");
         assert_eq!(
             fixture.run().unwrap_err().0,
-            "profile.enable_mainnet_nonce_exists"
+            "profile.enable_protections_nonce_exists"
         );
         assert_eq!(persisted(&fixture), snapshot);
         assert_eq!(get(&fixture.nonce_ref()), nonce);
@@ -6648,7 +6649,7 @@ mod tests {
             )
             .unwrap_err(),
             (
-                "profile.enable_mainnet_precondition",
+                "profile.enable_protections_precondition",
                 "the policy file holds both [protections] and [mainnet]; keep one table".to_owned()
             )
         );
@@ -6749,7 +6750,7 @@ mod tests {
             assert_eq!(
                 failed.unwrap_err(),
                 (
-                    "profile.enable_mainnet_precondition",
+                    "profile.enable_protections_precondition",
                     "policy rewrite: injected".to_owned()
                 ),
                 "{table_key}"
@@ -6764,7 +6765,7 @@ mod tests {
             // (2) Run without --rotate refuses with nonce_exists.
             assert_eq!(
                 fixture.run().unwrap_err().0,
-                "profile.enable_mainnet_nonce_exists",
+                "profile.enable_protections_nonce_exists",
                 "{table_key}"
             );
 

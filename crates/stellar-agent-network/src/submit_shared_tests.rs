@@ -603,7 +603,7 @@ async fn restriction_survives_presend_pause_expiry_and_cancellation() {
             rec.release.notify_one();
             assert_eq!(
                 future.await.unwrap_err().code(),
-                "network.mainnet_authorization_refused"
+                "network.protected_authorization_refused"
             );
             assert!(matches!(
                 rec.outcomes.lock().unwrap().as_slice(),
@@ -945,7 +945,7 @@ async fn authorized_first_send_refuses_at_exact_margin() {
     )
     .await
     .unwrap_err();
-    assert_eq!(error.code(), "network.mainnet_authorization_refused");
+    assert_eq!(error.code(), "network.protected_authorization_refused");
     assert_eq!(
         stellar_agent_test_support::rpc_request_count(&c._primary, "sendTransaction").await,
         0
@@ -1124,7 +1124,7 @@ fn workflow_error_adapters_preserve_every_error_channel() {
         ))
         .ordinary(),
         SentByError::Failed(WalletError::Network(
-            NetworkError::MainnetAuthorizationRefused
+            NetworkError::ProtectedAuthorizationRefused
         ))
     ));
     assert!(matches!(
@@ -1299,7 +1299,7 @@ async fn restricted_recorder_refusals_release_the_lease_without_consumption() {
         assert_eq!(
             error.code(),
             if fault == "unsupported" {
-                "network.mainnet_authorization_refused"
+                "network.protected_authorization_refused"
             } else {
                 "submission.record_unavailable"
             },
@@ -1826,8 +1826,7 @@ async fn local_refusal_cases(only: Option<&str>) {
             .unwrap_err();
             drop(clock);
             let expected = match fault {
-                "chain" => Some(CheckedPrecondition::ChainMismatch),
-                "unknown-chain" => Some(CheckedPrecondition::ChainNotMainnet),
+                "chain" | "unknown-chain" => Some(CheckedPrecondition::ChainMismatch),
                 "consumer" => Some(CheckedPrecondition::ConsumerMismatch),
                 "authority" => Some(CheckedPrecondition::EndpointAuthority),
                 "client" => Some(CheckedPrecondition::EndpointClient),
@@ -2166,7 +2165,7 @@ async fn proof_mismatch_cases(only: Option<u8>) {
         let error = submit(&c, &signed(&c).await, &rec, SubmitGrant::Tx(auth))
             .await
             .unwrap_err();
-        assert_eq!(error.code(), "network.mainnet_authorization_refused");
+        assert_eq!(error.code(), "network.protected_authorization_refused");
         assert_eq!(rec.intents.lock().unwrap().len(), 1);
         assert!(matches!(
             rec.outcomes.lock().unwrap().as_slice(),
@@ -2176,7 +2175,7 @@ async fn proof_mismatch_cases(only: Option<u8>) {
         let SubmissionOutcome::Rejected { code, error } = outcome else {
             unreachable!()
         };
-        assert_eq!(code, "network.mainnet_authorization_refused");
+        assert_eq!(code, "network.protected_authorization_refused");
         let label = match tamper {
             0 => "binding_mismatch",
             1 => "content_digest",
@@ -2225,7 +2224,7 @@ async fn unsupported_authorized_recorder_refuses_without_effects() {
     let error = submit(&c, &signed(&c).await, &Unsupported, SubmitGrant::Tx(auth))
         .await
         .unwrap_err();
-    assert_eq!(error.code(), "network.mainnet_authorization_refused");
+    assert_eq!(error.code(), "network.protected_authorization_refused");
     assert!(
         c.store
             .open_authorizations(c.f.profile(), c.now)

@@ -309,7 +309,7 @@ fn mainnet_word<C: CheckedChain>() -> &'static str {
 }
 
 /// Answers a refused authorization of `action` with
-/// `network.mainnet_authorization_refused` and a text that ends with
+/// `network.protected_authorization_refused` and a text that ends with
 /// `outcome` and names no precondition.
 fn authorization_refusal<C: CheckedChain>(
     action: &str,
@@ -318,7 +318,7 @@ fn authorization_refusal<C: CheckedChain>(
 ) -> CallToolResult {
     let chain = mainnet_word::<C>();
     payment_error_result(
-        stellar_agent_core::error::NetworkError::MainnetAuthorizationRefused.code(),
+        stellar_agent_core::error::NetworkError::ProtectedAuthorizationRefused.code(),
         format!("the {chain}authorization for this {action} was refused; {outcome}"),
         request,
     )
@@ -395,7 +395,7 @@ fn payment_authorization_refusal<C: CheckedChain>(
 ///   the oracle client return `network.witness_unavailable`.
 /// - Primary endpoint readiness, clock failure, deadline expiry, or
 ///   insufficient signature send margin: `network.endpoint_not_ready`,
-///   `wallet.clock_error`, or `network.mainnet_authorization_refused` (exempt
+///   `wallet.clock_error`, or `network.protected_authorization_refused` (exempt
 ///   from the `x402.payment_build_failed` fallback).
 /// - Any other x402 `create_payment` error: `x402.payment_build_failed`.
 ///
@@ -564,7 +564,7 @@ impl WalletServer {
         verified.map_err(|err| {
             // A refused authorization was logged with its precondition where
             // it was refused; every other identity failure is logged here.
-            if matches!(err, IdentityError::MainnetAuthorizationRefused) {
+            if matches!(err, IdentityError::ProtectedAuthorizationRefused) {
                 return authorization_refusal::<C>(
                     "SEP-10 authentication",
                     "no signed challenge was submitted",
@@ -586,7 +586,7 @@ impl WalletServer {
 /// Renders a protected payment failure after the SEP-10 authentication.
 ///
 /// A refused authorization of the intent, the submission or the release is
-/// `network.mainnet_authorization_refused` with a text that says the payload
+/// `network.protected_authorization_refused` with a text that says the payload
 /// was withheld and names no precondition. A policy denial keeps the reason's
 /// `policy.deny.*` code, a total-budget epoch refusal keeps its
 /// `policy.total_epoch_*` code, an endpoint identity or cross-check
@@ -612,7 +612,7 @@ pub(super) fn authenticated_payment_error<C: CheckedChain>(
         | X402Error::Readiness(_)
         | X402Error::Deadline
         | X402Error::Margin => protected_x402_error::<C>(error, withheld, transmitted),
-        X402Error::CheckedAuthorization(_) | X402Error::MainnetAuthorizationRefused => {
+        X402Error::CheckedAuthorization(_) | X402Error::ProtectedAuthorizationRefused => {
             payment_authorization_refusal::<C>(transmitted)
         }
         X402Error::EndpointIdentity(refusal) | X402Error::CrossCheck(refusal) => {
@@ -638,7 +638,7 @@ pub(super) fn authenticated_terminal_error<C: CheckedChain>(
     transmitted: Option<&SignedRequest>,
 ) -> CallToolResult {
     let code = error.code();
-    if code == stellar_agent_core::error::NetworkError::MainnetAuthorizationRefused.code() {
+    if code == stellar_agent_core::error::NetworkError::ProtectedAuthorizationRefused.code() {
         return payment_authorization_refusal::<C>(transmitted);
     }
     payment_error_result(
@@ -1398,7 +1398,7 @@ mod tests {
             ),
         ] {
             let (code, message, _) = crate::tools::common::assert_business_envelope(&refused);
-            assert_eq!(code, "network.mainnet_authorization_refused");
+            assert_eq!(code, "network.protected_authorization_refused");
             assert_eq!(message, expected);
         }
     }
@@ -1416,7 +1416,7 @@ mod tests {
              withheld";
         for error in [
             X402Error::CheckedAuthorization(A::Refused(P::ApprovalNonceReused)),
-            X402Error::MainnetAuthorizationRefused,
+            X402Error::ProtectedAuthorizationRefused,
         ] {
             for (result, chain) in [
                 (
@@ -1437,7 +1437,7 @@ mod tests {
                 ),
             ] {
                 let (code, message, _) = crate::tools::common::assert_business_envelope(&result);
-                assert_eq!(code, "network.mainnet_authorization_refused", "{error:?}");
+                assert_eq!(code, "network.protected_authorization_refused", "{error:?}");
                 assert_eq!(message, format!("{chain}{PAYMENT}"), "{error:?}");
             }
         }
@@ -1505,7 +1505,7 @@ mod tests {
         let errors = [
             (
                 X402Error::CheckedAuthorization(A::Refused(P::NotOpen)),
-                "network.mainnet_authorization_refused",
+                "network.protected_authorization_refused",
             ),
             (
                 X402Error::CheckedAuthorization(A::PolicyDenied(Box::new(
@@ -1541,9 +1541,9 @@ mod tests {
         for (error, expected, prefix) in [
             (
                 stellar_agent_core::WalletError::from(
-                    stellar_agent_core::error::NetworkError::MainnetAuthorizationRefused,
+                    stellar_agent_core::error::NetworkError::ProtectedAuthorizationRefused,
                 ),
-                "network.mainnet_authorization_refused",
+                "network.protected_authorization_refused",
                 "the mainnet authorization for this payment was refused; the payment payload was \
                  withheld"
                     .to_owned(),
@@ -1673,11 +1673,11 @@ mod tests {
             (&clock_err, "wallet.clock_error"),
             (
                 &stellar_agent_x402::X402Error::Deadline,
-                "network.mainnet_authorization_refused",
+                "network.protected_authorization_refused",
             ),
             (
                 &stellar_agent_x402::X402Error::Margin,
-                "network.mainnet_authorization_refused",
+                "network.protected_authorization_refused",
             ),
         ] {
             let rendered = authenticated_payment_error::<Mainnet>(

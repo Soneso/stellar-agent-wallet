@@ -732,8 +732,8 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
     // does NOT touch the signer keyring) without requiring a prior setup step.
     let (profile, origin) = match transport::load_selected_profile(&resolved_profile) {
         Ok(loaded) => loaded,
-        Err(loader::ProfileLoadError::MainnetRequiresExplicitProfile { named_by, .. }) => {
-            let err = loader::ProfileLoadError::MainnetRequiresExplicitProfile {
+        Err(loader::ProfileLoadError::ProtectedRequiresExplicitProfile { named_by, .. }) => {
+            let err = loader::ProfileLoadError::ProtectedRequiresExplicitProfile {
                 name: "<name>".to_owned(),
                 named_by,
             };
@@ -1201,8 +1201,8 @@ mod tests {
             PolicyError::StateLockIo {
                 kind: std::io::ErrorKind::PermissionDenied,
             },
-            PolicyError::MainnetTableOnTestnet,
-            PolicyError::MainnetMinimumUnmet {
+            PolicyError::ProtectionsTableOnStandard,
+            PolicyError::ProtectedMinimumUnmet {
                 requirement: "scope",
                 rule: None,
             },

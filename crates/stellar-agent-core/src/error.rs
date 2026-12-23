@@ -436,7 +436,7 @@ impl WalletError {
             Self::Network(NetworkError::WitnessUnavailable {
                 reason: WitnessUnavailableReason::EnvelopeMismatch { part },
             }) => envelope_mismatch(part),
-            Self::Network(NetworkError::MainnetAuthorizationRefused) => {
+            Self::Network(NetworkError::ProtectedAuthorizationRefused) => {
                 "the mainnet write was refused".into()
             }
             Self::Network(NetworkError::PreSendTimeout { read, budget_secs }) => {
@@ -926,9 +926,9 @@ pub enum ApprovalFailure {
     ///
     /// # Wire code
     ///
-    /// `"approval.mainnet_remote_unsupported"`.
-    #[error("{}", Self::MAINNET_REMOTE_UNSUPPORTED)]
-    MainnetRemoteUnsupported,
+    /// `"approval.presence_remote_unsupported"`.
+    #[error("{}", Self::PRESENCE_REMOTE_UNSUPPORTED)]
+    PresenceRemoteUnsupported,
     /// Delivery evidence is unavailable; storage recovery retains the approval.
     ///
     /// The approval ends by expiry or revocation. Another ceremony refuses `approval.already_attested`.
@@ -998,7 +998,7 @@ impl ApprovalFailure {
             Self::PresenceBrowserRequired => "approval.presence_browser_required",
             Self::PresenceUnavailable => "approval.presence_unavailable",
             Self::PresenceCanceled => "approval.presence_canceled",
-            Self::MainnetRemoteUnsupported => "approval.mainnet_remote_unsupported",
+            Self::PresenceRemoteUnsupported => "approval.presence_remote_unsupported",
             Self::ConsentUndelivered { .. } => "approval.consent_undelivered",
             Self::EvidenceCapacity => "approval.evidence_capacity",
         }
@@ -1024,7 +1024,7 @@ impl ApprovalFailure {
         "The presence ceremony cannot start or complete; no approval is recorded.";
     const PRESENCE_CANCELED: &'static str =
         "Protected consent is canceled; no approval is recorded.";
-    const MAINNET_REMOTE_UNSUPPORTED: &'static str = "Protected consent uses the local passkey page; remote approval requires a signed approval origin.";
+    const PRESENCE_REMOTE_UNSUPPORTED: &'static str = "Protected consent uses the local passkey page; remote approval requires a signed approval origin.";
 
     /// The fixed message of a presence refusal, the text its `Display`
     /// renders; `None` for every other failure.
@@ -1041,7 +1041,7 @@ impl ApprovalFailure {
             Self::PresenceBrowserRequired => Self::PRESENCE_BROWSER_REQUIRED,
             Self::PresenceUnavailable => Self::PRESENCE_UNAVAILABLE,
             Self::PresenceCanceled => Self::PRESENCE_CANCELED,
-            Self::MainnetRemoteUnsupported => Self::MAINNET_REMOTE_UNSUPPORTED,
+            Self::PresenceRemoteUnsupported => Self::PRESENCE_REMOTE_UNSUPPORTED,
             Self::ListenerPolicyStale => Self::LISTENER_POLICY_STALE,
             Self::OriginSignedRemote => Self::ORIGIN_SIGNED_REMOTE,
             _ => return None,
@@ -1163,8 +1163,8 @@ pub enum ValidationError {
     SacPayment(#[from] crate::sac_payment::SacPaymentError),
 
     /// The verified policy's installation bindings do not match the selected profile.
-    #[error("profile.mainnet_enablement_invalid: {binding}")]
-    MainnetEnablementInvalid {
+    #[error("profile.protections_enablement_invalid: {binding}")]
+    ProtectionsEnablementInvalid {
         /// The mismatched binding, without secret material.
         binding: &'static str,
     },
@@ -1180,9 +1180,9 @@ pub enum ValidationError {
     ///
     /// # Wire code
     ///
-    /// `"profile.mainnet_oracle_required"`.
+    /// `"profile.protected_oracle_required"`.
     #[error("{}", gap.text())]
-    MainnetOracleRequired {
+    ProtectedOracleRequired {
         /// What the profile lacks.
         gap: ProtectedOracleGap,
     },
@@ -1700,7 +1700,7 @@ pub enum ValidationError {
         "profile `{name}` carries mainnet protections and loads only with `--profile {name}`; {}",
         named_by.selection_description()
     )]
-    MainnetRequiresExplicitProfile {
+    ProtectedRequiresExplicitProfile {
         /// The selected profile name.
         name: String,
         /// The input that supplied the profile name.
@@ -2281,11 +2281,11 @@ pub enum ValidationError {
     ///
     /// # Wire code
     ///
-    /// `"validation.mainnet_secret_env_refused"`.
+    /// `"validation.protected_secret_env_refused"`.
     #[error(
         "runtime signing for a profile with mainnet protections does not read a seed from the environment"
     )]
-    MainnetSecretEnvRefused,
+    ProtectedSecretEnvRefused,
 
     /// A protected profile lacks the required per-operation classic fee cap.
     ///
@@ -2294,12 +2294,12 @@ pub enum ValidationError {
     ///
     /// # Wire code
     ///
-    /// `"validation.mainnet_fee_cap_required"`.
+    /// `"validation.classic_fee_cap_required"`.
     #[error(
         "the protected profile lacks a required classic per-operation fee cap; set \
          classic_max_fee_per_op_stroops in the profile file and in the signed policy"
     )]
-    MainnetFeeCapRequired,
+    ClassicFeeCapRequired,
 
     /// A classic per-operation fee exceeds the profile's
     /// `classic_max_fee_per_op_stroops`.
@@ -2617,7 +2617,7 @@ pub enum ValidationError {
 
 /// What keeps a protected profile's oracle from being usable.
 ///
-/// Carried by [`ValidationError::MainnetOracleRequired`].
+/// Carried by [`ValidationError::ProtectedOracleRequired`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProtectedOracleGap {
@@ -2829,8 +2829,8 @@ impl ValidationError {
             Self::ProfileNonOverlayableField { .. } | Self::ProfileOverlayMayOnlyTighten { .. } => {
                 "profile.non_overlayable_field"
             }
-            Self::MainnetRequiresExplicitProfile { .. } => {
-                "profile.mainnet_requires_explicit_profile"
+            Self::ProtectedRequiresExplicitProfile { .. } => {
+                "profile.protected_requires_explicit_profile"
             }
             Self::ProtectedWritesUnavailable { .. } => {
                 crate::profile::protections::PROTECTED_WRITES_UNAVAILABLE_CODE
@@ -2879,12 +2879,12 @@ impl ValidationError {
             Self::SecretEnvNotSet { .. } => "validation.secret_env_not_set",
             Self::SecretEnvInvalid { .. } => "validation.secret_env_invalid",
             Self::SignerSourceRequired { .. } => "validation.signer_source_required",
-            Self::MainnetSecretEnvRefused => "validation.mainnet_secret_env_refused",
-            Self::MainnetEnablementInvalid { .. } => "profile.mainnet_enablement_invalid",
+            Self::ProtectedSecretEnvRefused => "validation.protected_secret_env_refused",
+            Self::ProtectionsEnablementInvalid { .. } => "profile.protections_enablement_invalid",
             // Profile taxonomy code on a validation-class variant: see
             // `ProfileNameMismatch` above for the same rationale.
-            Self::MainnetOracleRequired { .. } => "profile.mainnet_oracle_required",
-            Self::MainnetFeeCapRequired => "validation.mainnet_fee_cap_required",
+            Self::ProtectedOracleRequired { .. } => "profile.protected_oracle_required",
+            Self::ClassicFeeCapRequired => "validation.classic_fee_cap_required",
             // Fee taxonomy code on a validation-class variant: the code names
             // the subsystem (fees.*) while the category stays Validation.
             Self::FeeAboveCap { .. } => "fees.percentile_exceeds_cap",
@@ -3065,8 +3065,14 @@ pub enum NetworkError {
     #[error("this mainnet write is structurally refused")]
     MainnetWriteForbidden,
 
-    /// A mainnet authorization did not match the action it was presented for,
-    /// or a fact it binds does not hold at the moment of use.
+    /// A write on a protected profile lacks its V1 policy engine, verified
+    /// policy, enablement or profile context, or one of them changed since
+    /// the wallet verified it.
+    #[error("this protected write lacks its engine, policy, enablement or profile context")]
+    ProtectedWriteRefused,
+
+    /// An authorization on a protected profile did not match the action it was
+    /// presented for, or a fact it binds does not hold at the moment of use.
     ///
     /// The text names no precondition, proof fact, or endpoint detail: the
     /// refusing check is logged for the operator, and the agent learns only
@@ -3074,7 +3080,7 @@ pub enum NetworkError {
     /// [`NetworkError::MainnetWriteForbidden`], which a build without mainnet
     /// writes reports before any authorization exists.
     #[error("the mainnet write was refused before submission; nothing was sent")]
-    MainnetAuthorizationRefused,
+    ProtectedAuthorizationRefused,
 
     /// The process uses a headless keyring backend, and a profile with mainnet
     /// protections needs a platform keyring.
@@ -3090,7 +3096,7 @@ pub enum NetworkError {
          {backend} keyring backend (STELLAR_AGENT_KEYRING_BACKEND). Unset \
          STELLAR_AGENT_KEYRING_BACKEND and run with the platform keyring"
     )]
-    MainnetKeyringBackendUnsupported {
+    ProtectedKeyringBackendUnsupported {
         /// The selected backend: `headless-env`, `headless-dpapi`, or
         /// `unrecognized` for a value that names neither.
         backend: &'static str,
@@ -3558,9 +3564,10 @@ impl NetworkError {
             Self::FriendbotMainnetForbidden => "network.friendbot_mainnet_forbidden",
             Self::AccountNotFound { .. } => "network.account_not_found",
             Self::MainnetWriteForbidden => "network.mainnet_write_forbidden",
-            Self::MainnetAuthorizationRefused => "network.mainnet_authorization_refused",
-            Self::MainnetKeyringBackendUnsupported { .. } => {
-                "network.mainnet_keyring_backend_unsupported"
+            Self::ProtectedWriteRefused => "network.protected_write_refused",
+            Self::ProtectedAuthorizationRefused => "network.protected_authorization_refused",
+            Self::ProtectedKeyringBackendUnsupported { .. } => {
+                "network.protected_keyring_backend_unsupported"
             }
             Self::HorizonUnavailable { .. } => "network.horizon_unavailable",
             Self::RpcResponseMalformed { .. } => "network.rpc_response_malformed",
@@ -4900,20 +4907,20 @@ mod tests {
                 "validation.contract_transfer_fee_exceeded",
             ),
             (
-                ValidationError::MainnetEnablementInvalid { binding: "profile" },
-                "profile.mainnet_enablement_invalid",
+                ValidationError::ProtectionsEnablementInvalid { binding: "profile" },
+                "profile.protections_enablement_invalid",
             ),
             (
-                ValidationError::MainnetOracleRequired {
+                ValidationError::ProtectedOracleRequired {
                     gap: ProtectedOracleGap::UrlMissing,
                 },
-                "profile.mainnet_oracle_required",
+                "profile.protected_oracle_required",
             ),
             (
-                ValidationError::MainnetOracleRequired {
+                ValidationError::ProtectedOracleRequired {
                     gap: ProtectedOracleGap::RecordMissing,
                 },
-                "profile.mainnet_oracle_required",
+                "profile.protected_oracle_required",
             ),
             (
                 ValidationError::NetworkFlagMismatch {
@@ -5104,11 +5111,11 @@ mod tests {
                 "profile.non_overlayable_field",
             ),
             (
-                ValidationError::MainnetRequiresExplicitProfile {
+                ValidationError::ProtectedRequiresExplicitProfile {
                     name: "p".to_owned(),
                     named_by: crate::profile::ProfileNameSource::Env,
                 },
-                "profile.mainnet_requires_explicit_profile",
+                "profile.protected_requires_explicit_profile",
             ),
             (
                 ValidationError::ProtectedWritesUnavailable {
@@ -5303,12 +5310,12 @@ mod tests {
                 "validation.signer_source_required",
             ),
             (
-                ValidationError::MainnetSecretEnvRefused,
-                "validation.mainnet_secret_env_refused",
+                ValidationError::ProtectedSecretEnvRefused,
+                "validation.protected_secret_env_refused",
             ),
             (
-                ValidationError::MainnetFeeCapRequired,
-                "validation.mainnet_fee_cap_required",
+                ValidationError::ClassicFeeCapRequired,
+                "validation.classic_fee_cap_required",
             ),
             (
                 ValidationError::FeeAboveCap {
@@ -5516,7 +5523,7 @@ mod tests {
              stroops; prepare the transaction again with a fee within the cap"
         );
         assert_eq!(
-            ValidationError::MainnetFeeCapRequired.to_string(),
+            ValidationError::ClassicFeeCapRequired.to_string(),
             "the protected profile lacks a required classic per-operation fee cap; set \
              classic_max_fee_per_op_stroops in the profile file and in the signed policy"
         );
@@ -5636,14 +5643,18 @@ mod tests {
                 "network.mainnet_write_forbidden",
             ),
             (
-                NetworkError::MainnetAuthorizationRefused,
-                "network.mainnet_authorization_refused",
+                NetworkError::ProtectedWriteRefused,
+                "network.protected_write_refused",
             ),
             (
-                NetworkError::MainnetKeyringBackendUnsupported {
+                NetworkError::ProtectedAuthorizationRefused,
+                "network.protected_authorization_refused",
+            ),
+            (
+                NetworkError::ProtectedKeyringBackendUnsupported {
                     backend: "headless-env",
                 },
-                "network.mainnet_keyring_backend_unsupported",
+                "network.protected_keyring_backend_unsupported",
             ),
             (
                 NetworkError::HorizonUnavailable { status: 503 },
@@ -5961,8 +5972,8 @@ mod tests {
 
     #[test]
     fn protected_secret_env_refused_is_chain_and_flag_neutral() {
-        let err = WalletError::Validation(ValidationError::MainnetSecretEnvRefused);
-        assert_eq!(err.code(), "validation.mainnet_secret_env_refused");
+        let err = WalletError::Validation(ValidationError::ProtectedSecretEnvRefused);
+        assert_eq!(err.code(), "validation.protected_secret_env_refused");
         assert_eq!(
             err.to_string(),
             "runtime signing for a profile with mainnet protections does not read a seed from the environment"
@@ -6714,7 +6725,7 @@ mod tests {
                          or --sign-with-ledger"
                     .to_owned(),
             }),
-            WalletError::Validation(ValidationError::MainnetSecretEnvRefused),
+            WalletError::Validation(ValidationError::ProtectedSecretEnvRefused),
         ];
         for err in &cases {
             let msg = err.message();
@@ -7339,8 +7350,8 @@ mod tests {
                 "Protected consent is canceled; no approval is recorded.",
             ),
             (
-                ApprovalFailure::MainnetRemoteUnsupported,
-                "approval.mainnet_remote_unsupported",
+                ApprovalFailure::PresenceRemoteUnsupported,
+                "approval.presence_remote_unsupported",
                 "Protected consent uses the local passkey page; remote approval requires a signed approval origin.",
             ),
             (
@@ -7498,10 +7509,10 @@ mod tests {
     /// precondition, proof fact, or endpoint detail. Every refusal that
     /// denies transmission must keep only its diagnostic after a signed request.
     #[test]
-    fn mainnet_authorization_refusal_is_distinct_and_generic() {
-        let refused = WalletError::Network(NetworkError::MainnetAuthorizationRefused);
+    fn protected_authorization_refusal_is_distinct_and_generic() {
+        let refused = WalletError::Network(NetworkError::ProtectedAuthorizationRefused);
         let forbidden = WalletError::Network(NetworkError::MainnetWriteForbidden);
-        assert_eq!(refused.code(), "network.mainnet_authorization_refused");
+        assert_eq!(refused.code(), "network.protected_authorization_refused");
         assert_eq!(forbidden.code(), "network.mainnet_write_forbidden");
         assert_eq!(refused.category(), ErrorCategory::Network);
         let text = refused.to_string();

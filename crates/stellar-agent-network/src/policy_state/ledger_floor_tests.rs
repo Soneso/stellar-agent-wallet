@@ -40,7 +40,7 @@ fn seal_floor(l: &Ledger, mut wire: WireFile) {
 fn malformed_floor(error: &WindowStoreError) -> bool {
     matches!(
         error,
-        WindowStoreError::MainnetStateUnverifiable {
+        WindowStoreError::ProtectedStateUnverifiable {
             defect: super::super::store::StateDefect::Malformed
         }
     )
@@ -474,7 +474,7 @@ fn floor_first_image_failure_never_reads_empty() {
     ] {
         let missing = matches!(
             error,
-            WindowStoreError::MainnetStateUnverifiable {
+            WindowStoreError::ProtectedStateUnverifiable {
                 defect: super::super::store::StateDefect::MissingFileWithGeneration
             }
         );

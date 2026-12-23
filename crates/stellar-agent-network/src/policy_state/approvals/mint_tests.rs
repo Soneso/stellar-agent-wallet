@@ -826,7 +826,7 @@ fn malformed_approval_images_refuse_inspection_and_mint() {
         assert!(
             matches!(
                 read,
-                WindowStoreError::MainnetStateUnverifiable {
+                WindowStoreError::ProtectedStateUnverifiable {
                     defect: super::super::store::StateDefect::Malformed
                 }
             ),

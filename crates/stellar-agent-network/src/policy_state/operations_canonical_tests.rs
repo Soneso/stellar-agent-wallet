@@ -196,7 +196,7 @@ fn canonical_mint_binds_the_previous_attempt() {
 /// On the begin path, a mint whose intent digest differs from the stored
 /// canonical intent refuses with `intent_divergence`, which
 /// `operation_refusal` renders as `simulation.divergence`; a predecessor
-/// mismatch keeps `network.mainnet_authorization_refused`. Neither writes.
+/// mismatch keeps `network.protected_authorization_refused`. Neither writes.
 #[test]
 #[serial]
 fn canonical_divergence_renders_at_the_begin_exit() {
@@ -218,7 +218,7 @@ fn canonical_divergence_renders_at_the_begin_exit() {
         (
             stale,
             CheckedPrecondition::PredecessorMismatch,
-            "network.mainnet_authorization_refused",
+            "network.protected_authorization_refused",
         ),
     ] {
         let bytes = file_bytes(&fx);

@@ -2843,7 +2843,7 @@ fn public_remote_approval_docs_cover_signed_origin_and_counters() {
             "docs/remote-approval.md",
             "## Trust model",
             &[
-                "approval.mainnet_remote_unsupported",
+                "approval.presence_remote_unsupported",
                 "version 5",
                 "version 2",
             ],
@@ -2944,7 +2944,7 @@ fn public_remote_approval_docs_cover_signed_origin_and_counters() {
             "docs/cli-reference/profile-and-governance.md",
             "### `approve serve --remote`",
             &[
-                "approval.mainnet_remote_unsupported",
+                "approval.presence_remote_unsupported",
                 "cert_path",
                 "key_path",
                 "working directory",
@@ -3057,7 +3057,7 @@ fn public_remote_approval_docs_cover_signed_origin_and_counters() {
             "skills/stellar-agent-wallet/references/cli-reference.md",
             "### `approve serve --remote`",
             &[
-                "approval.mainnet_remote_unsupported",
+                "approval.presence_remote_unsupported",
                 "cert_path",
                 "key_path",
                 "working directory",

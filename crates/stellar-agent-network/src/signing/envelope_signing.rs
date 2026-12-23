@@ -115,7 +115,7 @@ pub async fn attach_signature(
 /// # Errors
 ///
 /// - [`WalletError::Network`] wrapping
-///   [`NetworkError::MainnetAuthorizationRefused`] if a check fails, the
+///   [`NetworkError::ProtectedAuthorizationRefused`] if a check fails, the
 ///   passphrase is not that of `C`, the envelope is a fee bump, or the
 ///   signature does not verify. The broken precondition is logged.
 /// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`] if
@@ -164,7 +164,7 @@ pub(crate) async fn authorized_signature<C: CheckedChain>(
     }
 
     let chain = Caip2::from_passphrase(network_passphrase).ok_or(AuthorizedPathError::Refused(
-        CheckedPrecondition::ChainNotMainnet,
+        CheckedPrecondition::ChainMismatch,
     ))?;
     authorization.check_chain(chain)?;
     authorization.check_consumer(consumer)?;
@@ -1402,7 +1402,7 @@ mod tests {
                 matches!(
                     &result,
                     Err(AuthorizedPathError::Wallet(error))
-                        if error.code() == "network.mainnet_authorization_refused"
+                        if error.code() == "network.protected_authorization_refused"
                 ),
                 "{result:?}"
             );
@@ -1645,26 +1645,32 @@ mod tests {
             assert_eq!(signer.key_accesses(), 0);
         }
 
-        /// An authorization presented with the testnet passphrase is refused.
+        /// An authorization presented with the testnet passphrase, or with the
+        /// passphrase of no known network, is refused.
         #[tokio::test]
         #[serial(clock)]
         #[serial]
-        async fn an_authorization_on_testnet_is_refused() {
+        async fn an_authorization_on_another_network_is_refused() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _storage_home =
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
             let _clock = set_now_ms_for_test(NOW);
             let case = Case::new();
             let signer = CountingSigner::new(SIGNER_SEED);
-            let precondition = refusal(
-                case.unsigned.envelope_xdr(),
-                &signer,
-                TESTNET,
-                CheckedConsumer::CliPay,
-                &case.authorization(|_, _| {}),
-            )
-            .await;
-            assert_eq!(precondition, P::ChainNotMainnet);
+            let authorization = case.authorization(|_, _| {});
+            for (passphrase, expected) in
+                [(TESTNET, P::ChainNotMainnet), ("unknown", P::ChainMismatch)]
+            {
+                let precondition = refusal(
+                    case.unsigned.envelope_xdr(),
+                    &signer,
+                    passphrase,
+                    CheckedConsumer::CliPay,
+                    &authorization,
+                )
+                .await;
+                assert_eq!(precondition, expected, "{passphrase}");
+            }
             assert_eq!(signer.key_accesses(), 0);
         }
 
@@ -1800,7 +1806,7 @@ mod tests {
             )
             .await
             .expect_err("a bad signature is refused");
-            assert_eq!(err.code(), "network.mainnet_authorization_refused");
+            assert_eq!(err.code(), "network.protected_authorization_refused");
             assert_eq!(signer.sign_calls(), 2);
         }
 

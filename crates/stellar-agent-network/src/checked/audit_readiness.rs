@@ -305,7 +305,7 @@ fn refuse_unless_covered(profile_name: &str, facts: &VerifiedTipFacts) -> Result
 ///
 /// # Errors
 ///
-/// [`NetworkError::MainnetKeyringBackendUnsupported`] naming the backend, when
+/// [`NetworkError::ProtectedKeyringBackendUnsupported`] naming the backend, when
 /// `requirements` carries mainnet protections and [`active_keyring_backend`]
 /// reports any backend other than [`KeyringBackend::Platform`].
 pub fn require_platform_keyring(requirements: ProtectionRequirements) -> Result<(), WalletError> {
@@ -315,7 +315,7 @@ pub fn require_platform_keyring(requirements: ProtectionRequirements) -> Result<
     match active_keyring_backend() {
         KeyringBackend::Platform => Ok(()),
         backend => Err(WalletError::Network(
-            NetworkError::MainnetKeyringBackendUnsupported {
+            NetworkError::ProtectedKeyringBackendUnsupported {
                 backend: backend.label(),
             },
         )),
@@ -340,7 +340,7 @@ pub fn require_platform_keyring(requirements: ProtectionRequirements) -> Result<
 ///
 /// - [`InternalError::InvariantViolated`] when `profile` carries standard
 ///   protections.
-/// - [`NetworkError::MainnetKeyringBackendUnsupported`] on a headless keyring
+/// - [`NetworkError::ProtectedKeyringBackendUnsupported`] on a headless keyring
 ///   backend.
 /// - The errors of [`crate::keyring::keyed_audit_access`].
 /// - The audit refusal of a writer that cannot be acquired or verified, as
@@ -726,7 +726,7 @@ mod tests {
                     .expect_err("a headless backend must refuse protected readiness");
                 assert_eq!(
                     err.code(),
-                    "network.mainnet_keyring_backend_unsupported",
+                    "network.protected_keyring_backend_unsupported",
                     "{name}"
                 );
                 let message = err.to_string();

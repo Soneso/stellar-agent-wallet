@@ -211,7 +211,7 @@ mod tests {
         let result = check_toolset_candidate(&envelope, &intent, 500).unwrap_err();
         assert_eq!(
             crate::tools::common::assert_business_envelope(&result).0,
-            "network.mainnet_authorization_refused"
+            "network.protected_authorization_refused"
         );
         let log = capture.captured_str();
         assert!(log.contains("deadline_within_margin"), "{log}");

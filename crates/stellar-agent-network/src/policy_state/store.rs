@@ -1968,7 +1968,7 @@ fn protected_loading_error(
     if protected_integrity(profile)
         && let Some(defect) = defect
     {
-        return WindowStoreError::MainnetStateUnverifiable { defect };
+        return WindowStoreError::ProtectedStateUnverifiable { defect };
     }
     error
 }
@@ -2283,7 +2283,7 @@ impl PersistedWindowStore {
     ///
     /// # Errors
     ///
-    /// - [`WindowStoreError::MainnetStateUnverifiable`] for protected profiles
+    /// - [`WindowStoreError::ProtectedStateUnverifiable`] for protected profiles
     ///   when the store file, generation counter, or HMAC key has an integrity
     ///   defect in either build.
     /// - [`WindowStoreError::HmacMismatch`]: tampering, corruption, or a stale
@@ -2680,7 +2680,7 @@ impl PersistedWindowStore {
     /// # Errors
     ///
     /// See [`WindowStoreError`]. A tampered, deleted, or rolled-back EXISTING
-    /// file refuses with [`WindowStoreError::MainnetStateUnverifiable`] for
+    /// file refuses with [`WindowStoreError::ProtectedStateUnverifiable`] for
     /// protected profiles in either build, and with `HmacMismatch`,
     /// `GenerationMismatch`, or `Invalid` under standard testnet requirements.
     /// No verb recovers such state; create a profile under a new name.
@@ -5291,7 +5291,7 @@ impl PersistedWindowStore {
     /// earlier-build retirement (`retire_on_load`) calls this during hydration.
     ///
     /// Reads the file before the keyring generation under the caller's lock.
-    /// Integrity defects use [`WindowStoreError::MainnetStateUnverifiable`]
+    /// Integrity defects use [`WindowStoreError::ProtectedStateUnverifiable`]
     /// for protected profiles in either build. Standard profiles keep the
     /// generic error variants. Unlocked inspection retries generation races
     /// before applying the same outward translation.
@@ -8710,7 +8710,7 @@ mod tests {
         assert!(matches!(
             ApprovalRecorder::new(&fx.store, fx.fixture.profile(), &mut fx.rows, "deleted")
                 .revoke_held(&lock, id),
-            Err(WindowStoreError::MainnetStateUnverifiable {
+            Err(WindowStoreError::ProtectedStateUnverifiable {
                 defect: StateDefect::MissingFileWithGeneration,
             })
         ));
@@ -8811,7 +8811,7 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Err(WindowStoreError::MainnetStateUnverifiable {
+                Err(WindowStoreError::ProtectedStateUnverifiable {
                     defect: StateDefect::Malformed,
                 })
             ),
@@ -8950,7 +8950,7 @@ mod tests {
                 assert!(
                     matches!(
                         result,
-                        Err(WindowStoreError::MainnetStateUnverifiable {
+                        Err(WindowStoreError::ProtectedStateUnverifiable {
                             defect: StateDefect::Malformed
                         })
                     ),
@@ -9047,7 +9047,7 @@ mod tests {
                     assert!(
                         matches!(
                             result,
-                            Err(WindowStoreError::MainnetStateUnverifiable {
+                            Err(WindowStoreError::ProtectedStateUnverifiable {
                                 defect: StateDefect::Malformed,
                             })
                         ),
@@ -15183,7 +15183,7 @@ mod tests {
             let WindowStoreError::ResetEnablementUnreadable(cause) = &error else {
                 panic!("h: {error:?}");
             };
-            assert_eq!(cause.code(), "profile.mainnet_enablement_invalid");
+            assert_eq!(cause.code(), "profile.protections_enablement_invalid");
             assert_eq!(authorized, 1);
         }
 
@@ -15777,7 +15777,7 @@ mod tests {
                 let error = refuse(&store, &profile);
                 if mainnet {
                     assert!(
-                        matches!(error, WindowStoreError::MainnetStateUnverifiable { defect: found } if found == defect),
+                        matches!(error, WindowStoreError::ProtectedStateUnverifiable { defect: found } if found == defect),
                         "{defect}: {error}"
                     );
                     continue;
@@ -20460,7 +20460,7 @@ mod tests {
             assert!(
                 matches!(
                     error,
-                    WindowStoreError::MainnetStateUnverifiable {
+                    WindowStoreError::ProtectedStateUnverifiable {
                         defect: StateDefect::GenerationMismatch
                     }
                 ),
@@ -21908,7 +21908,7 @@ mod tests {
         let reopened = PersistedWindowStore::at_path(fx.store.path().to_owned());
         assert!(matches!(
             reopened.read_for_inspection_once(fx.fixture.profile()),
-            Err(WindowStoreError::MainnetStateUnverifiable {
+            Err(WindowStoreError::ProtectedStateUnverifiable {
                 defect: StateDefect::GenerationMismatch
             })
         ));
@@ -21917,7 +21917,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             error,
-            WindowStoreError::MainnetStateUnverifiable {
+            WindowStoreError::ProtectedStateUnverifiable {
                 defect: StateDefect::GenerationMismatch
             }
         ));
@@ -22423,7 +22423,7 @@ mod tests {
                 assert!(
                     matches!(
                         &result,
-                        Err(WindowStoreError::MainnetStateUnverifiable { defect: found })
+                        Err(WindowStoreError::ProtectedStateUnverifiable { defect: found })
                             if *found == defect
                     ),
                     "{what} under {defect}: {result:?}"
@@ -25882,12 +25882,12 @@ mod tests {
             }
         }
 
-        // Every StateDefect through MainnetStateUnverifiable and core
+        // Every StateDefect through ProtectedStateUnverifiable and core
         // ValidationError carries neutral wording, no "mainnet" claim, and
         // exactly one no-recovery notice (and does not duplicate when passed to
         // with_recovery_notice; an arbitrary string stays unchanged).
         for defect in DEFECTS {
-            let store_err = WindowStoreError::MainnetStateUnverifiable { defect };
+            let store_err = WindowStoreError::ProtectedStateUnverifiable { defect };
             let rendered = store_err.to_string();
             assert_eq!(count_notice(&rendered), 1, "{defect}: {rendered}");
             assert!(
@@ -25996,7 +25996,7 @@ mod tests {
                 .unwrap_err();
             let display = err.to_string();
             assert!(
-                matches!(err, WindowStoreError::MainnetStateUnverifiable { defect: d } if d == defect),
+                matches!(err, WindowStoreError::ProtectedStateUnverifiable { defect: d } if d == defect),
                 "{defect}: {err:?}"
             );
             assert_eq!(count_notice(&display), 1, "{defect}: {display}");
@@ -26541,7 +26541,7 @@ mod tests {
                 let error = read(&store, &profile, &key).unwrap_err();
                 assert!(
                     matches!(error,
-                        WindowStoreError::MainnetStateUnverifiable { defect: found } if found == defect
+                        WindowStoreError::ProtectedStateUnverifiable { defect: found } if found == defect
                     ),
                     "{mainnet}/{defect}: {error:?}"
                 );
@@ -26780,7 +26780,7 @@ mod tests {
                     assert!(
                         matches!(
                             err,
-                            WindowStoreError::MainnetStateUnverifiable { defect: found }
+                            WindowStoreError::ProtectedStateUnverifiable { defect: found }
                                 if found == defect
                         ),
                         "{mode}/{defect}/{entry_name}: got {err:?}"
@@ -26951,7 +26951,7 @@ mod tests {
                     assert!(
                         matches!(
                             err,
-                            WindowStoreError::MainnetStateUnverifiable {
+                            WindowStoreError::ProtectedStateUnverifiable {
                                 defect: StateDefect::Malformed
                             }
                         ),
@@ -26964,7 +26964,7 @@ mod tests {
                     matches!(
                         reset_res,
                         Err(ResetError::Store {
-                            error: WindowStoreError::MainnetStateUnverifiable {
+                            error: WindowStoreError::ProtectedStateUnverifiable {
                                 defect: StateDefect::Malformed
                             },
                             minted: false,
@@ -27005,7 +27005,7 @@ mod tests {
                 assert!(
                     matches!(
                         err,
-                        WindowStoreError::MainnetStateUnverifiable {
+                        WindowStoreError::ProtectedStateUnverifiable {
                             defect: StateDefect::MissingFileWithGeneration
                         }
                     ),
@@ -27035,7 +27035,7 @@ mod tests {
                 assert!(
                     matches!(
                         err,
-                        WindowStoreError::MainnetStateUnverifiable {
+                        WindowStoreError::ProtectedStateUnverifiable {
                             defect: StateDefect::GenerationMismatch
                         }
                     ),
@@ -27091,7 +27091,7 @@ mod tests {
                     matches!(
                         res,
                         Err(ResetError::Store {
-                            error: WindowStoreError::MainnetStateUnverifiable { defect: found },
+                            error: WindowStoreError::ProtectedStateUnverifiable { defect: found },
                             minted: false,
                         }) if found == defect
                     ),
@@ -27160,7 +27160,7 @@ mod tests {
                 assert!(
                     matches!(
                         err,
-                        WindowStoreError::MainnetStateUnverifiable {
+                        WindowStoreError::ProtectedStateUnverifiable {
                             defect: StateDefect::MissingFileWithGeneration
                         }
                     ),
@@ -27181,7 +27181,7 @@ mod tests {
     }
 
     /// Protected-testnet provenance and integrity refusals survive switching to
-    /// standard and back. Protected phases yield typed `MainnetStateUnverifiable`
+    /// standard and back. Protected phases yield typed `ProtectedStateUnverifiable`
     /// defects; standard phases keep generic integrity errors while still
     /// refusing every defect with no mutation. Ordinary standard state with no
     /// protected history serves as a control.
@@ -27307,7 +27307,7 @@ mod tests {
                         assert!(
                             matches!(
                                 err,
-                                WindowStoreError::MainnetStateUnverifiable { defect: found }
+                                WindowStoreError::ProtectedStateUnverifiable { defect: found }
                                     if found == defect
                             ),
                             "{phase}/{defect}/{entry_name}: expected typed {defect}, got {err:?}"

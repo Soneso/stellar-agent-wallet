@@ -96,7 +96,7 @@ pub(super) fn reject_unknown_fields(item: Option<&Item>) -> Result<(), PolicyErr
 ///
 /// # Errors
 ///
-/// - `policy.mainnet_minimum_unmet` with requirement `approval_credentials`
+/// - `policy.protected_minimum_unmet` with requirement `approval_credentials`
 ///   for an absent or empty array.
 /// - `policy.policy_file_parse_failed` with one of the fixed details for an
 ///   array of another shape or of more than 16 entries, an unknown field, a
@@ -106,7 +106,7 @@ pub fn parse_approval_credentials(
 ) -> Result<Vec<PresenceApprovalCredential>, PolicyError> {
     let entries = entries(item)?.unwrap_or_default();
     if entries.len() < PRESENCE_APPROVAL_CREDENTIALS_MIN {
-        return Err(PolicyError::MainnetMinimumUnmet {
+        return Err(PolicyError::ProtectedMinimumUnmet {
             requirement: REQUIREMENT,
             rule: None,
         });
@@ -224,14 +224,14 @@ mod tests {
         let doc: DocumentMut = "other = 1\n".parse().expect("toml");
         assert!(matches!(
             parse_approval_credentials(doc.get("approval_credentials")),
-            Err(PolicyError::MainnetMinimumUnmet {
+            Err(PolicyError::ProtectedMinimumUnmet {
                 requirement: "approval_credentials",
                 rule: None
             })
         ));
         assert!(matches!(
             parse("[]"),
-            Err(PolicyError::MainnetMinimumUnmet {
+            Err(PolicyError::ProtectedMinimumUnmet {
                 requirement: "approval_credentials",
                 rule: None
             })

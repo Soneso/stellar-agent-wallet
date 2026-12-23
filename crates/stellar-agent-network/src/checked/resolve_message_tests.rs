@@ -625,7 +625,7 @@ async fn message_mint_binds_actual_chain_and_scoped_authority() {
         assert!(p.methods().await.is_empty());
 
         for (policy, enablement, expected) in [
-            (&without_mainnet, &p.enablement, P::PolicyNotMainnet),
+            (&without_mainnet, &p.enablement, P::ProtectedPolicyMismatch),
             (&foreign_policy, &p.enablement, P::ProfileMismatch),
             (&p.policy, &foreign_enablement, P::ProfileMismatch),
             (&p.policy, &seq3_enablement, P::EnablementSequenceMismatch),
@@ -1528,7 +1528,7 @@ async fn policy_authority_refuses_a_scope_mismatch() {
                 resolve_message_sign(p.message_request(&intent, &facts, &authority)).unwrap_err();
             assert_eq!(
                 stellar_agent_core::error::WalletError::from(error.clone()).code(),
-                "network.mainnet_authorization_refused"
+                "network.protected_authorization_refused"
             );
             refused::<()>(Err(error), P::AuthorityScopeMismatch);
             assert_eq!(

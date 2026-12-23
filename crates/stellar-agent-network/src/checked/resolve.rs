@@ -1353,7 +1353,9 @@ mod checks {
         policy: &'a VerifiedPolicy,
         enablement: &EnablementRecord,
     ) -> Result<&'a ProtectionsBody, CheckedAuthorizationError> {
-        let body = policy.protections().ok_or(refused(P::PolicyNotMainnet))?;
+        let body = policy
+            .protections()
+            .ok_or(refused(P::ProtectedPolicyMismatch))?;
         require(
             context.profile_name() == body.profile
                 && context.profile_name() == enablement.profile(),
@@ -1366,7 +1368,7 @@ mod checks {
         let scope = policy
             .checked_requirements()
             .filter(|scope| scope.is_protected())
-            .ok_or(refused(P::PolicyNotMainnet))?;
+            .ok_or(refused(P::ProtectedPolicyMismatch))?;
         require(scope.chain() == context.chain(), P::ChainMismatch)?;
         Ok(body)
     }
@@ -1394,7 +1396,7 @@ mod checks {
                 WalletError::Network(
                     NetworkError::EndpointNetworkMismatch { .. }
                     | NetworkError::MainnetWriteForbidden,
-                ) => P::EndpointNotMainnet,
+                ) => P::EndpointNetworkMismatch,
                 _ => P::EndpointUnavailable,
             })
         })?;
@@ -3419,7 +3421,7 @@ mod tests {
                 result,
                 [
                     P::ClockUnavailable,
-                    P::PolicyNotMainnet,
+                    P::ProtectedPolicyMismatch,
                     P::ConsumerMismatch,
                     P::DeadlineMissing,
                     P::EndpointUnavailable,
@@ -3895,7 +3897,7 @@ mod tests {
         "protocol",
         EndpointProtocolUnsupported
     );
-    endpoint_case!(endpoint_testnet_refuses, "testnet", EndpointNotMainnet);
+    endpoint_case!(endpoint_testnet_refuses, "testnet", EndpointNetworkMismatch);
     endpoint_case!(endpoint_authority_refuses, "authority", EndpointAuthority);
     endpoint_case!(account_read_failure_refuses, "account", AccountUnavailable);
 
@@ -5243,7 +5245,7 @@ mod tests {
     /// The write context builds its post-send oracle client only when the
     /// stored oracle URL names the enablement's signed oracle host: another
     /// host and an absent URL refuse with
-    /// `network.mainnet_authorization_refused`.
+    /// `network.protected_authorization_refused`.
     #[test]
     #[serial_test::serial(clock)]
     #[serial_test::serial]
@@ -5261,7 +5263,7 @@ mod tests {
                 Err(error) => {
                     assert_eq!(
                         error.code(),
-                        "network.mainnet_authorization_refused",
+                        "network.protected_authorization_refused",
                         "{host:?}"
                     );
                 }
@@ -6508,7 +6510,7 @@ mod tests {
     #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn policy_without_protections_body_refuses() {
-        policy_binding_refusal("body", P::PolicyNotMainnet).await;
+        policy_binding_refusal("body", P::ProtectedPolicyMismatch).await;
     }
     #[tokio::test]
     #[serial_test::serial(clock)]
@@ -7991,7 +7993,11 @@ mod tests {
         "intent_consumer",
         ConsumerMismatch
     );
-    message_case!(message_policy_body_refuses, "policy_body", PolicyNotMainnet);
+    message_case!(
+        message_policy_body_refuses,
+        "policy_body",
+        ProtectedPolicyMismatch
+    );
     message_case!(
         message_enablement_profile_refuses,
         "enablement_profile",
@@ -8148,7 +8154,7 @@ mod tests {
                 &other_profile,
                 audit,
             ),
-            P::PolicyNotMainnet,
+            P::ProtectedPolicyMismatch,
         );
         let audit = stale(&other_audit_profile, OTHER, f.now);
         refused(
@@ -9244,7 +9250,7 @@ mod tests {
             let error = result.unwrap_err();
             assert_eq!(
                 stellar_agent_core::error::WalletError::from(error.clone()).code(),
-                "network.mainnet_authorization_refused"
+                "network.protected_authorization_refused"
             );
             assert_refused::<()>(Err(error), P::FreshDecisionRequiresApproval, &f, &before);
             assert!(
@@ -9290,7 +9296,7 @@ mod tests {
             let error = result.unwrap_err();
             assert_eq!(
                 stellar_agent_core::error::WalletError::from(error.clone()).code(),
-                "network.mainnet_authorization_refused"
+                "network.protected_authorization_refused"
             );
             assert_refused::<()>(Err(error), P::AuthorityScopeMismatch, &f, &before);
             assert!(
@@ -9440,7 +9446,7 @@ mod tests {
         let error = result.unwrap_err();
         assert_eq!(
             stellar_agent_core::error::WalletError::from(error.clone()).code(),
-            "network.mainnet_authorization_refused"
+            "network.protected_authorization_refused"
         );
         assert_refused::<()>(Err(error), P::ClockUnavailable, &f, &before);
         assert!(

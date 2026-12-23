@@ -1470,7 +1470,7 @@ async fn call_two_refuses_after_the_enablement_rotates() {
         }
         let result = run.pay(HOME, &approval).await;
         assert_eq!(
-            result["error"]["code"], "network.mainnet_write_forbidden",
+            result["error"]["code"], "network.protected_write_refused",
             "{result}"
         );
         assert!(
@@ -1533,7 +1533,7 @@ async fn a_challenge_for_another_account_spends_no_approval() {
     *run.double.control.other_account.lock().unwrap() = Some([0x77; 32]);
     let result = run.pay(HOME, &approval).await;
     assert_eq!(
-        result["error"]["code"], "network.mainnet_authorization_refused",
+        result["error"]["code"], "network.protected_authorization_refused",
         "{result}"
     );
     assert_eq!(result["error"]["message"], SEP10_REFUSAL, "{result}");
@@ -1600,7 +1600,7 @@ async fn a_replay_after_a_post_consume_failure_refuses_the_reused_nonce() {
         stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent"));
     let replay = run.pay(HOME, &approval).await;
     assert_eq!(
-        replay["error"]["code"], "network.mainnet_authorization_refused",
+        replay["error"]["code"], "network.protected_authorization_refused",
         "{replay}"
     );
     assert_eq!(replay["error"]["message"], SEP10_REFUSAL, "{replay}");
@@ -1989,7 +1989,7 @@ impl Boundary {
     ) {
         assert_eq!(
             error.wire_code(),
-            "sep10.mainnet_authorization_refused",
+            "sep10.protected_authorization_refused",
             "{error:?}"
         );
         assert_eq!(
@@ -2154,7 +2154,7 @@ async fn the_sibling_refuses_a_corrupted_signature() {
     let (capture, _guard) =
         stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent"));
     let error = b.complete(prepared, &receipt).await;
-    assert_eq!(error.wire_code(), "sep10.mainnet_authorization_refused");
+    assert_eq!(error.wire_code(), "sep10.protected_authorization_refused");
     assert_eq!(
         refusals(&capture),
         [(
@@ -2239,7 +2239,10 @@ async fn the_identity_gate_refuses_a_future_created_approval() {
     )
     .await
     .unwrap_err();
-    assert_eq!(error.wire_code(), "identity.mainnet_authorization_refused");
+    assert_eq!(
+        error.wire_code(),
+        "identity.protected_authorization_refused"
+    );
     assert_eq!(error.to_string(), IDENTITY_GATE_REFUSAL);
     assert!(authorizations(&b.f).is_empty());
     assert!(signings().is_empty());
@@ -2293,7 +2296,10 @@ async fn the_identity_gate_refuses_an_ended_policy_authority() {
     )
     .await
     .unwrap_err();
-    assert_eq!(error.wire_code(), "identity.mainnet_authorization_refused");
+    assert_eq!(
+        error.wire_code(),
+        "identity.protected_authorization_refused"
+    );
     assert_eq!(error.to_string(), IDENTITY_GATE_REFUSAL);
     assert!(authorizations(&b.f).is_empty());
     assert!(signings().is_empty());
@@ -2520,7 +2526,8 @@ async fn the_policy_session_prints_no_jwt_and_no_envelope() {
 
 /// On a mainnet profile in a build with mainnet writes, a server that lacks
 /// one input of its mainnet admission refuses the authenticated tool at
-/// entry with `network.mainnet_write_forbidden`. It sends no RPC or SEP-10
+/// entry: with `network.mainnet_write_forbidden` without its write context
+/// and with `network.protected_write_refused` otherwise. It sends no RPC or SEP-10
 /// request, reads no key, writes no approval and no authorization, and
 /// returns no payment signature. The same run with every input writes its
 /// pending approval.
@@ -2550,11 +2557,13 @@ async fn a_mainnet_server_without_admission_refuses_at_entry() {
         }
         let result = run.call_raw(run.args(HOME, None)).await;
         let (code, message, text) = crate::tools::common::assert_business_envelope(&result);
-        assert_eq!(code, "network.mainnet_write_forbidden", "{missing}: {text}");
-        assert!(
-            message.contains("network.mainnet_write_forbidden"),
-            "{missing}"
-        );
+        let expected = if missing == "context" {
+            "network.mainnet_write_forbidden"
+        } else {
+            "network.protected_write_refused"
+        };
+        assert_eq!(code, expected, "{missing}: {text}");
+        assert!(message.contains(expected), "{missing}: {message}");
         assert!(!text.contains("\"paymentSignature\""), "{missing}: {text}");
         assert!(run.control.methods().is_empty(), "{missing}");
         assert!(run.oracle_control.methods().is_empty(), "{missing}");
@@ -3056,7 +3065,7 @@ async fn x402_public_pre_send_budget_and_rpc_deadlines() {
                 "auth={authenticated} unsigned sim timeout: {result}"
             );
             assert_eq!(
-                result["error"]["code"], "network.mainnet_authorization_refused",
+                result["error"]["code"], "network.protected_authorization_refused",
                 "auth={authenticated} unsigned sim timeout: {result}"
             );
             assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
@@ -3092,7 +3101,7 @@ async fn x402_public_pre_send_budget_and_rpc_deadlines() {
                 "auth={authenticated} signed sim timeout: {result}"
             );
             assert_eq!(
-                result["error"]["code"], "network.mainnet_authorization_refused",
+                result["error"]["code"], "network.protected_authorization_refused",
                 "auth={authenticated} signed sim timeout: {result}"
             );
             assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 1);
@@ -3149,7 +3158,7 @@ async fn x402_public_signature_margin_matrix() {
                     "auth={authenticated} timeout={timeout_secs}s must refuse: {result}"
                 );
                 assert_eq!(
-                    result["error"]["code"], "network.mainnet_authorization_refused",
+                    result["error"]["code"], "network.protected_authorization_refused",
                     "auth={authenticated} timeout={timeout_secs}s: {result}"
                 );
                 assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
@@ -3191,7 +3200,7 @@ async fn x402_public_signature_margin_matrix() {
                 "auth={authenticated} 7->6 + send_by reached must refuse: {result}"
             );
             assert_eq!(
-                result["error"]["code"], "network.mainnet_authorization_refused",
+                result["error"]["code"], "network.protected_authorization_refused",
                 "auth={authenticated} 7->6 + send_by reached: {result}"
             );
             assert_eq!(
@@ -3308,7 +3317,7 @@ async fn a_lagging_headroom_read_counts_from_the_simulation_and_readiness_ledger
             } else {
                 assert_eq!(result["ok"], false, "{case}: {result}");
                 assert_eq!(
-                    result["error"]["code"], "network.mainnet_authorization_refused",
+                    result["error"]["code"], "network.protected_authorization_refused",
                     "{case}: {result}"
                 );
                 assert_eq!(
@@ -3379,7 +3388,7 @@ async fn a_lagging_headroom_read_counts_from_the_entry_readiness_ledger() {
             } else {
                 assert_eq!(result["ok"], false, "{case}: {result}");
                 assert_eq!(
-                    result["error"]["code"], "network.mainnet_authorization_refused",
+                    result["error"]["code"], "network.protected_authorization_refused",
                     "{case}: {result}"
                 );
                 assert_eq!(
@@ -3399,7 +3408,7 @@ async fn a_lagging_headroom_read_counts_from_the_entry_readiness_ledger() {
 /// (library entry health, simulation, oracle, later health, and
 /// `getLatestLedger`) lags at 100, a 60-second timeout (`expiration = 112`)
 /// leaves only 5 ledgers after 107 and refuses with `Margin`
-/// (`network.mainnet_authorization_refused`) before mint or signing; a
+/// (`network.protected_authorization_refused`) before mint or signing; a
 /// 70-second timeout (`expiration = 114`, 7 ledgers) signs.
 #[tokio::test]
 #[serial_test::serial(keyring)]
@@ -3441,7 +3450,7 @@ async fn pre_sep10_readiness_ledger_refuses_margin_when_later_reads_lag() {
         } else {
             assert_eq!(result["ok"], false, "{case}: {result}");
             assert_eq!(
-                result["error"]["code"], "network.mainnet_authorization_refused",
+                result["error"]["code"], "network.protected_authorization_refused",
                 "{case}: {result}"
             );
             assert!(
@@ -3530,7 +3539,7 @@ async fn x402_public_attempt_send_by_matrix() {
                 "auth={authenticated} pre-resim: {result}"
             );
             assert_eq!(
-                result["error"]["code"], "network.mainnet_authorization_refused",
+                result["error"]["code"], "network.protected_authorization_refused",
                 "auth={authenticated} pre-resim: {result}"
             );
             assert_eq!(
@@ -3570,7 +3579,7 @@ async fn x402_public_attempt_send_by_matrix() {
                 "auth={authenticated} release: {result}"
             );
             assert_eq!(
-                result["error"]["code"], "network.mainnet_authorization_refused",
+                result["error"]["code"], "network.protected_authorization_refused",
                 "auth={authenticated} release: {result}"
             );
             assert!(result["data"].get("paymentSignature").is_none());
@@ -3590,7 +3599,7 @@ async fn x402_public_attempt_send_by_matrix() {
 /// Rule 7 x402 matrix: both `stellar_x402_create_payment` and
 /// `stellar_x402_authenticated_payment` preserve distinct wire codes for
 /// readiness (`network.endpoint_not_ready`), deadline and margin
-/// (`network.mainnet_authorization_refused`), clock error (`wallet.clock_error`),
+/// (`network.protected_authorization_refused`), clock error (`wallet.clock_error`),
 /// and real unsigned simulation error (`x402.rpc_simulate_failed`), never
 /// collapsing typed readiness/deadline/margin/clock refusals to
 /// `x402.payment_build_failed` or `x402.rpc_simulate_failed`.
@@ -3607,7 +3616,7 @@ async fn x402_readiness_deadline_margin_codes_survive_authenticated_route() {
             let res = call_muxed(&run, authenticated, run.args(HOME, None)).await;
             assert_eq!(res["error"]["code"], "network.endpoint_not_ready");
         }
-        // 2. Margin failure (5 ledgers) -> network.mainnet_authorization_refused.
+        // 2. Margin failure (5 ledgers) -> network.protected_authorization_refused.
         {
             let run = Run::build(|raw| authenticated_policy(&raw)).await;
             let mut req = run.f.requirements();
@@ -3617,10 +3626,10 @@ async fn x402_readiness_deadline_margin_codes_survive_authenticated_route() {
             let res = call_muxed(&run, authenticated, args).await;
             assert_eq!(
                 res["error"]["code"],
-                "network.mainnet_authorization_refused"
+                "network.protected_authorization_refused"
             );
         }
-        // 3. Deadline failure (budget exhausted during unsigned sim) -> network.mainnet_authorization_refused.
+        // 3. Deadline failure (budget exhausted during unsigned sim) -> network.protected_authorization_refused.
         {
             let run = Run::build(|raw| authenticated_policy(&raw)).await;
             let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
@@ -3630,7 +3639,7 @@ async fn x402_readiness_deadline_margin_codes_survive_authenticated_route() {
             let res = call_muxed(&run, authenticated, run.args(HOME, None)).await;
             assert_eq!(
                 res["error"]["code"],
-                "network.mainnet_authorization_refused"
+                "network.protected_authorization_refused"
             );
         }
         // 4. Clock failure -> wallet.clock_error.
@@ -3830,7 +3839,7 @@ async fn x402_resolver_budget_expiry_invalidates_returned_authorization() {
             let res = call_muxed(&run, authenticated, run.args(HOME, None)).await;
             assert_eq!(res["ok"], false, "auth={authenticated} pre-resolver: {res}");
             assert_eq!(
-                res["error"]["code"], "network.mainnet_authorization_refused",
+                res["error"]["code"], "network.protected_authorization_refused",
                 "auth={authenticated} pre-resolver: {res}"
             );
             assert!(
@@ -3871,7 +3880,7 @@ async fn x402_resolver_budget_expiry_invalidates_returned_authorization() {
                 "auth={authenticated} post-resolver: {res}"
             );
             assert_eq!(
-                res["error"]["code"], "network.mainnet_authorization_refused",
+                res["error"]["code"], "network.protected_authorization_refused",
                 "auth={authenticated} post-resolver: {res}"
             );
             assert_eq!(
@@ -3974,7 +3983,7 @@ async fn x402_resolver_budget_expiry_invalidates_returned_authorization() {
         drop(_key_hook);
         assert_eq!(res["ok"], false, "cleanup failure case: {res}");
         assert_eq!(
-            res["error"]["code"], "network.mainnet_authorization_refused",
+            res["error"]["code"], "network.protected_authorization_refused",
             "cleanup failure case: {res}"
         );
         assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
@@ -4046,8 +4055,8 @@ async fn x402_resolver_budget_expiry_invalidates_returned_authorization() {
 /// before `before_transmit`, zero extra health/close/identity requests from
 /// `latest_ledger_within`, zero ledger reads after exposure, and exercises:
 /// - in-budget read error -> `network.endpoint_not_ready` (Readiness), unexposed;
-/// - equality/timeout -> `network.mainnet_authorization_refused` (Deadline), unexposed;
-/// - below-six headroom -> `network.mainnet_authorization_refused` (Margin), unexposed;
+/// - equality/timeout -> `network.protected_authorization_refused` (Deadline), unexposed;
+/// - below-six headroom -> `network.protected_authorization_refused` (Margin), unexposed;
 /// - exact 6-ledger post-sign control when wall-clock permits -> succeeds!
 #[tokio::test]
 #[serial_test::serial(keyring)]
@@ -4103,12 +4112,12 @@ async fn x402_post_sign_headroom_refusal_is_unexposed() {
         }
 
         // 2. Post-sign in-budget RPC error -> Readiness (`network.endpoint_not_ready`), unexposed.
-        // 3. Post-sign timeout -> Deadline (`network.mainnet_authorization_refused`), unexposed.
-        // 4. Post-sign <6 ledgers (current=107, sig_exp=112 -> 5 < 6) -> Margin (`network.mainnet_authorization_refused`), unexposed.
+        // 3. Post-sign timeout -> Deadline (`network.protected_authorization_refused`), unexposed.
+        // 4. Post-sign <6 ledgers (current=107, sig_exp=112 -> 5 < 6) -> Margin (`network.protected_authorization_refused`), unexposed.
         for (case, expected_code) in [
             ("rpc_error", "network.endpoint_not_ready"),
-            ("timeout", "network.mainnet_authorization_refused"),
-            ("margin_5", "network.mainnet_authorization_refused"),
+            ("timeout", "network.protected_authorization_refused"),
+            ("margin_5", "network.protected_authorization_refused"),
         ] {
             let run = Run::with_profile(
                 |raw| authenticated_policy(&raw),
@@ -4175,11 +4184,11 @@ fn result_has_no_payload(res: &serde_json::Value) -> bool {
 /// Rules 3, 4, 5, 7 x402 release-bound matrix:
 /// On both x402 tools:
 /// 1. Crossing `send_by_ms` before child consumption withholds payload/JWT with
-///    `network.mainnet_authorization_refused`, runs `PayloadReleaseRefused`
+///    `network.protected_authorization_refused`, runs `PayloadReleaseRefused`
 ///    cleanup, retains the exposed obligation, and makes zero ledger RPCs after
 ///    exposure.
 /// 2. Crossing `send_by_ms` at final handoff AFTER child consumption / terminal
-///    approval withholds payload/JWT with `network.mainnet_authorization_refused`,
+///    approval withholds payload/JWT with `network.protected_authorization_refused`,
 ///    leaves consumed/used records intact (no child invalidation), retains the
 ///    exposed obligation, and makes zero ledger RPCs after exposure.
 /// 3. A wall-clock failure at release preserves `wallet.clock_error`.
@@ -4222,7 +4231,7 @@ async fn x402_release_send_by_withholds_payload() {
             drop(_clock);
             assert_eq!(res["ok"], false, "auth={authenticated} pre-consume: {res}");
             assert_eq!(
-                res["error"]["code"], "network.mainnet_authorization_refused",
+                res["error"]["code"], "network.protected_authorization_refused",
                 "auth={authenticated} pre-consume: {res}"
             );
             assert!(
@@ -4337,7 +4346,7 @@ async fn x402_release_send_by_withholds_payload() {
                 "auth={authenticated} final handoff: {res}"
             );
             assert_eq!(
-                res["error"]["code"], "network.mainnet_authorization_refused",
+                res["error"]["code"], "network.protected_authorization_refused",
                 "auth={authenticated} final handoff: {res}"
             );
             assert!(result_has_no_payload(&res));
@@ -4543,7 +4552,7 @@ fn install_keyring_after_get_hook(
 /// wall clock crosses the unchanged persisted `send_by_ms` during the busy
 /// response/backoff while the monotonic submit timeout remains open, no second
 /// signed request is sent, the tool refuses with
-/// `network.mainnet_authorization_refused`, and all exposed obligations stay
+/// `network.protected_authorization_refused`, and all exposed obligations stay
 /// retained (used `soroban` record, `sent_outcome_unknown` operation attempt
 /// with persisted `send_by_ms`, authorized+withheld audit rows, and confirmed
 /// window holds). An in-budget busy retry proceeds to the second signed request
@@ -4587,7 +4596,7 @@ async fn x402_signed_simulation_busy_retry_cutoff_retains_exposed_obligations() 
 
             assert_eq!(res["ok"], false, "auth={authenticated} busy cutoff: {res}");
             assert_eq!(
-                res["error"]["code"], "network.mainnet_authorization_refused",
+                res["error"]["code"], "network.protected_authorization_refused",
                 "auth={authenticated} busy cutoff: {res}"
             );
             assert!(result_has_no_payload(&res));
@@ -4687,7 +4696,7 @@ async fn x402_signed_simulation_busy_retry_cutoff_retains_exposed_obligations() 
 /// A slow persistence callback (`before_sign_with_bound`) that exhausts either
 /// the wall-clock `send_by_ms` or the original monotonic preparation deadline
 /// refuses immediately before signing with
-/// `network.mainnet_authorization_refused`, zero signatures (`seed_reads == 0`),
+/// `network.protected_authorization_refused`, zero signatures (`seed_reads == 0`),
 /// zero signed re-simulations, unconsumed invalidation of the minted `soroban`
 /// record (`sign_refused`), zero live reservations, and the committed attempt
 /// transitioned to `not_sent`.
@@ -4763,7 +4772,7 @@ async fn x402_slow_persistence_callback_refuses_before_signing() {
             );
             assert_eq!(res["ok"], false, "auth={authenticated} {mode}: {res}");
             assert_eq!(
-                res["error"]["code"], "network.mainnet_authorization_refused",
+                res["error"]["code"], "network.protected_authorization_refused",
                 "auth={authenticated} {mode}: {res}"
             );
             assert!(result_has_no_payload(&res));

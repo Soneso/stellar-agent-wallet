@@ -297,7 +297,7 @@ async fn canonical_begin_rechecks_lineage_store_profile_and_pin() {
         );
         let code = match label {
             "digest" => "simulation.divergence",
-            "predecessor" => "network.mainnet_authorization_refused",
+            "predecessor" => "network.protected_authorization_refused",
             "handle" => "internal.unexpected_state",
             _ => "submission.record_unavailable",
         };
@@ -344,13 +344,13 @@ async fn canonical_begin_rechecks_lineage_store_profile_and_pin() {
                 // store read before the provenance check.
                 "store" => matches!(
                     &refusal,
-                    Err(WindowStoreError::MainnetStateUnverifiable {
+                    Err(WindowStoreError::ProtectedStateUnverifiable {
                         defect: StateDefect::MissingFileWithGeneration
                     })
                 ),
                 "profile" => matches!(
                     &refusal,
-                    Err(WindowStoreError::MainnetStateUnverifiable {
+                    Err(WindowStoreError::ProtectedStateUnverifiable {
                         defect: StateDefect::MissingKey
                     })
                 ),
@@ -382,7 +382,7 @@ async fn canonical_begin_rechecks_lineage_store_profile_and_pin() {
     );
     assert_eq!(
         result.as_ref().err().map(|error| error.code()),
-        Some("network.mainnet_authorization_refused")
+        Some("network.protected_authorization_refused")
     );
     let refusal = typed(&case.store, case.context.profile(), &handle, mint);
     assert!(

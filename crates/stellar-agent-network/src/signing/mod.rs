@@ -124,7 +124,7 @@ pub trait Signer: Send + Sync {
     /// A hardware signer in blind-signing mode signs the 32 bytes it receives;
     /// the payload type is what ties them to a transaction. The keyring,
     /// software, and hardware signers refuse an authorized payload bound to
-    /// another signer key with `network.mainnet_authorization_refused`.
+    /// another signer key with `network.protected_authorization_refused`.
     ///
     /// # Errors
     ///
@@ -134,7 +134,7 @@ pub trait Signer: Send + Sync {
     ///   or blind signing disabled.
     /// - [`WalletError::Network`][]: an authorized payload is bound to another
     ///   signer key or outside its validity interval
-    ///   (`network.mainnet_authorization_refused`).
+    ///   (`network.protected_authorization_refused`).
     /// - [`WalletError::Protocol`][]: XDR or decoding failure in the signing
     ///   payload construction path.
     /// - [`WalletError::Internal`][]: BIP-32 path encoding failure or other
@@ -187,7 +187,7 @@ pub trait Signer: Send + Sync {
     /// borrowed only during that consuming call and binds the authorization's
     /// agent signer key on either chain. The keyring, software, and hardware
     /// implementations refuse a binding to another key with
-    /// `network.mainnet_authorization_refused`.
+    /// `network.protected_authorization_refused`.
     ///
     /// The signing call sites:
     ///
@@ -209,7 +209,7 @@ pub trait Signer: Send + Sync {
     /// # Errors
     ///
     /// Same variants as [`Signer::sign_tx_payload`], including
-    /// `network.mainnet_authorization_refused` for an authorized binding to
+    /// `network.protected_authorization_refused` for an authorized binding to
     /// another signer key or outside its validity interval.
     async fn sign_soroban_address_auth_payload(
         &self,

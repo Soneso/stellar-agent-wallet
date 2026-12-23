@@ -10,7 +10,7 @@ For the cryptographic detail behind these states see [Security internals](securi
 
 **What it means.** The keyring holds a tip anchor for the log file: the number of entries in it, the SHA-256 hash of its last entry, and the byte offset just past that entry. The log at that path diverges from that tip. It is shorter than the anchor, or the entry ending at the anchored offset is not the anchored entry. A live writer also refuses growth beyond its own last append offset, including complete foreign rows or a torn prefix. Once the log holds its `audit_entry_tags_started` row, a keyed writer also refuses a log that grew past the anchor when an entry of that tail carries no valid entry tag; the reason is `unauthenticated_tail`.
 
-**Why it is checked at all.** The hash chain links each entry to its predecessor, and each file's `.root_hmac` sidecar signs that file's first entry. Both verify a prefix. Restoring yesterday's copy of the active log, or truncating the last few entries off it, leaves a log that passes the chain walk and the root signature and looks clean. The anchor is the only thing that knows how far the log had got. The anchor, the re-anchor counter, and the audit binding live in the keyring, outside the log file. Anyone who can restore the keyring's own storage together with the log can restore an older state. With a headless keyring backend these entries are kept in a file on the same host. Anyone who can write that file can restore older entries or delete one, which needs no key material. A deleted binding is recorded again from the profile file at the next keyed use. A deleted anchor is refused while anything shows it was written (section 1.1). Mainnet readiness refuses a headless backend, because a restored copy of its file can make a truncated log and its anchor agree.
+**Why it is checked at all.** The hash chain links each entry to its predecessor, and each file's `.root_hmac` sidecar signs that file's first entry. Both verify a prefix. Restoring yesterday's copy of the active log, or truncating the last few entries off it, leaves a log that passes the chain walk and the root signature and looks clean. The anchor is the only thing that knows how far the log had got. The anchor, the re-anchor counter, and the audit binding live in the keyring, outside the log file. Anyone who can restore the keyring's own storage together with the log can restore an older state. With a headless keyring backend these entries are kept in a file on the same host. Anyone who can write that file can restore older entries or delete one, which needs no key material. A deleted binding is recorded again from the profile file at the next keyed use. A deleted anchor is refused while anything shows it was written (section 1.1). Protected write readiness refuses a headless backend, because a restored copy of its file can make a truncated log and its anchor agree.
 
 **Where it surfaces.**
 
@@ -799,8 +799,8 @@ a `value_action_failed` row and receipt removal, each best-effort and logged.
 For an exposed intent, receipt claiming precedes the first anchor check.
 Refusal retains existing records and attempts reservation recording, the
 submitted mark and approval consumption. No send starts.
-On the authorized mainnet path, an anchor that still does not cover the
-pending row refuses with `network.mainnet_authorization_refused`, and the
+On the authorized path, an anchor that still does not cover the
+pending row refuses with `network.protected_authorization_refused`, and the
 closing row carries that code.
 A resend that the reservation's duplicate check refuses after its row leaves
 that row open for the original submission's settlement. The refusal prevents

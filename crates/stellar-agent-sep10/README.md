@@ -11,7 +11,7 @@ This crate implements the client side of SEP-10 Stellar Web Authentication. `Cha
 
 `prepare_ephemeral_auth` fetches and validates a challenge without signing it. It generates the ephemeral key and seals the challenge digest and validated network before authorization. In this flow, the challenge must name the ephemeral account before message authorization and again before signing. Callers must match the endpoint host to the web-auth domain because the receipt omits the endpoint.
 
-In both builds, `complete_ephemeral_auth_authorized` checks the prepared challenge against a Testnet or Mainnet message-use receipt before signing. It refuses an unreadable clock and verifies its own signature before submitting the challenge. `sep10.mainnet_authorization_refused` reports that the authorized completion refused before submitting a signed challenge.
+In both builds, `complete_ephemeral_auth_authorized` checks the prepared challenge against a Testnet or Mainnet message-use receipt before signing. It refuses an unreadable clock and verifies its own signature before submitting the challenge. `sep10.protected_authorization_refused` reports that the authorized completion refused before submitting a signed challenge.
 
 Creating a Mainnet receipt requires `mainnet-write`. The x402 identity library can also authorize a SEP-10 challenge with a checked testnet context in either build. It derives the web-auth domain with `web_auth_domain_for_endpoint`.
 

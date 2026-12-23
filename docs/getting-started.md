@@ -295,7 +295,7 @@ it before you start anything else from that shell, such as an MCP client.
 
 Runtime signing on protected profiles (mainnet and protected testnet) never reads
 an exported seed and refuses environment-seed flags with
-`validation.mainnet_secret_env_refused`. On a mainnet profile, `pay`, `claim`,
+`validation.protected_secret_env_refused`. On a protected profile, `pay`, `claim`,
 and `accounts create` sign with the enrolled seed in the keyring when no signer
 flag is given. Export a seed only for `profile enroll-signer` and the owner
 ceremonies, such as `profile sign-policy` and `profile bind-signer`, and unset it
@@ -376,8 +376,8 @@ for the trust model and protection-mode details before enabling it.
 
 Headless backends serve standard testnet profiles.
 Enabling protections with `profile enable-protections` or `profile enable-mainnet`,
-and mainnet write readiness, require the platform keyring and refuse other active
-backends with `network.mainnet_keyring_backend_unsupported`.
+and protected write readiness, require the platform keyring and refuse other active
+backends with `network.protected_keyring_backend_unsupported`.
 See the [readiness contract](maintainers/security-internals.md#mainnet) for
 backend detection and the audit rollback limit.
 
@@ -947,7 +947,7 @@ set pinned and verified by the release.
 | `mainnet-write` off | Refuses mainnet signing and transaction writes. Reports `STELLAR_AGENT_BUILD_MAINNET_WRITE=off`. | None. | Every mainnet signing and transaction-write surface. | Setup cannot change the compiled feature state. Wallet guards report `network.mainnet_write_forbidden`. Excluded protocols retain their documented codes. |
 | `mainnet-write` on, classic CLI | Authorizes each supported action before signing and submission. Reports `STELLAR_AGENT_BUILD_MAINNET_WRITE=on`. | Full-mode `pay`, `claim`, sponsored `accounts create`, and `trustline`. | Build-only, sign-only, submit-only, Friendbot creation, `accounts create --generate`, relayer paths, and the excluded surfaces below. | Requires an explicit nondefault mainnet profile, matching stored configuration, enrolled identities, enablement, an owner-signed v2 policy with approval credentials, valid pin and audit state, and required witness. Allow signs without a passkey ceremony; RequireApproval runs one. Sealed authorization remains required. |
 | `mainnet-write` on, classic MCP | Authorizes each supported commit before signing and submission. | `stellar_pay_commit`, `stellar_claim_commit`, `stellar_create_account_commit`, and `stellar_trustline_commit`. `stellar_toolset_invoke` admits only its exact `stellar_pay` and `stellar_pay_commit` actions. | Other generic signing tools, every other `stellar_toolset_invoke` action, and the excluded surfaces below. | Requires the same installation and policy checks. Allow signs without an approval; RequireApproval needs a verified approval bound to the action. Both prepare and commit policy names need matching rules. |
-| Classic failure classification | Reports the boundary that refused the action. | No admission follows from an error code. | A policy decision alone does not authorize signing. | Structural and context refusals use `network.mainnet_write_forbidden`. CLI engine construction preserves enablement errors and wraps other failures as `policy.engine_unavailable` or `trustline.policy_engine_unavailable`. Resolver setup gaps use `network.mainnet_authorization_refused`. Policy evaluation denials retain `policy.deny.*` or the balance floor's `account.*` code. Resolver balance-floor denials retain `account.*` under approval and policy authority. Other CLI resolver denials under approval retain `policy.deny.*`; under policy authority, they use `network.mainnet_authorization_refused` and log the refused precondition. |
+| Classic failure classification | Reports the boundary that refused the action. | No admission follows from an error code. | A policy decision alone does not authorize signing. | Structural and mainnet context refusals use `network.mainnet_write_forbidden`. A missing or changed engine, policy or enablement uses `network.protected_write_refused`. CLI engine construction preserves enablement errors and wraps other failures as `policy.engine_unavailable` or `trustline.policy_engine_unavailable`. Resolver setup gaps use `network.protected_authorization_refused`. Policy evaluation denials retain `policy.deny.*` or the balance floor's `account.*` code. Resolver balance-floor denials retain `account.*` under approval and policy authority. Other CLI resolver denials under approval retain `policy.deny.*`; under policy authority, they use `network.protected_authorization_refused` and log the refused precondition. |
 | `mainnet-write` on, x402 | Releases an authorized payment payload through the supported flow. | `stellar_x402_create_payment`; `stellar_x402_authenticated_payment`, including its bound SEP-10 identity operation. | Generic SEP-10 signing, generic message signing, and unrelated Soroban operations. | Requires installation binding, signed policy, policy or approval authority, required witness, authorized signing, and authorized payload release. Authenticated payments also bind the identity operation. |
 | `mainnet-write` on, excluded operation | Refuses the operation on mainnet. | None. | Smart-account deployment and writes; rules, signers, policies, execute, multicall, migration-submit, and timelock writes; DeFi; pool submission; MPP; public SEP-43 signing; generic SEP-45/53 signing; fee bumps; idempotent mainnet submission. | Ceremony, policy, and approval do not admit these operations. On mainnet, `mpp charge authorize` and the four MPP write tools refuse with `network.mainnet_write_forbidden`. The MPP library function `commit_with_audit` refuses with the same code. Other `mpp` commands, the status tool and the other MPP library functions return `mpp.network_forbidden`. |
 | Either build, read or local operation | Applies the operation's profile, policy, audit, and protocol requirements. | No transaction-write admission follows from a read or local operation. | Read-only classification does not override a protocol refusal. | Mainnet selection and key-scope checks apply. On a protected profile, Noop allows non-destructive tools and refuses destructive ones with `policy.engine_required`. |
@@ -965,7 +965,7 @@ If a required check fails, the server does not start. Both builds verify protect
 Mainnet without the feature allows reads only.
 
 After `profile enable-mainnet` or `profile sign-policy`, restart the MCP server.
-A changed startup binding refuses with `network.mainnet_write_forbidden` and
+A changed startup binding refuses with `network.protected_write_refused` and
 `enablement or policy changed, restart the server`. Missing startup authority
 instead names the missing prerequisite.
 
@@ -977,7 +977,7 @@ Then restart the MCP server. CLI entry checks can refuse missing engine,
 verified policy, or enablement before the resolver runs.
 
 Runtime signing on protected profiles refuses environment seeds with
-`validation.mainnet_secret_env_refused`. Without a signer flag, `pay`, `claim` and sponsored
+`validation.protected_secret_env_refused`. Without a signer flag, `pay`, `claim` and sponsored
 `accounts create` use the enrolled seed in the keyring on those profiles. A Ledger signer must satisfy the enrolled-identity
 requirement. `profile enroll-signer` accepts `--secret-env` only and cannot
 enroll a Ledger key. It derives the public address and stores the seed from one
@@ -1022,7 +1022,7 @@ tool.
    - x402 under RequireApproval: call 1 sends nothing else and ends here. Under Allow, call 1 is the signing call.
    - Plain x402 call 2 sends nothing else before the payment build. Its checks up to there: requirements, `chain_id`, the approval pair, enrollment and address, local policy evaluation, forced approval, the attestation, audit readiness, the signing handle.
    - Authenticated x402 call 2 runs the same checks through the attestation, plus the home domain, the audit pre-flight, and identity audit readiness. It leaves this state at primary entry readiness before the identity exchange.
-   - Codes: `network.mainnet_write_forbidden`, profile and validation codes, `policy.engine_unavailable` and `trustline.policy_engine_unavailable` (CLI), keyring codes, `network.rpc_unreachable`, `network.rpc_credential_refused`, `simulation.divergence` (classic MCP), JSON-RPC invalid params, `x402.*` requirement codes, `identity.home_domain_invalid`, `policy.approval_required`, `policy.approval_rejected`, `policy.approval_consumed`, `policy.deny.*`, `policy.engine_required`, `policy.unexpected_decision`, `auth.enrolled_*`, `audit.*`, approval-store codes.
+   - Codes: `network.mainnet_write_forbidden`, `network.protected_write_refused`, profile and validation codes, `policy.engine_unavailable` and `trustline.policy_engine_unavailable` (CLI), keyring codes, `network.rpc_unreachable`, `network.rpc_credential_refused`, `simulation.divergence` (classic MCP), JSON-RPC invalid params, `x402.*` requirement codes, `identity.home_domain_invalid`, `policy.approval_required`, `policy.approval_rejected`, `policy.approval_consumed`, `policy.deny.*`, `policy.engine_required`, `policy.unexpected_decision`, `auth.enrolled_*`, `audit.*`, approval-store codes.
 2. Unsigned requests sent: the endpoint identity probe, the endpoint readiness reads, account and chain reads, the oracle simulation or latest-ledger read, the unsigned payment simulation (x402).
    - URL: endpoint identity, protocol version.
    - Entry: the remaining input decoding (CLI, classic MCP).
@@ -1030,16 +1030,16 @@ tool.
    - Pair admission: classic mainnet mint atomically owns the final source and sequence before signing. An unresolved owner refuses with `submission.tx_already_submitted` and only its blocking `details.tx_hash`.
    - Authorization: the attestation or the browser confirmation, audit readiness, the nonce, signer enrollment, the resolver's sealed checks (CLI, classic MCP); the payment intent authorization (x402).
    - Authenticated x402: primary endpoint readiness runs before the bound SEP-10 authentication on the lazily built primary client. The SEP-10 signed challenge then reaches the web-auth server before payment simulation. Payment audit readiness, the signing handle, and payment construction reuse that same primary client.
-   - Codes: `network.endpoint_network_mismatch`, `network.endpoint_identity_unavailable`, `network.unsupported_protocol_version`, `network.endpoint_not_ready` (CLI, classic MCP prepares/commits, x402), `wallet.clock_error`, `network.rpc_credential_refused`, `network.rpc_unreachable` (authenticated x402), read codes, keyring codes, `simulation.divergence`, `network.mainnet_write_forbidden` (CLI), `profile.mainnet_enablement_invalid`, `policy.engine_unavailable`, `trustline.policy_engine_unavailable`, `policy.deny.*`, `account.*`, `policy.engine_required`, `policy.unexpected_decision`, fee-cap codes, `trustline.*`, `network.witness_unavailable`, `approval.presence_*`, `policy.approval_required`, `policy.approval_rejected`, `policy.approval_consumed`, `audit.*`, `nonce.*`, `auth.enrolled_*`, `identity.*`, `x402.rpc_simulate_failed`, `x402.unexpected_auth_entries`, `x402.invalid_asset_address` (authenticated x402), `x402.payment_build_failed` (authenticated), `submission.tx_already_submitted`, `network.mainnet_authorization_refused`.
+   - Codes: `network.endpoint_network_mismatch`, `network.endpoint_identity_unavailable`, `network.unsupported_protocol_version`, `network.endpoint_not_ready` (CLI, classic MCP prepares/commits, x402), `wallet.clock_error`, `network.rpc_credential_refused`, `network.rpc_unreachable` (authenticated x402), read codes, keyring codes, `simulation.divergence`, `network.mainnet_write_forbidden` (CLI), `network.protected_write_refused` (CLI, x402), `profile.protections_enablement_invalid`, `policy.engine_unavailable`, `trustline.policy_engine_unavailable`, `policy.deny.*`, `account.*`, `policy.engine_required`, `policy.unexpected_decision`, fee-cap codes, `trustline.*`, `network.witness_unavailable`, `approval.presence_*`, `policy.approval_required`, `policy.approval_rejected`, `policy.approval_consumed`, `audit.*`, `nonce.*`, `auth.enrolled_*`, `identity.*`, `x402.rpc_simulate_failed`, `x402.unexpected_auth_entries`, `x402.invalid_asset_address` (authenticated x402), `x402.payment_build_failed` (authenticated), `submission.tx_already_submitted`, `network.protected_authorization_refused`.
 3. The transaction or payment is signed locally and remains in the wallet.
    - Authorization: the signer and the signature check.
    - Submission (CLI, classic MCP): the shared checks before the send: authorization, envelope shape, endpoint identity recheck, signature network binding, transaction hash, pre-send record, consumption proof.
    - x402: the entry signature, the post-sign `getLatestLedger` headroom check, the audit row, intent consumption, and the exposure write before signed re-simulation.
-   - Codes: `network.mainnet_authorization_refused`, `network.endpoint_not_ready` (x402 post-sign headroom read), `wallet.clock_error`, keyring and signer codes, `audit.*`, `protocol.xdr_codec_failed`, endpoint and protocol codes, `submission.record_unavailable`, `submission.tx_already_submitted`, `policy.deny.*`, `x402.transaction_build_failed`, `x402.payment_build_failed` (authenticated).
+   - Codes: `network.protected_authorization_refused`, `network.endpoint_not_ready` (x402 post-sign headroom read), `wallet.clock_error`, keyring and signer codes, `audit.*`, `protocol.xdr_codec_failed`, endpoint and protocol codes, `submission.record_unavailable`, `submission.tx_already_submitted`, `policy.deny.*`, `x402.transaction_build_failed`, `x402.payment_build_failed` (authenticated).
 4. Signed material sent.
    - Submission (CLI, classic MCP): the send and the confirmation; reconcile an unknown outcome.
    - x402: the signed re-simulation sends the signed authorization to the configured RPC. The wallet checks the answer, obtains the release authorization and encodes the payload. It checks the wall-clock `send_by_ms` bound before consuming the release authorization and again after consuming any pending approval. It reads no ledger after exposure. The release write must succeed before the caller receives the payload.
-   - Codes: `submission.*`, `x402.rpc_simulate_failed`, `x402.transaction_build_failed`, `x402.unexpected_auth_entries`, `x402.payment_build_failed` (authenticated), encoding codes, approval-store codes, `network.mainnet_authorization_refused` (payload withheld).
+   - Codes: `submission.*`, `x402.rpc_simulate_failed`, `x402.transaction_build_failed`, `x402.unexpected_auth_entries`, `x402.payment_build_failed` (authenticated), encoding codes, approval-store codes, `network.protected_authorization_refused` (payload withheld).
 
 In builds without `mainnet-write`, the four classic MCP preparations, their
 commits, and both x402 payment tools refuse a mainnet profile at entry with

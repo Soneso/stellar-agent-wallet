@@ -1927,7 +1927,7 @@ fn revoked_consent_wins_over_stale_process_handle() {
 /// intent refuses with `intent_divergence`, which renders
 /// `simulation.divergence`, and writes nothing. An elapsed envelope
 /// deadline, another precondition, keeps
-/// `network.mainnet_authorization_refused`.
+/// `network.protected_authorization_refused`.
 #[tokio::test]
 #[serial_test::serial]
 async fn canonical_divergence_renders_at_the_resolver_exit() {
@@ -1972,7 +1972,7 @@ async fn canonical_divergence_renders_at_the_resolver_exit() {
         (
             &elapsed,
             P::DeadlineElapsed,
-            "network.mainnet_authorization_refused",
+            "network.protected_authorization_refused",
         ),
     ] {
         let before = fx.f.wire();

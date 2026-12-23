@@ -1140,7 +1140,7 @@ async fn an_elapsed_envelope_record_refuses_before_signing() {
     drop(clock);
     assert_eq!(code, 1, "{result}");
     assert_eq!(
-        result["error"]["code"], "network.mainnet_authorization_refused",
+        result["error"]["code"], "network.protected_authorization_refused",
         "{result}"
     );
     assert_eq!(
