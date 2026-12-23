@@ -1004,8 +1004,15 @@ async fn checked_case(
     use stellar_agent_core::profile::receipt::PaymentDestinations;
     assert_eq!(saved[0].destinations, PaymentDestinations::None);
     assert_eq!(pending[0].destinations, PaymentDestinations::None);
-    *answers.lock().unwrap() =
-        [2001, 2002].map(|latest| Some(crate::test_rpc::success(&hash, xdr, max - 5, latest)));
+    *answers.lock().unwrap() = [2001, 2002].map(|latest| {
+        Some(crate::test_rpc::included(
+            stellar_agent_network::policy_state::RecoveryInclusion::Success,
+            &hash,
+            xdr,
+            max - 5,
+            latest,
+        ))
+    });
     clock.hand.set((max + 6) * 1000);
     let (status_code, status) = Box::pin(crate::commands::tx::status::tests::cli_status_of(
         name, &hash,

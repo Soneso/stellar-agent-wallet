@@ -636,7 +636,8 @@ async fn checked_pair_admission_is_atomic_before_signing() {
 /// restarted server B2 refuses pre-sign; agreeing inclusion via
 /// `stellar_transaction_status` at due time projects A and admits B3; and in a
 /// separate fixture paired post-expiry sequence-only evidence unlocks the pair
-/// while keeping outcome `UNKNOWN` and spending holds unchanged.
+/// while keeping outcome `UNKNOWN` and spending holds unchanged. A second
+/// payment then fills the day's cap, and the prepare call of a third refuses.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(clock)]
@@ -766,7 +767,14 @@ async fn mcp_primary_success_sequence_counterexample() {
     // Part 2 (Step 6b): separate fixture where paired post-expiry sequence-only
     // evidence frees the pair while outcome stays UNKNOWN and holds remain!
     {
-        let run = ClassicRun::enforced_allowed_with(Tool::Pay, with_status_rule).await;
+        let run = ClassicRun::enforced_allowed_with(Tool::Pay, |raw| {
+            // The day's cap covers exactly two payments of 10 stroops; the rate
+            // limit of 10 calls does not bind.
+            let capped = raw.replace("max_stroops = \"200\"", "max_stroops = \"20\"");
+            assert_ne!(capped, raw, "the payment rules carry the day's cap");
+            with_status_rule(capped)
+        })
+        .await;
         run.oracle_control
             .transaction_unknown
             .store(true, Ordering::SeqCst);
@@ -840,6 +848,26 @@ async fn mcp_primary_success_sequence_counterexample() {
         assert_eq!(b_prep["ok"], true, "{b_prep}");
         let b_ok = wire(&Tool::Pay.commit(&run.f.server, b_args).await.unwrap());
         assert_eq!(b_ok["ok"], true, "{b_ok}");
+        assert_eq!(run.seed_reads(), 2);
+        assert_eq!(run.control.sent().len(), 2);
+
+        // The release proves only that A's sequence is free. A can still have
+        // applied, so its amount must keep counting beside B's.
+        assert_eq!(view(&run).state, OperationState::SentOutcomeUnknown);
+        let holds = run
+            .f
+            .server
+            .window_store
+            .pending_reservations(run.f.server.security_profile())
+            .unwrap();
+        assert_eq!(holds.len(), 2, "{holds:?}");
+        let c_args = Tool::Pay.prepare_args(&run.f);
+        let c_prep = wire(&Tool::Pay.prepare(&run.f.server, &c_args).await);
+        assert_eq!(c_prep["ok"], false, "{c_prep}");
+        assert_eq!(
+            c_prep["error"]["code"], "policy.deny.per_period_cap_exceeded",
+            "{c_prep}"
+        );
         assert_eq!(run.seed_reads(), 2);
         assert_eq!(run.control.sent().len(), 2);
     }

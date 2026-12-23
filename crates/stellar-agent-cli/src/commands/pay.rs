@@ -6812,7 +6812,7 @@ pub(crate) mod tests {
         /// The protocol reserve of an account without subentries.
         const RESERVE: i64 = 10_000_000;
         /// The amount of [`protected_args`]: 1 XLM.
-        const AMOUNT: i64 = 10_000_000;
+        pub(crate) const AMOUNT: i64 = 10_000_000;
 
         /// A 1 XLM payment from the agent to the allowlisted destination on
         /// the fixture's profile, with no signer flag: a mainnet profile
@@ -7280,9 +7280,8 @@ pub(crate) mod tests {
                 let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
                 let make_seq_rpc = |role: usize| {
                     let mode = Arc::clone(&mode);
-                    let agent_id = agent.clone();
                     ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER]).with_script(
-                        move |method, _, body| {
+                        move |method, _, _| {
                             let m = mode.load(std::sync::atomic::Ordering::SeqCst);
                             if method == "getTransaction" {
                                 if m == 0 && role == 1 {
@@ -7303,43 +7302,6 @@ pub(crate) mod tests {
                                     }));
                                 }
                             }
-                            if method == "getLedgers" && m == 1 {
-                                let start = body["params"]["startLedger"].as_u64().unwrap_or(2000);
-                                let now_s = wallet_secs();
-                                return Some(json!({
-                                    "latestLedger": 2000,
-                                    "oldestLedger": 1,
-                                    "latestLedgerCloseTime": now_s.to_string(),
-                                    "oldestLedgerCloseTime": 1,
-                                    "cursor": start.to_string(),
-                                    "ledgers": [{
-                                        "hash": "00".repeat(32),
-                                        "sequence": start,
-                                        "ledgerCloseTime": now_s.to_string(),
-                                        "headerXdr": "",
-                                        "metadataXdr": ""
-                                    }]
-                                }));
-                            }
-                            if method == "getLedgerEntries" && m == 1 {
-                                // Account sequence already at 101 so account-sequence
-                                // NotIncluded is NOT proved; sequence-only release commits
-                                // while outcome stays UNKNOWN and holds remain!
-                                let key = account_ledger_key_xdr(&agent_id);
-                                return Some(json!({
-                                    "entries": [{
-                                        "key": key,
-                                        "xdr": account_entry_xdr_with_seq(
-                                            &agent_id,
-                                            BALANCE,
-                                            0,
-                                            ACCOUNT_SEQUENCE + 1,
-                                        ),
-                                        "lastModifiedLedgerSeq": 2000
-                                    }],
-                                    "latestLedger": 2000
-                                }));
-                            }
                             None
                         },
                     )
@@ -7348,8 +7310,9 @@ pub(crate) mod tests {
                 let oracle = make_seq_rpc(1);
                 let fixture = Spec::new("pay-counterexample-seq")
                     .primary(primary.clone())
-                    .oracle(oracle)
-                    .rules(vec![pay_rule("allow", ""), status_rule])
+                    .oracle(oracle.clone())
+                    // The day's cap covers exactly two payments; the rate limit does not bind.
+                    .rules(vec![pay_rule_capped("allow", 2 * AMOUNT, 100), status_rule])
                     .build()
                     .await;
                 let base_ms = now();
@@ -7364,12 +7327,19 @@ pub(crate) mod tests {
                     ["exposure"]["identity"]["classic"]["max_time"]
                     .as_u64()
                     .unwrap();
-                primary.advance_sequence(&agent, -1);
 
                 // Trigger real paired post-expiry sequence-only release via tx status.
                 let recovery_ms = (a_max_time + 20) * 1_000;
                 clock.hand.set(recovery_ms);
                 mode.store(1, std::sync::atomic::Ordering::SeqCst);
+                // Both endpoints report the account sequence at 101, so account-sequence
+                // NotIncluded is NOT proved; sequence-only release commits
+                // while outcome stays UNKNOWN and holds remain!
+                oracle.advance_sequence(&agent, 1);
+                for endpoint in [&primary, &oracle] {
+                    *endpoint.history.lock().unwrap() = Some([1, 2000]);
+                    endpoint.report_entries_ledger(2000);
+                }
                 crate::common::render::take_rendered_for_test();
                 let status_rc =
                     crate::commands::tx::status::run(&crate::commands::tx::status::StatusArgs {
@@ -7402,11 +7372,25 @@ pub(crate) mod tests {
                 // Restore normal endpoint mode at sequence S=100; fresh independent B at S+1=101 signs & sends!
                 clock.hand.set(recovery_ms + 5_000);
                 mode.store(2, std::sync::atomic::Ordering::SeqCst);
+                for endpoint in [&primary, &oracle] {
+                    endpoint.advance_sequence(&agent, -1);
+                    *endpoint.history.lock().unwrap() = None;
+                    endpoint.report_entries_ledger(1001);
+                }
                 let mut b_args = memo_args(&fixture);
                 b_args.memo_text = Some("invoice-seq-released".into());
                 let b_ok = run(&fixture, &b_args).await;
                 assert_eq!(b_ok.code, 0, "{}", b_ok.envelope);
                 assert_eq!(fixture.sent_envelopes().await.len(), 2);
+
+                // The release proves only that A's sequence is free. A can still have
+                // applied, so its amount must keep counting beside B's.
+                assert_eq!(
+                    fixture.window_body()["operations"]["records"][0]["state"],
+                    "sent_outcome_unknown"
+                );
+                assert_eq!(fixture.pending_reservations(), 2);
+                assert_next_payment_exceeds_the_day_cap(&fixture).await;
             }
         }
 
@@ -10228,6 +10212,21 @@ pub(crate) mod tests {
             assert!(bound[0].contains("window_entry_count: 2"), "{}", bound[0]);
         }
 
+        /// Runs one more payment under a fresh business id and asserts that the
+        /// day's cap refuses it and that it sends nothing.
+        async fn assert_next_payment_exceeds_the_day_cap(fixture: &ProtectedWriteFixture) {
+            let sent = fixture.sent_envelopes().await.len();
+            let refused = run(fixture, &memo_args(fixture)).await;
+            assert_eq!(refused.code, 1, "{}", refused.envelope);
+            assert_eq!(
+                refused.code(),
+                "policy.deny.per_period_cap_exceeded",
+                "{}",
+                refused.envelope
+            );
+            assert_eq!(fixture.sent_envelopes().await.len(), sent);
+        }
+
         /// Sizing: the amount cap counts each reported payment once, so the
         /// third payment under a two-payment cap is denied. Each reported
         /// success keeps its reservation as possible spending.
@@ -10257,14 +10256,7 @@ pub(crate) mod tests {
                     2,
                     "both payments stay reserved"
                 );
-                let third = run(&fixture, &memo_args(&fixture)).await;
-
-                assert_eq!(
-                    third.code(),
-                    "policy.deny.per_period_cap_exceeded",
-                    "{}",
-                    third.envelope
-                );
+                assert_next_payment_exceeds_the_day_cap(&fixture).await;
             }
         }
 
