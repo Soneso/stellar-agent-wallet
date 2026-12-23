@@ -28,7 +28,7 @@ or password in the URL. See [Secret discipline](#secret-discipline).
 ## Protected testnet provisioning
 
 Use a dedicated nondefault profile, selected explicitly. These ceremonies work
-in both builds; public runtime signing and submission remain latched.
+in both builds.
 `enable-mainnet` is the visible alias of `enable-protections`.
 
 ```bash
@@ -141,7 +141,7 @@ Classic spending summaries mark draft caps as `planned`, retaining an authored
 integer or planning 10000 when absent. Only a verified integer cap is `signed`;
 unavailable authority or a non-integer verified value reports `unavailable`
 with no cap.
-Enrollment and installation enablement work in both builds; runtime writes remain latched. Mainnet requires an explicit `https://`
+Enrollment and installation enablement work in both builds. Mainnet requires an explicit `https://`
 `--rpc-url` and refuses `--protections standard`.
 On a protected V1 profile, `init` also writes the unsigned v2 policy
 body of a spending preset (`--preset`, default `api-day`) to
@@ -302,7 +302,7 @@ secret.
 |-------|------|----------|---------|-------------|
 | `version` | integer | yes | none | Schema version. Must be `3` for a protected testnet profile (`protections = "mainnet-equivalent"`) and `2` for every other valid profile. |
 | `chain_id` | string (CAIP-2) | yes | none | `stellar:testnet` or `stellar:mainnet`. Drives passphrase resolution and the mainnet-write gate. |
-| `protections` | string | no | `"standard"` on testnet; `"mainnet-equivalent"` on mainnet | Protection level: `"standard"` or `"mainnet-equivalent"`. Mainnet refuses `"standard"`. Testnet with `"mainnet-equivalent"` requires `version = 3`, refuses standard-testnet overlays, loads only with `--profile`, and refuses runtime signing and submission actions with `profile.protected_writes_unavailable`. Not overlayable. |
+| `protections` | string | no | `"standard"` on testnet; `"mainnet-equivalent"` on mainnet | Protection level: `"standard"` or `"mainnet-equivalent"`. Mainnet refuses `"standard"`. Testnet with `"mainnet-equivalent"` requires `version = 3`, refuses standard-testnet overlays, loads only with `--profile`, and requires mainnet checks for supported writes. Not overlayable. |
 | `rpc_url` | string (URL) | on mainnet | testnet endpoint | Profile endpoint used by transaction commands. Omitted testnet values use `https://soroban-testnet.stellar.org`. Mainnet has no default endpoint, so a mainnet profile must set this field. Follows the endpoint rule in [Loader source order](#loader-source-order): `http` or `https`, and on protected profiles `https` with no username or password. Mainnet and protected testnet profiles refuse endpoint flags and overlays. `[providers.primary]` names its operator and host and can name a keyring credential for this endpoint. |
 | `network_passphrase` | string | resolved | from `chain_id` | The Stellar network passphrase. Resolved from `chain_id`; not overridable from the TOML or overlays. Surfaced for callers. |
 
@@ -655,7 +655,7 @@ transaction.
 
 ### `[wallet]` block
 
-These controls apply to every CLI seed read from a `--*-secret-env` variable, including standard-testnet `pay`, `claim`, and `accounts create`. Protected profiles refuse runtime environment seeds, and mainnet `pay`, `claim`, and `accounts create` sign with the enrolled seed in the keyring when no signer flag is given. Keyring signers, the Ledger, and the MCP server never enter the unlock window. The zero-config testnet profile uses the `"warn"` posture and a 30-second TTL.
+These controls apply to every CLI seed read from a `--*-secret-env` variable, including standard-testnet `pay`, `claim`, and `accounts create`. Protected profiles refuse runtime environment seeds. On these profiles, `pay`, `claim`, and `accounts create` sign with the enrolled seed in the keyring when no signer flag is given. Keyring signers, the Ledger, and the MCP server never enter the unlock window. The zero-config testnet profile uses the `"warn"` posture and a 30-second TTL.
 
 Controls the unlock window: the period in which the unlocked wallet hands out
 its 32-byte signing seed. The seed stays in its zeroize-on-drop home, locked when
@@ -851,14 +851,12 @@ read, parsed, or validated refuses the same actions with
 repair the file or remove the marker path by hand.
 
 Every CLI command that signs or submits, except the staged pay and claim modes, checks the loaded protections after disk halt.
-Removing or downgrading the profile file cannot weaken that loaded latch.
+Removing or downgrading the profile file cannot weaken the loaded protections.
 Standard testnet pay and claim build-only skip the halt check.
 A protected profile refuses every staged pay and claim mode before the endpoint and halt checks.
 `profile halt` writes the marker through a temporary file and a rename,
 `profile resume` removes it, and neither holds it open, so a reader on any
-platform sees the old marker, the new one, or none. On a protected testnet
-profile (`protections = "mainnet-equivalent"`), the same actions, except the
-staged pay and claim modes, refuse after the halt check with `profile.protected_writes_unavailable`. `profile show`
+platform sees the old marker, the new one, or none. `profile show`
 reports `halted`, `halted_at`, `halt_reason`, and the effective `protections`
 level.
 
@@ -1223,7 +1221,7 @@ The signed origin and certificate pin admit mainnet and protected Stellar Testne
 Preparation validates stored scope, profile identity, enabled RP configuration and current policy before TLS provisioning.
 Prepared remote serving repeats admission and checks the actual TLS bytes before binding; standalone one-shot presence retains its admitted configuration through preparation and startup.
 Validated backend overrides do not change the signed public origin. Signed counters use the canonical profile store.
-Running listeners refuse scope, RP, origin or pin drift. Protected-testnet remote CLI provisioning and serving use signed admission in both builds; runtime writes remain latched.
+Running listeners refuse scope, RP, origin or pin drift. Protected-testnet remote CLI provisioning and serving use signed admission in both builds.
 The origin's host is the relying-party ID; the profile's `rp_id` must match it.
 Configure `enabled = true`, `cert_path` and `key_path` in `[remote_approval]`.
 Use absolute paths for both TLS files.

@@ -237,7 +237,7 @@ enum Commands {
     /// predicate, trustline, fee cap and spendable XLM. Only standard testnet
     /// accepts `--build-only`, `--sign-only <xdr>` and `--submit-only <xdr>`.
     /// Mainnet stages and builds without `mainnet-write` on mainnet refuse
-    /// with `network.mainnet_write_forbidden`. Protected testnet refuses with
+    /// with `network.mainnet_write_forbidden`. Protected testnet refuses these stages with
     /// `profile.protected_writes_unavailable`.
     Claim(Box<commands::claim::ClaimArgs>),
 

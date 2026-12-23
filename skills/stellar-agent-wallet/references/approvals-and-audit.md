@@ -148,8 +148,7 @@ with `approve.yes_refused_on_mainnet`. Standard testnet approvals keep the CLI y
 prompt, the local inbox, and the remote listener. CLI approval errors use
 `approval.*` codes. Protected testnet refuses `--yes` with
 `approval.presence_required`: consent requires a verified assertion from a
-passkey in the owner-signed policy. Public protected-testnet execution remains
-unavailable.
+passkey in the owner-signed policy.
 
 On testnet a live consumed approval or an approval held by a submission receipt
 uses `policy.approval_consumed`. Protected consumption markers also use
@@ -323,7 +322,7 @@ The classic envelopes the wallet builds on standard testnet carry no time bound.
 carry a deadline of at most 120 seconds, which bounds their horizon.
 Requirements-aware classic preparation gives protected testnet a zero minimum time and a deadline 120 seconds after the common clock's whole Unix seconds.
 The actual network passphrase, stored envelopes, and explicitly presented deadlines remain unchanged.
-Protected testnet writes currently refuse with `profile.protected_writes_unavailable`. Staged pay and claim modes, build-only included, refuse at their entry.
+Staged pay and claim modes, build-only included, refuse at their entry.
 The checked library can resolve and mint classic canonical transactions on
 protected Testnet in both builds. Its canonical rebuild binds the checked chain,
 fresh source sequence and current signed fee cap, and obtains one witness over
@@ -363,7 +362,7 @@ and evaluates both versions. Every nested value is signed.
   Under effective protected requirements, mainnet or mainnet-equivalent testnet,
   excess requests per-payment approval with the same reason and lifetime as approval mode.
   Approved spending counts in full. Standard testnet refuses excess with
-  `policy.deny.unlisted_budget_exceeded`. Protected-testnet runtime writes remain unavailable.
+  `policy.deny.unlisted_budget_exceeded`.
   A debit in another asset keeps the counterparty denial.
 - Approval and budget need `decision = "allow"`, and budget bounds must be
   strictly below the rule's matching hard caps. A rule carries one table.
@@ -795,8 +794,8 @@ Toolset-routed payments use two distinct controls, and only one is suppressible.
 - The per-action payment approval (`PaymentSimulated`) fires on a
   toolset-routed payment when the stricter of the routed and outer policy
   decisions requires approval. Its attestation binds the actual executed
-  envelope, or on mainnet the stored intent of a payment that `stellar_pay`
-  prepared.
+  envelope, or on a protected profile the stored intent of a direct or toolset
+  payment.
 
 A matching grant requires a version 3 HMAC that verifies under the profile's
 attestation key and profile/chain binding. It must be unexpired, with a lifetime

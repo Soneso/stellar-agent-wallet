@@ -32,21 +32,18 @@
 //! As in `stellar-agent tx status`, `recovery` reports managed mainnet and
 //! protected testnet attempts and includes `subject` for retained transactions
 //! without an operation on either network. `retry_recovery`, default false,
-//! starts one new bounded evidence run for a stopped mainnet attempt and
+//! starts one new bounded evidence run for a stopped protected attempt and
 //! resets its run count to one. It never resubmits and authorizes no successor.
 //!
-//! On mainnet the lookup reconciles, recovers and releases only when the
-//! startup mainnet write context has a verified policy, enablement record,
+//! On protected profiles the lookup reconciles, recovers and releases only when the
+//! startup write context has a verified policy, enablement record,
 //! and explicit profiles directory. The operation requires build support and
 //! successful halt and freshness checks. It uses the startup snapshot clients
 //! whose hosts the record binds. A failed freshness check answers
 //! `network.mainnet_write_forbidden`, as the value tools do.
 //! Without those startup prerequisites the lookup runs none of those steps and answers
-//! from the stored state, with UNKNOWN for every wallet-owned mainnet
-//! subject without a checked decision. A testnet target whose retained
-//! operation opened with protected provenance runs none of them either: its
-//! protected settlement through this server is deferred, and it answers
-//! from its cached results with no primary lookup. An ordinary testnet
+//! from the stored state, with UNKNOWN for every wallet-owned protected
+//! subject without a checked decision. An ordinary testnet
 //! target reconciles its receipt, or its reservation when the receipt is
 //! missing, through a lookup on the primary endpoint.
 //!
@@ -99,8 +96,8 @@ pub struct StellarTransactionStatusArgs {
     #[serde(default)]
     pub business_id: Option<String>,
 
-    /// Starts one new bounded recovery run for this hash's stopped mainnet
-    /// attempt, also before its retry time or after its runs are exhausted.
+    /// Starts one new bounded recovery run for a stopped protected attempt,
+    /// also before its retry time or after its runs are exhausted.
     /// The run collects evidence only and never sends a transaction.
     /// Defaults to false.
     #[serde(default)]
@@ -144,7 +141,7 @@ impl WalletServer {
                        For managed mainnet and protected testnet attempts, recovery carries \
                        each attempt's typed result (Included, NeverApplicable or NeedsEvidence), \
                        retry class, earliest_retry_ms and next_action. retry_recovery (default \
-                       false) starts one new bounded evidence run for a stopped mainnet \
+                       false) starts one new bounded evidence run for a stopped protected \
                        attempt, also before its retry time or after RetriesExhausted; it \
                        never resubmits and authorizes no successor. \
                        Select by tx_hash, business_id, or both naming one operation; neither \
@@ -152,10 +149,8 @@ impl WalletServer {
                        gives operation.unknown, operation carries the stored state, attempts, \
                        last transition, hold and result (null for an unrecorded hash), and \
                        recovery.subject identifies retained transactions without an operation. \
-                       A business_id without an exposed hash reads no network. A testnet \
-                       operation that opened with mainnet-equivalent protections answers from \
-                       its cached results with no primary lookup; its settlement here is \
-                       deferred. \
+                       A business_id without an exposed hash reads no network. Protected \
+                       settlement requires fresh enablement and policy evidence. \
                        This is the only way to resolve a timed-out submission: never \
                        re-simulate or resubmit, because \
                        the transaction may still apply and its sequence may already be spent. \
@@ -207,11 +202,7 @@ impl WalletServer {
                 },
             );
         };
-        // Settlement of a mainnet target requires the startup write context,
-        // verified policy, enablement and profiles directory, plus build,
-        // halt and freshness checks, and uses the startup snapshot clients. A
-        // testnet target with protected opening provenance is looked up
-        // without settlement.
+        // Protected settlement requires fresh startup evidence, including after a profile change.
         let settle = match submission_flow::status_requirements(&self.profile, window, &target) {
             Ok(requirements) => match self.settlement_allowed_for(requirements) {
                 Ok(settle) => settle,

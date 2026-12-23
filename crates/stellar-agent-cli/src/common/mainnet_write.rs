@@ -2,8 +2,7 @@
 //! to the submit.
 //!
 //! [`authorize_and_submit`] takes mainnet and protected testnet through
-//! [`CheckedWriteContext`]. The write latch keeps every verb from reaching it
-//! on protected testnet.
+//! [`CheckedWriteContext`].
 //!
 //! The envelope arrives unsigned, with its fee checked, its policy evaluated
 //! and its witness obtained. [`authorize_and_submit`] then runs the same order
@@ -1730,9 +1729,7 @@ mod tests {
         assert!(ReceiptStore::open(name).unwrap().all().unwrap().is_empty());
     }
 
-    /// The admission a protected testnet write takes once its verb leaves the
-    /// latch: each missing part refuses, and none falls back.
-    fn protected_testnet_admission_behind_the_latch() {
+    fn protected_testnet_admission() {
         use crate::commands::policy_engine::{
             load_mainnet_policy_engine, reload_mainnet_policy_engine,
         };
@@ -2065,32 +2062,30 @@ mod tests {
         }
     }
 
-    /// Rule 6/8 CLI matrix (both builds): all four CLI value verbs refuse a
-    /// `ProtectionSetting::MainnetEquivalent` testnet profile with
-    /// `profile.protected_writes_unavailable` before any RPC, signing, or state effect.
+    /// Protected writes check the stored oracle before RPC or signer access.
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
-    async fn protected_testnet_public_write_latch_matrix() {
+    async fn protected_testnet_requires_write_evidence() {
         use clap::Parser as _;
         use stellar_agent_core::profile::{ProtectionSetting, loader};
-        protected_testnet_admission_behind_the_latch();
+        protected_testnet_admission();
         let _home = crate::test_rpc::zero_config();
-        let signer = crate::test_rpc::EnvSigner::new([0x41; 32], "CLI_PROT_LATCH_SIGNER");
+        let source = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x41; 32]);
         let dest = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x42; 32]);
         let issuer = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x43; 32]);
         let balance_bytes = [0xcd; 32];
         let balance_id = hex::encode(balance_bytes);
-        let (cb_key, cb_entry) = claimable_balance_entry(&signer.g, balance_bytes);
-        let rpc = crate::test_rpc::ClassicRpc::testnet(&[&signer.g, &dest, &issuer])
+        let (cb_key, cb_entry) = claimable_balance_entry(&source, balance_bytes);
+        let rpc = crate::test_rpc::ClassicRpc::testnet(&[&source, &dest, &issuer])
             .with_entry(cb_key, cb_entry);
         let server = rpc.serve().await;
         let _routes = set_test_routes(&[("protected.example.invalid", &server.uri())]);
-        let name = "cli-prot-testnet-latch";
+        let name = "cli-prot-testnet";
         let profile = Profile::builder_testnet_named(
             name,
             &format!("svc-{name}"),
-            &signer.g,
+            &source,
             "nonce-svc",
             name,
         )
@@ -2107,26 +2102,18 @@ mod tests {
 
         let before_signers = crate::common::signer_ceremony::signer_resolutions_on_this_thread();
         for verb in PublicVerb::ALL {
-            let (code, envelope) = run_public_cli_verb(
-                verb,
-                name,
-                &signer.g,
-                &dest,
-                &issuer,
-                &balance_id,
-                Some(signer.var),
-                None,
-            )
-            .await;
+            let (code, envelope) =
+                run_public_cli_verb(verb, name, &source, &dest, &issuer, &balance_id, None, None)
+                    .await;
             assert_eq!(code, 1, "{verb:?}: {envelope}");
             assert_eq!(
-                envelope["error"]["code"], "profile.protected_writes_unavailable",
+                envelope["error"]["code"], "profile.mainnet_oracle_required",
                 "{verb:?}: {envelope}"
             );
         }
         assert!(
             crate::test_rpc::methods(&server).await.is_empty(),
-            "protected-testnet latch must send zero RPC requests"
+            "no RPC before admission"
         );
         assert_eq!(
             crate::common::signer_ceremony::signer_resolutions_on_this_thread(),
@@ -2139,10 +2126,10 @@ mod tests {
             "--profile",
             name,
             "--source",
-            &signer.g,
+            &source,
             "--build-only",
             "--business-id",
-            "latch-build-only",
+            "protected-build-only",
             "--output",
             "json",
             &balance_id,

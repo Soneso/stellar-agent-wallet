@@ -1858,11 +1858,10 @@ mod tests {
         assert_eq!(f.seed_reads.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
-    /// A protected testnet server for profile `name` whose policy allows a payment of 17 stroops
-    /// under each of `tools`, with its fixture, endpoint and unsigned envelope.
     async fn protected_testnet_server(
         name: &str,
         tools: &[&str],
+        balance_floor: bool,
     ) -> (
         crate::server::WalletServer,
         stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture,
@@ -1890,21 +1889,41 @@ mod tests {
             // that names its recipient.
             profile.cross_check_threshold_stroops = 1_000;
         });
-        let body = fixture
-            .policy_body(
-                2,
-                &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
-            )
-            .replace(ALLOWED_DESTINATION, recipient.destination())
-            .replace("\"require_approval\"", "\"allow\"")
-            .replace("ttl_secs = 3600", "");
-        let start = body.find("[[rules]]").unwrap();
-        let end = start + body[start..].find("\n\n[[rules]]").unwrap() + 2;
+        let body = fixture.policy_body(
+            2,
+            &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
+        );
+        let mut rules = body.split("[[rules]]");
+        let header = rules.next().unwrap();
+        let template = match tools[0] {
+            "stellar_claim" | "stellar_trustline" => tools[0],
+            _ => "stellar_pay",
+        };
+        let rule = rules.find(|rule| rule.contains(template)).unwrap();
+        let rule = match tools[0] {
+            "stellar_pay" | "stellar_pay_commit" => rule
+                .replace(ALLOWED_DESTINATION, recipient.destination())
+                .replace("\"require_approval\"", "\"allow\"")
+                .replace("ttl_secs = 3600", ""),
+            "stellar_create_account" => rule
+                .replace("\"100\"", "\"10000000\"")
+                .replace("\"200\"", "\"20000000\""),
+            _ => rule.to_owned(),
+        };
         let rules: String = tools
             .iter()
-            .map(|tool| body[start..end].replace("\"stellar_pay\"", &format!("\"{tool}\"")))
+            .map(|tool| {
+                let mut rule = rule.replace(template, tool);
+                if balance_floor && *tool == "stellar_pay" {
+                    rule = rule.replace(
+                        "criteria = [",
+                        r#"criteria = [{ kind = "balance_floor", min_stroops = "1" },"#,
+                    );
+                }
+                format!("[[rules]]{rule}\n")
+            })
             .collect();
-        fixture.write_signed(&format!("{}{rules}{}", &body[..start], &body[end..]));
+        fixture.write_signed(&format!("{header}{rules}"));
         fixture.enroll_agent(SEED);
         for key in [
             &fixture.profile().audit_log_hash_chain_key_id,
@@ -1914,7 +1933,23 @@ mod tests {
                 .unwrap();
         }
         let rpc = wiremock::MockServer::start().await;
-        FloorRpc::healthy(envelope.source(), vec![])
+        use stellar_agent_core::approval::mainnet_fixtures::TRUSTLINE_ISSUER;
+        use stellar_agent_test_support::xdr_fixtures::{
+            account_entry_xdr_with_seq, account_ledger_key_xdr,
+        };
+        let entries = match tools[0] {
+            "stellar_claim" => vec![crate::tools::claim::tests::claimable_balance_ledger(
+                [7; 32],
+                envelope.source(),
+                stellar_xdr::ClaimPredicate::Unconditional,
+            )],
+            "stellar_trustline" => vec![(
+                account_ledger_key_xdr(TRUSTLINE_ISSUER),
+                account_entry_xdr_with_seq(TRUSTLINE_ISSUER, 100_000_000, 0, ACCOUNT_SEQUENCE),
+            )],
+            _ => vec![],
+        };
+        FloorRpc::healthy(envelope.source(), entries)
             .mount(&rpc)
             .await;
         let server = WalletServer::new_with_selection_and_routes_for_test(
@@ -1953,7 +1988,7 @@ mod tests {
         const NAME: &str = "mcp-testnet-write";
         let now_ms = stellar_agent_network::clock::now_ms().unwrap();
         let (server, _fixture, rpc, envelope) =
-            protected_testnet_server(NAME, &["stellar_pay_commit"]).await;
+            protected_testnet_server(NAME, &["stellar_pay_commit"], false).await;
         let evidence = server.write_evidence().unwrap();
         let xdr = envelope.envelope_xdr();
         let operation = server
@@ -2046,7 +2081,7 @@ mod tests {
         );
     }
 
-    /// Behind the write latch a protected testnet payment commits on its own
+    /// A protected testnet payment commits on its own
     /// chain by business id and through a toolset. The other way then answers
     /// for the same operation without a second send.
     #[tokio::test]
@@ -2061,7 +2096,11 @@ mod tests {
         const TOOLSET: &str = "payments";
         const INSTALL: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let chain = Caip2::Testnet.caip2_str();
-        for (name, toolset_first) in [("testnet-direct", false), ("testnet-toolset", true)] {
+        for (name, toolset_first) in [
+            ("testnet-direct", Some(false)),
+            ("testnet-toolset", Some(true)),
+            ("testnet-floor", None),
+        ] {
             let (mut server, fixture, rpc, envelope) = protected_testnet_server(
                 name,
                 &[
@@ -2069,9 +2108,9 @@ mod tests {
                     "stellar_pay_commit",
                     "stellar_toolset_invoke",
                 ],
+                toolset_first.is_none(),
             )
             .await;
-            server.behind_write_latch = true;
             let attestation = &fixture.profile().attestation_key_id;
             stellar_agent_network::keyring::rotate_keyring_secret_32(
                 &attestation.service,
@@ -2125,6 +2164,20 @@ mod tests {
                 .await
                 .unwrap();
             let prepared = wire(&prepared);
+            let Some(toolset_first) = toolset_first else {
+                assert_eq!(prepared["error"]["code"], "account.unread", "{prepared}");
+                assert!(
+                    prepared["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("the operation can be repeated after 300 seconds"),
+                    "{prepared}"
+                );
+                let state =
+                    crate::tools::common::tests::window_state(server.window_store.path()).unwrap();
+                assert!(state["native_coverage"]["since_ms"].is_u64(), "{state}");
+                continue;
+            };
             assert_eq!(prepared["ok"], true, "{prepared}");
             for (index, toolset) in [toolset_first, !toolset_first].into_iter().enumerate() {
                 let mut args = args.clone();
@@ -2159,6 +2212,108 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn protected_testnet_classic_commits_consume_consent_once() {
+        use crate::tools::mainnet_entry_refusal_tests::{call_direct, startup_write_cases};
+        use crate::tools::x402_create_payment::approval_tests::value;
+        use stellar_agent_core::approval::{
+            PendingApprovalStore,
+            mainnet_fixtures::{ALLOWED_DESTINATION, TRUSTLINE_ISSUER},
+        };
+        use stellar_agent_network::policy_state::{
+            ApprovalState, ApprovalStatus, BusinessId, OperationState, OperationStatus,
+        };
+
+        let chain = "stellar:testnet";
+        let cases = startup_write_cases(chain);
+        let mut failures = Vec::new();
+        for (tool, source) in [
+            ("stellar_claim", "source_account"),
+            ("stellar_create_account", "source"),
+            ("stellar_trustline", "from"),
+        ] {
+            let commit = format!("{tool}_commit");
+            for by_envelope in [false, true] {
+                stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test("operator");
+                let (server, fixture, rpc, envelope) =
+                    protected_testnet_server("operator", &[tool, &commit], false).await;
+                let mut args = cases
+                    .iter()
+                    .find(|(name, _)| *name == tool)
+                    .unwrap()
+                    .1
+                    .clone();
+                args[source] = envelope.source().into();
+                args["business_id"] = tool.into();
+                if tool == "stellar_create_account" {
+                    args["destination"] = ALLOWED_DESTINATION.into();
+                } else if tool == "stellar_trustline" {
+                    args["asset"] = format!("USD:{TRUSTLINE_ISSUER}").into();
+                    args["limit_stroops"] = "10".into();
+                }
+                let prepared = value(&call_direct(&server, tool, args.clone()).await);
+                let data = &prepared["data"];
+                let operations =
+                    OperationStatus::new(&server.window_store, server.security_profile());
+                let Some(operation) = operations.view(&BusinessId::parse(tool).unwrap()).unwrap()
+                else {
+                    failures.push(format!(
+                        "{tool} envelope={by_envelope}: no stored operation: {prepared}"
+                    ));
+                    continue;
+                };
+                assert_eq!(operation.state, OperationState::AwaitingApproval, "{tool}");
+                let nonce = data["approval"]["approval_nonce"].as_str().unwrap();
+                let approvals =
+                    ApprovalStatus::new(&server.window_store, server.security_profile());
+                let state = || {
+                    approvals
+                        .find_by_operation(operation.operation_id)
+                        .unwrap()
+                        .map(|a| a.record.state)
+                };
+                assert_eq!(state(), Some(ApprovalState::Pending), "{tool}");
+                let entry = PendingApprovalStore::open(fixture.store_path())
+                    .unwrap()
+                    .get(nonce)
+                    .unwrap()
+                    .clone();
+                assert_eq!(
+                    stellar_agent_test_support::rpc_request_count(&rpc, "sendTransaction").await,
+                    0
+                );
+                args["approval_nonce"] = nonce.into();
+                args["approval_attestation"] = crate::tools::common::tests::attest_with(
+                    &server, &entry, "operator", chain, true,
+                )
+                .into();
+                if by_envelope {
+                    for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
+                        assert!(!data[field].is_null(), "{tool}: missing {field}");
+                        args[field] = data[field].clone();
+                    }
+                }
+                let answer = call_direct(&server, &commit, args).await;
+                assert_eq!(
+                    state(),
+                    Some(ApprovalState::Consumed),
+                    "{tool} envelope={by_envelope}: {answer:?}"
+                );
+                assert_eq!(value(&answer)["ok"], true, "{tool}");
+                assert_pre_exposure_ledger(&server);
+                assert_eq!(
+                    stellar_agent_test_support::rpc_request_count(&rpc, "sendTransaction").await,
+                    1,
+                    "{tool}"
+                );
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
     }
 
     /// A profile under `dir` whose window key and audit chain key live in the

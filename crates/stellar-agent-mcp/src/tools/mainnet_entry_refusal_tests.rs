@@ -300,6 +300,9 @@ async fn direct_entry_cases(only: Option<&str>) {
         (false, true, true, true),
         (false, true, false, true),
     ] {
+        if !marker && only.is_some() {
+            continue;
+        }
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
         let profile = if mainnet {
@@ -344,7 +347,7 @@ async fn direct_entry_cases(only: Option<&str>) {
         let state = entry_state(home.path());
         let clients = stellar_agent_network::client::constructions_on_this_thread();
         let mutations = stellar_agent_test_support::keyring_mock::record_mutations().unwrap();
-        let mut cases = if mainnet && !marker {
+        let mut cases = if !marker {
             Vec::new()
         } else {
             startup_write_cases(if mainnet {
@@ -359,7 +362,7 @@ async fn direct_entry_cases(only: Option<&str>) {
                 "stellar_rule_create_commit" | "stellar_sep43_sign_and_submit_transaction"
             )
         });
-        if !marker && only.is_none() {
+        if !marker {
             let message = json!({"chain_id": "stellar:testnet", "message": "hello"});
             let proposal = json!({
                 "chain_id": "stellar:testnet", "smart_account": "invalid", "name": "daily", "signers": []
@@ -675,9 +678,9 @@ fn startup_trustline_cases_name_the_issuer_of_their_chain() {
 }
 
 /// [`startup_write_cases`] on testnet with a valid request of every other tool
-/// and routed action the write latch covers, for a server that serves `profile`.
+/// and routed write action, for a server that serves `profile`.
 /// `anchor` is the transfer server of the SEP-24 request.
-pub(crate) fn latched_write_cases(
+pub(crate) fn protected_write_cases(
     profile: &str,
     anchor: &str,
 ) -> Vec<(&'static str, serde_json::Value)> {
@@ -695,7 +698,7 @@ pub(crate) fn latched_write_cases(
         .any(|entry| tool.starts_with(entry))
         {
             // A protected profile requires it.
-            args["business_id"] = json!("latched");
+            args["business_id"] = json!("protected");
         }
     }
     let [claim, rule_commit, transaction] = [

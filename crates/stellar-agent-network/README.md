@@ -11,8 +11,7 @@ See the [API reference](https://docs.rs/stellar-agent-network) for typed signing
 and checked-chain authorization interfaces.
 
 Checked protected-Testnet message mint, consume, and receipt
-validation are available at the shared library boundary in both builds; public
-protected-Testnet execution remains latched.
+validation are available at the shared library boundary in both builds.
 
 It is part of the stellar-agent-wallet workspace and backs the `stellar-agent` executable, which holds the CLI and the MCP server.
 

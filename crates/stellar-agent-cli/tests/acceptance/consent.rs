@@ -33,13 +33,13 @@ use stellar_agent_core::{
         },
     },
     audit_log::{AuditEntry, AuditWriter, BindingCheck, EventKind},
-    error::{ValidationError, WalletError},
+    error::WalletError,
     mainnet::{
         decision::{AuthorityScope, MainnetDecision},
         verified_policy::VerifiedPolicy,
     },
     policy::{ApprovalRequest, Decision, DenyReason},
-    profile::{Profile, caip2::Caip2, protections::runtime_write_latch},
+    profile::{Profile, caip2::Caip2},
 };
 use stellar_agent_network::{
     PRE_SEND_BUDGET,
@@ -80,9 +80,6 @@ pub(crate) enum ConsentSurface {
         arguments: Vec<String>,
     },
 }
-
-/// The variable that opens the protected testnet latch of one `pay` child.
-pub(crate) const PROTECTED_WRITES: (&str, &str) = ("STELLAR_AGENT_TEST_PROTECTED_WRITES", "1");
 
 impl ConsentSurface {
     pub(crate) fn pay(payment: &ExpectedPayment<'_>) -> Self {
@@ -219,9 +216,6 @@ pub(crate) fn consent_command(
     platform::validate_child(&command, context, adapter.grant())?;
     browser::apply_cli_child_allowlist(&mut command, context, None);
     command.args(surface.cli_args(profile_name));
-    if matches!(surface, ConsentSurface::Pay { .. }) {
-        command.env(PROTECTED_WRITES.0, PROTECTED_WRITES.1);
-    }
     Ok(command)
 }
 
@@ -612,7 +606,6 @@ pub(crate) struct VerifiedConsent {
     pub(crate) cert_spki_sha256: Option<String>,
     pub(crate) delivered: bool,
     pub(crate) audit_row_count: usize,
-    pub(crate) runtime_write_latched: bool,
 }
 
 /// Outcome of the queued-contention delivery failure and once-only recovery sequence.
@@ -765,7 +758,7 @@ pub(crate) fn verify_consent_witness(
 }
 
 /// Requires authenticated delivery through a fresh unregistered keyed writer,
-/// checks the exact audit row count, and verifies the runtime write latch remains active.
+/// and checks the exact audit row count.
 pub(crate) fn verify_delivered_consent(
     profile: &Profile,
     profile_name: &str,
@@ -786,15 +779,6 @@ pub(crate) fn verify_delivered_consent(
     if audit_row_count != 1 {
         return Err(refused("delivery", "audit_row_count_invalid"));
     }
-    let latched = matches!(
-        runtime_write_latch(profile_name, profile.protection_requirements()),
-        Err(WalletError::Validation(
-            ValidationError::ProtectedWritesUnavailable { .. }
-        ))
-    );
-    if !latched {
-        return Err(refused("latch", "runtime_writes_not_latched"));
-    }
     Ok(VerifiedConsent {
         operation_id: hex::encode(target.operation_id.as_bytes()),
         subject_kind: match target.expected_subject_kind {
@@ -808,7 +792,6 @@ pub(crate) fn verify_delivered_consent(
         cert_spki_sha256: target.expected_pin_hex.map(str::to_owned),
         delivered: true,
         audit_row_count,
-        runtime_write_latched: latched,
     })
 }
 

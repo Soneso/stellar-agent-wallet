@@ -331,11 +331,11 @@ A pending request without these fields cannot be approved; invoke again to reque
 fresh consent.
 
 A matching grant suppresses the first-invoke re-prompt. The payment and outer
-toolset policies still apply; off mainnet the outer rule is checked early, then
+toolset policies still apply; on standard testnet the outer rule is checked early, then
 strictly with the routed account read at preparation and envelope commit, so an
 outer floor or reserve applies. A composed `Allow` submits without another approval;
 `RequireApproval` from either policy requires consent bound to the executed envelope,
-or on mainnet to the stored intent retained by either payment preparation route.
+or on a protected profile to the stored intent retained by either payment preparation route.
 The earlier policy or grant end limits signing authority. Preparation needs
 `propose-transaction` and no signing grant; commit resolves its own grant.
 The payment is reserved and debited once per complete accounting key, including
@@ -343,7 +343,7 @@ limits from both policies. Complete M destinations retain their mux ID in consen
 submitted transactions, results and receipts. Payment audit rows hash the complete
 destination and contain its redaction rather than its raw value.
 
-Both direct and toolset mainnet payment preparations store canonical intent.
+On protected profiles, both direct and toolset payment preparations store canonical intent.
 Either route resumes the same record and retains its approval interval.
 A toolset commit probes the endpoint before resolving its business ID.
 A matching live preparation already consumed returns `nonce.replayed` when its canonical operation resumes, before envelope binding and queueing.
@@ -491,9 +491,10 @@ while the grant is unexpired, unrevoked, unreplaced, and from the unchanged
 installation. The lookup takes the first stored grant that verifies, not the
 previous grant's identity, so a replacement grant is selected instead.
 The requirements narrow which checked grant a payment may use; they
-enable no write. On a protected testnet profile, `stellar_toolset_invoke`
-refuses every write action with `profile.protected_writes_unavailable`. A read
-action needs the `v1` engine there: `noop` refuses it with `policy.engine_required`.
+enable no write. On protected testnet, `stellar_toolset_invoke` applies
+mainnet checks to `stellar_pay` and `stellar_pay_commit`. Other write actions
+return `profile.protected_writes_unavailable`. A read action needs the
+`v1` engine there. The `noop` engine refuses it with `policy.engine_required`.
 
 A `stellar_pay_commit` action of `stellar_toolset_invoke` runs the recheck
 before it uses the nonce and holds the grant lease through submission. The

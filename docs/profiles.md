@@ -31,8 +31,10 @@ For a first-run walkthrough, see [getting-started.md](getting-started.md).
 
 ## Provision a protected testnet profile
 
-Provisioning and passkey consent work in both builds. Public runtime signing
-and submission still refuse with `profile.protected_writes_unavailable`.
+Both builds apply mainnet checks to full payments, claims, sponsored account
+creation and trustline changes on protected testnet. MCP also supports toolset
+payments, x402 and SEP-24. Transaction status requires fresh evidence for
+protected settlement.
 Operator enrollment, binding and policy signatures remain permitted.
 These ceremonies do not establish live provider or browser acceptance evidence.
 
@@ -40,6 +42,24 @@ Use a dedicated nondefault name and select it explicitly for every ceremony.
 The installation command is `profile enable-protections`; `enable-mainnet` is
 its visible compatibility alias. Both names share enable, rotate, check and state.
 A profile named `default` cannot be enabled.
+
+### Unsupported writes on protected testnet
+
+The following actions return `profile.protected_writes_unavailable` in both builds.
+
+- **Funding and staged transactions.** Friendbot funding refuses on both surfaces.
+  CLI `pay` and `claim` refuse `--build-only`, `--sign-only` and `--submit-only`.
+- **Contracts and markets.** CLI `accounts deploy-c`, `pool init`, all smart-account
+  writes, DEX trades and vault deposits and withdrawals refuse. MCP also refuses
+  DEX trades, vault deposits and withdrawals, rule creation and its commit.
+- **Signing and toolsets.** MCP refuses SEP-43 signing and submission, SEP-53
+  message signing and toolset calls to claim, create a rule or commit a rule.
+- **MPP.** CLI charge authorization and MCP charge preparation, charge commit,
+  receipt recording and reconciliation refuse. CLI `mpp receipt record`,
+  `mpp settlement reconcile` and `mpp state prune` remain available.
+
+Sponsored account creation requires the new account's public key.
+The protected workflow rejects `--generate` with `accounts.create.generate_refused_on_mainnet`.
 
 ### Local bootstrap
 
@@ -391,7 +411,7 @@ secret.
 |-------|------|----------|---------|-------------|
 | `version` | integer | yes | none | Schema version. Must be `3` for a protected testnet profile (`protections = "mainnet-equivalent"`) and `2` for every other valid profile. |
 | `chain_id` | string (CAIP-2) | yes | none | `stellar:testnet` or `stellar:mainnet`. Drives passphrase resolution and the mainnet-write gate. |
-| `protections` | string | no | `"standard"` on testnet; `"mainnet-equivalent"` on mainnet | Protection level: `"standard"` or `"mainnet-equivalent"`. Mainnet refuses `"standard"`. Testnet with `"mainnet-equivalent"` requires `version = 3`, refuses standard-testnet overlays, loads only with `--profile`, and refuses runtime signing and submission actions with `profile.protected_writes_unavailable`. Not overlayable. |
+| `protections` | string | no | `"standard"` on testnet; `"mainnet-equivalent"` on mainnet | Protection level: `"standard"` or `"mainnet-equivalent"`. Mainnet refuses `"standard"`. Testnet with `"mainnet-equivalent"` requires `version = 3`, refuses standard-testnet overlays, loads only with `--profile`, and requires mainnet checks for supported writes. Not overlayable. |
 | `rpc_url` | string (URL) | on mainnet | testnet endpoint | Profile endpoint used by transaction commands. Omitted testnet values use `https://soroban-testnet.stellar.org`. Mainnet has no default endpoint, so a mainnet profile must set this field. Follows the endpoint rule in [Loader source order](#loader-source-order): `http` or `https`, and on protected profiles `https` with no username or password. Mainnet and protected testnet profiles refuse endpoint flags and overlays. `[providers.primary]` names its operator and host and can name a keyring credential for this endpoint. |
 | `network_passphrase` | string | resolved | from `chain_id` | The Stellar network passphrase. Resolved from `chain_id`; **not overridable** from the TOML or overlays. Surfaced for callers. |
 
@@ -760,7 +780,7 @@ They hold public data; the pool master seed stays in the keyring.
 
 ### `[wallet]` block
 
-These controls apply to every CLI seed read from a `--*-secret-env` variable on standard testnet profiles, including `pay`, `claim`, and `accounts create`. Runtime signing on protected profiles (mainnet and protected testnet) refuses environment seeds; mainnet `pay`, `claim`, and `accounts create` sign with the enrolled seed in the keyring when no signer flag is passed. Keyring signers, the Ledger, and the MCP server never enter the unlock window. The zero-config testnet profile uses the `"warn"` posture and a 30-second TTL.
+These controls apply to every CLI seed read from a `--*-secret-env` variable on standard testnet profiles, including `pay`, `claim`, and `accounts create`. Runtime signing on protected profiles (mainnet and protected testnet) refuses environment seeds. On these profiles, `pay`, `claim`, and `accounts create` sign with the enrolled seed in the keyring when no signer flag is passed. Keyring signers, the Ledger, and the MCP server never enter the unlock window. The zero-config testnet profile uses the `"warn"` posture and a 30-second TTL.
 
 Controls the [unlock window](concepts.md): the period in which the unlocked
 wallet hands out its 32-byte signing seed. The seed stays in its zeroize-on-drop
@@ -897,11 +917,9 @@ No other key is accepted, and the file is at most 4096 bytes.
 After applicable structural, build, and endpoint refusals, every action that signs or submits refuses with
 `profile.halted`, and so does every MCP tool that is not read-only. A marker
 that cannot be read refuses the same actions with `profile.halt_unreadable`.
-On a protected testnet profile (`protections = "mainnet-equivalent"`), the same
-actions, except the staged `pay` and `claim` modes, refuse after the halt check with
-`profile.protected_writes_unavailable`.
-Every CLI command that signs or submits also checks the protections of the profile
-it loaded, so deleting or downgrading the file cannot remove the latch.
+Protected testnet uses the mainnet checks on supported routes.
+Unsupported actions return `profile.protected_writes_unavailable`.
+Deleting or downgrading the stored profile cannot relax the loaded requirements.
 For `pay` and `claim`, protected profiles refuse `--build-only`, `--sign-only` and `--submit-only`
 before the endpoint and halt checks: mainnet with `network.mainnet_write_forbidden`,
 protected testnet with `profile.protected_writes_unavailable`. Standard testnet
@@ -1127,7 +1145,7 @@ established owner's seed to add the owner's signature; on mainnet run it before
 `enable-mainnet`. Version 1 identities need this owner ceremony on protected
 profiles; standard testnet warns until enrollment writes a profile binding.
 Binding is an operator ceremony in both builds and grants no runtime write
-authority; protected testnet runtime writes remain latched. What happens to `[mcp_signer_default] account` depends on its current
+authority. What happens to `[mcp_signer_default] account` depends on its current
 value: a profile fresh from `profile init` (and a v1-migrated profile that
 still carries it) holds the
 placeholder `"default"`, which enrollment overwrites in place with the derived
@@ -1372,7 +1390,7 @@ decides `allow`, and sets `allow_opaque_signing = false`.
   four payment tools. Under protected requirements, a payment beyond either bound requests
   per-payment approval and counts in full when approved. Caps, rate limits,
   and the total allocation still apply. Standard requirements deny the excess.
-  Protected-testnet runtime writes remain unavailable.
+
 - The trustline tools of a USDC body allow USDC alone; the claim tools carry
   no asset allowlist. Both take 2 calls per 1m and 6 per 1h. An XLM body has
   no trustline rule.
@@ -1416,7 +1434,7 @@ Stored scope, profile identity, enabled RP configuration, current policy and act
 Standalone one-shot presence retains its admitted configuration through TLS preparation and startup.
 The requested backend may differ from stored `bind`; both are validated and neither changes the signed public origin.
 Signed listeners use the canonical profile counter store. Ordinary authorization refuses after protection is enabled on disk.
-Protected-testnet remote CLI provisioning and serving use signed admission in both builds; consent does not unlock runtime writes.
+Protected-testnet remote CLI provisioning and serving use signed admission in both builds. A payment still requires its own write checks.
 The origin's host is the relying-party ID; the profile's `rp_id` must match it.
 Configure `enabled = true`, `cert_path` and `key_path` in `[remote_approval]`.
 Use absolute paths for both TLS files.
@@ -1593,7 +1611,7 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 | `policy.state_lock_io` | The lock cannot be opened. The detail identifies the I/O failure. |
 | `policy.mainnet_minimum_unmet` | A protected version 2 policy with a protections table fails a named minimum requirement, in either build. |
 | `policy.pin_unusable` | The installation pin cannot be read or is malformed. |
-| `profile.mainnet_enablement_invalid` | The message names the failed binding: `mainnet_table`, `profile`, `source`, `default`, `on_disk`, `chain_id`, `on_disk_host`, `merged_host`, `on_disk_oracle_host`, `merged_oracle_host`, `oracle_provider`, or `nonce_digest`. |
+| `profile.mainnet_enablement_invalid` | The message names the failed binding: `mainnet_table`, `profile`, `source`, `default`, `on_disk`, `chain_id`, `on_disk_host`, `merged_host`, `on_disk_oracle_host`, `merged_oracle_host`, `oracle_provider`, or `nonce_digest`. If a standard session finds that the stored profile now has mainnet protections, restart the command or server. |
 | `profile.enable_mainnet_profile_flag_required` | Supply an explicit `--profile`. |
 | `profile.enable_mainnet_default_refused` | Select a dedicated profile whose name is not `default`. |
 | `profile.enable_mainnet_not_mainnet` | Select a protected profile with an explicit nondefault name. |

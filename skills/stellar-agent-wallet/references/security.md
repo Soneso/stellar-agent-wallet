@@ -7,7 +7,7 @@ Selected installation verification grants evidence, not signing capability.
 It checks stored, supplied and verified protection requirements, actual chain,
 and consumed primary/oracle configuration. It does not probe endpoint health.
 Protected testnet V1 initialization authors an actual-chain unsigned draft.
-Enrollment and installation enablement work in both builds; runtime writes remain latched.
+Enrollment and installation enablement work in both builds.
 
 See [Mainnet configurations and scope](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/getting-started.md#mainnet-configurations-and-scope)
 for build configuration, admitted operations, and exclusions.
@@ -416,8 +416,8 @@ Toolset-routed payments use two distinct controls, and only one is suppressible:
 - The **per-action payment approval** (`PaymentSimulated`) fires on a
   toolset-routed payment when the stricter of the routed and outer policy
   decisions requires approval. Its attestation binds the actual executed
-  envelope, or on mainnet the stored intent of a payment that `stellar_pay`
-  prepared.
+  envelope, or on a protected profile the stored intent of a direct or toolset
+  payment.
 
 A matching grant requires a version 3 HMAC that verifies under the profile's
 attestation key and profile/chain binding. It must be unexpired, with a lifetime
@@ -580,7 +580,6 @@ expected-source/pin checks precede eager keyring seed access, and the derived ke
 is still checked afterward. The source passed to final signer construction must
 match enrolled Agent or FeePayer evidence. These checks grant no write authority.
 Protected-testnet binding is an operator ceremony in both builds.
-Runtime writes there currently refuse with `profile.protected_writes_unavailable`.
 
 Enrollment is an explicit operator ceremony. Signer enrollment derives and
 persists one zeroizing environment snapshot. Repair validates the raw pin and
@@ -588,5 +587,4 @@ expected address before keyring initialization, classifies one stored identity
 snapshot before seed access, and writes only a missing record after the seed
 matches. Owner enrollment zeroizes historical existence-probe bytes, including
 the owned string's spare capacity, on normal
-and force paths. Enrollment does not establish an owner binding or remove the
-protected-testnet write latch.
+and force paths. Enrollment does not establish an owner binding.

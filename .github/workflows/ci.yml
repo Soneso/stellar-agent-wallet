@@ -38,7 +38,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  FEATURES_EXCEPT_MAINNET_WRITE: live-platform-keyring,protected-testnet-writes,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-integration,testnet-helpers,verifier-registry,wiremock-helpers,deploy-cli,operator-enroll-browser-acceptance
+  FEATURES_EXCEPT_MAINNET_WRITE: live-platform-keyring,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-integration,testnet-helpers,verifier-registry,wiremock-helpers,deploy-cli,operator-enroll-browser-acceptance
 
 jobs:
   ci-result:
@@ -275,11 +275,8 @@ jobs:
       # The Friendbot helper tests run against loopback listeners only; `testnet-helpers` compiles the live client without reaching the network.
       - name: Run the test-support Friendbot unit tests
         run: cargo test -p stellar-agent-test-support --no-default-features --features testnet-helpers --lib
-      # The write latch opens only with testnet-acceptance, which no other test
-      # job enables. The tests reach loopback servers only, and one starts the
-      # opened program.
-      - name: Run the protected testnet unlock tests
-        run: cargo test -p stellar-agent-core -p stellar-agent-cli --no-default-features --features stellar-agent-cli/testnet-acceptance --lib --bin stellar-agent --test browser_origin -- the_latch_refuses_protected_testnet unlocked_protected_testnet payment_child_meets_the_latch
+      - name: Verify that protected testnet pays once after separate consent
+        run: cargo test -p stellar-agent-cli --no-default-features --features testnet-acceptance --bin stellar-agent -- commands::pay::tests::protected_testnet_pays_once_after_a_separate_consent --exact
       - name: Check the production test-helper boundary
         run: python3 .github/scripts/check-production-surface.py
       # stellar-agent-test-support is consumed with a different feature set by
@@ -1013,7 +1010,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features test-helpers --bin stellar-agent -- commands::approve::serve::tests::protected_serve_refusals_precede_presence_state commands::approve::serve::tests::run_remote_without_profile_block_exits_1_without_panic commands::approve::serve::tests::protected_testnet_serve_refuses_remote_before_effects commands::profile::enable_mainnet::tests::protected_provisioning_cycle_keeps_runtime_writes_latched commands::profile::policy_authoring::tests::guard_open_does_not_truncate commands::tx::receipt::tests::a_clear_row_that_cannot_be_appended_keeps_the_disposition_clearable commands::tx::receipt::tests::an_unrepresentable_oracle_deadline_refuses_before_any_request 2>&1 | tee windows-cli-bin-off.log
+          timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features test-helpers --bin stellar-agent -- commands::approve::serve::tests::protected_serve_refusals_precede_presence_state commands::approve::serve::tests::run_remote_without_profile_block_exits_1_without_panic commands::approve::serve::tests::protected_testnet_serve_refuses_remote_before_effects commands::profile::enable_mainnet::tests::protected_provisioning_cycle_preserves_consent_and_signer_checks commands::profile::policy_authoring::tests::guard_open_does_not_truncate commands::tx::receipt::tests::a_clear_row_that_cannot_be_appended_keeps_the_disposition_clearable commands::tx::receipt::tests::an_unrepresentable_oracle_deadline_refuses_before_any_request 2>&1 | tee windows-cli-bin-off.log
           grep -q 'test result: ok. 7 passed' windows-cli-bin-off.log
       - name: Profile delete regressions, feature off
         shell: bash

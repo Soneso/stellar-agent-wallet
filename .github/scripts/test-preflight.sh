@@ -166,13 +166,13 @@ vendored-tree-check	bash .github/scripts/rebuild-vendored-wasm.sh --check-tree -
 publish-check	.github/scripts/publish-crates.sh --check
 baseline-gate	bash .github/scripts/check-no-direct-sasignersetbaselined-emit.sh
 fmt	cargo fmt --all -- --check
-clippy	cargo clippy --workspace --all-targets --no-default-features --features deploy-cli,live-platform-keyring,operator-enroll-browser-acceptance,protected-testnet-writes,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-helpers,testnet-integration,verifier-registry,wiremock-helpers -- -D warnings
-rustdoc	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --no-default-features --features deploy-cli,live-platform-keyring,operator-enroll-browser-acceptance,protected-testnet-writes,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-helpers,testnet-integration,verifier-registry,wiremock-helpers
+clippy	cargo clippy --workspace --all-targets --no-default-features --features deploy-cli,live-platform-keyring,operator-enroll-browser-acceptance,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-helpers,testnet-integration,verifier-registry,wiremock-helpers -- -D warnings
+rustdoc	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --no-default-features --features deploy-cli,live-platform-keyring,operator-enroll-browser-acceptance,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-helpers,testnet-integration,verifier-registry,wiremock-helpers
 test	cargo test --workspace --no-default-features --features test-helpers,test-hooks,test-loopback,verifier-registry
 doctest	cargo test --workspace --no-default-features --features test-helpers,test-hooks,test-loopback,verifier-registry --doc
 proof-matrix	python3 .github/scripts/check-proof-matrix.py --configuration feature-off --workspace
-feature-on:clippy	cargo clippy --workspace --all-targets --features mainnet-write,deploy-cli,live-platform-keyring,operator-enroll-browser-acceptance,protected-testnet-writes,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-helpers,testnet-integration,verifier-registry,wiremock-helpers -- -D warnings
-feature-on:doc	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --features mainnet-write,deploy-cli,live-platform-keyring,operator-enroll-browser-acceptance,protected-testnet-writes,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-helpers,testnet-integration,verifier-registry,wiremock-helpers
+feature-on:clippy	cargo clippy --workspace --all-targets --features mainnet-write,deploy-cli,live-platform-keyring,operator-enroll-browser-acceptance,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-helpers,testnet-integration,verifier-registry,wiremock-helpers -- -D warnings
+feature-on:doc	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --features mainnet-write,deploy-cli,live-platform-keyring,operator-enroll-browser-acceptance,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-helpers,testnet-integration,verifier-registry,wiremock-helpers
 feature-on:test	cargo test --workspace --features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry
 feature-on:doctest	cargo test --workspace --features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry --doc
 feature-on:network	cargo check -p stellar-agent-network --features mainnet-write
@@ -215,7 +215,7 @@ ci.yml	test	Free disk space	reclaims runner disk space
 ci.yml	test	Install libudev (Linux hidapi)	installs Linux system headers on the runner
 ci.yml	test-extra	Free disk space	reclaims runner disk space
 ci.yml	test-extra	Install libudev (Linux hidapi)	installs Linux system headers on the runner
-ci.yml	test-extra	Run the protected testnet unlock tests	the acceptance feature builds in CI only
+ci.yml	test-extra	Verify that protected testnet pays once after separate consent	the acceptance feature builds in CI only
 ci.yml	test-extra	Check each test-support feature set	the per-feature compile matrix runs in CI only
 ci.yml	mpp-interop	Enable Corepack	activates Corepack on the runner
 ci.yml	sdk-v17-interop	Enable Corepack	activates Corepack on the runner

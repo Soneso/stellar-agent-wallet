@@ -1,4 +1,4 @@
-//! Profile protection setting, derived requirements, and the runtime write latch.
+//! Profile protection setting, derived requirements and unsupported write refusals.
 //!
 //! A profile file carries `protections = "standard"` or
 //! `protections = "mainnet-equivalent"`, or omits the key. The loader derives one
@@ -20,8 +20,7 @@ pub const STANDARD_SCHEMA_VERSION: u32 = 2;
 /// Schema version for protected testnet profiles (`protections = "mainnet-equivalent"`).
 pub const PROTECTED_SCHEMA_VERSION: u32 = 3;
 
-/// Wire code of the refusal returned when a signing or submitting action
-/// targets a protected testnet profile.
+/// Wire code for routes that do not support protected testnet.
 pub const PROTECTED_WRITES_UNAVAILABLE_CODE: &str = "profile.protected_writes_unavailable";
 
 /// Protection level stored in a profile file.
@@ -206,38 +205,6 @@ pub fn refuse_unsupported_write(
     Ok(())
 }
 
-/// Refuses actions that sign or submit on a protected testnet profile.
-///
-/// Mainnet profiles and standard testnet profiles pass. This function is the
-/// single owner of the protected-testnet write latch.
-///
-/// A build with the test-only feature `protected-testnet-writes` also passes a
-/// protected testnet profile while the process environment holds
-/// `STELLAR_AGENT_TEST_PROTECTED_WRITES=1`, for the live acceptance payment.
-///
-/// # Errors
-///
-/// Returns [`ValidationError::ProtectedWritesUnavailable`]
-/// (`profile.protected_writes_unavailable`) when `requirements` represents a
-/// protected testnet profile.
-pub fn runtime_write_latch(
-    profile: &str,
-    requirements: ProtectionRequirements,
-) -> Result<(), WalletError> {
-    if requirements.is_protected() && !requirements.chain().is_mainnet() {
-        #[cfg(feature = "protected-testnet-writes")]
-        if std::env::var_os("STELLAR_AGENT_TEST_PROTECTED_WRITES").is_some_and(|v| v == "1") {
-            return Ok(());
-        }
-        return Err(WalletError::Validation(
-            ValidationError::ProtectedWritesUnavailable {
-                profile: profile.to_owned(),
-            },
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -377,46 +344,6 @@ mod tests {
             .schema_version(),
             STANDARD_SCHEMA_VERSION
         );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn the_latch_refuses_protected_testnet_without_the_acceptance_unlock() {
-        for value in [None, Some(""), Some("0"), Some("true"), Some("1")] {
-            let _unlock = stellar_agent_test_support::env_guard::ScopedEnvVar::new(
-                "STELLAR_AGENT_TEST_PROTECTED_WRITES",
-                value.map(std::ffi::OsStr::new),
-            );
-            let opened = cfg!(feature = "protected-testnet-writes") && value == Some("1");
-            for (chain, stored) in [
-                (Caip2::Testnet, None),
-                (Caip2::Testnet, Some(ProtectionSetting::Standard)),
-                (Caip2::Testnet, Some(ProtectionSetting::MainnetEquivalent)),
-                (Caip2::Mainnet, None),
-                (Caip2::Mainnet, Some(ProtectionSetting::MainnetEquivalent)),
-            ] {
-                let req = ProtectionRequirements::derive(chain, stored).unwrap();
-                let latched = req.is_protected() && chain == Caip2::Testnet;
-                match runtime_write_latch("staging", req) {
-                    Ok(()) => assert!(!latched || opened, "{value:?} {chain:?} {stored:?}"),
-                    Err(error) => {
-                        assert!(latched && !opened, "{value:?} {chain:?} {stored:?}");
-                        assert_eq!(error.code(), "profile.protected_writes_unavailable");
-                        assert!(matches!(
-                            error,
-                            WalletError::Validation(ValidationError::ProtectedWritesUnavailable {
-                                profile
-                            }) if profile == "staging"
-                        ));
-                    }
-                }
-                assert_eq!(
-                    refuse_unsupported_write("staging", req).is_err(),
-                    req.is_protected(),
-                    "the unlock leaves unsupported writes refused"
-                );
-            }
-        }
     }
 
     #[test]

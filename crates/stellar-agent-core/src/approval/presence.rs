@@ -6,8 +6,7 @@
 //! ([`MainnetApprovalCredential`]). Terminal input, a process identity, and
 //! the attestation HMAC key alone produce no protected consent.
 //! The policy loader's checked requirements bind the actual mainnet or testnet
-//! chain. Verification is available in both builds; public protected-testnet
-//! execution remains latched, and listeners retain their own admission rules.
+//! chain. Both builds verify presence. Listeners retain their own admission rules.
 //!
 //! # Ceremony
 //!

@@ -5,7 +5,7 @@ import pathlib
 import re
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-PREREQUISITES = (r'mainnet write context', r'verified policy', r'enablement record',
+PREREQUISITES = (r'write context', r'verified policy', r'enablement record',
                  r'explicit profiles directory', r'build support', r'halt', r'freshness')
 CHECKS = {
     'skills/stellar-agent-wallet/references/troubleshooting.md': (
@@ -56,7 +56,7 @@ NEGATIVE_CASES = {
 
 def section(path, text):
     if path.endswith('transaction_status.rs'):
-        text = text[text.index('//! On mainnet the lookup reconciles'):]
+        text = text[text.index('//! On protected profiles the lookup reconciles'):]
         text = text[:text.index('//!\n')]
     if path.endswith('troubleshooting.md'):
         return next(line for line in text.splitlines() if line.startswith('| `audit.writer_locked`'))

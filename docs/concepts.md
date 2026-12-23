@@ -210,7 +210,7 @@ Under effective protected requirements, mainnet or mainnet-equivalent testnet,
 a payment beyond either bound requests per-payment approval.
 Standard testnet refuses excess with `policy.deny.unlisted_budget_exceeded`.
 Approved spending counts in full against the budget. This policy requirement
-grants no authority; protected-testnet runtime writes remain unavailable.
+grants no authority.
 Each contributing debit must be nonnegative before summing, even when a mixed-sign
 sum would be positive.
 Every spelling of the budget asset, such as a classic asset and its asset
@@ -489,7 +489,7 @@ Only cancellation with the original unexposed proof releases a signed intent's c
 The classic envelopes the wallet builds on standard testnet carry no time bound. Their window charges count until an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`; `total_budget` stays charged after that clear.
 Requirements-aware classic preparation gives protected testnet a zero minimum time and a deadline 120 seconds after the common clock's whole Unix seconds.
 Protection preserves the actual testnet passphrase. Stored envelopes and explicitly presented deadlines keep their bounds.
-Protected-testnet runtime writes remain latched, and staged `pay` and `claim` modes, `--build-only` included, refuse at their entry.
+Protected profiles refuse staged `pay` and `claim` modes, including `--build-only`, at entry.
 Classic mainnet envelopes carry a deadline of at most 120 seconds, which bounds their horizon.
 The authorization lifetime bounds when the wallet sends.
 The envelope's on-chain deadline bounds when the chain can apply it.
@@ -740,11 +740,9 @@ every tool that is not read-only:
 
 After applicable structural, build, and CLI endpoint refusals, both refuse with `profile.halted`, naming the halt time, the reason, and the
 resume command. A marker that exists but cannot be read refuses with
-`profile.halt_unreadable`: the stop fails closed. On a protected testnet profile
-(`protections = "mainnet-equivalent"`), the same check sites, except those of the
-staged `pay` and `claim` modes, refuse after the halt check with
-`profile.protected_writes_unavailable`. The staged `pay` and `claim` modes
-refuse with that code before the endpoint flags and the halt check.
+`profile.halt_unreadable`. On protected testnet, unsupported actions return
+`profile.protected_writes_unavailable`. Staged `pay` and `claim` modes refuse
+with that code before the endpoint flags and the halt check.
 
 The halt stops new signatures, not the ones the wallet already handed out. A
 SEP-43 sign-only signature, an x402 payment payload, or an MPP credential

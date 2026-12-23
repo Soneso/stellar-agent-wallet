@@ -38,8 +38,7 @@
 //!
 //! # What this does not prove
 //!
-//! Public protected-Testnet submission stays latched, so retained records come
-//! from the library. Paired protected-Testnet settlement and recovery are
+//! The library seeds retained records. Paired protected-Testnet settlement and recovery are
 //! outside this target's scope.
 //! Credentialed multi-provider oracle execution lives in
 //! `oracle_outcome_testnet_acceptance`.

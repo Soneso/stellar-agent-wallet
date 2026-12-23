@@ -130,7 +130,7 @@ each attempt's typed `result`, `class`, `earliest_retry_ms` and `next_action`. C
 again at the reported time. After `next_action: "RetryRecovery"`, or to start
 a stopped attempt's run early, pass `retry_recovery: true` (CLI
 `--retry-recovery`). That request starts one bounded evidence run and never
-resubmits. For a protected testnet attempt, only the CLI starts a run.
+resubmits.
 
 ## Tool shapes
 
@@ -174,7 +174,7 @@ with a `*_commit`).
    observation: the receipt stays `pending` without a final ledger and the
    operation stays `sent_outcome_unknown` until checked `stellar_transaction_status`
    recovery establishes the outcome.
-   On mainnet, pass the same `business_id` to the build call and the commit
+   On a protected profile, pass the same `business_id` to the build call and the commit
    call; another id refuses with `operation.business_id_mismatch`.
 
 If the policy engine allows the action outright, the commit signs and submits
@@ -305,7 +305,7 @@ the settlement receipt. See [protocols.md](protocols.md) for the flow.
 
 Under RequireApproval, call either payment tool without approval arguments to obtain pending approval.
 After CLI approval, repeat the same request with both approval arguments.
-On mainnet both calls carry the same `business_id`.
+On a protected profile both calls carry the same `business_id`.
 Keep the authenticated home domain unchanged. Mainnet Allow without proof pays in one call; a supplied proof must verify.
 Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.
 See [x402](mcp.md#x402) for the approval rules.

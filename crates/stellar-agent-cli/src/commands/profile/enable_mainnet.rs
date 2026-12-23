@@ -191,7 +191,7 @@ struct Check {
     status: Status,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
-    /// The stable code of a usage failure or runtime latch.
+    /// The stable code of a usage failure.
     #[serde(skip_serializing_if = "Option::is_none")]
     code: Option<&'static str>,
 }
@@ -555,17 +555,6 @@ pub(super) fn execute(
         checks.push(oracle_check(name, profile, profile_dir));
         let (total_budget_usage, usage_check) = total_budget_usage(window, profile, &inspection);
         checks.push(usage_check);
-        if !profile.chain_id.is_mainnet() {
-            checks.push(Check {
-                item: "runtime_writes".into(),
-                status: Status::NotEvaluated,
-                detail: Some(
-                    "Provisioning permits consent; runtime signing and submission remain latched."
-                        .into(),
-                ),
-                code: Some("profile.protected_writes_unavailable"),
-            });
-        }
         let valid = checks.iter().all(|c| c.status != Status::Failed);
         return Ok(serde_json::json!({
             "profile": name,
@@ -786,9 +775,7 @@ fn next_steps(name: &str, profile: &Profile, body: &toml_edit::DocumentMut) -> V
     next.push(format!(
         "stellar-agent profile sign-policy --profile {name} --secret-env OWNER_SEED"
     ));
-    if !profile.chain_id.is_mainnet() {
-        next.push("Runtime signing and submission remain latched with profile.protected_writes_unavailable; the rebound body needs the owner's signature.".into());
-    } else if !cfg!(feature = "mainnet-write") {
+    if profile.chain_id.is_mainnet() && !cfg!(feature = "mainnet-write") {
         next.push("Mainnet writes require a build with mainnet-write enabled.".into());
     }
     next
@@ -5562,7 +5549,7 @@ mod tests {
                 .unwrap();
             assert_eq!(result["policy_needs_signature"], true);
             let next = result["next"].to_string();
-            assert!(next.contains("profile.protected_writes_unavailable"));
+            assert!(!next.contains("profile.protected_writes_unavailable"));
             assert!(!next.contains("build with mainnet-write"));
             let bound: toml_edit::DocumentMut = std::fs::read_to_string(fixture.path())
                 .unwrap()
@@ -5744,7 +5731,7 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn protected_provisioning_cycle_keeps_runtime_writes_latched() {
+    async fn protected_provisioning_cycle_preserves_consent_and_signer_checks() {
         use clap::Parser;
         use stellar_agent_core::approval::{MainnetApprovalAuthority, PendingApprovalStore};
         use stellar_agent_test_support::env_guard::ScopedEnvVar;
@@ -5774,7 +5761,7 @@ mod tests {
             assert_eq!(crate::commands::pay::run(&args).await, 1);
             assert_eq!(
                 render::take_rendered_for_test()[0]["error"]["code"],
-                "profile.protected_writes_unavailable"
+                "validation.mainnet_secret_env_refused"
             );
             let parsed = crate::Cli::try_parse_from([
                 "stellar-agent",
@@ -5806,20 +5793,10 @@ mod tests {
             let client = async {
                 let (read, mut write) = tokio::io::split(client);
                 let mut lines = BufReader::new(read).lines();
-                let mut requests = vec![
+                let requests = [
                     serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"provisioning-test","version":"0"}}}),
+                    serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"stellar_approval_status","arguments":{"approval_id":nonce}}}),
                 ];
-                for (i, tool) in [
-                    "stellar_pay",
-                    "stellar_x402_create_payment",
-                    "stellar_toolset_invoke",
-                    "stellar_approval_status",
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    requests.push(serde_json::json!({"jsonrpc":"2.0","id":i+2,"method":"tools/call","params":{"name":tool,"arguments": if tool == "stellar_approval_status" { serde_json::json!({"approval_id":nonce}) } else { serde_json::json!({}) }}}));
-                }
                 for request in requests {
                     let mut bytes = serde_json::to_vec(&request).unwrap();
                     bytes.push(b'\n');
@@ -5845,14 +5822,7 @@ mod tests {
                             response["result"]["content"][0]["text"].as_str().unwrap(),
                         )
                         .unwrap();
-                        if request["params"]["name"] == "stellar_approval_status" {
-                            assert_eq!(envelope["ok"], true, "{envelope}");
-                        } else {
-                            assert_eq!(
-                                envelope["error"]["code"], "profile.protected_writes_unavailable",
-                                "{response}"
-                            );
-                        }
+                        assert_eq!(envelope["ok"], true, "{envelope}");
                     }
                 }
             };
@@ -6313,11 +6283,11 @@ mod tests {
                 assert_eq!(check["valid"], true, "{check}");
                 assert!(check.get("next").is_none());
                 assert!(
-                    check["checks"]
+                    !check["checks"]
                         .as_array()
                         .unwrap()
                         .iter()
-                        .any(|row| row["code"] == "profile.protected_writes_unavailable")
+                        .any(|row| row["item"] == "runtime_writes")
                 );
                 assert_eq!(native_state(&mut fixture).unwrap()["state"], "enabled");
                 assert_eq!(persisted(&fixture), bytes);

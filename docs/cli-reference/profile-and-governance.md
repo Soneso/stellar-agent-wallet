@@ -24,7 +24,8 @@ The loader still applies the overlay classes on that read.
 | `auth.enrolled_signer_mismatch` | The derived key differs from the enrolled identity. Use the enrolled seed, Ledger account, or keyring entry. |
 | `auth.enrolled_identity_unusable` | The identity is missing, malformed, inconsistent with the pin or stored profile, or fails its binding. `missing` means no record beside the seed, as an interrupted enrollment leaves it; `bound_elsewhere` means another profile or chain; `unbound` means no owner binding for a protected profile; `owner_required` means the protected check ran without an established owner; `owner_mismatch` means another owner; `binding_signature_invalid` means the owner signature does not verify. `public_key_mismatch` means the source is not the enrolled signer; `fee_source_mismatch` means a fee bump's fee source is not. The message names the remedy for its reason. For `public_key_mismatch` and `fee_source_mismatch` it names the enrolled signer address: pass that address as the source. On the CLI it also names the verb's source flag: `--source` on `pay` and `claim`, `--from` on `trustline`, and `--sponsor` on `accounts create`. For `missing`, `malformed`, `unsupported_version`, `malformed_key`, and `unsupported_role` it names `stellar-agent profile enroll-signer --profile <NAME> --repair-identity`. For `unbound`, `owner_mismatch`, and `binding_signature_invalid` it names `stellar-agent profile bind-signer --profile <NAME> --owner-secret-env <VAR>`; run it with the established owner. The other reasons name no command. Use the original profile for a foreign binding. |
 | `profile.mainnet_requires_explicit_profile` | A mainnet profile or a protected testnet profile was selected by the environment or the default source. Supply `--profile <name>`. |
-| `profile.protected_writes_unavailable` | A protected testnet profile (`protections = "mainnet-equivalent"`) refuses runtime signing and submission, and every MCP tool that is not read-only. |
+| `profile.protected_writes_unavailable` | This action is unsupported on protected testnet. |
+| `profile.mainnet_enablement_invalid` | Check the binding named in the message. If the stored profile gained mainnet protections, restart the command or server. |
 
 To recover from `profile.non_overlayable_field`, remove the variable or overlay key the refusal names, then run `stellar-agent profile show --profile <name>` to confirm the file. [Loader source order](../profiles.md#loader-source-order) lists the refused keys on each chain.
 
@@ -138,7 +139,7 @@ State-changing (writes the profile file; no network, no keyring). Creates and pe
 - `--network <testnet|mainnet>`: target network (default `testnet`).
 - `--protections <standard|mainnet-equivalent>`: protection level for the new profile. On testnet, `mainnet-equivalent` writes a schema version 3 profile with `protections = "mainnet-equivalent"`. On mainnet, `standard` refuses with `validation.config_invalid`, and `mainnet-equivalent` writes the same version 2 profile as omitting the flag.
 - `--rpc-url <URL>`: optional on testnet, where an omitted value takes the testnet endpoint; required with `--network mainnet`, which has no default endpoint. The URL must use `http` or `https`, and `https` on protected profiles. The flag parser refuses credentials.
-- `--engine <v1|noop>`: policy engine (default `v1`). See the `[policy]` block in [profiles.md](../profiles.md). On a V1 profile, the MCP server starts once the owner key is enrolled and the owner-signed policy loads; the rest of the [V1 setup](../profiles.md#opt-in-to-v1) gates approvals and signing. For V1, `next_steps` adds `profile enroll-owner-key`, `profile rotate-attestation-key`, a step to [create the policy file](../profiles.md#create-the-v1-policy-file) `policies/<name>.toml`, then `profile sign-policy`. On mainnet `init` has already written that file, so the step asks to review the generated `version = 2` body instead. Protected testnet V1 initialization authors an unsigned version 2 policy with its actual chain. Explicit `--engine noop` writes no policy. Runtime transaction signing and submission remain latched. Protected guidance orders binding, provider setup, credential enrollment, initial signing, enablement, re-signing, verification and consent. A testnet `noop` profile supports server startup and read access immediately. Mint the audit key with `profile rotate-audit-key` before `profile enroll-signer` so enrollment writes its audit row. Then run `profile rotate-nonce-key` before MCP payment simulation.
+- `--engine <v1|noop>`: policy engine (default `v1`). See the `[policy]` block in [profiles.md](../profiles.md). On a V1 profile, the MCP server starts once the owner key is enrolled and the owner-signed policy loads; the rest of the [V1 setup](../profiles.md#opt-in-to-v1) gates approvals and signing. For V1, `next_steps` adds `profile enroll-owner-key`, `profile rotate-attestation-key`, a step to [create the policy file](../profiles.md#create-the-v1-policy-file) `policies/<name>.toml`, then `profile sign-policy`. On mainnet `init` has already written that file, so the step asks to review the generated `version = 2` body instead. Protected testnet V1 initialization authors an unsigned version 2 policy with its actual chain. Explicit `--engine noop` writes no policy. Protected guidance orders binding, provider setup, credential enrollment, initial signing, enablement, re-signing, verification and consent. A testnet `noop` profile supports server startup and read access immediately. Mint the audit key with `profile rotate-audit-key` before `profile enroll-signer` so enrollment writes its audit row. Then run `profile rotate-nonce-key` before MCP payment simulation.
 - `--preset <NAME>`: spending preset of the generated policy body (default `api-day`). Each `-week` preset fits an agent left unattended for a week. The presets are listed in [Mainnet policy body](../profiles.md#mainnet-policy-body).
 - `--asset <USDC|XLM>`: asset of the caps (default `USDC`).
 - `--tolerated-loss <AMOUNT>` and `--typical-payment <AMOUNT>`: the XLM amounts the caps derive from. USDC presets carry their own amounts and refuse these flags.
@@ -163,8 +164,7 @@ Without a terminal, the total budget is chosen, and a missing XLM amount or a mi
 The unlisted prompt's amounts bound unattended payments. The spending summary
 reports `unlisted_exhaustion = "approval"` under effective protected requirements
 and `"deny"` under standard requirements. Its unattended bounds keep the allowance;
-its approved maximum remains subject to hard caps. Protected-testnet runtime writes
-remain unavailable; preset initialization supports both protected chains.
+its approved maximum remains subject to hard caps. Preset initialization supports both protected chains.
 
 Before any write, `init` writes the spending preview to stderr. It holds `phase = "before_write"`, the `spending_summary` of the body with `authority_status = "draft"`, and the funding `plan`. With `--output json` it is one JSON line; with `--output table` it is one `path: value` line per value. Its `bounds` count only payments the policy allows without approval; a payment that requests approval never counts. The policy file follows, then the profile, then the envelope, whose `data` adds `spending_summary` and `plan`.
 
@@ -177,7 +177,7 @@ See [Thresholds and fees](../profiles.md#thresholds-and-fees) for the commands t
 
 The signer and nonce keyring coordinates are named `stellar-agent-signer-<name>` / `stellar-agent-nonce-<name>`, each seeded with the placeholder account `"default"`. The signer's eventual G-strkey is not known until a seed is enrolled (see `profile enroll-signer` below). The five security-substrate references (`audit_log_hash_chain_key_id`, `policy_owner_key_id`, `attestation_key_id`, `counterparty_cache_key_id`, `policy_window_state_key_id`) are derived from the profile name the same way `profile migrate` derives them.
 
-`init` writes the `audit_log_hash_chain_key_id` coordinate; `profile rotate-audit-key <name>` mints the key material. On both engines, `next_steps` lists `rotate-audit-key`, then `enroll-signer`, then `rotate-nonce-key`. For a protected testnet profile (`--network testnet --protections mainnet-equivalent`), `next_steps` starts with a notice that runtime transaction signing and submission refuse with `profile.protected_writes_unavailable`. Explicit and default V1 initialization produce an unsigned actual-chain draft. Noop writes no policy. Operator provisioning signatures remain permitted. The audit key must exist before the first key-writing command so its audit row is written. Every value-moving signing verb requires the audit key before signing or submitting, refusing `audit.chain_key_unavailable` otherwise. MCP payment simulation requires the commit-nonce key.
+`init` writes the `audit_log_hash_chain_key_id` coordinate; `profile rotate-audit-key <name>` mints the key material. On both engines, `next_steps` lists `rotate-audit-key`, then `enroll-signer`, then `rotate-nonce-key`. Explicit and default V1 initialization produce an unsigned actual-chain draft. Noop writes no policy. Operator provisioning signatures remain permitted. The audit key must exist before the first key-writing command so its audit row is written. Every value-moving signing verb requires the audit key before signing or submitting, refusing `audit.chain_key_unavailable` otherwise. MCP payment simulation requires the commit-nonce key.
 
 `init` refuses, without writing or modifying anything, if `<name>.toml` already exists; the write itself is no-clobber, so a file appearing concurrently is never overwritten either.
 
@@ -310,7 +310,7 @@ The coordinate's `account` field is the signer identity: `signer_from_keyring` v
 
 After the seed, enrollment writes the signer identity record `{"v":2,"public_key":"G...","role":"agent","profile":"<name>","chain":"<CAIP-2>"}` at the same keyring service, account `enrolled-identity`. Protected authorization reads the enrolled key from this record, never from the seed. Success is reported only after the record is written. When that write fails, the seed and the pin stay as written and the command exits `1` with `profile.enroll_signer_identity_incomplete`, naming the repair below. Before any write, enrollment refuses a record bound to another profile or chain with `enroll_signer.identity_bound_elsewhere`, including with `--force`. Protected profiles also require the canonical signer service, otherwise `enroll_signer.coordinate_not_canonical`. On protected profiles, successful enrollment includes `profile bind-signer` in `next_steps`. An admitted `--force` replacement removes the identity record before it writes the seed. If the removal succeeds and the seed write fails, the command exits `1` with the same code and leaves the seed coordinate unchanged. A previous seed kept there can be repaired with the repair below when it derives to the pinned address, or replaced by a re-run with `--force`. With no previous seed, a plain re-run enrolls. When the removal finds no record, a failed seed write reports its keyring error code.
 
-`--repair-identity` writes the record for an existing enrollment. It checks the canonical protected signer service, raw pin, and any expected address before keyring initialization, then classifies one stored identity snapshot before reading the seed. An absent record or matching v2 record permits the seed check; the seed must derive to the pin. It writes only an absent record; the seed and the profile file are never written. A v2 record that names this profile, chain and pinned key is left as it is, and the command reports `written: false`. A stored record that names another key, another role, or contains malformed data refuses with `enroll_signer.identity_conflict` and is left as it is; the repair writes nothing. Remove that entry, then run the repair again. A version 1 record refuses with `enroll_signer.identity_conflict`, because a seed cannot prove its owner. On standard testnet it needs a new enrollment with `--force`; on protected profiles it needs `profile bind-signer`. Protected-testnet enrollment and binding remain operator ceremonies in both builds, while runtime writes remain latched. A keyring read failure retains its keyring error code.
+`--repair-identity` writes the record for an existing enrollment. It checks the canonical protected signer service, raw pin, and any expected address before keyring initialization, then classifies one stored identity snapshot before reading the seed. An absent record or matching v2 record permits the seed check; the seed must derive to the pin. It writes only an absent record; the seed and the profile file are never written. A v2 record that names this profile, chain and pinned key is left as it is, and the command reports `written: false`. A stored record that names another key, another role, or contains malformed data refuses with `enroll_signer.identity_conflict` and is left as it is; the repair writes nothing. Remove that entry, then run the repair again. A version 1 record refuses with `enroll_signer.identity_conflict`, because a seed cannot prove its owner. On standard testnet it needs a new enrollment with `--force`; on protected profiles it needs `profile bind-signer`. Protected-testnet enrollment and binding remain operator ceremonies in both builds. A keyring read failure retains its keyring error code.
 
 ```bash
 stellar-agent profile enroll-signer --profile default --repair-identity
@@ -337,7 +337,7 @@ Both protected chains require enrolled identity at runtime signer resolution.
 Protected profiles refuse runtime environment seeds with `validation.mainnet_secret_env_refused`
 before identity preflight, keyring reads, or requests. Mainnet `pay`, `claim`, and
 `accounts create` sign with the enrolled seed in the keyring when no signer flag
-is given; protected-testnet runtime writes remain latched. `profile enroll-signer`
+is given. `profile enroll-signer`
 accepts `--secret-env` only. It derives the public address and stores the seed from
 one zeroizing environment snapshot; unset the variable afterward. A Ledger key cannot
 be enrolled as a protected signer.
@@ -354,8 +354,7 @@ Binds an enrolled signer on a profile with mainnet protections (mainnet or prote
 testnet) to its profile, chain, seed coordinate, and established owner. Both flags
 are required: `--profile <NAME>` selects the profile and `--owner-secret-env <VAR>`
 names the environment variable holding the owner's S-strkey. Binding is an operator
-ceremony available in both builds and grants no runtime write authority;
-protected-testnet runtime writes remain latched.
+ceremony available in both builds and grants no runtime write authority.
 
 Validation of profile protection, canonical signer service, and pinned G-strkey
 precedes keyring initialization, owner-env reads, metadata reads, and locking. The
@@ -395,7 +394,6 @@ mainnet enrollments, run `bind-signer` once before signing or starting an
 enabled MCP server in a build with mainnet writes. For an enabled testnet
 profile with mainnet protections, run `bind-signer` after signer and owner
 enrollment and before starting the MCP server in either build.
-The server still refuses writes on protected testnet.
 
 ### `profile enroll-rpc-credential`
 
@@ -907,9 +905,7 @@ and changes only the policy's nonce digest. On any other policy, `--rotate`
 binds in full, as the first run does. The old nonce is gone; sign the updated
 policy before using its binding. This recovers a run that stored the nonce but
 could not rewrite the policy. For a mainnet profile in a build without
-`mainnet-write`, the `next` list adds that writes require such a build. For a
-protected testnet profile, the `next` list adds that runtime writes stay latched
-with `profile.protected_writes_unavailable`, in both builds.
+`mainnet-write`, the `next` list adds that writes require such a build.
 
 An installation that holds a nonce but no pin refuses every mainnet write,
 and the ceremony refuses it with `policy.pin_absent`, with and without
@@ -955,8 +951,6 @@ Sign the bound policy, then require a passing `--check`.
 It exits `1` when any check failed. The checks
 are the preconditions, `verified_policy`, `pin`, `enablement`, every minimum
 restriction in either build, `oracle_provider_url`, and `total_budget_usage`.
-A protected testnet profile also reports `runtime_writes` as `not_evaluated`
-with `profile.protected_writes_unavailable`.
 When the signed policy is read, missing approval credentials fail the
 `approval_credentials` check.
 `verified_policy` can report another policy error first.
@@ -1339,7 +1333,7 @@ The CLI verbs that only record or reconcile local state, `mpp receipt record`, `
 profile "default" is halted since 2026-10-31T12:00:00Z: agent sent unexpected payments; run "stellar-agent profile resume --profile default" to lift it
 ```
 
-Read-only commands, `profile show`, `audit verify`, the operator ceremonies (`profile sign-policy`, `profile policy add-counterparty`, and the `enroll-*` and `rotate-*` subcommands), and the approval surfaces (`approve`, `approve serve`, and the remote approver) keep working, so the operator can inspect the profile and replace its keys while it is halted. A marker that exists but cannot be read, such as a directory at its path, a file without read permission, or malformed or oversized content, refuses the same verbs and tools with `profile.halt_unreadable` until it is readable again. `profile resume` refuses it too, so the operator repairs the file or removes the marker path by hand. A protected testnet profile (`protections = "mainnet-equivalent"`) refuses the same set of verbs and tools, except the staged `pay` and `claim` modes, after the halt check with `profile.protected_writes_unavailable`. The staged `pay` and `claim` modes, `--build-only` included, refuse with that code before the endpoint flags and the halt check.
+Read-only commands, `profile show`, `audit verify`, the operator ceremonies (`profile sign-policy`, `profile policy add-counterparty`, and the `enroll-*` and `rotate-*` subcommands), and the approval surfaces (`approve`, `approve serve`, and the remote approver) keep working, so the operator can inspect the profile and replace its keys while it is halted. A marker that exists but cannot be read, such as a directory at its path, a file without read permission, or malformed or oversized content, refuses the same verbs and tools with `profile.halt_unreadable` until it is readable again. `profile resume` refuses it too, so the operator repairs the file or removes the marker path by hand. On protected testnet, staged `pay` and `claim` modes, including `--build-only`, refuse with `profile.protected_writes_unavailable` before endpoint flags and halt.
 
 The `profile_halted` audit row records the profile, `halted_at`, and the reason. The marker is written first, so the halt is in effect even when the row cannot be written. The result's `audit_row` field reports where the row went: `written`, `queued` when a running MCP server or `approve serve` inbox holds the audit writer and the row waits in the audit outbox, or `not_written` with the cause in the log.
 

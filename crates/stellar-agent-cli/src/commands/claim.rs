@@ -2,7 +2,7 @@
 //!
 //! Standard testnet also accepts `--build-only` for unsigned XDR, `--sign-only`
 //! for signed XDR and `--submit-only` for submission and polling.
-//! Protected testnet refuses all stages at entry and latches full writes
+//! Protected testnet refuses these staged modes at entry
 //! with `profile.protected_writes_unavailable`.
 //!
 //! # Output
@@ -325,9 +325,9 @@ pub(crate) struct ClaimArgs {
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
     rpc_url: Option<String>,
     /// Business id naming this value operation: 1 to 64 printable ASCII
-    /// characters, no space. Required on mainnet, where a retry with the
-    /// same id prints the stored operation instead of doing new work; on
-    /// another network it is validated and echoed.
+    /// characters, no space. Required on a protected profile, where a retry
+    /// with the same id prints the stored operation. Standard testnet
+    /// validates and echoes a supplied id.
     #[arg(long = "business-id", value_name = "ID")]
     pub business_id: Option<String>,
 }
@@ -446,7 +446,7 @@ where
     // Standard testnet build-only keeps its halt exemption after endpoint validation.
     if !args.build_only
         && let Err(e) =
-            crate::common::profile_access::ensure_cli_write_admitted(profile, &resolved.name)
+            stellar_agent_core::profile::halt::ensure_write_admitted(profile, &resolved.name)
     {
         return ClaimOutcome::failed(Envelope::<()>::err(&e));
     }
@@ -791,6 +791,9 @@ pub(crate) mod tests {
                 let expected = match state {
                     "halted" if stage == 0 => "profile.halted",
                     "unreadable" if stage == 0 => "profile.halt_unreadable",
+                    "missing" if stage == 0 => "validation.profile_not_found",
+                    "disk-protected" => "profile.mainnet_enablement_invalid",
+                    "downgraded" if stage == 0 => "validation.config_invalid",
                     _ => "profile.protected_writes_unavailable",
                 };
                 assert_eq!(

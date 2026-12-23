@@ -810,7 +810,6 @@ refusal follows the signature and precedes intent consumption, so the claimed
 intent keeps its capacity reserved until consumption records the debit or expiry converts the claim to spend.
 Window charges then age out; total-budget debits remain charged. A refusal after the authorized row also records
 `x402_authorization_withheld` with stage `anchor_unavailable`.
-Protected testnet writes currently refuse with `profile.protected_writes_unavailable`.
 MPP's charge row keeps its existing flow.
 
 **Recovery.** Restore keyring access and retry. A live writer retries the

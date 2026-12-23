@@ -252,7 +252,7 @@ pub struct X402AuthenticatedPaymentArgs {
     /// Business id naming this value operation: 1 to 64 printable ASCII
     /// characters, no space. Required on protected profiles, where the same id
     /// resumes or replays the operation. Standard testnet validates and
-    /// echoes a supplied id. Protected testnet writes remain unavailable.
+    /// echoes a supplied id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub business_id: Option<String>,
 }

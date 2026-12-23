@@ -25,7 +25,6 @@
 //! variable are read earlier. Mainnet refuses with
 //! `network.mainnet_write_forbidden`, and testnet with mainnet protections
 //! with `profile.protected_writes_unavailable`.
-//! The public write latch also refuses full protected testnet payments.
 //! Without `mainnet-write`, mainnet refuses with `network.mainnet_write_forbidden`.
 //! Checked execution uses the stored profile of an
 //! explicit `--profile` selection, a verified signed policy with a
@@ -581,7 +580,7 @@ where
     // Standard testnet build-only keeps its halt exemption after endpoint validation.
     if !args.build_only
         && let Err(e) =
-            crate::common::profile_access::ensure_cli_write_admitted(profile, &resolved.name)
+            stellar_agent_core::profile::halt::ensure_write_admitted(profile, &resolved.name)
     {
         print_error(&Envelope::<()>::err(&e), args.output);
         return 1;
@@ -590,7 +589,7 @@ where
 }
 
 /// The caller must enforce the halt marker (except ordinary build-only),
-/// the protected testnet write latch, the mainnet refusal in builds without
+/// the mainnet refusal in builds without
 /// `mainnet-write` and endpoint flag validation before dispatch.
 pub(crate) async fn run_admitted(
     args: &PayArgs,
@@ -959,7 +958,7 @@ fn print_error(envelope: &Envelope<()>, format: OutputFormat) {
 }
 
 /// The caller must enforce the halt marker,
-/// the protected testnet write latch, the mainnet refusal in builds without
+/// the mainnet refusal in builds without
 /// `mainnet-write` and endpoint flag validation before dispatch.
 async fn run_checked<C: CheckedChain>(
     args: &PaymentFlags<'_>,
@@ -1166,10 +1165,12 @@ pub(crate) mod tests {
                 .await;
                 let result = crate::test_rpc::last_rendered();
                 assert_eq!(exit, 1);
-                // The staged refusal precedes the halt check, so it needs no latch.
                 let expected = match state {
                     "halted" if stage == 0 => "profile.halted",
                     "unreadable" if stage == 0 => "profile.halt_unreadable",
+                    "missing" if stage == 0 => "validation.profile_not_found",
+                    "disk-protected" => "profile.mainnet_enablement_invalid",
+                    "downgraded" if stage == 0 => "validation.config_invalid",
                     _ => "profile.protected_writes_unavailable",
                 };
                 assert_eq!(
@@ -1193,14 +1194,13 @@ pub(crate) mod tests {
         }
     }
 
-    /// A protected testnet profile pays once, in both builds: latched without
-    /// the acceptance variable, refused without consent, and sent once after a
+    /// A protected testnet payment refuses without consent and sends once after a
     /// separate `approve`. Every changed fact fails the proof.
     #[cfg(feature = "testnet-acceptance")]
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
-    async fn unlocked_protected_testnet_pays_once_after_a_separate_consent() {
+    async fn protected_testnet_pays_once_after_a_separate_consent() {
         use crate::common::mainnet_presence::driver;
         use crate::common::mainnet_write::set_test_routes;
         use crate::common::payment_proof::{
@@ -1392,20 +1392,9 @@ pub(crate) mod tests {
             "endpoints_disagree"
         );
 
-        let (code, latched) = pay().await;
-        assert_eq!(code, 1);
-        assert_eq!(
-            latched["error"]["code"], "profile.protected_writes_unavailable",
-            "{latched}"
-        );
         assert_eq!(
             parked_payment(name, profile, &expected).unwrap_err(),
             "operation_missing"
-        );
-
-        let _unlock = stellar_agent_test_support::env_guard::ScopedEnvVar::new(
-            "STELLAR_AGENT_TEST_PROTECTED_WRITES",
-            Some(std::ffi::OsStr::new("1")),
         );
         let canceled = driver::install(Box::new(|_| {
             Err(WalletError::Approval(ApprovalFailure::PresenceCanceled))

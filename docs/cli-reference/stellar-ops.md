@@ -5,7 +5,7 @@ for build configuration, admitted operations, and exclusions.
 
 For `pay`, `claim`, `accounts create`, and `trustline`, reconciled profile
 loading precedes pure structural and build refusals. These precede endpoint
-flags, then disk halt and the loaded profile's write latch.
+flags, then disk halt and the loaded profile's protections.
 Mainnet staged pay/claim modes refuse in both builds. Protected testnet staged pay and claim
 modes refuse with `profile.protected_writes_unavailable` before flags or halt. Mainnet Friendbot creation
 returns `network.friendbot_mainnet_forbidden` before flags or halt in both builds.
@@ -30,13 +30,12 @@ Only full-mode `pay`, `claim`, sponsored `accounts create`, and `trustline`
 can sign and submit on mainnet; separate build, sign, and submit modes cannot.
 [Mainnet setup and policy requirements](index.md#mainnet-write-behavior) apply to every action.
 CLI policy `Allow` signs directly; `RequireApproval` asks the operator to confirm with a passkey.
-Runtime signing refuses environment-variable seeds on protected profiles with `validation.mainnet_secret_env_refused` before keyring or network access; protected-testnet writes first refuse with `profile.protected_writes_unavailable`.
-On mainnet, `pay`, `claim`, and `accounts create` use the enrolled keyring signer when no signer flag is given.
-Protected-testnet runtime writes are disabled.
+Runtime signing refuses environment-variable seeds on protected profiles with `validation.mainnet_secret_env_refused` before keyring or network access.
+On a protected profile, `pay`, `claim`, and `accounts create` use the enrolled keyring signer when no signer flag is given.
 A Ledger signer requires an enrolled identity.
 Enrollment accepts only `--secret-env`, so a Ledger key cannot be enrolled as a protected signer.
 
-On a mainnet profile these four verbs require `--business-id <ID>`, which
+On a protected profile these four verbs require `--business-id <ID>`, which
 names one value operation. The id has 1 to 64 printable ASCII characters
 without a space. A missing id refuses with `validation.business_id_required`
 and a malformed one with `validation.business_id_invalid`, after the argument
@@ -65,7 +64,7 @@ otherwise the run refuses with `recovery.retry_refused` and sends nothing. The r
 succeeded operation and `1` otherwise. Success output from `pay`, `claim`,
 sponsored `accounts create`, and `trustline` echoes a supplied id in
 `data.business_id` on mainnet and testnet. The field is omitted when no id is
-supplied. Off mainnet a supplied id is validated, and no record exists.
+supplied. Standard testnet validates a supplied id without storing a record.
 
 The four full-mode verbs include numeric `total_fee_stroops`, equal to unsigned
 `tx.fee`, in policy arguments on both networks. `pay --build-only` and
@@ -132,7 +131,7 @@ Several flags recur across the commands on this page with the same meaning. Thei
 - `--network <NETWORK>`: optional assertion of the loaded profile's chain; a mismatch refuses before signing.
 - `--rpc-url <URL>`: optional standard-testnet endpoint override; protected profiles refuse its presence. Without it, the profile endpoint applies. Credentials are refused. An overriding URL gets the keyring credential only when it equals the profile's `rpc_url`.
 - `--output <FORMAT>`: `json` (default) or `table`.
-- `--business-id <ID>`: names one value operation on `pay`, `claim`, `trustline` and `accounts create`. Required on mainnet; see [Mainnet actions](#mainnet-actions).
+- `--business-id <ID>`: names one value operation on `pay`, `claim`, `trustline` and `accounts create`. Required on a protected profile. See [Mainnet actions](#mainnet-actions).
 - `--timeout-seconds <SECONDS>`: bounds submission. On sponsored `accounts create`, `pay`, `claim`, and `trustline`, it bounds the send and the confirmation poll. Default: the profile's `submit_timeout_seconds` on those four commands, then `60`.
 
   On those four classic value commands, each CLI endpoint identity check and each readiness check gets its own fixed 30-second pre-send budget, independent of `--timeout-seconds` and `submit_timeout_seconds`. The submit layer starts a separate 30-second budget shared by its endpoint identity probe and signer-set read. Source-account reads that use the readiness deadline share that check's budget. These budgets do not cover every ancillary read before signing. On mainnet, an earlier signed send-by deadline ends the submit layer's budget first and returns `network.mainnet_authorization_refused`.
@@ -163,19 +162,19 @@ Account-management group. Subcommands: `create`, `deploy-c`.
 
 Creates a new Stellar account in one of two mutually exclusive modes: a sponsored `CreateAccount` operation, or Friendbot funding.
 
-- Signing: Sponsored mode signs the `CreateAccount` operation with the sponsor's key. Standard testnet takes it from `--secret-env` or `--sign-with-ledger`. Mainnet uses the enrolled keyring seed, or a Ledger with `--sign-with-ledger`. Friendbot mode signs nothing and needs no key.
+- Signing: Sponsored mode signs the `CreateAccount` operation with the sponsor's key. Standard testnet takes it from `--secret-env` or `--sign-with-ledger`. A protected profile uses the enrolled keyring seed, or a Ledger with `--sign-with-ledger`. Friendbot mode signs nothing and needs no key.
 - Policy (sponsored mode only): After `--starting-balance`, the new account's public key and `--sponsor` are validated and before signing, the sponsored `CreateAccount` is evaluated against `--profile`'s policy engine. This is the same evaluation the `stellar_create_account` MCP tool runs. When no profile was named and no `default.toml` exists, an in-memory `Noop`-engine testnet profile is synthesized. So sponsored mode works without an authored profile file until an operator opts into `policy.engine = "v1"`. A profile named through `--profile` or `STELLAR_AGENT_PROFILE` whose file does not exist is refused (`profile.load_failed`). A profile file whose owner-key coordinate names a different profile is refused (`profile.name_mismatch`). Friendbot mode is not gated: it debits no wallet-held funds.
-- Network: Default builds enable the `mainnet-write` feature and admit configured mainnet sponsored creation. Builds with `--no-default-features` refuse it with `network.mainnet_write_forbidden`. Friendbot mode refuses mainnet with `network.friendbot_mainnet_forbidden` and protected testnet with `profile.protected_writes_unavailable`. Friendbot funding is testnet-only. The Friendbot server pays its starting balance to an existing account below it. An HTTP 400 containing `already funded` or `createAccountAlreadyExist`, ignoring ASCII case, exits `1` with `network.friendbot_account_already_funded`. The latter can follow an earlier creation attempt. Check the account balance before continuing.
+- Network: Default builds enable the `mainnet-write` feature and admit configured mainnet sponsored creation. Builds with `--no-default-features` refuse it with `network.mainnet_write_forbidden`. Both builds admit configured protected testnet sponsorship. Friendbot mode refuses mainnet with `network.friendbot_mainnet_forbidden` and protected testnet with `profile.protected_writes_unavailable`. Friendbot funding is testnet-only. The Friendbot server pays its starting balance to an existing account below it. An HTTP 400 containing `already funded` or `createAccountAlreadyExist`, ignoring ASCII case, exits `1` with `network.friendbot_account_already_funded`. The latter can follow an earlier creation attempt. Check the account balance before continuing.
 - Account identity: Provide the new account's G-strkey as the positional argument, or pass `--generate` to mint a fresh ed25519 keypair in-process. Exactly one is required.
 - Secret-key discipline: `--generate` returns the new S-strkey only in the `data.secret_key` field of a successful JSON output. It is never emitted in `--output table` and never logged. A run that fails after the send returns no secret, although the account can exist. To exclude that loss, create and save the key first and pass its G-strkey. Capture the secret from the JSON output and store it securely. The command output holds the seed, so do not write it to a log or a shared terminal.
 
 Sponsored creation on a protected profile requires an existing destination G-strkey,
 because a retry with `--generate` would name another account.
-In a feature-enabled build, `--generate` refuses on mainnet with
+On protected testnet and on mainnet with `mainnet-write`, `--generate` refuses with
 `accounts.create.generate_refused_on_mainnet`, after the signer flags and the
-mainnet write context are checked. A refused signer flag, such as
+protected write context are checked. A refused signer flag, such as
 `--secret-env` (`validation.mainnet_secret_env_refused`), or a context refusal,
-such as `profile.mainnet_oracle_required`, therefore answers first. With the
+such as `profile.mainnet_oracle_required`, therefore answers first. On mainnet with the
 feature off, the build refusal `network.mainnet_write_forbidden` comes before
 all of them.
 
@@ -183,7 +182,7 @@ Argument groups (enforced by the parser):
 
 - Mode (required, exactly one): `--sponsor` xor `--fund-with-friendbot`.
 - Account (required, exactly one): positional `<NEW_G_STRKEY>` xor `--generate`.
-- Signer (sponsored mode, at most one): `--secret-env` xor `--sign-with-ledger`. Standard testnet needs one. Mainnet without one signs with the enrolled keyring seed.
+- Signer (sponsored mode, at most one): `--secret-env` xor `--sign-with-ledger`. Standard testnet needs one. Without either flag, a protected profile signs with the enrolled keyring seed.
 
 | Flag / arg | Meaning | Required | Default |
 |---|---|---|---|
@@ -199,7 +198,7 @@ Argument groups (enforced by the parser):
 | `--friendbot-url <URL>` | Friendbot endpoint URL (Friendbot mode); validated against the allow-list (`friendbot.stellar.org`, `friendbot-futurenet.stellar.org`), refusing others with `network.rpc_unreachable` | optional | `https://friendbot.stellar.org` |
 | `--network <NETWORK>` | Must match the profile chain | optional | profile chain |
 | `--fee <STROOPS\|auto[:pNN]>` | Sponsored per-op fee | optional | profile `classic_fee_per_op_stroops`, else 100 |
-| `--business-id <ID>` | Business id naming the operation; echoed on success on mainnet and testnet, including Friendbot mode on testnet | mainnet | none |
+| `--business-id <ID>` | Business id naming the operation; echoed on success on mainnet and testnet, including Friendbot mode on standard testnet | protected profiles | none |
 | `--timeout-seconds <SECONDS>` | Send and confirmation poll timeout (sponsored mode) | optional | profile `submit_timeout_seconds`, else `60` |
 | `--rpc-url <URL>` | Standard-testnet RPC override; protected profiles refuse | optional | profile endpoint |
 | `--output <FORMAT>` | `json` or `table` | optional | `json` |
@@ -211,7 +210,7 @@ A sponsored creation refuses a starting balance below two base reserves (1 XLM),
 After the policy decision, a sponsor that cannot spend the starting balance and the fee above its own reserve refuses with `ledger.insufficient_balance`.
 This check precedes the fee cap.
 If the signed policy changes between its evaluation and the submission record on standard testnet, the creation refuses with `submission.record_unavailable` before the signer.
-On mainnet the business id lookup precedes the sponsor read and the fee read.
+On a protected profile the business id lookup precedes the sponsor read and the fee read.
 A repeated id resumes an operation that can still go on, such as one waiting for approval. The run then reads the sponsor and an `auto` fee again and can sign and send.
 For any other operation it prints the stored state without those reads.
 
@@ -419,14 +418,14 @@ Argument groups (enforced by the parser):
 | `--memo-id <U64>` | ID memo; see [memo rules](#common-memo-rules) | one of the memo group | none |
 | `--memo-hash <64_HEX>` | Hash memo; see [memo rules](#common-memo-rules) | one of the memo group | none |
 | `--memo-return <64_HEX>` | Return-hash memo; see [memo rules](#common-memo-rules) | one of the memo group | none |
-| `--secret-env <VAR>` | Env-var name holding the source S-strkey; refused on protected profiles; mainnet signs with the enrolled seed in the keyring | signer group | none |
+| `--secret-env <VAR>` | Env-var name holding the source S-strkey; protected profiles refuse this flag and default to the enrolled keyring seed | signer group | none |
 | `--sign-with-ledger` | Sign with a connected Ledger | signer group | `false` |
 | `--account-index <INDEX>` | Ledger BIP-44 account index | optional | `0` |
 | `--build-only` | Emit the unsigned envelope XDR and exit | stage group | `false` |
 | `--sign-only <BASE64_XDR>` | Sign the given XDR, emit signed XDR | stage group | none |
 | `--submit-only <BASE64_XDR>` | Submit the given signed XDR | stage group | none |
 | `--fee <STROOPS\|auto[:pNN]>` | Classic per-op fee | optional | profile `classic_fee_per_op_stroops`, else 100 |
-| `--business-id <ID>` | Business id naming the operation; see [Mainnet actions](#mainnet-actions) | mainnet | none |
+| `--business-id <ID>` | Business id naming the operation; see [Mainnet actions](#mainnet-actions) | protected profiles | none |
 | `--network <NETWORK>` | Must match the profile chain | optional | profile chain |
 | `--timeout-seconds <SECONDS>` | Send and confirmation poll timeout | optional | profile `submit_timeout_seconds`, else `60` |
 | `--rpc-url <URL>` | Standard-testnet RPC override; protected profiles refuse | optional | profile endpoint |
@@ -543,14 +542,14 @@ before reservation or submission.
 | `<BALANCE_ID>` (positional) | Claimable balance ID (72-hex, 64-hex, or `B...` strkey) | yes | none |
 | `--profile <NAME>` | Profile to evaluate operator policy against | optional | `STELLAR_AGENT_PROFILE`, else `default` |
 | `--source <G_STRKEY>` | Claiming account; must be a claimant | yes | none |
-| `--secret-env <VAR>` | Env-var name holding the source S-strkey; refused on protected profiles; mainnet signs with the enrolled seed in the keyring | signer group | none |
+| `--secret-env <VAR>` | Env-var name holding the source S-strkey; protected profiles refuse this flag and default to the enrolled keyring seed | signer group | none |
 | `--sign-with-ledger` | Sign with a connected Ledger | signer group | `false` |
 | `--account-index <INDEX>` | Ledger BIP-44 account index | optional | `0` |
 | `--build-only` | Emit the unsigned envelope XDR and exit | stage group | `false` |
 | `--sign-only <BASE64_XDR>` | Sign the given XDR, emit signed XDR | stage group | none |
 | `--submit-only <BASE64_XDR>` | Submit the given signed XDR | stage group | none |
 | `--fee <STROOPS\|auto[:pNN]>` | Classic per-op fee | optional | profile `classic_fee_per_op_stroops`, else 100 |
-| `--business-id <ID>` | Business id naming the operation; see [Mainnet actions](#mainnet-actions) | mainnet | none |
+| `--business-id <ID>` | Business id naming the operation; see [Mainnet actions](#mainnet-actions) | protected profiles | none |
 | `--network <NETWORK>` | Must match the profile chain | optional | profile chain |
 | `--timeout-seconds <SECONDS>` | Send and confirmation poll timeout | optional | profile `submit_timeout_seconds`, else `60` |
 | `--rpc-url <URL>` | Standard-testnet RPC override; protected profiles refuse | optional | profile endpoint |
@@ -650,7 +649,7 @@ witness.
 | `--limit-stroops <I64>` | Explicit trustline limit; `0` removes the trustline | optional | unlimited (`i64::MAX`) |
 | `--profile <NAME>` | Profile to load | optional | `STELLAR_AGENT_PROFILE`, else `default` |
 | `--fee <STROOPS\|auto[:pNN]>` | Classic per-op fee | optional | profile `classic_fee_per_op_stroops`, else 100 |
-| `--business-id <ID>` | Business id naming the operation; see [Mainnet actions](#mainnet-actions). A replay prints JSON. | mainnet | none |
+| `--business-id <ID>` | Business id naming the operation; see [Mainnet actions](#mainnet-actions). A replay prints JSON. | protected profiles | none |
 | `--timeout-seconds <SECONDS>` | Send and confirmation poll timeout | optional | profile `submit_timeout_seconds`, else `60` |
 
 Example: establish a USDC trustline:

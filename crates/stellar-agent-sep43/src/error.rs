@@ -277,7 +277,7 @@ pub enum Sep43Error {
     ///
     /// The `signTransaction`, `signAuthEntry` and `signMessage` entries refuse it
     /// before any key access. The message contains `profile.protected_writes_unavailable`,
-    /// the canonical code shared with the wallet's write latch.
+    /// the canonical code shared with unsupported wallet writes.
     ///
     /// Maps to SEP-43 error code `-3`.
     #[error(

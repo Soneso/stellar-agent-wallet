@@ -1,5 +1,5 @@
 //! Subprocess integration tests for profile protections: `profile init`,
-//! `profile show`, explicit selection, and the CLI runtime write latch.
+//! `profile show`, explicit selection, and CLI write admission.
 
 #![allow(
     clippy::unwrap_used,
@@ -156,7 +156,7 @@ fn init_authors_a_protected_testnet_profile() {
         init.envelope["data"]["next_steps"][0]
             .as_str()
             .unwrap()
-            .contains(PROTECTED_WRITES_UNAVAILABLE_CODE),
+            .contains("rotate-audit-key"),
         "{}",
         init.envelope
     );
@@ -418,7 +418,7 @@ fn protected_v1_init_authors_actual_chain_draft() {
                     .contains("enable-protections")
             );
             assert!(
-                data["next_steps"]
+                !data["next_steps"]
                     .to_string()
                     .contains(PROTECTED_WRITES_UNAVAILABLE_CODE)
             );
@@ -629,7 +629,7 @@ fn the_environment_never_selects_a_protected_testnet_profile() {
 }
 
 #[test]
-fn a_write_verb_refuses_on_a_protected_testnet_profile_before_signer_and_rpc() {
+fn protected_writes_check_route_support_before_signer_and_rpc() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let counter = ConnectionCounter::start().unwrap();
     let rpc_url = counter.https_uri().replacen("https://", "http://", 1);
@@ -692,9 +692,16 @@ fn a_write_verb_refuses_on_a_protected_testnet_profile_before_signer_and_rpc() {
     for args in runs {
         let run = run_in(home.path(), &args);
         assert_eq!(run.code, 1, "{args:?}: {} {}", run.stdout, run.stderr);
+        let expected = if args == pay_args("prot") {
+            "validation.mainnet_secret_env_refused"
+        } else if args == trustline_args("prot") {
+            "profile.mainnet_oracle_required"
+        } else {
+            PROTECTED_WRITES_UNAVAILABLE_CODE
+        };
         assert_eq!(
             run.error_code(),
-            Some(PROTECTED_WRITES_UNAVAILABLE_CODE),
+            Some(expected),
             "{args:?}: {} {}",
             run.stdout,
             run.stderr
@@ -709,7 +716,7 @@ fn a_write_verb_refuses_on_a_protected_testnet_profile_before_signer_and_rpc() {
     assert_eq!(
         counter.accepted().unwrap(),
         0,
-        "a latched write verb must send zero RPC requests"
+        "a refused write verb must send zero RPC requests"
     );
 
     let standard = Profile::builder_testnet_named("std", "s", "a", "n", "a")
@@ -726,7 +733,7 @@ fn a_write_verb_refuses_on_a_protected_testnet_profile_before_signer_and_rpc() {
     assert_eq!(
         std_pay.error_code(),
         Some("network.endpoint_identity_unavailable"),
-        "expected the standard profile to pass the latch and reach the endpoint check: {}",
+        "expected the standard profile to reach the endpoint check: {}",
         std_pay.stdout
     );
 
@@ -735,7 +742,7 @@ fn a_write_verb_refuses_on_a_protected_testnet_profile_before_signer_and_rpc() {
     assert_eq!(
         std_trustline.error_code(),
         Some("network.endpoint_identity_unavailable"),
-        "expected the standard profile to pass the latch and reach the endpoint check: {}",
+        "expected the standard profile to reach the endpoint check: {}",
         std_trustline.stdout
     );
     assert!(
@@ -806,7 +813,7 @@ fn protection_load_errors_report_config_invalid_on_every_write_surface() {
     }
 }
 
-/// The synthesized `default` profile passes the latch only when no stored
+/// The synthesized `default` profile passes admission only when no stored
 /// profile entry exists. A `default.toml` symlink into a directory without
 /// search permission refuses `pay` before any RPC request.
 #[cfg(unix)]

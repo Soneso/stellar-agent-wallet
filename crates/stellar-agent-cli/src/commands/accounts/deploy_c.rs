@@ -1266,11 +1266,11 @@ mod tests {
             assert_eq!(code, 0);
         }
 
-        // A protected profile whose file is gone keeps its latch.
-        let profile = Profile::builder_testnet_named("latched", "s", "a", "n", "a")
+        // A protected profile whose file is gone still refuses deployment.
+        let profile = Profile::builder_testnet_named("protected", "s", "a", "n", "a")
             .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
             .build();
-        let (args, _seed) = deploy_args(Some("latched".to_owned()), true);
+        let (args, _seed) = deploy_args(Some("protected".to_owned()), true);
         crate::common::render::take_rendered_for_test();
         let code = run_with_dependencies(&args, |_| Ok(profile.clone()), || Ok(())).await;
         assert_eq!(code, 1);

@@ -8,8 +8,7 @@
 //! Classic resolution and atomic canonical mint work on both checked chains, and
 //! so do Soroban intent resolution, intent consumption, submission derivation
 //! and payload-release consumption. These library entries bind the actual
-//! network, payer, invocation, nonce and signature expiration ledger; the public
-//! protected Testnet workflows that would call them stay latched. Message mint,
+//! network, payer, invocation, nonce and signature expiration ledger. Message mint,
 //! consumption and receipt validation also bind the checked actual chain.
 //!
 //! Public type controls (no execution or receipt production):

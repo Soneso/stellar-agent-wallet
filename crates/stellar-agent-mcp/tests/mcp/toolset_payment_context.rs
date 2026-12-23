@@ -954,7 +954,7 @@ fn code(body: &serde_json::Value) -> &str {
 /// The strict outer evaluation adds no execution route. Off mainnet an
 /// early outer denial still refuses both toolset payment actions before the
 /// routed evaluation, the routed account read, grant work, approval, nonce
-/// use or send, and evaluates the outer rule once. On a protected testnet
+/// use or send, and evaluates the outer rule once. On an unenabled protected testnet
 /// profile, and on mainnet in a build without `mainnet-write`, the direct
 /// and toolset payment calls refuse before any policy evaluation, account
 /// read or send. An admitted toolset preparation evaluates the outer rule
@@ -1052,7 +1052,7 @@ async fn toolset_outer_change_preserves_execution_boundaries() {
         [true, false]
     );
 
-    // Profiles the admission latches refuse.
+    // Profiles without write evidence.
     let mut cases = vec![(
         "protected testnet",
         Profile::builder_testnet_named(

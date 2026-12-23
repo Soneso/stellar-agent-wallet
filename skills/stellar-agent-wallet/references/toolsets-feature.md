@@ -295,11 +295,11 @@ A pending request without these fields cannot be approved; invoke again to reque
 fresh consent.
 
 A matching grant suppresses the first-invoke re-prompt. The routed payment and
-outer invocation policies compose; off mainnet the outer rule is checked early,
+outer invocation policies compose; on standard testnet the outer rule is checked early,
 then strictly with the routed account read, so an outer floor or reserve
 applies. `Allow` submits unattended, while either
 policy's `RequireApproval` requires consent bound to the executed envelope,
-or on mainnet to the stored intent retained by either payment preparation route.
+or on a protected profile to the stored intent retained by either payment preparation route.
 Preparation requires `propose-transaction` without a signing grant. Commit
 checks its own grant under the profile's protection requirements, which the
 recheck requires unchanged. It retains its lease until submission returns,
@@ -307,7 +307,7 @@ after the send, any oracle reads and the outcome report, and releases it before
 later recovery. Its signing authority stops at the earliest policy or grant
 end; the lease neither renews that end nor stops the clock. Limits from both
 policies account for one payment.
-Both direct and toolset mainnet payment preparations store canonical intent.
+On protected profiles, both direct and toolset payment preparations store canonical intent.
 Either route resumes the same record and retains its approval interval.
 A toolset commit probes the endpoint before resolving its business ID.
 A matching live preparation already consumed returns `nonce.replayed` when its canonical operation resumes, before envelope binding and queueing.

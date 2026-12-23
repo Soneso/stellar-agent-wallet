@@ -451,7 +451,7 @@ Pass `--profile <NAME>` for a non-default profile, `--rpc-url <URL>` to
 override the testnet default. Protected testnet initialization uses
 `--protections mainnet-equivalent` and authors schema version 3.
 Protected testnet V1 initialization authors an actual-chain unsigned draft.
-Enrollment and installation enablement work in both builds; runtime writes remain latched. Pass `--network mainnet
+Enrollment and installation enablement work in both builds. Pass `--network mainnet
 --rpc-url <URL>` for a mainnet profile. Mainnet has no default endpoint, so it
 requires an explicit `https://` `--rpc-url` with no username or password. Pass
 `--engine noop` to skip the V1 owner-key ceremony for now. See [`profile
@@ -963,8 +963,8 @@ Then restart the MCP server. CLI entry checks can refuse missing engine,
 verified policy, or enablement before the resolver runs.
 
 Runtime signing on protected profiles refuses environment seeds with
-`validation.mainnet_secret_env_refused`; on mainnet, omitting a signer flag signs
-with the enrolled seed in the keyring. A Ledger signer must satisfy the enrolled-identity
+`validation.mainnet_secret_env_refused`. Without a signer flag, `pay`, `claim` and sponsored
+`accounts create` use the enrolled seed in the keyring on those profiles. A Ledger signer must satisfy the enrolled-identity
 requirement. `profile enroll-signer` accepts `--secret-env` only and cannot
 enroll a Ledger key. It derives the public address and stores the seed from one
 zeroizing environment snapshot; unset the variable afterward. Whatever the signer,

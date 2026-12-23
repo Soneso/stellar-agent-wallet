@@ -201,7 +201,7 @@ SEP-43 `signMessage` signs the same prefixed digest, so both tools return the sa
 
 ## x402 v2 Exact Stellar: agent payments
 
-Protected testnet writes currently refuse with `profile.protected_writes_unavailable`. Behind the write latch, both x402 payment tools use the retained mainnet payment flow on protected testnet in either build.
+Both x402 payment tools use the retained mainnet payment flow on protected testnet in either build.
 
 Payer-side construction and signing of a `PAYMENT-SIGNATURE` payload for the x402 v2 Exact Stellar scheme, wire-compatible with the published `@x402/stellar` package. The wallet is the **payer**; the MCP host performs the actual HTTP request/retry to the facilitator.
 

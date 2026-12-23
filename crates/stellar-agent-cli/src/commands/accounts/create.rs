@@ -501,7 +501,7 @@ where
         }
     };
     if let Err(e) =
-        crate::common::profile_access::ensure_cli_write_admitted(&profile, &resolved.name)
+        stellar_agent_core::profile::halt::ensure_write_admitted(&profile, &resolved.name)
     {
         print_error(&Envelope::<()>::err(&e), args.output);
         return 1;
@@ -509,7 +509,7 @@ where
     tracing::debug!(profile = %resolved.name, profile_source = resolved.source.as_str(), "accounts create: profile resolved");
     // On standard testnet a supplied business id is validated and echoed, and
     // no record exists.
-    if !context.chain_id.is_mainnet()
+    if !profile.protection_requirements().is_protected()
         && let Err(e) = entry_business_id(&profile, args.business_id.as_deref())
     {
         print_error(&Envelope::<()>::err(&e), args.output);
@@ -773,8 +773,7 @@ impl CreateArgs {
 
 /// Runs sponsored mode through the payment workflow and prints its result.
 ///
-/// The caller must enforce the halt marker, the protected testnet write
-/// latch, the mainnet refusal in builds without `mainnet-write` and endpoint
+/// The caller must enforce the halt marker, the mainnet refusal in builds without `mainnet-write` and endpoint
 /// flag validation before dispatch.
 pub(crate) async fn run_admitted(
     args: &CreateArgs,
@@ -977,6 +976,9 @@ pub(crate) mod tests {
                 let expected = match state {
                     "halted" => "profile.halted",
                     "unreadable" => "profile.halt_unreadable",
+                    "missing" if stage == 0 => "validation.profile_not_found",
+                    "disk-protected" => "profile.mainnet_enablement_invalid",
+                    "downgraded" if stage == 0 => "validation.config_invalid",
                     _ => "profile.protected_writes_unavailable",
                 };
                 assert_eq!(
@@ -4205,8 +4207,6 @@ pub(crate) mod tests {
         assert_eq!(err_rendered[0]["error"]["code"], "network.rpc_unreachable");
     }
 
-    /// The refusal stands in the Friendbot route itself, so it does not depend
-    /// on the write latch of the command.
     #[tokio::test]
     #[serial_test::serial]
     async fn friendbot_refuses_a_protected_testnet_profile() {

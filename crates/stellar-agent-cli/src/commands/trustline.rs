@@ -131,9 +131,9 @@ pub(crate) struct TrustlineArgs {
     #[arg(long, value_name = "SECONDS")]
     pub(crate) timeout_seconds: Option<u64>,
     /// Business id naming this value operation: 1 to 64 printable ASCII
-    /// characters, no space. Required on mainnet, where a retry with the
-    /// same id prints the stored operation instead of doing new work; on
-    /// another network it is validated and echoed.
+    /// characters, no space. Required on a protected profile, where a retry
+    /// with the same id prints the stored operation. Standard testnet
+    /// validates and echoes a supplied id.
     #[arg(long = "business-id", value_name = "ID")]
     pub(crate) business_id: Option<String>,
 }
@@ -212,7 +212,7 @@ where
         return write_envelope(out, &Envelope::<()>::err(&e), 1);
     }
     if let Err(e) =
-        crate::common::profile_access::ensure_cli_write_admitted(&profile, &resolved.name)
+        stellar_agent_core::profile::halt::ensure_write_admitted(&profile, &resolved.name)
     {
         return write_envelope(out, &Envelope::<()>::err(&e), 1);
     }
@@ -221,7 +221,7 @@ where
     run_admitted(args, &resolved, &profile, &context, init_keyring, out).await
 }
 
-/// The caller must enforce the halt marker, the protected testnet write latch
+/// The caller must enforce the halt marker
 /// and the mainnet refusal in builds without `mainnet-write` before dispatch.
 async fn run_admitted(
     args: &TrustlineArgs,
@@ -771,6 +771,9 @@ pub(crate) mod tests {
                 let expected = match state {
                     "halted" => "profile.halted",
                     "unreadable" => "profile.halt_unreadable",
+                    "missing" if stage == 0 => "validation.profile_not_found",
+                    "disk-protected" => "profile.mainnet_enablement_invalid",
+                    "downgraded" if stage == 0 => "validation.config_invalid",
                     _ => "profile.protected_writes_unavailable",
                 };
                 assert_eq!(
@@ -4060,7 +4063,7 @@ pub(crate) mod tests {
         lost(&run);
     }
 
-    /// Protected testnet, behind the write latch, reads the stored profile and
+    /// Protected testnet reads the stored profile and
     /// its signed policy, and refuses protocol 31 at the endpoint check.
     #[tokio::test]
     #[serial_test::serial]

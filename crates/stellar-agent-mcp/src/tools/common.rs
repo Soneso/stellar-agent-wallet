@@ -24161,38 +24161,35 @@ pub(super) mod restricted_nonce_tests {
         );
     }
 
-    /// Rules 6 & 8 MCP matrix (both builds): all eight classic MCP tools (both
-    /// commit argument forms) and both x402 tools refuse a
-    /// `ProtectionSetting::MainnetEquivalent` testnet profile with
-    /// `profile.protected_writes_unavailable` before any RPC, signing, or state effect.
+    /// Direct calls in both commit forms need verified enablement before RPC.
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
-    async fn protected_testnet_public_write_latch_matrix() {
+    async fn protected_testnet_requires_write_evidence() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let rpc = wiremock::MockServer::start().await;
         let source = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x71; 32]);
         let mut profile = stellar_agent_core::profile::schema::Profile::builder_testnet_named(
-            "mcp-prot-testnet-latch",
-            "svc-mcp-prot-latch",
+            "mcp-prot-testnet",
+            "svc-mcp-protected",
             &source,
             "nonce-svc",
-            "mcp-prot-testnet-latch",
+            "mcp-prot-testnet",
         )
         .rpc_url(rpc.uri())
         .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
         .with_noop_engine()
         .build();
-        profile.audit_log_path = sandbox.path().join("prot-latch.audit.jsonl");
+        profile.audit_log_path = sandbox.path().join("protected.audit.jsonl");
         let server = WalletServer::new(profile).unwrap();
         assert_all_mcp_value_tools_refuse_before_effects(
             &server,
             &rpc,
             "stellar:testnet",
-            "profile.protected_writes_unavailable",
+            "network.mainnet_write_forbidden",
         )
         .await;
     }

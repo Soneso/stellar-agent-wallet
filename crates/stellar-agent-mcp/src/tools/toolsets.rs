@@ -323,7 +323,7 @@ impl WalletServer {
     ///
     /// - `profile.halted` or `profile.halt_unreadable` for a write after
     ///   any applicable payment build check.
-    /// - `profile.protected_writes_unavailable` for protected testnet writes.
+    /// - `profile.protected_writes_unavailable` for claim and rule actions on protected testnet.
     /// - `network.mainnet_write_forbidden` for incomplete mainnet payment
     ///   setup, rule proposal or any non-payment signing action on mainnet.
     ///   These refusals precede the policy gate.

@@ -278,37 +278,40 @@ const MPP_SUBCOMMANDS: &[(&str, &[&str])] = &[
     ("state prune", &["--reason-stdin"]),
 ];
 
-/// The subcommands the help of `words` lists, without `help`.
-fn listed_subcommands(home: &Path, words: &[String]) -> Vec<String> {
+/// Include commands that can run with or without a subcommand, such as `approve`.
+pub(super) fn runnable_commands(
+    home: &Path,
+    words: &[String],
+) -> std::collections::BTreeSet<String> {
     let mut args = words.to_vec();
     args.push("--help".to_owned());
     let run = run_in(home, &args);
     assert_eq!(run.code, 0, "{words:?} --help: {}", run.describe());
-    run.stdout
+    let mut paths = std::collections::BTreeSet::new();
+    let children = run
+        .stdout
         .lines()
         .skip_while(|line| line.trim_end() != "Commands:")
         .skip(1)
         .take_while(|line| !line.trim().is_empty())
+        .filter(|line| line.starts_with("  ") && !line.starts_with("   "))
         .filter_map(|line| line.split_whitespace().next())
         .filter(|name| *name != "help")
-        .map(str::to_owned)
-        .collect()
-}
-
-/// The leaf subcommands under `words`, each as its words joined by spaces.
-fn leaf_subcommands(home: &Path, words: &[String]) -> std::collections::BTreeSet<String> {
-    let children = listed_subcommands(home, words);
-    if children.is_empty() {
-        return std::iter::once(words.join(" ")).collect();
+        .map(str::to_owned);
+    for child in children {
+        let mut path = words.to_vec();
+        path.push(child);
+        paths.extend(runnable_commands(home, &path));
     }
-    children
-        .into_iter()
-        .flat_map(|child| {
-            let mut path = words.to_vec();
-            path.push(child);
-            leaf_subcommands(home, &path)
-        })
-        .collect()
+    if paths.is_empty()
+        || run
+            .stdout
+            .lines()
+            .any(|line| line.starts_with("Usage:") && line.contains("[COMMAND]"))
+    {
+        paths.insert(words.join(" "));
+    }
+    paths
 }
 
 /// Every `mpp` subcommand the CLI exposes refuses a mainnet profile
@@ -319,7 +322,7 @@ fn every_mpp_subcommand_refuses_a_mainnet_profile_before_any_connection() {
     use stellar_agent_core::profile::schema::Profile;
 
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    let exposed = leaf_subcommands(home.path(), &["mpp".to_owned()]);
+    let exposed = runnable_commands(home.path(), &["mpp".to_owned()]);
     let listed: std::collections::BTreeSet<String> = MPP_SUBCOMMANDS
         .iter()
         .map(|(words, _)| format!("mpp {words}"))

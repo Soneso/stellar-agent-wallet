@@ -1705,13 +1705,13 @@ pub enum ValidationError {
         named_by: crate::profile::ProfileNameSource,
     },
 
-    /// A protected testnet profile cannot run actions that sign or submit on this build.
+    /// The action does not support protected testnet.
     ///
     /// # Wire code
     ///
     /// `"profile.protected_writes_unavailable"`.
     #[error(
-        "profile `{profile}` selects mainnet-equivalent protections on testnet; this build refuses every action that signs or submits on it"
+        "profile `{profile}` selects mainnet-equivalent protections on testnet; this action requires standard testnet"
     )]
     ProtectedWritesUnavailable {
         /// The protected testnet profile.

@@ -2691,8 +2691,7 @@ async fn checked_payload_construction_has_no_signing_effects() {
 }
 
 /// Checked payload construction preserves authority refusal order,
-/// message-receipt continuation, claim-store ownership (`StoreMismatch`),
-/// and the protected-testnet runtime write latch.
+/// message-receipt continuation and claim-store ownership (`StoreMismatch`).
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(mainnet_clock)]
@@ -2704,8 +2703,6 @@ async fn payload_migration_preserves_predecessor_authority() {
     };
     use crate::policy_state::PersistedWindowStore;
     use std::time::Duration;
-    use stellar_agent_core::error::ValidationError;
-    use stellar_agent_core::profile::protections::runtime_write_latch;
 
     // 1. Classic producer refuses expired authority before any typed payload exists.
     let classic = checked_testnet::TestnetClassicFixture::new("r7-classic").await;
@@ -2865,18 +2862,6 @@ async fn payload_migration_preserves_predecessor_authority() {
     );
     assert_eq!(msg_fx.store_bytes(), msg_s1_before);
     assert!(!msg_s2_path.exists());
-
-    // 4. Protected-Testnet runtime write latch remains intact.
-    let latch_err = runtime_write_latch(
-        auth_fx.f.name(),
-        auth_fx.context.profile().protection_requirements(),
-    )
-    .unwrap_err();
-    assert!(matches!(
-        latch_err,
-        WalletError::Validation(ValidationError::ProtectedWritesUnavailable { .. })
-    ));
-    assert_eq!(latch_err.code(), "profile.protected_writes_unavailable");
 }
 
 #[cfg(feature = "mainnet-write")]

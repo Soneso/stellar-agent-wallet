@@ -8,7 +8,7 @@ for build configuration, admitted operations, and exclusions.
 
 This document describes the cryptographic primitives behind the Stellar Agent Wallet guardrail spine: the approval attestation, the hash-chained audit log, the wallet unlock window, the nonce scheme, the V1 policy evaluator, and the smart-account auth digest. It is written for a maintainer or security reviewer who needs the byte-level detail, not the operator-facing model. For the model itself see [Concepts](../concepts.md); for how the crates fit together see [Architecture](architecture.md).
 
-The CLI and MCP server share attestation, audit, nonce, policy, and auth-digest primitives. The unlock window protects CLI `--secret-env` seeds. MCP signs through keyring handles without `Wallet::unlock`. Testnet is the default. Mainnet operation admission depends on build configuration and installation setup. Policy evaluation, sealed authorization, signing checks, and submit checks are independent boundaries. The wallet's own signing paths sign mainnet payloads only under mainnet authorization. The library signers enforce it too: every `Signer`, the public keyring handle included, signs a mainnet transaction or Soroban authorization payload only under a mainnet authorization. Raw payload constructors refuse mainnet; checked transaction and Soroban payload constructors bind their authorization's actual chain (`AuthorizedSorobanAuthPayload<C>`, with `MainnetSorobanAuthPayload` as its mainnet alias). Public authorized Soroban wrapper signing works for Testnet in both builds and for Mainnet with `mainnet-write`, while public protected-testnet execution remains latched. Code running as the same OS user with access to a keyring entry can read its seed directly. The keyring entry is the custody boundary. Ordinary submission refuses the declared mainnet passphrase or known mainnet host before RPC. Authorized consumers bind each action to its endpoint, signer, policy, authority, audit state, and window reservation. CLI Allow uses policy authority without a passkey ceremony. CLI RequireApproval uses verified passkey consent. Both retain setup, signed policy minimums, and sealed authorization.
+The CLI and MCP server share attestation, audit, nonce, policy, and auth-digest primitives. The unlock window protects CLI `--secret-env` seeds. MCP signs through keyring handles without `Wallet::unlock`. Testnet is the default. Mainnet operation admission depends on build configuration and installation setup. Policy evaluation, sealed authorization, signing checks, and submit checks are independent boundaries. The wallet's own signing paths sign mainnet payloads only under mainnet authorization. The library signers enforce it too: every `Signer`, the public keyring handle included, signs a mainnet transaction or Soroban authorization payload only under a mainnet authorization. Raw payload constructors refuse mainnet; checked transaction and Soroban payload constructors bind their authorization's actual chain (`AuthorizedSorobanAuthPayload<C>`, with `MainnetSorobanAuthPayload` as its mainnet alias). Public authorized Soroban wrapper signing works for Testnet in both builds and for Mainnet with `mainnet-write`. Code running as the same OS user with access to a keyring entry can read its seed directly. The keyring entry is the custody boundary. Ordinary submission refuses the declared mainnet passphrase or known mainnet host before RPC. Authorized consumers bind each action to its endpoint, signer, policy, authority, audit state, and window reservation. CLI Allow uses policy authority without a passkey ceremony. CLI RequireApproval uses verified passkey consent. Both retain setup, signed policy minimums, and sealed authorization.
 
 ## Offline contract payment API
 
@@ -381,7 +381,7 @@ A stored record loads by the shape of its destination, and every use checks the 
 
 Consent views carry complete validated destinations. The payment view decodes `to` from the stored envelope, so a stored summary cannot change it. The `ToolsetFirstInvokeGate` view adds `destination` from the validated stored terms and keeps `destination_redacted` for diagnostics.
 
-The first-invoke grant suppresses only its re-prompt. A toolset-routed payment needs a per-action `PaymentSimulated` approval when the routed payment rule or the outer toolset rule requires approval. That approval binds the executed envelope through `envelope_sha256`; on the canonical record of a mainnet `stellar_pay` preparation it binds the stored intent digest. A composed `Allow` submits under a current grant without another approval.
+The first-invoke grant suppresses only its re-prompt. A toolset-routed payment needs a per-action `PaymentSimulated` approval when the routed payment rule or the outer toolset rule requires approval. That approval binds the executed envelope through `envelope_sha256`; on a protected payment's canonical record it binds the stored intent digest. A composed `Allow` submits under a current grant without another approval.
 
 ### Payment approval recovery
 
@@ -878,7 +878,7 @@ Once both endpoints report a ledger past the signature expiration ledger, recove
 
 The payment intent authorization binds the entry's nonce and signature expiration ledger beside the intent digest, in memory; the ledger record binds the intent digest. `check_preimage_against_authorization` checks the network before the address: a preimage for another network refuses with `chain_mismatch`, on mainnet a foreign or unknown network with `chain_not_mainnet`, a type 10 preimage bound to anything but the enrolled agent account with `preimage_address`, another nonce with `entry_nonce` and another expiration ledger, earlier or later, with `entry_expiration`. A type 9 preimage encodes no address; the approved invocation binds its payer. `sign_soroban_auth_entry_authorized` takes a Testnet authorization in both builds, or a Mainnet one with `mainnet-write`, by value and returns the signature with the matching `Authorization<C, SignedSorobanIntent>`, so one authorization signs one entry. A signed intent is a relinquished signing authority, the only value `consume_soroban_intent` accepts; `into_signed` makes the same transition without signing, so a signed intent alone is no proof that a signature exists.
 
-The x402 library accepts a checked testnet context in both builds. A mainnet context requires `mainnet-write`. Both MCP payment tools use these functions on mainnet. Behind the write latch, both x402 payment tools use the retained mainnet payment flow on protected testnet in either build. Intent consumption, submission derivation and payload release each check the continued header's profile (`profile_mismatch`) and chain (`chain_not_mainnet` on mainnet, `chain_mismatch` on testnet), then that the store is the one that minted the record (`store_mismatch`), before any audit read or store transition. Intent consumption refuses an intent for another network (`intent_network_mismatch`) or consumer (`consumer_mismatch`), and its receipt keeps the entry's nonce and signature expiration ledger. The derivation requires exactly one final authorization entry (`derivation_mismatch` for any other count) equal to the expected entries, whose root is the consumed intent and whose `Address` or `AddressV2` credentials name the enrolled agent account (`preimage_address`) with the consumed nonce (`entry_nonce`) and signature expiration ledger (`entry_expiration`); source-account and delegated credentials refuse with `auth_entries_mismatch`.
+The x402 library accepts a checked testnet context in both builds. A mainnet context requires `mainnet-write`. Both MCP payment tools use these functions on mainnet. Both x402 payment tools use the retained mainnet payment flow on protected testnet in either build. Intent consumption, submission derivation and payload release each check the continued header's profile (`profile_mismatch`) and chain (`chain_not_mainnet` on mainnet, `chain_mismatch` on testnet), then that the store is the one that minted the record (`store_mismatch`), before any audit read or store transition. Intent consumption refuses an intent for another network (`intent_network_mismatch`) or consumer (`consumer_mismatch`), and its receipt keeps the entry's nonce and signature expiration ledger. The derivation requires exactly one final authorization entry (`derivation_mismatch` for any other count) equal to the expected entries, whose root is the consumed intent and whose `Address` or `AddressV2` credentials name the enrolled agent account (`preimage_address`) with the consumed nonce (`entry_nonce`) and signature expiration ledger (`entry_expiration`); source-account and delegated credentials refuse with `auth_entries_mismatch`.
 
 On mainnet, the authenticated tool consumes the Message authorization before the SEP-10 signature. The payment intent is consumed before the signed simulation. The submit authorization is consumed before payload release. See [Authorization records and recovery](#authorization-records-and-recovery) for message receipt facts, ownership, and continuation.
 
@@ -965,7 +965,7 @@ is the one sequence of the two transaction tools and the auth-entry tool. An
 explicit mode selects sign, submit or auth entry. It runs:
 
 1. `unsupported_write_refusal`: every protected profile, read from
-   `security_profile()` and not from the transport's write latch. Mainnet
+   `security_profile()`. Mainnet
    refuses with `network.mainnet_write_forbidden`, protected testnet with
    `profile.protected_writes_unavailable`.
 2. Address forms, then `dispatch_gate` with the tool's own rule.
@@ -1027,7 +1027,7 @@ store failure refuses with `policy.engine_required`.
 
 An approval releases one signature. The submitting tool's recorder binds the
 nonce to the send receipt and tombstones the approval on every sent outcome.
-On mainnet, where canonical records exist, a receipt of a canonical
+On protected profiles, a receipt of a canonical
 operation's attempt keeps the nonce for a successor attempt instead. Its
 tombstone stays owed while the operation is neither terminal nor past its
 execution expiry. The next repair after that writes the tombstone and
@@ -1200,11 +1200,11 @@ marker or the new one.
   The eight classic entries, two x402 entries, and two toolset payment actions
   refuse unsupported mainnet builds before halt. Other routed actions retain halt precedence.
 - **CLI.** The four classic writes check structural/build refusals, then endpoint
-  flags, then disk halt and the loaded latch after reconciliation. The checks
+  flags, then disk halt and the loaded protections after reconciliation. The checks
   precede the keyring, policy engine, signer, and first request.
   Contract account deployment, smart-account deployment, the submission of a
   verifier migration, pool initialization, and MPP authorization check halt and
-  protection on disk, then the latch of the loaded profile. A migration dry run
+  protection on disk, then route support for the loaded profile. A migration dry run
   skips this admission. Every other CLI write that checks the halt marker runs
   the same admission. The check is not inside signer constructors:
   they are shared with the MCP server, which would then read the marker twice
@@ -1229,35 +1229,20 @@ Nor do the CLI verbs that only record or reconcile local state
 `tx status`): they sign and submit nothing, while their MCP counterparts are
 not read-only and refuse.
 
-`ensure_not_halted_in` also hosts the runtime write latch for protected testnet
-profiles (`protections = "mainnet-equivalent"`). After the halt check passes, it
-reads the stored profile's protection requirements via `read_protections_on_disk`
-and refuses a protected testnet profile with
-`profile.protected_writes_unavailable`. When no directory entry exists at the
-profile path (the synthesized first-run fallback), the latch admits the call.
-Any other lookup or read error refuses fail-closed, a directory without search
-permission and a dangling symlink included. In `stellar-agent-mcp`,
-`halt_refusal_for_tool` also runs `runtime_write_latch` against the profile the
-server's security checks read, so a protected testnet profile keeps refusing
-even if the file changes on disk. CLI `ensure_cli_write_admitted` checks disk
-halt first and then the loaded protections, for every CLI verb that signs or submits.
-Missing or downgraded files therefore cannot weaken either loaded snapshot.
+After the halt check, `ensure_write_admitted` reads the stored protections.
+A session loaded as standard testnet cannot write after the stored profile
+gains mainnet protections on either chain. Admission returns
+`profile.mainnet_enablement_invalid` and asks the operator to restart the command
+or server. An unreadable file fails closed. A missing file lets a standard
+session continue and leaves a protected session subject to its loaded checks.
+Supported writes still need their own evidence.
 
-The core feature `protected-testnet-writes` and the variable
-`STELLAR_AGENT_TEST_PROTECTED_WRITES=1` together open the latch for protected
-testnet. Mainnet and every other check stay unchanged. Only the
-`testnet-acceptance` feature of the CLI enables the core feature, and
-`check-feature-discipline.py` refuses a release or publish command that carries it.
-Without the feature, no code reads the variable. With both, only `pay` takes the
-checked route. The other classic verbs and the
-MCP server would write without an approval.
-
-Independently of the latch, `refuse_unsupported_write` returns
+`refuse_unsupported_write` returns
 `network.mainnet_write_forbidden` on mainnet and
 `profile.protected_writes_unavailable` on protected testnet.
 The staged modes of `pay` and `claim` call it at their entry, before the endpoint flags and the halt check.
 For smart-account writes, `accounts deploy-c` and `pool init`, the CLI calls
-`ensure_cli_write_supported`. It runs `ensure_cli_write_admitted` first, then
+`ensure_cli_write_supported`. It runs `ensure_write_admitted` first, then
 checks route support before network flags or signer access.
 Pool initialization checks before the lifecycle lock and
 again on the profile reloaded under it. MCP checks the server's security profile
@@ -1432,7 +1417,7 @@ A Stellar signature commits to a network: the SEP-23 `TransactionSignaturePayloa
 The ordinary and authorized library entries use one signed-byte submission workflow.
 `SubmitGrant<C>` retains the sealed checked chain; `MainnetSubmitGrant` is its Mainnet compatibility alias.
 `RecorderSubmitGrant` carries either checked chain through the object-safe recorder.
-Protected Testnet library submission works in both builds; public protected-Testnet writes remain latched.
+Protected Testnet library submission works in both builds.
 The genuine witness anchor transfers into the durable submission binding in both builds.
 The detached restriction remains owned through the awaited outcome callback and drops on return or cancellation.
 
@@ -1500,7 +1485,7 @@ including the message path, which performs no RPC probe.
 Host disagreement returns `EnablementHostMismatch` before other enablement comparisons.
 Installation nonce, oracle host, fee cap, optional authorization TTL and optional
 thresholds must then match the signed body, in that order, or return `EnablementMismatch`.
-These checks do not mint, sign or submit, and public protected-Testnet execution remains latched.
+These checks do not mint, sign or submit.
 Classic source checks require an unmuxed transaction source matching the signer.
 The authoritative decoder normalizes operation-source overrides to their account key,
 so matching muxed overrides pass; foreign keys refuse. M destinations retain their identity.
@@ -1516,7 +1501,7 @@ and [behavior without mainnet writes](../../crates/stellar-agent-network/src/mai
 These contracts cover private construction, observations, binding checks, expiry, and relinquished Soroban signing authority.
 Checked classic submission accepts protected Testnet through the library in both builds.
 Checked library message resolution, consumption and receipt validation work on protected Testnet in both builds.
-The SEP-10 library can complete authentication on Testnet in both builds and on Mainnet with `mainnet-write`. CLI and MCP writes on protected Testnet remain unavailable.
+The SEP-10 library can complete authentication on Testnet in both builds and on Mainnet with `mainnet-write`.
 
 Claim compares operation identity even when both canonical intent digests are absent.
 A missing, extra or different operation refuses before predecessor, authority and pin checks.
@@ -1608,7 +1593,7 @@ supplied profile and verified policy must agree on chain and protection.
 An unbound policy supplies no protected consent. Signed bytes, receipt versions
 and signature domains remain unchanged.
 
-Protected-testnet execution remains latched. Public listener admission and
+Public listener admission and
 positive CLI testnet ceremony selection retain their existing boundaries.
 `approve --yes` refuses protected testnet before inbox access with
 `approval.presence_required`; standard testnet retains non-interactive approval.
@@ -1833,7 +1818,6 @@ Counter enforcement does not guarantee clone detection.
 
 Without a signed approval origin, mainnet and protected Stellar Testnet profiles use the localhost passkey page for local consent.
 Both builds support this consent without granting transaction-signing authority.
-Protected-testnet signing and submission remain unavailable.
 Protected-testnet remote selection uses the verified current policy's signed origin and the shared protected remote admission checks.
 Mainnet signed-origin consent retains its HTTPS listener.
 Headless consent on a local protected profile requires operator-open mode. Local protected consent refuses `--yes` and `--no-open`. Mainnet remote consent requires a signed approval origin.
@@ -1964,8 +1948,7 @@ when the supplied URL equals the stored URL. Standard Testnet uses ordinary
 its marker has no values without `mainnet-write`, and construction refuses.
 Construction reads configuration only. Consumers still probe endpoint identity
 before data requests. A snapshot grants no policy approval, current enablement,
-signer authority or write admission. Public protected-testnet writes remain
-latched. A second construction detects configuration drift; an existing context
+signer authority or write admission. A second construction detects configuration drift. An existing context
 retains its original snapshot.
 
 An MCP commit's early check refuses without consuming the nonce. The commit reads the clock for the nonce's expiry after the check, so the check's time counts toward that expiry. A refusal by the submit layer's own check comes after the nonce is consumed.
@@ -2105,7 +2088,7 @@ Trustline envelope commits check fees once: standard requirements select the
 early check before source reads and policy; protected requirements select the
 late check after successful policy and required attestation, before nonce
 parsing, rebuild, witness acquisition, and audit readiness. Both stages use the
-same signed-cap owner. Protected-testnet public writes remain latched.
+same signed-cap owner.
 The enabled-policy minimum requires its signed field. The resolver independently evaluates the bound action.
 Its fee-check failure becomes `network.mainnet_authorization_refused`.
 All four full-mode CLI verbs pass numeric `total_fee_stroops`, equal to unsigned
@@ -2128,7 +2111,7 @@ The outcomes, in the order the check reaches them:
 The [supported-protocol rule](../cli-reference/index.md#submit-layer-network-binding) distinguishes profile-aware and compatibility probes.
 Read-only recovery checks enforce the protected protocol range on both networks in both builds.
 
-CLI and MCP profile-aware probes carry effective requirements to the shared client validator. MCP preserves the caller's absolute deadline through its adapters, including an expired deadline. An ordinary MCP context still refuses a mainnet endpoint after its answer. Endpoint evidence grants no signing authority; protected-testnet writes remain latched.
+CLI and MCP profile-aware probes carry effective requirements to the shared client validator. MCP preserves the caller's absolute deadline through its adapters, including an expired deadline. An ordinary MCP context still refuses a mainnet endpoint after its answer. Endpoint evidence grants no signing authority.
 
 The probe runs on the client instance that will carry `sendTransaction`, not on a fresh one, so the identity that was established is the identity of the connection the transaction goes out on.
 
@@ -2136,8 +2119,7 @@ The probe runs on the client instance that will carry `sendTransaction`, not on 
 
 In builds without `mainnet-write`, the four classic MCP prepares, their commits,
 and both x402 payment tools refuse a mainnet profile at entry with
-`network.mainnet_write_forbidden`, before any endpoint request. Protected testnet
-writes remain latched with `profile.protected_writes_unavailable`.
+`network.mainnet_write_forbidden`, before any endpoint request.
 On standard testnet and in builds with `mainnet-write`, classic MCP prepares,
 classic MCP commits (identity probe before operation lookup, then shared
 readiness after lookup so retained replays need no readiness), classic CLI value
@@ -2298,7 +2280,6 @@ The oracle's own result code is returned and reported as `OnChainFailed`.
 Every other answer, and every authorized send refusal, stays `TransportAfterSend` with `submission.tx_timeout`.
 The oracle never sends, and no negative report releases the receipt, the pending row, the reservation or the sequence.
 Ordinary submission keeps the primary's own `FAILED` and refusal mapping.
-Public protected-Testnet writes stay latched.
 
 ### Which accounts answer for which signatures
 
@@ -2408,7 +2389,6 @@ with checked arithmetic, and an overflow refuses with
 Beyond either budget bound, effective protected requirements escalate;
 standard requirements deny with `policy.deny.unlisted_budget_exceeded`.
 Each contributing debit must be nonnegative before evaluation or sizing sums it.
-Protected-testnet public execution remains latched.
 The durable window maps a stored `unlisted:` bucket to the same identity when it
 compares, hydrates, and admits, so rows an earlier build wrote count in the
 same counter and keep their stored bytes. Unlisted sums there are checked: an
@@ -2439,7 +2419,6 @@ It reads the spending window and records nothing.
 The routed preparation and envelope commit then evaluate the same profile-bound outer rule strictly in the routed snapshot and instant, over the authoritative payment facts, the same raw names, the selected source view and the routed identity view.
 `toolset_governing_outcome` composes that strict outcome with the routed outcome first, so a strict denial refuses with its own code before the carried interval is checked.
 The carried provisional outcome then composes as a constraint: its approval requirement and absolute end still apply, and a fresh approval request wins a tie with it.
-Public protected Testnet execution remains latched; shared accounting helpers do not remove that boundary.
 The routed commit enforces approval and records once after confirmation.
 The early outer gate has no identity view, so a HOME_DOMAIN criterion it evaluates remains unverifiable.
 On mainnet, `stellar_toolset_invoke` admits only its exact `stellar_pay` and `stellar_pay_commit` actions, through mainnet write admission; every other toolset action refuses.
@@ -2518,7 +2497,7 @@ The MCP server builds a checked write context and verifies the enrolled signer
 for enabled protected testnet profiles in both builds. It does the same for
 enabled mainnet profiles when the build includes `mainnet-write`.
 Protected testnet V1 initialization authors an actual-chain unsigned draft.
-Enrollment and installation enablement work in both builds; runtime writes remain latched.
+Enrollment and installation enablement work in both builds.
 
 Non-deny value-out rules require one asset allowlist, a destination allowlist
 with `G_ACCOUNT` or `C_ACCOUNT`, per-transaction and per-period caps covering
@@ -2726,8 +2705,7 @@ ledger, settled-write, pending-write and signed-intent filesystem and key effect
 Inspection and hydration also validate the profile, including on an empty store.
 
 These storage records and accounting receipts grant no signing authority.
-Approval storage supports protected profiles on both chains. Protected-testnet CLI and MCP writes
-remain behind the runtime latch. Memory-only operation recorders refuse
+Approval storage supports protected profiles on both chains. Memory-only operation recorders refuse
 authorization minting and held-lock execution with `UnexpectedState`.
 
 Every new durable approval retains its authenticated operation's opening chain
@@ -2932,8 +2910,7 @@ checking the current protection setting. Status
 projections carry the stored provenance to library callers only; the CLI and
 MCP status JSON has no provenance member.
 
-Public CLI and MCP execution retains records only on mainnet; standard-testnet business ids are echoed without retaining records.
-Protected-testnet writes refuse with `profile.protected_writes_unavailable`; see the [profile halt and write checks](#check-points).
+Protected classic writes retain operation records. Standard testnet echoes business ids without retaining records.
 Status inspection
 of records already retained is separate: `tx status`,
 `stellar_transaction_status` and `tx receipt clear` select retained records
@@ -2981,7 +2958,7 @@ with `approval_nonce_reused`, and the ninth attempt refuses with
 authorization that was never claimed and is not exposed gets a
 `proved_unspent` row in that commit.
 
-The mainnet value paths open, advance and replay these records. The MCP
+Protected value operations open, advance and replay these records. The MCP
 tools `stellar_pay`, `stellar_create_account`, `stellar_claim` and
 `stellar_trustline` with their commits name each call with its business id.
 So do both x402 payment tools and the CLI verbs `pay`, `claim`, `trustline`
@@ -2995,7 +2972,7 @@ build reads are execution facts. The lookup runs after the argument and
 endpoint refusals and before any build, and in the CLI before the
 confirmation ceremony. A claim looks its id up before the balance read and
 the predicate check. A matching retained record answers with its stored state and a
-waiting envelope record yields its stored envelope. On mainnet the MCP tools
+waiting envelope record yields its stored envelope. On protected profiles the MCP tools
 `stellar_pay`, `stellar_create_account`, `stellar_trustline` and
 `stellar_claim` look the id up by their canonical intent. A payment through a
 toolset looks the id up the same way, so either route resumes the record the
@@ -3003,7 +2980,7 @@ first preparation opened, `Canonical` or `Envelope`. Under a new id both payment
 Toolset commits retain the original envelope as invocation proof.
 After the policy gate they open a `Canonical` slot of the full intent, a
 claim's asset and amount included, with the governing decision of the
-preparation and its commit. Off mainnet no MCP tool opens a record. Under an
+preparation and its commit. On standard testnet no MCP tool opens a record. Under an
 approval requirement that decision's lifetime is the record's waiting
 interval, and the approval binds the intent digest. A
 payment entry queued after that interval opened, as on a retry after a crash
@@ -3039,7 +3016,7 @@ sequence, fee and original bounds. An expired deadline is valid for comparison.
 A difference returns `simulation.divergence`. This read takes no lock and writes
 nothing. A continuing record runs the gates and is checked again under the recorder.
 
-A mainnet commit of those four MCP tools checks the chain before looking up
+A protected commit of those four MCP tools checks the chain before looking up
 the id or probing the endpoint, even for an absent or malformed id.
 It reads the record under a valid id without a lock. A `Canonical` record takes
 the canonical route. Any other record, an unknown id and an unreadable window keep the envelope route above
@@ -3485,8 +3462,7 @@ Strict asset validation precedes trustline lookup and witnessing: ASCII alphanum
 codes use trailing zero padding and canonical width, 1-4 or 5-12 characters.
 Canonical and legacy MCP commits check current issued-asset trustline eligibility
 and include the fetched trustline in their witness. Legacy preparation remains unwitnessed.
-These shared checks accept testnet identity and protection requirements; the public
-protected-testnet execution latch remains closed.
+These shared checks accept testnet identity and protection requirements.
 The approval subject is the reconstructed intent digest. The signing binding keeps the exact unsigned envelope hash.
 Intent approval authority ends at the earlier of execution expiry and the captured decision end.
 The signed waiting-expiry getter retains its original meaning.
@@ -3506,7 +3482,7 @@ Under a canonical preparation, `lookup_canonical` answers an envelope record of 
 The record stays an envelope record, so a rebuilt envelope with a fresh sequence refuses at its attempt with `operation.business_id_conflict`.
 The x402 parent retains its separate meaning. Malformed canonical content refuses resolution while lifecycle operations remain available.
 The CLI verbs `pay`, `claim`, `trustline` and sponsored `accounts create` create canonical slots.
-On mainnet the MCP payment, create-account, trustline and claim tools create canonical slots; a payment through a toolset also creates a canonical slot, and both x402 payment tools create `X402` slots. Behind the write latch, both x402 payment tools also create `X402` slots on protected testnet. Standard testnet creates no slot.
+On protected profiles, the MCP payment, create-account, trustline and claim tools create canonical slots. A payment through a toolset also creates a canonical slot. Both x402 payment tools create `X402` slots. Standard testnet creates no slot.
 A CLI run of a canonical record shows the stored intent at the confirmation, whose challenge is the stored envelope.
 Before the ceremony, the confirmation requires the durable record's subject to equal the stored intent digest and the entry's challenge subject to equal the stored envelope's subject.
 After confirmation, the CLI checks endpoint readiness, then rebuilds using the current source sequence, the selected fee and a fresh deadline.
@@ -3559,13 +3535,11 @@ waiting timestamps, receipt time and challenge envelope. Fresh, repeated, raced,
 stored-page and consumed-assertion completion all verify before exposing a blob.
 The inbox and admission are released before durable commit. Written, queued and
 recovered audit provenance retain their existing meanings. Envelope consent
-continues to use V5. The CLI producers of `pay`, `claim`, `trustline`, and
-sponsored `accounts create` select canonical preparation, and so do the
-mainnet MCP producers of `stellar_pay`, `stellar_create_account`,
-`stellar_trustline` and `stellar_claim`, the separate payment producer
-included. A payment through a toolset also selects canonical preparation.
-Retained legacy envelope-only records keep envelope consent. Off mainnet no MCP producer
-opens a record or selects a preparation. The store wire version is unchanged.
+continues to use V5. On protected profiles, CLI `pay`, `claim`, `trustline` and sponsored `accounts create`
+select canonical preparation. So do the MCP tools `stellar_pay`, `stellar_create_account`,
+`stellar_trustline` and `stellar_claim`, including payments through a toolset.
+Retained legacy envelope-only records keep envelope consent. On standard testnet no MCP producer
+opens a record or selects a canonical preparation. The store wire version is unchanged.
 
 `approve revoke --id <nonce> --profile <name>` resolves the nonce through authenticated status.
 Only `ApprovalRecorder::revoke` changes the durable record.
@@ -3899,7 +3873,7 @@ switching networks. A retry needs fresh preparation and approval. Unknown
 submission outcomes require reconciliation instead.
 
 The checked-chain `FloorSource::checked_floor`, `CheckedFloor::for_mint`, restriction binding and `invalidate_unconsumed` checks are available in both builds.
-Classic resolution, pending authority, atomic canonical begin and header assembly support checked protected Testnet in both builds, and so do Soroban intent resolution, intent consumption, submission derivation, payload release and the preimage check. The Soroban intent resolver reads the endpoint identity, the payer account and, under a floor rule, the payer's `FloorSource` on the checked chain, and evaluates the policy under the checked chain. Mainnet context construction still requires `mainnet-write`, and public protected Testnet execution remains latched. Message resolution, consumption, receipt validation and authorized SEP-10 completion support the same checked chains.
+Classic resolution, pending authority, atomic canonical begin and header assembly support checked protected Testnet in both builds, and so do Soroban intent resolution, intent consumption, submission derivation, payload release and the preimage check. The Soroban intent resolver reads the endpoint identity, the payer account and, under a floor rule, the payer's `FloorSource` on the checked chain, and evaluates the policy under the checked chain. Mainnet context construction still requires `mainnet-write`. Message resolution, consumption, receipt validation and authorized SEP-10 completion support the same checked chains.
 Canonical rebuilds use one checked context for profile, chain passphrase and policy scope.
 See [canonical MCP commit](#approval-records) for source reads, fees and finalization.
 Before writing, begin compares the digest of the supplied unsigned envelope text with pending authority.
@@ -4247,8 +4221,7 @@ legacy secrets and are zeroized without rendering them. Record-key/pin and
 expected-source/pin checks precede eager keyring seed access, and the derived
 key is still checked afterward. The source passed to final signer construction
 must match enrolled Agent or FeePayer evidence. These checks grant no write
-authority. Protected-testnet operator binding is available in both builds, while
-protected-testnet runtime writes remain latched.
+authority. Protected-testnet operator binding is available in both builds.
 
 Enrollment is an explicit operator ceremony. Signer enrollment derives and
 persists one zeroizing environment snapshot. Repair validates the raw pin and
@@ -4256,8 +4229,7 @@ expected address before keyring initialization, classifies one stored identity
 snapshot before seed access, and writes only a missing record after the seed
 matches. Owner enrollment zeroizes historical existence-probe bytes, including
 the owned string's spare capacity, on normal
-and force paths. Enrollment does not establish an owner binding or remove the
-protected-testnet write latch.
+and force paths. Enrollment does not establish an owner binding.
 
 ### Durable classic pair ownership
 
