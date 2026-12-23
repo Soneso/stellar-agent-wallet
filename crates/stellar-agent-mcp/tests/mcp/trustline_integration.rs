@@ -335,6 +335,27 @@ async fn trustline_commit_full_round_trip_succeeds_with_string_encoded_limit() {
     );
     assert_eq!(network_checks(&simulate_methods), 1, "{simulate_methods:?}");
     assert_eq!(network_checks(commit_methods), 2, "{commit_methods:?}");
+    let accounts: Vec<_> = mock_server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).unwrap())
+        .filter(|r| r["method"] == "getLedgerEntries")
+        .map(|r| r["params"]["keys"][0].clone())
+        .collect();
+    let issuer = account_ledger_key_xdr(USDC_TESTNET_ISSUER);
+    let holder = account_ledger_key_xdr(&source_g);
+    assert_eq!(
+        accounts,
+        [
+            issuer.clone(),
+            holder.clone(),
+            holder.clone(),
+            issuer,
+            holder
+        ]
+    );
     assert_eq!(simulate_clients, 1, "the simulate reads through one client");
     assert_eq!(
         commit_clients, 1,
@@ -1281,6 +1302,16 @@ async fn trustline_reserve_uses_the_selected_fee() {
         Some(true),
         "the selected fee meets the reserve exactly"
     );
+    let approvals = tempfile::tempdir().unwrap();
+    server.set_approval_dir_for_test(approvals.path().to_owned());
+    issuer_read(
+        &account_ledger_key_xdr(USDC_TESTNET_ISSUER),
+        crate::common::TimeoutRpc::new(vec![witness_issuer_entry("reserve", 8)]),
+    )
+    .up_to_n_times(2)
+    .expect(2)
+    .mount(&rpc)
+    .await;
     args.classic_base = Some("501".to_owned());
     let below = server.call_stellar_trustline(args).await.unwrap();
     assert_eq!(
@@ -1288,6 +1319,48 @@ async fn trustline_reserve_uses_the_selected_fee() {
         "policy.deny.minimum_reserve_breached",
         "one more selected fee stroop breaches the reserve"
     );
+    let path = approvals
+        .path()
+        .join(format!("{}.toml", server.profile_name_for_approval()));
+    assert!(
+        !path.exists(),
+        "a policy denial must not park a clawback opt-in"
+    );
+    let mut profile = testnet_profile_with_rpc(&rpc.uri());
+    profile.classic_max_fee_per_op_stroops = Some(1000);
+    let mut server = WalletServer::new(profile).unwrap();
+    server.set_approval_dir_for_test(approvals.path().to_owned());
+    Mock::given(method("POST"))
+        .and(wiremock::matchers::body_partial_json(
+            serde_json::json!({"method":"getLedgerEntries"}),
+        ))
+        .respond_with(crate::common::TimeoutRpc::new(vec![
+            (
+                account_ledger_key_xdr(&source),
+                account_entry_xdr_with_balance(
+                    &source,
+                    2 * stellar_agent_core::BASE_RESERVE_STROOPS + 500,
+                ),
+            ),
+            witness_issuer_entry("spendable", 0),
+        ]))
+        .with_priority(2)
+        .mount(&rpc)
+        .await;
+    for (fee, error) in [
+        (501, Some("trustline.clawback_opt_in_required")),
+        (500, None),
+        (501, Some("ledger.insufficient_balance")),
+    ] {
+        let mut args = trustline_args(&source);
+        args.classic_base = Some(fee.to_string());
+        let reply = call_result_json(&server.call_stellar_trustline(args).await.unwrap());
+        if let Some(code) = error {
+            assert_eq!(reply["error"]["code"], code, "{reply}");
+        } else {
+            assert_eq!(reply["ok"], true, "{reply}");
+        }
+    }
 }
 
 /// The prepare's profile fee above the cap refuses with the profile-fee text.
@@ -1793,6 +1866,34 @@ async fn witness_trustline_case(label: &str, case: TrustlineCase, expected: &str
             .unwrap_or_else(|e| panic!("case {label}: capped WalletServer::new failed: {e}"));
         server.set_approval_dir_for_test(approval.path().to_owned());
     }
+    if case == TrustlineCase::NoOracle {
+        use std::time::Duration;
+        let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
+            Duration::from_secs(1),
+        );
+        issuer_read(
+            &entries[1].0,
+            TimeoutRpc::new(entries.clone()).with_delay(Duration::from_secs(2)),
+        )
+        .up_to_n_times(2)
+        .mount(&primary)
+        .await;
+        for refused in [
+            server
+                .call_stellar_trustline(trustline_args(&commit.from))
+                .await
+                .unwrap(),
+            server
+                .call_stellar_trustline_commit(commit.clone())
+                .await
+                .unwrap(),
+        ] {
+            assert_eq!(
+                crate::common::assert_business_envelope_for(&refused, label).0,
+                "network.endpoint_not_ready"
+            );
+        }
+    }
     let before = std::fs::read(&path).ok();
     reads.store(0, Ordering::SeqCst);
     let result = server
@@ -1830,6 +1931,18 @@ async fn witness_trustline_case(label: &str, case: TrustlineCase, expected: &str
                 .respond_with(TimeoutRpc::new(entries))
                 .mount(&oracle)
                 .await;
+            let signer = keyring_core::Entry::new("svc", &account).unwrap();
+            signer.delete_credential().unwrap();
+            let missing = server
+                .call_stellar_trustline_commit(commit.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                crate::common::assert_business_envelope_for(&missing, label).0,
+                "auth.keyring_not_found"
+            );
+            signer.set_password(&sstrkey_for_seed([0x73; 32])).unwrap();
+            reads.store(0, Ordering::SeqCst);
             let retried = server
                 .call_stellar_trustline_commit(commit.clone())
                 .await
@@ -1851,8 +1964,8 @@ async fn witness_trustline_case(label: &str, case: TrustlineCase, expected: &str
             assert_eq!(code, "nonce.replayed", "case {label}");
             assert_eq!(
                 reads.load(Ordering::SeqCst),
-                2,
-                "case {label}: a replay loads no signer"
+                3,
+                "case {label}: a replay loads the signer once and never signs"
             );
         }
         return;

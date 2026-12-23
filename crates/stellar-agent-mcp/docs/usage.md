@@ -433,14 +433,14 @@ a new `business_id`. A mainnet action without an effective cap returns
 
 ## stellar_trustline
 
-Simulate step: resolves the asset, fetches the issuer's live flags, runs the clawback gate, builds a `ChangeTrust` envelope, and mints a single-use nonce. USDT is refused unconditionally. Pass `envelope_xdr`, `nonce`, and `expires_at_unix_ms` unmodified to `stellar_trustline_commit`.
+Simulate step: resolves the asset, fetches the issuer's live flags, checks clawback consent and available XLM for the fee, builds a `ChangeTrust` envelope, and mints a single-use nonce. USDT is refused unconditionally. For an envelope commit, pass `envelope_xdr`, `nonce`, and `expires_at_unix_ms` unmodified to `stellar_trustline_commit`.
 
 **Arguments:**
 - `chain_id` (string, required): CAIP-2 chain identifier.
 - `from` (string, required): G-strkey of the account that holds the trustline.
 - `asset` (string, required): A bare code such as `"USDC"`, resolved through the pin table, or `"CODE:G…ISSUER"`. A SAC `C…` address returns a typed error.
 - `limit_stroops` (string, optional): Trustline limit in stroops as a decimal string. Absent sets the protocol default (`i64::MAX`); `"0"` removes the trustline.
-- `fee` (string, optional): Classic fee per operation: `<stroops>`, `auto`, or `auto:pNN`.
+- `fee` (string, optional): Classic fee per operation: `<stroops>`, `auto`, or `auto:pNN`. On resume, policy, cap and balance checks use the retained fee.
 - `business_id` (string, required on `stellar:mainnet`): 1 to 64 printable ASCII characters without a space, naming this value operation. A mainnet retry with the same id returns the stored operation. On another chain a supplied id is validated and echoed.
 
 **Returns:** `{envelope_xdr, nonce, expires_at_unix_ms, simulation, preview, operational}`.
@@ -449,7 +449,9 @@ Simulate step: resolves the asset, fetches the issuer's live flags, runs the cla
 
 ## stellar_trustline_commit
 
-Commit step for `stellar_trustline`: verifies the nonce, re-builds the `ChangeTrust` envelope for the divergence check, signs via the profile keyring, and submits. A mainnet commit of an intent stored under `business_id` needs no `nonce`, `expires_at_unix_ms` or `envelope_xdr`: it rebuilds the envelope from that intent with a fresh sequence and deadline at the fee per operation of the prepared envelope, and verifies no nonce. Configured mainnet writes require a feature-enabled build and per-action authorization. Carries the same pre-send endpoint-identity probe, signature-binding check and submission record as the other commit tools.
+Commit step for `stellar_trustline`: compares the rebuilt `ChangeTrust` envelope, checks the issuer, witness and signer, consumes the nonce, signs via the profile keyring and submits. A mainnet commit of an intent stored under `business_id` needs no `nonce`, `expires_at_unix_ms` or `envelope_xdr`: it rebuilds the envelope from that intent with a fresh sequence and deadline at the fee per operation of the prepared envelope, and verifies no nonce. Configured mainnet writes require a feature-enabled build and per-action authorization. Carries the same pre-send endpoint-identity probe, signature-binding check and submission record as the other commit tools.
+
+After compaction, pass the original envelope so the server can compare the holder and terms with the retained digest. If it is absent or does not match, the server returns `operation.business_id_conflict`. Check `stellar_transaction_status` before using another id.
 
 **Arguments:**
 - `chain_id` (string, required): CAIP-2 chain identifier (same as simulate).
@@ -465,7 +467,8 @@ Commit step for `stellar_trustline`: verifies the nonce, re-builds the `ChangeTr
 
 `stellar_trustline_commit` reads the issuer again and verifies the stored
 clawback opt-in for that trustline. An absent issuer refuses `trustline.gate_refused`.
-Other issuer read errors keep their own codes and scrubbed messages.
+Both tools read the issuer under the same deadline as the holder. A timeout
+returns `network.endpoint_not_ready`. Other issuer read errors keep their own codes and scrubbed messages.
 Clawback without a current, verified opt-in refuses
 `trustline.clawback_opt_in_required`, including when the issuer enables clawback
 after prepare. Nothing is signed and no new approval is minted.

@@ -151,11 +151,21 @@ fn refusal(error: &WalletError) -> CallToolResult {
     crate::tools::common::ledger_err_result(error)
 }
 
-fn closed_operation(error: &WalletError, outcome: &str) -> CallToolResult {
+fn closed_operation(error: &WalletError, kind: OperationKind) -> CallToolResult {
+    let outcome = if kind == OperationKind::Pay {
+        " and may have paid"
+    } else {
+        ""
+    };
+    let comparison = if kind == OperationKind::Trustline {
+        "Supply the original envelope to compare the trustline terms with the retained digest."
+    } else {
+        "Its terms can no longer be compared with this call."
+    };
     super::common::business_error_result(
         error.code(),
         format!(
-            "An operation with this business_id is already closed{outcome}. Its terms can no longer be compared with this call. Ask stellar_transaction_status for this business_id before using a new one."
+            "An operation with this business_id is already closed{outcome}. {comparison} Ask stellar_transaction_status for this business_id before using a new one."
         ),
     )
 }
@@ -167,7 +177,7 @@ fn classic_refusal(error: &WalletError, payment: bool) -> CallToolResult {
             WalletError::Validation(ValidationError::CompactedOperationConflict)
         )
     {
-        return closed_operation(error, " and may have paid");
+        return closed_operation(error, OperationKind::Pay);
     }
     refusal(error)
 }
@@ -1389,8 +1399,8 @@ impl WalletServer {
                 replay_result(view)
             } else {
                 let error = ValidationError::CompactedOperationConflict.into();
-                if kind == OperationKind::Claim {
-                    closed_operation(&error, "")
+                if matches!(kind, OperationKind::Claim | OperationKind::Trustline) {
+                    closed_operation(&error, kind)
                 } else {
                     classic_refusal(&error, kind == OperationKind::Pay)
                 }

@@ -1277,7 +1277,7 @@ const MOVES_VALUE_COMMIT_HANDLER_SOURCES: &[(&str, &str, &str)] = &[
     ),
     (
         "stellar_trustline_commit",
-        include_str!("../../src/tools/trustline.rs"),
+        include_str!("../../src/tools/pay.rs"),
         ".write_audit()",
     ),
     (
@@ -1480,6 +1480,12 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
         include_str!("../../src/tools/claim.rs"),
         "async fn stellar_claim_commit(",
         &["self.commit_on_chain(", "CommitAction::Claim("],
+    );
+    assert_calls_in_order(
+        "trustline.rs",
+        include_str!("../../src/tools/trustline.rs"),
+        "async fn stellar_trustline_commit(",
+        &["self.commit_on_chain(", "CommitAction::Trustline("],
     );
     assert_calls_in_order(
         "pay.rs",
@@ -1702,11 +1708,6 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
             "create_account.rs",
             include_str!("../../src/tools/create_account.rs"),
             "async fn stellar_create_account_commit(",
-        ),
-        (
-            "trustline.rs",
-            include_str!("../../src/tools/trustline.rs"),
-            "async fn stellar_trustline_commit(",
         ),
     ] {
         // The mainnet wrapper, then the testnet gate, read the approval

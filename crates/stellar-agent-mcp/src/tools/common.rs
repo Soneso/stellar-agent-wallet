@@ -15318,7 +15318,10 @@ pub(crate) mod tests {
             }
 
             /// The run's envelope changed by `change`.
-            fn crafted_xdr(&self, change: impl FnOnce(&mut stellar_xdr::Transaction)) -> String {
+            pub(in crate::tools) fn crafted_xdr(
+                &self,
+                change: impl FnOnce(&mut stellar_xdr::Transaction),
+            ) -> String {
                 use stellar_xdr::{Limits, ReadXdr as _, TransactionEnvelope, WriteXdr as _};
                 let TransactionEnvelope::Tx(mut envelope) = TransactionEnvelope::from_xdr_base64(
                     self.args["envelope_xdr"].as_str().unwrap(),
@@ -19898,8 +19901,8 @@ pub(crate) mod tests {
             }
         }
 
-        /// The enrollment is read once at the signature, and once more when a
-        /// nonce was spent: before it by the other tools, after it by a payment.
+        /// Stored commits read enrollment once. Envelope commits also read it
+        /// on the other side of nonce consumption.
         #[tokio::test]
         #[serial_test::serial(keyring)]
         #[serial_test::serial(mainnet_clock)]
@@ -19914,8 +19917,41 @@ pub(crate) mod tests {
                     observe(&run.f.on_identity_read, move || {
                         counted.fetch_add(1, Ordering::SeqCst);
                     });
+                    let accounts = || {
+                        use stellar_xdr::{LedgerKey, Limits, ReadXdr as _};
+                        run.control
+                            .ledger_keys
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter_map(|key| {
+                                match LedgerKey::from_xdr_base64(key, Limits::none()).unwrap() {
+                                    LedgerKey::Account(a) => Some(a.account_id.to_string()),
+                                    _ => None,
+                                }
+                            })
+                            .take(2)
+                            .collect::<Vec<_>>()
+                    };
+                    let issuer =
+                        stellar_agent_test_support::signed_envelope::account_id_for_seed([7; 32]);
+                    let holder = run.f.envelope.source().to_owned();
+                    if matches!(tool, Tool::Trustline) {
+                        assert_eq!(accounts(), [issuer.clone(), holder.clone()]);
+                        run.control.ledger_keys.lock().unwrap().clear();
+                    }
                     let result = run.commit().await;
                     assert_eq!(result["ok"], true, "{tool:?} {envelope}: {result}");
+                    if matches!(tool, Tool::Trustline) {
+                        assert_eq!(
+                            accounts(),
+                            if envelope {
+                                [holder, issuer]
+                            } else {
+                                [issuer, holder]
+                            }
+                        );
+                    }
                     assert_eq!(
                         reads.load(Ordering::SeqCst),
                         1 + u32::from(envelope),

@@ -446,7 +446,7 @@ sign a fresh candidate from the stored intent under the exact grant.
 
 A retried mainnet preparation, and a commit of an operation recorded with its
 exact envelope, use the retained envelope, including the original sequence.
-On resume, `stellar_pay` and `stellar_claim` use the stored fee for the cap, policy and balance checks.
+On resume, `stellar_pay`, `stellar_claim` and `stellar_trustline` use the stored fee for the cap, policy and balance checks.
 Fee selection still runs and supplies the payment percentile label. A selection error
 still refuses the call. A high automatic bid alone cannot block a lower stored fee.
 After `auto`, an explicit fee equal to the effective cap resumes at the stored
@@ -703,16 +703,20 @@ table needs no approval credentials to start, and serves no mainnet write; see
 Freshness compares current policy and enablement facts without advancing the pin.
 Admission and each freshness check apply build and halt refusal before verification
 reads. Settlement and current-policy queries preserve their missing-evidence fallbacks.
-On protected profiles, direct payments, toolset payments and claims check freshness before parsing transaction arguments, including during preparation.
+On protected profiles, direct payments, toolset payments, claims and trustline changes check freshness before parsing transaction arguments, including during preparation.
 Mainnet classic commits check the chain before lookup or endpoint requests, even if the business id is missing or invalid.
 Mainnet classic commits verify signer enrollment before spending a protocol nonce.
 Empty memo text counts as absent for the destination memo check.
+A compacted canonical trustline change requires the original envelope to compare
+the holder, asset, limit and fee bound with the retained digest. A missing envelope
+or a mismatch returns `operation.business_id_conflict`. Check `stellar_transaction_status`
+before using another id.
 A compacted payment retains a digest of its terms.
 The original envelope can supply an explicit fee. A changed policy or fee cap can prevent a match even with the envelope.
 A compacted payment that cannot be matched returns `operation.business_id_conflict` and may already have paid.
 A compacted canonical claim has lost the asset and amount needed for comparison.
 It returns `operation.business_id_conflict` and says the operation is already closed.
-In either case, check `stellar_transaction_status` with that `business_id` before using a new one.
+For a conflict, check `stellar_transaction_status` with that `business_id` before using a new one.
 Both x402 mainnet entries check freshness before opening an operation; their
 later approval and authority checkpoints remain in place.
 A changed binding reports `network.mainnet_write_forbidden` with
@@ -831,16 +835,16 @@ it just before their probe. The following reads are outside that deadline:
 | `stellar_pay` | Destination account, fee selection, and SEP-29 memo requirement. |
 | `stellar_create_account` | Fee selection. |
 | `stellar_claim` | Claimable-balance entry, fee selection, and separate source trustline check. |
-| `stellar_trustline` | Issuer account and fee selection. The source's requested trustline shares the source-account deadline. |
+| `stellar_trustline` | Fee selection. The issuer and the requested trustline share the source-account deadline. |
 
 Each classic commit runs its entry identity probe before operation lookup under
 a fixed 30-second pre-send budget, independent of `submit_timeout_seconds`.
 Operation lookup runs next (so retained replays answer after the identity probe
 without needing operational readiness). Entry operational readiness runs after
 operation lookup, and the source-account read with sequence catch-up (including
-the requested trustline on `stellar_trustline_commit`) shares that same
-30-second entry deadline on both supplied-envelope and canonical routes; only
-other ancillary reads are outside that entry budget. Immediately before signing,
+the requested trustline) shares that same
+30-second entry deadline on both supplied-envelope and canonical routes.
+The issuer read shares this deadline. Other ancillary reads remain outside it. Immediately before signing,
 mainnet classic commits enforce a fresh operational readiness check and pass that
 checked report to post-mint submission observation, whose optional oracle read
 is bounded to the earlier of two seconds and half the remaining authority
@@ -919,9 +923,9 @@ presented envelope before anything is signed or sent; a
 mainnet commit of a stored intent checks the fee of the envelope its
 preparation returned. A fee
 above the cap returns `fees.percentile_exceeds_cap`.
-Trustline envelope commits check fees before source reads on standard profiles.
-Protected trustline checks follow successful policy and attestation, before nonce
-parsing, rebuilding, issuer checks, and audit preflight, even without a mainnet context.
+Trustline envelope commits check the fee cap after policy and attestation,
+before rebuilding the envelope and checking the issuer.
+Standard profiles also check the cap before reading the source account.
 Pay, create-account and claim check the envelope fee before rebuilding.
 Claim checks the cap after policy, claimant, predicate and trustline checks.
 The protected-testnet public write latch remains in place.
@@ -1172,13 +1176,13 @@ against the profile; it selects the router from it.
 The four classic MCP commits obtain a witness after their policy and fee checks
 and before the audit pre-flight. The nonce follows, in one of these orders:
 
-- Payments and claims find the submission record and check the signer, then
-  consume the nonce, read the enrollment again and sign. On a protected profile the endpoint's
-  readiness, the enrollment, the receipts and the spending window come before the
-  nonce, and the key loads at the signature. On standard testnet the key loads
-  before the nonce.
-- Account creation and trustline commits check the enrollment on a protected
-  profile, consume the nonce, then find the record and load the signer.
+- Payments, claims and trustline changes find the submission record and check
+  the signer, then consume the nonce, read the enrollment again and sign. On a
+  protected profile the endpoint's readiness, the enrollment, the receipts and
+  the spending window come before the nonce, and the key loads at the signature.
+  On standard testnet the key loads before the nonce.
+- Account creation checks the enrollment on a protected profile, consumes the
+  nonce, then finds the record and loads the signer.
 
 Canonical direct and toolset commits obtain one witness over the final rebuilt
 envelope after policy, fee and deadline selection, before the audit pre-flight. A toolset continuation authenticates its original
@@ -1191,8 +1195,8 @@ Disagreements refuse `simulation.divergence`. Credential failures keep
 read (`auth.keyring_*`). A refusal before nonce consumption leaves the nonce
 usable. A later refusal, such as one of the resolver or of the second enrollment
 read, leaves it spent.
-The nonce expiry is checked against a clock read after the audit pre-flight. Payments and
-claims read that clock after the signer check, before they wait for the replay
+The nonce expiry is checked against a clock read after the audit pre-flight. Payments, claims
+and trustline changes read that clock after the signer check, before they wait for the replay
 window. A nonce that expires while the oracle answers refuses `nonce.expired`.
 
 ### Cross-check status and reason
@@ -1421,7 +1425,7 @@ Without an id the result is unchanged.
 
 | Tool | Purpose | Gating |
 | --- | --- | --- |
-| `stellar_trustline` | Simulate a trustline change: build the ChangeTrust envelope, run the issuer clawback-flag gate, mint a single-use nonce. | No signing; no submission. Not annotated read-only (mints the single-use nonce the commit step consumes). |
+| `stellar_trustline` | Simulate a trustline change: check issuer consent and available XLM, build the ChangeTrust envelope and mint a single-use nonce. | No signing; no submission. Not annotated read-only (mints a nonce for an envelope commit). |
 | `stellar_trustline_commit` | Recheck issuer, witness, sign, submit. A mainnet commit of an intent stored under `business_id` rebuilds the envelope from that intent without the nonce. | Signs and submits. Two-phase verb; approval spine. |
 
 Both trustline tools take `business_id` as described under
@@ -1429,7 +1433,8 @@ Both trustline tools take `business_id` as described under
 
 `stellar_trustline_commit` reads the issuer again and verifies the stored
 clawback opt-in for that trustline. An absent issuer refuses `trustline.gate_refused`.
-Other issuer read errors keep their own codes and scrubbed messages.
+Both tools read the issuer under the same deadline as the holder. A timeout
+returns `network.endpoint_not_ready`. Other issuer read errors keep their own codes and scrubbed messages.
 Clawback without a current, verified opt-in refuses
 `trustline.clawback_opt_in_required`, including when the issuer enables clawback
 after prepare. Nothing is signed and no new approval is minted.

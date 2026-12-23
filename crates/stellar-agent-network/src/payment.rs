@@ -455,15 +455,15 @@ impl<'a> Payment<'a> {
     }
 }
 
-fn assemble(
+fn assemble<E: From<WalletError>>(
     context: &NetworkContext,
     profile: &Profile,
     source: &str,
     sequence: i64,
     fee: u32,
     deadline: Option<u64>,
-    operation: impl FnOnce(&mut ClassicOpBuilder) -> Result<&mut ClassicOpBuilder, WalletError>,
-) -> Result<String, WalletError> {
+    operation: impl FnOnce(&mut ClassicOpBuilder) -> Result<&mut ClassicOpBuilder, E>,
+) -> Result<String, E> {
     let mut builder = ClassicOpBuilder::new(source, sequence, context.network_passphrase(), fee);
     operation(&mut builder)?;
     if let Some(end) = deadline {
@@ -471,7 +471,7 @@ fn assemble(
     } else {
         builder.with_protection_deadline(profile.protection_requirements())?;
     }
-    builder.build()
+    builder.build().map_err(Into::into)
 }
 
 /// Only an absent account can be presented to the witness as missing.
@@ -2129,12 +2129,64 @@ pub type ServerPreview<'a, E> = dyn for<'c> Fn(
     + Sync
     + 'a;
 
+/// The wallet owns the approval inbox and any preview shown to the caller.
+pub type ServerConsent<'a, E> =
+    dyn Fn(&str, &str, Option<&AccountFlagsView>) -> Result<(), E> + Send + Sync + 'a;
+
+/// ChangeTrust terms and the consent required for them.
+pub struct ChangeTrust<'a, E> {
+    /// Asset code.
+    pub code: String,
+    /// Issuing G account.
+    pub issuer: String,
+    /// Zero removes the line. An omitted limit means unlimited.
+    pub limit: Option<i64>,
+    /// Verify the opt-in for the observed issuer flags.
+    pub consent: Box<ServerConsent<'a, E>>,
+}
+
+impl<E: From<PreparationError>> ChangeTrust<'_, E> {
+    fn payload(&self) -> IntentPayload {
+        IntentPayload::Trustline {
+            code: self.code.clone(),
+            issuer: self.issuer.clone(),
+            limit_stroops: self.limit.unwrap_or(i64::MAX),
+        }
+    }
+
+    async fn read(
+        &self,
+        client: &StellarRpcClient,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<AccountView>, E> {
+        read_within_readiness_deadline(deadline, read_destination(client, &self.issuer))
+            .await
+            .map_err(|e| PreparationError::Ledger(e).into())
+    }
+
+    async fn commit_issuer(
+        &self,
+        client: &StellarRpcClient,
+        deadline: tokio::time::Instant,
+    ) -> Result<IssuerObservation, E> {
+        let view = self.read(client, deadline).await?;
+        (self.consent)(
+            &self.code,
+            &self.issuer,
+            view.as_ref().and_then(|v| v.account_flags.as_ref()),
+        )?;
+        Ok(IssuerObservation::from_view(&self.issuer, view.as_ref()))
+    }
+}
+
 /// Stored payments need only their destination, asset and memo for reads.
 pub enum Operation<'a, E, T = Transfer<'a>> {
     /// Transfer to a G or M account.
     Pay(T),
     /// Claim a V0 balance by hash.
     Claim([u8; 32], Box<ServerPreview<'a, E>>),
+    /// Set or remove a credit line.
+    Trustline(ChangeTrust<'a, E>),
 }
 
 /// Terms of the payment operation.
@@ -2149,10 +2201,10 @@ pub struct Transfer<'a> {
     pub memo: &'a Memo,
 }
 
-/// A payment supplies its intent directly. A claim needs an independent witness first.
+/// Payments and trustlines supply their intent directly. Claims need an independent witness first.
 pub enum Binding {
-    /// Validated transfer.
-    Pay(IntentPayload),
+    /// Terms known before reading the ledger.
+    Intent(IntentPayload),
     /// Primary observations and effective fee for the canonical witness.
     Claim(Box<ClaimWitnessInputs>, u32),
 }
@@ -2198,6 +2250,17 @@ pub enum CommitTerms<'a, C: CheckedChain, E = PreparationError> {
         /// Operation whose intent and prepared envelope are read.
         handle: &'a OperationHandle,
     },
+    /// The caller supplies consent. The intent supplies the asset and limit.
+    StoredTrustline {
+        /// Profile and chain of the rebuild.
+        context: &'a CheckedWriteContext<C>,
+        /// Policy binding the intent.
+        policy: &'a VerifiedPolicy,
+        /// Operation supplying all terms.
+        handle: &'a OperationHandle,
+        /// Verify the opt-in for the observed issuer flags.
+        consent: Box<ServerConsent<'a, E>>,
+    },
     /// The same stored authority with a claimable-balance preview.
     StoredClaim {
         /// Profile and chain of the rebuild.
@@ -2237,11 +2300,19 @@ pub enum PreparationError {
     Balance(WalletError),
     /// Native debit plus fee exceeds i64.
     Overflow,
+    /// ChangeTrust operation construction failed before the envelope build.
+    ChangeTrust(WalletError),
     /// Invalid transaction.
     Build(WalletError),
 }
 
-/// Selects and caps a fresh bid for an account creation or trustline.
+impl From<WalletError> for PreparationError {
+    fn from(error: WalletError) -> Self {
+        Self::Build(error)
+    }
+}
+
+/// Selects and caps a fresh bid for an account creation.
 ///
 /// # Errors
 /// Returns selection, endpoint or cap failures with the supplied argument name.
@@ -2288,8 +2359,15 @@ async fn preparation_bid(
 }
 
 enum Observed<'c, T, E> {
-    Pay(T),
+    Ready(T),
     Claim(Box<stellar_xdr::ClaimableBalanceEntry>, ServerGuard<'c, E>),
+    Trustline(&'c ChangeTrust<'c, E>, Option<AccountFlagsView>),
+}
+
+enum ReadStage {
+    Prepare,
+    Presented,
+    Stored,
 }
 
 impl Transfer<'_> {
@@ -2299,6 +2377,14 @@ impl Transfer<'_> {
 }
 
 impl<E: From<PreparationError>, U> Operation<'_, E, U> {
+    /// Include the line even without a balance floor so reserve policy sees existing holdings.
+    pub fn trustline_assets(&self) -> Vec<Asset> {
+        match self {
+            Self::Trustline(line) => Asset::trustline_request(&line.code, &line.issuer),
+            _ => Vec::new(),
+        }
+    }
+
     async fn observe<'c>(
         &'c self,
         source: &str,
@@ -2306,12 +2392,16 @@ impl<E: From<PreparationError>, U> Operation<'_, E, U> {
         deadline: tokio::time::Instant,
         tracker: &dyn crate::SequenceFloorHook,
         lines: &[Asset],
-        failure: fn(WalletError) -> PreparationError,
+        stage: ReadStage,
     ) -> Result<(OperationalReport, AccountView, Observed<'c, &'c U, E>), E> {
         use PreparationError::{ClaimRead, Endpoint};
         let report = operational_check(client, deadline)
             .await
             .map_err(Endpoint)?;
+        let failure = match stage {
+            ReadStage::Stored => Endpoint,
+            _ => PreparationError::Ledger,
+        };
         let read = crate::sequence_floor::fetch_account_with_sequence_catchup_within(
             Some(tracker),
             client,
@@ -2320,9 +2410,20 @@ impl<E: From<PreparationError>, U> Operation<'_, E, U> {
             deadline,
         );
         match self {
+            Operation::Trustline(line) => {
+                let flags = if matches!(stage, ReadStage::Prepare) {
+                    line.read(client, deadline)
+                        .await?
+                        .and_then(|view| view.account_flags)
+                } else {
+                    None
+                };
+                let source = read.await.map_err(failure)?;
+                Ok((report, source, Observed::Trustline(line, flags)))
+            }
             Operation::Pay(pay) => {
                 let source = read.await.map_err(failure)?;
-                Ok((report, source, Observed::Pay(pay)))
+                Ok((report, source, Observed::Ready(pay)))
             }
             Operation::Claim(hash, preview) => {
                 let record = crate::fetch_claimable_balance_entry(client, &V0(Hash(*hash)))
@@ -2362,19 +2463,27 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
             |b| match &self.operation {
                 Operation::Pay(pay) => b
                     .payment(pay.destination, pay.amount, pay.asset)?
-                    .memo(pay.memo),
-                Operation::Claim(hash, _) => {
-                    b.claim_claimable_balance(&stellar_agent_core::hex::encode(hash))
-                }
+                    .memo(pay.memo)
+                    .map_err(PreparationError::Build),
+                Operation::Trustline(line) => b
+                    .change_trust(
+                        &Asset::Credit {
+                            code: line.code.clone(),
+                            issuer: line.issuer.clone(),
+                        },
+                        line.limit,
+                    )
+                    .map_err(PreparationError::ChangeTrust),
+                Operation::Claim(hash, _) => b
+                    .claim_claimable_balance(&stellar_agent_core::hex::encode(hash))
+                    .map_err(PreparationError::Build),
             },
         )
         .map_err(|error| match error {
-            WalletError::WalletState(WalletStateError::ClockError { .. })
-                if matches!(self.operation, Operation::Pay(_)) =>
-            {
-                PreparationError::Ledger(error)
-            }
-            _ => PreparationError::Build(error),
+            PreparationError::Build(
+                e @ WalletError::WalletState(WalletStateError::ClockError { .. }),
+            ) if matches!(self.operation, Operation::Pay(_)) => PreparationError::Ledger(e),
+            other => other,
         })
     }
 
@@ -2423,6 +2532,7 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
         use PreparationError::{Balance, Endpoint, Ledger, Overflow};
         let request = match &self.operation {
             Operation::Pay(pay) => IdentityFacts::Intent(pay.payload()),
+            Operation::Trustline(line) => IdentityFacts::Intent(line.payload()),
             Operation::Claim(hash, _) => IdentityFacts::Claim {
                 balance_id: claimable_balance_ids(&V0(Hash(*hash))).0,
                 claimant: self.source.to_owned(),
@@ -2438,21 +2548,29 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
             }
             None => (None, None, None),
         };
+        let requested = self.operation.trustline_assets();
         let lines = match &self.operation {
             Operation::Pay(pay) if matches!(pay.asset, Asset::Credit { .. }) => {
                 std::slice::from_ref(pay.asset)
             }
-            _ => &[],
+            _ => &requested,
         };
         let (report, source, observed) = self
             .operation
-            .observe(self.source, client, deadline, tracker, lines, Ledger)
+            .observe(
+                self.source,
+                client,
+                deadline,
+                tracker,
+                lines,
+                ReadStage::Prepare,
+            )
             .await?;
         let destination = match &observed {
-            Observed::Pay(pay) => read_destination(client, pay.destination)
+            Observed::Ready(pay) => read_destination(client, pay.destination)
                 .await
                 .map_err(Ledger)?,
-            Observed::Claim(..) => None,
+            Observed::Claim(..) | Observed::Trustline(..) => None,
         };
         let choice = choice.map_or_else(parse, Ok)?;
         let (selection, fee_source) =
@@ -2462,7 +2580,7 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
             check_classic_fee_cap_signed(fee, fee_source.clone(), self.profile, signed_cap)
                 .map_err(Ledger)
         };
-        if matches!(observed, Observed::Pay(_)) {
+        if !matches!(observed, Observed::Claim(..)) {
             cap()?;
         }
         let floor = floor.await?;
@@ -2489,6 +2607,11 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
                 .map_err(Balance)
         };
         let (balance, binding) = match observed {
+            Observed::Trustline(line, flags) => {
+                (line.consent)(&line.code, &line.issuer, flags.as_ref())?;
+                source.check_native_spendable(debit_fee).map_err(Ledger)?;
+                (native_balance()?, Binding::Intent(line.payload()))
+            }
             Observed::Claim(record, guard) => {
                 let line = guard.await?;
                 cap()?;
@@ -2501,7 +2624,7 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
                     ),
                 )
             }
-            Observed::Pay(pay) => {
+            Observed::Ready(pay) => {
                 let balance = native_balance()?;
                 let amount = pay.amount.as_stroops();
                 match pay.asset {
@@ -2527,7 +2650,7 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
                 crate::sep29::check_memo_required(client, pay.destination, present)
                     .await
                     .map_err(Endpoint)?;
-                (balance, Binding::Pay(pay.payload()))
+                (balance, Binding::Intent(pay.payload()))
             }
         };
         let sequence = source.sequence_number;
@@ -2570,7 +2693,7 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
 }
 
 impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
-    /// Commits the admitted payment or claim.
+    /// Commits the admitted payment, claim or trustline.
     /// The caller must compare the stored intent with the requested terms first.
     ///
     /// The caller must first enforce the halt marker, the runtime write latch and
@@ -2617,6 +2740,11 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
                 &'a OperationHandle,
             ),
         }
+        enum Checks<'a, E> {
+            Pay,
+            Claim(Box<ServerPreview<'a, E>>),
+            Trustline(Box<ServerConsent<'a, E>>),
+        }
         let stored = |context: &'a CheckedWriteContext<C>,
                       policy: &'a VerifiedPolicy,
                       handle: &'a OperationHandle,
@@ -2629,7 +2757,7 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
                     IntentPayload::Pay {
                         destination, asset, ..
                     },
-                    None,
+                    Checks::Pay,
                 ) => {
                     let memo = builder_memo(intent.base().memo()).map_err(Endpoint)?;
                     Operation::Pay((
@@ -2638,7 +2766,20 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
                         !matches!(memo, Memo::None),
                     ))
                 }
-                (IntentPayload::Claim { balance_id, .. }, Some(preview)) => {
+                (
+                    IntentPayload::Trustline {
+                        code,
+                        issuer,
+                        limit_stroops,
+                    },
+                    Checks::Trustline(consent),
+                ) => Operation::Trustline(ChangeTrust {
+                    code: code.clone(),
+                    issuer: issuer.clone(),
+                    limit: Some(*limit_stroops),
+                    consent,
+                }),
+                (IntentPayload::Claim { balance_id, .. }, Checks::Claim(preview)) => {
                     let id = balance_id
                         .strip_prefix("00000000")
                         .and_then(|hex| stellar_agent_core::hex::decode_lower_hex32(hex).ok())
@@ -2660,13 +2801,19 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
                 context,
                 policy,
                 handle,
-            } => stored(context, policy, handle, None)?,
+            } => stored(context, policy, handle, Checks::Pay)?,
+            Self::StoredTrustline {
+                context,
+                policy,
+                handle,
+                consent,
+            } => stored(context, policy, handle, Checks::Trustline(consent))?,
             Self::StoredClaim {
                 context,
                 policy,
                 handle,
                 preview,
-            } => stored(context, policy, handle, Some(preview))?,
+            } => stored(context, policy, handle, Checks::Claim(preview))?,
             Self::Presented { payment, envelope } => {
                 let (operation, amount) = match payment.operation {
                     Operation::Pay(pay) => (
@@ -2678,6 +2825,7 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
                         Some((pay.asset, pay.amount)),
                     ),
                     Operation::Claim(id, preview) => (Operation::Claim(id, preview), None),
+                    Operation::Trustline(line) => (Operation::Trustline(line), None),
                 };
                 (
                     payment.profile,
@@ -2728,19 +2876,27 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
                 .map_err(Ledger)?;
             Ok::<_, PreparationError>((fee, cap))
         };
-        // Stored payments read the destination and resolve their fee before readiness.
-        let early = match (&route, &operation) {
+        // Stored transfers and trustlines check their counterparty before the bid.
+        let mut destination = None;
+        let mut issuer = None;
+        let bid = match (&route, &operation) {
             (Route::Stored(..), Operation::Pay((address, asset, memo))) => {
-                Some((read_facts(address, asset, *memo).await?, stored_fee()?))
+                destination = Some(read_facts(address, asset, *memo).await?);
+                Some(stored_fee()?)
+            }
+            (Route::Stored(..), Operation::Trustline(line)) => {
+                issuer = Some(line.commit_issuer(client, deadline).await?);
+                Some(stored_fee()?)
             }
             _ => None,
         };
-        let failure = match route {
-            Route::Presented(..) => Ledger,
-            Route::Stored(..) => Endpoint,
+        let stage = match route {
+            Route::Presented(..) => ReadStage::Presented,
+            Route::Stored(..) => ReadStage::Stored,
         };
+        let lines = operation.trustline_assets();
         let (report, source, observed) = operation
-            .observe(&source_id, client, deadline, tracker, &[], failure)
+            .observe(&source_id, client, deadline, tracker, &lines, stage)
             .await?;
         let build = async |context: &'a CheckedWriteContext<C>,
                            policy: &'a VerifiedPolicy,
@@ -2767,29 +2923,39 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
                     .map_err(Endpoint)?;
             Ok::<_, PreparationError>((request, built))
         };
-        // A stored payment needs provisional bytes for policy. A claim's policy
-        // facts are already in the prepared envelope, before eligibility runs.
+        let line_inputs = |issuer| -> Result<ClassicInputs, PreparationError> {
+            Ok(TrustlineWitnessInputs {
+                source: AccountObservation::from_view(&source).map_err(Ledger)?,
+                issuer,
+            }
+            .into())
+        };
         let mut envelope = supplied.to_owned();
         let (destination, pending) = match observed {
             Observed::Claim(record, guard) => (None, Observed::Claim(record, guard)),
-            Observed::Pay((address, asset, memo)) => {
-                let ((dest, memo, line), bid) = match early {
-                    Some((facts, bid)) => (facts, Some(bid)),
-                    None => (read_facts(address, asset, *memo).await?, None),
+            Observed::Trustline(line, flags) => match issuer {
+                Some(issuer) => (None, Observed::Ready(line_inputs(issuer)?)),
+                None => (None, Observed::Trustline(line, flags)),
+            },
+            Observed::Ready((address, asset, memo)) => {
+                let (dest, memo, line) = match destination {
+                    Some(facts) => facts,
+                    None => read_facts(address, asset, *memo).await?,
                 };
                 let inputs = inputs(&source, address, dest.as_ref(), memo, line)?;
-                let prepared =
-                    if let (Route::Stored(context, policy, handle), Some(bid)) = (&route, bid) {
-                        let (request, built) =
-                            build(context, policy, handle, bid, inputs.clone()).await?;
-                        envelope = built.unsigned_envelope_b64().to_owned();
-                        Some((request, built))
-                    } else {
-                        None
-                    };
-                (dest, Observed::Pay((inputs, prepared)))
+                (dest, Observed::Ready(inputs))
             }
         };
+        let prepared =
+            if let (Route::Stored(context, policy, handle), Some(bid), Observed::Ready(inputs)) =
+                (&route, bid, &pending)
+            {
+                let (request, built) = build(context, policy, handle, bid, inputs.clone()).await?;
+                envelope = built.unsigned_envelope_b64().to_owned();
+                Some((request, built))
+            } else {
+                None
+            };
         let floor = floor.await?;
         let adapter = AccountViewAdapter::new(&source);
         let identity = destination.as_ref().map(AccountViewAdapter::new);
@@ -2800,16 +2966,29 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
                 .map(|view| view as &dyn AccountIdentityView),
         };
         let (decision, authority_end) = authorize(&envelope, views).await?;
-        let (inputs, prepared) = match pending {
-            Observed::Pay(pay) => pay,
+        let compare = || -> Result<(), E> {
+            if let Route::Presented(..) = route {
+                rebuild(
+                    source.sequence_number,
+                    capped_fee(&envelope).map_err(Ledger)?,
+                )?;
+            }
+            Ok(())
+        };
+        let inputs = match pending {
             Observed::Claim(record, guard) => {
                 let line = guard.await?;
-                (
-                    claim_inputs(&source, &record, line.as_ref())
-                        .map_err(Ledger)?
-                        .into(),
-                    None,
-                )
+                let inputs = claim_inputs(&source, &record, line.as_ref()).map_err(Ledger)?;
+                compare()?;
+                inputs.into()
+            }
+            Observed::Trustline(line, _) => {
+                compare()?;
+                line_inputs(line.commit_issuer(client, deadline).await?)?
+            }
+            Observed::Ready(inputs) => {
+                compare()?;
+                inputs
             }
         };
         let candidate = match route {
@@ -2831,8 +3010,6 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
                 }
             }
             Route::Presented(network, transfer) => {
-                let fee = capped_fee(&envelope).map_err(Ledger)?;
-                rebuild(source.sequence_number, fee)?;
                 let amount = match transfer {
                     Some((asset, amount)) => Some((
                         asset.to_canonical().map_err(Ledger)?,

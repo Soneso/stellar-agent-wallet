@@ -1,6 +1,6 @@
-//! The commit of a canonical account creation or trustline, and the
-//! lookup of every canonical classic operation. Payments and claims commit through the
-//! payment workflow of `stellar-agent-network`.
+//! Canonical account creation and the lookup of every canonical classic operation.
+//! Payments, claims and trustline changes commit through the payment workflow
+//! of `stellar-agent-network`.
 //!
 //! A canonical preparation stores the lasting intent under its business id.
 //! The commit looks the id up, rebuilds the envelope from the stored intent
@@ -156,8 +156,7 @@ impl WalletServer {
     /// current caps refuses as on the envelope route, and the refusals of the
     /// fee check and of the rebuild name the envelope as the fee's source. The
     /// policy gate evaluates the rebuilt envelope's arguments with the source
-    /// read before the rebuild, which requests a trustline intent's trustline
-    /// as the envelope route does. A matched balance floor on the commit or
+    /// read before the rebuild. A matched balance floor on the commit or
     /// preparation rule supplies one observed source view to those
     /// evaluations; the stricter of the two decisions governs. A
     /// proof must be the consent to the stored intent. The signed deadline is

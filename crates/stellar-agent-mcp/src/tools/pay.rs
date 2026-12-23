@@ -36,6 +36,7 @@ use stellar_agent_core::profile::receipt::DestinationFields;
 use stellar_agent_core::timefmt::now_unix_ms;
 use stellar_agent_network::{
     Asset, CheckedChain, CheckedWriteContext, RecorderSubmitGrant,
+    account::AccountFlagsView,
     mainnet::{authority::MainnetAuthority, restriction::ToolsetRestriction},
     operation_entry::envelope_result_destinations,
     parse_memo_fields,
@@ -543,6 +544,12 @@ impl From<Result<CallToolResult, rmcp::ErrorData>> for ToolError {
     }
 }
 
+impl From<rmcp::ErrorData> for ToolError {
+    fn from(error: rmcp::ErrorData) -> Self {
+        Self::Protocol(error)
+    }
+}
+
 impl From<PreparationError> for ToolError {
     fn from(error: PreparationError) -> Self {
         let message = match error {
@@ -561,6 +568,7 @@ impl From<PreparationError> for ToolError {
             PreparationError::Endpoint(e) => {
                 return Self::Business(super::common::wallet_error_result(&e));
             }
+            PreparationError::ChangeTrust(e) => format!("envelope_build_error: change_trust: {e}"),
             PreparationError::Build(e) => format!("envelope_build_error: {e}"),
             PreparationError::Balance(e) => format!("balance_parse_error: {e}"),
             PreparationError::Overflow => "internal_error: amount + fee overflow i64".to_owned(),
@@ -693,7 +701,7 @@ pub(super) struct ToolsetPaymentContext {
     pub(super) outer: Option<DispatchOutcome>,
 }
 
-/// A payment or claim admitted by its stored intent or presented proof.
+/// A payment, claim or trustline change admitted by its stored intent or presented proof.
 pub(super) struct PaymentCommit<'a> {
     client: stellar_agent_network::StellarRpcClient,
     deadline: tokio::time::Instant,
@@ -713,6 +721,12 @@ pub(super) struct PaymentCommit<'a> {
 
 #[derive(Clone, Copy)]
 pub(super) enum CommitAction<'a> {
+    Trustline(
+        &'a super::trustline::StellarTrustlineCommitArgs,
+        &'a str,
+        &'a str,
+        Option<i64>,
+    ),
     Pay(&'a StellarPayCommitArgs, &'a Asset, StellarAmount),
     Claim(
         &'a super::claim::StellarClaimCommitArgs,
@@ -1384,6 +1398,14 @@ impl WalletServer {
                 OperationKind::Pay,
                 pay.memo,
             ),
+            Operation::Trustline(..) => (
+                MainnetConsumer::McpTrustline,
+                "stellar_trustline",
+                "stellar_trustline_commit",
+                OperationTool::StellarTrustline,
+                OperationKind::Trustline,
+                &Memo::None,
+            ),
             Operation::Claim(..) => (
                 MainnetConsumer::McpClaim,
                 "stellar_claim",
@@ -1397,6 +1419,7 @@ impl WalletServer {
         if toolset.is_some() {
             floor_tools.push("stellar_toolset_invoke");
         }
+        let lines = preparation.operation.trustline_assets();
         let mut cross_check = None;
         let result = preparation
             .prepare(
@@ -1420,7 +1443,7 @@ impl WalletServer {
                     let stored = operation.stored_envelope().map(str::to_owned);
                     Ok((operation, stored))
                 },
-                self.classic_floor_source(client, preparation.source, &floor_tools),
+                self.classic_floor_source_requesting(client, preparation.source, &lines, &floor_tools),
                 async |fee, views| {
                     let mut facts = facts(fee);
                     facts["chain_id"] = json!(chain);
@@ -1472,7 +1495,7 @@ impl WalletServer {
                     let mut shorten = None;
                     if let Some(operation) = operation {
                         let payload = match binding {
-                            Binding::Pay(payload) => payload,
+                            Binding::Intent(payload) => payload,
                             Binding::Claim(inputs, fee) => {
                                 if !operation.is_canonical_candidate() {
                                     return Ok((outcome, None));
@@ -2068,6 +2091,17 @@ impl WalletServer {
         use stellar_agent_network::mainnet::MainnetConsumer;
         let (source, chain, nonce, attestation, tool, prepare_tool, kind, approval_kind, consumer) =
             match action {
+                CommitAction::Trustline(args, ..) => (
+                    args.from.as_str(),
+                    args.chain_id.as_str(),
+                    &args.approval_nonce,
+                    &args.approval_attestation,
+                    "stellar_trustline_commit",
+                    "stellar_trustline",
+                    OperationKind::Trustline,
+                    GatedApprovalKind::Trustline,
+                    MainnetConsumer::McpTrustline,
+                ),
                 CommitAction::Pay(args, ..) => (
                     args.source.as_str(),
                     args.chain_id.as_str(),
@@ -2103,6 +2137,13 @@ impl WalletServer {
             Ok(memo) => (memo, None),
             Err(refusal) => (Memo::Id(0), Some(refusal)),
         };
+        let lines = match action {
+            CommitAction::Trustline(_, code, issuer, _) => Asset::trustline_request(code, issuer),
+            _ => Vec::new(),
+        };
+        let consent = |code: &str, issuer: &str, flags: Option<&AccountFlagsView>| {
+            self.commit_clawback_gate(code, issuer, flags)
+        };
         let network;
         let terms = match (&guard, &commit.target) {
             (Some(guard), Some(target)) => {
@@ -2112,6 +2153,12 @@ impl WalletServer {
                         context,
                         policy,
                         handle,
+                    },
+                    CommitAction::Trustline(..) => CommitTerms::StoredTrustline {
+                        context,
+                        policy,
+                        handle,
+                        consent: Box::new(consent),
                     },
                     CommitAction::Claim(..) => CommitTerms::StoredClaim {
                         context,
@@ -2132,6 +2179,14 @@ impl WalletServer {
                         asset,
                         memo: &memo,
                     }),
+                    CommitAction::Trustline(_, code, issuer, limit) => {
+                        Operation::Trustline(stellar_agent_network::payment::ChangeTrust {
+                            code: code.to_owned(),
+                            issuer: issuer.to_owned(),
+                            limit,
+                            consent: Box::new(consent),
+                        })
+                    }
                     CommitAction::Claim(_, _, id) => {
                         Operation::Claim(id.hash(), super::claim::claim_preview(None))
                     }
@@ -2164,7 +2219,7 @@ impl WalletServer {
                 self.signed_classic_fee_cap(),
                 &self.mainnet_thresholds(profile),
                 tool,
-                self.classic_floor_source(&commit.client, source, &floor_tools),
+                self.classic_floor_source_requesting(&commit.client, source, &lines, &floor_tools),
                 async |envelope, views| {
                     let mut facts = decode_authoritative_args(envelope, tool)
                         .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))
@@ -2261,6 +2316,15 @@ impl WalletServer {
                 |sequence, fee| {
                     let live = super::common::ClassicCommit::live(self, source, sequence, fee);
                     match action {
+                        CommitAction::Trustline(_, code, issuer, limit) => {
+                            super::trustline::rebuild_change_trust(
+                                live,
+                                commit.envelope,
+                                code,
+                                issuer,
+                                limit,
+                            )?
+                        }
                         CommitAction::Pay(args, asset, amount) => rebuild_commit(
                             live,
                             commit.envelope,
@@ -2295,11 +2359,8 @@ impl WalletServer {
                     let legs =
                         stellar_agent_network::submission_flow::audit_legs(tool, effects.as_ref())
                             .map_err(|error| ledger_err_result(&error))?;
-                    let now_ms =
-                        now_unix_ms().map_err(|e| super::common::policy_clock_result(&e))?;
-                    let (audit, readiness) = self
-                        .write_audit()
-                        .map_err(|error| ledger_err_result(&error))?;
+                    let now_ms = now_unix_ms().map_err(|e| super::common::policy_clock_result(&e))?;
+                    let (audit, readiness) = self.write_audit().map_err(|error| ledger_err_result(&error))?;
                     // The record the preparation opened; a retained operation
                     // answers here with its stored state.
                     let opened = match &commit.target {
@@ -2312,14 +2373,9 @@ impl WalletServer {
                         )?,
                     };
                     let operation = commit.target.as_ref().map(|target| &target.handle);
-                    let nonce = commit
-                        .nonce
-                        .map(|(nonce, expires)| {
-                            stellar_agent_nonce::Nonce::from_base64(nonce)
-                                .map(|nonce| (nonce, expires))
-                        })
-                        .transpose()
-                        .map_err(|_| commit_path_error_result("nonce parse failed"))?;
+                    let nonce = commit.nonce.map(|(nonce, expires)| {
+                        stellar_agent_nonce::Nonce::from_base64(nonce).map(|nonce| (nonce, expires))
+                    }).transpose().map_err(|_| commit_path_error_result("nonce parse failed"))?;
                     let nonce_id = nonce.as_ref().map(|(nonce, _)| nonce_id_prefix(nonce));
                     // The lease holds off every grant and installation writer
                     // until the submission returns.
@@ -2391,13 +2447,25 @@ impl WalletServer {
                         }),
                     )
                     .await?;
-                    tracing::info!(
-                        tool = tool,
-                        chain = %chain,
-                        nonce_id,
-                        decision = "submitted",
-                        "{tool}: tx submitted"
-                    );
+                    if let CommitAction::Trustline(_, code, issuer, _) = action {
+                        if let Some(id) = nonce_id {
+                            tracing::info!(
+                                tool, chain = %chain, nonce_id = %id, code = %code,
+                                issuer = %stellar_agent_core::observability::redact_strkey_first5_last5(issuer),
+                                tx_hash = %stellar_agent_network::submit::redact_tx_hash(&result.tx_hash),
+                                decision = "committed",
+                                "ChangeTrust tx submitted"
+                            );
+                        }
+                    } else {
+                        tracing::info!(
+                            tool = tool,
+                            chain = %chain,
+                            nonce_id,
+                            decision = "submitted",
+                            "{tool}: tx submitted"
+                        );
+                    }
                     let mut view = json!({
                         "tx_hash": result.tx_hash,
                         "cross_check": candidate.cross_check.view(),

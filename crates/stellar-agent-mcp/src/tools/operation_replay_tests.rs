@@ -1350,11 +1350,8 @@ async fn a_commit_of_other_facts_under_a_tombstone_conflicts() {
     }
 }
 
-/// A commit retried under the business id of a tombstone whose slot kind is
-/// not `Envelope` refuses with `operation.business_id_conflict`. The
-/// tombstone's digest is the envelope's identity, yet only an envelope
-/// tombstone answers a classic commit. Nothing is read past the probe and
-/// nothing mints.
+/// A foreign slot or an unverifiable canonical intent refuses. A trustline
+/// envelope can still prove its canonical terms after compaction.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(mainnet_clock)]
@@ -1370,11 +1367,10 @@ async fn a_commit_under_a_tombstone_of_another_slot_kind_conflicts() {
             Err("the slot-kind step appends no audit row".to_owned())
         }
     }
-    for (tool, slot) in Tool::ALL
-        .into_iter()
-        .map(|t| (t, SlotKind::X402))
-        .chain([(Tool::Claim, SlotKind::Canonical)])
-    {
+    for (tool, slot) in Tool::ALL.into_iter().map(|t| (t, SlotKind::X402)).chain([
+        (Tool::Claim, SlotKind::Canonical),
+        (Tool::Trustline, SlotKind::Canonical),
+    ]) {
         let id = fresh_business_id();
         let (run, _clock) = compacted_run(tool, &id, None).await;
         let id = run.args["business_id"].as_str().unwrap().to_owned();
@@ -1389,13 +1385,44 @@ async fn a_commit_under_a_tombstone_of_another_slot_kind_conflicts() {
         .unwrap();
         assert!(stored, "{tool:?}: the tombstone exists");
         let before = Effects::of(&run.f);
-        let result = run.commit().await;
+        let result = if slot == SlotKind::Canonical && matches!(tool, Tool::Trustline) {
+            let replay = run.commit().await;
+            assert_eq!(replay["data"]["status"], "replayed", "{replay}");
+            let mut other = run.args.clone();
+            other["from"] = json!(run.f.envelope.destination());
+            let mut absent = run.args.clone();
+            absent.as_object_mut().unwrap().remove("envelope_xdr");
+            let mut foreign = run.args.clone();
+            foreign["envelope_xdr"] = json!("invalid");
+            let mut changed = run.args.clone();
+            changed["envelope_xdr"] =
+                json!(run.crafted_xdr(|tx| tx.memo = stellar_xdr::Memo::Id(7)));
+            for args in [other, absent, foreign] {
+                let refused = run.commit_with(args).await;
+                assert_eq!(
+                    refused["error"]["code"], "operation.business_id_conflict",
+                    "{refused}"
+                );
+                assert_eq!(run.control.methods(), BEFORE_LOOKUP);
+            }
+            run.commit_with(changed).await
+        } else {
+            run.commit().await
+        };
         assert_eq!(result["ok"], false, "{tool:?}: {result}");
         assert_eq!(
             result["error"]["code"], "operation.business_id_conflict",
             "{tool:?}: {result}"
         );
-        if slot == SlotKind::Canonical {
+        if slot == SlotKind::Canonical && tool == Tool::Trustline {
+            assert!(
+                result["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Supply the original envelope"),
+                "{result}"
+            );
+        } else if slot == SlotKind::Canonical {
             assert_eq!(
                 result["error"]["message"],
                 "An operation with this business_id is already closed. Its terms can no longer be compared with this call. Ask stellar_transaction_status for this business_id before using a new one."

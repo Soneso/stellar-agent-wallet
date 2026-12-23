@@ -100,7 +100,7 @@ const DELEGATED_FILES: &[(&str, &str, usize)] = &[
     ),
     (
         "crates/stellar-agent-mcp/src/tools/trustline.rs",
-        "sign_and_submit_classic",
+        "commit_on_chain",
         1,
     ),
     (

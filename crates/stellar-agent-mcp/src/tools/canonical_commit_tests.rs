@@ -2479,7 +2479,14 @@ async fn canonical_commits_repeat_the_ledger_gates() {
     let issuer = stellar_agent_test_support::signed_envelope::account_id_for_seed([7; 32]);
     let other = stellar_agent_test_support::signed_envelope::account_id_for_seed([9; 32]);
 
-    let run = ClassicRun::allowed(Tool::Trustline).await;
+    let mut run = ClassicRun::build(
+        Tool::Trustline,
+        None,
+        |raw| raw,
+        |_| {},
+        |args| args["fee"] = json!("200"),
+    )
+    .await;
     let clawback = entries_edited(&run.f, |data| {
         if let LedgerEntryData::Account(account) = data
             && account.account_id.to_string() == issuer
@@ -2490,7 +2497,7 @@ async fn canonical_commits_repeat_the_ledger_gates() {
     assert_canonical_refusal(
         &run,
         nonce_free(&run),
-        clawback,
+        clawback.clone(),
         "trustline.clawback_opt_in_required",
     )
     .await;
@@ -2507,6 +2514,44 @@ async fn canonical_commits_repeat_the_ledger_gates() {
         "{refused}"
     );
     assert_eq!(run.control.count("sendTransaction"), 0);
+
+    std::sync::Arc::make_mut(&mut run.f.server.profile).classic_max_fee_per_op_stroops = Some(100);
+    stellar_agent_core::profile::loader::save_to_dir(
+        "operator",
+        &run.f.server.profile,
+        run.f.server.profiles_dir.as_ref().unwrap(),
+    )
+    .unwrap();
+    run.restart().unwrap();
+    assert_canonical_refusal(
+        &run,
+        nonce_free(&run),
+        clawback.clone(),
+        "trustline.clawback_opt_in_required",
+    )
+    .await;
+    assert_canonical_refusal(
+        &run,
+        nonce_free(&run),
+        fixture_entries(&run.f),
+        "fees.percentile_exceeds_cap",
+    )
+    .await;
+
+    let run = run.envelope_route_of(|tx| {
+        tx.fee = 100;
+        tx.seq_num.0 += 1;
+    });
+    run.control.ledger_keys.lock().unwrap().clear();
+    assert_canonical_refusal(&run, run.args.clone(), clawback, "simulation.divergence").await;
+    let issuer_key = stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr(&issuer);
+    assert!(
+        !run.control
+            .ledger_keys
+            .lock()
+            .unwrap()
+            .contains(&issuer_key)
+    );
 
     let run = ClassicRun::allowed(Tool::Claim).await;
     let claimant = |predicate: Option<ClaimPredicate>, destination: Option<&str>| {
