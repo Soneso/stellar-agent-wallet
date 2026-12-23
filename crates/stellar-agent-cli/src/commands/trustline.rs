@@ -766,7 +766,7 @@ pub(crate) mod tests {
                     "halted" => "profile.halted",
                     "unreadable" => "profile.halt_unreadable",
                     "missing" if stage == 0 => "validation.profile_not_found",
-                    "disk-protected" => "profile.mainnet_enablement_invalid",
+                    "disk-protected" => "profile.protections_enablement_invalid",
                     "downgraded" if stage == 0 => "validation.config_invalid",
                     _ => "profile.protected_writes_unavailable",
                 };
@@ -1137,7 +1137,7 @@ pub(crate) mod tests {
         assert_eq!(code, 1);
         let rendered: serde_json::Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(
-            rendered["error"]["code"], "profile.mainnet_requires_explicit_profile",
+            rendered["error"]["code"], "profile.protected_requires_explicit_profile",
             "{}: {rendered}",
             selection.name
         );
@@ -3069,7 +3069,7 @@ pub(crate) mod tests {
 
             assert_eq!(
                 run.code(),
-                "network.mainnet_write_forbidden",
+                "network.protected_write_refused",
                 "{}",
                 run.envelope
             );
@@ -3453,7 +3453,7 @@ pub(crate) mod tests {
 
             assert_eq!(
                 run.code(),
-                "network.mainnet_authorization_refused",
+                "network.protected_authorization_refused",
                 "{}",
                 run.envelope
             );
@@ -3494,7 +3494,7 @@ pub(crate) mod tests {
 
             assert_eq!(
                 run.code(),
-                "network.mainnet_authorization_refused",
+                "network.protected_authorization_refused",
                 "{}",
                 run.envelope
             );

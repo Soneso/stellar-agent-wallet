@@ -1,5 +1,5 @@
 //! A stored mainnet profile without a usable oracle refuses mainnet writes
-//! with `profile.mainnet_oracle_required` through the release binary, before
+//! with `profile.protected_oracle_required` through the release binary, before
 //! any endpoint contact.
 //!
 //! Two setups reach the refusal. An enabled installation carries every file
@@ -165,7 +165,7 @@ fn run(home: &Path, args: &[&str]) -> (i32, Value) {
 }
 
 /// Every mainnet write verb refuses a fresh profile, with no enablement,
-/// that sets no oracle with `profile.mainnet_oracle_required` and the
+/// that sets no oracle with `profile.protected_oracle_required` and the
 /// missing-URL detail, before any endpoint contact; the same fresh profile
 /// with its oracle passes the oracle step and refuses at the enablement
 /// check, also before any endpoint contact.
@@ -200,7 +200,7 @@ fn protected_oracle_required_refuses_every_write_verb_of_a_fresh_profile_without
         let (code, removed) = run(home.path(), args);
         assert_eq!(code, 1, "`{verb}` without its oracle: {removed}");
         assert_eq!(
-            removed["error"]["code"], "profile.mainnet_oracle_required",
+            removed["error"]["code"], "profile.protected_oracle_required",
             "`{verb}` without its oracle: {removed}"
         );
         assert_eq!(
@@ -271,7 +271,7 @@ fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 
 /// An enabled mainnet installation whose operator removes the oracle URL
 /// and its record from the profile file refuses a payment through the
-/// binary with `profile.mainnet_oracle_required` and the missing-URL detail:
+/// binary with `profile.protected_oracle_required` and the missing-URL detail:
 /// no connection reaches the primary endpoint, and no file changes, so no
 /// audit row, pin, policy, or keyring entry is written. With the oracle in
 /// place the same installation passes the oracle step and probes the
@@ -403,7 +403,7 @@ fn protected_oracle_required_refuses_a_payment_of_an_enabled_installation_withou
     assert_eq!(refused.code, 1, "without its oracle: {}", refused.envelope);
     assert_eq!(
         refused.error_code(),
-        "profile.mainnet_oracle_required",
+        "profile.protected_oracle_required",
         "without its oracle: {}",
         refused.envelope
     );

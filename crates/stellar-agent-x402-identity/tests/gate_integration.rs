@@ -505,7 +505,7 @@ async fn happy_gate_full_end_to_end_via_seam() {
         } else {
             assert!(signed.is_empty());
             assert!(
-                matches!(result, Err(IdentityError::MainnetAuthorizationRefused)),
+                matches!(result, Err(IdentityError::ProtectedAuthorizationRefused)),
                 "{case}: {result:?}"
             );
         }

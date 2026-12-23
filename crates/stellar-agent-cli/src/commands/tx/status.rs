@@ -65,7 +65,7 @@
 //! clients built from the profile whose primary and oracle hosts the signed
 //! policy binds. When the signed policy has a `[protections]` or `[mainnet]`
 //! table and the enablement does not verify, the verb refuses with
-//! `profile.mainnet_enablement_invalid` before any client is built. When the
+//! `profile.protections_enablement_invalid` before any client is built. When the
 //! owner key or the signed policy does not load and the installation holds an
 //! enablement nonce, or its nonce entry is unreadable, the verb refuses with
 //! that load's code before any client is built. A profile without an
@@ -2010,7 +2010,7 @@ pub(crate) mod tests {
             let (code, cli) = cli_status(&fixture).await;
             assert_eq!(code, 1, "{binding}: {cli}");
             assert_eq!(
-                cli["error"]["code"], "profile.mainnet_enablement_invalid",
+                cli["error"]["code"], "profile.protections_enablement_invalid",
                 "{binding}: {cli}"
             );
             let message = cli["error"]["message"].as_str().expect("message");
@@ -2023,7 +2023,7 @@ pub(crate) mod tests {
             let (failed, mcp) = mcp_status(&server, SEEDED_TX).await;
             assert!(failed, "{binding}: {mcp}");
             assert_eq!(
-                mcp["error"]["code"], "network.mainnet_write_forbidden",
+                mcp["error"]["code"], "network.protected_write_refused",
                 "{binding}: {mcp}"
             );
 
@@ -2273,7 +2273,7 @@ pub(crate) mod tests {
             let (mcp_failed, mcp) = mcp_status(&server, SEEDED_TX).await;
             assert!(mcp_failed, "{name}: {mcp}");
             assert_eq!(
-                mcp["error"]["code"], "network.mainnet_write_forbidden",
+                mcp["error"]["code"], "network.protected_write_refused",
                 "{name}: {mcp}"
             );
 

@@ -869,7 +869,7 @@ pub(in crate::commands) fn open_audit_writer(
 ///
 /// `profile.name_mismatch`, `profile.key_scope_conflict`,
 /// `profile.non_overlayable_field` (also for an overlay that loosens a
-/// field), `profile.mainnet_requires_explicit_profile`,
+/// field), `profile.protected_requires_explicit_profile`,
 /// `validation.mainnet_rpc_url_required` (a mainnet profile without
 /// `rpc_url`), and `validation.config_invalid` for an endpoint URL that
 /// breaks the endpoint rule and for a `protections` setting or `version` that
@@ -889,7 +889,7 @@ pub(super) fn map_access_error(
             ProfileLoadError::DeletionPending { .. }
             | ProfileLoadError::NonOverlayableField { .. }
             | ProfileLoadError::OverlayMayOnlyTighten { .. }
-            | ProfileLoadError::MainnetRequiresExplicitProfile { .. }
+            | ProfileLoadError::ProtectedRequiresExplicitProfile { .. }
             | ProfileLoadError::MainnetRpcUrlRequired { .. }
             | ProfileLoadError::InvalidEndpointUrl { .. }
             | ProfileLoadError::MainnetRequiresProtections { .. }

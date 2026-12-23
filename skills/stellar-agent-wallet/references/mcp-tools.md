@@ -8,7 +8,7 @@ payments), direct claims, account creation, trustline changes, x402, SEP-24
 and settlement in both builds. [Unsupported writes](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/profiles.md#unsupported-writes-on-protected-testnet)
 return `profile.protected_writes_unavailable`. If a standard server finds that
 the stored profile now has mainnet protections, it returns
-`profile.mainnet_enablement_invalid`. Restart the server with the updated profile.
+`profile.protections_enablement_invalid`. Restart the server with the updated profile.
 
 See [Mainnet configurations and scope](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/getting-started.md#mainnet-configurations-and-scope)
 for build configuration, admitted operations, and exclusions. Per tool on
@@ -124,7 +124,7 @@ approval attestations) see `./approvals-and-audit.md` and `./security.md`.
   from another profile is in.
 - A mainnet profile or a protected testnet profile that `STELLAR_AGENT_PROFILE`
   or the name `default` selects exits with
-  `profile.mainnet_requires_explicit_profile`. The message names the selection
+  `profile.protected_requires_explicit_profile`. The message names the selection
   source and `stellar-agent-mcp --profile <name>`, and leaves out the requested
   name, which may be a value typed into the wrong place.
 
@@ -427,24 +427,25 @@ On mainnet, only builds with `mainnet-write` perform these extra checks.
 If a required check fails, the server does not start.
 
 On mainnet, the server returns `network.mainnet_write_forbidden` for unsupported
-writes or missing requirements. These include the V1 engine, verified policy,
+writes. On a protected profile, it returns `network.protected_write_refused` for
+missing requirements. These include the V1 engine, verified policy,
 enablement, checked profile and profiles directory. A stored
 or merged `oracle_provider_url` that is absent or names another host than the
 signed `oracle_host` fails enablement, so startup aborts with
-`profile.mainnet_enablement_invalid` naming `on_disk_oracle_host` or
+`profile.protections_enablement_invalid` naming `on_disk_oracle_host` or
 `merged_oracle_host`. Admission also refuses a context profile without
-`oracle_provider_url` with `profile.mainnet_oracle_required`, before signing.
+`oracle_provider_url` with `profile.protected_oracle_required`, before signing.
 The server uses the endpoints it loaded at startup.
 Before a protected commit or settlement, it checks the policy and enablement again.
 Changing the stored RPC or oracle host makes that check fail with
-`network.mainnet_write_forbidden`.
+`network.protected_write_refused`.
 Without the required startup evidence, the server skips protected settlement.
 For a wallet-owned mainnet transaction, status returns the verified result
 or `UNKNOWN`. Only an unrecorded hash uses the primary endpoint directly.
 
 After `profile enable-mainnet` or `profile sign-policy`, restart the MCP server.
 Startup refuses a protected policy whose `[protections]` or `[mainnet]` table lists no approval
-credentials, read-only use included, with `policy.mainnet_minimum_unmet` and
+credentials, read-only use included, with `policy.protected_minimum_unmet` and
 `requirement=approval_credentials`. On mainnet, a signed policy without either
 table needs no approval credentials to start, and serves no mainnet write; see
 [Approval credentials](profiles-and-keys.md#approval-credentials).
@@ -465,7 +466,7 @@ A compacted payment that cannot be matched returns `operation.business_id_confli
 Check `stellar_transaction_status` with that `business_id` before using a new one.
 On a protected profile both x402 entries check freshness before opening an operation and keep
 their later approval and authority checkpoints.
-A changed binding reports `network.mainnet_write_forbidden` with
+A changed binding reports `network.protected_write_refused` with
 `enablement or policy changed, restart the server`. Missing startup authority
 instead names the missing prerequisite.
 
@@ -783,7 +784,7 @@ is signed or sent; on protected profiles they require a signed cap even when the
 profile sets one. A protected commit of a stored intent checks
 the fee of the envelope its preparation returned. A fee above the cap returns
 `fees.percentile_exceeds_cap`, and the message names the fee's source. On
-protected profiles, a missing required cap returns `validation.mainnet_fee_cap_required`. `stellar_pay_commit` also
+protected profiles, a missing required cap returns `validation.classic_fee_cap_required`. `stellar_pay_commit` also
 witnesses the source trustline of an issued send asset, and refuses a failed
 destination read with that read's own code.
 
@@ -1245,7 +1246,7 @@ refusals before loading the signer:
 | --- | --- |
 | `network.mainnet_write_forbidden` | The selected profile is mainnet. |
 | `profile.protected_writes_unavailable` | This action is unsupported on protected testnet. |
-| `profile.mainnet_enablement_invalid` | Check the binding named in the message. If the stored profile gained mainnet protections, restart the command or server. |
+| `profile.protections_enablement_invalid` | Check the binding named in the message. If the stored profile gained mainnet protections, restart the command or server. |
 | `profile.non_overlayable_field` | Message signing requires `mcp_signer_default` from the profile file. Unset `STELLAR_AGENT_MCP_SIGNER_DEFAULT`. |
 | `profile.key_scope_conflict` | The signer entry or its enrolled-identity entry is out of scope, shared with a sibling, or collides with another entry of this profile, or the signer account is the signer account of a profile with mainnet protections in the same data root (`mainnet_signer_identity`). |
 | `profile.key_scope_conflict` | A sibling, selected document, or profiles directory cannot be read for the scope check, or a sibling declares an invalid `protections` value. |
@@ -1291,7 +1292,7 @@ that `stellar_sep24_interactive_url` consumes; it has no standalone tool.
 | --- | --- | --- |
 | `stellar_sep6_deposit_info` | SEP-6 anchor capability discovery: `GET /info` only. Returns decoded capabilities including `authentication_required` per asset. Never calls `/deposit`, `/withdraw`, or any KYC endpoint. | Read-only. |
 | `stellar_sep7_parse_uri` | Parse an inbound `web+stellar:tx?...` or `web+stellar:pay?...` URI into a structured preview, optionally fetching `stellar.toml` and verifying the ed25519 origin signature. Never auto-signs or auto-POSTs. | Read-only. |
-| `stellar_sep24_interactive_url` | SEP-24 interactive deposit/withdraw hand-off: resolve the transfer server, POST the interactive endpoint with a SEP-10/45 JWT, return the interactive URL, transaction id, and a hand-off note. Never opens or scrapes the URL; never transmits KYC fields. | This tool neither signs nor submits. It has no approval route: when the policy requires approval, it returns `policy.approval_required_unsupported` before any anchor request. Under a last rule that requires approval for every tool, it needs an `allow` rule before that rule, because the first match wins. On mainnet without write evidence, it returns `network.mainnet_write_forbidden` before policy evaluation or any anchor request. This always applies on mainnet in builds without `mainnet-write`. |
+| `stellar_sep24_interactive_url` | SEP-24 interactive deposit/withdraw hand-off: resolve the transfer server, POST the interactive endpoint with a SEP-10/45 JWT, return the interactive URL, transaction id, and a hand-off note. Never opens or scrapes the URL; never transmits KYC fields. | This tool neither signs nor submits. It has no approval route: when the policy requires approval, it returns `policy.approval_required_unsupported` before any anchor request. Under a last rule that requires approval for every tool, it needs an `allow` rule before that rule, because the first match wins. On a protected profile without write evidence, it returns `network.protected_write_refused` before policy evaluation or any anchor request. This always applies on mainnet in builds without `mainnet-write`. |
 
 Arguments:
 
@@ -1361,7 +1362,7 @@ When the amount reaches the asset's cross-check threshold and the profile names
 an oracle, a second client simulates the same unsigned transfer before the payer
 signs. The oracle client is prepared before the signer load.
 Identity, readiness (`network.endpoint_not_ready`), deadline/margin
-(`network.mainnet_authorization_refused`), and clock (`wallet.clock_error`)
+(`network.protected_authorization_refused`), and clock (`wallet.clock_error`)
 refusals keep their typed wire codes through both tools.
 A witness refusal answers `simulation.divergence`, `network.witness_unavailable`,
 `network.rpc_credential_refused`, or the oracle credential read's keyring code
@@ -1412,7 +1413,7 @@ Under RequireApproval, call 1 returns `data.approval` without a payment payload.
 browser or inbox; standard-testnet x402 uses the terminal command. On a protected profile, remote
 approval runs only at the signed approval origin. Without one, `approve serve
 --remote` refuses there with
-`approval.mainnet_remote_unsupported`. For an
+`approval.presence_remote_unsupported`. For an
 x402 payment, `stellar-agent approve` shows the payee, amount, and asset, and a
 `Home domain:` line that reads `none` for the plain tool. The
 authenticated approval subject binds the payment intent digest and home domain.
@@ -1441,15 +1442,15 @@ returns the plain fields plus `authorization`, `home_domain`, and
 `payto_anchored`. `authorization` contains the Bearer JWT companion.
 
 For the plain tool, authorization, deadline, and margin refusals use
-`network.mainnet_authorization_refused`. Policy denials keep `policy.deny.*` or the balance floor's `account.*` code.
+`network.protected_authorization_refused`. Policy denials keep `policy.deny.*` or the balance floor's `account.*` code.
 Other payment errors keep their own codes. For the authenticated tool,
 authorization, deadline, and margin refusals identify the withheld payment
-payload (`network.mainnet_authorization_refused`). Policy, endpoint identity,
+payload (`network.protected_authorization_refused`). Policy, endpoint identity,
 readiness (`network.endpoint_not_ready`), clock (`wallet.clock_error`), and
 witness errors keep their codes. Other genuine payment-build failures use
 `x402.payment_build_failed`. The tool maps `identity.mainnet_signing_forbidden`
-and `identity.mainnet_authorization_refused` to
-`network.mainnet_write_forbidden` and `network.mainnet_authorization_refused`,
+and `identity.protected_authorization_refused` to
+`network.mainnet_write_forbidden` and `network.protected_authorization_refused`,
 respectively. Its two withholding
 messages are as follows; on protected testnet they omit the word `mainnet`:
 
@@ -1467,7 +1468,7 @@ refuses or fails after the claim leaves the spend counted, and an identical
 retry waits for the record's expiry.
 
 After `profile enable-mainnet` or `profile sign-policy`, restart the MCP server.
-A changed startup binding returns `network.mainnet_write_forbidden`:
+A changed startup binding returns `network.protected_write_refused`:
 `enablement or policy changed, restart the server`.
 
 [Mainnet refusal order](troubleshooting.md#mainnet-refusal-order) lists what

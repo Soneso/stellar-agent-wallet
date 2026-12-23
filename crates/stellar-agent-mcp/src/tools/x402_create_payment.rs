@@ -1919,7 +1919,7 @@ pub(super) fn require_terminal_consumption(
     if result? {
         Ok(())
     } else {
-        Err(stellar_agent_core::error::NetworkError::MainnetAuthorizationRefused.into())
+        Err(stellar_agent_core::error::NetworkError::ProtectedAuthorizationRefused.into())
     }
 }
 
@@ -1984,10 +1984,10 @@ fn terminal_approval_error<C: CheckedChain>(
 ) -> CallToolResult {
     if !C::CHAIN.is_mainnet()
         && error.code()
-            == stellar_agent_core::error::NetworkError::MainnetAuthorizationRefused.code()
+            == stellar_agent_core::error::NetworkError::ProtectedAuthorizationRefused.code()
     {
         return protected_x402_error::<C>(
-            &stellar_agent_x402::X402Error::MainnetAuthorizationRefused,
+            &stellar_agent_x402::X402Error::ProtectedAuthorizationRefused,
             withheld,
             transmitted,
         );
@@ -2027,7 +2027,7 @@ pub(super) fn protected_x402_error<C: CheckedChain>(
     }
     let network = match error {
         stellar_agent_x402::X402Error::CheckedAuthorization(_)
-        | stellar_agent_x402::X402Error::MainnetAuthorizationRefused
+        | stellar_agent_x402::X402Error::ProtectedAuthorizationRefused
             if C::CHAIN.is_mainnet() =>
         {
             "mainnet "
@@ -4730,7 +4730,7 @@ mod tests {
             let wire: serde_json::Value =
                 serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
             assert_eq!(
-                wire["error"]["code"], "network.mainnet_authorization_refused",
+                wire["error"]["code"], "network.protected_authorization_refused",
                 "{wire}"
             );
             assert!(
@@ -4805,7 +4805,7 @@ mod tests {
                     envelope_hash: None,
                 }),
             ),
-            "network.mainnet_authorization_refused",
+            "network.protected_authorization_refused",
             "payment withheld after intent authorization: ",
         )];
         let deadline_err = stellar_agent_x402::X402Error::Deadline;
@@ -4818,17 +4818,17 @@ mod tests {
             (
                 ReleaseFailure::DeadlineBeforeConsume,
                 &deadline_err,
-                "network.mainnet_authorization_refused",
+                "network.protected_authorization_refused",
             ),
             (
                 ReleaseFailure::ReleaseConsume,
                 &refused,
-                "network.mainnet_authorization_refused",
+                "network.protected_authorization_refused",
             ),
             (
                 ReleaseFailure::DeadlineAfterConsume,
                 &deadline_err,
-                "network.mainnet_authorization_refused",
+                "network.protected_authorization_refused",
             ),
         ] {
             let withheld_at = release_decision(failure).withheld_at;
@@ -4849,7 +4849,7 @@ mod tests {
             ));
         }
         let terminal = stellar_agent_core::WalletError::from(
-            stellar_agent_core::error::NetworkError::MainnetAuthorizationRefused,
+            stellar_agent_core::error::NetworkError::ProtectedAuthorizationRefused,
         );
         stages.push((
             terminal_approval_error::<Mainnet>(
@@ -4860,7 +4860,7 @@ mod tests {
                     envelope_hash: None,
                 }),
             ),
-            "network.mainnet_authorization_refused",
+            "network.protected_authorization_refused",
             "payment withheld at terminal approval: ",
         ));
         let (_, text) = message(&terminal_approval_error::<Testnet>(
@@ -4986,9 +4986,10 @@ mod tests {
     }
 
     /// A mainnet profile MUST refuse `stellar_x402_create_payment` structurally
-    /// before any key access: the result is an `is_error` x402 envelope carrying
-    /// the canonical `network.mainnet_write_forbidden` wire code, and it MUST NOT
-    /// contain a `paymentSignature`.
+    /// before any key access: the result is an `is_error` x402 envelope. A build
+    /// without mainnet writes answers `network.mainnet_write_forbidden`, and the
+    /// admission of a build with them `network.protected_write_refused`. The
+    /// result MUST NOT contain a `paymentSignature`.
     ///
     /// The keyring mock is intentionally NOT installed: reaching the keyring
     /// would surface a `keyring load failed` message instead, so this test also
@@ -5015,15 +5016,17 @@ mod tests {
             .expect("structural mainnet refusal is surfaced as Ok(is_error), not Err");
         let (code, message, text) = crate::tools::common::assert_business_envelope(&result);
         assert_eq!(
-            code, "network.mainnet_write_forbidden",
-            "mainnet refusal must carry the canonical wire code"
-        );
-        assert_eq!(
-            message,
+            (code.as_str(), message.as_str()),
             if stellar_agent_core::build_info::MAINNET_WRITE {
-                "network.mainnet_write_forbidden: protected writes require the V1 policy engine"
+                (
+                    "network.protected_write_refused",
+                    "network.protected_write_refused: protected writes require the V1 policy engine",
+                )
             } else {
-                "this mainnet write is structurally refused"
+                (
+                    "network.mainnet_write_forbidden",
+                    "this mainnet write is structurally refused",
+                )
             }
         );
         assert!(
@@ -5283,7 +5286,7 @@ mod tests {
         assert!(require_terminal_consumption(Ok(true)).is_ok());
         assert_eq!(
             require_terminal_consumption(Ok(false)).unwrap_err().code(),
-            "network.mainnet_authorization_refused"
+            "network.protected_authorization_refused"
         );
         let error = stellar_agent_core::error::NetworkError::MainnetWriteForbidden.into();
         assert!(require_terminal_consumption(Err(error)).is_err());
@@ -6080,12 +6083,12 @@ mod tests {
             X402Error::CheckedAuthorization(CheckedAuthorizationError::Refused(
                 CheckedPrecondition::NotOpen,
             )),
-            X402Error::MainnetAuthorizationRefused,
+            X402Error::ProtectedAuthorizationRefused,
         ] {
             let result =
                 protected_x402_error::<Mainnet>(&error, "before signed transmission", None);
             let (code, message, _) = crate::tools::common::assert_business_envelope(&result);
-            assert_eq!(code, "network.mainnet_authorization_refused");
+            assert_eq!(code, "network.protected_authorization_refused");
             assert_eq!(
                 message,
                 "payment withheld before signed transmission: mainnet payment authorization refused"

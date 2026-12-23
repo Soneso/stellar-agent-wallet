@@ -887,7 +887,7 @@ pub enum ConsentAuthorization<'a> {
 /// - A refused consent row, with the `audit.*` code of the refusal.
 /// - A store or `persist_toolset_grant` failure after the row.
 /// - A mainnet binding with a standard approver: `approval.presence_required`.
-///   Protected consent on either chain: `approval.mainnet_remote_unsupported`
+///   Protected consent on either chain: `approval.presence_remote_unsupported`
 ///   from the remote surface with a receipt of a loopback ceremony.
 ///   `approval.listener_policy_stale` applies to a
 ///   receipt whose listener identity names a policy digest or certificate
@@ -1598,7 +1598,7 @@ fn attest_presence<const STRICT: bool>(
     let listener = parts.receipt.identity();
     if surface == Surface::ServeRemote && listener.is_none() {
         return Err(WalletError::Approval(
-            ApprovalFailure::MainnetRemoteUnsupported,
+            ApprovalFailure::PresenceRemoteUnsupported,
         ));
     }
     if parts.profile_name != binding.profile_name

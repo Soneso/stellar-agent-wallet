@@ -34,7 +34,7 @@ const NETWORK_PASSPHRASE_MISMATCH: &str =
 /// - **Code -3 (client-invalid request):** `InvalidXdr`, `InvalidAddress`,
 ///   `InvalidNetworkPassphrase`, `MissingAddress`, `MalformedAuthEntry`,
 ///   `InvalidMessage`, `MainnetSigningForbidden`, `ProtectedSigningForbidden`,
-///   `MainnetAuthorizationRefused`
+///   `ProtectedAuthorizationRefused`
 /// - **Code -4 (user rejected):** `UserRejected`
 ///
 /// # Wire format
@@ -294,13 +294,13 @@ pub enum Sep43Error {
     /// match the authorization's checked chain, or the signer's signature does
     /// not verify. A type 10 preimage bound to another address returns
     /// [`Self::InvalidAddress`] instead. The message names no precondition; the
-    /// signing path logs it. The wire code is `sep43.mainnet_authorization_refused`.
-    /// The message contains `network.mainnet_authorization_refused`, the canonical
+    /// signing path logs it. The wire code is `sep43.protected_authorization_refused`.
+    /// The message contains `network.protected_authorization_refused`, the canonical
     /// code shared with the network signing and submit gates.
     ///
     /// Maps to SEP-43 error code `-3`.
-    #[error("signing authorization refused (network.mainnet_authorization_refused)")]
-    MainnetAuthorizationRefused,
+    #[error("signing authorization refused (network.protected_authorization_refused)")]
+    ProtectedAuthorizationRefused,
 
     // ── Code -4: user rejected ────────────────────────────────────────────────
     /// The user explicitly rejected the signing request.
@@ -398,7 +398,7 @@ impl Sep43Error {
             Self::InvalidMessage { .. } => "sep43.invalid_message",
             Self::MainnetSigningForbidden { .. } => "sep43.mainnet_signing_forbidden",
             Self::ProtectedSigningForbidden => "sep43.protected_signing_forbidden",
-            Self::MainnetAuthorizationRefused => "sep43.mainnet_authorization_refused",
+            Self::ProtectedAuthorizationRefused => "sep43.protected_authorization_refused",
             Self::UserRejected { .. } => "sep43.user_rejected",
         }
     }
@@ -446,7 +446,7 @@ impl Sep43Error {
             | Self::InvalidMessage { .. }
             | Self::MainnetSigningForbidden { .. }
             | Self::ProtectedSigningForbidden
-            | Self::MainnetAuthorizationRefused => -3,
+            | Self::ProtectedAuthorizationRefused => -3,
             // Code -4: user rejected
             Self::UserRejected { .. } => -4,
         }
@@ -613,9 +613,9 @@ mod tests {
                 -3,
             ),
             (
-                "mainnet_authorization_refused",
-                Sep43Error::MainnetAuthorizationRefused,
-                "sep43.mainnet_authorization_refused",
+                "protected_authorization_refused",
+                Sep43Error::ProtectedAuthorizationRefused,
+                "sep43.protected_authorization_refused",
                 -3,
             ),
             (
@@ -751,8 +751,8 @@ mod tests {
     #[test]
     fn protected_authorization_refused_display_is_fixed() {
         assert_eq!(
-            Sep43Error::MainnetAuthorizationRefused.to_string(),
-            "signing authorization refused (network.mainnet_authorization_refused)"
+            Sep43Error::ProtectedAuthorizationRefused.to_string(),
+            "signing authorization refused (network.protected_authorization_refused)"
         );
     }
 
@@ -886,7 +886,7 @@ mod tests {
                 detail: String::new(),
             },
             Sep43Error::ProtectedSigningForbidden,
-            Sep43Error::MainnetAuthorizationRefused,
+            Sep43Error::ProtectedAuthorizationRefused,
             Sep43Error::UserRejected {
                 reason: String::new(),
             },

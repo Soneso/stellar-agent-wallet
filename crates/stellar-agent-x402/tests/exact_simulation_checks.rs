@@ -3235,7 +3235,7 @@ async fn busy_checked_resimulation<C: stellar_agent_network::CheckedChain>(
             // The oracle leaves just five ledgers before expiration (1012 - 1007).
             let error = result.unwrap_err();
             assert!(matches!(error, X402Error::Margin), "{error:?}");
-            assert_eq!(error.wire_code(), "network.mainnet_authorization_refused");
+            assert_eq!(error.wire_code(), "network.protected_authorization_refused");
             assert_eq!(persisted_send_by, 0);
             assert_eq!(gates.load(Ordering::SeqCst), 0);
             assert_eq!(exposures.load(Ordering::SeqCst), 0);
@@ -3901,7 +3901,7 @@ async fn a_witness_slower_than_the_deadline_refuses_at_the_health_read() {
     );
     assert_eq!(
         outcome.result.as_ref().unwrap_err().wire_code(),
-        "network.mainnet_authorization_refused"
+        "network.protected_authorization_refused"
     );
     assert_eq!(outcome.signing_calls, 0, "nothing is signed");
     assert_eq!(outcome.gate_calls, 0, "the transmit gate does not run");
@@ -4050,7 +4050,7 @@ async fn x402_additive_payment_api_preserves_callers() {
     );
     assert_eq!(
         short_err.unwrap_err().wire_code(),
-        "network.mainnet_authorization_refused"
+        "network.protected_authorization_refused"
     );
     assert_eq!(
         gate_calls.load(Ordering::SeqCst),
@@ -4431,7 +4431,7 @@ async fn x402_signed_simulation_busy_retry_cuts_off_at_send_by() {
             );
             assert_eq!(
                 result.unwrap_err().wire_code(),
-                "network.mainnet_authorization_refused",
+                "network.protected_authorization_refused",
                 "{label}"
             );
             assert_eq!(

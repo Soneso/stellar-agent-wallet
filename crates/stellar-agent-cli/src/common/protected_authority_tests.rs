@@ -566,7 +566,7 @@ mod delivered {
                 verb.name()
             );
             assert_eq!(
-                envelope["error"]["code"], "network.mainnet_authorization_refused",
+                envelope["error"]["code"], "network.protected_authorization_refused",
                 "{envelope}"
             );
             assert_eq!(signer_resolutions_on_this_thread(), before);
@@ -1279,7 +1279,7 @@ fn every_value_verb_refuses_without_the_signed_policy_or_enablement() {
                 &fixture,
                 exit,
                 &envelope,
-                "profile.mainnet_enablement_invalid",
+                "profile.protections_enablement_invalid",
                 before,
             )
             .await;
@@ -1354,7 +1354,7 @@ async fn every_value_verb_verifies_the_enablement_before_its_reconcile_pass() {
                 &fixture,
                 exit,
                 &envelope,
-                "profile.mainnet_enablement_invalid",
+                "profile.protections_enablement_invalid",
                 before,
             )
             .await;
@@ -2554,7 +2554,7 @@ async fn every_mcp_gate_pass_needs_a_fresh_enablement() {
 
             assert_eq!(refused["ok"], false, "{context}: {refused}");
             assert_eq!(
-                refused["error"]["code"], "network.mainnet_write_forbidden",
+                refused["error"]["code"], "network.protected_write_refused",
                 "{context}: {refused}"
             );
             // The tool's account and fee reads precede its gate; the pass
@@ -2614,7 +2614,7 @@ async fn an_mcp_value_tool_without_an_enablement_record_settles_nothing() {
     let answered = prepare(&server, tool.tool(), &tool.prepare_args(&fixture)).await;
 
     assert_eq!(
-        answered["error"]["code"], "network.mainnet_write_forbidden",
+        answered["error"]["code"], "network.protected_write_refused",
         "no mainnet write: {answered}"
     );
     assert!(holds(&fixture, HOLD), "the hold stays: {answered}");

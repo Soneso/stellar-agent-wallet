@@ -1218,7 +1218,7 @@ mod tests {
                     .await
                     .err()
                     .unwrap();
-                assert_eq!(error.code(), "validation.mainnet_secret_env_refused");
+                assert_eq!(error.code(), "validation.protected_secret_env_refused");
                 assert_eq!(
                     error.to_string(),
                     "runtime signing for a profile with mainnet protections does not read a seed from the environment"

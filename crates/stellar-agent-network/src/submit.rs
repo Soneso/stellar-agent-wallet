@@ -1158,7 +1158,7 @@ where
                     rec.outcome(
                         &intent,
                         &SubmissionOutcome::Rejected {
-                            code: WalletError::Network(NetworkError::MainnetAuthorizationRefused)
+                            code: WalletError::Network(NetworkError::ProtectedAuthorizationRefused)
                                 .code()
                                 .to_owned(),
                             error: format!(
@@ -1362,7 +1362,7 @@ impl From<SubmitGrant<Testnet>> for RecorderSubmitGrant {
 ///   `timeout` (`validation.config_invalid`) if `timeout` cannot be added to
 ///   the current instant, after the local gate and before decoding.
 /// - [`WalletError::Network`] wrapping
-///   [`NetworkError::MainnetAuthorizationRefused`] if a check of the grant
+///   [`NetworkError::ProtectedAuthorizationRefused`] if a check of the grant
 ///   fails, the envelope is a fee bump, its deadline is missing, within the
 ///   send margin or too far to represent, the send-by instant passes before
 ///   the first attempt, the bound signer did not sign, or the recorder's
@@ -1530,7 +1530,7 @@ fn checked_submit_gate<C: CheckedChain>(
 ) -> Result<(), AuthorizedPathError> {
     let chain = stellar_agent_core::profile::caip2::Caip2::from_passphrase(network_passphrase)
         .ok_or(AuthorizedPathError::Refused(
-            CheckedPrecondition::ChainNotMainnet,
+            CheckedPrecondition::ChainMismatch,
         ))?;
     authorization.check_chain(chain)?;
     authorization.check_consumer(consumer)?;
@@ -1805,7 +1805,7 @@ async fn refuse_past_send_by(
         let code = match witness {
             FailureWitness::Primary => send_by_elapsed(url, timeout).code(),
             FailureWitness::Oracle(_) => {
-                WalletError::Network(NetworkError::MainnetAuthorizationRefused).code()
+                WalletError::Network(NetworkError::ProtectedAuthorizationRefused).code()
             }
         };
         (
@@ -3891,7 +3891,7 @@ mod tests {
         ));
         assert!(
             matches!(recorder.0.lock().unwrap().as_slice(), [SubmissionOutcome::NotSent { code, .. }]
-            if code == "network.mainnet_authorization_refused")
+            if code == "network.protected_authorization_refused")
         );
     }
 
@@ -6697,7 +6697,7 @@ mod tests {
             .await
             .expect_err("another consumer is refused");
 
-            assert_eq!(error.code(), "network.mainnet_authorization_refused");
+            assert_eq!(error.code(), "network.protected_authorization_refused");
             assert_eq!(requests(&case.server).await, 0);
         }
     }

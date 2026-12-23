@@ -33,7 +33,7 @@ use stellar_xdr::{
 };
 
 use crate::server::WalletServer;
-use crate::tools::common::{AllowAllPolicyEngine, assert_mainnet_write_forbidden};
+use crate::tools::common::AllowAllPolicyEngine;
 
 pub(crate) const SOURCE_G: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
 
@@ -797,14 +797,26 @@ pub(crate) fn protected_write_cases(
     cases
 }
 
-/// Asserts the canonical refusal and that `rpc` received no request.
+/// The code of a supported write without write evidence on mainnet: the
+/// missing evidence in a build with mainnet writes, the build otherwise.
+const UNADMITTED_CODE: &str = if stellar_agent_core::build_info::MAINNET_WRITE {
+    "network.protected_write_refused"
+} else {
+    "network.mainnet_write_forbidden"
+};
+
+/// Asserts the refusal with `expected` and that `rpc` received no request.
 async fn assert_refused_without_requests(
     rpc: &wiremock::MockServer,
     result: Result<CallToolResult, rmcp::ErrorData>,
+    expected: &str,
 ) {
     let result =
         result.unwrap_or_else(|e| panic!("the mainnet refusal is a business envelope, got {e:?}"));
-    assert_mainnet_write_forbidden(&result);
+    assert_eq!(
+        crate::tools::common::assert_business_envelope(&result).0,
+        expected
+    );
     let received = rpc.received_requests().await.unwrap();
     assert!(
         received.is_empty(),
@@ -850,7 +862,10 @@ async fn sep24_missing_write_evidence_refuses_before_the_policy_and_the_url() {
             )
             .await;
             let result = serde_json::from_value(response["result"].clone()).unwrap();
-            assert_mainnet_write_forbidden(&result);
+            assert_eq!(
+                crate::tools::common::assert_business_envelope(&result).0,
+                "network.protected_write_refused"
+            );
         }
     }
 }
@@ -874,7 +889,7 @@ async fn pay_prepare_refuses_mainnet_at_entry() {
     }))
     .unwrap();
     let result = server.call_stellar_pay(args).await;
-    assert_refused_without_requests(&rpc, result).await;
+    assert_refused_without_requests(&rpc, result, UNADMITTED_CODE).await;
 }
 
 #[cfg(not(feature = "mainnet-write"))]
@@ -894,7 +909,7 @@ async fn claim_prepare_refuses_mainnet_at_entry() {
     }))
     .unwrap();
     let result = server.call_stellar_claim(args).await;
-    assert_refused_without_requests(&rpc, result).await;
+    assert_refused_without_requests(&rpc, result, UNADMITTED_CODE).await;
 }
 
 #[cfg(not(feature = "mainnet-write"))]
@@ -915,7 +930,7 @@ async fn create_account_prepare_refuses_mainnet_at_entry() {
     }))
     .unwrap();
     let result = server.call_stellar_create_account(args).await;
-    assert_refused_without_requests(&rpc, result).await;
+    assert_refused_without_requests(&rpc, result, UNADMITTED_CODE).await;
 }
 
 #[cfg(not(feature = "mainnet-write"))]
@@ -935,7 +950,7 @@ async fn trustline_prepare_refuses_mainnet_at_entry() {
     }))
     .unwrap();
     let result = server.call_stellar_trustline(args).await;
-    assert_refused_without_requests(&rpc, result).await;
+    assert_refused_without_requests(&rpc, result, UNADMITTED_CODE).await;
 }
 
 /// A V1 profile still receives the canonical feature-off build refusal.
@@ -962,7 +977,7 @@ async fn pay_v1_profile_refuses_mainnet_at_entry() {
     }))
     .unwrap();
     let result = server.call_stellar_pay(args).await.unwrap();
-    assert_refused_without_requests(&rpc, Ok(result.clone())).await;
+    assert_refused_without_requests(&rpc, Ok(result.clone()), UNADMITTED_CODE).await;
     let (_, message, _) = crate::tools::common::assert_business_envelope(&result);
     assert_eq!(message, "this mainnet write is structurally refused");
 }
@@ -982,7 +997,7 @@ async fn pay_commit_case(allow_all: bool) {
     }))
     .unwrap();
     let result = server.call_stellar_pay_commit(args).await;
-    assert_refused_without_requests(&rpc, result).await;
+    assert_refused_without_requests(&rpc, result, UNADMITTED_CODE).await;
 }
 
 #[tokio::test]
@@ -1023,7 +1038,7 @@ async fn create_account_commit_case(allow_all: bool) {
     }))
     .unwrap();
     let result = server.call_stellar_create_account_commit(args).await;
-    assert_refused_without_requests(&rpc, result).await;
+    assert_refused_without_requests(&rpc, result, UNADMITTED_CODE).await;
 }
 
 #[tokio::test]
@@ -1065,7 +1080,7 @@ async fn trustline_commit_case(allow_all: bool) {
     }))
     .unwrap();
     let result = server.call_stellar_trustline_commit(args).await;
-    assert_refused_without_requests(&rpc, result).await;
+    assert_refused_without_requests(&rpc, result, UNADMITTED_CODE).await;
 }
 
 #[tokio::test]
@@ -1105,7 +1120,7 @@ async fn claim_commit_case(allow_all: bool) {
     }))
     .unwrap();
     let result = server.call_stellar_claim_commit(args).await;
-    assert_refused_without_requests(&rpc, result).await;
+    assert_refused_without_requests(&rpc, result, UNADMITTED_CODE).await;
 }
 
 #[tokio::test]
@@ -1137,7 +1152,7 @@ async fn rule_create_commit_case(allow_all: bool) {
     }))
     .unwrap();
     let result = server.call_stellar_rule_create_commit(args).await;
-    assert_refused_without_requests(&rpc, result).await;
+    assert_refused_without_requests(&rpc, result, "network.mainnet_write_forbidden").await;
 }
 
 #[tokio::test]
@@ -1171,7 +1186,7 @@ async fn sep43_sign_and_submit_case(allow_all: bool) {
     let result = server
         .call_stellar_sep43_sign_and_submit_transaction(args)
         .await;
-    assert_refused_without_requests(&rpc, result).await;
+    assert_refused_without_requests(&rpc, result, "network.mainnet_write_forbidden").await;
 }
 
 #[tokio::test]

@@ -332,7 +332,7 @@ fn canonical_business_id_replays_without_balance_read() {
     assert_eq!(terminal.state, OperationState::Expired);
     fx.rewrite(|wire| {
         wire.operations.as_mut().unwrap().records[0].result = Some(OperationResult {
-            error_code: Some("operation.expired".into()),
+            error_code: Some("network.mainnet_authorization_refused".into()),
             ..OperationResult::default()
         });
     });
@@ -342,9 +342,9 @@ fn canonical_business_id_replays_without_balance_read() {
         panic!()
     };
     assert_eq!(
-        repeated.result.unwrap().error_code.as_deref(),
-        Some("operation.expired"),
-        "retained claim returns its stored outcome without a balance read"
+        crate::operation_entry::replay_json(&repeated)["operation"]["error_code"],
+        "network.mainnet_authorization_refused",
+        "the replay shows the stored code, also one that the wallet no longer writes"
     );
     fx.clock.set(T0 - 1);
     assert!(

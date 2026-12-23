@@ -1815,7 +1815,7 @@ fn refusal_statuses_follow_the_variant() {
         (F::PresenceInvalid, StatusCode::FORBIDDEN),
         (F::PresenceBrowserRequired, StatusCode::FORBIDDEN),
         (F::PresenceCanceled, StatusCode::FORBIDDEN),
-        (F::MainnetRemoteUnsupported, StatusCode::FORBIDDEN),
+        (F::PresenceRemoteUnsupported, StatusCode::FORBIDDEN),
         (F::ListenerPolicyStale, StatusCode::FORBIDDEN),
         (F::OriginSignedRemote, StatusCode::FORBIDDEN),
         (F::PresenceExpired, StatusCode::CONFLICT),

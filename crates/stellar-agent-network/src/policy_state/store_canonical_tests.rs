@@ -96,7 +96,7 @@ fn canonical_wire_compatibility_and_lifecycle() {
     let malformed = |error: WindowStoreError| {
         matches!(
             error,
-            WindowStoreError::MainnetStateUnverifiable {
+            WindowStoreError::ProtectedStateUnverifiable {
                 defect: StateDefect::Malformed
             }
         )

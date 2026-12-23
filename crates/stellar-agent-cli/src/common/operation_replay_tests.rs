@@ -2095,7 +2095,7 @@ async fn classic_public_send_margin_matrix() {
                 assert_eq!(run.code, 1, "{verb:?} delay={delay_ms}ms: {}", run.envelope);
                 assert_eq!(
                     run.error_code(),
-                    "network.mainnet_authorization_refused",
+                    "network.protected_authorization_refused",
                     "{verb:?} delay={delay_ms}ms: {}",
                     run.envelope
                 );
@@ -2294,7 +2294,7 @@ async fn classic_public_attempt_send_by_matrix() {
             );
             assert_eq!(
                 delay_run.error_code(),
-                "network.mainnet_authorization_refused",
+                "network.protected_authorization_refused",
                 "{verb:?} delayed first send: {}",
                 delay_run.envelope
             );

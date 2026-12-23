@@ -40,7 +40,7 @@
 //! and explicit profiles directory. The operation requires build support and
 //! successful halt and freshness checks. It uses the startup snapshot clients
 //! whose hosts the record binds. A failed freshness check answers
-//! `network.mainnet_write_forbidden`, as the value tools do.
+//! `network.protected_write_refused`, as the value tools do.
 //! Without those startup prerequisites the lookup runs none of those steps and answers
 //! from the stored state, with UNKNOWN for every wallet-owned protected
 //! subject without a checked decision. An ordinary testnet

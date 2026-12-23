@@ -503,12 +503,12 @@ async fn origin_from_validates_the_body_without_signature_or_credentials() {
     for (text, code, detail) in [
         (
             without("approval_cert_spki_sha256"),
-            "policy.mainnet_minimum_unmet",
+            "policy.protected_minimum_unmet",
             Some("approval.origin_without_cert_pin"),
         ),
         (
             without("approval_origin"),
-            "policy.mainnet_minimum_unmet",
+            "policy.protected_minimum_unmet",
             Some("approval.cert_pin_without_origin"),
         ),
         (

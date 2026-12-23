@@ -459,7 +459,7 @@ async fn protected_oracle_required_refuses_write_tools_after_the_oracle_is_remov
         Err(error) => assert_eq!(
             error.to_string(),
             stellar_agent_core::policy::BuildRegistryError::PolicyEngineError {
-                detail: stellar_agent_core::error::ValidationError::MainnetEnablementInvalid {
+                detail: stellar_agent_core::error::ValidationError::ProtectionsEnablementInvalid {
                     binding: "on_disk_oracle_host",
                 }
                 .to_string(),

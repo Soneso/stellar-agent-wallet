@@ -150,7 +150,7 @@ impl ResolvedProfileName {
 /// The `Env` and `Default` sources never select a protected profile.
 ///
 /// # Errors
-/// Returns `ProfileLoadError::MainnetRequiresExplicitProfile` when a protected
+/// Returns `ProfileLoadError::ProtectedRequiresExplicitProfile` when a protected
 /// profile (mainnet or protected testnet) is selected without `--profile`.
 pub fn check_explicit_selection(
     profile: &Profile,
@@ -161,7 +161,7 @@ pub fn check_explicit_selection(
             ProfileNameSource::Flag => {}
             ProfileNameSource::Env | ProfileNameSource::Default => {
                 return Err(
-                    super::loader::ProfileLoadError::MainnetRequiresExplicitProfile {
+                    super::loader::ProfileLoadError::ProtectedRequiresExplicitProfile {
                         name: resolved.name.clone(),
                         named_by: resolved.source,
                     },
@@ -719,7 +719,7 @@ mod tests {
                 .expect_err("implicit protected selection refuses");
             assert!(matches!(
                 err,
-                super::super::loader::ProfileLoadError::MainnetRequiresExplicitProfile {
+                super::super::loader::ProfileLoadError::ProtectedRequiresExplicitProfile {
                     ref name,
                     named_by: ProfileNameSource::Env,
                 } if name == "alice"
@@ -753,7 +753,7 @@ mod tests {
                 .expect_err("implicit protected selection refuses");
             assert!(matches!(
                 err,
-                super::super::loader::ProfileLoadError::MainnetRequiresExplicitProfile {
+                super::super::loader::ProfileLoadError::ProtectedRequiresExplicitProfile {
                     ref name,
                     named_by: ProfileNameSource::Default,
                 } if name == "default"

@@ -1718,7 +1718,7 @@ async fn sep43_wide_fee_requires_cap() {
             let err = fx.server.sep43_fee_check(&wide).unwrap_err();
             let (code, _) = refused(&err.into_result().unwrap());
             assert_eq!(
-                code, "validation.mainnet_fee_cap_required",
+                code, "validation.classic_fee_cap_required",
                 "mainnet={is_mainnet} stored={stored:?}"
             );
         }

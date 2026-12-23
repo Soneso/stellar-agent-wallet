@@ -599,7 +599,7 @@ impl<C: CheckedChain> CheckedWriteContext<C> {
     ///
     /// # Errors
     ///
-    /// `network.mainnet_authorization_refused`, logged with the precondition
+    /// `network.protected_authorization_refused`, logged with the precondition
     /// `witness_oracle_unbound`, when the stored oracle URL is absent or names
     /// another host or profile; otherwise write-evidence provider, URL, and
     /// credential errors are preserved.
@@ -1447,7 +1447,7 @@ mod tests {
             let clients = crate::client::constructions_on_this_thread();
             assert_eq!(
                 context.oracle_client(&foreign).err().unwrap().code(),
-                "network.mainnet_authorization_refused"
+                "network.protected_authorization_refused"
             );
             assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
             #[cfg(feature = "test-hooks")]
@@ -1495,7 +1495,7 @@ mod tests {
             let clients = crate::client::constructions_on_this_thread();
             assert_eq!(
                 context.oracle_client(&enablement).err().unwrap().code(),
-                "network.mainnet_authorization_refused"
+                "network.protected_authorization_refused"
             );
             assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
             changed.oracle_provider_url = None;
@@ -1504,7 +1504,7 @@ mod tests {
             let context = checked_testnet(&changed, dir).unwrap();
             assert_eq!(
                 context.oracle_client(&enablement).err().unwrap().code(),
-                "network.mainnet_authorization_refused"
+                "network.protected_authorization_refused"
             );
             #[cfg(feature = "test-hooks")]
             assert_eq!(crate::client::constructions_on_this_thread(), clients);
@@ -2146,7 +2146,7 @@ mod tests {
         let clients = crate::client::constructions_on_this_thread();
         assert_eq!(
             context.oracle_client(&foreign).err().unwrap().code(),
-            "network.mainnet_authorization_refused"
+            "network.protected_authorization_refused"
         );
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
         #[cfg(feature = "test-hooks")]

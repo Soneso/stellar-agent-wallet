@@ -331,7 +331,7 @@ where
 /// `policy.pin_absent` naming a missing lock file or a missing pin, and the
 /// own code of every other cause, such as `policy.state_lock_busy`,
 /// `policy.state_lock_io`, `policy.pin_unusable`,
-/// `profile.mainnet_enablement_invalid` for an unreadable nonce entry, or
+/// `profile.protections_enablement_invalid` for an unreadable nonce entry, or
 /// `policy.sequence_rollback`.
 fn authorize_owner_write(
     profile: &Profile,
@@ -1591,7 +1591,7 @@ mod tests {
         for (cause, code, text) in [
             (
                 "nonce_unreadable",
-                "profile.mainnet_enablement_invalid",
+                "profile.protections_enablement_invalid",
                 "nonce",
             ),
             ("lock_busy", "policy.state_lock_busy", ""),
@@ -1768,7 +1768,10 @@ mod tests {
                 &mut crate::common::spending_preview::SpendingPreview::new(&mut std::io::sink()),
             )
             .unwrap_err();
-            assert_eq!(refused, "profile.enable_mainnet_precondition", "{form:?}");
+            assert_eq!(
+                refused, "profile.enable_protections_precondition",
+                "{form:?}"
+            );
             assert!(detail.contains("key_scope"), "{form:?}: {detail}");
             assert!(
                 detail.contains("policy_window_state_key_id"),

@@ -196,7 +196,7 @@ pub struct StellarPayArgs {
 ///    recorded in the in-memory `ReplayWindow` after verification.
 /// 4. **Protected admission:** a protected commit needs the V1 engine, a verified
 ///    matching policy, and verified enablement. A missing requirement refuses
-///    with `network.mainnet_write_forbidden`.
+///    with `network.protected_write_refused`.
 ///
 /// # SEP-29 re-check at commit time
 ///
@@ -1876,7 +1876,7 @@ impl WalletServer {
     ///    recorded in the in-memory `ReplayWindow` after verification.
     /// 5. **Protected admission:** a protected commit needs the V1 engine, a
     ///    verified matching policy, and verified enablement. A missing
-    ///    requirement refuses with `network.mainnet_write_forbidden`.
+    ///    requirement refuses with `network.protected_write_refused`.
     ///
     /// # Policy-evaluation order
     ///

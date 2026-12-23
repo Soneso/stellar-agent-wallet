@@ -419,9 +419,9 @@ Replay and revocation protection survive payload collection, deletion and
 restoration of an older pending file. Retry with the same
 business ID to recover the stored result; an uncertain submission needs status
 reconciliation by its transaction hash, not a replacement payment.
-A crash between the mainnet window preparation and the spend of the
+A crash between the protected window preparation and the spend of the
 authorization leaves the operation authorized and unsent. Retries and repeats
-then refuse `network.mainnet_authorization_refused` and send nothing until the
+then refuse `network.protected_authorization_refused` and send nothing until the
 authorization expires.
 
 A payment action to a C contract or W muxed contract recipient refuses before

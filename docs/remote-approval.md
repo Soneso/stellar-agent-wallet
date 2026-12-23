@@ -55,7 +55,7 @@ Each pending approval records who approved it: the local operator, or the operat
 Mainnet and protected Stellar Testnet remote consent require an approval origin and leaf SPKI pin in the current verified owner-signed policy.
 A mainnet context without protected authority retains its early unsupported-start refusal before profile or TLS access.
 Ordinary remote authorization refuses protected requirements with `approval.remote_authorization_unavailable` before allowlist or enrollment lookup.
-The CLI retains `approval.mainnet_remote_unsupported` when a protected profile declares no usable signed origin.
+The CLI retains `approval.presence_remote_unsupported` when a protected profile declares no usable signed origin.
 Signed-origin consent records attestation version 5 for an envelope and version 6 for a canonical intent digest. Each carries a version 2 presence receipt and a mainnet passkey approver.
 The receipt binds the signed origin, policy digest and served leaf pin.
 The audit log distinguishes remote `approval_attested_remote` / `approval_rejected_remote` events from loopback `approval_attested` / `approval_rejected` events.
@@ -167,7 +167,7 @@ One-shot consent through `start_remote_presence` on standard Testnet refuses wit
 A `start_remote_serve` one-shot without a protected authority returns `PresenceUnsupported`.
 With signed authority supplied, an absent or disabled remote section refuses consent startup with `approval.remote_authorization_unavailable`.
 The CLI `approve serve --remote` refuses an absent or disabled remote section with `internal.unexpected_state`, whose detail starts with `approve.remote_not_configured`.
-A protected profile without a usable signed origin refuses before that check with `approval.mainnet_remote_unsupported`.
+A protected profile without a usable signed origin refuses before that check with `approval.presence_remote_unsupported`.
 
 Sign `approval_origin` and `approval_cert_spki_sha256` in the policy.
 The pin is SHA-256 over the leaf certificate's SPKI DER.

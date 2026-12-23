@@ -1157,7 +1157,7 @@ pub(crate) mod tests {
                     "halted" if stage == 0 => "profile.halted",
                     "unreadable" if stage == 0 => "profile.halt_unreadable",
                     "missing" if stage == 0 => "validation.profile_not_found",
-                    "disk-protected" => "profile.mainnet_enablement_invalid",
+                    "disk-protected" => "profile.protections_enablement_invalid",
                     "downgraded" if stage == 0 => "validation.config_invalid",
                     _ => "profile.protected_writes_unavailable",
                 };
@@ -2683,7 +2683,7 @@ pub(crate) mod tests {
         assert_eq!(exit, 1);
         let rendered = crate::common::render::take_rendered_for_test();
         assert_eq!(
-            rendered[0]["error"]["code"], "profile.mainnet_requires_explicit_profile",
+            rendered[0]["error"]["code"], "profile.protected_requires_explicit_profile",
             "{}: {rendered:?}",
             selection.name
         );
@@ -8119,7 +8119,7 @@ pub(crate) mod tests {
 
         /// An enabled profile whose oracle was removed after enablement
         /// refuses a payment below the witness threshold at the write
-        /// context with `profile.mainnet_oracle_required`: no keyring
+        /// context with `profile.protected_oracle_required`: no keyring
         /// initialization, no endpoint read, no signer, nothing sent.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
@@ -8132,7 +8132,7 @@ pub(crate) mod tests {
 
             let run = run(&fixture, &memo_args(&fixture)).await;
 
-            assert_refused_before_confirmation(&fixture, &run, "profile.mainnet_oracle_required")
+            assert_refused_before_confirmation(&fixture, &run, "profile.protected_oracle_required")
                 .await;
             assert_eq!(
                 run.message(),
@@ -8155,7 +8155,7 @@ pub(crate) mod tests {
             let run = run(&fixture, &memo_args(&fixture)).await;
 
             assert_eq!(run.code, 1);
-            assert_eq!(run.code(), "network.mainnet_write_forbidden");
+            assert_eq!(run.code(), "network.protected_write_refused");
             assert!(run.message().contains("Noop"), "{}", run.message());
             assert_eq!(fixture.initializer_calls(), 0);
             assert!(fixture.primary_methods().await.is_empty());
@@ -8248,7 +8248,7 @@ pub(crate) mod tests {
             assert_refused_before_confirmation(
                 &fixture,
                 &run,
-                "profile.mainnet_enablement_invalid",
+                "profile.protections_enablement_invalid",
             )
             .await;
         }
@@ -8406,7 +8406,7 @@ pub(crate) mod tests {
         }
 
         /// Signer choice: `--secret-env` on a mainnet profile refuses with
-        /// `validation.mainnet_secret_env_refused` before anything else
+        /// `validation.protected_secret_env_refused` before anything else
         /// runs, with the variable set: no request, no keyring
         /// initialization, no seed read, no signer, no pending entry, no
         /// authorization record and no audit row.
@@ -8428,7 +8428,7 @@ pub(crate) mod tests {
             assert_refused_before_confirmation(
                 &fixture,
                 &run,
-                "validation.mainnet_secret_env_refused",
+                "validation.protected_secret_env_refused",
             )
             .await;
             assert!(!run.message().contains(AGENT_VAR), "{}", run.message());
@@ -8967,7 +8967,7 @@ pub(crate) mod tests {
             assert_withheld_before_the_mint(
                 &fixture,
                 &run,
-                "network.mainnet_authorization_refused",
+                "network.protected_authorization_refused",
                 &capture,
             )
             .await;
@@ -8986,7 +8986,7 @@ pub(crate) mod tests {
             assert_eq!(all.len(), 1, "{all:?}");
             assert_eq!(
                 refusal_warnings(&capture, "resolve_canonical_tx_sign"),
-                vec!["\"endpoint_not_mainnet\"".to_owned()]
+                vec!["\"endpoint_network_mismatch\"".to_owned()]
             );
         }
 
@@ -9045,7 +9045,7 @@ pub(crate) mod tests {
             let run = run(&fixture, &memo_args(&fixture)).await;
 
             assert_eq!(run.code, 1, "{}", run.envelope);
-            assert_eq!(run.code(), "network.mainnet_authorization_refused");
+            assert_eq!(run.code(), "network.protected_authorization_refused");
             assert_eq!(
                 run.message(),
                 "the protected write was refused; the signature was withheld and nothing was sent"
@@ -9188,7 +9188,7 @@ pub(crate) mod tests {
 
             assert_eq!(
                 run_expired.code(),
-                "network.mainnet_authorization_refused",
+                "network.protected_authorization_refused",
                 "{}",
                 run_expired.envelope
             );
@@ -9258,7 +9258,7 @@ pub(crate) mod tests {
 
             assert_eq!(
                 open_run.code(),
-                "network.mainnet_authorization_refused",
+                "network.protected_authorization_refused",
                 "{}",
                 open_run.envelope
             );
@@ -9301,7 +9301,7 @@ pub(crate) mod tests {
 
             assert_eq!(
                 run.code(),
-                "network.mainnet_authorization_refused",
+                "network.protected_authorization_refused",
                 "{}",
                 run.envelope
             );
@@ -9345,7 +9345,7 @@ pub(crate) mod tests {
 
             assert_eq!(
                 run.code(),
-                "network.mainnet_authorization_refused",
+                "network.protected_authorization_refused",
                 "{}",
                 run.envelope
             );
@@ -9930,7 +9930,7 @@ pub(crate) mod tests {
             let run = run(&fixture, &memo_args(&fixture)).await;
 
             assert_eq!(run.code, 1, "{}", run.envelope);
-            assert_ne!(run.code(), "network.mainnet_authorization_refused");
+            assert_ne!(run.code(), "network.protected_authorization_refused");
             assert!(run.code().starts_with("submission."), "{}", run.envelope);
             capture.assert_cleanup_warning("not_open", "PreSendRefused");
 

@@ -2717,7 +2717,7 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
     /// admission, look the operation up and verify the endpoint's identity.
     /// For a protected profile it passes the signed fee cap and the signed
     /// thresholds. A protected profile without the cap refuses with
-    /// `validation.mainnet_fee_cap_required`. A standard profile without it
+    /// `validation.classic_fee_cap_required`. A standard profile without it
     /// checks only the profile limit.
     ///
     /// `authorize` receives the envelope before the witness. It evaluates the

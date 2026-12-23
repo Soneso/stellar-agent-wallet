@@ -122,7 +122,7 @@ fn presence_requires_approval_credentials_at_startup() {
     };
     let rendered = error.to_string();
     assert!(
-        rendered.contains("policy.mainnet_minimum_unmet: requirement=approval_credentials"),
+        rendered.contains("policy.protected_minimum_unmet: requirement=approval_credentials"),
         "the refusal names the requirement: {rendered}"
     );
 

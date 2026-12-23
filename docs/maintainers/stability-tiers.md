@@ -81,7 +81,7 @@ Facts that apply to every crate:
 | `stellar-agent-approval-remote` | 2 | network-reachable approval listener | supports admitted beta operations through supported classic and x402 approval attestations |
 | `stellar-agent-loopback-http` | 2 | loopback HTTP substrate for served pages | read or local only; HTTP transport grants no signing authority |
 | `stellar-agent-webauthn-bridge` | 2 | local WebAuthn registration bridge | read or local only; registration grants no transaction authority |
-| `stellar-agent-headless-keyring` | 2 | file-backed keyring backend for headless hosts (env key or Windows DPAPI) | excluded from beta; mainnet readiness refuses it with `network.mainnet_keyring_backend_unsupported` |
+| `stellar-agent-headless-keyring` | 2 | file-backed keyring backend for headless hosts (env key or Windows DPAPI) | excluded from beta; protected write readiness refuses it with `network.protected_keyring_backend_unsupported` |
 | `stellar-agent-defi` | 3 | DeFi adapter substrate (pins, preview, dispatch) | excluded from beta |
 | `stellar-agent-defindex` | 3 | DeFindex vault adapter | excluded from beta |
 | `stellar-agent-dex` | 3 | Soroswap swap adapter | excluded from beta |

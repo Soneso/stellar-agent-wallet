@@ -1322,8 +1322,8 @@ pub enum PolicyError {
         selection: &'static str,
     },
     /// A protections table appeared in the policy of a profile with standard protections.
-    #[error("policy.mainnet_table_on_testnet")]
-    MainnetTableOnTestnet,
+    #[error("policy.protections_table_on_standard")]
+    ProtectionsTableOnStandard,
     /// The protections table is absent on a protected non-mainnet profile, or
     /// its `chain` key disagrees with the profile's chain.
     #[error(
@@ -1362,8 +1362,8 @@ pub enum PolicyError {
         kind: std::io::ErrorKind,
     },
     /// A mainnet policy omits a required restriction.
-    #[error("policy.mainnet_minimum_unmet: requirement={requirement}, rule={rule:?}")]
-    MainnetMinimumUnmet {
+    #[error("policy.protected_minimum_unmet: requirement={requirement}, rule={rule:?}")]
+    ProtectedMinimumUnmet {
         /// The failed requirement.
         requirement: &'static str,
         /// Zero-based rule index for a rule requirement.
@@ -1579,7 +1579,7 @@ impl PolicyError {
     #[must_use]
     pub fn wire_code(&self) -> &'static str {
         match self {
-            Self::MainnetTableOnTestnet => "policy.mainnet_table_on_testnet",
+            Self::ProtectionsTableOnStandard => "policy.protections_table_on_standard",
             Self::ProtectionsChainMismatch { .. } => "policy.protections_chain_mismatch",
             Self::EngineSelectionUnsigned { .. } => "policy.engine_selection_unsigned",
             Self::ResetConsentReplayed => "policy.reset_consent_replayed",
@@ -1590,7 +1590,7 @@ impl PolicyError {
             Self::SequenceFork => "policy.sequence_fork",
             Self::StateLockBusy => "policy.state_lock_busy",
             Self::StateLockIo { .. } => "policy.state_lock_io",
-            Self::MainnetMinimumUnmet { .. } => "policy.mainnet_minimum_unmet",
+            Self::ProtectedMinimumUnmet { .. } => "policy.protected_minimum_unmet",
             Self::PinUnusable { .. } => "policy.pin_unusable",
             Self::TestOwnerKeyRefused => "policy.engine_unavailable",
             Self::NotImplemented { .. } => "policy.engine_required",
@@ -2404,7 +2404,7 @@ mod tests {
             match e {
                 PolicyError::EngineSelectionUnsigned { .. } => {}
                 PolicyError::ResetConsentReplayed => {}
-                PolicyError::MainnetTableOnTestnet => {}
+                PolicyError::ProtectionsTableOnStandard => {}
                 PolicyError::ProtectionsChainMismatch { .. } => {}
                 PolicyError::SequenceRollback => {}
                 PolicyError::PinAbsent => {}
@@ -2413,7 +2413,7 @@ mod tests {
                 PolicyError::SequenceFork => {}
                 PolicyError::StateLockBusy => {}
                 PolicyError::StateLockIo { .. } => {}
-                PolicyError::MainnetMinimumUnmet { .. } => {}
+                PolicyError::ProtectedMinimumUnmet { .. } => {}
                 PolicyError::PinUnusable { .. } => {}
                 PolicyError::TestOwnerKeyRefused => {}
                 PolicyError::NotImplemented { .. } => {}
@@ -2430,7 +2430,7 @@ mod tests {
         }
 
         vec![
-            PolicyError::MainnetTableOnTestnet,
+            PolicyError::ProtectionsTableOnStandard,
             PolicyError::ProtectionsChainMismatch {
                 expected: "stellar:mainnet",
             },
@@ -2445,7 +2445,7 @@ mod tests {
             PolicyError::StateLockIo {
                 kind: std::io::ErrorKind::PermissionDenied,
             },
-            PolicyError::MainnetMinimumUnmet {
+            PolicyError::ProtectedMinimumUnmet {
                 requirement: "scope",
                 rule: None,
             },
@@ -2487,7 +2487,7 @@ mod tests {
         match err {
             PolicyError::EngineSelectionUnsigned { .. } => "policy.engine_selection_unsigned",
             PolicyError::ResetConsentReplayed => "policy.reset_consent_replayed",
-            PolicyError::MainnetTableOnTestnet => "policy.mainnet_table_on_testnet",
+            PolicyError::ProtectionsTableOnStandard => "policy.protections_table_on_standard",
             PolicyError::ProtectionsChainMismatch { .. } => "policy.protections_chain_mismatch",
             PolicyError::SequenceRollback => "policy.sequence_rollback",
             PolicyError::PinAbsent => "policy.pin_absent",
@@ -2496,7 +2496,7 @@ mod tests {
             PolicyError::SequenceFork => "policy.sequence_fork",
             PolicyError::StateLockBusy => "policy.state_lock_busy",
             PolicyError::StateLockIo { .. } => "policy.state_lock_io",
-            PolicyError::MainnetMinimumUnmet { .. } => "policy.mainnet_minimum_unmet",
+            PolicyError::ProtectedMinimumUnmet { .. } => "policy.protected_minimum_unmet",
             PolicyError::PinUnusable { .. } => "policy.pin_unusable",
             PolicyError::TestOwnerKeyRefused => "policy.engine_unavailable",
             PolicyError::NotImplemented { .. } => "policy.engine_required",

@@ -322,7 +322,7 @@ pub fn evaluate(
             ] {
                 let failed = matches!(
                     &unpaired,
-                    Some(PolicyError::MainnetMinimumUnmet { requirement: name, .. })
+                    Some(PolicyError::ProtectedMinimumUnmet { requirement: name, .. })
                         if REQUIREMENTS.get(requirement as usize) == Some(name)
                 );
                 findings.body(requirement, failed.then(|| detail.to_owned()));
@@ -495,7 +495,7 @@ fn evaluate_rule(findings: &mut Findings, index: usize, rule: &dyn TableLike, pr
     }
 }
 
-/// Returns every unmet requirement as a `policy.mainnet_minimum_unmet` error,
+/// Returns every unmet requirement as a `policy.protected_minimum_unmet` error,
 /// in [`REQUIREMENTS`] order with rule indexes ascending: one error per
 /// failing rule, and one without a rule index for a body or table requirement.
 #[must_use]
@@ -504,14 +504,14 @@ pub fn failures(doc: &DocumentMut, profile: &Profile, profile_name: &str) -> Vec
         .into_iter()
         .flat_map(|outcome| match outcome.status {
             RequirementStatus::Failed { rules, .. } if rules.is_empty() => {
-                vec![PolicyError::MainnetMinimumUnmet {
+                vec![PolicyError::ProtectedMinimumUnmet {
                     requirement: outcome.requirement,
                     rule: None,
                 }]
             }
             RequirementStatus::Failed { rules, .. } => rules
                 .into_iter()
-                .map(|rule| PolicyError::MainnetMinimumUnmet {
+                .map(|rule| PolicyError::ProtectedMinimumUnmet {
                     requirement: outcome.requirement,
                     rule: Some(rule),
                 })
@@ -524,7 +524,7 @@ pub fn failures(doc: &DocumentMut, profile: &Profile, profile_name: &str) -> Vec
 /// Refuses the first unmet minimum requirement in the order of [`failures`].
 ///
 /// # Errors
-/// Returns `policy.mainnet_minimum_unmet` with a requirement and optional rule index.
+/// Returns `policy.protected_minimum_unmet` with a requirement and optional rule index.
 pub fn validate(
     doc: &DocumentMut,
     profile: &Profile,

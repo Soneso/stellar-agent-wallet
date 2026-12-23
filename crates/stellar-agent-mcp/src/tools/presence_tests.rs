@@ -3521,7 +3521,7 @@ async fn mainnet_commit_rechecks_consent_after_policy_change() {
         let result = run.commit().await;
         assert_eq!(result["ok"], false, "{change}: {result}");
         assert_eq!(
-            result["error"]["code"], "network.mainnet_write_forbidden",
+            result["error"]["code"], "network.protected_write_refused",
             "{change}: {result}"
         );
         assert_classic_unsigned(change, &run, &run.entry.clone());
@@ -5032,7 +5032,7 @@ impl Missing {
 fn assert_mainnet_forbidden(context: &str, result: &serde_json::Value) {
     assert_eq!(result["ok"], false, "{context}: {result}");
     assert_eq!(
-        result["error"]["code"], "network.mainnet_write_forbidden",
+        result["error"]["code"], "network.protected_write_refused",
         "{context}: {result}"
     );
 }
@@ -5073,7 +5073,7 @@ async fn missing_signed_policy_or_enablement_refuses_every_kind() {
         let restore = missing.remove(&run.f);
         let result = run.pay().await;
         assert_mainnet_forbidden(&context, &result);
-        assert_x402_refused_before_intent(&run, &result, "network.mainnet_write_forbidden", 0);
+        assert_x402_refused_before_intent(&run, &result, "network.protected_write_refused", 0);
         assert!(run.control.methods().is_empty(), "{context}: no request");
         assert!(run.restart().is_err(), "{context}: the start refuses");
         restore();

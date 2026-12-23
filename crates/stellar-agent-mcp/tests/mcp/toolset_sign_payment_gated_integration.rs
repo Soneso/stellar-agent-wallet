@@ -31,12 +31,13 @@
 //!     via the ungated `resolve_action` path (structural invariant).
 //! 11. **mainnet_sign_payment_refuses_before_any_approval_is_queued**: on a
 //!     mainnet profile without complete signed setup the payment action answers
-//!     `network.mainnet_write_forbidden`, queues no approval, writes no grant,
+//!     the entry refusal of the build, queues no approval, writes no grant,
 //!     and sends no request. It runs on the Noop engine, an allow-all engine,
 //!     and a denying engine. The denying engine pins that the refusal precedes
 //!     the toolset's own dispatch gate.
 //! 12. **mainnet_rule_create_refuses_before_any_approval_is_queued**: the same
-//!     for the rule-create action over a pending rule proposal.
+//!     for the rule-create action over a pending rule proposal, which every
+//!     build answers with `network.mainnet_write_forbidden`.
 //! 13. **mainnet_read_only_toolset_action_is_refused_under_the_default_engine**:
 //!     the dispatcher refuses the read-only action with `policy.engine_required`
 //!     on mainnet and sends no request.
@@ -272,7 +273,11 @@ async fn mainnet_sign_payment_refuses_at_entry() {
     for action in ["stellar_pay", "stellar_pay_commit"] {
         let mut args = payment_invoke(action, DEST_G, 10);
         args.chain_id = Some("stellar:mainnet".into());
-        assert_mainnet_write_forbidden(&server.call_stellar_toolset_invoke(args).await.unwrap());
+        let result = server.call_stellar_toolset_invoke(args).await.unwrap();
+        assert_eq!(
+            crate::common::assert_business_envelope(&result).0,
+            crate::common::UNADMITTED_MAINNET_CODE
+        );
     }
     assert_eq!(
         count_pending_approvals(approval.path(), TEST_PROFILE_NAME),
@@ -2819,15 +2824,6 @@ fn build_mainnet_server(
     server
 }
 
-/// Asserts the canonical mainnet refusal envelope.
-fn assert_mainnet_write_forbidden(result: &rmcp::model::CallToolResult) {
-    let (code, _message, _text) = crate::common::assert_business_envelope(result);
-    assert_eq!(
-        code, "network.mainnet_write_forbidden",
-        "a mainnet signing action must answer the canonical refusal code"
-    );
-}
-
 /// Asserts the mock endpoint received no request.
 async fn assert_no_requests(rpc: &wiremock::MockServer) {
     let received = rpc
@@ -2842,7 +2838,7 @@ async fn assert_no_requests(rpc: &wiremock::MockServer) {
 }
 
 /// The sign-payment action on a mainnet context, with no grant installed,
-/// answers `network.mainnet_write_forbidden` before the first-invoke gate. No
+/// answers the entry refusal of the build before the first-invoke gate. No
 /// first-invoke approval and no payment approval is queued, no grant is
 /// written, and no request is sent. The verdict of the policy engine does not
 /// matter, so the case runs on the Noop engine, an allow-all engine, and a
@@ -2905,7 +2901,10 @@ async fn mainnet_sign_payment_case(engine: CaseEngine) {
         .call_stellar_toolset_invoke(args)
         .await
         .expect("the mainnet refusal is a business envelope");
-    assert_mainnet_write_forbidden(&result);
+    assert_eq!(
+        crate::common::assert_business_envelope(&result).0,
+        crate::common::UNADMITTED_MAINNET_CODE
+    );
     assert_eq!(
         count_pending_approvals(approval_dir.path(), &server.profile_name_for_approval()),
         0,
@@ -2986,7 +2985,10 @@ async fn mainnet_rule_create_case(engine: CaseEngine) {
         .call_stellar_toolset_invoke(args)
         .await
         .expect("the mainnet refusal is a business envelope");
-    assert_mainnet_write_forbidden(&result);
+    assert_eq!(
+        crate::common::assert_business_envelope(&result).0,
+        "network.mainnet_write_forbidden"
+    );
     assert_eq!(
         std::fs::read(&store_path).expect("read approval store"),
         store_before,

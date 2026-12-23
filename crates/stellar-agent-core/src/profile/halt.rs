@@ -434,7 +434,7 @@ fn checked_protections(
 ///
 /// # Errors
 ///
-/// As for [`ensure_not_halted`], plus [`ValidationError::MainnetEnablementInvalid`] when the
+/// As for [`ensure_not_halted`], plus [`ValidationError::ProtectionsEnablementInvalid`] when the
 /// stored profile requires protections the loaded profile lacks.
 pub fn ensure_write_admitted(profile: &super::Profile, name: &str) -> Result<(), WalletError> {
     let root = admission_root(name)?;
@@ -443,7 +443,7 @@ pub fn ensure_write_admitted(profile: &super::Profile, name: &str) -> Result<(),
         && !profile.protection_requirements().is_protected()
     {
         return Err(WalletError::Validation(
-            ValidationError::MainnetEnablementInvalid {
+            ValidationError::ProtectionsEnablementInvalid {
                 binding: "The stored profile now has mainnet protections. Restart the command or server.",
             },
         ));
@@ -827,7 +827,7 @@ mod tests {
         let err = ensure_not_halted_in(root.path(), "broken").unwrap_err();
         assert_eq!(err.code(), "validation.config_invalid");
 
-        let changed = Err("profile.mainnet_enablement_invalid");
+        let changed = Err("profile.protections_enablement_invalid");
         let invalid = Err("validation.config_invalid");
         for (name, standard, protected) in [
             ("absent", Ok(()), Ok(())),

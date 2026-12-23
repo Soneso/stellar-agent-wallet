@@ -23,7 +23,7 @@
 //!
 //! On a mainnet profile a build without the `mainnet-write` feature refuses
 //! with `network.mainnet_write_forbidden`. A protected profile refuses
-//! `--generate` with `accounts.create.generate_refused_on_mainnet`. The run
+//! `--generate` with `accounts.create.generate_refused_on_protected`. The run
 //! takes the stored profile of an explicit `--profile` selection, a verified
 //! signed policy with a `[protections]` or `[mainnet]` table and its
 //! enablement, the enrolled sponsor signer, and the independent witness the
@@ -751,7 +751,7 @@ impl CreateArgs {
             balance: Box::new(move || {
                 if self.generate && profile.protection_requirements().is_protected() {
                     return Err(Envelope::err_raw(
-                        "accounts.create.generate_refused_on_mainnet",
+                        "accounts.create.generate_refused_on_protected",
                         "accounts create --generate is refused on a profile with mainnet \
                          protections; pass the new account's public key (a G-strkey) as the \
                          positional argument",
@@ -979,7 +979,7 @@ pub(crate) mod tests {
                     "halted" => "profile.halted",
                     "unreadable" => "profile.halt_unreadable",
                     "missing" if stage == 0 => "validation.profile_not_found",
-                    "disk-protected" => "profile.mainnet_enablement_invalid",
+                    "disk-protected" => "profile.protections_enablement_invalid",
                     "downgraded" if stage == 0 => "validation.config_invalid",
                     _ => "profile.protected_writes_unavailable",
                 };
@@ -1514,7 +1514,7 @@ pub(crate) mod tests {
         assert_eq!(exit, 1);
         let rendered = crate::common::render::take_rendered_for_test();
         assert_eq!(
-            rendered[0]["error"]["code"], "profile.mainnet_requires_explicit_profile",
+            rendered[0]["error"]["code"], "profile.protected_requires_explicit_profile",
             "{}: {rendered:?}",
             selection.name
         );
@@ -3357,7 +3357,7 @@ pub(crate) mod tests {
         }
 
         /// Signer choice: `--secret-env` on a mainnet profile refuses with
-        /// `validation.mainnet_secret_env_refused` before anything else
+        /// `validation.protected_secret_env_refused` before anything else
         /// runs, with the variable set: no request, no keyring
         /// initialization, no seed read, no signer, no pending entry, no
         /// authorization record and no audit row.
@@ -3379,7 +3379,7 @@ pub(crate) mod tests {
             assert_refused_before_confirmation(
                 &fixture,
                 &run,
-                "validation.mainnet_secret_env_refused",
+                "validation.protected_secret_env_refused",
             )
             .await;
             let message = run.envelope["error"]["message"].as_str().unwrap();
@@ -3528,7 +3528,7 @@ pub(crate) mod tests {
 
             assert_eq!(
                 run.code(),
-                "network.mainnet_write_forbidden",
+                "network.protected_write_refused",
                 "{}",
                 run.envelope
             );
@@ -3655,7 +3655,7 @@ pub(crate) mod tests {
                 .unwrap()
             };
             for (args, code) in [
-                (generate, "accounts.create.generate_refused_on_mainnet"),
+                (generate, "accounts.create.generate_refused_on_protected"),
                 (sponsor, "validation.address_invalid"),
                 (
                     balance("-1 XLM"),

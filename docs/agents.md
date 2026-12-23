@@ -231,10 +231,10 @@ neither overrides a denial. Both prepare and commit names need policy rules.
 
 The operator enrolls identities, runs `profile enable-mainnet`, completes the
 v2 policy, and runs `profile sign-policy`. Restart the MCP server afterward.
-A stale startup binding reports `network.mainnet_write_forbidden` with
+A stale startup binding reports `network.protected_write_refused` with
 `enablement or policy changed, restart the server`. Missing startup authority
-instead names its missing prerequisite. Unsupported tools and contexts use the
-same wire code. The version marker reports compiled state, not setup completion.
+uses the same code and names its missing prerequisite. Unsupported tools and
+contexts on mainnet use `network.mainnet_write_forbidden`. The version marker reports compiled state, not setup completion.
 
 See [Policy and setup diagnostics](profiles.md#policy-and-setup-diagnostics)
 for the codes of a CLI policy engine that cannot be built.
@@ -244,7 +244,7 @@ Evaluation failure uses `policy.engine_required`; unknown decisions use
 Policy denials retain `policy.deny.*`. A balance floor denial retains
 `account.unread`, `account.stale`, or `account.floor_refused`.
 
-After `network.mainnet_authorization_refused`, report the refusal to the operator.
+After `network.protected_authorization_refused`, report the refusal to the operator.
 Do not switch networks. A retry requires fresh preparation and fresh approval.
 The operator reads the failed check in the `precondition` field of the warn-level
 log entry `mainnet authorization refused`.

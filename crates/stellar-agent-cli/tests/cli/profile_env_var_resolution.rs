@@ -846,7 +846,7 @@ fn trustline_mainnet_environment_refuses_before_endpoint_contact() {
     assert_eq!(run.code, 1, "{} {}", run.stdout, run.stderr);
     assert_eq!(
         run.json()["error"]["code"],
-        "profile.mainnet_requires_explicit_profile"
+        "profile.protected_requires_explicit_profile"
     );
     assert_no_contact(&endpoint);
 }
@@ -890,7 +890,7 @@ fn value_verbs_refuse_a_mainnet_profile_named_by_the_environment() {
         assert_eq!(run.code, 1, "`{verb}`: {} {}", run.stdout, run.stderr);
         assert_eq!(
             run.json()["error"]["code"],
-            "profile.mainnet_requires_explicit_profile",
+            "profile.protected_requires_explicit_profile",
             "`{verb}`: {}",
             run.stdout
         );
@@ -918,7 +918,7 @@ fn value_verbs_refuse_a_mainnet_profile_saved_as_default() {
         assert_eq!(run.code, 1, "`{verb}`: {} {}", run.stdout, run.stderr);
         assert_eq!(
             run.json()["error"]["code"],
-            "profile.mainnet_requires_explicit_profile",
+            "profile.protected_requires_explicit_profile",
             "`{verb}`: {}",
             run.stdout
         );
@@ -949,7 +949,7 @@ fn trustline_mainnet_flag_passes_selection() {
     let run = run_trustline(home.path(), Some("mainnet"), &["--profile", "mainnet"]);
     assert_ne!(
         run.json()["error"]["code"],
-        "profile.mainnet_requires_explicit_profile",
+        "profile.protected_requires_explicit_profile",
         "{}",
         run.stdout
     );
@@ -973,7 +973,7 @@ fn assert_registration_environment_refuses(verb: &str, extra: &[&str]) {
     assert_eq!(run.code, 1, "{} {}", run.stdout, run.stderr);
     assert_eq!(
         run.json()["error"]["code"],
-        "profile.mainnet_requires_explicit_profile"
+        "profile.protected_requires_explicit_profile"
     );
     assert!(!registry.exists(), "refusal must precede registry writes");
 }
@@ -1286,12 +1286,20 @@ const MAINNET_WRITE_FORBIDDEN: &str = "network.mainnet_write_forbidden";
 /// carry `--secret-env`. A build with mainnet writes refuses the environment
 /// seed at the signer choice, the first step of their mainnet pipeline.
 #[cfg(feature = "mainnet-write")]
-const SECRET_ENV_ROW_CODE: &str = "validation.mainnet_secret_env_refused";
+const SECRET_ENV_ROW_CODE: &str = "validation.protected_secret_env_refused";
 /// The code of the `pay`, `claim` and sponsored `accounts create` rows that
 /// carry `--secret-env`. A build without mainnet writes refuses them
 /// structurally before the signer choice.
 #[cfg(not(feature = "mainnet-write"))]
 const SECRET_ENV_ROW_CODE: &str = MAINNET_WRITE_FORBIDDEN;
+/// The code of the `trustline` row and of the `pay`, `claim` and sponsored
+/// `accounts create` rows without a signer flag. A build with mainnet writes
+/// refuses the Noop engine of the profile, a build without them the write.
+const KEYRING_ROW_CODE: &str = if stellar_agent_core::build_info::MAINNET_WRITE {
+    "network.protected_write_refused"
+} else {
+    MAINNET_WRITE_FORBIDDEN
+};
 
 /// One guarded verb. It holds the name a failing row reports and its argv,
 /// which carries the required arguments and no profile, network, or endpoint
@@ -1334,7 +1342,7 @@ fn guarded_verbs(endpoint: &str) -> Vec<GuardedVerb> {
     let friendbot_url = format!("{endpoint}/friendbot");
     // `pay`, `claim` and sponsored `accounts create` each have two rows: one
     // with `--secret-env`, and one without a signer flag, which chooses the
-    // keyring and so meets the structural refusal in either build.
+    // keyring and so meets the engine check in a build with mainnet writes.
     let signer_choice_verbs: [(&'static str, &'static str, &[&str]); 3] = [
         (
             "pay",
@@ -1373,7 +1381,10 @@ fn guarded_verbs(endpoint: &str) -> Vec<GuardedVerb> {
             mainnet_code: SECRET_ENV_ROW_CODE,
             ..guarded(name, &with_secret_env)
         });
-        verbs.push(guarded(no_signer_flag_name, argv));
+        verbs.push(GuardedVerb {
+            mainnet_code: KEYRING_ROW_CODE,
+            ..guarded(no_signer_flag_name, argv)
+        });
     }
     verbs.extend([
         GuardedVerb {
@@ -1684,10 +1695,13 @@ fn guarded_verbs(endpoint: &str) -> Vec<GuardedVerb> {
                 "native",
             ],
         ),
-        guarded_profile_only(
-            "trustline",
-            &["trustline", "--from", SOURCE_G, "--asset", "USDC"],
-        ),
+        GuardedVerb {
+            mainnet_code: KEYRING_ROW_CODE,
+            ..guarded_profile_only(
+                "trustline",
+                &["trustline", "--from", SOURCE_G, "--asset", "USDC"],
+            )
+        },
         guarded_profile_only("pool init", &["pool", "init", "--size", "1"]),
     ]);
     verbs
@@ -1743,11 +1757,11 @@ fn guarded_table_failures(
 /// code; `pay`, `claim` and sponsored `accounts create` meet that refusal
 /// before their signer choice. In a build with mainnet writes, their rows
 /// with `--secret-env` are refused first by their pipeline with
-/// `validation.mainnet_secret_env_refused`. Their rows without a signer flag
+/// `validation.protected_secret_env_refused`. Their rows without a signer flag
 /// choose the keyring and, like `trustline`, run the mainnet pipeline, where
-/// the fixture's `noop` engine refuses with the structural code at the
-/// engine-kind check, before the keyring and every endpoint read. The fixture
-/// names an oracle, so that check is reached.
+/// the fixture's `noop` engine refuses with `network.protected_write_refused`
+/// at the engine-kind check, before the keyring and every endpoint read. The
+/// fixture names an oracle, so that check is reached.
 #[test]
 fn every_guarded_path_refuses_a_mainnet_profile_before_endpoint_contact() {
     let endpoint = connection_counter();
@@ -1931,7 +1945,7 @@ fn list_rules_refuses_a_mainnet_profile_named_by_the_environment() {
             assert_eq!(run.code, 1, "{} {}", run.stdout, run.stderr);
             assert_eq!(
                 run.json()["error"]["code"],
-                "profile.mainnet_requires_explicit_profile"
+                "profile.protected_requires_explicit_profile"
             );
             assert_no_contact(&endpoint);
         }

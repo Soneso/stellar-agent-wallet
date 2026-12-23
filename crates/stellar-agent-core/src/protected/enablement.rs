@@ -233,7 +233,7 @@ impl EnablementRecord {
 /// # Errors
 /// Refuses URLs without a host.
 pub fn normalize_endpoint_host(raw: &str) -> Result<String, crate::error::ValidationError> {
-    let invalid = || crate::error::ValidationError::MainnetEnablementInvalid {
+    let invalid = || crate::error::ValidationError::ProtectionsEnablementInvalid {
         binding: "endpoint_host",
     };
     let url = url::Url::parse(raw).map_err(|_| invalid())?;
@@ -253,7 +253,9 @@ pub fn read_enablement_nonce(
 ) -> Result<String, crate::error::ValidationError> {
     keyring_core::Entry::new(&coordinate.service, &coordinate.account)
         .and_then(|entry| entry.get_password())
-        .map_err(|_| crate::error::ValidationError::MainnetEnablementInvalid { binding: "nonce" })
+        .map_err(
+            |_| crate::error::ValidationError::ProtectionsEnablementInvalid { binding: "nonce" },
+        )
 }
 
 /// Reports whether the installation holds a mainnet enablement nonce.
@@ -277,7 +279,9 @@ pub fn has_enablement_nonce(
             Ok(true)
         }
         Err(keyring_core::Error::NoEntry) => Ok(false),
-        Err(_) => Err(crate::error::ValidationError::MainnetEnablementInvalid { binding: "nonce" }),
+        Err(_) => {
+            Err(crate::error::ValidationError::ProtectionsEnablementInvalid { binding: "nonce" })
+        }
     }
 }
 
@@ -297,7 +301,7 @@ pub fn verify_enablement(
     ) -> Result<String, crate::error::ValidationError>,
 ) -> Result<EnablementRecord, crate::error::ValidationError> {
     use crate::error::ValidationError;
-    let invalid = |binding| ValidationError::MainnetEnablementInvalid { binding };
+    let invalid = |binding| ValidationError::ProtectionsEnablementInvalid { binding };
     let body = policy
         .protections()
         .ok_or_else(|| invalid("mainnet_table"))?;
@@ -335,7 +339,7 @@ pub(crate) fn verify_enablement_bindings(
 ) -> Result<EnablementRecord, crate::error::ValidationError> {
     use crate::error::ValidationError;
     use sha2::Digest as _;
-    let invalid = |binding| ValidationError::MainnetEnablementInvalid { binding };
+    let invalid = |binding| ValidationError::ProtectionsEnablementInvalid { binding };
     let body = policy
         .protections()
         .ok_or_else(|| invalid("mainnet_table"))?;
@@ -489,7 +493,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             has_enablement_nonce(&profile).unwrap_err().code(),
-            "profile.mainnet_enablement_invalid"
+            "profile.protections_enablement_invalid"
         );
         keyring_core::Entry::new(&coordinate.service, &coordinate.account)
             .unwrap()

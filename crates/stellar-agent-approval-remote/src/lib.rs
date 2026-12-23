@@ -346,7 +346,7 @@ pub enum RemoteServeStartError {
     #[error("{0}")]
     Tls(#[from] TlsProvisionError),
     /// Protected remote consent requires a signed approval origin.
-    #[error("{}", ApprovalFailure::MainnetRemoteUnsupported)]
+    #[error("{}", ApprovalFailure::PresenceRemoteUnsupported)]
     PresenceUnsupported,
     /// The TLS certificate/key could not be loaded into a `rustls`
     /// `ServerConfig`.

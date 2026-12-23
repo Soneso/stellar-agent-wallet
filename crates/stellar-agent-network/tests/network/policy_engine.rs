@@ -574,7 +574,7 @@ fn protected_selection_verifies_enablement_in_both_builds() {
                 let result = build(Some(selection));
                 assert!(
                     matches!(result, Err(PolicyEngineBuildError::Enablement(
-                    stellar_agent_core::error::ValidationError::MainnetEnablementInvalid { binding: found }
+                    stellar_agent_core::error::ValidationError::ProtectionsEnablementInvalid { binding: found }
                 )) if found == binding),
                     "{case}"
                 );
@@ -584,7 +584,7 @@ fn protected_selection_verifies_enablement_in_both_builds() {
             assert!(matches!(
                 build(Some(flag_selection(&directory))),
                 Err(PolicyEngineBuildError::Enablement(
-                    stellar_agent_core::error::ValidationError::MainnetEnablementInvalid {
+                    stellar_agent_core::error::ValidationError::ProtectionsEnablementInvalid {
                         binding: "nonce_digest"
                     }
                 ))
@@ -692,7 +692,7 @@ fn signed_fee_cap_precedence() {
                 check_classic_fee_cap_signed(100, FeeSource::ProfileDefault, &profile, None)
                     .unwrap_err()
                     .code(),
-                "validation.mainnet_fee_cap_required"
+                "validation.classic_fee_cap_required"
             );
         }
     }

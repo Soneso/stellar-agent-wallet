@@ -453,7 +453,7 @@ pub fn check_contract_transfer_fee_cap(
 ///
 /// # Errors
 ///
-/// - [`ValidationError::MainnetFeeCapRequired`] for a protected profile that
+/// - [`ValidationError::ClassicFeeCapRequired`] for a protected profile that
 ///   sets no cap.
 /// - [`ValidationError::FeeAboveCap`] for a fee above the cap; its text names
 ///   `fee_source`.
@@ -464,7 +464,7 @@ pub fn check_classic_fee_cap(
 ) -> Result<(), WalletError> {
     match profile.classic_max_fee_per_op_stroops {
         None if profile.protection_requirements().is_protected() => Err(WalletError::Validation(
-            ValidationError::MainnetFeeCapRequired,
+            ValidationError::ClassicFeeCapRequired,
         )),
         Some(cap) if per_op > cap => Err(WalletError::Validation(ValidationError::FeeAboveCap {
             per_op: DerivedFee::new(per_op, &fee_source),
@@ -490,7 +490,7 @@ pub fn effective_classic_fee_cap(profile: &Profile, signed: u32) -> u32 {
 /// either cap or none.
 ///
 /// # Errors
-/// Returns [`ValidationError::MainnetFeeCapRequired`] on a protected profile
+/// Returns [`ValidationError::ClassicFeeCapRequired`] on a protected profile
 /// without a signed cap.
 pub fn select_signed_classic_fee_cap(
     profile: &Profile,
@@ -498,7 +498,7 @@ pub fn select_signed_classic_fee_cap(
 ) -> Result<Option<u32>, WalletError> {
     if profile.protection_requirements().is_protected() && signed.is_none() {
         return Err(WalletError::Validation(
-            ValidationError::MainnetFeeCapRequired,
+            ValidationError::ClassicFeeCapRequired,
         ));
     }
     if let (Some(profile_cap), Some(signed_cap)) = (profile.classic_max_fee_per_op_stroops, signed)
@@ -1088,7 +1088,7 @@ mod tests {
             let missing = build_profile(None);
             for source in &sources {
                 let err = check_classic_fee_cap(100, source.clone(), &missing).unwrap_err();
-                assert_eq!(err.code(), "validation.mainnet_fee_cap_required");
+                assert_eq!(err.code(), "validation.classic_fee_cap_required");
                 assert!(
                     err.to_string().contains("protected profile"),
                     "truthful protected diagnostic: {err}"
@@ -1100,7 +1100,7 @@ mod tests {
                 ClassicFeeChoice::Auto(FeePercentile::P95),
             ] {
                 let err = check_built_fee_cap(100, choice, &missing).unwrap_err();
-                assert_eq!(err.code(), "validation.mainnet_fee_cap_required");
+                assert_eq!(err.code(), "validation.classic_fee_cap_required");
             }
 
             // Stored-cap check accepts equality and refuses cap + 1, including u32::MAX.
@@ -1177,7 +1177,7 @@ mod tests {
         ] {
             let err =
                 check_classic_fee_cap_signed(100, FeeSource::Envelope, &profile, None).unwrap_err();
-            assert_eq!(err.code(), "validation.mainnet_fee_cap_required");
+            assert_eq!(err.code(), "validation.classic_fee_cap_required");
         }
     }
 

@@ -30,7 +30,7 @@ Only full-mode `pay`, `claim`, sponsored `accounts create`, and `trustline`
 can sign and submit on mainnet; separate build, sign, and submit modes cannot.
 [Mainnet setup and policy requirements](index.md#mainnet-write-behavior) apply to every action.
 CLI policy `Allow` signs directly; `RequireApproval` asks the operator to confirm with a passkey.
-Runtime signing refuses environment-variable seeds on protected profiles with `validation.mainnet_secret_env_refused` before keyring or network access.
+Runtime signing refuses environment-variable seeds on protected profiles with `validation.protected_secret_env_refused` before keyring or network access.
 On a protected profile, `pay`, `claim`, and `accounts create` use the enrolled keyring signer when no signer flag is given.
 A Ledger signer requires an enrolled identity.
 Enrollment accepts only `--secret-env`, so a Ledger key cannot be enrolled as a protected signer.
@@ -73,7 +73,7 @@ envelope they return. Mainnet fees use the smaller
 signed/profile cap. The resolver independently reevaluates policy, fees, and
 witnesses against the bound action.
 
-CLI engine construction preserves `profile.mainnet_enablement_invalid`,
+CLI engine construction preserves `profile.protections_enablement_invalid`,
 `policy.window_chain_mismatch` and `policy.window_chain_unverifiable`.
 Other build errors use `policy.engine_unavailable`, or
 `trustline.policy_engine_unavailable` for trustline. Evaluation failures use
@@ -87,8 +87,8 @@ On testnet and mainnet, a matched `balance_floor` makes `pay`, `claim`, `trustli
 sponsored `accounts create` check endpoint readiness and read the operating
 account before policy evaluation. `accounts create` reads the sponsoring
 account. A failed floor read before the gate returns that read's own error code.
-The mainnet authorization resolver maps a failed readiness or account read to
-`network.mainnet_authorization_refused`.
+The authorization resolver maps a failed readiness or account read to
+`network.protected_authorization_refused`.
 Testnet `pay` and `claim` check floors in full and build-only mode under
 `stellar_pay` and `stellar_claim`. Sign-only and submit-only check decoded
 envelopes under `stellar_pay_commit` and `stellar_claim_commit`.
@@ -100,8 +100,8 @@ At the mainnet signature stage, the message also says:
 `The signature was withheld and nothing was sent.`
 
 Fee refusals include `fees.percentile_exceeds_cap`,
-`validation.fee_total_overflow`, and `validation.mainnet_fee_cap_required`.
-Resolver fee failures use `network.mainnet_authorization_refused`.
+`validation.fee_total_overflow`, and `validation.classic_fee_cap_required`.
+Resolver fee failures use `network.protected_authorization_refused`.
 Endpoint probes preserve `network.endpoint_network_mismatch`,
 `network.endpoint_identity_unavailable`, `network.unsupported_protocol_version`,
 and `network.rpc_credential_refused`. `pay`, `claim`, sponsored `accounts create`,
@@ -134,7 +134,7 @@ Several flags recur across the commands on this page with the same meaning. Thei
 - `--business-id <ID>`: names one value operation on `pay`, `claim`, `trustline` and `accounts create`. Required on a protected profile. See [Mainnet actions](#mainnet-actions).
 - `--timeout-seconds <SECONDS>`: bounds submission. On sponsored `accounts create`, `pay`, `claim`, and `trustline`, it bounds the send and the confirmation poll. Default: the profile's `submit_timeout_seconds` on those four commands, then `60`.
 
-  On those four classic value commands, each CLI endpoint identity check and each readiness check gets its own fixed 30-second pre-send budget, independent of `--timeout-seconds` and `submit_timeout_seconds`. The submit layer starts a separate 30-second budget shared by its endpoint identity probe and signer-set read. Source-account reads that use the readiness deadline share that check's budget. These budgets do not cover every ancillary read before signing. On mainnet, an earlier signed send-by deadline ends the submit layer's budget first and returns `network.mainnet_authorization_refused`.
+  On those four classic value commands, each CLI endpoint identity check and each readiness check gets its own fixed 30-second pre-send budget, independent of `--timeout-seconds` and `submit_timeout_seconds`. The submit layer starts a separate 30-second budget shared by its endpoint identity probe and signer-set read. Source-account reads that use the readiness deadline share that check's budget. These budgets do not cover every ancillary read before signing. On a protected profile, an earlier signed send-by deadline ends the submit layer's budget first and returns `network.protected_authorization_refused`.
 
   For those four classic value verbs, `network.pre_send_timeout` means no transaction is sent.
   A send timeout can leave a transaction that succeeds later.
@@ -171,10 +171,10 @@ Creates a new Stellar account in one of two mutually exclusive modes: a sponsore
 Sponsored creation on a protected profile requires an existing destination G-strkey,
 because a retry with `--generate` would name another account.
 On protected testnet and on mainnet with `mainnet-write`, `--generate` refuses with
-`accounts.create.generate_refused_on_mainnet`, after the signer flags and the
+`accounts.create.generate_refused_on_protected`, after the signer flags and the
 protected write context are checked. A refused signer flag, such as
-`--secret-env` (`validation.mainnet_secret_env_refused`), or a context refusal,
-such as `profile.mainnet_oracle_required`, therefore answers first. On mainnet with the
+`--secret-env` (`validation.protected_secret_env_refused`), or a context refusal,
+such as `profile.protected_oracle_required`, therefore answers first. On mainnet with the
 feature off, the build refusal `network.mainnet_write_forbidden` comes before
 all of them.
 
@@ -345,7 +345,7 @@ A version 2 policy's `memo_binding` criterion can also require an exact memo kin
   decoded. A fee above the cap exits 1 with `fees.percentile_exceeds_cap`, and
   the message names the fee's source and the remedy. A protected profile reaches
   this check only in the full pipeline. Without the required cap it refuses with
-  `validation.mainnet_fee_cap_required`. An envelope the decoder cannot classify
+  `validation.classic_fee_cap_required`. An envelope the decoder cannot classify
   is not checked.
 - Cross-check witness: The full pipeline, `--sign-only`, and `--submit-only`
   obtain a cross-check witness after the fee check and before the audit
@@ -501,7 +501,7 @@ before reservation or submission.
   It checks the decoded envelope fee in `--sign-only` and `--submit-only`.
   A fee above the cap exits 1 with `fees.percentile_exceeds_cap`.
   A protected action without the required cap refuses with
-  `validation.mainnet_fee_cap_required`.
+  `validation.classic_fee_cap_required`.
 - Cross-check witness: Full mode and decoded sign and submit stages
   obtain a cross-check witness after the fee check and before
   the signer and the send. Mainnet full claims check audit readiness before
@@ -609,7 +609,7 @@ stellar-agent balances \
 Creates or removes a classic trustline (`ChangeTrust`) behind an ordered trust gate. The steps run in this order: denomination resolution (USDT hard-refusal, a known-lookalike denylist, and pinned-issuer checks), the endpoint checks, a live issuer-flag fetch that fail-closes on error, and the source-account read. Fee resolution and the unsigned envelope build follow, then operator policy evaluation, the audit pre-flight, and the clawback gate with its typed preview. The witness, signing, and submission come last.
 
 - Signing: Signs with the profile's keyring signer, which must be the `--from` account. Any other key, such as an additional signer of the account, is refused: on standard testnet with `auth.signer_key_mismatch` when the signer loads, and on mainnet earlier with `auth.enrolled_identity_unusable`, before the confirmation. Builds, signs, submits, and waits atomically. There is no staged pipeline.
-- Timeout: `--timeout-seconds`, else the profile's `submit_timeout_seconds`, else 60 seconds, bounds the send and the confirmation poll. Each CLI endpoint identity check and readiness check (including mainnet's post-consent pre-mint readiness check) gets its own fixed 30-second budget. The submit layer's identity probe and signer-set read share a separate 30-second budget. On mainnet, an earlier signed send-by deadline ends that submission budget with `network.mainnet_authorization_refused`.
+- Timeout: `--timeout-seconds`, else the profile's `submit_timeout_seconds`, else 60 seconds, bounds the send and the confirmation poll. Each CLI endpoint identity check and readiness check (including mainnet's post-consent pre-mint readiness check) gets its own fixed 30-second budget. The submit layer's identity probe and signer-set read share a separate 30-second budget. On a protected profile, an earlier signed send-by deadline ends that submission budget with `network.protected_authorization_refused`.
 - Network: Derived from the loaded profile (`rpc_url`, `network_passphrase`, `chain_id`). The profile file supplies the chain identity. There is no `--network` flag: the network comes from the profile configuration. The command goes through the same submit layer as every other verb, so it gets the same binding. The endpoint is asked which network it serves and that answer is authoritative. The envelope's signatures are verified against it. Default builds enable the `mainnet-write` feature, and builds with `--no-default-features` omit it. These builds admit configured mainnet trustline actions through authorized signing and submission. With the feature off, a mainnet profile refuses with `network.mainnet_write_forbidden` before the keyring store, the signer, and any RPC request. See [Submit-layer network binding](index.md#submit-layer-network-binding) for the wire codes.
 - USDT is hard-refused: The denomination resolver rejects USDT outright; the command cannot create a USDT trustline.
 - Limit: `--limit-stroops 0` removes the trustline. When absent the Stellar default (`i64::MAX`, unlimited) applies.
@@ -942,7 +942,7 @@ primary and oracle clients built from the profile whose hosts the signed
 policy binds. When the signed policy has a
 `[protections]` or `[mainnet]` table and the enablement does not verify, for example because the
 stored `rpc_url` or `oracle_provider_url` names another host, the verb refuses
-with `profile.mainnet_enablement_invalid` before any endpoint is asked. When
+with `profile.protections_enablement_invalid` before any endpoint is asked. When
 the owner key or the signed policy does not load and the installation holds
 an enablement nonce, the verb refuses with that load's code, for example
 `policy.engine_unavailable` or `policy.owner_signature_invalid`, before any
@@ -1022,11 +1022,11 @@ is under the cap, and the consent is reused. The new deadline lies before the
 end of the approval's execution window or of the policy decision's authority.
 Deadline expiry ends future execution; accounting continues through each
 affected spending window. Standard testnet envelopes can carry no bound. A transaction whose deadline passed before signing refuses with
-`network.mainnet_authorization_refused` (`deadline_elapsed`); run the command
+`network.protected_authorization_refused` (`deadline_elapsed`); run the command
 again for a fresh envelope. Each protected attempt persists its fixed `send_by_ms`
 (`maxTime - 30s`, capped by authority expiry and unchanged across restart). A
 send that starts within 30 seconds of the deadline (or at or after `send_by_ms`)
-refuses with `network.mainnet_authorization_refused` (`deadline_within_margin`);
+refuses with `network.protected_authorization_refused` (`deadline_within_margin`);
 crossing `send_by_ms` before a `TRY_AGAIN_LATER` resend ends the attempt as
 `submission.tx_timeout` without another send. A retry in the last 30 seconds of
 an approval's execution window gets no usable fresh envelope, so it refuses
@@ -1170,7 +1170,7 @@ mainnet one and a protected testnet one, the verb first requires the
 profile's enablement to verify once the target is selected. Without it, for
 example when the signed policy has no `[protections]` or `[mainnet]` table or the stored `rpc_url` or
 `oracle_provider_url` names a host the policy does not bind, the verb refuses
-with `profile.mainnet_enablement_invalid` before any endpoint is asked, and
+with `profile.protections_enablement_invalid` before any endpoint is asked, and
 nothing is reconciled, released or written. A profile whose current
 requirements are standard cannot pass that check, so a protected exposure
 stays uncleared after its profile is switched to standard. The verb then asks the oracle the

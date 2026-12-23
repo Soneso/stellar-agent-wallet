@@ -433,7 +433,7 @@ fn mcp_profile_refusal_precedes_keyring_initialization() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let expected = match case {
                 "missing" => "validation.profile_not_found",
-                "implicit" => "profile.mainnet_requires_explicit_profile",
+                "implicit" => "profile.protected_requires_explicit_profile",
                 "disabled" => "mcp.disabled_per_profile",
                 "copied" => "profile.name_mismatch",
                 "overlay" => "profile.non_overlayable_field",

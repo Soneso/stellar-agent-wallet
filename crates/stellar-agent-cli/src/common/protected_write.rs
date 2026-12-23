@@ -76,12 +76,12 @@ use crate::common::protected_confirm::{
 };
 use crate::common::signer_ceremony::{ProtectedSignerChoice, protected_signer};
 
-/// The message of `network.mainnet_authorization_refused` when the signature
+/// The message of `network.protected_authorization_refused` when the signature
 /// was withheld.
 const WITHHELD_TEXT: &str =
     "the protected write was refused; the signature was withheld and nothing was sent";
 
-/// The message of `network.mainnet_authorization_refused` when the submission
+/// The message of `network.protected_authorization_refused` when the submission
 /// was refused after signing.
 const AFTER_SIGNING_TEXT: &str = "the protected write was refused; the submission was refused after signing and nothing was sent";
 
@@ -89,7 +89,7 @@ const AFTER_SIGNING_TEXT: &str = "the protected write was refused; the submissio
 const WITHHELD_SENTENCE: &str = "The signature was withheld and nothing was sent.";
 
 /// The wire code whose message [`render_protected_refusal`] replaces.
-const AUTHORIZATION_REFUSED: &str = "network.mainnet_authorization_refused";
+const AUTHORIZATION_REFUSED: &str = "network.protected_authorization_refused";
 
 /// The sentence the enrolled-signer refusal gains for the Ledger choice.
 const LEDGER_ENROLLMENT_SENTENCE: &str = "A Ledger key cannot be enrolled as the mainnet signer: \
@@ -160,7 +160,7 @@ pub(crate) type SelectContext<C> = fn(
 ///
 /// # Errors
 ///
-/// The refusals of `select`, and `profile.mainnet_oracle_required` when the
+/// The refusals of `select`, and `profile.protected_oracle_required` when the
 /// stored profile names no usable oracle.
 pub(crate) fn checked_context<C: CheckedChain>(
     select: SelectContext<C>,
@@ -179,7 +179,7 @@ pub(crate) fn checked_context<C: CheckedChain>(
 ///
 /// # Errors
 ///
-/// `network.mainnet_write_forbidden` naming the profile's engine kind.
+/// `network.protected_write_refused` naming the profile's engine kind.
 pub(crate) fn require_v1_engine<C: CheckedChain>(
     verb: &str,
     context: &CheckedWriteContext<C>,
@@ -192,7 +192,7 @@ pub(crate) fn require_v1_engine<C: CheckedChain>(
         return Ok(());
     }
     Err(Envelope::<()>::err_raw(
-        "network.mainnet_write_forbidden",
+        "network.protected_write_refused",
         format!(
             "{verb} on a protected profile requires the v1 policy engine; the profile's engine is {kind:?}; \
              set policy.engine to v1, then run profile sign-policy and profile enable-protections (alias enable-mainnet)"
@@ -339,7 +339,7 @@ fn refusal_stage(step: PipelineStep) -> Option<InvalidationStage> {
 ///
 /// `envelope` is the submit path's, so a policy denial keeps its
 /// `policy.deny.*` code and an unknown outcome keeps its details. A
-/// `network.mainnet_authorization_refused` says whether the signature was
+/// `network.protected_authorization_refused` says whether the signature was
 /// withheld or the submission was refused after signing. Every other code
 /// keeps its message, and under [`RenderStage::SignatureWithheld`] gains the
 /// sentence that nothing was sent, after a period when the message does not
@@ -873,7 +873,7 @@ pub(crate) mod consent_test {
             consent_delivered(fixture.profile(), fixture.name(), Some(&witness))
                 .unwrap_err()
                 .code(),
-            "network.mainnet_authorization_refused",
+            "network.protected_authorization_refused",
             "an enforced proof cannot fall back to the explicit bypass"
         );
     }
@@ -1131,7 +1131,7 @@ mod tests {
 
     /// The post-send oracle client is built only for the signed oracle host:
     /// a write context whose stored profile names another oracle than the
-    /// verified enablement refuses with `network.mainnet_authorization_refused`
+    /// verified enablement refuses with `network.protected_authorization_refused`
     /// before any consent, signer read, authorization or send.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test(flavor = "current_thread")]
@@ -1236,7 +1236,7 @@ mod tests {
         };
         assert_eq!(
             refusal.error.unwrap().code,
-            "network.mainnet_authorization_refused"
+            "network.protected_authorization_refused"
         );
         assert_eq!(
             crate::common::protected_write_fixture::refusal_warnings(
@@ -1288,11 +1288,11 @@ mod tests {
     /// attach returned, and that the submission was refused after signing.
     #[test]
     fn the_generic_refusal_names_the_stage() {
-        let err = WalletError::Network(NetworkError::MainnetAuthorizationRefused);
+        let err = WalletError::Network(NetworkError::ProtectedAuthorizationRefused);
         assert_eq!(
             rendered(&err, RenderStage::SignatureWithheld, ""),
             (
-                "network.mainnet_authorization_refused".to_owned(),
+                "network.protected_authorization_refused".to_owned(),
                 "the protected write was refused; the signature was withheld and nothing was sent"
                     .to_owned()
             )
@@ -1300,7 +1300,7 @@ mod tests {
         assert_eq!(
             rendered(&err, RenderStage::AfterSigning, "AAAA"),
             (
-                "network.mainnet_authorization_refused".to_owned(),
+                "network.protected_authorization_refused".to_owned(),
                 "the protected write was refused; the submission was refused after signing and \
                  nothing was sent"
                     .to_owned()
@@ -1394,7 +1394,7 @@ mod tests {
             CheckedPrecondition::AuditStale,
         ));
         let (code, _) = rendered(&err, RenderStage::SignatureWithheld, "");
-        assert_eq!(code, "network.mainnet_authorization_refused");
+        assert_eq!(code, "network.protected_authorization_refused");
         assert!(capture.seen().is_empty(), "{:?}", capture.seen());
     }
 
@@ -1757,13 +1757,13 @@ mod tests {
         changed.providers.as_mut().unwrap().oracle = None;
         assert_eq!(
             admit(&changed).unwrap_err().code(),
-            "profile.mainnet_oracle_required"
+            "profile.protected_oracle_required"
         );
         let mut changed = fixture.profile().clone();
         changed.policy.engine = stellar_agent_core::profile::schema::PolicyEngineKind::Noop;
         let refused = require_v1_engine("pay", &admit(&changed).unwrap()).unwrap_err();
         let refused = refused.error.unwrap();
-        assert_eq!(refused.code, "network.mainnet_write_forbidden");
+        assert_eq!(refused.code, "network.protected_write_refused");
         assert!(
             refused.message.contains("profile enable-protections"),
             "{}",
@@ -1775,7 +1775,7 @@ mod tests {
         let load = |source| load_protected_policy_engine("pay", CODE, &context, source, &profiles);
         assert_eq!(
             refusal(load(ProfileNameSource::Env).err().unwrap()),
-            "profile.mainnet_enablement_invalid"
+            "profile.protections_enablement_invalid"
         );
         let enabled = load(ProfileNameSource::Flag).unwrap();
         assert_eq!(
@@ -1790,7 +1790,7 @@ mod tests {
                     .err()
                     .unwrap()
             ),
-            "network.mainnet_write_forbidden"
+            "network.protected_write_refused"
         );
 
         // A signed policy without its protections table does not verify here,
@@ -1893,7 +1893,7 @@ mod tests {
                     (
                         "--generate",
                         "1 XLM",
-                        "accounts.create.generate_refused_on_mainnet",
+                        "accounts.create.generate_refused_on_protected",
                         false,
                     ),
                     (
@@ -2124,7 +2124,7 @@ mod tests {
                     .await;
             assert_eq!(code, 1, "{verb:?}: {envelope}");
             assert_eq!(
-                envelope["error"]["code"], "profile.mainnet_oracle_required",
+                envelope["error"]["code"], "profile.protected_oracle_required",
                 "{verb:?}: {envelope}"
             );
         }

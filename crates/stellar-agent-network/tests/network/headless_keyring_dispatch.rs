@@ -88,7 +88,7 @@ fn init_platform_keyring_store_dispatches_to_headless_env_backend() {
 
 /// The active backend follows `STELLAR_AGENT_KEYRING_BACKEND` when no headless
 /// store is registered; `require_platform_keyring` refuses every value but the
-/// platform keyring with `network.mainnet_keyring_backend_unsupported` for
+/// platform keyring with `network.protected_keyring_backend_unsupported` for
 /// protected profiles and accepts standard profiles.
 #[test]
 #[serial]
@@ -146,7 +146,7 @@ fn the_requested_backend_is_the_active_backend_and_only_the_platform_serves_prot
             let err = require_platform_keyring(requirements).unwrap_err();
             assert_eq!(
                 err.code(),
-                "network.mainnet_keyring_backend_unsupported",
+                "network.protected_keyring_backend_unsupported",
                 "{requested} ({label})"
             );
             assert!(
@@ -390,7 +390,8 @@ mod keyring_policy_discipline {
         }
 
         fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
-            if path_last_ident(&node.path).as_deref() == Some("MainnetKeyringBackendUnsupported") {
+            if path_last_ident(&node.path).as_deref() == Some("ProtectedKeyringBackendUnsupported")
+            {
                 self.facts.decides_keyring_backend = true;
             }
             visit::visit_expr_path(self, node);
@@ -733,7 +734,7 @@ mod keyring_policy_discipline {
             pub fn require_platform_keyring(requirements: ProtectionRequirements) -> Result<(), WalletError> {
                 match active_keyring_backend() {
                     KeyringBackend::Platform => Ok(()),
-                    backend => Err(WalletError::Network(NetworkError::MainnetKeyringBackendUnsupported { backend })),
+                    backend => Err(WalletError::Network(NetworkError::ProtectedKeyringBackendUnsupported { backend })),
                 }
             }
             pub fn audit_readiness(profile: &Profile) -> Result<(), WalletError> {
@@ -805,7 +806,7 @@ mod keyring_policy_discipline {
             pub fn require_platform_keyring(requirements: ProtectionRequirements) -> Result<(), WalletError> {
                 match active_keyring_backend() {
                     KeyringBackend::Platform => Ok(()),
-                    backend => Err(WalletError::Network(NetworkError::MainnetKeyringBackendUnsupported { backend })),
+                    backend => Err(WalletError::Network(NetworkError::ProtectedKeyringBackendUnsupported { backend })),
                 }
             }
             pub fn audit_readiness(profile: &Profile) -> Result<(), WalletError> {
@@ -824,7 +825,7 @@ mod keyring_policy_discipline {
             pub fn require_platform_keyring(requirements: ProtectionRequirements) -> Result<(), WalletError> {
                 match active_keyring_backend() {
                     KeyringBackend::Platform => Ok(()),
-                    backend => Err(WalletError::Network(NetworkError::MainnetKeyringBackendUnsupported { backend })),
+                    backend => Err(WalletError::Network(NetworkError::ProtectedKeyringBackendUnsupported { backend })),
                 }
             }
             pub fn audit_readiness(profile: &Profile) -> Result<(), WalletError> {
@@ -845,7 +846,7 @@ mod keyring_policy_discipline {
             pub fn require_platform_keyring(requirements: ProtectionRequirements) -> Result<(), WalletError> {
                 match active_keyring_backend() {
                     KeyringBackend::Platform => Ok(()),
-                    backend => Err(WalletError::Network(NetworkError::MainnetKeyringBackendUnsupported { backend })),
+                    backend => Err(WalletError::Network(NetworkError::ProtectedKeyringBackendUnsupported { backend })),
                 }
             }
             pub fn audit_readiness(profile: &Profile) -> Result<(), WalletError> {

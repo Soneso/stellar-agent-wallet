@@ -118,7 +118,7 @@ pub struct StellarCreateAccountArgs {
 ///   and a retained operation answers before this check.
 /// - A protected commit needs the V1 engine, a verified matching policy, and
 ///   verified enablement. A missing requirement refuses with
-///   `network.mainnet_write_forbidden`.
+///   `network.protected_write_refused`.
 ///
 /// # Examples
 ///
@@ -714,7 +714,7 @@ impl WalletServer {
     ///    `business_id` answers before it.
     /// 4. **Protected admission:** a protected commit needs the V1 engine, a
     ///    verified matching policy, and verified enablement. A missing
-    ///    requirement refuses with `network.mainnet_write_forbidden`.
+    ///    requirement refuses with `network.protected_write_refused`.
     ///
     /// # Security
     ///

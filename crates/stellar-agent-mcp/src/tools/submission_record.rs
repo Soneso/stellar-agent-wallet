@@ -1674,7 +1674,7 @@ mod tests {
             };
             let (code, message, _) = crate::tools::common::assert_business_envelope(&result);
             let expected = match defect {
-                "policy" => "network.mainnet_authorization_refused",
+                "policy" => "network.protected_authorization_refused",
                 "window_chain" => "policy.window_chain_mismatch",
                 "signer" | "revoked" => "auth.enrolled_identity_unusable",
                 _ => "submission.record_unavailable",
@@ -1720,7 +1720,7 @@ mod tests {
 
     /// The post-send oracle client is built only for the signed oracle host:
     /// a write context whose stored profile names another oracle than the
-    /// verified enablement refuses with `network.mainnet_authorization_refused`
+    /// verified enablement refuses with `network.protected_authorization_refused`
     /// before the nonce is spent and the signer loads.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
@@ -1812,7 +1812,7 @@ mod tests {
             Err(refusal) => refusal,
         };
         let (code, _, _) = crate::tools::common::assert_business_envelope(&refusal);
-        assert_eq!(code, "network.mainnet_authorization_refused");
+        assert_eq!(code, "network.protected_authorization_refused");
         let refusals: Vec<_> = capture
             .seen()
             .into_iter()
@@ -2752,8 +2752,9 @@ mod tests {
             sign_failure_stage(&unavailable),
             S::SignerUnavailable
         ));
-        let refused =
-            WalletError::from(stellar_agent_core::error::NetworkError::MainnetAuthorizationRefused);
+        let refused = WalletError::from(
+            stellar_agent_core::error::NetworkError::ProtectedAuthorizationRefused,
+        );
         assert!(matches!(sign_failure_stage(&refused), S::SignRefused));
     }
 }

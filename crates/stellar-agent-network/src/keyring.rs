@@ -1371,7 +1371,7 @@ impl KeyringSignHandle {
     ///   public key derived from the freshly-loaded seed does not match the
     ///   cached public key from handle construction (host-swap defense).
     ///
-    /// - `network.mainnet_authorization_refused` for a binding to another key,
+    /// - `network.protected_authorization_refused` for a binding to another key,
     ///   or an authorization outside its validity interval before key access
     ///   or again after the secret read, immediately before signing.
     ///
@@ -3072,7 +3072,7 @@ mod tests {
             .sign_soroban_address_auth_payload(&wrong)
             .await
             .unwrap_err();
-        assert_eq!(error.code(), "network.mainnet_authorization_refused");
+        assert_eq!(error.code(), "network.protected_authorization_refused");
         drop(guard);
         drop(inert);
         assert!(writer.captured_str().contains("signer_key_mismatch"));
@@ -3112,7 +3112,7 @@ mod tests {
         let guard = tracing::dispatcher::set_default(&dispatch);
         tracing::callsite::rebuild_interest_cache();
         let error = handle.sign_tx_payload(&wrong).await.unwrap_err();
-        assert_eq!(error.code(), "network.mainnet_authorization_refused");
+        assert_eq!(error.code(), "network.protected_authorization_refused");
         drop(guard);
         drop(inert);
         assert!(writer.captured_str().contains("signer_key_mismatch"));
@@ -3205,7 +3205,7 @@ mod tests {
                     drop(inert);
                     assert_eq!(
                         code,
-                        Some("network.mainnet_authorization_refused"),
+                        Some("network.protected_authorization_refused"),
                         "read at {now_ms}"
                     );
                     let logs = writer.captured_str();

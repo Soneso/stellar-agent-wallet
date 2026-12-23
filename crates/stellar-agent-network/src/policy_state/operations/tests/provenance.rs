@@ -58,7 +58,7 @@ fn assert_malformed(profile: &Profile, error: &WindowStoreError, context: &str) 
         assert!(
             matches!(
                 error,
-                WindowStoreError::MainnetStateUnverifiable {
+                WindowStoreError::ProtectedStateUnverifiable {
                     defect: crate::policy_state::StateDefect::Malformed
                 }
             ),

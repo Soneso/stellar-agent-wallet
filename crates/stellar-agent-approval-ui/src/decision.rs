@@ -38,7 +38,7 @@
 //! credential in the owner-signed policy, which neither a local session nor
 //! a remote listener's allowlist supplies. After requester authentication,
 //! an ordinary remote approve on a protected profile refuses with
-//! `approval.mainnet_remote_unsupported`. A local approve without verified
+//! `approval.presence_remote_unsupported`. A local approve without verified
 //! presence refuses with `approval.presence_required` before opening the
 //! store. Both answer [`Outcome::PresenceRefused`] with the store unchanged.
 //! A loopback reject needs no presence.
@@ -945,7 +945,7 @@ fn presence_refusals() -> [stellar_agent_core::ApprovalFailure; 13] {
         F::PresenceBrowserRequired,
         F::PresenceUnavailable,
         F::PresenceCanceled,
-        F::MainnetRemoteUnsupported,
+        F::PresenceRemoteUnsupported,
         F::ListenerPolicyStale,
         F::OriginSignedRemote,
     ]
@@ -1358,7 +1358,7 @@ fn apply_approve(
         && matches!(requester, RequestIdentity::Remote { .. })
     {
         return presence_refusal(&WalletError::Approval(
-            stellar_agent_core::ApprovalFailure::MainnetRemoteUnsupported,
+            stellar_agent_core::ApprovalFailure::PresenceRemoteUnsupported,
         ))
         .unwrap_or(Outcome::Unavailable);
     }
@@ -2628,7 +2628,7 @@ mod tests {
             F::PresenceBrowserRequired,
             F::PresenceUnavailable,
             F::PresenceCanceled,
-            F::MainnetRemoteUnsupported,
+            F::PresenceRemoteUnsupported,
             F::ListenerPolicyStale,
             F::OriginSignedRemote,
         ] {
@@ -3778,7 +3778,7 @@ mod tests {
         assert_eq!(
             outcome,
             Outcome::PresenceRefused {
-                code: "approval.mainnet_remote_unsupported",
+                code: "approval.presence_remote_unsupported",
                 message: "Protected consent uses the local passkey page; remote \
                           approval requires a signed approval origin.",
             }

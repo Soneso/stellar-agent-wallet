@@ -610,7 +610,7 @@ fn environment_variable_never_selects_a_mainnet_profile() {
     command.env("STELLAR_AGENT_PROFILE", "mainnet");
     let stderr = assert_refused_with(&run_with_initialize(command), 1);
     assert!(
-        stderr.contains("profile.mainnet_requires_explicit_profile"),
+        stderr.contains("profile.protected_requires_explicit_profile"),
         "{stderr}"
     );
     assert!(stderr.contains("STELLAR_AGENT_PROFILE"), "{stderr}");
@@ -648,7 +648,7 @@ fn a_mainnet_default_profile_needs_the_flag() {
     );
     let stderr = assert_refused_with(&run_with_initialize(home.command(&[])), 1);
     assert!(
-        stderr.contains("profile.mainnet_requires_explicit_profile"),
+        stderr.contains("profile.protected_requires_explicit_profile"),
         "{stderr}"
     );
     assert!(
@@ -683,7 +683,7 @@ fn environment_variable_never_selects_a_protected_testnet_profile() {
     command.env("STELLAR_AGENT_PROFILE", "staging");
     let stderr = assert_refused_with(&run_with_initialize(command), 1);
     assert!(
-        stderr.contains("profile.mainnet_requires_explicit_profile"),
+        stderr.contains("profile.protected_requires_explicit_profile"),
         "{stderr}"
     );
     assert!(stderr.contains("STELLAR_AGENT_PROFILE"), "{stderr}");
@@ -699,7 +699,7 @@ fn a_protected_testnet_default_profile_needs_the_flag() {
     home.write_profile("default", &protected_testnet_profile_toml("default"));
     let stderr = assert_refused_with(&run_with_initialize(home.command(&[])), 1);
     assert!(
-        stderr.contains("profile.mainnet_requires_explicit_profile"),
+        stderr.contains("profile.protected_requires_explicit_profile"),
         "{stderr}"
     );
     assert!(
@@ -971,7 +971,7 @@ fn profile_selection_mainnet_env_refusal_omits_the_requested_name() {
     let mut command = home.command(&[]);
     command.env("STELLAR_AGENT_PROFILE", "CREDMARKER7");
     let stderr = assert_refused_with(&run_with_initialize(command), 1);
-    assert!(stderr.contains("profile.mainnet_requires_explicit_profile"));
+    assert!(stderr.contains("profile.protected_requires_explicit_profile"));
     assert!(stderr.contains("STELLAR_AGENT_PROFILE"));
     assert!(stderr.contains("stellar-agent-mcp --profile <name>"));
     assert!(!stderr.contains("CREDMARKER7"));

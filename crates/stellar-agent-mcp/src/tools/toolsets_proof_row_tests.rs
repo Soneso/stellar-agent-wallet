@@ -121,7 +121,7 @@ async fn the_toolset_commit_needs_a_presence_verified_approval_of_the_signed_pol
     let before = effects(&run);
     let refused = run.commit_route(stale.clone(), true).await;
     assert_eq!(
-        refused["error"]["code"], "network.mainnet_write_forbidden",
+        refused["error"]["code"], "network.protected_write_refused",
         "the running server: {refused}"
     );
     assert_eq!(effects(&run), before, "the running server signs nothing");

@@ -1015,7 +1015,7 @@ fn next_steps(profile_name: &str, engine: PolicyEngineKind, protected: bool) -> 
                  the profile file. Choose an independently administered endpoint on a different \
                  host; `stellar-agent profile enable-protections` refuses a \
                  protected profile without `oracle_provider_url` with \
-                 `profile.mainnet_oracle_required`."
+                 `profile.protected_oracle_required`."
                     .to_owned(),
             );
             steps.push(format!("Enroll a real passkey with `stellar-agent approve credential enroll --profile {profile_name}` (add --origin-from <PATH> for a signed origin), add its public entry and a reviewed classic_max_fee_per_op_stroops cap (normally {PRESET_FEE_PER_OPERATION_STROOPS}) to the policy's protections table before signing."));
@@ -1723,7 +1723,7 @@ mod tests {
         assert!(steps[7].contains("`[providers.oracle]`"));
         assert!(steps[7].contains("`[providers.primary]`"));
         assert!(steps[7].contains("different host"));
-        assert!(steps[7].contains("profile.mainnet_oracle_required"));
+        assert!(steps[7].contains("profile.protected_oracle_required"));
     }
 
     #[tokio::test]

@@ -2555,8 +2555,9 @@ pub(super) fn mainnet_signing_forbidden_result() -> rmcp::model::CallToolResult 
 /// before the signed simulation, and the submit authorization before the
 /// payload release.
 /// `stellar_x402_create_payment` is admitted on mainnet the same way;
-/// without admission it refuses with the admission's
-/// `network.mainnet_write_forbidden` result instead. Surfaced as an
+/// without admission it refuses with the admission's own result instead:
+/// `network.protected_write_refused`, or `network.mainnet_write_forbidden`
+/// in a build without mainnet writes. Surfaced as an
 /// [`stellar_agent_x402::X402Error::MainnetSigningForbidden`] tool result
 /// (`is_error = true`) carrying the canonical `network.mainnet_write_forbidden`
 /// wire code, matching the sign-only SEP-43 refusal in
@@ -4021,7 +4022,7 @@ fn envelope_decode_error_kind(
 ///    has ended at that time refuses `toolset.grant_expired`. Then a
 ///    `candidate` deadline that leaves at most the send margin, or reaches its
 ///    authority end or the ceiling, refuses
-///    `network.mainnet_authorization_refused`. An unreadable clock refuses
+///    `network.protected_authorization_refused`. An unreadable clock refuses
 ///    `wallet.clock_error`. Each refusal records nothing. Then evict expired
 ///    and record the nonce. On `Replayed` → typed
 ///    `nonce.replayed` error.
@@ -4043,7 +4044,7 @@ fn envelope_decode_error_kind(
 /// | business | `<other wire_code>` | any other typed `NonceError` variant | the variant's Display message WITHOUT the wire-code prefix |
 /// | protocol | `internal_error` | tokio `spawn_blocking` join failure | `"spawn_blocking join error: <e>"` |
 /// | business | `toolset.grant_expired` | the restricting grant has ended at the clock read after the replay lock | fixed message |
-/// | business | `network.mainnet_authorization_refused` | after the grant check, the candidate's `max_time_s` leaves at most the 30-second send margin or its authority end is zero (`DeadlineWithinMargin`), or it reaches the authority end or exceeds the 120-second ceiling (`DeadlineTooFar`) | the refusal's message |
+/// | business | `network.protected_authorization_refused` | after the grant check, the candidate's `max_time_s` leaves at most the 30-second send margin or its authority end is zero (`DeadlineWithinMargin`), or it reaches the authority end or exceeds the 120-second ceiling (`DeadlineTooFar`) | the refusal's message |
 /// | business | `wallet.clock_error` | the authorization clock is unavailable after the replay lock, for a restriction or a candidate, recording nothing | the wallet clock error envelope |
 ///
 /// # Design notes
@@ -4843,7 +4844,7 @@ async fn protected_proof_gate(
             code = if server.write_context.is_some() {
                 "policy.changed_before_proof"
             } else {
-                "mainnet.admission_absent"
+                "protections.admission_absent"
             },
             "approval proof refused"
         );
@@ -5017,7 +5018,7 @@ impl WalletServer {
         }
         self.write_evidence()
             .map(|guard| Some(guard.context()))
-            .map_err(|_| stellar_agent_core::error::NetworkError::MainnetWriteForbidden)
+            .map_err(|_| stellar_agent_core::error::NetworkError::ProtectedWriteRefused)
     }
 
     /// The cross-check thresholds of the profile and the verified
@@ -7424,7 +7425,7 @@ pub(crate) mod tests {
                 assert!(budget.value_effects.is_some());
                 assert_eq!(
                     evaluation.unwrap_err().code(),
-                    "network.mainnet_write_forbidden"
+                    "network.protected_write_refused"
                 );
             }
         }
@@ -8002,12 +8003,12 @@ pub(crate) mod tests {
                     .await
                     .unwrap_err()
                     .code(),
-                "network.mainnet_write_forbidden"
+                "network.protected_write_refused"
             );
         }
         drop(broken);
         assert!(
-            matches!(protected.write_audit(), Err(error) if error.code() == "network.mainnet_write_forbidden")
+            matches!(protected.write_audit(), Err(error) if error.code() == "network.protected_write_refused")
         );
         use stellar_agent_network::cross_check::{AccountObservation, CreateAccountWitnessInputs};
         let witness = protected
@@ -8031,7 +8032,7 @@ pub(crate) mod tests {
             .await;
         assert_eq!(
             witness.unwrap_err().code(),
-            "network.mainnet_write_forbidden"
+            "network.protected_write_refused"
         );
         let allowed = result.unwrap();
         assert!(
@@ -9410,7 +9411,7 @@ pub(crate) mod tests {
         assert_eq!(message, expected_message);
         let log = capture.captured_str();
         assert!(
-            log.contains("mainnet.admission_absent"),
+            log.contains("protections.admission_absent"),
             "a mainnet server without admission state refuses before the HMAC: {log}"
         );
         assert!(
@@ -11390,8 +11391,14 @@ pub(crate) mod tests {
                 stellar_agent_network::checked::CheckedConsumer::CliCreateAccount,
                 stellar_agent_network::checked::CheckedConsumer::CliTrustline,
             ] {
-                assert!(
-                    f.server.mainnet_write_admission(consumer).is_err(),
+                let Err(refusal) = f.server.mainnet_write_admission(consumer) else {
+                    panic!("admitted {consumer:?}");
+                };
+                let (code, message, _) = assert_business_envelope(&refusal);
+                assert_eq!(code, "network.protected_write_refused", "{consumer:?}");
+                assert_eq!(
+                    message,
+                    "network.protected_write_refused: this tool has no protected write authority",
                     "{consumer:?}"
                 );
             }
@@ -11555,7 +11562,7 @@ pub(crate) mod tests {
                             if halted {
                                 "profile.halted"
                             } else {
-                                "network.mainnet_write_forbidden"
+                                "network.protected_write_refused"
                             },
                             "{tool}, {change}, halt={halted}"
                         );
@@ -11626,7 +11633,7 @@ pub(crate) mod tests {
                     Err(refusal) => refusal,
                 };
                 let (code, message, _) = assert_business_envelope(&refusal);
-                assert_eq!(code, "network.mainnet_write_forbidden");
+                assert_eq!(code, "network.protected_write_refused");
                 assert!(message.contains(expected), "{missing}: {message}");
             }
             assert!(
@@ -11644,7 +11651,7 @@ pub(crate) mod tests {
         /// record are absent refuses the enablement with
         /// `on_disk_oracle_host`. A write context read
         /// from that stored profile refuses every mainnet write consumer at
-        /// admission with `profile.mainnet_oracle_required` before any seed
+        /// admission with `profile.protected_oracle_required` before any seed
         /// read.
         #[test]
         #[serial_test::serial(keyring)]
@@ -11666,7 +11673,7 @@ pub(crate) mod tests {
                 Err(error) => assert!(
                     error
                         .to_string()
-                        .contains("profile.mainnet_enablement_invalid: on_disk_oracle_host"),
+                        .contains("profile.protections_enablement_invalid: on_disk_oracle_host"),
                     "{error}"
                 ),
             }
@@ -11692,7 +11699,7 @@ pub(crate) mod tests {
                     Err(refusal) => refusal,
                 };
                 let (code, message, _) = assert_business_envelope(&refusal);
-                assert_eq!(code, "profile.mainnet_oracle_required", "{consumer:?}");
+                assert_eq!(code, "profile.protected_oracle_required", "{consumer:?}");
                 assert_eq!(
                     message,
                     stellar_agent_core::error::ProtectedOracleGap::UrlMissing.text(),
@@ -11718,7 +11725,7 @@ pub(crate) mod tests {
             let before = stellar_agent_network::client::constructions_on_this_thread();
             let result = f.server.verify_protected_freshness(&guard).unwrap_err();
             let (_, code, message) = error_envelope_parts(&result);
-            assert_eq!(code, "network.mainnet_write_forbidden");
+            assert_eq!(code, "network.protected_write_refused");
             assert!(message.contains("enablement or policy changed, restart the server"));
             assert_eq!(f.seed_reads.load(Ordering::SeqCst), 0);
             assert_eq!(
@@ -11746,7 +11753,7 @@ pub(crate) mod tests {
             let refusal = f.server.verify_protected_freshness(&guard).unwrap_err();
             assert_eq!(
                 error_envelope_parts(&refusal).1,
-                "network.mainnet_write_forbidden"
+                "network.protected_write_refused"
             );
             assert_eq!(pin.get_password().unwrap(), before);
         }
@@ -11769,7 +11776,7 @@ pub(crate) mod tests {
             }
             let result = f.server.verify_protected_freshness(&guard).unwrap_err();
             let (_, code, message) = error_envelope_parts(&result);
-            assert_eq!(code, "network.mainnet_write_forbidden");
+            assert_eq!(code, "network.protected_write_refused");
             assert!(message.contains("restart the server"), "{message}");
             // The compare-only load behind that refusal reads no pin on an
             // installation that holds a nonce.
@@ -17589,7 +17596,7 @@ pub(crate) mod tests {
         ) {
             assert_eq!(result["ok"], false, "{context}: {result}");
             assert_eq!(
-                result["error"]["code"], "network.mainnet_write_forbidden",
+                result["error"]["code"], "network.protected_write_refused",
                 "{context}: {result}"
             );
             assert!(
@@ -18300,7 +18307,7 @@ pub(crate) mod tests {
                     let res = run.commit().await;
                     assert_eq!(res["ok"], false, "{tool:?} delayed first send: {res}");
                     assert_eq!(
-                        res["error"]["code"], "network.mainnet_authorization_refused",
+                        res["error"]["code"], "network.protected_authorization_refused",
                         "{tool:?} delayed first send: {res}"
                     );
                     assert_eq!(
@@ -19940,7 +19947,11 @@ pub(crate) mod tests {
                 let (capture, _guard) =
                     stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent"));
                 let result = run.commit_with(overlong).await;
-                assert_refused_before_mint(&run, &result, "network.mainnet_authorization_refused");
+                assert_refused_before_mint(
+                    &run,
+                    &result,
+                    "network.protected_authorization_refused",
+                );
                 let refusals: Vec<_> = capture
                     .seen()
                     .into_iter()
@@ -20096,7 +20107,7 @@ pub(crate) mod tests {
                 let result = run.commit().await;
                 assert_eq!(result["ok"], false, "{tool:?}: {result}");
                 assert_eq!(
-                    result["error"]["code"], "network.mainnet_authorization_refused",
+                    result["error"]["code"], "network.protected_authorization_refused",
                     "{tool:?}: {result}"
                 );
                 let records = authorizations(&run.f);
@@ -20131,7 +20142,7 @@ pub(crate) mod tests {
                 );
                 assert_no_pre_send_entry(&run);
                 assert_eq!(run.control.count("sendTransaction"), 0, "{tool:?}");
-                assert_not_sent(&run, "network.mainnet_authorization_refused");
+                assert_not_sent(&run, "network.protected_authorization_refused");
             }
         }
 
@@ -20457,19 +20468,27 @@ pub(crate) mod tests {
             let f = Fixture::new(|raw| raw);
             let mut merged = (*f.server.profile).clone();
             merged.rpc_url = "https://rpc.example.invalid/other".to_owned();
-            let error = match WalletServer::new_with_selection(
+            let refused = stellar_agent_network::NetworkContext::mainnet_write(
+                &merged,
+                &stellar_agent_core::profile::name::ResolvedProfileName::from_flag("operator"),
+                &default_profile_dir().unwrap(),
+                stellar_agent_network::CheckedEndpointFlags::default(),
+            )
+            .unwrap_err();
+            assert_eq!(refused.code(), "network.mainnet_write_forbidden");
+            match WalletServer::new_with_selection(
                 merged,
                 ProfileNameSource::Flag,
                 &default_profile_dir().unwrap(),
             ) {
+                Err(stellar_agent_core::policy::BuildRegistryError::PolicyEngineError {
+                    detail,
+                }) => {
+                    assert_eq!(detail, "this mainnet write is structurally refused");
+                }
+                Err(error) => panic!("{error}"),
                 Ok(_) => panic!("a server started without its mainnet context"),
-                Err(error) => error,
-            };
-            assert!(
-                error.to_string().contains("mainnet_write_forbidden")
-                    || error.to_string().contains("structurally refused"),
-                "{error}"
-            );
+            }
             assert!(
                 WalletServer::new_with_selection(
                     (*f.server.profile).clone(),
@@ -21265,7 +21284,7 @@ pub(crate) mod tests {
 
         /// A policy-authority payment checks the startup proofs before any
         /// preparation: after the enablement rotates, an `Allow` call of each
-        /// x402 tool refuses `network.mainnet_write_forbidden`, sends no
+        /// x402 tool refuses `network.protected_write_refused`, sends no
         /// request and mints nothing.
         #[tokio::test]
         #[serial_test::serial(keyring)]
@@ -21278,7 +21297,7 @@ pub(crate) mod tests {
             );
             let result = run.pay_with(x402_args(&run.f, None)).await;
             assert_eq!(
-                result["error"]["code"], "network.mainnet_write_forbidden",
+                result["error"]["code"], "network.protected_write_refused",
                 "x402: {result}"
             );
             assert!(run.control.methods().is_empty(), "x402: no request");
@@ -21293,7 +21312,7 @@ pub(crate) mod tests {
             );
             let result = run.call(run.args(HOME, None)).await;
             assert_eq!(
-                result["error"]["code"], "network.mainnet_write_forbidden",
+                result["error"]["code"], "network.protected_write_refused",
                 "authenticated: {result}"
             );
             assert!(
@@ -21942,7 +21961,7 @@ pub(crate) mod tests {
             assert!(
                 matches!(
                     signing.result,
-                    Err(stellar_agent_sep43::Sep43Error::MainnetAuthorizationRefused)
+                    Err(stellar_agent_sep43::Sep43Error::ProtectedAuthorizationRefused)
                 ),
                 "{precondition}: {:?}",
                 signing.result
@@ -22256,7 +22275,7 @@ pub(crate) mod tests {
             assert_x402_refused_before_intent(
                 &run,
                 &result,
-                "network.mainnet_authorization_refused",
+                "network.protected_authorization_refused",
                 1,
             );
             assert!(
@@ -23405,7 +23424,7 @@ pub(super) mod restricted_nonce_tests {
             (end, "toolset.grant_expired"),
             (
                 max_time_s * 1000 - 30_000,
-                "network.mainnet_authorization_refused",
+                "network.protected_authorization_refused",
             ),
         ] {
             clock.set(now);
@@ -23540,7 +23559,7 @@ pub(super) mod restricted_nonce_tests {
         clock.set(max_time_s * 1000 - 30_000);
         assert_eq!(
             code(verify_candidate().await),
-            "network.mainnet_authorization_refused"
+            "network.protected_authorization_refused"
         );
         assert!(window.lock().await.is_empty());
         {
@@ -23593,7 +23612,7 @@ pub(super) mod restricted_nonce_tests {
         clock.set(max_time_s * 1000 - 30_000);
         assert_eq!(
             code(verify_candidate().await),
-            "network.mainnet_authorization_refused"
+            "network.protected_authorization_refused"
         );
         assert!(window.lock().await.is_empty());
         {
@@ -24202,7 +24221,7 @@ pub(super) mod restricted_nonce_tests {
             &server,
             &rpc,
             "stellar:testnet",
-            "network.mainnet_write_forbidden",
+            "network.protected_write_refused",
         )
         .await;
     }

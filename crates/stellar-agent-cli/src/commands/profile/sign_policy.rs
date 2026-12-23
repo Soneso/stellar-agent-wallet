@@ -36,7 +36,7 @@
 //! value with `policy.protections_chain_mismatch`), a mainnet profile accepts
 //! an absent `chain` or `chain = "stellar:mainnet"` and refuses other values
 //! with `policy.protections_chain_mismatch`, and a standard testnet profile
-//! refuses the table under either name with `policy.mainnet_table_on_testnet`.
+//! refuses the table under either name with `policy.protections_table_on_standard`.
 //! All four installation binding fields may be absent together while the nonce is absent.
 //! A present nonce requires them. An unreadable nonce refuses before either seed is read.
 //! This admission grants no runtime authority. The existing
@@ -601,9 +601,9 @@ pub(super) struct PreparedPolicy {
 /// - A body the loader refuses refuses with `sign_policy.policy_body_invalid`.
 /// - An exhausted sequence refuses with `sign_policy.sequence_exhausted`.
 /// - The minimum and the protections-table fields (including
-///   `policy.protections_chain_mismatch` and `policy.mainnet_table_on_testnet`)
+///   `policy.protections_chain_mismatch` and `policy.protections_table_on_standard`)
 ///   keep their policy codes.
-/// - An unreadable nonce refuses with `profile.mainnet_enablement_invalid: nonce`.
+/// - An unreadable nonce refuses with `profile.protections_enablement_invalid: nonce`.
 /// - A pin entry that cannot be read or is malformed refuses with
 ///   `policy.pin_unusable`.
 /// - A state lock that cannot be taken refuses with `policy.state_lock_busy`
@@ -3245,13 +3245,13 @@ pub(super) mod tests {
         let cases = [
             (
                 with_list(""),
-                "policy.mainnet_minimum_unmet",
-                "policy.mainnet_minimum_unmet: requirement=approval_credentials, rule=None",
+                "policy.protected_minimum_unmet",
+                "policy.protected_minimum_unmet: requirement=approval_credentials, rule=None",
             ),
             (
                 with_list(&list("")),
                 "sign_policy.canonicalization_failed",
-                "policy.mainnet_minimum_unmet: requirement=approval_credentials, rule=None",
+                "policy.protected_minimum_unmet: requirement=approval_credentials, rule=None",
             ),
             (
                 with_list(&list(&invalid_id)),
@@ -3411,10 +3411,10 @@ pub(super) mod tests {
             assert_eq!(
                 error,
                 (
-                    "policy.mainnet_minimum_unmet",
+                    "policy.protected_minimum_unmet",
                     format!(
                         "policy file {} does not meet the minimum protected policy \
-                         (policy.mainnet_minimum_unmet: requirement=rule_ttl, rule=Some(0)); \
+                         (policy.protected_minimum_unmet: requirement=rule_ttl, rule=Some(0)); \
                          correct the policy, then sign again. No file was written.",
                         policy.display()
                     )
@@ -3975,11 +3975,11 @@ pub(super) mod tests {
                     } else {
                         assert_eq!(
                             output["error"]["code"],
-                            "profile.mainnet_enablement_invalid"
+                            "profile.protections_enablement_invalid"
                         );
                         assert_eq!(
                             output["error"]["message"],
-                            "profile.mainnet_enablement_invalid: nonce"
+                            "profile.protections_enablement_invalid: nonce"
                         );
                     }
                     assert_eq!(
@@ -4020,11 +4020,11 @@ pub(super) mod tests {
                     assert_eq!(status, 1);
                     assert_eq!(
                         output["error"]["code"],
-                        "profile.mainnet_enablement_invalid"
+                        "profile.protections_enablement_invalid"
                     );
                     assert_eq!(
                         output["error"]["message"],
-                        "profile.mainnet_enablement_invalid: nonce"
+                        "profile.protections_enablement_invalid: nonce"
                     );
                     assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
                 }
@@ -4174,13 +4174,13 @@ pub(super) mod tests {
                     let _trap = SecretTrapGuard::arm();
                     let (status, output) = native_sign(&profile, &path, false).await;
                     assert_eq!(status, 1, "{output}");
-                    assert_eq!(output["error"]["code"], "policy.mainnet_minimum_unmet");
+                    assert_eq!(output["error"]["code"], "policy.protected_minimum_unmet");
                     let message = output["error"]["message"].as_str().unwrap();
                     assert_eq!(
                         message,
                         format!(
                             "policy file {} does not meet the minimum protected policy \
-                             (policy.mainnet_minimum_unmet: requirement=rule_ttl, rule=Some(0)); \
+                             (policy.protected_minimum_unmet: requirement=rule_ttl, rule=Some(0)); \
                              correct the policy, then sign again. No file was written.",
                             path.display()
                         )
@@ -4279,11 +4279,11 @@ pub(super) mod tests {
             let _trap = SecretTrapGuard::arm();
             let (status, output) = native_sign(&profile, &path, false).await;
             assert_eq!(status, 1, "{output}");
-            assert_eq!(output["error"]["code"], "policy.mainnet_minimum_unmet");
+            assert_eq!(output["error"]["code"], "policy.protected_minimum_unmet");
             assert_eq!(
                 output["error"]["message"],
                 format!(
-                    "policy file {} does not meet the minimum protected policy (policy.mainnet_minimum_unmet: requirement=rule_ttl, rule=Some(0)); correct the policy, then sign again. No file was written.",
+                    "policy file {} does not meet the minimum protected policy (policy.protected_minimum_unmet: requirement=rule_ttl, rule=Some(0)); correct the policy, then sign again. No file was written.",
                     path.display()
                 )
             );
@@ -4457,7 +4457,7 @@ pub(super) mod tests {
         let (std_code, _) = prepare_policy(&with_chain, &standard, "operator", &policy, &window)
             .err()
             .unwrap();
-        assert_eq!(std_code, "policy.mainnet_table_on_testnet");
+        assert_eq!(std_code, "policy.protections_table_on_standard");
     }
 
     #[tokio::test]
@@ -4542,7 +4542,7 @@ pub(super) mod tests {
         assert_eq!(status, 1, "{output}");
         assert_eq!(
             output["error"]["code"],
-            "profile.mainnet_requires_explicit_profile"
+            "profile.protected_requires_explicit_profile"
         );
     }
 }

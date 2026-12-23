@@ -239,7 +239,7 @@ mod tests {
         let self_prefixed = [
             PolicyError::ResetConsentReplayed,
             PolicyError::EngineSelectionUnsigned { selection: "noop" },
-            PolicyError::MainnetTableOnTestnet,
+            PolicyError::ProtectionsTableOnStandard,
             PolicyError::ProtectionsChainMismatch {
                 expected: "stellar:mainnet",
             },
@@ -252,7 +252,7 @@ mod tests {
             PolicyError::StateLockIo {
                 kind: std::io::ErrorKind::PermissionDenied,
             },
-            PolicyError::MainnetMinimumUnmet {
+            PolicyError::ProtectedMinimumUnmet {
                 requirement: "rules",
                 rule: None,
             },

@@ -27,7 +27,7 @@
 //!
 //! ## Commit step (`stellar_pay_commit`)
 //!
-//! 12. Mainnet profile rejects commit with `network.mainnet_write_forbidden`.
+//! 12. Mainnet profile rejects commit at entry.
 //! 13. Replayed nonce returns `nonce.replayed`.
 //! 14. Expired/malformed nonce returns `nonce.expired`.
 //! 15. Envelope divergence returns `simulation.divergence`.
@@ -931,7 +931,7 @@ async fn simulate_refuses_an_endpoint_reporting_mainnet() {
         .await
         .expect("the refusal is a tool result, not a protocol error");
     let (code, _message, text) = crate::common::assert_business_envelope(&result);
-    assert_eq!(code, "network.mainnet_write_forbidden", "{text}");
+    assert_eq!(code, crate::common::UNADMITTED_MAINNET_CODE, "{text}");
     assert!(crate::common::received_methods(&endpoint).await.is_empty());
 
     let server = WalletServer::new(testnet_profile_with_rpc(&endpoint.uri())).unwrap();
@@ -1620,8 +1620,8 @@ async fn simulate_fee_auto_above_profile_cap_names_the_percentile() {
 // ─────────────────────────────────────────────────────────────────────────────
 // Commit step: mainnet refusal and policy gate (four-property suite)
 //
-// Property A: a mainnet profile is refused at entry with
-//   network.mainnet_write_forbidden, before the policy gate and any request.
+// Property A: a mainnet profile is refused at entry,
+//   before the policy gate and any request.
 // Property B: V1 engine + matching allow rule → commit proceeds past the gate.
 // Property C: V1 engine + no matching rule → policy.deny.no_matching_rule.
 // Property D: V1 engine + explicit deny rule → policy.deny.explicit_rule_deny.
@@ -1629,14 +1629,14 @@ async fn simulate_fee_auto_above_profile_cap_names_the_percentile() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Property A: on a mainnet profile with the Noop engine, the commit step
-/// answers `network.mainnet_write_forbidden` and sends no request.
+/// answers the entry refusal of the build and sends no request.
 ///
 /// The Noop engine's own mainnet verdict (`policy.engine_required`) stays
 /// pinned in core and through the friendbot tool; the commit refusal precedes
 /// it.
 #[tokio::test]
 #[serial]
-async fn mainnet_profile_commit_refuses_with_mainnet_write_forbidden() {
+async fn mainnet_profile_commit_refuses_at_entry() {
     let _data_root = crate::common::isolated_data_root();
     keyring_mock::install().expect("mock keyring store init");
     let mock_server = MockServer::start().await;
@@ -1675,11 +1675,8 @@ async fn mainnet_profile_commit_refuses_with_mainnet_write_forbidden() {
         .call_stellar_pay_commit(args)
         .await
         .expect("mainnet commit must return Ok(is_error) envelope");
-    let (code, _message, _text) = crate::common::assert_business_envelope(&result);
-    assert_eq!(
-        code, "network.mainnet_write_forbidden",
-        "error must be network.mainnet_write_forbidden, got: {code}"
-    );
+    let (code, _message, text) = crate::common::assert_business_envelope(&result);
+    assert_eq!(code, crate::common::UNADMITTED_MAINNET_CODE, "{text}");
     let received = mock_server
         .received_requests()
         .await

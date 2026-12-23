@@ -119,7 +119,7 @@ pub(super) struct ServeArgs {
     /// Refuses to start unless the profile has a `[remote_approval]` block
     /// with `enabled = true` AND `--confirm-remote-exposure` is also passed.
     /// A protected profile also requires a signed approval origin in the policy;
-    /// without one it refuses with `approval.mainnet_remote_unsupported`.
+    /// without one it refuses with `approval.presence_remote_unsupported`.
     /// `--port` / `--no-open` / `--notify` / `--bell` / `--include-expired`
     /// are ignored in this mode (the remote surface has its own bind address
     /// from the profile config and no browser auto-launch).
@@ -331,7 +331,7 @@ fn protected_browser_refusal(
 ) -> Option<stellar_agent_core::ApprovalFailure> {
     if protected && (args.remote || args.no_open || (!args.open_by_operator && !display)) {
         Some(if args.remote {
-            stellar_agent_core::ApprovalFailure::MainnetRemoteUnsupported
+            stellar_agent_core::ApprovalFailure::PresenceRemoteUnsupported
         } else {
             stellar_agent_core::ApprovalFailure::PresenceBrowserRequired
         })
@@ -1073,7 +1073,7 @@ pub(crate) mod tests {
         for (signed, remote, code) in [
             (false, false, "approval.presence_browser_required"),
             (true, false, "approval.presence_browser_required"),
-            (false, true, "approval.mainnet_remote_unsupported"),
+            (false, true, "approval.presence_remote_unsupported"),
             (true, true, "internal.unexpected_state"),
         ] {
             let mut fixture = ProtectedConsentFixture::on_chain(
@@ -1166,7 +1166,7 @@ pub(crate) mod tests {
                 assert_eq!(
                     output[0]["error"]["code"],
                     match mode {
-                        "remote" => "approval.mainnet_remote_unsupported",
+                        "remote" => "approval.presence_remote_unsupported",
                         "operator" => "policy.policy_file_parse_failed",
                         _ => "approval.presence_browser_required",
                     },
@@ -1222,7 +1222,7 @@ pub(crate) mod tests {
             (
                 vec!["--remote"],
                 true,
-                ApprovalFailure::MainnetRemoteUnsupported,
+                ApprovalFailure::PresenceRemoteUnsupported,
             ),
         ] {
             let args = Wrap::try_parse_from(std::iter::once("prog").chain(flags))

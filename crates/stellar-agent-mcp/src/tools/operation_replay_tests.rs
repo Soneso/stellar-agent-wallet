@@ -1299,7 +1299,7 @@ async fn compacted_run(
     let first = run.commit().await;
     run.oracle_control.clear();
     assert_eq!(
-        first["error"]["code"], "network.mainnet_authorization_refused",
+        first["error"]["code"], "network.protected_authorization_refused",
         "{tool:?}: {first}"
     );
     assert_eq!(record(&run.f, business_id)["state"], "not_sent", "{tool:?}");

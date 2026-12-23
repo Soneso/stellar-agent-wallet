@@ -28,7 +28,7 @@ pub enum X402Error {
     CheckedAuthorization(#[from] stellar_agent_network::checked::CheckedAuthorizationError),
     /// An authorization refusal already logged by the SEP-43 signing boundary.
     #[error("payment authorization refused")]
-    MainnetAuthorizationRefused,
+    ProtectedAuthorizationRefused,
     /// The payment-required object could not be decoded.
     ///
     /// Emitted when `decode_payment_required` receives malformed base64 or
@@ -240,7 +240,7 @@ pub enum X402Error {
     /// A preparation budget, signed-phase transmission timeout, or fixed
     /// wall-clock send-by bound elapsed before the next step could complete.
     ///
-    /// Maps to the canonical `network.mainnet_authorization_refused` wire code
+    /// Maps to the canonical `network.protected_authorization_refused` wire code
     /// without leaking operator-only details.
     #[error("payment deadline elapsed")]
     Deadline,
@@ -250,7 +250,7 @@ pub enum X402Error {
     /// paths, or at least one ledger on standard testnet, with non-reversed
     /// non-overflowing arithmetic).
     ///
-    /// Maps to the canonical `network.mainnet_authorization_refused` wire code
+    /// Maps to the canonical `network.protected_authorization_refused` wire code
     /// without leaking operator-only details.
     #[error("payment signature expiration does not leave the required send margin")]
     Margin,
@@ -272,7 +272,7 @@ impl X402Error {
     /// `simulation.divergence`, `network.endpoint_not_ready`, or
     /// `wallet.clock_error`, the code every other signing path answers for the
     /// same refusal. [`X402Error::Deadline`] and [`X402Error::Margin`] map to
-    /// `network.mainnet_authorization_refused`, matching the classic
+    /// `network.protected_authorization_refused`, matching the classic
     /// deadline-within-margin wire code. A total-budget epoch refusal
     /// keeps its `policy.total_epoch_*` code.
     #[must_use]
@@ -291,9 +291,9 @@ impl X402Error {
                 stellar_agent_network::checked::CheckedAuthorizationError::Accounting(refusal) => {
                     refusal.validation_error().code()
                 }
-                _ => "network.mainnet_authorization_refused",
+                _ => "network.protected_authorization_refused",
             },
-            X402Error::MainnetAuthorizationRefused => "network.mainnet_authorization_refused",
+            X402Error::ProtectedAuthorizationRefused => "network.protected_authorization_refused",
             X402Error::InvalidPaymentRequired { .. } => "x402.invalid_payment_required",
             X402Error::UnsupportedScheme => "x402.unsupported_scheme",
             X402Error::UnsupportedNetwork => "x402.unsupported_network",
@@ -317,15 +317,15 @@ impl X402Error {
             X402Error::EndpointIdentity(inner)
             | X402Error::CrossCheck(inner)
             | X402Error::Readiness(inner) => inner.code(),
-            X402Error::Deadline | X402Error::Margin => "network.mainnet_authorization_refused",
+            X402Error::Deadline | X402Error::Margin => "network.protected_authorization_refused",
         }
     }
 }
 
 impl From<Sep43Error> for X402Error {
     fn from(source: Sep43Error) -> Self {
-        if matches!(source, Sep43Error::MainnetAuthorizationRefused) {
-            Self::MainnetAuthorizationRefused
+        if matches!(source, Sep43Error::ProtectedAuthorizationRefused) {
+            Self::ProtectedAuthorizationRefused
         } else {
             Self::AuthEntrySignFailed { source }
         }
@@ -659,7 +659,7 @@ mod tests {
         };
         for precondition in [P::ApprovalTtlExceedsRule, P::NotOpen, P::WitnessRequired] {
             let error = X402Error::from(A::Refused(precondition));
-            assert_eq!(error.wire_code(), "network.mainnet_authorization_refused");
+            assert_eq!(error.wire_code(), "network.protected_authorization_refused");
             assert_eq!(error.to_string(), "payment authorization refused");
             assert!(!error.to_string().contains(precondition.label()));
         }
@@ -671,9 +671,9 @@ mod tests {
             X402Error::from(A::FeatureDisabled).wire_code(),
             "network.mainnet_write_forbidden"
         );
-        let error = X402Error::from(Sep43Error::MainnetAuthorizationRefused);
-        assert!(matches!(error, X402Error::MainnetAuthorizationRefused));
-        assert_eq!(error.wire_code(), "network.mainnet_authorization_refused");
+        let error = X402Error::from(Sep43Error::ProtectedAuthorizationRefused);
+        assert!(matches!(error, X402Error::ProtectedAuthorizationRefused));
+        assert_eq!(error.wire_code(), "network.protected_authorization_refused");
         assert_eq!(error.to_string(), "payment authorization refused");
     }
 
@@ -695,11 +695,14 @@ mod tests {
         let deadline = X402Error::Deadline;
         assert_eq!(
             deadline.wire_code(),
-            "network.mainnet_authorization_refused"
+            "network.protected_authorization_refused"
         );
         assert_ne!(deadline.to_string(), X402Error::Margin.to_string());
 
         let margin = X402Error::Margin;
-        assert_eq!(margin.wire_code(), "network.mainnet_authorization_refused");
+        assert_eq!(
+            margin.wire_code(),
+            "network.protected_authorization_refused"
+        );
     }
 }

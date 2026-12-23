@@ -436,7 +436,7 @@ pub(crate) use stellar_agent_network::policy_view::{
 ///
 /// # Errors
 ///
-/// - `profile.mainnet_enablement_invalid` when the enablement does not verify.
+/// - `profile.protections_enablement_invalid` when the enablement does not verify.
 /// - `engine_code` with the build failure's message for every other build
 ///   failure: `policy.engine_unavailable` for pay, claim and accounts create,
 ///   `trustline.policy_engine_unavailable` for trustline.
@@ -475,7 +475,7 @@ pub(crate) fn load_protected_policy_engine<C: CheckedChain>(
 /// # Errors
 ///
 /// - The build errors of [`load_protected_policy_engine`].
-/// - `network.mainnet_write_forbidden` when the signed policy's facts differ
+/// - `network.protected_write_refused` when the signed policy's facts differ
 ///   from the ones `enabled` verified.
 pub(crate) fn reload_protected_policy_engine<C: CheckedChain>(
     verb: &'static str,
@@ -493,7 +493,7 @@ pub(crate) fn reload_protected_policy_engine<C: CheckedChain>(
             })
         }
         _ => Err(Envelope::<()>::err_raw(
-            MAINNET_WRITE_FORBIDDEN,
+            "network.protected_write_refused",
             format!(
                 "the signed policy changed after {verb} verified the profile's enablement; run \
                  {verb} again"
@@ -567,7 +567,7 @@ fn build_protected_engine<C: CheckedChain>(
 /// - The load's own `policy.*` code, such as
 ///   `policy.owner_signature_invalid`, when the signed policy does not load on
 ///   such an installation.
-/// - `profile.mainnet_enablement_invalid` when the policy has a `[protections]`
+/// - `profile.protections_enablement_invalid` when the policy has a `[protections]`
 ///   or `[mainnet]` table and [`verify_enablement`] refuses.
 /// - `internal.unexpected_state` when the profiles directory is unavailable.
 ///
@@ -661,7 +661,7 @@ fn protected_policy_from(
         })
         .ok_or_else(|| {
             Envelope::<()>::err_raw(
-                MAINNET_WRITE_FORBIDDEN,
+                "network.mainnet_write_forbidden",
                 format!(
                     "{verb} on mainnet requires a signed policy with a [protections] or \
                      [mainnet] table; run profile enable-mainnet (a first enablement needs a \
@@ -671,9 +671,6 @@ fn protected_policy_from(
             )
         })
 }
-
-/// The wire code of a refused mainnet write.
-const MAINNET_WRITE_FORBIDDEN: &str = "network.mainnet_write_forbidden";
 
 /// Evaluates operator policy for a mainnet write, with the inputs of
 /// [`evaluate_value_moving_policy`].
@@ -4237,7 +4234,7 @@ decision = "allow"
         assert!(result.is_err(), "a changed policy refuses the reload");
         let envelope = result.err().unwrap();
         let error = envelope.error.unwrap();
-        assert_eq!(error.code, "network.mainnet_write_forbidden");
+        assert_eq!(error.code, "network.protected_write_refused");
         assert_eq!(
             error.message,
             "the signed policy changed after pay verified the profile's enablement; run pay again"

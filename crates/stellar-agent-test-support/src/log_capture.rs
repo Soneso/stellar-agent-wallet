@@ -165,7 +165,7 @@ impl WarningCapture {
             ("settled", (precondition == "not_open").to_string()),
             (
                 "code",
-                "\"network.mainnet_authorization_refused\"".to_owned(),
+                "\"network.protected_authorization_refused\"".to_owned(),
             ),
         ]
         .map(|(field, value)| (field.to_owned(), value));

@@ -59,7 +59,7 @@ The following actions return `profile.protected_writes_unavailable` in both buil
   `mpp settlement reconcile` and `mpp state prune` remain available.
 
 Sponsored account creation requires the new account's public key.
-The protected workflow rejects `--generate` with `accounts.create.generate_refused_on_mainnet`.
+The protected workflow rejects `--generate` with `accounts.create.generate_refused_on_protected`.
 
 ### Local bootstrap
 
@@ -438,7 +438,7 @@ The owner key must differ from the signer key.
 | `[cross_check_thresholds]` | table | no | empty | Asset thresholds; standard-testnet-only overlay. |
 | `classic_fee_per_op_stroops` | integer | no | unset (`100`) | Per-operation fee, in stroops, when no fee is passed. MCP `stellar_pay`, `stellar_create_account`, `stellar_trustline`, and `stellar_claim` use it without a `fee` argument. CLI `pay`, `claim`, sponsored `accounts create`, and `trustline` use it without `--fee`. `pool init` also uses it. The fallback is 100 stroops. Contract deployments and `smart-account multicall` always default to 100. |
 | `classic_max_fee_per_op_stroops` | integer | protected profiles, at action time | unset (no cap) | Per-operation fee cap, in stroops; see below. |
-| `submit_timeout_seconds` | integer | no | `60` | How long the wallet waits for classic send and confirmation polling, and for x402 signed re-simulation. CLI `pay`, `claim`, sponsored `accounts create`, and `trustline` use it without `--timeout-seconds`. Vault and swap commands and their MCP tools apply it per phase, capped at 500 seconds. Swaps also cap the read and submission budgets at the time left to the swap deadline. Endpoint identity, readiness, and x402 preparation checks use the fixed 30-second pre-send budget instead. The submit layer's identity probe and signer-set read share a separate 30-second budget. On mainnet, an earlier signed send-by deadline ends submission or x402 re-simulation first with `network.mainnet_authorization_refused`. |
+| `submit_timeout_seconds` | integer | no | `60` | How long the wallet waits for classic send and confirmation polling, and for x402 signed re-simulation. CLI `pay`, `claim`, sponsored `accounts create`, and `trustline` use it without `--timeout-seconds`. Vault and swap commands and their MCP tools apply it per phase, capped at 500 seconds. Swaps also cap the read and submission budgets at the time left to the swap deadline. Endpoint identity, readiness, and x402 preparation checks use the fixed 30-second pre-send budget instead. The submit layer's identity probe and signer-set read share a separate 30-second budget. On a protected profile, an earlier signed send-by deadline ends submission or x402 re-simulation first with `network.protected_authorization_refused`. |
 
 CLI `pay` and `claim` check the cap in the full pipeline, `--build-only`,
 `--sign-only`, and `--submit-only`. On protected profiles, both check it only
@@ -456,9 +456,9 @@ Protected profiles require a signed classic fee cap for write and commit checks 
 When both exist, the smaller value governs, and a higher profile value warns.
 On protected profiles, MCP preparation requires a verified policy before building an envelope. On standard testnet, the stored cap applies if present.
 The enabled-policy minimum requires the signed cap, and the resolver checks it independently when authorizing the action.
-A missing required cap reports `validation.mainnet_fee_cap_required`.
+A missing required cap reports `validation.classic_fee_cap_required`.
 A total-fee overflow reports `validation.fee_total_overflow`. Resolver fee
-failures become `network.mainnet_authorization_refused`.
+failures become `network.protected_authorization_refused`.
 `profile init --network mainnet` writes `10000`. The cap never lowers the bid.
 
 Full-mode CLI `pay`, `claim`, sponsored `accounts create`, and `trustline`
@@ -481,10 +481,10 @@ only at or above its threshold.
 Trustline changes, claims, and pool initialization are unvalued: they require a
 witness whenever an oracle is configured. Without an oracle, standard testnet reports
 `skipped`; protected profiles refuse with `network.witness_unavailable`.
-A mainnet profile without an oracle refuses before that rule, with
-`profile.mainnet_oracle_required`.
+A protected profile without an oracle refuses before that rule, with
+`profile.protected_oracle_required`.
 Caller checks do not replace the resolver's bound witness checks.
-A resolver-detected witness gap reports `network.mainnet_authorization_refused`.
+A resolver-detected witness gap reports `network.protected_authorization_refused`.
 
 The classic witness covers CLI `pay`, `claim`, sponsored `accounts create`,
 `trustline`, and every sending `pool init` path. It also covers MCP
@@ -579,24 +579,27 @@ actual keys (see [Migration and key rotation](#migration-and-key-rotation)).
 
 `oracle_provider_url` supplies the oracle for MCP payment and account-creation
 commits. Before signing, the oracle re-reads the ledger entries the decision used.
-Mainnet enablement and mainnet writes require the oracle; mainnet reads run
+Enablement and writes on a protected profile require the oracle; reads run
 without it. A protected profile that sets `oracle_provider_url` without its
 `providers.oracle` record does not load in either build. Commands report the
-loader's `validation.provider_attestation_invalid`. On mainnet,
-`profile enable-mainnet` reports `profile.enable_mainnet_precondition` with
+loader's `validation.provider_attestation_invalid`. `profile enable-mainnet`
+reports `profile.enable_protections_precondition` with
 the loader's message. A
-mainnet profile that loads without `oracle_provider_url` is refused with
-`profile.mainnet_oracle_required`: `profile enable-mainnet` refuses before it
-reads a keyring entry and writes no enablement state, and every mainnet
+protected profile that loads without `oracle_provider_url` is refused with
+`profile.protected_oracle_required`: `profile enable-mainnet` refuses before it
+reads a keyring entry and writes no enablement state, and every protected
 write, in the CLI and in the MCP server, refuses before any signature. An
-enabled profile whose oracle is removed refuses every CLI mainnet write until
-the oracle is set again, and `tx status` and `tx receipt clear` refuse it with
-`profile.mainnet_enablement_invalid: on_disk_oracle_host`. A running MCP
+enabled profile whose oracle is removed refuses every protected CLI write until
+the oracle is set again. For a target that opened protected,
+`tx status` and `tx receipt clear` refuse with
+`profile.protections_enablement_invalid: on_disk_oracle_host` before any endpoint
+is asked. A running MCP
 server keeps the profile it loaded at startup, and its per-call freshness
 check verifies the enablement against the stored profile again, so a removed
-or moved oracle refuses its value tools, status tool and gate pass with
-`network.mainnet_write_forbidden`. Its next start refuses the enablement with
-`profile.mainnet_enablement_invalid: on_disk_oracle_host`. On standard testnet the oracle is
+or moved oracle refuses its value tools, its gate pass
+and every status target that has a transaction hash with
+`network.protected_write_refused`. Its next start refuses the enablement with
+`profile.protections_enablement_invalid: on_disk_oracle_host`. On standard testnet the oracle is
 optional, and a required witness without one warns.
 
 On mainnet the owner-signed policy binds the oracle host. `profile
@@ -633,11 +636,12 @@ Reconciliation of an ordinary testnet reservation reads the primary
 alone; a testnet hold whose exposure is protected or ambiguous stays pending
 without a request. Mainnet reconciliation and recovery run
 only after the enablement verifies the profile's primary and oracle hosts against the signed policy.
-A profile whose `rpc_url` or `oracle_provider_url` was removed
-or moved to another host runs no reconciliation. `tx status`, `tx receipt
-clear` and the value verbs refuse with `profile.mainnet_enablement_invalid`,
-or with `profile.mainnet_oracle_required` for a value verb whose oracle was
-removed, and the reservation stays until the URL is restored. A mainnet profile whose
+When `rpc_url` was moved to another host, or `oracle_provider_url` was moved or removed,
+`tx status` and `tx receipt clear` refuse a target that opened protected with
+`profile.protections_enablement_invalid`. The value verbs refuse with the same
+code, or with `profile.protected_oracle_required` when the oracle was removed.
+The protected reservation stays until the URL is restored or its accounting
+horizon ends. A mainnet profile whose
 signed policy has no `[protections]` or `[mainnet]` table runs no reconciliation either; `tx
 status` uses checked stored evidence, or `UNKNOWN` for a wallet-owned mainnet subject; only an unrecorded hash uses the primary lookup.
 For each reservation the legacy pass examines, accounting expiry runs before any primary lookup.
@@ -895,9 +899,9 @@ Consequences:
 For standard testnet headless deployment, see [profile setup](getting-started.md#set-up-a-profile)
 and [key generation](getting-started.md#generate-a-headless-keyring-key).
 Enabling protections with `profile enable-protections` or `profile enable-mainnet`,
-and mainnet write readiness, require the platform keyring; the
+and protected write readiness, require the platform keyring; the
 [readiness contract](maintainers/security-internals.md#mainnet) explains
-`network.mainnet_keyring_backend_unsupported`.
+`network.protected_keyring_backend_unsupported`.
 
 ## Halt marker
 
@@ -1477,14 +1481,14 @@ nothing.
 3. Sign the policy with `profile sign-policy`, which assigns a higher sequence,
    then restart the MCP server and every `approve serve` inbox of the profile.
 
-A missing or empty list refuses with `policy.mainnet_minimum_unmet` and
+A missing or empty list refuses with `policy.protected_minimum_unmet` and
 `requirement=approval_credentials`. A malformed list, an unknown key, a
 duplicate ID, or an invalid ID or key refuses with
 `policy.policy_file_parse_failed` and a fixed detail that names the problem.
-`sign-policy` refuses both and writes nothing. An existing mainnet policy
+`sign-policy` refuses both and writes nothing. An existing protected policy
 whose `[protections]` or `[mainnet]` table lacks the list needs it and a new
 signature before the MCP server or `approve serve` starts on that profile,
-read-only use included. A policy without that table, such as one for a profile
+read-only use included. A mainnet policy without that table, such as one for a profile
 that was never enabled, carries no such requirement, and the MCP server starts
 on it without the list. Mainnet writes and `approve serve` still need
 `profile enable-mainnet`.
@@ -1547,7 +1551,7 @@ transactions have no evaluated effects, recipient class, or amount for a budget
 or approval threshold to bind.
 
 The two pairing requirements follow the existing table requirements.
-A singleton refuses with `policy.mainnet_minimum_unmet`, its requirement
+A singleton refuses with `policy.protected_minimum_unmet`, its requirement
 name, and no rule index. Both rows pass when neither field is present.
 Both rows fail with the missing-table detail when neither `[protections]` nor `[mainnet]` is present.
 Pairing applies when the enabled-policy minimum is required.
@@ -1589,20 +1593,20 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 |---|---|
 | `policy.engine_required` | Noop refuses a destructive tool on a protected profile, on mainnet or testnet. Surface entry checks can refuse earlier. |
 | `policy.engine_unavailable` | The policy engine cannot be built. Both builds refuse `test_owner_key` before pin advancement when a protected v2 policy carries either protections table. |
-| `policy.mainnet_table_on_testnet` | The policy contains `[protections]` or `[mainnet]` on a standard testnet profile. |
+| `policy.protections_table_on_standard` | The policy contains `[protections]` or `[mainnet]` on a standard testnet profile. |
 | `policy.protections_chain_mismatch` | Protected testnet refuses an absent protections table or an absent `chain` key. A supplied `chain` must match the actual profile chain. Mainnet permits an absent table chain. |
 | `policy.sequence_rollback` | The policy is older than the installation pin, or uses v1 after a pin exists. |
 | `policy.sequence_fork` | The pinned sequence has a different digest or owner. |
 | `policy.state_lock_busy` | The state lock remains held through the bounded acquisition attempts. |
 | `policy.state_lock_io` | The lock cannot be opened. The detail identifies the I/O failure. |
-| `policy.mainnet_minimum_unmet` | A protected version 2 policy with a protections table fails a named minimum requirement, in either build. |
+| `policy.protected_minimum_unmet` | A protected version 2 policy with a protections table fails a named minimum requirement, in either build. |
 | `policy.pin_unusable` | The installation pin cannot be read or is malformed. |
-| `profile.mainnet_enablement_invalid` | The message names the failed binding: `mainnet_table`, `profile`, `source`, `default`, `on_disk`, `chain_id`, `on_disk_host`, `merged_host`, `on_disk_oracle_host`, `merged_oracle_host`, `oracle_provider`, or `nonce_digest`. If a standard session finds that the stored profile now has mainnet protections, restart the command or server. |
-| `profile.enable_mainnet_profile_flag_required` | Supply an explicit `--profile`. |
-| `profile.enable_mainnet_default_refused` | Select a dedicated profile whose name is not `default`. |
-| `profile.enable_mainnet_not_mainnet` | Select a protected profile with an explicit nondefault name. |
-| `profile.enable_mainnet_precondition` | A ceremony prerequisite or effect failed. The message names the failed check with its accepted form or cause, or carries the underlying error text. |
-| `profile.enable_mainnet_nonce_exists` | Use `--rotate` to replace the installation nonce. |
+| `profile.protections_enablement_invalid` | The message names the failed binding: `mainnet_table`, `profile`, `source`, `default`, `on_disk`, `chain_id`, `on_disk_host`, `merged_host`, `on_disk_oracle_host`, `merged_oracle_host`, `oracle_provider`, `endpoint_host`, `oracle_host`, `nonce`, or `nonce_digest`. If a standard session finds that the stored profile now has mainnet protections, restart the command or server. |
+| `profile.enable_protections_profile_flag_required` | Supply an explicit `--profile`. |
+| `profile.enable_protections_default_refused` | Select a dedicated profile whose name is not `default`. |
+| `profile.enable_protections_not_protected` | Select a protected profile with an explicit nondefault name. |
+| `profile.enable_protections_precondition` | A ceremony prerequisite or effect failed. The message names the failed check with its accepted form or cause, or carries the underlying error text. |
+| `profile.enable_protections_nonce_exists` | Use `--rotate` to replace the installation nonce. |
 | `sign_policy.sequence_exhausted` | The maximum of body and pinned sequence is `i64::MAX`. |
 | `profile.enroll_signer_identity_incomplete` | Follow the reported repair or enrollment remedy. |
 | `enroll_signer.repair_unpinned` | Identity repair requires the stored public-key pin. |
@@ -1629,13 +1633,13 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 | `approval.presence_policy_busy` | The required policy-state lock stays busy through the retries. Freshness cannot be checked; retry the operation. A writer causes it, and so does a reader when the load must advance the pin. The signature and body checks may already have passed. The approval listener returns HTTP 503 `store_busy`. No busy answer grants a session, a consent, or a pin change. |
 | `approval.listener_policy_stale` | The approval listener serves an earlier owner-signed protected policy; restart it under the current policy. |
 | `approval.origin_signed_remote` | The owner-signed policy serves protected consent at its approval origin; approve there. |
-| `approval.mainnet_remote_unsupported` | Protected remote approval requires a signed approval origin. |
+| `approval.presence_remote_unsupported` | Protected remote approval requires a signed approval origin. |
 | `approve.remote_tls_unavailable` | Configure both TLS paths and a readable, matching PEM pair; the message names the field. |
 | `approval.cert_pin_mismatch` | The served leaf key differs from the policy's SPKI pin. |
 | `approval.origin_profile_mismatch` | The profile RP differs from the signed origin's host. |
 | `approval.listener_busy` | The configured socket of a one-shot consent or enrollment listener is occupied; use the running inbox. Persistent serve reports the bind failure as `internal.unexpected_state`. |
 | `approve.yes_refused_on_mainnet` | On mainnet, `--yes` refuses before store access in either build. |
-| `accounts.create.generate_refused_on_mainnet` | Creation on a profile with mainnet protections requires a destination public key. Generated keys are for standard testnet. |
+| `accounts.create.generate_refused_on_protected` | Creation on a profile with mainnet protections requires a destination public key. Generated keys are for standard testnet. |
 
 Policy denials retain their `policy.deny.*` codes, and balance floor denials
 retain their `account.*` codes. The installed skill

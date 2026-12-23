@@ -13,7 +13,7 @@ use crate::error::{ProtectedOracleGap, ValidationError};
 use crate::profile::schema::Profile;
 
 fn present_protected_oracle_url(profile: &Profile) -> Result<&url::Url, ValidationError> {
-    let refuse = |gap| Err(ValidationError::MainnetOracleRequired { gap });
+    let refuse = |gap| Err(ValidationError::ProtectedOracleRequired { gap });
     let Some(url) = profile.oracle_provider_url.as_ref() else {
         return refuse(ProtectedOracleGap::UrlMissing);
     };
@@ -35,7 +35,7 @@ fn present_protected_oracle_url(profile: &Profile) -> Result<&url::Url, Validati
 ///
 /// # Errors
 ///
-/// [`ValidationError::MainnetOracleRequired`] with
+/// [`ValidationError::ProtectedOracleRequired`] with
 /// [`ProtectedOracleGap::UrlMissing`] when `oracle_provider_url` is unset, and
 /// with [`ProtectedOracleGap::RecordMissing`] when the URL is set and the
 /// profile holds no `providers.oracle` record.
@@ -48,7 +48,7 @@ pub fn require_protected_oracle(profile: &Profile) -> Result<(), ValidationError
 /// This local check performs no network or keyring access.
 ///
 /// # Errors
-/// Returns the oracle presence refusal, or `MainnetEnablementInvalid` naming
+/// Returns the oracle presence refusal, or `ProtectionsEnablementInvalid` naming
 /// `on_disk` for an invalid stored profile and `oracle_provider` for invalid
 /// supplied provider configuration or record drift.
 pub fn verify_enablement_oracle(
@@ -56,7 +56,7 @@ pub fn verify_enablement_oracle(
     profile: &Profile,
     dir: &std::path::Path,
 ) -> Result<(), ValidationError> {
-    let invalid = |binding| ValidationError::MainnetEnablementInvalid { binding };
+    let invalid = |binding| ValidationError::ProtectionsEnablementInvalid { binding };
     let oracle_url = present_protected_oracle_url(profile)?;
     let stored = crate::profile::loader::load_from_dir_without_overlays(name, dir, None)
         .map_err(|_| invalid("on_disk"))?;
@@ -115,7 +115,7 @@ mod tests {
 
     fn gap(result: Result<(), ValidationError>) -> ProtectedOracleGap {
         match result {
-            Err(ValidationError::MainnetOracleRequired { gap }) => gap,
+            Err(ValidationError::ProtectedOracleRequired { gap }) => gap,
             other => panic!("expected the oracle refusal, got {other:?}"),
         }
     }
@@ -134,7 +134,7 @@ mod tests {
             builder().oracle_provider(oracle_record()).build(),
         ] {
             let error = require_protected_oracle(&profile).unwrap_err();
-            assert_eq!(error.code(), "profile.mainnet_oracle_required");
+            assert_eq!(error.code(), "profile.protected_oracle_required");
             assert_eq!(error.to_string(), ProtectedOracleGap::UrlMissing.text());
             assert!(error.to_string().contains("sets no oracle_provider_url"));
             assert_eq!(
@@ -168,7 +168,7 @@ mod tests {
         assert!(with_primary.providers.is_some());
         for profile in [bare, with_primary] {
             let error = require_protected_oracle(&profile).unwrap_err();
-            assert_eq!(error.code(), "profile.mainnet_oracle_required");
+            assert_eq!(error.code(), "profile.protected_oracle_required");
             assert_eq!(error.to_string(), ProtectedOracleGap::RecordMissing.text());
             assert!(
                 error

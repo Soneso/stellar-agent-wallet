@@ -795,7 +795,7 @@ pub(crate) mod tests {
                     "halted" if stage == 0 => "profile.halted",
                     "unreadable" if stage == 0 => "profile.halt_unreadable",
                     "missing" if stage == 0 => "validation.profile_not_found",
-                    "disk-protected" => "profile.mainnet_enablement_invalid",
+                    "disk-protected" => "profile.protections_enablement_invalid",
                     "downgraded" if stage == 0 => "validation.config_invalid",
                     _ => "profile.protected_writes_unavailable",
                 };
@@ -1672,7 +1672,7 @@ pub(crate) mod tests {
         assert_eq!(exit, 1);
         let rendered = crate::common::render::single_json_document(&output);
         assert_eq!(
-            rendered["error"]["code"], "profile.mainnet_requires_explicit_profile",
+            rendered["error"]["code"], "profile.protected_requires_explicit_profile",
             "{}: {rendered}",
             selection.name
         );
@@ -5266,7 +5266,7 @@ decision = "allow"
         }
 
         /// Signer choice: `--secret-env` on a mainnet profile refuses with
-        /// `validation.mainnet_secret_env_refused` before anything else
+        /// `validation.protected_secret_env_refused` before anything else
         /// runs, with the variable set: no request, no keyring
         /// initialization, no seed read, no signer, no pending entry, no
         /// authorization record and no audit row.
@@ -5288,7 +5288,7 @@ decision = "allow"
             assert_refused_before_confirmation(
                 &fixture,
                 &run,
-                "validation.mainnet_secret_env_refused",
+                "validation.protected_secret_env_refused",
             )
             .await;
             let message = run.envelope["error"]["message"].as_str().unwrap();
@@ -5411,7 +5411,7 @@ decision = "allow"
 
             assert_eq!(
                 run.code(),
-                "network.mainnet_write_forbidden",
+                "network.protected_write_refused",
                 "{}",
                 run.envelope
             );

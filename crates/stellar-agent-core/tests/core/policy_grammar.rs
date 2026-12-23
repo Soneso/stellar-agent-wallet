@@ -4308,7 +4308,7 @@ fn failing(doc: &DocumentMut, requirement: &str) -> Vec<Option<usize>> {
     protected_minimum::failures(doc, &mainnet_profile(), "operator")
         .into_iter()
         .filter_map(|error| match error {
-            PolicyError::MainnetMinimumUnmet {
+            PolicyError::ProtectedMinimumUnmet {
                 requirement: name,
                 rule,
             } if name == requirement => Some(rule),
@@ -4347,7 +4347,7 @@ fn mainnet_claim_and_trustline_require_rate_limits() {
         assert!(
             matches!(
                 protected_minimum::validate(&doc, &mainnet_profile(), "operator"),
-                Err(PolicyError::MainnetMinimumUnmet {
+                Err(PolicyError::ProtectedMinimumUnmet {
                     requirement: "rate_limit",
                     rule: Some(0)
                 })

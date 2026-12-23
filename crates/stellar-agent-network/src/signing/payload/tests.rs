@@ -886,7 +886,7 @@ async fn checked_testnet_signing_claims_and_checks_intervals() {
                 assert!(matches!(
                     result,
                     Err(AuthorizedPathError::Wallet(error))
-                        if error.code() == "network.mainnet_authorization_refused"
+                        if error.code() == "network.protected_authorization_refused"
                 ));
                 assert_eq!(refused_preconditions(&capture), ["expired"]);
             } else {
@@ -945,7 +945,7 @@ async fn checked_testnet_signing_claims_and_checks_intervals() {
                 assert!(matches!(
                     result,
                     Err(AuthorizedPayloadError::Wallet(error))
-                        if error.code() == "network.mainnet_authorization_refused"
+                        if error.code() == "network.protected_authorization_refused"
                 ));
                 assert_eq!(refused_preconditions(&capture), ["expired"]);
             } else {
@@ -1049,7 +1049,7 @@ async fn checked_transaction_payload_uses_capability_chain() {
             .check_authorized_signer(&bad_signer)
             .await
             .unwrap_err();
-        assert_eq!(err.code(), "network.mainnet_authorization_refused");
+        assert_eq!(err.code(), "network.protected_authorization_refused");
         assert_eq!(bad_signer.public_key_calls(), 1);
         assert_eq!(bad_signer.sign_calls(), 0);
 
@@ -1060,12 +1060,12 @@ async fn checked_transaction_payload_uses_capability_chain() {
         clock.set(auth.issued_at_ms() - 1);
         assert_eq!(
             payload.check_authorization_interval().unwrap_err().code(),
-            "network.mainnet_authorization_refused"
+            "network.protected_authorization_refused"
         );
         clock.set(auth.expires_at_ms());
         assert_eq!(
             payload.check_authorization_interval().unwrap_err().code(),
-            "network.mainnet_authorization_refused"
+            "network.protected_authorization_refused"
         );
         drop(clock);
     }
@@ -1259,7 +1259,7 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
                 .check_authorized_signer(&other_signer)
                 .await
                 .unwrap_err();
-            assert_eq!(err.code(), "network.mainnet_authorization_refused");
+            assert_eq!(err.code(), "network.protected_authorization_refused");
             assert_eq!(other_signer.public_key_calls(), 1);
             assert_eq!(other_signer.sign_calls(), 0);
 
@@ -3422,7 +3422,7 @@ mod authorized {
             if seed == OTHER_SEED {
                 assert!(
                     matches!(result, Err(AuthorizedPathError::Wallet(ref error))
-                    if error.code() == "network.mainnet_authorization_refused"),
+                    if error.code() == "network.protected_authorization_refused"),
                     "{result:?}"
                 );
                 assert!(signer.signature.lock().unwrap().is_none());
@@ -3462,7 +3462,7 @@ mod authorized {
             };
             match payload.sign(&signer).await {
                 Err(AuthorizedPayloadError::Wallet(error)) => {
-                    assert_eq!(error.code(), "network.mainnet_authorization_refused");
+                    assert_eq!(error.code(), "network.protected_authorization_refused");
                 }
                 other => panic!("expected the trusted signer's key refusal, got {other:?}"),
             }

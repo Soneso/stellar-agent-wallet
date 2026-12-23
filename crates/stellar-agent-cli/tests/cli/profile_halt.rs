@@ -1099,9 +1099,9 @@ fn every_cli_write_has_a_protected_profile_path() {
                 && !args.contains(&"--fund-with-friendbot")
             {
                 if args.contains(&"--secret-env") {
-                    "validation.mainnet_secret_env_refused"
+                    "validation.protected_secret_env_refused"
                 } else {
-                    "profile.mainnet_oracle_required"
+                    "profile.protected_oracle_required"
                 }
             } else {
                 stellar_agent_core::profile::protections::PROTECTED_WRITES_UNAVAILABLE_CODE

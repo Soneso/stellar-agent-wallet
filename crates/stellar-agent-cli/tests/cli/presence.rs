@@ -75,7 +75,7 @@ fn mainnet_remote_refusal_precedes_invalid_or_unreadable_policy() {
     let expected = command();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&expected.0).unwrap()["error"]["code"],
-        "approval.mainnet_remote_unsupported"
+        "approval.presence_remote_unsupported"
     );
     let policies = dir.path().join("policies");
     std::fs::write(policies.join(format!("{NAME}.toml")), "invalid = [").unwrap();
@@ -521,7 +521,7 @@ fn presence_inbox_refuses_remote_and_no_open() {
     let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     mainnet_home(dir.path());
     for (flag, code) in [
-        ("--remote", "approval.mainnet_remote_unsupported"),
+        ("--remote", "approval.presence_remote_unsupported"),
         ("--no-open", "approval.presence_browser_required"),
     ] {
         let output = stellar_agent_test_support::cli_child::cli_command(

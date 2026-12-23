@@ -103,7 +103,7 @@ fn mainnet_signing_forbidden() -> Sep10Error {
 fn authorization_error(error: &WalletError) -> Sep10Error {
     match error {
         WalletError::Network(NetworkError::MainnetWriteForbidden) => mainnet_signing_forbidden(),
-        _ => Sep10Error::MainnetAuthorizationRefused,
+        _ => Sep10Error::ProtectedAuthorizationRefused,
     }
 }
 
@@ -312,7 +312,7 @@ enum ClientAccount {
 /// # Errors
 ///
 /// - Any [`Sep10Error`] from [`Sep10Client::fetch_challenge`].
-/// - [`Sep10Error::MainnetAuthorizationRefused`] when the challenge's client
+/// - [`Sep10Error::ProtectedAuthorizationRefused`] when the challenge's client
 ///   account is not the ephemeral account; the key drops unused.
 /// - [`Sep10Error::XdrDecodeError`] when the validated envelope cannot be
 ///   re-decoded.
@@ -428,11 +428,11 @@ async fn complete_ephemeral_auth(
 ///    ephemeral account.
 ///
 /// A refusal of steps 1, 4 and 6 logs its precondition under this path and
-/// returns [`Sep10Error::MainnetAuthorizationRefused`], which names none.
+/// returns [`Sep10Error::ProtectedAuthorizationRefused`], which names none.
 ///
 /// # Errors
 ///
-/// - [`Sep10Error::MainnetAuthorizationRefused`] when the clock is
+/// - [`Sep10Error::ProtectedAuthorizationRefused`] when the clock is
 ///   unavailable, the challenge does not match the receipt, or the signature
 ///   does not verify; no signed challenge is submitted.
 /// - [`Sep10Error::MainnetSigningForbidden`] when the authorization check
@@ -1440,7 +1440,7 @@ mod tests {
                     .unwrap_err();
             assert_eq!(
                 error.wire_code(),
-                "sep10.mainnet_authorization_refused",
+                "sep10.protected_authorization_refused",
                 "{case:?}"
             );
             assert_eq!(signatures(), signed, "{case:?}");
@@ -1467,7 +1467,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(error.wire_code(), "sep10.mainnet_authorization_refused");
+        assert_eq!(error.wire_code(), "sep10.protected_authorization_refused");
         assert_eq!(signatures(), signed + 1);
         double.server.verify().await;
     }
@@ -1592,10 +1592,10 @@ mod tests {
         let signed = signatures();
         let err = double.prepare(&client).await.unwrap_err();
         assert!(
-            matches!(err, crate::error::Sep10Error::MainnetAuthorizationRefused),
+            matches!(err, crate::error::Sep10Error::ProtectedAuthorizationRefused),
             "{err:?}"
         );
-        assert_eq!(err.wire_code(), "sep10.mainnet_authorization_refused");
+        assert_eq!(err.wire_code(), "sep10.protected_authorization_refused");
         assert_eq!(signatures(), signed);
         double.server.verify().await;
     }
@@ -1746,7 +1746,7 @@ mod tests {
             "{forbidden:?}"
         );
         for error in [
-            WalletError::Network(NetworkError::MainnetAuthorizationRefused),
+            WalletError::Network(NetworkError::ProtectedAuthorizationRefused),
             WalletError::PolicyDenied {
                 reason: Box::new(stellar_agent_core::policy::DenyReason::AssetNotAllowlisted),
             },
@@ -1755,7 +1755,7 @@ mod tests {
             assert!(
                 matches!(
                     mapped,
-                    crate::error::Sep10Error::MainnetAuthorizationRefused
+                    crate::error::Sep10Error::ProtectedAuthorizationRefused
                 ),
                 "{mapped:?}"
             );

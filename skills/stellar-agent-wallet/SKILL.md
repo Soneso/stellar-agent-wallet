@@ -436,7 +436,7 @@ commit actions. See `references/toolsets-feature.md`.
   threshold can only lower.
   Opaque staged envelopes and the SEP-43 signing tools remain uncovered.
   `fees.percentile_exceeds_cap` and
-  `validation.mainnet_fee_cap_required` report the classic fee cap.
+  `validation.classic_fee_cap_required` report the classic fee cap.
   See references/troubleshooting.md.
 - These tools refuse `stellar:mainnet` at handler entry with
   `network.mainnet_write_forbidden`, before the policy gate. The refusal holds
@@ -460,8 +460,9 @@ commit actions. See `references/toolsets-feature.md`.
   endpoint requests, key access, or state writes.
 - The four MPP write tools refuse mainnet with `network.mainnet_write_forbidden`
   and protected testnet with `profile.protected_writes_unavailable`.
-  `stellar_mpp_authorization_status` refuses mainnet with `mpp.network_forbidden`. Branch on all three codes,
-  `network.mainnet_write_forbidden`, `policy.engine_required`, and
+  `stellar_mpp_authorization_status` refuses mainnet with `mpp.network_forbidden`. Branch on all four codes,
+  `network.mainnet_write_forbidden`, `network.protected_write_refused`,
+  `policy.engine_required`, and
   `mpp.network_forbidden`, when handling a mainnet refusal.
 - Raw argument values are never written to the audit log, only key names.
   Typed value events retain each leg's amount, asset, and redacted destination. The
@@ -526,8 +527,10 @@ owner-signed policy. The operator approves through the local browser or at
 the signed approval origin.
 Never attempt the approval yourself. The version marker
 reports compiled state. `network.mainnet_write_forbidden` identifies an excluded
-operation, a feature-off build, or a missing admitted context. Resolver gaps
-use `network.mainnet_authorization_refused`. Policy denials retain `policy.deny.*`,
+operation, a feature-off build, or a missing mainnet context.
+`network.protected_write_refused` identifies a missing or changed engine,
+policy, enablement, or profile context. Resolver gaps
+use `network.protected_authorization_refused`. Policy denials retain `policy.deny.*`,
 and balance floor denials retain `account.*`.
 Report authorization refusal to the operator. Do not switch networks. A retry
 needs fresh preparation and approval. Restart MCP after enablement or policy
@@ -543,14 +546,14 @@ mismatch uses `network.endpoint_network_mismatch`; unavailable identity uses
 `network.endpoint_identity_unavailable`, including a standalone prepare or
 commit probe timeout. Inside submission, identity and signer-set reads share
 a fresh 30-second pre-send budget. Exhausting it returns
-`network.pre_send_timeout` before transaction submission. On authorized mainnet submission,
+`network.pre_send_timeout` before transaction submission. On authorized submission,
 an earlier signed send-by deadline ends it first with
-`network.mainnet_authorization_refused`. The mainnet authorization resolver's
-separate probe timeout also returns `network.mainnet_authorization_refused`.
+`network.protected_authorization_refused`. The authorization resolver's
+separate probe timeout also returns `network.protected_authorization_refused`.
 Before authorization resolution, a readiness check or source-account read that
 exceeds its readiness deadline returns `network.endpoint_not_ready`.
-The mainnet authorization resolver maps failed floor readiness or account reads
-to `network.mainnet_authorization_refused`. A prepare refuses an endpoint that is
+The authorization resolver maps failed floor readiness or account reads
+to `network.protected_authorization_refused`. A prepare refuses an endpoint that is
 not healthy or not current with `network.endpoint_not_ready`, and its result
 names the observed ledger as `operational`. Credential refusals use
 `network.rpc_credential_refused`. Protected profile probes require protocol 29 or 30.

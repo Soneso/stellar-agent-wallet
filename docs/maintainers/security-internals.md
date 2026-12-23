@@ -1232,7 +1232,7 @@ not read-only and refuse.
 After the halt check, `ensure_write_admitted` reads the stored protections.
 A session loaded as standard testnet cannot write after the stored profile
 gains mainnet protections on either chain. Admission returns
-`profile.mainnet_enablement_invalid` and asks the operator to restart the command
+`profile.protections_enablement_invalid` and asks the operator to restart the command
 or server. An unreadable file fails closed. A missing file lets a standard
 session continue and leaves a protected session subject to its loaded checks.
 Supported writes still need their own evidence.
@@ -1314,7 +1314,7 @@ A tolerated lock failure emits a structured warning with `profile`, `reason`, an
 
 The default TTL is `DEFAULT_TTL_SECONDS` (30); the hard cap is `MAX_TTL_SECONDS` (600). `unlock` rejects `ttl_seconds == 0` or `ttl_seconds > 600` with `WalletLifecycleError::TtlInvalid`. The profile field `wallet.unlock_ttl_seconds` is validated against that range when the window is constructed: a value of 0 or above 600 is refused, never clamped.
 
-`Wallet::seed`, `Wallet::signing_key`, and `Wallet::into_locked_seed` check the clock and refuse access after expiry. Expiry prevents new borrows; it does not revoke an existing reference. The seed and its signing key stay in their shared zeroize-on-drop page until their wallet or receiving signer drops them; the lock and its limits are described above. Standard-testnet environment signers keep them for their command, which can outlast the TTL. Runtime signing on protected profiles (mainnet and protected testnet) refuses environment seeds with `validation.mainnet_secret_env_refused` before identity preflight, the write context, any keyring read, environment read, or request, because the inherited environment block keeps an exported seed for the life of the process. On Linux the CLI sets `PR_SET_DUMPABLE 0` before its async runtime starts and refuses to run with `wallet.process_hardening_failed` when it cannot. `Wallet` and `SoftwareSigningKey` are `Send + Sync`; shared mutation requires caller synchronization.
+`Wallet::seed`, `Wallet::signing_key`, and `Wallet::into_locked_seed` check the clock and refuse access after expiry. Expiry prevents new borrows; it does not revoke an existing reference. The seed and its signing key stay in their shared zeroize-on-drop page until their wallet or receiving signer drops them; the lock and its limits are described above. Standard-testnet environment signers keep them for their command, which can outlast the TTL. Runtime signing on protected profiles (mainnet and protected testnet) refuses environment seeds with `validation.protected_secret_env_refused` before identity preflight, the write context, any keyring read, environment read, or request, because the inherited environment block keeps an exported seed for the life of the process. On Linux the CLI sets `PR_SET_DUMPABLE 0` before its async runtime starts and refuses to run with `wallet.process_hardening_failed` when it cannot. `Wallet` and `SoftwareSigningKey` are `Send + Sync`; shared mutation requires caller synchronization.
 
 ## Headless keyring store
 
@@ -1356,7 +1356,7 @@ Both modes are tamper-evident and fail closed: XChaCha20-Poly1305 carries its ow
 
 The headless store cannot detect restoration of an older store file.
 Restoring it with an equally old audit log also restores the saved log tip, defeating the [tip anchor's rollback check](#keyring-held-tip-anchor).
-For protected profiles on mainnet or testnet, `require_platform_keyring` refuses every non-platform active backend with `network.mainnet_keyring_backend_unsupported`.
+For protected profiles on mainnet or testnet, `require_platform_keyring` refuses every non-platform active backend with `network.protected_keyring_backend_unsupported`.
 `audit_readiness` applies this check before reading keyring entries; `profile enable-mainnet` delegates to the same rule.
 `stellar_agent_network::keyring::active_keyring_backend` checks a registered headless store first, then the requested `STELLAR_AGENT_KEYRING_BACKEND` value.
 Without either, it reports platform storage; an unknown requested value reports an unrecognized backend.
@@ -1442,7 +1442,7 @@ An exposed intent requires a recorder before these checks.
 
 The reads in steps 5 and 6 share `PRE_SEND_BUDGET` (30 s) from the first read's start, clipped by an earlier send-by instant.
 A read that exhausts that budget refuses with `network.pre_send_timeout`, whose message names the read. A signed simulation may already have reached the endpoint.
-On authorized submission, an earlier signed send-by deadline ends the budget with `network.mainnet_authorization_refused`.
+On authorized submission, an earlier signed send-by deadline ends the budget with `network.protected_authorization_refused`.
 The caller's timeout starts after recording and bounds the send and confirmation poll in step 9.
 
 ### Authorized signing and submission
@@ -1464,7 +1464,7 @@ The strict endpoint probe verifies that network and protocol before comparing
 the exact redacted authority and normalized enabled and stored primary hosts.
 Endpoint admission enforces its probe deadline before polling and before using
 the answer, refusing with `EndpointUnavailable` once the deadline has passed.
-`EndpointNotMainnet` also names a wrong protected-Testnet network report.
+`EndpointNetworkMismatch` also names a wrong protected-Testnet network report.
 The returned endpoint identity retains the probed client's identity and protocol.
 Captured policy authority keeps its profile, chain, digest, sequence and decision interval.
 Fresh evaluation preserves account-floor denials and accounting errors under either authority.
@@ -1901,7 +1901,7 @@ does, so neither the enablement nor the policy fact layout lists it.
 to name the selected profile. The snapshot's oracle URL must then normalize
 to `EnablementRecord::oracle_host()`. Another profile, absent URL or different
 host refuses before client or credential access with
-`network.mainnet_authorization_refused` and the precondition
+`network.protected_authorization_refused` and the precondition
 `witness_oracle_unbound`. After this binding check, the write-evidence constructor
 checks protected provider records before credential reads or client construction.
 Provider, URL and credential failures retain their runtime error codes.
@@ -1935,7 +1935,7 @@ MCP dispatch uses its startup clients.
 Settlement on a protected profile requires the startup context, verified policy, enablement record, profile directory, and a successful freshness check.
 MCP status skips settlement for a protected target when the current profile is standard; other targets use the dispatch readiness rule.
 Disabled settlement leaves status available without recovery; readiness errors refuse with their own code.
-Receipt clear requires enablement and returns `profile.mainnet_enablement_invalid` when absent; load or verification errors keep their own codes.
+Receipt clear requires enablement and returns `profile.protections_enablement_invalid` when absent; load or verification errors keep their own codes.
 
 `CheckedWriteContext<C>` holds a validated disk snapshot and a chain type that callers cannot forge.
 It requires the supplied chain, protection setting, endpoint URLs, and credential bindings to match that snapshot, and the passphrase to be canonical for the chain.
@@ -2065,7 +2065,7 @@ built-in default fee, or the fee decoded from a presented or staged envelope.
 A fee equal to the cap passes. A fee above it refuses with
 `fees.percentile_exceeds_cap`, whose text names the fee's source.
 On a protected profile, `check_classic_fee_cap` requires a stored cap,
-refusing with `validation.mainnet_fee_cap_required` when unset;
+refusing with `validation.classic_fee_cap_required` when unset;
 `profile init --network mainnet` writes `10000`. The fee is not witnessed: the
 chain charges at most the bid.
 
@@ -2078,7 +2078,7 @@ building the sandwich. A sending resume checks its fee before retiring an attemp
 Signed write, commit, and SEP-43 fee checks call `select_signed_classic_fee_cap`
 or `check_classic_fee_cap_signed`. On protected profiles, they require a signed
 classic cap even when the profile sets `classic_max_fee_per_op_stroops`, refusing
-with `validation.mainnet_fee_cap_required` when absent. When both exist, the
+with `validation.classic_fee_cap_required` when absent. When both exist, the
 smaller value applies and a higher profile value warns. On protected profiles,
 unsigned MCP preparation requires a verified policy before building an envelope.
 Only standard profiles can fall back to `check_classic_fee_cap` without a signed
@@ -2092,7 +2092,7 @@ late check after successful policy and required attestation, before nonce
 parsing, rebuild, witness acquisition, and audit readiness. Both stages use the
 same signed-cap owner.
 The enabled-policy minimum requires its signed field. The resolver independently evaluates the bound action.
-Its fee-check failure becomes `network.mainnet_authorization_refused`.
+Its fee-check failure becomes `network.protected_authorization_refused`.
 All four full-mode CLI verbs pass numeric `total_fee_stroops`, equal to unsigned
 `tx.fee`, to policy evaluation on both networks. `pay --build-only` and
 `claim --build-only` pass it too, so `minimum_reserve` gates the fee of the
@@ -2251,9 +2251,9 @@ Inside `pre_send_inner`, a window precheck error skips the pending row and reser
 Exposed refusal handling preserves existing records and attempts retention
 only at the stages it reaches.
 
-On the authorized path, classic send-by is the envelope's `maxTime` less `PROTECTED_SEND_MARGIN_SECONDS` (30 s), capped by authority expiry and persisted on the attempt (`AttemptRequest.send_by_ms`, unchanged across restart). The resolver and submit entry refuse a deadline inside that margin before their requests, with `network.mainnet_authorization_refused` and the logged label `deadline_within_margin`. Protected MCP envelope rebuilds refuse with `simulation.deadline_invalid` after their earlier entry, semantic and authority checks, before protocol nonce verification and signing. They preserve the accepted zero-minimum Time bounds and compare the rebuilt envelope exactly; standard rebuilds retain absent preconditions and reject presented Time or V2 bounds by divergence. These library checks apply in both builds without enabling protected-testnet public writes. A margin of 30 s leaves the network time to take a transaction sent at the send-by instant before its time bound closes.
+On the authorized path, classic send-by is the envelope's `maxTime` less `PROTECTED_SEND_MARGIN_SECONDS` (30 s), capped by authority expiry and persisted on the attempt (`AttemptRequest.send_by_ms`, unchanged across restart). The resolver and submit entry refuse a deadline inside that margin before their requests, with `network.protected_authorization_refused` and the logged label `deadline_within_margin`. Protected MCP envelope rebuilds refuse with `simulation.deadline_invalid` after their earlier entry, semantic and authority checks, before protocol nonce verification and signing. They preserve the accepted zero-minimum Time bounds and compare the rebuilt envelope exactly; standard rebuilds retain absent preconditions and reject presented Time or V2 bounds by divergence. These library checks apply in both builds without enabling protected-testnet public writes. A margin of 30 s leaves the network time to take a transaction sent at the send-by instant before its time bound closes.
 
-For authorized x402 payments, the library reads `getLatestLedger` before creating the authorization and again after signing. It measures headroom from the highest ledger it has seen, including the unsigned simulation, both readiness checks, the oracle, the fresh reads and any earlier ledger passed through `with_observed_ledger`. With fewer than six ledgers left, the library returns `X402Error::Margin`. With exactly six left before authorization, `send_by_ms == observed_at_ms`, so it returns `X402Error::Deadline` without creating an authorization or reserving funds. Both errors use `network.mainnet_authorization_refused`. Seven ledgers allow the payment to proceed if the deadline has not passed. Preparation checks the cumulative 30-second budget before and after `resolve_soroban_intent` without cancelling or time-limiting the resolver's interior; on post-return expiry, the minted authorization is immediately guarded and invalidated unconsumed before signing. After the persistence and pre-sign callbacks return, the original preparation deadline and wall-clock `send_by_ms` are rechecked immediately before signing. Signed re-simulation is the first transmission of signed bytes and is bounded by `min(signed_phase_start + submit_timeout, send_by_ms)`, rechecking the unchanged wall-clock `send_by_ms` before the first transmission and before every busy retry (`simulate_transaction_envelope_within`). No ledger read runs after exposure; MCP release checks only the wall clock against the `AuthorizedPayment.send_by_ms` field through one shared helper before child consumption (cleaning up the unconsumed child while retaining exposed obligations) and again at final handoff after child and pending-approval consumption (retaining consumed records).
+For authorized x402 payments, the library reads `getLatestLedger` before creating the authorization and again after signing. It measures headroom from the highest ledger it has seen, including the unsigned simulation, both readiness checks, the oracle, the fresh reads and any earlier ledger passed through `with_observed_ledger`. With fewer than six ledgers left, the library returns `X402Error::Margin`. With exactly six left before authorization, `send_by_ms == observed_at_ms`, so it returns `X402Error::Deadline` without creating an authorization or reserving funds. Both errors use `network.protected_authorization_refused`. Seven ledgers allow the payment to proceed if the deadline has not passed. Preparation checks the cumulative 30-second budget before and after `resolve_soroban_intent` without cancelling or time-limiting the resolver's interior; on post-return expiry, the minted authorization is immediately guarded and invalidated unconsumed before signing. After the persistence and pre-sign callbacks return, the original preparation deadline and wall-clock `send_by_ms` are rechecked immediately before signing. Signed re-simulation is the first transmission of signed bytes and is bounded by `min(signed_phase_start + submit_timeout, send_by_ms)`, rechecking the unchanged wall-clock `send_by_ms` before the first transmission and before every busy retry (`simulate_transaction_envelope_within`). No ledger read runs after exposure; MCP release checks only the wall clock against the `AuthorizedPayment.send_by_ms` field through one shared helper before child consumption (cleaning up the unconsumed child while retaining exposed obligations) and again at final handoff after child and pending-approval consumption (retaining consumed records).
 
 Across submissions there is no retry: no recovery path sends. `tx status`, `stellar_transaction_status`, the reconciliation pass before each value verb's gate, and `tx receipt clear` read the chain and write the wallet's records, and their tests count zero sends. The idempotent helpers `submit_transaction_idempotent` and `reconcile_receipt` have no caller in the shipped verbs and are not part of the recovery protocol.
 
@@ -2261,11 +2261,11 @@ The confirmation poll asks `getTransaction` every 2 s under the send deadline. N
 
 With a submission recorder present, a timeout, poll failure, unexpected status, or uncertain send returns `submission.tx_timeout`. Each retains the receipt, pending audit row, and potential spending. A reported rejection or on-chain failure alone also retains accounting; no single endpoint supplies definitive failure authority. Checked recovery governs settlement and its accounting disposition. A reported success stores chain time separately from its first local observation. See [persisted exposure accounting](#persisted-exposure-accounting) for retained charges and clear consequences.
 
-A standalone identity check, the one a command or tool runs before its first read, runs under its own deadline. On CLI `pay`, `claim`, sponsored `accounts create`, and `trustline`, the identity check and each readiness check (including mainnet's post-consent pre-mint readiness check) get a fresh `PRE_SEND_BUDGET` (30 s) from their start. Their mainnet resolver probes also get fresh budgets (and `FloorSource::read` inside the resolver starts its own fresh 30 s deadline). A standalone command or tool probe timeout returns `network.endpoint_identity_unavailable`; a mainnet authorization resolver probe timeout returns `network.mainnet_authorization_refused`. Before authorization resolution, a readiness check or account read that exceeds its readiness deadline returns `network.endpoint_not_ready`. The mainnet authorization resolver maps failed floor readiness or account reads to `network.mainnet_authorization_refused`.
+A standalone identity check, the one a command or tool runs before its first read, runs under its own deadline. On CLI `pay`, `claim`, sponsored `accounts create`, and `trustline`, the identity check and each readiness check (including mainnet's post-consent pre-mint readiness check) get a fresh `PRE_SEND_BUDGET` (30 s) from their start. Their authorization resolver probes also get fresh budgets (and `FloorSource::read` inside the resolver starts its own fresh 30 s deadline). A standalone command or tool probe timeout returns `network.endpoint_identity_unavailable`; an authorization resolver probe timeout returns `network.protected_authorization_refused`. Before authorization resolution, a readiness check or account read that exceeds its readiness deadline returns `network.endpoint_not_ready`. The authorization resolver maps failed floor readiness or account reads to `network.protected_authorization_refused`.
 
 Without `mainnet-write`, the four classic MCP prepares, their commits, and both x402 payment tools refuse a mainnet profile at entry, before any endpoint request. Otherwise, each classic MCP prepare shares one 30-second deadline between its probe, readiness check, and source-account reads with sequence catch-up. Payment starts it at call entry; create-account, claim, and trustline start it just before the probe. Payment's destination and memo reads, claim's balance-entry and separate trustline reads, and every prepare's fee selection are outside that deadline. The issuer and requested source trustline share the source-account deadline. Each classic commit runs its entry identity probe before operation lookup under a fixed 30-second budget; after operation lookup, entry operational readiness and the source-account read with sequence catch-up (including `stellar_trustline_commit`'s issuer and requested trustline) share that same 30-second entry deadline on both supplied-envelope and canonical routes, while other ancillary reads are outside it. Mainnet classic commits also enforce a fresh readiness check immediately before signing, followed by post-mint oracle observation bounded to `min(2 s, remaining_authority / 2)`. Testnet classic commits run neither, so their last readiness check is the entry check after operation lookup. Both x402 tools thread one lazily started early 30-second readiness deadline through W-payee eligibility, payer preparation, and execution entry. On mainnet, a matching `balance_floor` rule for a payee other than W runs payer preparation first, so the payment's first request is `getHealth`, not `getNetwork`. Library preparation (identity, readiness, unsigned simulation, witness, later readiness, and pre-mint headroom read) ends at the earlier of 30 seconds after its start and the deadline the tool passes, independent of `submit_timeout_seconds`; mainnet `stellar_x402_create_payment` passes the shared early deadline. On testnet and mainnet, a matched classic balance-floor rule gets its own deadline for readiness and its observed operating-account read. There is no single timer for all work before signing, and ancillary reads are not all timed.
 
-Inside submission, identity and signer-set reads share a fresh 30-second pre-send budget. Exhaustion returns `network.pre_send_timeout` before transaction submission. On authorized submission, an earlier signed send-by deadline ends that budget first with `network.mainnet_authorization_refused`. `pool init` keeps `--timeout-seconds` for its check. On the four classic actions, `--timeout-seconds` and the profile's `submit_timeout_seconds` bound only send and confirmation; on x402, `submit_timeout_seconds` bounds signed re-simulation alongside the fixed `send_by_ms`; the CLI flag falls back to the profile setting, then 60 s.
+Inside submission, identity and signer-set reads share a fresh 30-second pre-send budget. Exhaustion returns `network.pre_send_timeout` before transaction submission. On authorized submission, an earlier signed send-by deadline ends that budget first with `network.protected_authorization_refused`. `pool init` keeps `--timeout-seconds` for its check. On the four classic actions, `--timeout-seconds` and the profile's `submit_timeout_seconds` bound only send and confirmation; on x402, `submit_timeout_seconds` bounds signed re-simulation alongside the fixed `send_by_ms`; the CLI flag falls back to the profile setting, then 60 s.
 
 The wallet has no automatic failover: the secondary and oracle endpoints verify reads and never send a transaction. It has no circuit breaker either, because the CLI runs one command per process.
 
@@ -2868,7 +2868,7 @@ mainnet. With no authenticated chain scope, absent provenance returns
 Its validation code is `policy.window_chain_unverifiable`.
 With an authenticated non-mainnet scope, absent provenance fails validation
 as `Invalid`. Protected profile reads and writes translate that error to
-`MainnetStateUnverifiable { defect: Malformed }`
+`ProtectedStateUnverifiable { defect: Malformed }`
 (`policy.window_state_unverifiable`) in either build; standard testnet keeps `Invalid`.
 CLI reset renders both protected refusals as error envelopes with `ok: false`
 and the corresponding `error.code`; each message carries the no-recovery notice once.
@@ -2901,7 +2901,7 @@ Every authenticated read checks each operation record's profile name on
 the current image and prepared successor before selecting one.
 Validation returns `Invalid` for another name.
 Authenticated reads and writes for protected profiles translate that error into
-`MainnetStateUnverifiable { defect: Malformed }`
+`ProtectedStateUnverifiable { defect: Malformed }`
 (`policy.window_state_unverifiable`) in either build.
 Standard testnet profiles keep generic `Invalid`. Approval records retain
 their protected opening origin on either chain. New approvals and consent
@@ -3370,7 +3370,7 @@ Expiry includes a released payload, time before consent, and the execution
 boundary. Envelope approvals also expire at their signed pending boundary.
 Nonce, kind, subject, signed times, policy digest and receipt digest each
 have a distinct refusal. Receipt mismatches use `approval_receipt_mismatch`
-under `network.mainnet_authorization_refused`.
+under `network.protected_authorization_refused`.
 
 The MCP protected commit gate admits a supplied proof from the durable record
 alone. A submission receipt holding the nonce refuses first, and an
@@ -3480,7 +3480,7 @@ A claim whose reread claimable balance differs in asset or amount or no longer e
 The MCP toolset entry checks its clipped candidate before leasing or consuming the nonce.
 Clock failures keep `wallet.clock_error`; refused preconditions are logged under `canonical_commit` before their public error is rendered.
 A begin mint whose intent digest differs from the stored slot refuses with `intent_divergence` too.
-That precondition renders `simulation.divergence` from the resolver error and from `operation_refusal`; every other precondition keeps `network.mainnet_authorization_refused`.
+That precondition renders `simulation.divergence` from the resolver error and from `operation_refusal`; every other precondition keeps `network.protected_authorization_refused`.
 Under a canonical preparation, `lookup_canonical` answers an envelope record of the same identity with its stored envelope or its replay.
 The record stays an envelope record, so a rebuilt envelope with a fresh sequence refuses at its attempt with `operation.business_id_conflict`.
 The x402 parent retains its separate meaning. Malformed canonical content refuses resolution while lifecycle operations remain available.
@@ -3849,7 +3849,7 @@ Each reported primary authorization refusal emits one warn-level entry with `pat
 `precondition`, and message `mainnet authorization refused`. `precondition`
 uses stable snake-case labels from `CheckedPrecondition`. The labels identify
 failed checks, not separate public wire codes. The public code remains
-`network.mainnet_authorization_refused`. Context entry refusal instead logs
+`network.protected_authorization_refused`. Context entry refusal instead logs
 `mainnet write context refused`. The MCP identity mapper of the authenticated
 x402 tool does not log that refusal again. A failed cleanup after a refused
 Message consumption emits `mainnet authorization cleanup failed`. It is separate
@@ -4214,7 +4214,7 @@ Protected payments retain consumption in authorization state after releasing the
 
 Protected signer checks apply on actual mainnet and protected Stellar Testnet in
 both builds. Protected profiles refuse runtime environment-seed flags with
-`validation.mainnet_secret_env_refused` before identity preflight, backend
+`validation.protected_secret_env_refused` before identity preflight, backend
 initialization, or environment reads. A valid loaded pin and any required source
 flags precede keyring initialization or device access. Runtime Ledger and keyring
 CLI resolver stages read independent owner evidence and the identity record for

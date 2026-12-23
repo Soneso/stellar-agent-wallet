@@ -220,7 +220,7 @@ fn protected_presence_policy_scope_matches_actual_chain() {
             .unwrap_err();
             assert!(matches!(
                 error,
-                crate::error::ValidationError::MainnetEnablementInvalid {
+                crate::error::ValidationError::ProtectionsEnablementInvalid {
                     binding: "chain_id"
                 }
             ));
@@ -241,7 +241,7 @@ fn protected_presence_policy_scope_matches_actual_chain() {
             .unwrap_err();
             assert!(matches!(
                 error,
-                crate::error::ValidationError::MainnetEnablementInvalid {
+                crate::error::ValidationError::ProtectionsEnablementInvalid {
                     binding: "chain_id"
                 }
             ));
@@ -348,22 +348,22 @@ fn enablement_checks_consumed_oracle_records_before_nonce() {
             assert!(result.is_err(), "{defect:?}: invalid oracle must refuse");
             let error = result.unwrap_err();
             if defect == OracleDefect::SuppliedMissingRecord {
-                assert_eq!(error.code(), "profile.mainnet_oracle_required");
+                assert_eq!(error.code(), "profile.protected_oracle_required");
                 assert!(matches!(
                     error,
-                    crate::error::ValidationError::MainnetOracleRequired {
+                    crate::error::ValidationError::ProtectedOracleRequired {
                         gap: crate::error::ProtectedOracleGap::RecordMissing
                     }
                 ));
             } else {
-                assert_eq!(error.code(), "profile.mainnet_enablement_invalid");
+                assert_eq!(error.code(), "profile.protections_enablement_invalid");
                 let expected = if defect == OracleDefect::MissingRecord {
                     "on_disk"
                 } else {
                     "oracle_provider"
                 };
                 assert!(
-                    matches!(error, crate::error::ValidationError::MainnetEnablementInvalid { binding } if binding == expected),
+                    matches!(error, crate::error::ValidationError::ProtectionsEnablementInvalid { binding } if binding == expected),
                     "{defect:?}: {error}"
                 );
             }
@@ -752,7 +752,7 @@ fn checked_policy_scope_is_required_independently_of_signed_body() {
         .unwrap_err();
         assert!(matches!(
             error,
-            crate::error::ValidationError::MainnetEnablementInvalid {
+            crate::error::ValidationError::ProtectionsEnablementInvalid {
                 binding: "chain_id"
             }
         ));
@@ -5615,7 +5615,7 @@ fn serve_remote_admits_only_signed_origin_receipts() {
             Surface::ServeRemote,
             false
         )),
-        "approval.mainnet_remote_unsupported"
+        "approval.presence_remote_unsupported"
     );
     assert!(consent_rows(&fixture.audit_path()).is_empty());
 

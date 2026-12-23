@@ -898,8 +898,8 @@ entries are kept in a file on the same host. Anyone who can write that file can
 restore older entries or delete one, which needs no key material. A deleted
 binding is recorded again from the profile file at the next keyed use. A
 deleted anchor is refused while anything shows it was written (see the table
-below). Mainnet readiness refuses a headless backend with
-`network.mainnet_keyring_backend_unsupported`, because a restored copy of its
+below). Protected write readiness refuses a headless backend with
+`network.protected_keyring_backend_unsupported`, because a restored copy of its
 file can make a truncated log and its anchor agree.
 
 MCP value-signing and commit/submit tools require the keyed audit writer for persisted and synthesized profiles, checking its anchor before signing on every acquisition.
