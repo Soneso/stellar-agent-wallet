@@ -130,8 +130,8 @@ pub enum Sep45Error {
 
     /// No entry with credentials matching the server signing key was found.
     ///
-    /// The server MUST include a signed entry where
-    /// `credentials.address.address` equals the `SIGNING_KEY` from the
+    /// The server MUST include a signed entry where the address in the
+    /// `Address` or `AddressV2` credentials equals the `SIGNING_KEY` from the
     /// server's `stellar.toml` (per the SEP-45 challenge-validation steps).
     ///
     /// # Errors
@@ -143,8 +143,8 @@ pub enum Sep45Error {
 
     /// No entry with credentials matching the client account was found.
     ///
-    /// The server MUST include an unsigned entry where
-    /// `credentials.address.address` equals the client's `C...` account
+    /// The server MUST include an unsigned entry where the address in the
+    /// `Address` or `AddressV2` credentials equals the client's `C...` account
     /// (per the SEP-45 challenge-validation steps).
     ///
     /// # Errors
@@ -155,12 +155,12 @@ pub enum Sep45Error {
     MissingClientEntry,
 
     /// A `SorobanAuthorizationEntry` carries a credential type not permitted
-    /// in a SEP-45 challenge (`SourceAccount`, `AddressV2`, or
-    /// `AddressWithDelegates`).
+    /// in a SEP-45 challenge (`SourceAccount` or `AddressWithDelegates`).
     ///
     /// # Errors
     ///
-    /// Returned when an entry's credentials are not `SorobanCredentials::Address`.
+    /// Returned when an entry's credentials are neither
+    /// `SorobanCredentials::Address` nor `SorobanCredentials::AddressV2`.
     #[error("unsupported credential type at entry index {entry_index}")]
     UnsupportedCredentialType {
         /// Zero-based index of the offending entry.
@@ -253,19 +253,28 @@ pub enum Sep45Error {
         expected_min: usize,
     },
 
-    /// The args map is structurally invalid (e.g. a Symbol key appears more
-    /// than once).
+    /// The args are structurally invalid, or they are not the same in every
+    /// entry.
     ///
     /// The XDR `ScMap` type permits duplicate keys at the byte level.
-    /// Accepting duplicate keys would allow a server to inject ambiguous
-    /// key→value bindings; `parse_and_validate` rejects them fail-closed.
+    /// Accepting duplicate Symbol keys would allow a server to inject ambiguous
+    /// key→value bindings; `parse_and_validate` rejects them fail-closed. A pair
+    /// whose key is not a Symbol is skipped before the checks for duplicates and
+    /// for UTF-8. The comparison across the entries still covers it.
+    ///
+    /// SEP-45 requires the same `args` across all authorization entries.
+    /// Accepting a difference would allow a server to obtain the client's
+    /// signature over arguments that no check covers.
     ///
     /// # Errors
     ///
-    /// Returned when `extract_args_map` encounters a duplicate Symbol key.
+    /// Returned when an args map holds a duplicate Symbol key, a Symbol key that
+    /// is not valid UTF-8, or a Symbol key whose String value is not, when the first entry holds more
+    /// than one positional argument, and when the `args` of an entry differ
+    /// from those of the first entry.
     #[error("invalid args format: {detail}")]
     InvalidArgsFormat {
-        /// Non-secret description of the structural violation.
+        /// Non-secret description of the violation.
         detail: String,
     },
 
@@ -450,8 +459,9 @@ pub enum Sep45Error {
     // ── Signature validation ─────────────────────────────────────────────────
     /// No signature was found in the server-signed entry's credentials.
     ///
-    /// The server's entry MUST contain a valid signature in
-    /// `credentials.address.signature` (per the SEP-45 signing convention).
+    /// The server's entry MUST contain a valid signature in the `signature`
+    /// field of its `Address` or `AddressV2` credentials (per the SEP-45
+    /// signing convention).
     ///
     /// # Errors
     ///
@@ -463,8 +473,8 @@ pub enum Sep45Error {
     /// The server signature present in the challenge does not verify
     /// cryptographically.
     ///
-    /// The server MUST have signed the `HashIdPreimageSorobanAuthorization`
-    /// with its `SIGNING_KEY` (per the SEP-45 signing convention).
+    /// The server MUST have signed the authorization preimage of its entry with
+    /// its `SIGNING_KEY` (per the SEP-45 signing convention).
     ///
     /// # Errors
     ///

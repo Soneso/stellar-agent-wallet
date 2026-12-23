@@ -1,0 +1,1 @@
+- A SEP-45 server could add arguments to the client entry of a challenge that the caller had not asked for, and `stellar-agent-sep45` signed them. It now refuses a challenge whose entries do not all carry the same arguments, or whose first entry carries more than one positional argument.

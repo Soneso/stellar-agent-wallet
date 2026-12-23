@@ -26,16 +26,22 @@
 //! 8. Verify nonce is non-empty (per the SEP-45 nonce definition, the spec
 //!    places no length constraint; non-emptiness is the only invariant
 //!    asserted here).
-//! 9. Verify nonce is consistent across all entries. Step 9b additionally
-//!    verifies the full args map is identical across entries (account,
-//!    home_domain, web_auth_domain, web_auth_domain_account, client_domain).
-//! 10. Identify server-signed entry (`credentials.address.address` =
-//!     server signing key) and client entry (= client account).
+//! 9. Verify nonce is consistent across all entries. Step 9b compares the
+//!    named args of each entry with those of the first entry (account,
+//!    home_domain, web_auth_domain, web_auth_domain_account, client_domain,
+//!    client_domain_account). Step 9c verifies that the first entry holds one
+//!    positional argument, the args map, and that the `args` of every entry
+//!    equal those of the first entry, including keys that step 7 ignores.
+//! 10. Identify server-signed entry (the address in its `Address` or
+//!     `AddressV2` credentials = server signing key) and client entry
+//!     (= client account).
 //! 11. If `client_domain` arg present, verify a client-domain-account
 //!     credential entry exists.
 //! 12. Verify server signature is present and cryptographically valid.
 //!     Uses `ed25519_dalek::VerifyingKey::verify_strict` over the
-//!     SHA-256 of the `HashIdPreimageSorobanAuthorization` XDR preimage.
+//!     SHA-256 of the XDR preimage of the entry's credential form:
+//!     `HashIdPreimageSorobanAuthorization` for `Address`,
+//!     `HashIdPreimageSorobanAuthorizationWithAddress` for `AddressV2`.
 //! 13. Footprint `read_write` validation (per SEP-45 step 13) requires
 //!     simulation results and is deferred to the caller.
 
@@ -44,11 +50,12 @@ use ed25519_dalek::{Signature as DalekSignature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use stellar_agent_soroban_auth::{
     AuthCredentialsVersion, AuthPreimageError, auth_signature_payload, build_auth_preimage,
+    credentials_version,
 };
 use stellar_xdr::{
     InvokeContractArgs, ReadXdr, ScAddress, ScVal, SorobanAddressCredentials,
     SorobanAuthorizationEntries, SorobanAuthorizationEntry, SorobanAuthorizedFunction,
-    SorobanAuthorizedInvocation, SorobanCredentials,
+    SorobanAuthorizedInvocation,
 };
 
 use crate::error::Sep45Error;
@@ -76,14 +83,15 @@ const MIN_ENTRIES_WITH_CLIENT_DOMAIN: usize = 3;
 pub struct AuthorizationEntries {
     /// The raw decoded `SorobanAuthorizationEntry` list from the challenge.
     ///
-    /// The signing flow in `ephemeral.rs` signs only the entry whose
-    /// `credentials.address.address` matches the `client_account`.
+    /// The signing flow in `ephemeral.rs` signs only the entry at
+    /// `client_entry_index`, whose `Address` or `AddressV2` credentials hold
+    /// the address of `client_account`.
     pub(super) entries: Vec<SorobanAuthorizationEntry>,
 
     /// The server signing key (G-strkey) that issued the challenge.
     ///
     /// Validated to match `expected_server_signing_key` and confirmed to have
-    /// signed the `HashIdPreimageSorobanAuthorization` in step 12.
+    /// signed the authorization preimage of its entry in step 12.
     pub server_account: stellar_strkey::ed25519::PublicKey,
 
     /// The client contract account (C-strkey) being authenticated.
@@ -187,7 +195,8 @@ impl AuthorizationEntries {
     ///   enforcement is conservatively applied via
     ///   [`Sep45Error::MissingClientEntry`] (step 10).
     /// - [`Sep45Error::UnsupportedCredentialType`]: any entry carries a
-    ///   credential type other than `SorobanCredentials::Address`.
+    ///   credential type other than `SorobanCredentials::Address` and
+    ///   `SorobanCredentials::AddressV2`.
     /// - [`Sep45Error::UnexpectedSubInvocations`]: any entry has
     ///   `sub_invocations` (forbidden per the SEP-45 challenge-validation steps).
     /// - [`Sep45Error::InvalidContractAddress`]: entry's contract address does
@@ -197,8 +206,10 @@ impl AuthorizationEntries {
     /// - [`Sep45Error::InvalidArgsCount`]: fewer than 5 args in the first
     ///   entry's args map.
     /// - [`Sep45Error::InvalidArgsFormat`]: args map is structurally invalid
-    ///   (e.g. duplicate Symbol key, or a Symbol key or String value with
-    ///   invalid UTF-8 bytes).
+    ///   (e.g. duplicate Symbol key, or invalid UTF-8 bytes in a Symbol key or
+    ///   its String value), the first entry holds more than one positional
+    ///   argument, or the `args` of an entry differ from those of the first
+    ///   entry (step 9c).
     /// - [`Sep45Error::InvalidAccountArg`]: `account` arg absent, malformed,
     ///   not a C-strkey, or does not match `expected_account` (SEP-45 step 7.1).
     /// - [`Sep45Error::HomeDomainMismatch`]: `home_domain` arg mismatch.
@@ -231,8 +242,9 @@ impl AuthorizationEntries {
     /// This method does not access the network. All validation is performed
     /// on the XDR bytes provided. The server signature is verified using
     /// `ed25519_dalek::VerifyingKey::verify_strict` (hardened against
-    /// malleability attacks) over the SHA-256 of the
-    /// `HashIdPreimageSorobanAuthorization` XDR preimage.
+    /// malleability attacks) over the SHA-256 of the XDR preimage of the form
+    /// the server entry carries: envelope type 9 for `Address`, type 10 for
+    /// `AddressV2`.
     ///
     /// Step 13 (footprint `read_write` validation per SEP-45 step 13) is not
     /// enforced here because it requires simulation results from a prior
@@ -335,7 +347,7 @@ impl AuthorizationEntries {
         })?;
 
         // ── Step 3-6: per-entry structural checks ────────────────────────────
-        // Collects each entry's validated `InvokeContractArgs` for steps 7-9b.
+        // Collects each entry's validated `InvokeContractArgs` for steps 7-9c.
         let mut invocations: Vec<&InvokeContractArgs> = Vec::with_capacity(entries.len());
         for (idx, entry) in entries.iter().enumerate() {
             // Step 3: No sub-invocations (sep-0045.md line 86).
@@ -386,7 +398,7 @@ impl AuthorizationEntries {
         // The args is a VecM<ScVal>; first element must be a ScMap.
         // Per the SEP-45 challenge args schema, the args field is a single
         // Map<Symbol,String>. InvokeContractArgs.args is VecM<ScVal>; the map
-        // is the first (and only) arg.
+        // is the first arg; step 9c refuses any further one.
         if first_fn.args.is_empty() {
             return Err(Sep45Error::InvalidArgsCount {
                 found: 0,
@@ -567,7 +579,7 @@ impl AuthorizationEntries {
         }
 
         // ── Step 9b: Cross-entry args consistency ────────────────────────────
-        // Every entry's full args map must carry the same account, home_domain,
+        // Every entry's args map must carry the same account, home_domain,
         // web_auth_domain, web_auth_domain_account, and optional client_domain
         // values as the reference extracted in step 7. A server that injects
         // different args into the client entry would cause the client to sign a
@@ -654,6 +666,25 @@ impl AuthorizationEntries {
             }
         }
 
+        // ── Step 9c: Same args in every entry ────────────────────────────────
+        // SEP-45 requires the same `args` across all authorization entries.
+        // The comparisons above cover the named args that the first entry
+        // carries. This one also covers args that only another entry carries,
+        // keys and values that `extract_args_map` skips, and further positional
+        // arguments: the client signature authorizes all of them.
+        if first_fn.args.len() > 1 {
+            return Err(Sep45Error::InvalidArgsFormat {
+                detail: "entry 0 holds more than one positional argument".to_owned(),
+            });
+        }
+        for (idx, fn_args) in invocations.iter().enumerate().skip(1) {
+            if fn_args.args != first_fn.args {
+                return Err(Sep45Error::InvalidArgsFormat {
+                    detail: format!("the args of entry {idx} differ from the args of entry 0"),
+                });
+            }
+        }
+
         // ── Steps 10-11: Identify entry roles by credential address ──────────
         let server_key_str = expected_server_signing_key;
         let client_account_str = account_str.as_str();
@@ -664,19 +695,12 @@ impl AuthorizationEntries {
         let mut client_domain_entry_index: Option<usize> = None;
 
         for (idx, entry) in entries.iter().enumerate() {
-            let cred_addr_str = match &entry.credentials {
-                SorobanCredentials::Address(addr_creds) => {
-                    sc_address_to_string(&addr_creds.address)?
-                }
-                // SourceAccount, AddressV2, and AddressWithDelegates are not
-                // valid in a SEP-45 challenge. Fail-closed: reject any entry
-                // that is not SorobanCredentials::Address.
-                SorobanCredentials::SourceAccount
-                | SorobanCredentials::AddressV2(_)
-                | SorobanCredentials::AddressWithDelegates(_) => {
-                    return Err(Sep45Error::UnsupportedCredentialType { entry_index: idx });
-                }
-            };
+            // SourceAccount and AddressWithDelegates are not valid in a SEP-45
+            // challenge. Fail-closed: reject any entry that is neither Address
+            // nor AddressV2.
+            let (_, addr_creds) = credentials_version(&entry.credentials)
+                .ok_or(Sep45Error::UnsupportedCredentialType { entry_index: idx })?;
+            let cred_addr_str = sc_address_to_string(&addr_creds.address)?;
 
             if cred_addr_str == server_key_str {
                 server_entry_index = Some(idx);
@@ -699,13 +723,14 @@ impl AuthorizationEntries {
         }
 
         // ── Step 12: Verify server signature ────────────────────────────────
-        // Compute `HashIdPreimageSorobanAuthorization` XDR, SHA-256 hash it,
-        // then verify with `ed25519_dalek::VerifyingKey::verify_strict`.
+        // Compute the preimage XDR of the entry's credential form, SHA-256
+        // hash it, then verify with `ed25519_dalek::VerifyingKey::verify_strict`.
         //
-        // HashIdPreimageSorobanAuthorization fields:
+        // Preimage fields:
         //   network_id: Hash,       // SHA-256 of network_passphrase bytes
         //   nonce: i64,
         //   signature_expiration_ledger: u32,
+        //   address: ScAddress,     // AddressV2 only
         //   invocation: SorobanAuthorizedInvocation,
         verify_server_signature(
             &entries[server_idx],
@@ -839,8 +864,10 @@ fn extract_args_map(
 
 /// Verifies the server's ed25519 signature on a `SorobanAuthorizationEntry`.
 ///
-/// Computes the `HashIdPreimageSorobanAuthorization` XDR, hashes it with
-/// SHA-256, and verifies via `ed25519_dalek::VerifyingKey::verify_strict`.
+/// Computes the preimage XDR of the form the entry carries
+/// (`HashIdPreimageSorobanAuthorization` for `Address`,
+/// `HashIdPreimageSorobanAuthorizationWithAddress` for `AddressV2`), hashes it
+/// with SHA-256, and verifies via `ed25519_dalek::VerifyingKey::verify_strict`.
 ///
 /// The signature `ScVal` shape is `Vec<Map{public_key: Bytes, signature: Bytes}>`
 /// per the SEP-45 signing convention.
@@ -849,19 +876,12 @@ fn verify_server_signature(
     network_passphrase: &str,
     expected_key: &stellar_strkey::ed25519::PublicKey,
 ) -> Result<(), Sep45Error> {
-    // Extract address credentials.
-    let addr_creds = match &entry.credentials {
-        SorobanCredentials::Address(c) => c,
-        SorobanCredentials::SourceAccount
-        | SorobanCredentials::AddressV2(_)
-        | SorobanCredentials::AddressWithDelegates(_) => {
-            // The server entry passed step-10 role classification, which means
-            // it had Address credentials; reaching this arm is an internal
-            // logic error, but we fail-closed with a typed error rather than
-            // panicking.
-            return Err(Sep45Error::UnsupportedCredentialType { entry_index: 0 });
-        }
-    };
+    // Extract address credentials. The server entry passed step-10 role
+    // classification, which means it has Address or AddressV2 credentials;
+    // `None` is an internal logic error, refused with a typed error rather
+    // than a panic.
+    let (version, addr_creds) = credentials_version(&entry.credentials)
+        .ok_or(Sep45Error::UnsupportedCredentialType { entry_index: 0 })?;
 
     // Extract signature: must be ScVal::Vec(Some(...)) with at least one map entry.
     // Shape: Vec<Map{public_key: Bytes(32), signature: Bytes(64)}>.
@@ -920,6 +940,7 @@ fn verify_server_signature(
     }
 
     let payload = auth_payload_hash(
+        version,
         network_passphrase,
         addr_creds,
         &entry.root_invocation,
@@ -957,20 +978,26 @@ fn verify_server_signature(
 }
 
 /// Returns the signature payload of an address credential: the SHA-256 hash
-/// of the XDR-encoded `HashIdPreimageSorobanAuthorization` over the network id
-/// of `network_passphrase`, the credential's nonce and expiration ledger, and
+/// of the XDR-encoded preimage of `version` over the network id of
+/// `network_passphrase`, the credential's nonce and expiration ledger, and
 /// `invocation`.
+///
+/// `version` is the one the entry carries. V1 hashes
+/// `HashIdPreimageSorobanAuthorization`; V2 hashes
+/// `HashIdPreimageSorobanAuthorizationWithAddress`, which also holds the
+/// credential's address.
 ///
 /// When the preimage cannot be encoded, returns the error `to_error` builds
 /// from the encoder's text.
 pub(super) fn auth_payload_hash(
+    version: AuthCredentialsVersion,
     network_passphrase: &str,
     addr_creds: &SorobanAddressCredentials,
     invocation: &SorobanAuthorizedInvocation,
     to_error: impl FnOnce(String) -> Sep45Error,
 ) -> Result<[u8; 32], Sep45Error> {
     let preimage = build_auth_preimage(
-        AuthCredentialsVersion::V1,
+        version,
         Sha256::digest(network_passphrase.as_bytes()).into(),
         addr_creds.nonce,
         addr_creds.signature_expiration_ledger,
@@ -997,227 +1024,17 @@ mod tests {
     )]
 
     use super::*;
-    use stellar_xdr::{Hash, Limits, ScMapEntry};
+    use crate::test_helpers::{
+        CANONICAL_NONCE, CLIENT_ACCOUNT, CLIENT_ENTRY_INDEX, HOME_DOMAIN, SERVER_SEED,
+        WEB_AUTH_CONTRACT, WEB_AUTH_DOMAIN, assert_both_functions_sign_only_the_client_entry,
+        build_test_entries_xdr, decode_entries, encode_entries, parse_challenge,
+        server_signing_key_str, wrap,
+    };
+    use AuthCredentialsVersion::{V1, V2};
+    use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
+    use stellar_xdr::{Hash, ScMapEntry, SorobanCredentials};
 
     // ── Test helpers ──────────────────────────────────────────────────────────
-
-    /// Builds a minimal `SorobanAuthorizationEntry` for use in unit tests.
-    ///
-    /// This builds entries programmatically using stellar-xdr types directly.
-    /// The server entry receives a real ed25519 signature; the client entry
-    /// has a Void signature (not yet signed).
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "test helper; all args required to construct a full challenge fixture"
-    )]
-    fn build_test_entries_xdr(
-        web_auth_contract: &str,
-        home_domain: &str,
-        web_auth_domain: &str,
-        server_signing_key_seed: &[u8; 32],
-        client_account: &str,
-        nonce_str: &str,
-        network_passphrase: &str,
-        with_client_domain: bool,
-        client_domain_str: Option<&str>,
-        client_domain_signing_key_seed: Option<&[u8; 32]>,
-        client_domain_account_str: Option<&str>,
-    ) -> String {
-        use ed25519_dalek::SigningKey;
-        use stellar_xdr::{
-            AccountId, ContractId, Hash, HashIdPreimage, HashIdPreimageSorobanAuthorization,
-            InvokeContractArgs, PublicKey as XdrPublicKey, ScAddress, ScBytes, ScMap, ScMapEntry,
-            ScString, ScSymbol, ScVal, ScVec, SorobanAddressCredentials,
-            SorobanAuthorizationEntries, SorobanAuthorizationEntry, SorobanAuthorizedFunction,
-            SorobanAuthorizedInvocation, SorobanCredentials, Uint256, VecM, WriteXdr,
-        };
-
-        let contract_bytes = stellar_strkey::Contract::from_string(web_auth_contract)
-            .unwrap()
-            .0;
-        // ScAddress::Contract wraps a ContractId(Hash([u8; 32])).
-        let contract_address = ScAddress::Contract(ContractId(Hash(contract_bytes)));
-
-        let server_signing_key = SigningKey::from_bytes(server_signing_key_seed);
-        let server_pubkey_bytes = server_signing_key.verifying_key().to_bytes();
-        // to_string() on stellar_strkey types returns heapless::String<N>; use format! for std::String.
-        let server_g_str = format!(
-            "{}",
-            stellar_strkey::ed25519::PublicKey(server_pubkey_bytes)
-        );
-
-        // Always use server key for web_auth_domain_account in this fixture.
-        // The client_domain_account_str is only used when building the args map
-        // if client_domain is present; see the map_entries push below.
-        let web_auth_domain_account_str = server_g_str.clone();
-
-        // Build args map ScVal.
-        let mut map_entries = vec![
-            ScMapEntry {
-                key: ScVal::Symbol(ScSymbol("account".try_into().unwrap())),
-                val: ScVal::String(ScString(client_account.try_into().unwrap())),
-            },
-            ScMapEntry {
-                key: ScVal::Symbol(ScSymbol("home_domain".try_into().unwrap())),
-                val: ScVal::String(ScString(home_domain.try_into().unwrap())),
-            },
-            ScMapEntry {
-                key: ScVal::Symbol(ScSymbol("nonce".try_into().unwrap())),
-                val: ScVal::String(ScString(nonce_str.try_into().unwrap())),
-            },
-            ScMapEntry {
-                key: ScVal::Symbol(ScSymbol("web_auth_domain".try_into().unwrap())),
-                val: ScVal::String(ScString(web_auth_domain.try_into().unwrap())),
-            },
-            ScMapEntry {
-                key: ScVal::Symbol(ScSymbol("web_auth_domain_account".try_into().unwrap())),
-                val: ScVal::String(ScString(
-                    web_auth_domain_account_str.as_str().try_into().unwrap(),
-                )),
-            },
-        ];
-
-        if let (Some(cd), Some(cda)) = (client_domain_str, client_domain_account_str) {
-            map_entries.push(ScMapEntry {
-                key: ScVal::Symbol(ScSymbol("client_domain".try_into().unwrap())),
-                val: ScVal::String(ScString(cd.try_into().unwrap())),
-            });
-            map_entries.push(ScMapEntry {
-                key: ScVal::Symbol(ScSymbol("client_domain_account".try_into().unwrap())),
-                val: ScVal::String(ScString(cda.try_into().unwrap())),
-            });
-        }
-
-        let args_scmap: VecM<ScMapEntry> = map_entries.try_into().unwrap();
-        let args_val = ScVal::Map(Some(ScMap(args_scmap)));
-
-        let fn_args = InvokeContractArgs {
-            contract_address: contract_address.clone(),
-            function_name: ScSymbol("web_auth_verify".try_into().unwrap()),
-            args: vec![args_val].try_into().unwrap(),
-        };
-
-        let invocation = SorobanAuthorizedInvocation {
-            function: SorobanAuthorizedFunction::ContractFn(fn_args),
-            sub_invocations: VecM::default(),
-        };
-
-        // Build server entry credentials with a real signature.
-        let server_nonce: i64 = 12345678;
-        let server_expiry: u32 = 9_999_999;
-
-        // Compute preimage.
-        let network_id_hash = {
-            let mut hasher = Sha256::new();
-            hasher.update(network_passphrase.as_bytes());
-            Hash(hasher.finalize().into())
-        };
-        let preimage = HashIdPreimage::SorobanAuthorization(HashIdPreimageSorobanAuthorization {
-            network_id: network_id_hash,
-            nonce: server_nonce,
-            signature_expiration_ledger: server_expiry,
-            invocation: invocation.clone(),
-        });
-        let mut preimage_bytes = Vec::new();
-        preimage
-            .write_xdr(&mut stellar_xdr::Limited::new(
-                &mut preimage_bytes,
-                Limits::none(),
-            ))
-            .unwrap();
-        let payload = {
-            let mut h = Sha256::new();
-            h.update(&preimage_bytes);
-            h.finalize()
-        };
-
-        use ed25519_dalek::Signer;
-        let signature_bytes = server_signing_key.sign(&payload).to_bytes();
-
-        // Build Vec<Map{public_key, signature}> ScVal.
-        let sig_map = ScVal::Map(Some(ScMap(
-            vec![
-                ScMapEntry {
-                    key: ScVal::Symbol(ScSymbol("public_key".try_into().unwrap())),
-                    val: ScVal::Bytes(ScBytes(server_pubkey_bytes.to_vec().try_into().unwrap())),
-                },
-                ScMapEntry {
-                    key: ScVal::Symbol(ScSymbol("signature".try_into().unwrap())),
-                    val: ScVal::Bytes(ScBytes(signature_bytes.to_vec().try_into().unwrap())),
-                },
-            ]
-            .try_into()
-            .unwrap(),
-        )));
-
-        let server_sig_scval = ScVal::Vec(Some(ScVec(vec![sig_map].try_into().unwrap())));
-
-        let server_addr_bytes = server_pubkey_bytes;
-        let server_address = ScAddress::Account(AccountId(XdrPublicKey::PublicKeyTypeEd25519(
-            Uint256(server_addr_bytes),
-        )));
-
-        let server_creds = SorobanAddressCredentials {
-            address: server_address,
-            nonce: server_nonce,
-            signature_expiration_ledger: server_expiry,
-            signature: server_sig_scval,
-        };
-
-        let server_entry = SorobanAuthorizationEntry {
-            credentials: SorobanCredentials::Address(server_creds),
-            root_invocation: invocation.clone(),
-        };
-
-        // Build client entry, unsigned (Void signature).
-        let client_contract_bytes = stellar_strkey::Contract::from_string(client_account)
-            .unwrap()
-            .0;
-        let client_address = ScAddress::Contract(ContractId(Hash(client_contract_bytes)));
-        let client_creds = SorobanAddressCredentials {
-            address: client_address,
-            nonce: 87654321i64,
-            signature_expiration_ledger: 0,
-            signature: ScVal::Void,
-        };
-        let client_entry = SorobanAuthorizationEntry {
-            credentials: SorobanCredentials::Address(client_creds),
-            root_invocation: invocation.clone(),
-        };
-
-        let mut all_entries = vec![server_entry, client_entry];
-
-        // Optionally add client domain entry.
-        if with_client_domain
-            && let (Some(_cda_str), Some(cda_seed)) =
-                (client_domain_account_str, client_domain_signing_key_seed)
-        {
-            let cda_key = SigningKey::from_bytes(cda_seed);
-            let cda_pubkey_bytes = cda_key.verifying_key().to_bytes();
-            let cda_address = ScAddress::Account(AccountId(XdrPublicKey::PublicKeyTypeEd25519(
-                Uint256(cda_pubkey_bytes),
-            )));
-            let cd_creds = SorobanAddressCredentials {
-                address: cda_address,
-                nonce: 11111111i64,
-                signature_expiration_ledger: 0,
-                signature: ScVal::Void,
-            };
-            let cd_entry = SorobanAuthorizationEntry {
-                credentials: SorobanCredentials::Address(cd_creds),
-                root_invocation: invocation.clone(),
-            };
-            all_entries.push(cd_entry);
-        }
-
-        // Encode as `SorobanAuthorizationEntries` XDR (length-prefixed array).
-        let entries_xdr = SorobanAuthorizationEntries(all_entries.try_into().unwrap());
-        let mut out = Vec::new();
-        entries_xdr
-            .write_xdr(&mut stellar_xdr::Limited::new(&mut out, Limits::none()))
-            .unwrap();
-        BASE64_STANDARD.encode(&out)
-    }
 
     /// Returns a valid set of test parameters for use in happy-path tests.
     fn test_params() -> (
@@ -1227,35 +1044,32 @@ mod tests {
         &'static str,
         [u8; 32],
     ) {
-        let web_auth_contract = "CALI6JC3MSNDGFRP7Z2OKUEPREHOJRRXKMJEWQDEFZPFGXALA45RAUTH";
-        let client_account = "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ";
-        let home_domain = "example.com";
-        let web_auth_domain = "auth.example.com";
-        let server_seed = [1u8; 32];
         (
-            web_auth_contract,
-            client_account,
-            home_domain,
-            web_auth_domain,
-            server_seed,
+            WEB_AUTH_CONTRACT,
+            CLIENT_ACCOUNT,
+            HOME_DOMAIN,
+            WEB_AUTH_DOMAIN,
+            SERVER_SEED,
         )
     }
 
-    fn test_nonce() -> String {
-        // 32-byte ASCII nonce string.
-        "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6".to_owned()
-    }
+    const CLIENT_DOMAIN: &str = "wallet.example.com";
 
-    fn test_network() -> &'static str {
-        "Test SDF Network ; September 2015"
-    }
-
-    fn server_signing_key_str(seed: &[u8; 32]) -> String {
-        use ed25519_dalek::SigningKey;
-        let sk = SigningKey::from_bytes(seed);
-        format!(
-            "{}",
-            stellar_strkey::ed25519::PublicKey(sk.verifying_key().to_bytes())
+    fn three_entry_challenge(forms: [AuthCredentialsVersion; 3]) -> String {
+        let client_domain_seed = [0x03u8; 32];
+        build_test_entries_xdr(
+            WEB_AUTH_CONTRACT,
+            HOME_DOMAIN,
+            WEB_AUTH_DOMAIN,
+            &SERVER_SEED,
+            CLIENT_ACCOUNT,
+            CANONICAL_NONCE,
+            TESTNET_PASSPHRASE,
+            true,
+            Some(CLIENT_DOMAIN),
+            Some(&client_domain_seed),
+            Some(&server_signing_key_str(&client_domain_seed)),
+            forms,
         )
     }
 
@@ -1264,8 +1078,8 @@ mod tests {
     #[test]
     fn happy_path_two_entries_no_client_domain() {
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let nonce = test_nonce();
-        let network = test_network();
+        let nonce = CANONICAL_NONCE;
+        let network = TESTNET_PASSPHRASE;
         let server_key = server_signing_key_str(&server_seed);
 
         let xdr_b64 = build_test_entries_xdr(
@@ -1274,12 +1088,13 @@ mod tests {
             web_auth,
             &server_seed,
             client,
-            &nonce,
+            nonce,
             network,
             false,
             None,
             None,
             None,
+            [V1; 3],
         );
 
         let result = AuthorizationEntries::parse_and_validate(
@@ -1332,41 +1147,7 @@ mod tests {
 
     #[test]
     fn happy_path_three_entries_with_client_domain() {
-        let (contract, client, home, web_auth, server_seed) = test_params();
-        let nonce = test_nonce();
-        let network = test_network();
-        let server_key = server_signing_key_str(&server_seed);
-
-        let cd_seed = [2u8; 32];
-        use ed25519_dalek::SigningKey;
-        let cd_key = SigningKey::from_bytes(&cd_seed);
-        let cd_account =
-            stellar_strkey::ed25519::PublicKey(cd_key.verifying_key().to_bytes()).to_string();
-
-        let xdr_b64 = build_test_entries_xdr(
-            contract,
-            home,
-            web_auth,
-            &server_seed,
-            client,
-            &nonce,
-            network,
-            true,
-            Some("wallet.example.com"),
-            Some(&cd_seed),
-            Some(&cd_account),
-        );
-
-        let result = AuthorizationEntries::parse_and_validate(
-            &xdr_b64,
-            network,
-            contract,
-            home,
-            web_auth,
-            &server_key,
-            Some("wallet.example.com"),
-            client,
-        );
+        let result = parse_challenge(&three_entry_challenge([V1; 3]), Some(CLIENT_DOMAIN));
         assert!(
             result.is_ok(),
             "happy path with client_domain failed: {:?}",
@@ -1375,7 +1156,7 @@ mod tests {
 
         let parsed = result.unwrap();
         assert_eq!(parsed.entries.len(), 3);
-        assert_eq!(parsed.client_domain, Some("wallet.example.com".to_owned()));
+        assert_eq!(parsed.client_domain, Some(CLIENT_DOMAIN.to_owned()));
         assert!(parsed.client_domain_account.is_some());
         assert!(parsed.client_domain_entry_index.is_some());
     }
@@ -1386,7 +1167,7 @@ mod tests {
     fn fail_invalid_base64() {
         let err = AuthorizationEntries::parse_and_validate(
             "not!valid!base64",
-            test_network(),
+            TESTNET_PASSPHRASE,
             "CALI6JC3MSNDGFRP7Z2OKUEPREHOJRRXKMJEWQDEFZPFGXALA45RAUTH",
             "example.com",
             "auth.example.com",
@@ -1407,7 +1188,7 @@ mod tests {
         let bad_b64 = BASE64_STANDARD.encode(b"this is not valid XDR");
         let err = AuthorizationEntries::parse_and_validate(
             &bad_b64,
-            test_network(),
+            TESTNET_PASSPHRASE,
             "CALI6JC3MSNDGFRP7Z2OKUEPREHOJRRXKMJEWQDEFZPFGXALA45RAUTH",
             "example.com",
             "auth.example.com",
@@ -1436,7 +1217,7 @@ mod tests {
 
         let err = AuthorizationEntries::parse_and_validate(
             &b64,
-            test_network(),
+            TESTNET_PASSPHRASE,
             "CALI6JC3MSNDGFRP7Z2OKUEPREHOJRRXKMJEWQDEFZPFGXALA45RAUTH",
             "example.com",
             "auth.example.com",
@@ -1471,8 +1252,8 @@ mod tests {
         };
 
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let nonce = test_nonce();
-        let network = test_network();
+        let nonce = CANONICAL_NONCE;
+        let network = TESTNET_PASSPHRASE;
         let server_key = SigningKey::from_bytes(&server_seed);
         let server_pubkey_bytes = server_key.verifying_key().to_bytes();
         let server_g_str = stellar_strkey::ed25519::PublicKey(server_pubkey_bytes).to_string();
@@ -1492,7 +1273,7 @@ mod tests {
                 },
                 ScMapEntry {
                     key: ScVal::Symbol(ScSymbol("nonce".try_into().unwrap())),
-                    val: ScVal::String(ScString(nonce.as_str().try_into().unwrap())),
+                    val: ScVal::String(ScString(nonce.try_into().unwrap())),
                 },
                 ScMapEntry {
                     key: ScVal::Symbol(ScSymbol("web_auth_domain".try_into().unwrap())),
@@ -1586,8 +1367,8 @@ mod tests {
     #[test]
     fn fail_wrong_contract_address() {
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let nonce = test_nonce();
-        let network = test_network();
+        let nonce = CANONICAL_NONCE;
+        let network = TESTNET_PASSPHRASE;
         let server_key = server_signing_key_str(&server_seed);
 
         let xdr_b64 = build_test_entries_xdr(
@@ -1596,12 +1377,13 @@ mod tests {
             web_auth,
             &server_seed,
             client,
-            &nonce,
+            nonce,
             network,
             false,
             None,
             None,
             None,
+            [V1; 3],
         );
 
         // Pass a wrong expected contract.
@@ -1638,8 +1420,8 @@ mod tests {
         };
 
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let nonce = test_nonce();
-        let network = test_network();
+        let nonce = CANONICAL_NONCE;
+        let network = TESTNET_PASSPHRASE;
         let server_key = SigningKey::from_bytes(&server_seed);
         let server_pubkey_bytes = server_key.verifying_key().to_bytes();
         let server_g_str = stellar_strkey::ed25519::PublicKey(server_pubkey_bytes).to_string();
@@ -1659,7 +1441,7 @@ mod tests {
                 },
                 ScMapEntry {
                     key: ScVal::Symbol(ScSymbol("nonce".try_into().unwrap())),
-                    val: ScVal::String(ScString(nonce.as_str().try_into().unwrap())),
+                    val: ScVal::String(ScString(nonce.try_into().unwrap())),
                 },
                 ScMapEntry {
                     key: ScVal::Symbol(ScSymbol("web_auth_domain".try_into().unwrap())),
@@ -1738,8 +1520,8 @@ mod tests {
     #[test]
     fn fail_home_domain_mismatch() {
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let nonce = test_nonce();
-        let network = test_network();
+        let nonce = CANONICAL_NONCE;
+        let network = TESTNET_PASSPHRASE;
         let server_key = server_signing_key_str(&server_seed);
 
         let xdr_b64 = build_test_entries_xdr(
@@ -1748,12 +1530,13 @@ mod tests {
             web_auth,
             &server_seed,
             client,
-            &nonce,
+            nonce,
             network,
             false,
             None,
             None,
             None,
+            [V1; 3],
         );
 
         let err = AuthorizationEntries::parse_and_validate(
@@ -1779,8 +1562,8 @@ mod tests {
     #[test]
     fn fail_web_auth_domain_mismatch() {
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let nonce = test_nonce();
-        let network = test_network();
+        let nonce = CANONICAL_NONCE;
+        let network = TESTNET_PASSPHRASE;
         let server_key = server_signing_key_str(&server_seed);
 
         let xdr_b64 = build_test_entries_xdr(
@@ -1789,12 +1572,13 @@ mod tests {
             web_auth,
             &server_seed,
             client,
-            &nonce,
+            nonce,
             network,
             false,
             None,
             None,
             None,
+            [V1; 3],
         );
 
         let err = AuthorizationEntries::parse_and_validate(
@@ -1829,9 +1613,9 @@ mod tests {
         };
 
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let nonce = test_nonce();
+        let nonce = CANONICAL_NONCE;
         let other_nonce = "B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6Q7".to_owned(); // different nonce (same length, different value)
-        let network = test_network();
+        let network = TESTNET_PASSPHRASE;
         let server_key = SigningKey::from_bytes(&server_seed);
         let server_pubkey_bytes = server_key.verifying_key().to_bytes();
         let server_g_str = stellar_strkey::ed25519::PublicKey(server_pubkey_bytes).to_string();
@@ -1876,7 +1660,7 @@ mod tests {
             }
         };
 
-        let server_invocation = make_invocation_with_nonce(&nonce);
+        let server_invocation = make_invocation_with_nonce(nonce);
         let server_nonce_i64: i64 = 999;
         let server_expiry: u32 = 88888;
 
@@ -1994,8 +1778,8 @@ mod tests {
         };
 
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let nonce = test_nonce();
-        let network = test_network();
+        let nonce = CANONICAL_NONCE;
+        let network = TESTNET_PASSPHRASE;
         let server_key = SigningKey::from_bytes(&server_seed);
         let server_pubkey_bytes = server_key.verifying_key().to_bytes();
         let server_g_str = stellar_strkey::ed25519::PublicKey(server_pubkey_bytes).to_string();
@@ -2015,7 +1799,7 @@ mod tests {
                 },
                 ScMapEntry {
                     key: ScVal::Symbol(ScSymbol("nonce".try_into().unwrap())),
-                    val: ScVal::String(ScString(nonce.as_str().try_into().unwrap())),
+                    val: ScVal::String(ScString(nonce.try_into().unwrap())),
                 },
                 ScMapEntry {
                     key: ScVal::Symbol(ScSymbol("web_auth_domain".try_into().unwrap())),
@@ -2123,8 +1907,8 @@ mod tests {
         };
 
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let nonce = test_nonce();
-        let network = test_network();
+        let nonce = CANONICAL_NONCE;
+        let network = TESTNET_PASSPHRASE;
 
         // Use a DIFFERENT server key for signing; present the original key in args
         // but the credentials won't match.
@@ -2151,7 +1935,7 @@ mod tests {
                 },
                 ScMapEntry {
                     key: ScVal::Symbol(ScSymbol("nonce".try_into().unwrap())),
-                    val: ScVal::String(ScString(nonce.as_str().try_into().unwrap())),
+                    val: ScVal::String(ScString(nonce.try_into().unwrap())),
                 },
                 ScMapEntry {
                     key: ScVal::Symbol(ScSymbol("web_auth_domain".try_into().unwrap())),
@@ -2246,8 +2030,8 @@ mod tests {
         };
 
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let nonce = test_nonce();
-        let network = test_network();
+        let nonce = CANONICAL_NONCE;
+        let network = TESTNET_PASSPHRASE;
         let server_key = SigningKey::from_bytes(&server_seed);
         let server_pubkey_bytes = server_key.verifying_key().to_bytes();
         let server_g_str = stellar_strkey::ed25519::PublicKey(server_pubkey_bytes).to_string();
@@ -2265,7 +2049,7 @@ mod tests {
                 },
                 ScMapEntry {
                     key: ScVal::Symbol(ScSymbol("nonce".try_into().unwrap())),
-                    val: ScVal::String(ScString(nonce.as_str().try_into().unwrap())),
+                    val: ScVal::String(ScString(nonce.try_into().unwrap())),
                 },
                 ScMapEntry {
                     key: ScVal::Symbol(ScSymbol("web_auth_domain".try_into().unwrap())),
@@ -2407,7 +2191,7 @@ mod tests {
         // The spec places no length constraint on nonces.
         let (contract, client, home, web_auth, server_seed) = test_params();
         let short_nonce = "2318448561"; // 10 bytes, the spec canonical example
-        let network = test_network();
+        let network = TESTNET_PASSPHRASE;
         let server_key = server_signing_key_str(&server_seed);
 
         let xdr_b64 = build_test_entries_xdr(
@@ -2422,6 +2206,7 @@ mod tests {
             None,
             None,
             None,
+            [V1; 3],
         );
 
         let result = AuthorizationEntries::parse_and_validate(
@@ -2450,7 +2235,7 @@ mod tests {
         let (contract, client, home, web_auth, server_seed) = test_params();
         // 64-char nonce simulating py-stellar-base base64-encoded nonce.
         let long_nonce = "dGhpcyBpcyBhIHB5LXN0ZWxsYXItYmFzZSBzdHlsZSBub25jZSB4eHh4";
-        let network = test_network();
+        let network = TESTNET_PASSPHRASE;
         let server_key = server_signing_key_str(&server_seed);
 
         let xdr_b64 = build_test_entries_xdr(
@@ -2465,6 +2250,7 @@ mod tests {
             None,
             None,
             None,
+            [V1; 3],
         );
 
         let result = AuthorizationEntries::parse_and_validate(
@@ -2498,8 +2284,8 @@ mod tests {
         };
 
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let nonce = test_nonce();
-        let network = test_network();
+        let nonce = CANONICAL_NONCE;
+        let network = TESTNET_PASSPHRASE;
         let server_key = SigningKey::from_bytes(&server_seed);
         let server_pubkey_bytes = server_key.verifying_key().to_bytes();
         let server_g_str = stellar_strkey::ed25519::PublicKey(server_pubkey_bytes).to_string();
@@ -2532,7 +2318,7 @@ mod tests {
                 },
                 ScMapEntry {
                     key: ScVal::Symbol(ScSymbol("nonce".try_into().unwrap())),
-                    val: ScVal::String(ScString(nonce.as_str().try_into().unwrap())),
+                    val: ScVal::String(ScString(nonce.try_into().unwrap())),
                 },
                 ScMapEntry {
                     key: ScVal::Symbol(ScSymbol("web_auth_domain".try_into().unwrap())),
@@ -2672,8 +2458,8 @@ mod tests {
     #[test]
     fn client_domain_arg_mismatch_rejected() {
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let nonce = test_nonce();
-        let network = test_network();
+        let nonce = CANONICAL_NONCE;
+        let network = TESTNET_PASSPHRASE;
         let server_key_str = server_signing_key_str(&server_seed);
 
         // Build a standard 2-entry challenge WITHOUT a client_domain arg.
@@ -2683,12 +2469,13 @@ mod tests {
             web_auth,
             &server_seed,
             client,
-            &nonce,
+            nonce,
             network,
             false,
             None,
             None,
             None, // no client_domain in args
+            [V1; 3],
         );
 
         let err = AuthorizationEntries::parse_and_validate(
@@ -2720,8 +2507,8 @@ mod tests {
     #[test]
     fn unexpected_client_domain_in_challenge_rejected() {
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let nonce = test_nonce();
-        let network = test_network();
+        let nonce = CANONICAL_NONCE;
+        let network = TESTNET_PASSPHRASE;
         let server_key_str = server_signing_key_str(&server_seed);
 
         // G-strkey for a dummy client_domain_account, needed so build_test_entries_xdr
@@ -2738,12 +2525,13 @@ mod tests {
             web_auth,
             &server_seed,
             client,
-            &nonce,
+            nonce,
             network,
             false,                      // no 3rd entry
             Some("wallet.example.com"), // client_domain present in args map
             None,                       // no client_domain_signing_key_seed (3rd entry not needed)
             Some(cd_key_str.as_str()),  // client_domain_account present in args map
+            [V1; 3],
         );
 
         // The caller passes None: they do not expect any client_domain.
@@ -2781,8 +2569,8 @@ mod tests {
         use stellar_xdr::{Limits, ReadXdr, SorobanAuthorizationEntries, SorobanCredentials};
 
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let nonce = test_nonce();
-        let network = test_network();
+        let nonce = CANONICAL_NONCE;
+        let network = TESTNET_PASSPHRASE;
         let server_key_str = server_signing_key_str(&server_seed);
 
         let xdr_b64 = build_test_entries_xdr(
@@ -2791,12 +2579,13 @@ mod tests {
             web_auth,
             &server_seed,
             client,
-            &nonce,
+            nonce,
             network,
             false,
             None,
             None,
             None,
+            [V1; 3],
         );
 
         let challenge = AuthorizationEntries::parse_and_validate(
@@ -2861,8 +2650,8 @@ mod tests {
         use stellar_xdr::{Limits, ReadXdr, SorobanAuthorizationEntries, SorobanCredentials};
 
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let nonce = test_nonce();
-        let network = test_network();
+        let nonce = CANONICAL_NONCE;
+        let network = TESTNET_PASSPHRASE;
         let server_key_str = server_signing_key_str(&server_seed);
 
         let xdr_b64 = build_test_entries_xdr(
@@ -2871,12 +2660,13 @@ mod tests {
             web_auth,
             &server_seed,
             client,
-            &nonce,
+            nonce,
             network,
             false,
             None,
             None,
             None,
+            [V1; 3],
         );
 
         let challenge = AuthorizationEntries::parse_and_validate(
@@ -2925,96 +2715,79 @@ mod tests {
         );
     }
 
-    /// `sign_challenge_for_test` on a challenge with a client-domain entry
-    /// must still sign only the client entry (not the client-domain entry).
+    /// A challenge with a client-domain entry is accepted in every combination
+    /// of forms, and only the client entry is signed.
     #[test]
     fn sign_client_entry_three_way_challenge_signs_only_client() {
-        use ed25519_dalek::SigningKey;
-        use stellar_xdr::{Limits, ReadXdr, SorobanAuthorizationEntries, SorobanCredentials};
+        for server_form in [V1, V2] {
+            for client_form in [V1, V2] {
+                for client_domain_form in [V1, V2] {
+                    let xdr_b64 =
+                        three_entry_challenge([server_form, client_form, client_domain_form]);
+                    let challenge = parse_challenge(&xdr_b64, Some(CLIENT_DOMAIN)).unwrap();
 
-        let (contract, client, home, web_auth, server_seed) = test_params();
-        let nonce = test_nonce();
-        let network = test_network();
-        let server_key_str = server_signing_key_str(&server_seed);
-        let cd_seed = [0x03u8; 32];
-        let cd_key = SigningKey::from_bytes(&cd_seed);
-        let cd_pubkey_bytes = cd_key.verifying_key().to_bytes();
-        let cd_g_str = format!("{}", stellar_strkey::ed25519::PublicKey(cd_pubkey_bytes));
+                    assert_eq!(challenge.entries.len(), 3, "fixture must have 3 entries");
+                    assert_eq!(challenge.server_entry_index, 0);
+                    assert_eq!(challenge.client_entry_index, CLIENT_ENTRY_INDEX);
+                    assert_eq!(challenge.client_domain_entry_index, Some(2));
+                    assert_both_functions_sign_only_the_client_entry(
+                        &xdr_b64,
+                        &challenge,
+                        CLIENT_ENTRY_INDEX,
+                        client_form,
+                        8_888_888,
+                    );
+                }
+            }
+        }
+    }
 
-        let xdr_b64 = build_test_entries_xdr(
-            contract,
-            home,
-            web_auth,
-            &server_seed,
-            client,
-            &nonce,
-            network,
-            true,
-            Some("wallet.example.com"),
-            Some(&cd_seed),
-            Some(&cd_g_str),
-        );
+    /// In a challenge that holds both forms, the last entry of an address gets
+    /// the role. Entries of an unknown address, earlier entries of the same
+    /// address and client-domain entries are forwarded unchanged.
+    #[test]
+    fn mixed_challenge_gives_the_role_to_the_last_entry_of_an_address() {
+        for (first, last) in [(V1, V2), (V2, V1)] {
+            let mut entries = decode_entries(&three_entry_challenge([first; 3]));
+            // Only the selected server entry is verified.
+            let (_, creds) =
+                stellar_agent_soroban_auth::credentials_version_mut(&mut entries[0].credentials)
+                    .unwrap();
+            creds.signature = ScVal::Void;
 
-        let challenge = AuthorizationEntries::parse_and_validate(
-            &xdr_b64,
-            network,
-            contract,
-            home,
-            web_auth,
-            &server_key_str,
-            Some("wallet.example.com"),
-            client,
-        )
-        .unwrap();
+            for form in [first, last] {
+                entries.push(SorobanAuthorizationEntry {
+                    credentials: wrap(
+                        form,
+                        SorobanAddressCredentials {
+                            address: ScAddress::Contract(stellar_xdr::ContractId(Hash([0x5A; 32]))),
+                            nonce: -7,
+                            signature_expiration_ledger: 42,
+                            signature: ScVal::U32(3),
+                        },
+                    ),
+                    root_invocation: entries[0].root_invocation.clone(),
+                });
+            }
+            entries.extend(decode_entries(&three_entry_challenge([last; 3])));
 
-        assert_eq!(challenge.entries.len(), 3, "fixture must have 3 entries");
-        assert!(
-            challenge.client_domain_entry_index.is_some(),
-            "client_domain_entry_index must be set for 3-entry challenge"
-        );
+            let xdr_b64 = encode_entries(entries.clone());
+            let challenge = parse_challenge(&xdr_b64, Some(CLIENT_DOMAIN)).unwrap();
+            assert_eq!(challenge.server_entry_index, 5);
+            assert_eq!(challenge.client_entry_index, 6);
+            assert_eq!(challenge.client_domain_entry_index, Some(7));
+            assert_both_functions_sign_only_the_client_entry(
+                &xdr_b64, &challenge, 6, last, 8_888_888,
+            );
 
-        let ephemeral_seed = [0xBBu8; 32];
-        let ephemeral_key = SigningKey::from_bytes(&ephemeral_seed);
-        let test_client = crate::client::Sep45Client::new_for_unit_test(network).unwrap();
-
-        let signed_xdr_b64 = crate::ephemeral::sign_challenge_for_test(
-            &challenge,
-            &ephemeral_key,
-            &test_client,
-            9_999_999,
-        )
-        .unwrap();
-
-        let raw = base64::engine::general_purpose::STANDARD
-            .decode(&signed_xdr_b64)
-            .unwrap();
-        let decoded = SorobanAuthorizationEntries::read_xdr(&mut stellar_xdr::Limited::new(
-            raw.as_slice(),
-            Limits::none(),
-        ))
-        .unwrap();
-        let entries: Vec<_> = decoded.0.into_vec();
-
-        // Client entry must be signed (non-Void).
-        let SorobanCredentials::Address(ref client_creds) =
-            entries[challenge.client_entry_index].credentials
-        else {
-            panic!("client entry must have Address credentials");
-        };
-        assert!(
-            matches!(client_creds.signature, stellar_xdr::ScVal::Vec(Some(_))),
-            "client entry must be signed"
-        );
-
-        // Client-domain entry must remain unsigned (Void).
-        let cd_idx = challenge.client_domain_entry_index.unwrap();
-        let SorobanCredentials::Address(ref cd_creds) = entries[cd_idx].credentials else {
-            panic!("client-domain entry must have Address credentials");
-        };
-        assert!(
-            matches!(cd_creds.signature, stellar_xdr::ScVal::Void),
-            "client-domain entry must remain Void; only the client entry is signed by ephemeral key"
-        );
+            // With the unsigned server entry last, that entry is the selected one.
+            let unsigned = entries.remove(0);
+            entries.push(unsigned);
+            assert!(matches!(
+                parse_challenge(&encode_entries(entries), Some(CLIENT_DOMAIN)),
+                Err(Sep45Error::MissingServerSignature)
+            ));
+        }
     }
 
     /// Two sequential calls with different ephemeral keys must produce different
@@ -3024,8 +2797,8 @@ mod tests {
         use ed25519_dalek::SigningKey;
 
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let nonce = test_nonce();
-        let network = test_network();
+        let nonce = CANONICAL_NONCE;
+        let network = TESTNET_PASSPHRASE;
         let server_key_str = server_signing_key_str(&server_seed);
 
         let xdr_b64 = build_test_entries_xdr(
@@ -3034,12 +2807,13 @@ mod tests {
             web_auth,
             &server_seed,
             client,
-            &nonce,
+            nonce,
             network,
             false,
             None,
             None,
             None,
+            [V1; 3],
         );
 
         let challenge = AuthorizationEntries::parse_and_validate(
@@ -3072,189 +2846,6 @@ mod tests {
         );
     }
 
-    // ── Cryptographic signature coverage of signature_expiration_ledger ──────
-
-    /// Verifies that the ephemeral signature in the re-encoded XDR is
-    /// cryptographically correct over the caller-supplied
-    /// `signature_expiration_ledger` (not 0 or any other placeholder).
-    ///
-    /// Steps:
-    /// 1. Build a valid challenge, parse it.
-    /// 2. Sign with a deterministic ephemeral seed and `N = 8888u32`.
-    /// 3. Decode the re-encoded XDR; extract the client entry's `addr_creds`.
-    /// 4. Independently re-derive `HashIdPreimageSorobanAuthorization` using:
-    ///    - `network_id = SHA-256(network_passphrase_bytes)`
-    ///    - `nonce = addr_creds.nonce`
-    ///    - `signature_expiration_ledger = N` (the caller-supplied value)
-    ///    - `invocation = client_entry.root_invocation`
-    /// 5. SHA-256 hash the XDR-encoded preimage.
-    /// 6. Extract `public_key` (32 bytes) and `signature` (64 bytes) from the
-    ///    client entry's `ScVal::Vec([ScVal::Map({public_key, signature})])`.
-    /// 7. Verify with `ed25519_dalek::VerifyingKey::verify_strict`.
-    ///
-    /// This proves that `sign_client_entry` uses `signature_expiration_ledger = N`
-    /// (not 0) when computing the preimage, and that the resulting signature is
-    /// cryptographically valid.
-    #[test]
-    fn sign_client_entry_signature_covers_expiration() {
-        use ed25519_dalek::{Signature as DalekSignature, SigningKey, VerifyingKey};
-        use stellar_xdr::{
-            HashIdPreimage, HashIdPreimageSorobanAuthorization, Limits, ReadXdr,
-            SorobanAuthorizationEntries, SorobanCredentials, WriteXdr,
-        };
-
-        const N: u32 = 8888;
-
-        let (contract, client, home, web_auth, server_seed) = test_params();
-        let nonce = test_nonce();
-        let network = test_network();
-        let server_key_str = server_signing_key_str(&server_seed);
-
-        let xdr_b64 = build_test_entries_xdr(
-            contract,
-            home,
-            web_auth,
-            &server_seed,
-            client,
-            &nonce,
-            network,
-            false,
-            None,
-            None,
-            None,
-        );
-
-        let challenge = AuthorizationEntries::parse_and_validate(
-            &xdr_b64,
-            network,
-            contract,
-            home,
-            web_auth,
-            &server_key_str,
-            None,
-            client,
-        )
-        .unwrap();
-
-        // Deterministic ephemeral seed; use the same value to derive expected pubkey.
-        let ephemeral_seed = [0xC0u8; 32];
-        let ephemeral_key = SigningKey::from_bytes(&ephemeral_seed);
-        let expected_verifying_key = ephemeral_key.verifying_key();
-        let test_client = crate::client::Sep45Client::new_for_unit_test(network).unwrap();
-
-        let signed_b64 =
-            crate::ephemeral::sign_challenge_for_test(&challenge, &ephemeral_key, &test_client, N)
-                .unwrap();
-
-        // Step 3: decode the signed XDR and extract client entry.
-        let raw = base64::engine::general_purpose::STANDARD
-            .decode(&signed_b64)
-            .unwrap();
-        let decoded = SorobanAuthorizationEntries::read_xdr(&mut stellar_xdr::Limited::new(
-            raw.as_slice(),
-            Limits::none(),
-        ))
-        .unwrap();
-        let entries: Vec<_> = decoded.0.into_vec();
-
-        let client_entry = &entries[challenge.client_entry_index];
-        let SorobanCredentials::Address(ref addr_creds) = client_entry.credentials else {
-            panic!("client entry must have Address credentials");
-        };
-
-        // Confirm the expiration was set.
-        assert_eq!(
-            addr_creds.signature_expiration_ledger, N,
-            "signature_expiration_ledger must be N={N}"
-        );
-
-        // Step 4: Re-derive the preimage using the values from the signed entry.
-        let network_id = Hash(Sha256::digest(network.as_bytes()).into());
-        let preimage = HashIdPreimage::SorobanAuthorization(HashIdPreimageSorobanAuthorization {
-            network_id,
-            nonce: addr_creds.nonce,
-            // Using N (not 0) is what the production code sets; we verify that
-            // the signature covers exactly this value.
-            signature_expiration_ledger: N,
-            invocation: client_entry.root_invocation.clone(),
-        });
-        let mut preimage_bytes = Vec::new();
-        preimage
-            .write_xdr(&mut stellar_xdr::Limited::new(
-                &mut preimage_bytes,
-                Limits::none(),
-            ))
-            .unwrap();
-        let payload_hash: [u8; 32] = Sha256::digest(&preimage_bytes).into();
-
-        // Step 6: Extract the public_key (32 bytes) and signature (64 bytes) from
-        // the client entry's credential ScVal::Vec([ScVal::Map({public_key, signature})]).
-        let sig_vec = match &addr_creds.signature {
-            stellar_xdr::ScVal::Vec(Some(v)) => v,
-            other => panic!("expected ScVal::Vec(Some(_)), got {other:?}"),
-        };
-        assert!(!sig_vec.is_empty(), "signature vec must be non-empty");
-
-        let sig_map = match &sig_vec[0] {
-            stellar_xdr::ScVal::Map(Some(m)) => m,
-            other => panic!("expected first element to be ScVal::Map(Some(_)), got {other:?}"),
-        };
-
-        let mut pk_bytes: Option<&[u8]> = None;
-        let mut sig_bytes: Option<&[u8]> = None;
-        for map_entry in sig_map.iter() {
-            let key_name = match &map_entry.key {
-                stellar_xdr::ScVal::Symbol(sym) => {
-                    std::str::from_utf8(sym.0.as_slice()).unwrap_or("")
-                }
-                _ => continue,
-            };
-            match key_name {
-                "public_key" => {
-                    if let stellar_xdr::ScVal::Bytes(b) = &map_entry.val {
-                        pk_bytes = Some(b.0.as_slice());
-                    }
-                }
-                "signature" => {
-                    if let stellar_xdr::ScVal::Bytes(b) = &map_entry.val {
-                        sig_bytes = Some(b.0.as_slice());
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        let pk_bytes = pk_bytes.expect("public_key must be present in signature map");
-        let sig_bytes = sig_bytes.expect("signature must be present in signature map");
-
-        // The public_key in the signed entry must match our ephemeral key.
-        assert_eq!(
-            pk_bytes,
-            expected_verifying_key.as_bytes().as_slice(),
-            "public_key in signed entry must match ephemeral verifying key"
-        );
-
-        // Step 7: Verify ed25519 signature over the payload hash.
-        let pk_arr: [u8; 32] = pk_bytes
-            .try_into()
-            .expect("public_key must be exactly 32 bytes");
-        let sig_arr: [u8; 64] = sig_bytes
-            .try_into()
-            .expect("signature must be exactly 64 bytes");
-
-        let verifying_key = VerifyingKey::from_bytes(&pk_arr)
-            .expect("ephemeral public key bytes must be a valid ed25519 point");
-        let dalek_sig = DalekSignature::from_bytes(&sig_arr);
-
-        assert!(
-            verifying_key
-                .verify_strict(&payload_hash, &dalek_sig)
-                .is_ok(),
-            "ed25519 signature must verify over SHA-256(HashIdPreimageSorobanAuthorization) \
-             with signature_expiration_ledger = N={N}"
-        );
-    }
-
     // ── Duplicate-key rejection ───────────────────────────────────────────────
 
     /// A server that sends an args map with a duplicate Symbol key (e.g.
@@ -3276,8 +2867,8 @@ mod tests {
         };
 
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let nonce = test_nonce();
-        let network = test_network();
+        let nonce = CANONICAL_NONCE;
+        let network = TESTNET_PASSPHRASE;
         let server_key = SigningKey::from_bytes(&server_seed);
         let server_pubkey_bytes = server_key.verifying_key().to_bytes();
         let server_g_str = stellar_strkey::ed25519::PublicKey(server_pubkey_bytes).to_string();
@@ -3300,7 +2891,7 @@ mod tests {
                 },
                 ScMapEntry {
                     key: ScVal::Symbol(ScSymbol("nonce".try_into().unwrap())),
-                    val: ScVal::String(ScString(nonce.as_str().try_into().unwrap())),
+                    val: ScVal::String(ScString(nonce.try_into().unwrap())),
                 },
                 // Duplicate "nonce" key: same symbol, different value.
                 ScMapEntry {
@@ -3518,8 +3109,8 @@ mod tests {
     #[test]
     fn fail_account_arg_does_not_match_expected() {
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let nonce = test_nonce();
-        let network = test_network();
+        let nonce = CANONICAL_NONCE;
+        let network = TESTNET_PASSPHRASE;
         let server_key = server_signing_key_str(&server_seed);
 
         // Build a challenge where `account` = `client` (the fixture default).
@@ -3529,12 +3120,13 @@ mod tests {
             web_auth,
             &server_seed,
             client,
-            &nonce,
+            nonce,
             network,
             false,
             None,
             None,
             None,
+            [V1; 3],
         );
 
         // Pass a DIFFERENT expected_account, a distinct valid C-strkey.
@@ -3567,8 +3159,8 @@ mod tests {
     #[test]
     fn fail_malformed_expected_server_signing_key() {
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let nonce = test_nonce();
-        let network = test_network();
+        let nonce = CANONICAL_NONCE;
+        let network = TESTNET_PASSPHRASE;
 
         let xdr_b64 = build_test_entries_xdr(
             contract,
@@ -3576,12 +3168,13 @@ mod tests {
             web_auth,
             &server_seed,
             client,
-            &nonce,
+            nonce,
             network,
             false,
             None,
             None,
             None,
+            [V1; 3],
         );
 
         let err = AuthorizationEntries::parse_and_validate(
@@ -3614,8 +3207,8 @@ mod tests {
     #[test]
     fn fail_malformed_expected_web_auth_contract() {
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let nonce = test_nonce();
-        let network = test_network();
+        let nonce = CANONICAL_NONCE;
+        let network = TESTNET_PASSPHRASE;
 
         let xdr_b64 = build_test_entries_xdr(
             contract,
@@ -3623,12 +3216,13 @@ mod tests {
             web_auth,
             &server_seed,
             client,
-            &nonce,
+            nonce,
             network,
             false,
             None,
             None,
             None,
+            [V1; 3],
         );
 
         let err = AuthorizationEntries::parse_and_validate(
@@ -3668,8 +3262,8 @@ mod tests {
         };
 
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let nonce = test_nonce();
-        let network = test_network();
+        let nonce = CANONICAL_NONCE;
+        let network = TESTNET_PASSPHRASE;
         let server_key = SigningKey::from_bytes(&server_seed);
         let server_pubkey_bytes = server_key.verifying_key().to_bytes();
         let server_g_str = stellar_strkey::ed25519::PublicKey(server_pubkey_bytes).to_string();
@@ -3692,7 +3286,7 @@ mod tests {
                 },
                 ScMapEntry {
                     key: ScVal::Symbol(ScSymbol("nonce".try_into().unwrap())),
-                    val: ScVal::String(ScString(nonce.as_str().try_into().unwrap())),
+                    val: ScVal::String(ScString(nonce.try_into().unwrap())),
                 },
                 // Duplicate "nonce" key with a non-String value (ScVal::I32).
                 ScMapEntry {
@@ -3839,8 +3433,8 @@ mod tests {
         };
 
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let nonce = test_nonce();
-        let network = test_network();
+        let nonce = CANONICAL_NONCE;
+        let network = TESTNET_PASSPHRASE;
         let server_key = SigningKey::from_bytes(&server_seed);
         let server_pubkey_bytes = server_key.verifying_key().to_bytes();
         let server_g_str = stellar_strkey::ed25519::PublicKey(server_pubkey_bytes).to_string();
@@ -3880,7 +3474,7 @@ mod tests {
                     },
                     ScMapEntry {
                         key: ScVal::Symbol(ScSymbol("nonce".try_into().unwrap())),
-                        val: ScVal::String(ScString(nonce.as_str().try_into().unwrap())),
+                        val: ScVal::String(ScString(nonce.try_into().unwrap())),
                     },
                     ScMapEntry {
                         key: ScVal::Symbol(ScSymbol("web_auth_domain".try_into().unwrap())),
@@ -4031,7 +3625,7 @@ mod tests {
     #[test]
     fn fail_empty_nonce_rejected() {
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let network = test_network();
+        let network = TESTNET_PASSPHRASE;
         let server_key = server_signing_key_str(&server_seed);
 
         // Build entries with an empty nonce string.
@@ -4047,6 +3641,7 @@ mod tests {
             None,
             None,
             None,
+            [V1; 3],
         );
 
         let err = AuthorizationEntries::parse_and_validate(
@@ -4093,8 +3688,8 @@ mod tests {
         };
 
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let nonce = test_nonce();
-        let network = test_network();
+        let nonce = CANONICAL_NONCE;
+        let network = TESTNET_PASSPHRASE;
 
         let server_signing_key = SigningKey::from_bytes(&server_seed);
         let server_pubkey_bytes = server_signing_key.verifying_key().to_bytes();
@@ -4117,7 +3712,7 @@ mod tests {
                 },
                 ScMapEntry {
                     key: ScVal::Symbol(ScSymbol("nonce".try_into().unwrap())),
-                    val: ScVal::String(ScString(nonce.as_str().try_into().unwrap())),
+                    val: ScVal::String(ScString(nonce.try_into().unwrap())),
                 },
                 ScMapEntry {
                     key: ScVal::Symbol(ScSymbol("web_auth_domain".try_into().unwrap())),
@@ -4236,7 +3831,7 @@ mod tests {
         use stellar_xdr::{ScString, ScVal};
 
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let network = test_network();
+        let network = TESTNET_PASSPHRASE;
         let server_key = server_signing_key_str(&server_seed);
 
         let (b64, _) =
@@ -4281,7 +3876,7 @@ mod tests {
         use stellar_xdr::{ScString, ScVal};
 
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let network = test_network();
+        let network = TESTNET_PASSPHRASE;
         let server_key = server_signing_key_str(&server_seed);
 
         let (b64, _) =
@@ -4322,7 +3917,7 @@ mod tests {
         use stellar_xdr::{ScString, ScVal};
 
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let network = test_network();
+        let network = TESTNET_PASSPHRASE;
         let server_key = server_signing_key_str(&server_seed);
         // A different (but valid) G-strkey.
         let alt_key = "GBSE5JFTRFCMJB3KXIUFKLBQDBZYWQ7M7SQ3CZJHM7DGEQF6SNHBQD";
@@ -4362,7 +3957,7 @@ mod tests {
     #[test]
     fn fail_step9b_client_domain_mismatch_in_second_entry() {
         let (contract, client, home, web_auth, server_seed) = test_params();
-        let network = test_network();
+        let network = TESTNET_PASSPHRASE;
         let expected_client_domain = "wallet.example.com";
         let alt_client_domain = "evil-wallet.example.com";
 
@@ -4389,7 +3984,7 @@ mod tests {
 
         let contract_bytes = stellar_strkey::Contract::from_string(contract).unwrap().0;
         let contract_address = ScAddress::Contract(ContractId(Hash(contract_bytes)));
-        let nonce = test_nonce();
+        let nonce = CANONICAL_NONCE;
 
         let make_invocation_with_client_domain = |cd: &str| {
             use stellar_xdr::{ScString as ScString2, ScSymbol as ScSymbol2};
@@ -4413,7 +4008,7 @@ mod tests {
                     },
                     ScMapEntry {
                         key: ScVal2::Symbol(ScSymbol2("nonce".try_into().unwrap())),
-                        val: ScVal2::String(ScString2(nonce.as_str().try_into().unwrap())),
+                        val: ScVal2::String(ScString2(nonce.try_into().unwrap())),
                     },
                     ScMapEntry {
                         key: ScVal2::Symbol(ScSymbol2("web_auth_domain".try_into().unwrap())),
