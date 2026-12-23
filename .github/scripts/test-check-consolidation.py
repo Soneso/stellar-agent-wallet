@@ -435,6 +435,15 @@ def case_r3_moved(m, tmp):
                     'crates/a/src/moved.rs': FEATURE + '\npub fn gamma() {}\n'}, moved=moved)
     clean(fixture.pair_errors(), 'r3-moved-accept')
     clean(fixture.tree_errors(), 'r3-moved-accept covered')
+    first = fixture.git('rev-parse', 'HEAD')
+    again = [{**moved[0], 'from': moved[0]['to'], 'to': f'{A}:src/again::fn gamma'}]
+    fixture.change({LIB: SOURCE.replace(FEATURE + '\npub fn gamma() {}\n', 'mod again;\n'), 'crates/a/src/moved.rs': None,
+                    'crates/a/src/again.rs': FEATURE + '\npub fn gamma() {}\n'}, moved=again)
+    clean(fixture.pair_errors(first), 'r3-moved-accept second')
+    clean(fixture.pair_errors(), 'r3-moved-accept both')
+    fixture.tables['moved'].reverse()
+    fixture.change()
+    expect(fixture.pair_errors(), f'R3: moved {A}:src/moved::fn gamma was not gated', 'r3-moved-accept reversed')
 
 
 @unit('moved-delivery')
@@ -1283,7 +1292,103 @@ def case_donor_pair(m, tmp):
                              landed=['k'], ungated=ungated('beta'))
     fixture.tables['donor'] = [donor(summary='u')]
     fixture.change()
-    expect(fixture.pair_errors(deleted), 'pair: donor row r1 changed after its deletion landed', 'donor-pair deleted')
+    expect(fixture.pair_errors(deleted), 'pair: donor row r1 changed after its deletion landed: summary differs',
+           'donor-pair deleted')
+
+
+OLD, NEW, KEPT = 'crates/a/src/old.rs', 'crates/a/src/new.rs', 'crates/a/src/kept.rs'
+# One row holds the six fields a rename may change; old_never and void are a name and a path that were gone before.
+CLOSED = donor(deletes='h', scope=[OLD, 'crates/a/src/void'], absent=['fn old_gone', 'old_never', 'old_gone ('], single='old_owner',
+               sequences=[['old_first', 'old_last']], retain=['fn old_adapter'], delegates_to='old_owner', reason='r')
+CLOSED_FILES = {LIB: SOURCE + 'mod old;\nmod kept;\npub fn old_gone() {}\npub type Call = fn(u8);\n', KEPT: '',
+                OLD: 'fn old_first() {}\nfn old_last() {}\nfn old_owner() {\n    old_first();\n    old_last();\n}\n'
+                     'fn old_adapter() {\n    old_owner();\n}\n' + '// These lines keep the renamed file similar.\n' * 8}
+
+
+def renamed(value):
+    """value with old spelled new in each of its strings but old_never, which nothing defines."""
+    if isinstance(value, str):
+        return value.replace('old', 'new').replace('new_never', 'old_never')
+    return [renamed(item) for item in value]
+
+
+MERGED = renamed(CLOSED_FILES[OLD]).replace('fn new_last() {}\n', '').replace('new_last', 'new_first')
+
+
+@unit('donor-rename')
+def case_donor_rename(m, tmp):
+    fixture = Fixture(m, tmp)
+    fixture.tables['donor'] = [CLOSED]
+    parent = fixture.change(CLOSED_FILES, landed=['h'])
+    fields = {name: renamed(CLOSED[name]) for name in ('scope', 'absent', 'single', 'sequences', 'retain', 'delegates_to')}
+    lib, moved = renamed(CLOSED_FILES[LIB]), renamed(CLOSED_FILES[OLD])
+    def errors(row, source=lib, files=None):
+        fixture.git('checkout', '-q', parent)
+        fixture.tables['donor'] = [donor(**{**CLOSED, **fields, **row})]
+        fixture.change({OLD: None, LIB: source, **(files or {NEW: moved})})
+        return fixture.pair_errors(parent)
+    clean(errors({}), 'donor-rename')
+    gone = fields['absent']
+    for name, text, row, source, files in (
+            ('undefined', 'the parent does not define old_never', {'absent': [gone[0], 'new_never', gone[2]]},
+             lib + 'fn new_never() {}\n', None),
+            ('still defined', 'old_gone is defined on both sides', {}, lib + 'fn old_gone() {}\n', None),
+            ('defined before', 'gamma is defined on both sides', {'absent': ['fn gamma', 'old_never', 'gamma (']}, lib, None),
+            ('nowhere', 'the child does not define new_none', {'absent': ['fn new_none', 'old_never', 'new_none (']},
+             lib + '// fn new_none() {}\n', None),
+            ('merged', 'old_first -> new_first is not one to one', {'sequences': [['new_first', 'new_first']]}, lib,
+             {NEW: MERGED}),
+            ('shorter', 'a list of absent has 2 entries, not 3', {'absent': gone[:2]}, lib, None),
+            ('tokens', "'fn old_gone' and 'new_gone' differ in their token count", {'absent': ['new_gone', *gone[1:]]}, lib, None),
+            ('punctuation', 'the parent does not define (', {'absent': [*gone[:2], 'new_gone {']},
+             lib.replace('fn(u8)', 'u8') + 'fn block() {\n    const {}\n}\n', None),
+            ('removed field', 'a field appears or disappears', {'reason': None}, lib, None),
+            ('spans', 'spans differs', {'spans': [f'{LIB}:7-8']}, lib, None),
+            ('path before', f'git finds no rename of {OLD} to {KEPT}', {'scope': [KEPT, fields['scope'][1]]},
+             lib.replace('mod new;\n', ''), {KEPT: moved}),
+            ('path absent', 'git finds no rename of crates/a/src/void to fresh', {'scope': [NEW, 'fresh']}, lib, None),
+            ('third file', f'git finds no rename of {OLD} to fresh', {'scope': ['fresh', fields['scope'][1]]},
+             lib.replace('mod new;\n', 'mod elsewhere;\nfn fresh() {}\n'),
+             {'crates/a/src/elsewhere.rs': moved, 'fresh/part.rs': ''}),
+            ('empty file', f'git finds no rename of {OLD} to {NEW}', {}, lib, {NEW: '', KEPT: moved})):
+        expect(errors(row, source, files), f'pair: donor row r1 changed after its deletion landed: {text}',
+               f'donor-rename {name}')
+
+
+@unit('donor-rename-root')
+def case_donor_rename_root(m, tmp):
+    fixture = Fixture(m, tmp)
+    # The folder new and the function new share a spelling and come from different old ones.
+    source = SOURCE + '#[path = "../../../old.rs"]\nmod file;\n#[path = "../../../old/part.rs"]\nmod part;\npub fn gone() {}\n'
+    fixture.tables['donor'] = [donor(deletes='h', scope=['old.rs', 'old/'], absent=['fn gone'])]
+    old = {'old.rs': '// file\n', 'old/part.rs': '// part\n', 'old/möre.rs': '// more\n'}
+    parent = fixture.change({LIB: source, **old}, landed=['h'])
+    fixture.tables['donor'] = [donor(deletes='h', scope=['new.rs', 'new'], absent=['fn new'])]
+    fixture.change({LIB: renamed(source.replace('fn gone', 'fn new')), **dict.fromkeys(old),
+                    **{renamed(path): text for path, text in old.items()}})
+    clean(fixture.pair_errors(parent), 'donor-rename-root')
+    fixture.commit({'new/möre.rs': None, 'lost.rs': old['old/möre.rs']})
+    expect(fixture.pair_errors(parent), 'git finds no rename of old/ to new', 'donor-rename-root part')
+
+
+@unit('donor-rename-rows')
+def case_donor_rename_rows(m, tmp):
+    fixture = Fixture(m, tmp)
+    start, moved = fixture.commit(CLOSED_FILES), renamed(CLOSED_FILES[OLD])
+    fixture.landed.append('h')
+    def change(names, files=None):
+        fixture.tables['donor'] = [
+            donor(deletes='h', scope=[KEPT], absent=[names[0]]),
+            donor(key='r2', deletes='h', spans=[f'{LIB}:14'], symbols=['delta'], scope=[KEPT], absent=[names[1]])]
+        return fixture.change(files)
+    for name, old, new, text in (
+            ('one new', ('old_first', 'old_last'), ('new_first', 'new_first'), MERGED),
+            ('one old', ('old_first', 'old_first'), ('new_first', 'new_last'), moved)):
+        fixture.git('checkout', '-q', start)
+        parent = change(old)
+        change(new, {OLD: None, LIB: renamed(CLOSED_FILES[LIB]), NEW: text})
+        expect(fixture.pair_errors(parent), 'pair: donor row r1 changed after its deletion landed: '
+               'old_first -> new_first is not one to one', f'donor-rename-rows {name}')
 
 
 SCAN = 'crates/a/tests/scan.rs'
@@ -1738,7 +1843,8 @@ def case_multi_donor_deleted(m, tmp):
     fixture, parent = multi_donors(m, tmp, deleted=True)
     child = fixture.change(landed=['h', 'k'])
     errors = fixture.pair_errors(parent, child)
-    assert errors == [f'pair {parent} -> {child}:', 'pair: donor row r1 changed after its deletion landed'], \
+    assert errors == [f'pair {parent} -> {child}:',
+                      'pair: donor row r1 changed after its deletion landed: summary differs'], \
         f'multi-donor-deleted: {errors}'
 
 
@@ -1909,8 +2015,11 @@ MUTATIONS = {
     'append-only': ('r3-ungated-shrunk', 'if new[:len(old)] != old:', 'if False:', 'r3-ungated-shrunk:'),
     'moved-to': ('r3-moved-accept', "justified |= {(r['crate'], r['to']) for r in new_moves}", 'pass',
                  'r3-moved-accept:'),
-    'moved-from': ('r3-moved-ungated-from', "if (row['crate'], row['from']) not in was:", 'if False:',
+    'moved-from': ('r3-moved-ungated-from', "if (row['crate'], row['from']) not in movable:", 'if False:',
                    'r3-moved-ungated-from:'),
+    'moved-chain': ('r3-moved-accept', "movable.add((row['crate'], row['to']))", 'pass', 'r3-moved-accept both:'),
+    'moved-chain-order': ('r3-moved-accept', 'movable = set(was)',
+                          "movable = set(was) | {(r['crate'], r['to']) for r in new_moves}", 'r3-moved-accept reversed:'),
     'moved-crate': ('r3-moved-cross-crate', "if not (row['from'].startswith(row['crate'] + ':') and row['to'].startswith(row['crate'] + ':')):",
                     'if False:', 'r3-moved-cross-crate:'),
     'r4-identity': ('regate-offset', "if site['cls'] != 'doctest' and any(", "if False and any(", 'regate-offset:'),
@@ -2047,6 +2156,48 @@ MUTATIONS = {
     'donor-changed': ('donor-pair', "elif row['owner'] not in changes and row['deletes'] not in changes:", 'elif False:',
                       'donor-pair changed:'),
     'donor-deleted': ('donor-pair', "if row['deletes'] in old_donors['landed']:", 'if False:', 'donor-pair deleted:'),
+    'rename-faults': ('donor-pair', 'for key, fault in rename_faults(parent, child, closed).items():',
+                      'for key, fault in ():', 'donor-pair deleted:'),
+    'rename-row': ('donor-rename', 'closed[key] = old.get(key, {}), rows[key]', 'closed[key] = rows[key], rows[key]',
+                   'donor-rename undefined:'),
+    'rename-fields': ('donor-rename', "('scope', 'absent', 'single', 'sequences', 'retain', 'delegates_to')",
+                      "('scope', 'absent', 'single', 'sequences', 'retain')", 'donor-rename:'),
+    'rename-flat': ('donor-rename', 'else [len(value), *', 'else [*', 'donor-rename shorter:'),
+    'rename-keys': ('donor-rename', 'if old.keys() != new.keys():', 'if False:', 'donor-rename removed field:'),
+    'rename-equal': ('donor-rename', 'if old[field] == new[field]:', 'if False:', 'donor-rename:'),
+    'rename-other-field': ('donor-rename', 'if field not in RENAMED:', "if field not in (*RENAMED, 'spans'):",
+                           'donor-rename spans:'),
+    'rename-length': ('donor-rename', 'if before != after:', 'if False:', 'donor-rename shorter:'),
+    'rename-scope': ('donor-rename', "[text] if field == 'scope' else lexed(text)", 'lexed(text)', 'donor-rename:'),
+    'rename-words': ('donor-rename', "else lexed(text)[0].split('\\0') for text in", 'else [text] for text in',
+                     'donor-rename:'),
+    'rename-count': ('donor-rename', 'if len(words) != len(others):', 'if False:', 'donor-rename tokens:'),
+    'rename-pairs': ('donor-rename', ' if pair[0] != pair[1])', ')', 'donor-rename:'),
+    'rename-moved': ('donor-rename', "'--diff-filter=R'", "'--diff-filter=T'", 'donor-rename:'),
+    'rename-quoted': ('donor-rename-root', "'-z', parent.rev, *filter(None, [child.rev])).split('\\0')",
+                      "parent.rev, *filter(None, [child.rev])).replace('\\t', '\\0').replace('\\n', '\\0').split('\\0')",
+                      'donor-rename-root:'),
+    'rename-slash-old': ('donor-rename-root', "len(old.rstrip('/'))", 'len(old)', 'donor-rename-root:'),
+    'rename-path': ('donor-rename', 'if scoped and {', 'if False and {', 'donor-rename path before:'),
+    'rename-path-any': ('donor-rename', '[old])} != {True}:', '[old])} == {False}:', 'donor-rename path absent:'),
+    'rename-path-each': ('donor-rename-root', '[old])} != {True}:', '[old])}.isdisjoint({True}):', 'donor-rename-root part:'),
+    'rename-names': ('donor-rename', 'in () if scoped else (', 'in (', 'donor-rename:'),
+    'rename-kind': ('donor-rename-root', "(field == 'scope', *pair)", '(False, *pair)', 'donor-rename-root:'),
+    'rename-identifier': ('donor-rename', 'return name.isidentifier() and any(', 'return any(', 'donor-rename punctuation:'),
+    'rename-production': ('donor-rename', 'any(name in tree.read(path) and definitions(tree.production(path), name)',
+                          'any(name in tree.read(path)', 'donor-rename nowhere:'),
+    'rename-one-to-one': ('donor-rename', 'if sum(scoped == s and (old == a or new == b) for s, a, b in every) > 1:',
+                          'if False:', 'donor-rename merged:'),
+    'rename-one-old': ('donor-rename-rows', '(old == a or new == b)', 'new == b', 'donor-rename-rows one old:'),
+    'rename-one-kind': ('donor-rename-root', 'scoped == s and (', '(', 'donor-rename-root:'),
+    'rename-across-rows': ('donor-rename-rows', '    every = set().union(*renames.values())\n'
+                           '    for key, scoped, old, new in sorted((key, *pair) for key, pairs in renames.items() for pair in pairs):\n',
+                           '    for key, scoped, old, new in sorted((key, *pair) for key, pairs in renames.items() for pair in pairs):\n'
+                           '        every = renames[key]\n',
+                           'donor-rename-rows one new:'),
+    'rename-sides': ('donor-rename', ", (new, 'child', child, parent)):", ',):', 'donor-rename defined before:'),
+    'rename-defined': ('donor-rename', 'if not exists(tree, name):', 'if False:', 'donor-rename undefined:'),
+    'rename-both': ('donor-rename', 'elif exists(other, name):', 'elif False:', 'donor-rename still defined:'),
     'scanner-unlisted': ('scanner-rows', 'for suite in sorted(found.keys() - rows.keys()):', 'for suite in []:',
                          'scanner-rows:'),
     'scanner-reads': ('scanner-rows', "if sorted(rows[suite]['reads']) != found[suite]['reads']:", 'if False:',

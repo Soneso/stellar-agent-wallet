@@ -2649,9 +2649,10 @@ first-parent pair from the merge base to `HEAD`, then `HEAD` against a dirty
 tree. In a pair, no count except `doctest` rises. The pair rules cover the
 members of both trees, so a member that leaves the workspace or is renamed
 falls to zero in every class and keeps an all-zero row. A named identity that
-loses its last gate needs an `ungated` row or a `moved` row from it. A
-non-doctest gate on an ungated identity, or inside one, fails. A newly gated
-identity needs a
+loses its last gate needs an `ungated` row or a `moved` row from it. A `moved`
+row starts at an identity gated in the parent or at the target of an earlier
+`moved` row that the pair adds. A non-doctest gate on an ungated identity, or
+inside one, fails. A newly gated identity needs a
 `retained` row, added in that pair, of any change that the pair lands,
 unless a `moved` row names it as its target. A member's `doctest` count
 may fall only when the changes the pair lands declare
@@ -2733,7 +2734,14 @@ signature", naming the file and the function.
 
 In a pair, a donor row is never removed. A pair may land several change keys.
 A row changes, or is added, only when its owner or deleting change is among
-those keys, and never after its deleting change landed.
+those keys. After its deleting change landed, only a rename changes a row.
+A rename replaces `scope` paths and the identifiers in `absent`, `single`,
+`sequences`, `retain`, and `delegates_to`. Paths and identifiers each pair one
+to one across the rows of the pair. A rename leaves every other field and each
+list length equal. The production code of the parent defines each old name and
+that of the child none of them; each new name is the reverse. Git must find each
+Rust file at or under an old path, at least one, renamed to the same place under
+the new path.
 The pair that adds the first donor rows adds them freely.
 
 Each `[[scanner]]` row names a member `src/` or `tests/` file that reads Rust
