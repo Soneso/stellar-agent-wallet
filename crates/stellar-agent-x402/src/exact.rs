@@ -293,8 +293,8 @@ pub struct CreatedPayment {
 /// - [`X402Error::InvalidAssetAddress`]: `asset` is not a valid C-strkey.
 /// - [`X402Error::FeesNotSponsored`]: `extra.areFeesSponsored` is not `true`.
 /// - [`X402Error::AmountConversion`]: `amount` is not a positive `i128`.
-/// - [`X402Error::InvalidRecipientAddress`]: `payTo` is not a G-, C-, or
-///   M-strkey.
+/// - [`X402Error::InvalidRecipientAddress`]: `payTo` is not a G-, C-, M-,
+///   or W-strkey.
 /// - [`X402Error::InvalidPaymentRequired`]: `maxTimeoutSeconds` is zero.
 ///
 /// # Examples

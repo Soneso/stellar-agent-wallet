@@ -540,8 +540,7 @@ pub(super) async fn check_x402_entry_ready(
         .map_err(|error| endpoint_refusal_result(&error))?;
     stellar_agent_x402::exact::check_payee_protocol(pay_to, &identity)
         .map_err(|error| x402_error_to_tool_result(&error))?;
-    server
-        .check_write_endpoint_ready(client, deadline)
+    stellar_agent_network::operational::operational_check(client, deadline)
         .await
         .map_err(|error| endpoint_refusal_result(&error))
 }
@@ -2074,7 +2073,7 @@ where
 /// alphabet, `JSON.parse`); when the input is not valid base64, falls back to
 /// direct raw-JSON parse. Returns an x402 error if both paths fail.
 ///
-/// Used by `x402_create_payment.rs` and `x402_authenticated_payment.rs`.
+/// Used by `x402_create_payment.rs` for both x402 payment tools.
 ///
 /// # Errors
 ///
@@ -2155,8 +2154,7 @@ pub(super) fn x402_canonical_asset(
 /// `network.mainnet_write_forbidden`), so an agent can branch on the specific
 /// failure instead of a single collapsed code.
 ///
-/// Used by `x402_create_payment.rs`, `x402_authenticated_payment.rs`, and
-/// `x402_parse_receipt.rs`.
+/// Used by `x402_create_payment.rs` and `x402_parse_receipt.rs`.
 ///
 /// # Redaction
 ///
@@ -3616,7 +3614,7 @@ impl WalletServer {
         self.probe_write_endpoint(client, deadline)
             .await
             .map_err(|error| ToolError::Business(endpoint_refusal_result(&error)))?;
-        self.check_write_endpoint_ready(client, deadline)
+        stellar_agent_network::operational::operational_check(client, deadline)
             .await
             .map_err(|error| ToolError::Business(endpoint_refusal_result(&error)))?;
         stellar_agent_network::operational::read_within_readiness_deadline(
@@ -22794,7 +22792,7 @@ pub(crate) mod tests {
         /// Family-(b) tool names: the handler decodes once and builds legs via a
         /// shared builder before calling `dispatch_gate_with_value`. Mirrors the
         /// `value_kind = "moves_value"` handlers in `dex_trade.rs`,
-        /// `vault.rs`, `x402_create_payment.rs`, `x402_authenticated_payment.rs`.
+        /// `vault.rs`, `x402_create_payment.rs`.
         const FAMILY_B_TOOLS: &[&str] = &[
             "stellar_dex_trade",
             "stellar_defindex_vault_deposit",
@@ -24161,38 +24159,35 @@ pub(super) mod restricted_nonce_tests {
         );
     }
 
-    /// Rules 6 & 8 MCP matrix (both builds): all eight classic MCP tools (both
-    /// commit argument forms) and both x402 tools refuse a
-    /// `ProtectionSetting::MainnetEquivalent` testnet profile with
-    /// `profile.protected_writes_unavailable` before any RPC, signing, or state effect.
+    /// Direct calls in both commit forms need verified enablement before RPC.
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
-    async fn protected_testnet_public_write_latch_matrix() {
+    async fn protected_testnet_requires_write_evidence() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let rpc = wiremock::MockServer::start().await;
         let source = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x71; 32]);
         let mut profile = stellar_agent_core::profile::schema::Profile::builder_testnet_named(
-            "mcp-prot-testnet-latch",
-            "svc-mcp-prot-latch",
+            "mcp-prot-testnet",
+            "svc-mcp-protected",
             &source,
             "nonce-svc",
-            "mcp-prot-testnet-latch",
+            "mcp-prot-testnet",
         )
         .rpc_url(rpc.uri())
         .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
         .with_noop_engine()
         .build();
-        profile.audit_log_path = sandbox.path().join("prot-latch.audit.jsonl");
+        profile.audit_log_path = sandbox.path().join("protected.audit.jsonl");
         let server = WalletServer::new(profile).unwrap();
         assert_all_mcp_value_tools_refuse_before_effects(
             &server,
             &rpc,
             "stellar:testnet",
-            "profile.protected_writes_unavailable",
+            "network.mainnet_write_forbidden",
         )
         .await;
     }

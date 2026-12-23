@@ -7,7 +7,7 @@ Selected installation verification grants evidence, not signing capability.
 It checks stored, supplied and verified protection requirements, actual chain,
 and consumed primary/oracle configuration. It does not probe endpoint health.
 Protected testnet V1 initialization authors an actual-chain unsigned draft.
-Enrollment and installation enablement work in both builds; runtime writes remain latched.
+Enrollment and installation enablement work in both builds.
 
 See [Mainnet configurations and scope](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/getting-started.md#mainnet-configurations-and-scope)
 for build configuration, admitted operations, and exclusions.
@@ -325,14 +325,18 @@ At the MCP boundary, account, strkey, and contract-id fields inside a deny reaso
 are redacted before they cross the wire. Policy deny states that an attacker could
 otherwise probe are collapsed. The commit-path verifier maps missing, expired,
 and invalid approvals onto `policy.approval_required`, so a caller cannot tell
-which of those states a nonce is in. A live rejection keeps `policy.approval_rejected`. A live consumed testnet
-approval, an approval held by a submission receipt, and a mainnet proof of
-another operation keep `policy.approval_consumed`. A repeated mainnet proof of a
-completed payment returns `policy.approval_required`. Off mainnet, an
-entry with a non-canonical payment destination or an inconsistent recovery
-binding keeps `approval.entry_inconsistent`. On mainnet, a revoked approval
-keeps `approval.revoked`. A verified approval whose queued consent row has no
-Delivered evidence keeps `approval.consent_undelivered`.
+which of those states a nonce is in. A live rejection keeps `policy.approval_rejected`. An approval held by
+a submission receipt keeps `policy.approval_consumed`.
+
+On a protected profile, a proof of another operation keeps
+`policy.approval_consumed`, and a repeated proof of a completed payment returns
+`policy.approval_required`. A revoked approval keeps `approval.revoked`. A
+verified approval whose queued consent row has no exact Delivered evidence keeps
+`approval.consent_undelivered`.
+
+On standard testnet, a live consumed approval keeps `policy.approval_consumed`.
+An entry with a non-canonical payment destination or an inconsistent recovery
+binding keeps `approval.entry_inconsistent`.
 
 Agent rule: do not depend on argument values appearing in the audit log; they do
 not. Correlate with `request_id`, the envelope hash, and `arg_keys`.
@@ -416,8 +420,8 @@ Toolset-routed payments use two distinct controls, and only one is suppressible:
 - The **per-action payment approval** (`PaymentSimulated`) fires on a
   toolset-routed payment when the stricter of the routed and outer policy
   decisions requires approval. Its attestation binds the actual executed
-  envelope, or on mainnet the stored intent of a payment that `stellar_pay`
-  prepared.
+  envelope, or on a protected profile the stored intent of a direct or toolset
+  payment.
 
 A matching grant requires a version 3 HMAC that verifies under the profile's
 attestation key and profile/chain binding. It must be unexpired, with a lifetime
@@ -563,7 +567,7 @@ Reset refuses while an intent remains open or retained. A closed and pruned inte
 
 Timelock envelopes carry an exact maximum ledger before signing. The maximum ledger is exclusive.
 
-Snapshots containing signed intents or intent links require version 9 or later. Total-budget intent legs require version 16 or later. Writes use at least version 18 and preserve every committed higher floor. Contract payment provenance requires version 19; explicit operation provenance requires version 20; explicit approval origin requires version 21; pair ownership and checked sequence release provenance require version 22. Records missing required intent fields refuse as unreadable. Readers that cannot account for the format refuse current and prepared snapshots.
+Snapshots containing signed intents or intent links require version 9 or later. Total-budget intent legs require version 16 or later. Writes use at least version 18 and preserve every committed higher floor. Contract payment provenance requires version 19; explicit operation provenance requires version 20; explicit approval origin requires version 21; pair ownership and checked sequence release provenance require version 22; the home domain of an authenticated x402 payment requires version 23. Records missing required intent fields refuse as unreadable. Readers that cannot account for the format refuse current and prepared snapshots.
 
 ## Signer identity before key access
 
@@ -580,7 +584,6 @@ expected-source/pin checks precede eager keyring seed access, and the derived ke
 is still checked afterward. The source passed to final signer construction must
 match enrolled Agent or FeePayer evidence. These checks grant no write authority.
 Protected-testnet binding is an operator ceremony in both builds.
-Runtime writes there currently refuse with `profile.protected_writes_unavailable`.
 
 Enrollment is an explicit operator ceremony. Signer enrollment derives and
 persists one zeroizing environment snapshot. Repair validates the raw pin and
@@ -588,5 +591,4 @@ expected address before keyring initialization, classifies one stored identity
 snapshot before seed access, and writes only a missing record after the seed
 matches. Owner enrollment zeroizes historical existence-probe bytes, including
 the owned string's spare capacity, on normal
-and force paths. Enrollment does not establish an owner binding or remove the
-protected-testnet write latch.
+and force paths. Enrollment does not establish an owner binding.

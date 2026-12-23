@@ -1584,7 +1584,7 @@ pub fn read_mainnet_view_on_disk(
 /// - [`ProfileLoadError::NotFound`] only when no directory entry exists at the
 ///   profile path. A lookup that fails for any other reason, such as a
 ///   directory without search permission, returns
-///   [`ProfileLoadError::Extraction`], so the write latch never admits it.
+///   [`ProfileLoadError::Extraction`].
 /// - [`ProfileLoadError::TomlSyntax`] or [`ProfileLoadError::Extraction`] when
 ///   the file cannot be read or parsed, a dangling symlink included.
 /// - [`ProfileLoadError::VersionUnsupported`],

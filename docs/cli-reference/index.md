@@ -97,7 +97,7 @@ require distinct checked evidence. Sequence release alone grants no retry or bud
 
 Signing commands take a mutually exclusive signer-source group. Exactly one source is selected:
 
-- The secret-env flag: the name of an environment variable holding the source account S-strkey. Set the variable as [Pass a secret seed](../getting-started.md#pass-a-secret-seed) shows; pass the variable name, never the secret itself. Its spelling is `--secret-env` on `pay`, `claim`, and `accounts create`, `--deployer-secret-env` on `accounts deploy-c` and `smart-account deploy-*`, `--signer-secret-env` on the `smart-account` commands, and `--rule-signer-ed25519-secret-env` on `smart-account execute`; the per-group pages give the exact spelling. Protected profiles (mainnet and protected testnet) refuse runtime environment seeds with `validation.mainnet_secret_env_refused` before identity preflight, keyring reads, or requests. On mainnet, `pay`, `claim`, and `accounts create` sign with the enrolled seed in the keyring when no signer flag is given; protected-testnet runtime writes remain latched.
+- The secret-env flag: the name of an environment variable holding the source account S-strkey. Set the variable as [Pass a secret seed](../getting-started.md#pass-a-secret-seed) shows; pass the variable name, never the secret itself. Its spelling is `--secret-env` on `pay`, `claim`, and `accounts create`, `--deployer-secret-env` on `accounts deploy-c` and `smart-account deploy-*`, `--signer-secret-env` on the `smart-account` commands, and `--rule-signer-ed25519-secret-env` on `smart-account execute`; the per-group pages give the exact spelling. Protected profiles (mainnet and protected testnet) refuse runtime environment seeds with `validation.mainnet_secret_env_refused` before identity preflight, keyring reads, or requests. On a protected profile, `pay`, `claim`, and `accounts create` sign with the enrolled seed in the keyring when no signer flag is given.
 - `--sign-with-ledger`: sign with a connected Ledger hardware device.
 - `--account-index <INDEX>`: the BIP-44 account index for the Ledger derivation path. Default `0`.
 
@@ -165,12 +165,11 @@ consent.
 
 Without a signed approval origin, mainnet and protected Stellar Testnet profiles use the localhost passkey page for local consent.
 Both builds support this consent without granting transaction-signing authority.
-Protected-testnet signing and submission remain unavailable.
 Protected-testnet remote selection uses the verified current policy's signed origin and the shared protected remote admission checks.
 Mainnet signed-origin consent retains its HTTPS listener.
-Headless consent on a local protected profile requires operator-open mode. Local protected consent refuses `--yes` and `--no-open`. Mainnet remote consent requires a signed approval origin.
+Headless consent on a local protected profile requires operator-open mode. Local protected consent refuses `--yes` and `--no-open`. Protected remote consent requires a signed approval origin.
 Without a display, local protected consent needs `--open-by-operator`, which prints the localhost URL once without invoking a browser opener.
-For mainnet with a signed approval origin, the HTTPS listener serves consent using an owner-pinned credential.
+For a protected profile with a signed approval origin, the HTTPS listener serves consent using an owner-pinned credential.
 The CLI prints the signed approval link without opening a browser or requiring a display.
 Ledger signing also requires this passkey ceremony when the CLI policy requires approval.
 After the ceremony the CLI verifies the consent against its durable record and exits 1 before signing on any refusal.
@@ -202,7 +201,6 @@ Standard testnet approvals retain version 4 and their terminal and remote paths.
 
 Protected testnet refuses `--yes` with `approval.presence_required`:
 `approve --yes is refused on a protected testnet profile; approval requires a verified assertion from a passkey in the owner-signed policy.`
-Protected-testnet execution remains unavailable.
 
 `network.mainnet_write_forbidden` means the build, operation, or selected context
 has no admitted path. Missing CLI engine, verified policy, or enablement is an
@@ -258,7 +256,7 @@ Authorized signing and submission independently check sealed authorization.
 
 `stellar-agent profile halt <name>` stops the agent actions on a profile that sign or submit until `stellar-agent profile resume <name>` runs. After applicable structural, build, and endpoint refusals, every halted verb that signs or submits refuses with `profile.halted` and exits `1`. The refusal comes after the reconciled profile load and before the verb reads a signer or sends a request. The message names the halt time, the operator's reason, and the resume command. A halt marker that exists but cannot be read refuses the same verbs with `profile.halt_unreadable`.
 
-Read-only commands, `pay --build-only` and `claim --build-only` on standard testnet, `smart-account migrate-verifier --dry-run`, the operator ceremonies (`profile sign-policy`, `profile enroll-*`, `profile rotate-*`), `approve`, and the verbs that only record or reconcile local state (`mpp receipt record`, `mpp settlement reconcile`, `mpp state prune`, `tx status`) keep working. [`profile halt`](profile-and-governance.md#profile-halt-name---reason-reason) lists every refused verb. On protected testnet (`protections = "mainnet-equivalent"`), the listed verbs that sign or submit refuse after the halt check with `profile.protected_writes_unavailable`. Staged `pay` and `claim` refuse **before the halt check** on either protected profile. Mainnet returns `network.mainnet_write_forbidden` and protected testnet returns `profile.protected_writes_unavailable`.
+Read-only commands, `pay --build-only` and `claim --build-only` on standard testnet, `smart-account migrate-verifier --dry-run`, the operator ceremonies (`profile sign-policy`, `profile enroll-*`, `profile rotate-*`), `approve`, and the verbs that only record or reconcile local state (`mpp receipt record`, `mpp settlement reconcile`, `mpp state prune`, `tx status`) keep working. [`profile halt`](profile-and-governance.md#profile-halt-name---reason-reason) lists every refused verb. Staged `pay` and `claim` refuse **before the halt check** on either protected profile. Mainnet returns `network.mainnet_write_forbidden` and protected testnet returns `profile.protected_writes_unavailable`.
 
 ## Endpoint identity before the first read
 
@@ -288,7 +286,7 @@ The probe is retried with bounded exponential backoff inside the pre-send budget
 
 After the identity check, `pay`, `claim`, sponsored `accounts create`, and `trustline` check that the endpoint reports a healthy status and that its latest ledger closed within 60 seconds of the host clock. An endpoint that fails the check is refused with `network.endpoint_not_ready`, and the message names the reason. The check runs before the first account read. Mainnet `pay`, `claim`, and sponsored `accounts create` repeat it with a fresh deadline after reservation reconciliation, policy reload, and operation start. The source account read shares that fresh deadline. On testnet and mainnet, a matched floor on these four verbs adds a readiness check and observed source read under a separate readiness deadline. The mainnet summary of a canonical record renders the stored intent and has no ledger line. The summary of an envelope record names the ledger of the last check before the build.
 
-Supported protocol versions are 29 and 30. Profile-aware probes enforce this range on protected Testnet and Mainnet, returning `network.unsupported_protocol_version` outside it. Standard Testnet profile probes warn instead. Compatibility probes also warn for matching Testnet or custom passphrases; they have no profile protection input. Ordinary submission refuses Mainnet before this rule. Without `mainnet-write`, public Mainnet write probes refuse before a request, even with an expired deadline. Protected Testnet runtime writes remain latched.
+Supported protocol versions are 29 and 30. Profile-aware probes enforce this range on protected Testnet and Mainnet, returning `network.unsupported_protocol_version` outside it. Standard Testnet profile probes warn instead. Compatibility probes also warn for matching Testnet or custom passphrases; they have no profile protection input. Ordinary submission refuses Mainnet before this rule. Without `mainnet-write`, public Mainnet write probes refuse before a request, even with an expired deadline.
 
 The layer then verifies the envelope's signatures against that network. It fetches the ed25519 signer sets of the transaction source account and of every distinct operation-level source account in one `getLedgerEntries` call (for a fee-bump, the fee source answers for the outer signatures and the inner transaction's sources for the inner ones); an account absent from the ledger is refused with `network.account_not_found` before anything is sent, unless the transaction itself creates it, in which case its own master key is the signer it will have at apply time and no ledger entry is needed. Every decorated signature must then verify: the SEP-23 signing payload is rebuilt under the network id the endpoint reported and checked against the gathered signers whose key hint matches.
 

@@ -1053,7 +1053,7 @@ mod tests {
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
         use ed25519_dalek::{Signature, VerifyingKey};
         use stellar_agent_core::policy::state_lock::StateLockError;
-        use stellar_agent_core::profile::{caip2::Caip2, protections};
+        use stellar_agent_core::profile::caip2::Caip2;
 
         let agent_key = SigningKey::from_bytes(&[21; 32]);
         let agent = agent_key.verifying_key().to_bytes();
@@ -1355,8 +1355,7 @@ mod tests {
                     assert!(vk.verify_strict(&wrong_digest, &signature).is_err());
                 }
 
-                // The enrolled-signer verifier accepts the bound record in both feature states,
-                // while the runtime write latch remains intact for protected testnet.
+                // The enrolled-signer verifier accepts the bound record in both feature states.
                 let enrolled = stellar_agent_network::keyring::enrolled_signer(
                     "v",
                     &home.path().join("profiles"),
@@ -1367,14 +1366,6 @@ mod tests {
                 )
                 .expect("enrolled-signer verifier must accept freshly bound record");
                 assert_eq!(enrolled.public_key(), agent);
-                if protected_testnet {
-                    let latch =
-                        protections::runtime_write_latch("v", profile.protection_requirements())
-                            .expect_err(
-                                "binding must not remove the protected-testnet runtime latch",
-                            );
-                    assert_eq!(latch.code(), "profile.protected_writes_unavailable");
-                }
 
                 // 4. Idempotent repeat returns bound=false, unchanged bytes, no write, no new audit row.
                 let writes = std::cell::Cell::new(0usize);

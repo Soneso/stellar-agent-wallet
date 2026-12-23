@@ -18,7 +18,7 @@
 //! reads and the awaited outcome report; it drops when the workflow returns
 //! or its future is dropped. Checked Testnet grants
 //! exist in both builds. Mainnet grants are uninhabited without
-//! `mainnet-write`. Public protected-Testnet writes stay latched.
+//! `mainnet-write`.
 //!
 //! # Negative answers
 //!
@@ -1354,7 +1354,7 @@ impl From<SubmitGrant<Testnet>> for RecorderSubmitGrant {
 /// recovery or operator clear. The used authorization stays used.
 ///
 /// Checked Testnet authority is available in both builds. Mainnet authority
-/// is uninhabited without `mainnet-write`. Public protected-Testnet writes stay latched.
+/// is uninhabited without `mainnet-write`.
 ///
 /// # Errors
 ///

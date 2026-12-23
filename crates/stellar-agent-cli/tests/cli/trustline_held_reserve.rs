@@ -13,6 +13,7 @@
     reason = "test assertions"
 )]
 
+use stellar_agent_stablecoin::pins::USDC_TESTNET_ISSUER as TESTNET_ISSUER;
 use stellar_agent_test_support::xdr_fixtures::{
     account_entry_xdr, account_ledger_key_xdr, trustline_entry_xdr, trustline_ledger_key_xdr,
 };
@@ -22,9 +23,6 @@ use crate::v1_ceremony::{IsolatedHome, Keypair, policy_document, policy_rule};
 
 const SIGNER_SEED: [u8; 32] = [0x14; 32];
 const OWNER_SEED: [u8; 32] = [0x24; 32];
-
-/// The testnet issuer the wallet pins for USDC.
-const TESTNET_ISSUER: &str = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
 
 /// The signer's native balance: 1.6 XLM.
 const BALANCE: i64 = 16_000_000;

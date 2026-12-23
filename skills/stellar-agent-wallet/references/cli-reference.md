@@ -4,7 +4,7 @@ See [Mainnet configurations and scope](https://github.com/Soneso/stellar-agent-w
 for build configuration, admitted operations, and exclusions.
 
 The four classic CLI writes reconcile the profile, check structural/build
-refusal, validate endpoint flags, then check disk halt and the loaded latch.
+refusal, validate endpoint flags, then check disk halt and the loaded protections.
 Mainnet staged pay/claim refuses in both builds. Protected testnet staged pay and claim refuse
 with `profile.protected_writes_unavailable` before flags or halt. Mainnet Friendbot creation returns
 `network.friendbot_mainnet_forbidden` before flags or halt in both builds.
@@ -55,10 +55,9 @@ authorization and verifies consent before signing.
 CLI trustline clawback opt-in creates separate pending consent after policy
 allows the action.
 Passkey registration creates a pending ceremony entry too.
-Every transaction-signing or submitting verb retains the halt check and the
-protected-testnet write latch (`profile.protected_writes_unavailable`).
-Smart-account writes and `pool init` refuse mainnet and protected testnet
-independently of the latch. This includes deployment with `--dry-run`.
+Every transaction-signing or submitting verb checks halt unless it refuses earlier.
+Smart-account writes and `pool init` refuse mainnet and protected testnet.
+This includes deployment with `--dry-run`.
 Reads, key, policy, and approval ceremonies, and CLI state recording and
 reconciliation stay usable while halted or on a protected testnet profile.
 
@@ -82,7 +81,8 @@ Unset the `STELLAR_AGENT_*` variable the refusal names. On every chain that cove
 | `auth.enrolled_signer_unpinned` | A protected profile's enrolled pin is a placeholder or malformed. Correct a malformed `mcp_signer_default.account`, then run `stellar-agent profile enroll-signer --profile <name>`. |
 | `auth.enrolled_signer_mismatch` | The derived key differs from the enrolled identity. Use the enrolled seed, Ledger account, or keyring entry. |
 | `profile.mainnet_requires_explicit_profile` | A mainnet profile or a protected testnet profile was selected by the environment or the default source. Supply `--profile <name>`. |
-| `profile.protected_writes_unavailable` | A protected testnet profile (`protections = "mainnet-equivalent"`) refuses runtime signing and submission, and every MCP tool that is not read-only. |
+| `profile.protected_writes_unavailable` | This action is unsupported on protected testnet. |
+| `profile.mainnet_enablement_invalid` | Check the binding named in the message. If the stored profile gained mainnet protections, restart the command or server. |
 
 ## Invocation and global model
 
@@ -122,7 +122,7 @@ These recur with the same meaning across groups:
 | `--secondary-rpc-url <URL>` | Standard-testnet override; refused on protected profiles; credentials refused; sends no keyring credential | profile secondary |
 | `--timeout-seconds <SECONDS>` | Bounds submission and simulation. On `pay`, `claim`, sponsored `accounts create`, and `trustline`, it bounds the send and the confirmation poll; each CLI endpoint identity check and readiness check (including mainnet's post-consent pre-mint readiness check) gets its own fixed 30-second budget. The submit layer's identity probe and signer-set read share a separate 30-second budget. On mainnet, an earlier signed send-by deadline ends that submission budget with `network.mainnet_authorization_refused` | `60`; on those four, the profile's `submit_timeout_seconds`, then `60` |
 | `--output <FORMAT>` | `json` (default) or `table`; not accepted on every command | `json` |
-| `--business-id <ID>` | Names one value operation on `pay`, `claim`, `trustline` and `accounts create`; required on mainnet, validated when supplied elsewhere | none |
+| `--business-id <ID>` | Names one value operation on `pay`, `claim`, `trustline` and `accounts create`; required on a protected profile, validated when supplied on standard testnet | none |
 
 Success output from these verbs echoes a supplied id in `data.business_id`
 on mainnet and testnet. The field is omitted when no id is supplied.
@@ -160,7 +160,7 @@ Enroll signer and owner identities, enable the installation, and sign a v2 polic
 Valid pin and audit state, required witnesses, and per-action authorization remain
 necessary. [The policy guide](profiles-and-keys.md#mainnet-policy-body) lists the fields.
 
-On mainnet the four verbs require `--business-id <ID>`: 1 to 64 printable
+On a protected profile the four verbs require `--business-id <ID>`: 1 to 64 printable
 ASCII characters without a space. The run looks the id up before the
 confirmation ceremony. A retained operation prints its stored state and does
 no new work. Its `data` holds `status: "replayed"`, `business_id`, `operation`
@@ -208,7 +208,6 @@ Standard testnet approvals retain version 4 and their terminal and remote paths.
 
 Protected testnet refuses `--yes` with `approval.presence_required`:
 `approve --yes is refused on a protected testnet profile; approval requires a verified assertion from a passkey in the owner-signed policy.`
-Protected-testnet execution remains unavailable.
 
 `network.mainnet_write_forbidden` means the build, operation, or selected context
 has no admitted path. Missing CLI engine, verified policy, or enablement is an
@@ -281,7 +280,7 @@ The submit layer does not take the declared network on trust. Before sending, it
 
 An endpoint refusal precedes every refusal that follows a read: a missing account or claim entry, a policy denial, the audit pre-flight, and the amount, asset, and fee checks. `pool init` runs its audit pre-flight before the check. The full payment pipeline validates the asset and amount before endpoint identity and reservation reconciliation. A sponsored creation also validates both accounts there; on standard testnet it reads the sponsor before the reconcile. Fee validation follows reconciliation. A `claim` or `trustline` refused at the early check carries no preview. Each check gets a budget of its own: the 30-second pre-send budget on `pay`, `claim`, `accounts create`, and `trustline`, and `--timeout-seconds` on `pool init`. `--build-only` checks before its reads. `--sign-only` checks before the account reads of an envelope it decodes and signs an envelope it cannot decode without any request.
 
-This release supports protocol versions 29 and 30. Profile-aware probes enforce this range on protected testnet and mainnet. Standard testnet and matching custom-passphrase probes log a warning outside it. Ordinary submission refuses mainnet before this rule. Public mainnet write probes without `mainnet-write` refuse before any request. Protected-testnet runtime writes remain latched.
+This release supports protocol versions 29 and 30. Profile-aware probes enforce this range on protected testnet and mainnet. Standard testnet and matching custom-passphrase probes log a warning outside it. Ordinary submission refuses mainnet before this rule. Public mainnet write probes without `mainnet-write` refuse before any request.
 
 It verifies every decorated signature against the endpoint network id. Verification uses the ed25519 signer sets of the transaction source and each operation source. An account absent from the ledger reports `network.account_not_found`. A signature that fails under the endpoint network but verifies under mainnet uses `network.envelope_signed_for_mainnet`. Verification under neither uses `network.envelope_signature_unverifiable`. Missing signatures use `network.envelope_unsigned`, including either fee-bump signature set. Every signature must pass and each signature set must have at least one, so an envelope signed for one network cannot be submitted under another network's passphrase.
 
@@ -293,7 +292,7 @@ Account-management group. Subcommands: `create`, `deploy-c`.
 
 ### `accounts create [NEW_G_STRKEY] [flags]`
 
-Creates a new account in one of two mutually exclusive modes: sponsored `CreateAccount`, or Friendbot funding. Sponsored mode signs with the sponsor key. Friendbot mode signs nothing and needs no key. Configured sponsored mainnet creation requires feature-enabled authorization. Friendbot refuses mainnet with `network.friendbot_mainnet_forbidden` and protected testnet with `profile.protected_writes_unavailable`. Sponsored creation on a protected profile requires an existing destination G-strkey. On mainnet, feature-on `--generate` uses `accounts.create.generate_refused_on_mainnet` after the signer flags and the mainnet write context are checked, so their refusals answer first; feature-off builds refuse before all of them with `network.mainnet_write_forbidden`.
+Creates a new account in one of two mutually exclusive modes: sponsored `CreateAccount`, or Friendbot funding. Sponsored mode signs with the sponsor key. Friendbot mode signs nothing and needs no key. Configured sponsored mainnet creation requires feature-enabled authorization. Friendbot refuses mainnet with `network.friendbot_mainnet_forbidden` and protected testnet with `profile.protected_writes_unavailable`. Sponsored creation on a protected profile requires an existing destination G-strkey. On protected testnet and on mainnet with `mainnet-write`, `--generate` returns `accounts.create.generate_refused_on_mainnet` after the signer flags and protected write context pass. Without `mainnet-write`, mainnet refuses first with `network.mainnet_write_forbidden`.
 
 Argument groups (parser-enforced): mode (exactly one) `--sponsor` xor `--fund-with-friendbot`; account (exactly one) positional `<NEW_G_STRKEY>` xor `--generate`; signer (sponsored, at most one) `--secret-env` xor `--sign-with-ledger`. Standard testnet needs a signer flag. A protected profile without one signs with the enrolled keyring seed.
 
@@ -309,7 +308,7 @@ Argument groups (parser-enforced): mode (exactly one) `--sponsor` xor `--fund-wi
 | `--friendbot-url <URL>` | Friendbot endpoint (Friendbot mode); validated against the allow-list (`friendbot.stellar.org`, `friendbot-futurenet.stellar.org`), refusing others with `network.rpc_unreachable` | `https://friendbot.stellar.org` |
 | `--network` / `--fee` / `--timeout-seconds` / `--rpc-url` / `--output` | shared (sponsored mode) | as above |
 
-The sponsor public key must match the public key derived from the signer. An invalid `--sponsor` refuses with `validation.address_invalid` before any request. A sponsored creation refuses a starting balance below two base reserves (1 XLM), zero and negative amounts included, with `validation.starting_balance_below_reserve` before any request. After the policy decision, a sponsor that cannot spend the starting balance and the fee above its own reserve refuses with `ledger.insufficient_balance`. This check precedes the fee cap. If the signed policy changes between its evaluation and the submission record on standard testnet, the creation refuses with `submission.record_unavailable` before the signer. On mainnet the business id lookup precedes the sponsor read and the fee read. A repeated id resumes an operation that can still go on, such as one waiting for approval; the run then reads the sponsor and an `auto` fee again and can sign and send. For any other operation it prints the stored state without those reads.
+The sponsor public key must match the public key derived from the signer. An invalid `--sponsor` refuses with `validation.address_invalid` before any request. A sponsored creation refuses a starting balance below two base reserves (1 XLM), zero and negative amounts included, with `validation.starting_balance_below_reserve` before any request. After the policy decision, a sponsor that cannot spend the starting balance and the fee above its own reserve refuses with `ledger.insufficient_balance`. This check precedes the fee cap. If the signed policy changes between its evaluation and the submission record on standard testnet, the creation refuses with `submission.record_unavailable` before the signer. On a protected profile the business id lookup precedes the sponsor read and the fee read. A repeated id resumes an operation that can still go on, such as one waiting for approval; the run then reads the sponsor and an `auto` fee again and can sign and send. For any other operation it prints the stored state without those reads.
 
 `--generate` prints the new account's seed in `data.secret_key`; the command output holds the seed, so do not write it to a log or a shared terminal. A run that fails after the send returns no seed, although the account can exist. To exclude that loss, create and save the key first and pass its G-strkey.
 
@@ -398,7 +397,7 @@ A version 2 policy's `memo_binding` criterion can require an exact memo kind and
 | `--memo-text <STRING>` | Memo text (UTF-8, up to 28 bytes; control characters, Unicode format characters, and line or paragraph separators are refused with `validation.memo_control_character`) | none |
 | `--memo-id <U64>` | Memo ID (u64 decimal) | none |
 | `--memo-hash <64_HEX>` / `--memo-return <64_HEX>` | Memo hash / return hash (32 bytes) | none |
-| `--secret-env <VAR>` | Env-var name holding source S-strkey; refused on protected profiles; mainnet signs with the enrolled seed in the keyring | none |
+| `--secret-env <VAR>` | Env-var name holding source S-strkey; protected profiles refuse this flag and default to the enrolled keyring seed | none |
 | `--sign-with-ledger` / `--account-index <INDEX>` | Ledger signer / BIP index | `false` / `0` |
 | `--build-only` / `--sign-only <XDR>` / `--submit-only <XDR>` | Stage selection (at most one) | none |
 | `--profile <NAME>` | Profile whose policy engine, keys, and audit writer to use | `STELLAR_AGENT_PROFILE`, else `default` |
@@ -444,7 +443,7 @@ refuses with `validation.memo_required` before signing or sending.
 
 On standard testnet, when policy supplies value effects, `pay` reloads the signed policy before recording a full or `--submit-only` payment. A changed policy digest stops the payment with `submission.record_unavailable` before reservation or submission. The full command has already signed. Review the current policy before retrying.
 
-Before the transaction is sent, `pay` records it as submitted with an unknown outcome: a submission receipt, a spending-window reservation under a policy with a stateful criterion, and a `value_action_pending` audit row. On mainnet, a primary-only `SUCCESS` answer is an observation: the receipt remains `pending` without a final ledger and the operation remains `sent_outcome_unknown` until checked paired recovery establishes the outcome. A submission that ends without a confirmed outcome (the deadline passed, the endpoint reported an unexpected status, or a transport failure struck during or after the send) exits 1 with `submission.tx_timeout`, keeps that record, and carries the full transaction hash in `error.details`. The transaction may still apply. Resolve it with `tx status <HASH>`, never by rebuilding and re-sending: on standard testnet, a second submission for the same source account and sequence is refused with `submission.tx_already_submitted` while the first stands, and so is a resend of the same signed bytes the spending window already holds. On mainnet, an unresolved owner at that source and sequence refuses before signing with `submission.tx_already_submitted`, carrying only the blocking owner's `error.details.tx_hash` (including an owner without a receipt) and `recovery.retry_time_unavailable: "MissingBound"`, with no losing `envelope_hash` or losing bound. The same applies to `claim`, `accounts create`, `trustline`, `trade` and `vault`.
+Before the transaction is sent, `pay` records it as submitted with an unknown outcome: a submission receipt, a spending-window reservation under a policy with a stateful criterion, and a `value_action_pending` audit row. On a protected profile, a primary-only `SUCCESS` answer is an observation: the receipt remains `pending` without a final ledger and the operation remains `sent_outcome_unknown` until checked paired recovery establishes the outcome. A submission that ends without a confirmed outcome (the deadline passed, the endpoint reported an unexpected status, or a transport failure struck during or after the send) exits 1 with `submission.tx_timeout`, keeps that record, and carries the full transaction hash in `error.details`. The transaction may still apply. Resolve it with `tx status <HASH>`, never by rebuilding and re-sending: on standard testnet, a second submission for the same source account and sequence is refused with `submission.tx_already_submitted` while the first stands, and so is a resend of the same signed bytes the spending window already holds. On mainnet, an unresolved owner at that source and sequence refuses before signing with `submission.tx_already_submitted`, carrying only the blocking owner's `error.details.tx_hash` (including an owner without a receipt) and `recovery.retry_time_unavailable: "MissingBound"`, with no losing `envelope_hash` or losing bound. The same applies to `claim`, `accounts create`, `trustline`, `trade` and `vault`.
 
 In the operator's terminal, run this line on its own, paste the source-account seed when prompted, and press Enter. The line reads the seed from the terminal, so the operator runs it, not the agent.
 
@@ -587,7 +586,7 @@ For decoded claims, `balance_id` and `balance_id_hex72` give policy the same ID.
 | `<BALANCE_ID>` (positional) | A `B...` strkey, canonical 72-hex id, or bare 64-hex hash | none |
 | `--source <G_STRKEY>` (required) | Claiming account; also the transaction source | none |
 | `--fee <STROOPS\|auto[:pNN]>` | Classic fee selector | profile `classic_fee_per_op_stroops`, else 100 |
-| `--secret-env <VAR>` | Env-var name holding source S-strkey; refused on protected profiles; mainnet signs with the enrolled seed in the keyring | none |
+| `--secret-env <VAR>` | Env-var name holding source S-strkey; protected profiles refuse this flag and default to the enrolled keyring seed | none |
 | `--sign-with-ledger` / `--account-index <INDEX>` | Ledger signer / BIP index | `false` / `0` |
 | `--build-only` / `--sign-only <XDR>` / `--submit-only <XDR>` | Stage selection (at most one) | none |
 | `--profile <NAME>` | Profile whose policy engine, keys, and audit writer to use | `STELLAR_AGENT_PROFILE`, else `default` |
@@ -614,7 +613,6 @@ leaving the operation and approval unchanged. Use a new business ID for changed 
 Standalone `approve --id` and inbox consent show stored facts without a witness
 read; the wallet checks them against the second endpoint before signing.
 Ordinary testnet keeps skipped comparisons and legacy preparation remains unwitnessed.
-Protected-testnet public execution remains unavailable.
 
 Wrong response keys, internal IDs, entry kinds, malformed XDR and extra entries
 refuse with `protocol.xdr_codec_failed`. Asset codes are nonempty ASCII alphanumeric
@@ -876,7 +874,7 @@ enrollment next steps, mints no key material, and emits no audit row.
 `--profile <NAME>` resolves through `STELLAR_AGENT_PROFILE`, then `default`.
 `--network <testnet|mainnet>` defaults to `testnet`. `--protections <standard|mainnet-equivalent>` sets the protection level: on
 testnet, `mainnet-equivalent` writes schema version 3 with
-`protections = "mainnet-equivalent"` and a runtime-latch notice in `next_steps`.
+`protections = "mainnet-equivalent"`.
 Engine `noop` writes no policy. Engine `v1` authors an unsigned version 2 draft
 with `[protections]`, `chain = "stellar:testnet"` and a planned classic cap of
 10000 stroops. Enrollment, binding and owner signing remain explicit ceremonies.
@@ -953,8 +951,7 @@ Binds an enrolled signer on a profile with mainnet protections (mainnet or prote
 testnet) to its profile, chain, seed coordinate, and established owner. Both flags
 are required: `--profile <NAME>` selects the profile and `--owner-secret-env <VAR>`
 names the environment variable holding the owner's S-strkey. Binding is an operator
-ceremony available in both builds and grants no runtime write authority;
-protected-testnet runtime writes remain latched.
+ceremony available in both builds and grants no runtime write authority.
 
 Validation of profile protection, canonical signer service, and pinned G-strkey
 precedes keyring initialization, owner-env reads, metadata reads, and locking. The
@@ -994,7 +991,6 @@ mainnet enrollments, run `bind-signer` once before signing or starting an
 enabled MCP server in a build with mainnet writes. For an enabled testnet
 profile with mainnet protections, run `bind-signer` after signer and owner
 enrollment and before starting the MCP server in either build.
-The server still refuses writes on protected testnet.
 
 ### `profile policy-check`
 
@@ -1233,9 +1229,7 @@ and changes only the policy's nonce digest. On any other policy, `--rotate`
 binds in full, as the first run does. The old nonce is gone; sign the updated
 policy before using its binding. This recovers a run that stored the nonce but
 could not rewrite the policy. For a mainnet profile in a build without
-`mainnet-write`, the `next` list adds that writes require such a build. For a
-protected testnet profile, the `next` list adds that runtime writes stay latched
-with `profile.protected_writes_unavailable`, in both builds.
+`mainnet-write`, the `next` list adds that writes require such a build.
 
 An installation that holds a nonce but no pin refuses every mainnet write,
 and the ceremony refuses it with `policy.pin_absent`, with and without
@@ -1274,7 +1268,7 @@ reads the prerequisite state, keyring entries included, and writes no nonce,
 pin, policy change, or audit row.
 The restrictions are evaluated on the signed
 document the load read, also when the verified load then fails. Without a
-`[mainnet]` table the fee cap and every table restriction fail. When the
+`[protections]` or `[mainnet]` table the fee cap and every table restriction fail. When the
 verified load fails, `enablement` is `not_evaluated`. When no signed policy
 was read, the restrictions are `not_evaluated`, except a failed
 `approval_credentials`. The `enablement` check
@@ -1359,7 +1353,7 @@ record and preserves a matching one.
 A version 1 record refuses because repair does not prove ownership. On standard
 testnet it needs a new enrollment with `--force`; on protected profiles it needs
 `profile bind-signer`. Protected-testnet enrollment and binding remain operator
-ceremonies in both builds, while runtime writes remain latched. A record that names
+ceremonies in both builds. A record that names
 another key or role, or holds malformed data, refuses and the repair writes nothing.
 Remove that entry, then run the repair again. Enrollment refuses a foreign binding
 even with `--force` (`enroll_signer.identity_bound_elsewhere`) and a noncanonical
@@ -1373,7 +1367,7 @@ Missing pin uses `enroll_signer.repair_unpinned`; conflicts use
 
 `profile halt <NAME> [--reason <REASON>]` is the operator's emergency stop. It loads the profile, then writes `profiles/<name>.halt` in the data directory with `halted_at` and the reason, and records a `profile_halted` audit row. A profile that does not load is refused with the profile's load or reconciliation code and gets no marker; the reason is examined only after the profile loads. The marker is written before the row, so the halt holds even when the row cannot be written; `audit_row` in the result reports `written`, `queued`, or `not_written`. Halting again rewrites the marker. A blank `--reason` refuses with `validation.reason_empty`; one over 128 characters or with a control character refuses with `validation.reason_invalid`. A marker write or removal failure refuses with `io.halt_marker`.
 
-After applicable structural, build, and endpoint refusals, these refuse with `profile.halted` (exit `1`), before reading a signer or sending a request: `pay` and `claim` (each except `--build-only`), `accounts create` in both modes, `accounts deploy-c`, `trustline`, `trade`, `vault deposit` and `withdraw`, `mpp charge authorize`, `pool init`, `smart-account multicall` and `execute`, the `rules` and `signers` write verbs, `migrate-verifier` (except `--dry-run`), the four `deploy-*` commands, and `timelock schedule`, `cancel`, and `execute`. The MCP server refuses every tool that is not read-only from its next call. Read-only commands, `profile show`, `audit verify`, `profile sign-policy`, `profile policy add-counterparty`, the `enroll-*` and `rotate-*` subcommands, `approve`, and the verbs that only record or reconcile local state (`mpp receipt record`, `mpp settlement reconcile`, `mpp state prune`, `tx status`) keep working. An unreadable marker refuses the same actions with `profile.halt_unreadable`. A protected testnet profile (`protections = "mainnet-equivalent"`) refuses the same set of verbs and tools, except the staged `pay` and `claim` modes, after the halt check with `profile.protected_writes_unavailable`. The staged `pay` and `claim` modes, `--build-only` included, refuse with that code before the endpoint flags and the halt check.
+After applicable structural, build, and endpoint refusals, these refuse with `profile.halted` (exit `1`), before reading a signer or sending a request: `pay` and `claim` (each except `--build-only`), `accounts create` in both modes, `accounts deploy-c`, `trustline`, `trade`, `vault deposit` and `withdraw`, `mpp charge authorize`, `pool init`, `smart-account multicall` and `execute`, the `rules` and `signers` write verbs, `migrate-verifier` (except `--dry-run`), the four `deploy-*` commands, and `timelock schedule`, `cancel`, and `execute`. The MCP server refuses every tool that is not read-only from its next call. Read-only commands, `profile show`, `audit verify`, `profile sign-policy`, `profile policy add-counterparty`, the `enroll-*` and `rotate-*` subcommands, `approve`, and the verbs that only record or reconcile local state (`mpp receipt record`, `mpp settlement reconcile`, `mpp state prune`, `tx status`) keep working. An unreadable marker refuses the same actions with `profile.halt_unreadable`. On protected testnet, staged `pay` and `claim` modes, including `--build-only`, refuse with `profile.protected_writes_unavailable` before endpoint flags and halt.
 
 `profile resume <NAME>` loads the profile, reads the marker, appends a `profile_resumed` row, and removes the marker only after the row is written or queued in the audit outbox. A queued row is reported as `queued`, and a dropped tail of queued rows that carry no reference, such as halt and resume, is not detected before delivery. On a halted profile a marker that cannot be read, such as a directory at its path, refuses with `profile.halt_unreadable` and writes no row; the operator repairs the file or removes the path by hand. A row that cannot be appended refuses with its audit code and keeps the marker. A marker that cannot be removed after the row refuses with `io.halt_marker` and keeps the halt; fix the file and run `profile resume` again. A `profile_resumed` row records that the command ran; the marker file decides the state, and exit `1` means the profile is still halted. Resuming a profile that is not halted exits `0` with `halted: false` and `was_halted: false`.
 
@@ -1667,7 +1661,7 @@ when any are listed. No keyring access, no network calls.
 
 `data.profile` is present only when the name resolves to a saved profile, in `approve list` and `approve gc` alike. `data.expired_count` always reports the number of expired entries regardless of `--include-expired`, so the operator can tell whether `approve gc` is due even when expired entries are hidden.
 
-For a consumed x402 approval, the tombstone's `tx_hash` holds the payment digest. It is not a chain transaction hash. Mainnet payments hash the final envelope's base64 text. Standard testnet hashes the signed authorization entries' XDR vector. JSON reports it redacted in `summary.tx_hash_redacted`. Its table row reads `spent (X402Payment), payment digest <redacted digest>, outcome <outcome>`.
+For a consumed x402 approval, the tombstone's `tx_hash` holds the payment digest. It is not a chain transaction hash. Protected payments hash the final envelope's base64 text. Standard testnet hashes the signed authorization entries' XDR vector. JSON reports it redacted in `summary.tx_hash_redacted`. Its table row reads `spent (X402Payment), payment digest <redacted digest>, outcome <outcome>`.
 
 `attested` is `true` only for a request entry that holds unspent consent, and a `Consumed` entry reports `false`. To see that an approval was attested, read `approve status`, whose `state` is `attested` while the consent is unspent, or the `approval_attested` audit row.
 
@@ -1995,7 +1989,7 @@ On a mainnet profile no single endpoint answer settles a submission. Before its 
 
 A testnet target whose retained operation or tombstone opened with `mainnet-equivalent` protections follows the same no-primary rule from its cached results, whatever the profile's current setting. Checked recovery runs while the profile is protected and its enablement verifies. Without a checked decision, an attempt reports `UNKNOWN` and `NeedsEvidence` with its stored reason, and a tombstone without one reports `UNKNOWN` with no `recovery` object. Legacy reconciliation keeps a testnet hold pending without asking the primary when the operation that exposed it opened protected, or when no operation links it while the profile, its stored profile file, the window or a witness anchor shows protection. A status lookup of such an unlinked hold never asks the primary and reports `UNKNOWN` without a checked decision.
 
-The selectors resolve before settlement readiness. A target with protected opening requirements, every mainnet target and a protected testnet target, then reconciles, recovers and releases only after the profile's enablement verifies, with the primary and oracle clients built from the profile whose hosts the signed policy binds. A protected testnet target under a profile whose current requirements are standard runs none of these steps, without the check. When the signed policy has a `[mainnet]` table and the enablement does not verify, for example because the stored `rpc_url` or `oracle_provider_url` names another host, the verb refuses with `profile.mainnet_enablement_invalid` before any endpoint is asked. When the owner key or the signed policy does not load and the installation holds an enablement nonce, the verb refuses with that load's code, for example `policy.engine_unavailable` or `policy.owner_signature_invalid`, before any endpoint is asked. A protected profile without an enablement record, because its verified policy has no `[mainnet]` table or its installation holds no enablement nonce, runs none of these steps: the reservation stays as stored, and the answer uses checked stored evidence, or `UNKNOWN` for a wallet-owned mainnet or protected testnet subject; only an unrecorded hash uses the primary lookup. Without an enablement record the verb runs no recovery stage, so `--retry-recovery` has no effect. Ordinary testnet runs no recovery.
+The selectors resolve before settlement readiness. A target with protected opening requirements, every mainnet target and a protected testnet target, then reconciles, recovers and releases only after the profile's enablement verifies, with the primary and oracle clients built from the profile whose hosts the signed policy binds. A protected testnet target under a profile whose current requirements are standard runs none of these steps, without the check. When the signed policy has a `[protections]` or `[mainnet]` table and the enablement does not verify, for example because the stored `rpc_url` or `oracle_provider_url` names another host, the verb refuses with `profile.mainnet_enablement_invalid` before any endpoint is asked. When the owner key or the signed policy does not load and the installation holds an enablement nonce, the verb refuses with that load's code, for example `policy.engine_unavailable` or `policy.owner_signature_invalid`, before any endpoint is asked. A protected profile without an enablement record, because its verified policy has no `[protections]` or `[mainnet]` table or its installation holds no enablement nonce, runs none of these steps: the reservation stays as stored, and the answer uses checked stored evidence, or `UNKNOWN` for a wallet-owned mainnet or protected testnet subject; only an unrecorded hash uses the primary lookup. Without an enablement record the verb runs no recovery stage, so `--retry-recovery` has no effect. Ordinary testnet runs no recovery.
 
 Once the accounting horizon passes, an admitted status lookup or a later dispatch pass commits the accounting expiry and projects it onto the receipt. A `pending` or `ambiguous` receipt becomes `ambiguous`, with `release_code` `submission.accounting_expired` and the decision identifier as `settlement_decision_id`. A missing receipt is restored in that form. The chain outcome stays unknown.
 
@@ -2016,8 +2010,8 @@ A reported failure or missing transaction alone does not release possible spendi
 A reported success time does not backdate accounting. Unlinked untimed exposure has no accounting horizon. Checked recovery cannot prove its non-inclusion. Its window entries remain reserved after every endpoint report, including success, until checked recovery proves inclusion or an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
 An untimed operator clear releases the window capacity of unlinked untimed entries; every operator clear keeps `total_budget` debits charged. Classified bound signed-intent window legs retain their ledger-witness horizon after clear. Intents without an authenticated purpose or execution bound count indefinitely.
 
-Classic mainnet envelopes carry a deadline at most 120 seconds after
-construction. For a canonical record, consent covers the stored intent.
+Classic envelopes of protected profiles carry a deadline at most 120 seconds after
+construction, and a send starts only with more than 30 seconds left. For a canonical record, consent covers the stored intent.
 After the confirmation, `pay`, `claim`, `trustline`, and sponsored
 `accounts create` rebuild its envelope with a fresh sequence, the fee their
 `--fee` choice gives now, and a new deadline. Without `--fee`, all four use the profile's current
@@ -2046,7 +2040,7 @@ The verb first selects its target from local state on either network: the receip
 
 An authenticated hold without a time bound is cleared with `--acknowledge` and `--acknowledge-unbounded` on every network, whatever its receipt records and whatever the endpoint or the oracle reported before or during the clear. With `--acknowledge` alone it is refused with `submission.unbounded_exposure`. The clear row records `unbounded_exposure: true` before capacity changes, and the clear marks the hold's entries cleared. The output and the row carry `reservation_released: true` only when an unlinked untimed window entry stops counting. A hold of bound signed-intent bookkeeping alone reports `false`: the intent's legs keep their charge. An endpoint or oracle that cannot answer still refuses. A receipt that records `success`, `failed` or `reorged` keeps that record through the reconciliation. When the endpoint now reports `SUCCESS` for a receipt that records another answer, or `NOT_FOUND` below its retention floor, the clear row's `evidence` records that answer: `submission.reported_success` or `submission.retention_expired`.
 
-Outside an interrupted-clear resume, a record recorded as `success`, `reorged` or `cleared_by_operator`, or as `failed` under a held reservation, is refused with `submission.not_clearable`. So is an endpoint answer of `SUCCESS`, an answer of `FAILED` for a held reservation, and an endpoint that cannot answer at all. With `--acknowledge`, a `cleared_by_operator` receipt, or an unheld `success` or `reorged` receipt, linked to a `sent_outcome_unknown` operation whose attempt's time bound is open refuses first with `submission.still_pending`. With `--acknowledge`, an unheld terminal receipt passes any operation preflight before acquiring the audit writer to find an interrupted clear. Acquisition can drain queued rows or return an audit error. Without a matching row a `success` or `reorged` receipt is refused without reconciliation, release or marking. A `failed` receipt without a hold proceeds to the endpoint check. A reservation with a time bound whose receipt is missing is cleared only when the endpoint reports `NOT_FOUND` below its retention floor. A protected exposure, every mainnet one and a protected testnet one, first requires the enablement to verify once the target is selected. Without it, for example when the signed policy has no `[mainnet]` table or the stored `rpc_url` or `oracle_provider_url` names a host the policy does not bind, the verb refuses with `profile.mainnet_enablement_invalid` before any endpoint is asked, and nothing is reconciled, released or written. A profile switched to standard cannot pass that check, so its protected exposures stay uncleared. The oracle the enablement binds is then asked as well and refuses the clear the same way. An oracle that cannot be reached, or does not answer by the verb's deadline, refuses with `network.rpc_unreachable`, and the message names the cause. An oracle that reports a network other than the exposure's chain, or an unsupported protocol, refuses with `submission.not_clearable`. For a protected exposure, reconciliation settles no chain answer, so the clear row carries no `evidence`. Before the accounting horizon a `pending` receipt stays `pending`.
+Outside an interrupted-clear resume, a record recorded as `success`, `reorged` or `cleared_by_operator`, or as `failed` under a held reservation, is refused with `submission.not_clearable`. So is an endpoint answer of `SUCCESS`, an answer of `FAILED` for a held reservation, and an endpoint that cannot answer at all. With `--acknowledge`, a `cleared_by_operator` receipt, or an unheld `success` or `reorged` receipt, linked to a `sent_outcome_unknown` operation whose attempt's time bound is open refuses first with `submission.still_pending`. With `--acknowledge`, an unheld terminal receipt passes any operation preflight before acquiring the audit writer to find an interrupted clear. Acquisition can drain queued rows or return an audit error. Without a matching row a `success` or `reorged` receipt is refused without reconciliation, release or marking. A `failed` receipt without a hold proceeds to the endpoint check. A reservation with a time bound whose receipt is missing is cleared only when the endpoint reports `NOT_FOUND` below its retention floor. A protected exposure, every mainnet one and a protected testnet one, first requires the enablement to verify once the target is selected. Without it, for example when the signed policy has no `[protections]` or `[mainnet]` table or the stored `rpc_url` or `oracle_provider_url` names a host the policy does not bind, the verb refuses with `profile.mainnet_enablement_invalid` before any endpoint is asked, and nothing is reconciled, released or written. A profile switched to standard cannot pass that check, so its protected exposures stay uncleared. The oracle the enablement binds is then asked as well and refuses the clear the same way. An oracle that cannot be reached, or does not answer by the verb's deadline, refuses with `network.rpc_unreachable`, and the message names the cause. An oracle that reports a network other than the exposure's chain, or an unsupported protocol, refuses with `submission.not_clearable`. For a protected exposure, reconciliation settles no chain answer, so the clear row carries no `evidence`. Before the accounting horizon a `pending` receipt stays `pending`.
 
 Without `--acknowledge` nothing is reconciled or written: the exit code is 1 with `submission.acknowledgement_required`, and the message names the next step. The open hold, latest accounting expiry or exposed classic attempt supplies the time bound, in that order. Each counts as sent even if the receipt lacks the mark. Only when the verified window records none of these does the receipt supply the bound and sent mark. A recorded zero bound requires `--acknowledge-unbounded` beside `--acknowledge` on either network in any operation state. Without a window record, a protected exposure needs both flags for a sent untimed `pending`, `ambiguous` or `failed` receipt. The second flag accepts possible execution after unlinked untimed window entries stop counting. Otherwise, while a sent `pending` transaction's bound is open, the next step is to wait or run `tx status`. Every other record gets `--acknowledge`. With the required flags, the verb runs any operation preflight before taking the audit writer and reconciling, then:
 
@@ -2153,7 +2147,7 @@ The CLI has no x402 command; x402 payment is MCP-only.
 See the x402 section of the [MCP tools reference](mcp-tools.md#x402).
 This section describes the MCP tool and the CLI approval that releases it.
 
-These approval steps apply to mainnet and standard testnet.
+These approval steps apply to protected profiles and standard testnet.
 Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.
 On standard testnet, a clock reading before approval creation refuses the approval without consuming it.
 
@@ -2165,8 +2159,8 @@ Queueing reads no signing seed and runs no SEP-10 exchange.
 
 The approval binds the network, asset, payer, payee including its mux id, and amount.
 The authenticated tool also binds the home domain.
-On mainnet, a call that reuses a retained business id for a different payment intent, x402 tool or home domain answers `operation.business_id_conflict`.
-On mainnet, reusing a completed payment's id and intent returns the recorded outcome before proof verification.
+On a protected profile, a call that reuses a retained business id for a different payment intent, x402 tool or home domain answers `operation.business_id_conflict`.
+On a protected profile, reusing a completed payment's id and intent returns the recorded outcome before proof verification.
 A proof that fails verification because its terms changed or it expired answers `policy.approval_required` and signs nothing. Final verification follows attestation and payer-key reads,
 immediately before the signing primitive, with no intervening I/O or await.
 
@@ -2174,11 +2168,11 @@ An approval releases at most one signed authorization.
 A failed or interrupted call can spend it without returning a payment payload.
 On standard testnet a protected spent marker answers `policy.approval_consumed`, including after payload collection or restoration.
 Expired markers can be pruned; the protected time floor refuses a restored expired payload with `policy.approval_required`.
-On mainnet, if verification runs, a repeated proof of a completed payment answers `policy.approval_required`. Only a submission receipt or a proof of another operation answers `policy.approval_consumed`.
+On a protected profile, if verification runs, a repeated proof of a completed payment answers `policy.approval_required`. Only a submission receipt or a proof of another operation answers `policy.approval_consumed`.
 The authorization expires within 60 ledgers of the paying call's simulation ledger.
 The protocol estimates five seconds per ledger.
 
-On mainnet, Allow without approval arguments pays in one call under policy authority.
+On a protected profile, Allow without approval arguments pays in one call under policy authority.
 A supplied proof must verify, even under Allow.
 On standard testnet, Allow pays without owner approval and ignores supplied approval arguments for valid terms.
 Owner approval is required only when the policy requires it.
@@ -2188,14 +2182,14 @@ asset, amount, or payee terms, including a W payee on an unsupported protocol.
 A later protocol refusal keeps `x402.muxed_contract_protocol_unsupported`.
 On standard testnet, without approval arguments, an address mismatch under RequireApproval
 answers `policy.approval_required_unsupported`. Nothing is queued or signed.
-On mainnet, an address mismatch refuses with `x402.invalid_payment_required`
+On a protected profile, an address mismatch refuses with `x402.invalid_payment_required`
 before the policy decision.
 
 The CLI labels spent x402 approvals with `payment digest`.
-On mainnet, this hashes the final envelope's base64 text.
+On a protected profile, this hashes the final envelope's base64 text.
 On standard testnet, this hashes the XDR vector of signed authorization entries.
 Standard testnet spends approval inside the transmit gate before its authorized audit row and signed RPC request.
-Mainnet payments retain consumption in authorization state after releasing the consent payload.
+Protected payments retain consumption in authorization state after releasing the consent payload.
 
 ### Mainnet receipt finality and sequence ownership
 

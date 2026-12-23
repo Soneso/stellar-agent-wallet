@@ -992,6 +992,134 @@ fn halted_message(halted_at: &str, reason: &str) -> String {
 
 #[test]
 #[serial]
+fn every_cli_write_has_a_protected_profile_path() {
+    use super::proof_rows::{CLI_PROOF_ROWS, runnable_commands};
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let counter = ConnectionCounter::start().unwrap();
+    let profile = Profile::builder_testnet_named(PROFILE, "s", "a", "n", "a")
+        .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+        .rpc_url(counter.https_uri())
+        .audit_log_path(home.path().join("audit/halt-cli.jsonl"))
+        .with_noop_engine()
+        .build();
+    save_new_to_dir(PROFILE, &profile, &home.path().join("profiles")).unwrap();
+    let before = crate::support::tree(home.path());
+    let cases = checked_site_invocations(&counter.https_uri());
+    let mut failures = Vec::new();
+    for path in runnable_commands(home.path(), &[]) {
+        match path.as_str() {
+            // Reads.
+            "approve list"
+            | "approve status"
+            | "audit verify"
+            | "balances"
+            | "counterparty list"
+            | "fees stats"
+            | "mpp authorization status"
+            | "pool list"
+            | "pool status"
+            | "profile policy-check"
+            | "profile list"
+            | "profile show"
+            | "credentials list"
+            | "credentials show"
+            | "toolsets list"
+            | "smart-account rules get"
+            | "smart-account rules verify-pins"
+            | "smart-account rules get-spending-limit"
+            | "smart-account rules list"
+            | "smart-account signers list"
+            | "smart-account list-verifiers"
+            | "smart-account list-rules"
+            | "smart-account list-intents"
+            | "smart-account timelock list-pending" => continue,
+            // Operator commands manage local state and consent.
+            "approve"
+            | "approve revoke"
+            | "approve gc"
+            | "approve serve"
+            | "approve operator enroll"
+            | "approve operator remove"
+            | "approve credential enroll"
+            | "audit reanchor"
+            | "audit acknowledge-outbox-loss"
+            | "audit bind-carriers"
+            | "counterparty refresh"
+            | "counterparty evict"
+            | "counterparty warm-up"
+            | "counterparty rotate-hmac-key"
+            | "profile delete"
+            | "profile policy add-counterparty"
+            | "profile apply-fragment"
+            | "profile bind-signer"
+            | "profile enable-protections"
+            | "profile init"
+            | "profile migrate"
+            | "profile enroll-signer"
+            | "profile enroll-owner-key"
+            | "profile enroll-rpc-credential"
+            | "profile sign-policy"
+            | "profile rotate-nonce-key"
+            | "profile rotate-attestation-key"
+            | "profile rotate-audit-key"
+            | "profile rotate-counterparty-key"
+            | "profile rotate-policy-state-key"
+            | "profile reset-window-state"
+            | "profile reset-mpp-state"
+            | "profile halt"
+            | "profile resume"
+            | "credentials add-passkey"
+            | "credentials delete"
+            | "toolsets install"
+            | "toolsets uninstall"
+            | "smart-account signers refresh"
+            | "smart-account register-multicall"
+            | "smart-account unregister-multicall" => continue,
+            // Server launch, unprofiled funding and recovery.
+            "mcp"
+            | "mcp serve"
+            | "toolsets run"
+            | "friendbot"
+            | "tx status"
+            | "tx receipt clear"
+            | "mpp receipt record"
+            | "mpp settlement reconcile"
+            | "mpp state prune" => continue,
+            _ => {}
+        }
+        let words: Vec<_> = path.split_whitespace().collect();
+        let mut found = false;
+        for (name, args) in &cases {
+            let args: Vec<_> = args.iter().map(String::as_str).collect();
+            if !args.starts_with(&words) {
+                continue;
+            }
+            found = true;
+            let expected = if CLI_PROOF_ROWS.iter().any(|row| row.verb == path)
+                && !args.contains(&"--fund-with-friendbot")
+            {
+                if args.contains(&"--secret-env") {
+                    "validation.mainnet_secret_env_refused"
+                } else {
+                    "profile.mainnet_oracle_required"
+                }
+            } else {
+                stellar_agent_core::profile::protections::PROTECTED_WRITES_UNAVAILABLE_CODE
+            };
+            let run = run_in(home.path(), &args);
+            if run.code != 1 || run.error_code() != Some(expected) {
+                failures.push(format!("{name}: expected {expected}, {}", run.describe()));
+            }
+        }
+        assert!(found, "no protected write case for {path}");
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert_eq!(counter.accepted().unwrap(), 0);
+    assert_eq!(crate::support::tree(home.path()), before);
+}
+
+#[test]
+#[serial]
 fn unsupported_writes_refuse_mainnet_before_flags_or_effects() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let counter = ConnectionCounter::start().unwrap();

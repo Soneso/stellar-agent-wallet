@@ -17,13 +17,8 @@ use crate::common::mainnet_write_fixture::{
 use crate::common::signer_ceremony::signer_resolutions_on_this_thread;
 use crate::test_rpc::ClassicRpc;
 
-#[derive(Clone, Copy)]
-enum Verb {
-    Pay,
-    Claim,
-    Create,
-    Trustline,
-}
+use super::checked_classic::{Verb, approve_through_the_cli};
+use super::classic_rows::{commit_args, commit_prepared, prepare, result_json as tool_json};
 
 impl Verb {
     const ALL: [Self; 4] = [Self::Pay, Self::Claim, Self::Create, Self::Trustline];
@@ -52,15 +47,6 @@ impl Verb {
             Self::Claim => "claim",
             Self::Create => "accounts create",
             Self::Trustline => "trustline",
-        }
-    }
-
-    fn tool(self) -> &'static str {
-        match self {
-            Self::Pay => "stellar_pay",
-            Self::Claim => "stellar_claim",
-            Self::Create => "stellar_create_account",
-            Self::Trustline => "stellar_trustline",
         }
     }
 
@@ -1079,8 +1065,8 @@ async fn cli_policy_refusals_render_once_at_the_boundary() {
                     expected["error"]["details"] = json!({"preview": {
                         "amount_display": "10.0000000", "amount_stroops": "100000000",
                         "asset_code": null, "asset_issuer": null,
-                        "balance_id_hex72": format!("00000000{}", "ab".repeat(32)),
-                        "balance_id_strkey": "BAAKXK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK6UVM",
+                        "balance_id_hex72": format!("00000000{}", crate::commands::claim::tests::CLAIM_RPC_BALANCE_HEX64),
+                        "balance_id_strkey": super::checked_classic::CLAIM_ADDRESS,
                         "claimants": [{"destination": fixture.agent.g, "predicate_kind": "Unconditional"}],
                         "clawback_enabled": false, "is_claimant": true, "predicate_satisfied": true,
                         "window": {"valid_from": null, "valid_until": null}
@@ -2425,119 +2411,31 @@ async fn sep10_double() -> wiremock::MockServer {
     server
 }
 
-/// One MCP classic commit row, run against the CLI's mainnet fixture.
-#[derive(Clone, Copy, Debug)]
-enum McpTool {
-    Pay,
-    Claim,
-    CreateAccount,
-    Trustline,
-}
-
-impl McpTool {
-    const ALL: [Self; 4] = [Self::Pay, Self::Claim, Self::CreateAccount, Self::Trustline];
-
-    /// The CLI verb whose ledger and rules serve the tool.
-    fn verb(self) -> Verb {
-        match self {
-            Self::Pay => Verb::Pay,
-            Self::Claim => Verb::Claim,
-            Self::CreateAccount => Verb::Create,
-            Self::Trustline => Verb::Trustline,
-        }
-    }
-
-    /// The verb's rule requiring approval, for the preparation name and the
-    /// commit name.
-    fn rules(self) -> Vec<String> {
-        let rule = self.verb().rule("require_approval", "");
-        let tool = self.verb().tool();
-        vec![
-            rule.clone(),
-            rule.replace(&format!("\"{tool}\""), &format!("\"{tool}_commit\"")),
-        ]
-    }
-
-    /// The preparation arguments under a fresh business id.
+impl Verb {
     fn prepare_args(self, fixture: &MainnetFixture) -> Value {
-        use crate::common::mainnet_write_fixture::{NEW_ACCOUNT, TRUSTLINE_ASSET};
-        let mut args = match self {
-            Self::Pay => json!({"source": fixture.agent.g, "destination": DESTINATION,
-                "amount_in_stroops": "10000000", "asset": "native", "fee": "100"}),
-            Self::Claim => json!({"source_account": fixture.agent.g,
-                "balance_id": "ab".repeat(32)}),
-            Self::CreateAccount => json!({"source": fixture.agent.g, "destination": NEW_ACCOUNT,
-                "starting_balance": "2 XLM", "fee": "100"}),
-            Self::Trustline => json!({"from": fixture.agent.g, "asset": TRUSTLINE_ASSET,
-                "fee": "100"}),
-        };
+        let mut args = self.arguments(
+            &fixture.agent.g,
+            "2 XLM",
+            super::checked_classic::TRUSTLINE_ASSET,
+        );
+        if !matches!(self, Self::Claim) {
+            args["fee"] = json!("100");
+        }
         args["chain_id"] = json!("stellar:mainnet");
         args["business_id"] = json!(crate::common::business_entry::fresh_business_id());
         args
     }
 
-    async fn prepare(
-        self,
-        server: &stellar_agent_mcp::server::WalletServer,
-        args: &Value,
-    ) -> Value {
-        let args = args.clone();
-        let result = match self {
-            Self::Pay => {
-                server
-                    .call_stellar_pay(serde_json::from_value(args).unwrap())
-                    .await
-            }
-            Self::Claim => {
-                server
-                    .call_stellar_claim(serde_json::from_value(args).unwrap())
-                    .await
-            }
-            Self::CreateAccount => {
-                server
-                    .call_stellar_create_account(serde_json::from_value(args).unwrap())
-                    .await
-            }
-            Self::Trustline => {
-                server
-                    .call_stellar_trustline(serde_json::from_value(args).unwrap())
-                    .await
-            }
-        };
-        tool_json(&result.unwrap())
+    /// The verb's rule requiring approval, for the preparation name and the
+    /// commit name.
+    fn rules(self) -> Vec<String> {
+        let rule = self.rule("require_approval", "");
+        let tool = self.tool();
+        vec![
+            rule.clone(),
+            rule.replace(&format!("\"{tool}\""), &format!("\"{tool}_commit\"")),
+        ]
     }
-
-    async fn commit(self, server: &stellar_agent_mcp::server::WalletServer, args: Value) -> Value {
-        let result = match self {
-            Self::Pay => {
-                server
-                    .call_stellar_pay_commit(serde_json::from_value(args).unwrap())
-                    .await
-            }
-            Self::Claim => {
-                server
-                    .call_stellar_claim_commit(serde_json::from_value(args).unwrap())
-                    .await
-            }
-            Self::CreateAccount => {
-                server
-                    .call_stellar_create_account_commit(serde_json::from_value(args).unwrap())
-                    .await
-            }
-            Self::Trustline => {
-                server
-                    .call_stellar_trustline_commit(serde_json::from_value(args).unwrap())
-                    .await
-            }
-        };
-        tool_json(&result.unwrap())
-    }
-}
-
-/// The JSON envelope of a tool result.
-fn tool_json(result: &impl serde::Serialize) -> Value {
-    let result = serde_json::to_value(result).unwrap();
-    serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
 }
 
 /// The MCP server of `fixture`'s profile, routed to its endpoints.
@@ -2555,31 +2453,6 @@ fn mcp_server(fixture: &MainnetFixture) -> stellar_agent_mcp::server::WalletServ
     .unwrap()
 }
 
-/// Records the operator's presence-verified consent to `nonce` through
-/// `approve --id`, and returns its attestation.
-async fn approve_through_the_cli(fixture: &mut MainnetFixture, nonce: &str) -> String {
-    use clap::Parser as _;
-    #[derive(clap::Parser)]
-    struct Approve {
-        #[command(flatten)]
-        args: crate::commands::approve::ApproveArgs,
-    }
-    fixture.present_with(crate::common::mainnet_presence::driver::fixture_credential());
-    crate::common::render::take_rendered_for_test();
-    let parsed =
-        Approve::try_parse_from(["approve", "--id", nonce, "--profile", fixture.name]).unwrap();
-    let exit = crate::commands::approve::dispatch(parsed.args).await;
-    let rendered = crate::common::render::take_rendered_for_test();
-    assert_eq!(exit, 0, "approve --id: {rendered:?}");
-    stellar_agent_core::approval::PendingApprovalStore::open(fixture.approval_store_path())
-        .unwrap()
-        .get(nonce)
-        .unwrap()
-        .attestation_blob_b64
-        .clone()
-        .unwrap()
-}
-
 /// On every MCP classic commit row, a revoked approval refuses the commit,
 /// and its revocation leaves an audit row. The tool's preparation stores its
 /// approval, `approve --id` records the presence-verified consent, and
@@ -2591,36 +2464,35 @@ async fn approve_through_the_cli(fixture: &mut MainnetFixture, nonce: &str) -> S
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn every_mcp_commit_refuses_a_revoked_approval() {
-    for (tool, name) in McpTool::ALL.into_iter().zip([
+    for (tool, name) in Verb::ALL.into_iter().zip([
         "mcp-revoked-pay",
         "mcp-revoked-claim",
         "mcp-revoked-create",
         "mcp-revoked-trustline",
     ]) {
         let context = format!("{tool:?}");
-        let mut fixture = tool.verb().spec(name).rules(tool.rules()).build().await;
+        let mut fixture = tool.spec(name).rules(tool.rules()).build().await;
         let server = mcp_server(&fixture);
         let args = tool.prepare_args(&fixture);
-        let prepared = tool.prepare(&server, &args).await;
+        let prepared = prepare(&server, tool.tool(), &args).await;
         assert_eq!(prepared["ok"], true, "{context}: {prepared}");
         let data = &prepared["data"];
         let nonce = data["approval"]["approval_nonce"]
             .as_str()
             .unwrap_or_else(|| panic!("{context}: {prepared}"))
             .to_owned();
-        let attestation = approve_through_the_cli(&mut fixture, &nonce).await;
+        fixture.present_with(crate::common::mainnet_presence::driver::fixture_credential());
+        let attestation =
+            approve_through_the_cli(fixture.name, fixture.approval_store_path(), &nonce).await;
         revoke_through_the_cli(&fixture, &nonce).await;
         assert_one_revocation_row(&context, &fixture, &nonce);
 
-        let mut commit = args.clone();
-        for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
-            commit[field] = data[field].clone();
-        }
+        let mut commit = commit_args(args, data);
         commit["approval_nonce"] = json!(nonce);
         commit["approval_attestation"] = json!(attestation);
         fixture.delete_keyring_entry(&fixture.profile().mcp_signer_default);
         let values = value_rows(&fixture);
-        let result = tool.commit(&server, commit).await;
+        let result = commit_prepared(&server, tool.tool(), commit).await;
         assert_eq!(result["ok"], false, "{context}: {result}");
         // The durable proof gate answers a revoked record with the wallet
         // error.
@@ -2659,13 +2531,13 @@ async fn every_mcp_gate_pass_needs_a_fresh_enablement() {
         ["gate-create-oracle", "gate-create-primary"],
         ["gate-trustline-oracle", "gate-trustline-primary"],
     ];
-    for (tool, [oracle_name, primary_name]) in McpTool::ALL.into_iter().zip(names) {
+    for (tool, [oracle_name, primary_name]) in Verb::ALL.into_iter().zip(names) {
         for (name, primary_moved) in [(oracle_name, false), (primary_name, true)] {
             let context = format!(
                 "{tool:?} with a moved {}",
                 if primary_moved { "primary" } else { "oracle" }
             );
-            let fixture = tool.verb().spec(name).rules(tool.rules()).build().await;
+            let fixture = tool.spec(name).rules(tool.rules()).build().await;
             let server = mcp_server(&fixture);
             fixture.seed_expired_hold(HOLD, TX);
             if primary_moved {
@@ -2677,7 +2549,7 @@ async fn every_mcp_gate_pass_needs_a_fresh_enablement() {
             let oracle_before = fixture.oracle_methods().await.len();
             let audit_before = fixture.audit_row_count();
 
-            let refused = tool.prepare(&server, &tool.prepare_args(&fixture)).await;
+            let refused = prepare(&server, tool.tool(), &tool.prepare_args(&fixture)).await;
 
             assert_eq!(refused["ok"], false, "{context}: {refused}");
             assert_eq!(
@@ -2708,7 +2580,7 @@ async fn every_mcp_gate_pass_needs_a_fresh_enablement() {
             } else {
                 fixture.set_stored_oracle_url(&format!("https://{ORACLE_HOST}"));
             }
-            let prepared = tool.prepare(&server, &tool.prepare_args(&fixture)).await;
+            let prepared = prepare(&server, tool.tool(), &tool.prepare_args(&fixture)).await;
             assert_eq!(prepared["ok"], true, "{context} restored: {prepared}");
             assert!(
                 !holds(&fixture, HOLD),
@@ -2726,9 +2598,8 @@ async fn every_mcp_gate_pass_needs_a_fresh_enablement() {
 async fn an_mcp_value_tool_without_an_enablement_record_settles_nothing() {
     const HOLD: &str = "e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7";
     const TX: &str = "f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8";
-    let tool = McpTool::Pay;
+    let tool = Verb::Pay;
     let fixture = tool
-        .verb()
         .spec("gate-pay-no-record")
         .rules(tool.rules())
         .pre_enable()
@@ -2739,7 +2610,7 @@ async fn an_mcp_value_tool_without_an_enablement_record_settles_nothing() {
     let oracle_before = fixture.oracle_methods().await.len();
     let audit_before = fixture.audit_row_count();
 
-    let answered = tool.prepare(&server, &tool.prepare_args(&fixture)).await;
+    let answered = prepare(&server, tool.tool(), &tool.prepare_args(&fixture)).await;
 
     assert_eq!(
         answered["error"]["code"], "network.mainnet_write_forbidden",
@@ -2768,9 +2639,8 @@ async fn an_mcp_value_tool_without_an_enablement_record_settles_nothing() {
 async fn an_mcp_gate_without_an_enablement_record_runs_no_settlement_step() {
     const HOLD: &str = "e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9";
     const TX: &str = "fafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafa";
-    let tool = McpTool::Pay;
+    let tool = Verb::Pay;
     let fixture = tool
-        .verb()
         .spec("gate-direct-no-record")
         .rules(tool.rules())
         .pre_enable()
@@ -2940,7 +2810,10 @@ async fn x402_refuses_a_revoked_approval(authenticated: bool) {
     let mut row = X402Row::new(authenticated, name, false).await;
     let context = row.context();
     let nonce = row.prepare().await;
-    let attestation = approve_through_the_cli(&mut row.fixture, &nonce).await;
+    row.fixture
+        .present_with(crate::common::mainnet_presence::driver::fixture_credential());
+    let attestation =
+        approve_through_the_cli(row.fixture.name, row.fixture.approval_store_path(), &nonce).await;
     let fixture = &row.fixture;
     revoke_through_the_cli(fixture, &nonce).await;
     assert_one_revocation_row(context, fixture, &nonce);
@@ -3065,7 +2938,7 @@ fn signed_origin_consent_failures(
 #[serial_test::serial]
 async fn every_mcp_row_commits_on_consent_at_the_signed_origin() {
     let mut failures = Vec::new();
-    for (tool, name) in McpTool::ALL.into_iter().zip([
+    for (tool, name) in Verb::ALL.into_iter().zip([
         "mcp-signed-pay",
         "mcp-signed-claim",
         "mcp-signed-create",
@@ -3073,7 +2946,6 @@ async fn every_mcp_row_commits_on_consent_at_the_signed_origin() {
     ]) {
         let context = format!("{tool:?}");
         let mut fixture = tool
-            .verb()
             .spec(name)
             .rules(tool.rules())
             .signed_origin()
@@ -3081,7 +2953,7 @@ async fn every_mcp_row_commits_on_consent_at_the_signed_origin() {
             .await;
         let server = mcp_server(&fixture);
         let args = tool.prepare_args(&fixture);
-        let prepared = tool.prepare(&server, &args).await;
+        let prepared = prepare(&server, tool.tool(), &args).await;
         let data = &prepared["data"];
         let nonce = data["approval"]["approval_nonce"]
             .as_str()
@@ -3094,13 +2966,10 @@ async fn every_mcp_row_commits_on_consent_at_the_signed_origin() {
                 continue;
             }
         };
-        let mut commit = args.clone();
-        for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
-            commit[field] = data[field].clone();
-        }
+        let mut commit = commit_args(args, data);
         commit["approval_nonce"] = json!(nonce);
         commit["approval_attestation"] = json!(attestation);
-        let result = tool.commit(&server, commit).await;
+        let result = commit_prepared(&server, tool.tool(), commit).await;
         let sent = fixture.sent_envelopes().await.len();
         if result["ok"] != true || sent != 1 {
             failures.push(format!("{context}: commit, {sent} sent: {result}"));

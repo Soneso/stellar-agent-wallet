@@ -55,7 +55,7 @@
 //! Testnet storage, observations, binding checks, expiry, claim adapters and
 //! consumption expectations work in both builds, and so do the library's
 //! classic capability resolution and its Soroban intent resolution, use and
-//! release; the public protected Testnet workflows stay latched. Chain checks require the stored chain
+//! release. Chain checks require the stored chain
 //! and candidate to match the sealed identity. A mismatch on Testnet returns `ChainMismatch`; a non-Mainnet
 //! candidate on Mainnet retains `ChainNotMainnet`.
 //!

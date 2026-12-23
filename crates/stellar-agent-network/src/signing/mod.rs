@@ -36,8 +36,7 @@
 //! mainnet. Authorized transaction and Soroban payload construction binds the
 //! checked chain of an authorization. `attach_signature_authorized` and
 //! [`AuthorizedSorobanAuthPayload::sign`] sign for testnet in both builds and
-//! for mainnet with `mainnet-write`; the write latch keeps protected-testnet
-//! execution unavailable to the CLI and the MCP server. See the [`payload`]
+//! for mainnet with `mainnet-write`. See the [`payload`]
 //! module for the domains and the compile-time contract.
 
 pub mod envelope_signing;

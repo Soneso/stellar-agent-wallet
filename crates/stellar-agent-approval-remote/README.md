@@ -19,8 +19,8 @@ Restart after policy signing or certificate replacement; running listeners never
 Issuance, renewal automation and TLS-terminating proxies are outside this crate's scope.
 
 Persistent serving uses `approve serve --remote --confirm-remote-exposure`.
-Protected-testnet remote admission is a library boundary. Its CLI serving, enrollment
-and provisioning ceremonies remain unavailable; runtime writes remain latched.
+Protected testnet uses the signed origin and protected remote admission checks in both builds.
+`approve credential enroll --origin-from` enrolls from an unsigned candidate policy.
 Signed-origin serving accepts `--no-open` and needs no display or browser opener.
 One-shot consent requires enabled remote configuration and prints the signed approval link without a token.
 It scopes every route to one entry and closes on completion, cancellation, expiry or interruption.

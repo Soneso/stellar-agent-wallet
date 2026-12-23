@@ -37,8 +37,7 @@
 //! engine. On both engines, `next_steps` lists `rotate-audit-key` first,
 //! then `enroll-signer`, then `rotate-nonce-key` for MCP payment simulation.
 //! Protected V1 initialization authors an actual-chain version 2 draft.
-//! Protected testnet guidance separately notes that runtime signing and submission refuse with
-//! `profile.protected_writes_unavailable`. Standard testnet V1 points at a
+//! Standard testnet V1 points at a
 //! version 1 policy file; protected V1 points at reviewing its generated
 //! version 2 policy file.
 //! The audit key must exist before the first key-writing command so its
@@ -940,23 +939,14 @@ where
     0
 }
 
-/// Enrollment guidance for `requirements`, prepending the protected-testnet
-/// write-latch note when applicable.
+/// Names a dedicated profile when the default cannot be enabled.
 fn next_steps_for_requirements(
     profile_name: &str,
     engine: PolicyEngineKind,
     requirements: ProtectionRequirements,
 ) -> Vec<String> {
     let protected = requirements.is_protected();
-    let protected_testnet = protected && !requirements.chain().is_mainnet();
     let mut steps = Vec::new();
-    if protected_testnet {
-        steps.push(
-            "Runtime transaction signing and submission refuse with \
-             `profile.protected_writes_unavailable`; operator provisioning signatures are permitted."
-                .to_owned(),
-        );
-    }
     if protected && profile_name == "default" {
         steps.push("Create a dedicated nondefault profile with the same network and protection settings. Replace <NAME> below with that profile's name. The default profile cannot be enabled.".into());
         steps.extend(next_steps("<NAME>", engine, protected));
@@ -2923,10 +2913,7 @@ mod tests {
                     text.contains("profile enable-protections --profile <NAME>"),
                     engine == PolicyEngineKind::V1
                 );
-                assert_eq!(
-                    text.contains("profile.protected_writes_unavailable"),
-                    chain == Caip2::Testnet
-                );
+                assert!(!text.contains("profile.protected_writes_unavailable"));
             }
         }
     }
@@ -3119,14 +3106,7 @@ mod tests {
             PolicyEngineKind::Noop,
             built_testnet.protection_requirements(),
         );
-        assert_eq!(
-            steps[0],
-            "Runtime transaction signing and submission refuse with `profile.protected_writes_unavailable`; operator provisioning signatures are permitted."
-        );
-        assert_eq!(
-            steps.len(),
-            next_steps("test-prot", PolicyEngineKind::Noop, false).len() + 1
-        );
+        assert_eq!(steps, next_steps("test-prot", PolicyEngineKind::Noop, true));
 
         let mainnet_steps = next_steps_for_requirements(
             "main-prot",

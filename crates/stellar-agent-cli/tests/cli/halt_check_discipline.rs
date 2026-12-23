@@ -14,7 +14,7 @@
 //!   calls `ensure_cli_write_supported(`, `defi_entry(` or the smart-account
 //!   `write_entry(`, which check halt first. The exceptions are the files in
 //!   `DEFINITION_FILES`, the two enrollment files, and the files that
-//!   `CHECKED_ENTRIES` names with `ensure_cli_write_admitted(`;
+//!   `CHECKED_ENTRIES` names with `ensure_write_admitted(`;
 //! - in the multi-verb files `smart_account/rules.rs` and
 //!   `smart_account/signers.rs`, every function that loads the command
 //!   profile also calls the check, except the named read verbs.
@@ -49,7 +49,7 @@ const SIGNER_CONSTRUCTORS: &[&str] = &[
 ];
 
 // Checks of the loaded profile; each checks the halt marker first.
-const WRITE_ADMITTED: &str = "ensure_cli_write_admitted(";
+const WRITE_ADMITTED: &str = "ensure_write_admitted(";
 const WRITE_SUPPORTED: &str = "ensure_cli_write_supported(";
 
 /// The smart-account write entry, which checks route support after the
@@ -172,21 +172,6 @@ fn cli_admission_delegation_checks_disk_then_loaded_protection() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let source =
         std::fs::read_to_string(root.join("common/profile_access.rs")).expect("helper source");
-    let lines = production_lines(&source);
-    let functions = top_level_functions(&lines);
-    let (_, body) = functions
-        .iter()
-        .find(|(name, _)| name == "ensure_cli_write_admitted")
-        .expect("production helper");
-    let body = body.join("\n");
-    let disk = body
-        .find("halt::ensure_not_halted(name)?")
-        .expect("disk halt propagates");
-    let loaded = body
-        .find("protections::runtime_write_latch(")
-        .expect("loaded latch");
-    assert!(disk < loaded);
-    assert!(body[loaded..].contains("profile.protection_requirements()"));
     stellar_agent_test_support::source_order::assert_calls_in_order(
         "common/profile_access.rs",
         &source,

@@ -42,12 +42,9 @@
 //! removal returns, which keeps the rename and the removal free of sharing
 //! violations on Windows.
 //!
-//! # Protected testnet write latch
+//! # Stored protection
 //!
-//! [`ensure_not_halted_in`] and [`ensure_not_halted`] check the halt marker
-//! first. When the profile is not halted, they also read the stored profile's
-//! protection requirements from `<data_root>/profiles/<name>.toml` and refuse
-//! a protected testnet profile with `profile.protected_writes_unavailable`.
+//! Admission checks the halt marker before reading the stored profile.
 //! A profile path with no directory entry is admitted. A lookup or read
 //! failure and an invalid profile file refuse with their validation error.
 //!
@@ -409,57 +406,68 @@ pub fn halt_state(name: &str) -> HaltState {
     }
 }
 
-/// Refuses when `name` is halted, its marker cannot be read, or its stored
-/// profile file selects mainnet-equivalent protections on testnet.
-///
-/// The one check every agent surface runs before it touches a signer, a
-/// policy engine, a per-profile store, or the network. The halt check runs
-/// first, so a halted protected profile reports `profile.halted`. When no
-/// directory entry exists at the profile path (the synthesized first-run
-/// profile), the write latch admits the call. Any other lookup or read
-/// failure refuses fail-closed.
-///
-/// Trust boundary: a process that can write `data_root` can remove the profile
-/// file, as it can remove the halt marker.
+/// Checks the halt marker and validates any stored protection requirements.
+/// A missing profile is permitted for first-run testnet use.
 ///
 /// # Errors
 ///
 /// - [`ValidationError::ProfileHalted`] (`profile.halted`) for a valid marker.
 /// - [`ValidationError::ProfileHaltUnreadable`] (`profile.halt_unreadable`)
 ///   for a marker that cannot be read.
-/// - [`ValidationError::ProtectedWritesUnavailable`]
-///   (`profile.protected_writes_unavailable`) for a stored protected testnet
-///   profile.
 /// - The load error's [`ValidationError`] when the stored profile path has a
 ///   directory entry that cannot be looked up, read, or validated.
 pub fn ensure_not_halted_in(data_root: &Path, name: &str) -> Result<(), WalletError> {
+    checked_protections(data_root, name).map(|_| ())
+}
+
+fn checked_protections(
+    data_root: &Path,
+    name: &str,
+) -> Result<Option<super::ProtectionRequirements>, WalletError> {
     refusal_for_state(name, halt_state_in(data_root, name))?;
-    match super::loader::read_stored_protections_on_disk(name, &data_root.join("profiles")) {
-        Ok(Some(requirements)) => super::protections::runtime_write_latch(name, requirements),
-        Ok(None) => Ok(()),
-        Err(error) => Err(WalletError::Validation(error.to_validation_error())),
+    super::loader::read_stored_protections_on_disk(name, &data_root.join("profiles"))
+        .map_err(|error| WalletError::Validation(error.to_validation_error()))
+}
+
+/// Checks halt and prevents a standard session from writing after the stored
+/// profile acquires protections. Protected sessions retain their own checks.
+///
+/// # Errors
+///
+/// As for [`ensure_not_halted`], plus [`ValidationError::MainnetEnablementInvalid`] when the
+/// stored profile requires protections the loaded profile lacks.
+pub fn ensure_write_admitted(profile: &super::Profile, name: &str) -> Result<(), WalletError> {
+    let root = admission_root(name)?;
+    if let Some(stored) = checked_protections(&root, name)?
+        && stored.is_protected()
+        && !profile.protection_requirements().is_protected()
+    {
+        return Err(WalletError::Validation(
+            ValidationError::MainnetEnablementInvalid {
+                binding: "The stored profile now has mainnet protections. Restart the command or server.",
+            },
+        ));
     }
+    Ok(())
 }
 
 /// [`ensure_not_halted_in`] under [`canonical_data_root`].
-///
-/// Checks the halt marker first and then the stored profile's protection
-/// requirements, refusing a protected testnet profile. Trust boundary: a
-/// process that can write the canonical data root can remove the profile file,
-/// as it can remove the halt marker.
 ///
 /// # Errors
 ///
 /// As for [`ensure_not_halted_in`]; a data root that cannot be determined
 /// refuses with [`ValidationError::ProfileHaltUnreadable`].
 pub fn ensure_not_halted(name: &str) -> Result<(), WalletError> {
-    match canonical_data_root() {
-        Ok(root) => ensure_not_halted_in(&root, name),
-        Err(_) => refusal_for_state(
-            name,
-            HaltState::Unreadable(HaltError::NoDataRoot.to_string()),
-        ),
-    }
+    ensure_not_halted_in(&admission_root(name)?, name)
+}
+
+fn admission_root(name: &str) -> Result<PathBuf, WalletError> {
+    canonical_data_root().map_err(|_| {
+        WalletError::Validation(ValidationError::ProfileHaltUnreadable {
+            profile: name.to_owned(),
+            detail: HaltError::NoDataRoot.to_string(),
+        })
+    })
 }
 
 fn refusal_for_state(name: &str, state: HaltState) -> Result<(), WalletError> {
@@ -780,8 +788,11 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn ensure_not_halted_in_enforces_the_protected_testnet_write_latch() {
-        let root = tempfile::tempdir().unwrap();
+    fn ensure_not_halted_in_enforces_halt_and_validates_profiles() {
+        use crate::profile::{Profile, ProtectionSetting};
+        use ProtectionSetting::{MainnetEquivalent, Standard};
+        let root = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(root.path());
         let profiles = root.path().join("profiles");
         std::fs::create_dir_all(&profiles).unwrap();
 
@@ -796,7 +807,7 @@ mod tests {
         .unwrap();
         ensure_not_halted_in(root.path(), "standard").unwrap();
 
-        // Mainnet file: admitted (mainnet runs its own write path, never latched here).
+        // Mainnet file: admitted (mainnet runs its own write path).
         std::fs::write(
             profiles.join("mainnet.toml"),
             "version = 2\nchain_id = \"stellar:mainnet\"\nrpc_url = \"https://rpc.example\"\n",
@@ -804,38 +815,51 @@ mod tests {
         .unwrap();
         ensure_not_halted_in(root.path(), "mainnet").unwrap();
 
-        // Protected testnet file: refused with profile.protected_writes_unavailable.
+        // Protected testnet file: admitted.
         std::fs::write(
             profiles.join("protected.toml"),
             "version = 3\nchain_id = \"stellar:testnet\"\nprotections = \"mainnet-equivalent\"\n",
         )
         .unwrap();
-        let err = ensure_not_halted_in(root.path(), "protected").unwrap_err();
-        assert_eq!(
-            err.code(),
-            crate::profile::protections::PROTECTED_WRITES_UNAVAILABLE_CODE
-        );
+        ensure_not_halted_in(root.path(), "protected").unwrap();
 
-        // Protected testnet file with a halt marker: halt precedes the latch.
-        write_halt(root.path(), "protected", &marker(Some("incident"))).unwrap();
-        let err = ensure_not_halted_in(root.path(), "protected").unwrap_err();
-        assert_eq!(err.code(), HALTED_CODE);
-
-        // Invalid TOML profile file with no halt marker: fails closed with validation.config_invalid.
         std::fs::write(profiles.join("broken.toml"), "not valid toml [").unwrap();
         let err = ensure_not_halted_in(root.path(), "broken").unwrap_err();
         assert_eq!(err.code(), "validation.config_invalid");
+
+        let changed = Err("profile.mainnet_enablement_invalid");
+        let invalid = Err("validation.config_invalid");
+        for (name, standard, protected) in [
+            ("absent", Ok(()), Ok(())),
+            ("standard", Ok(()), Ok(())),
+            ("protected", changed, Ok(())),
+            ("mainnet", changed, Ok(())),
+            ("broken", invalid, invalid),
+        ] {
+            for (setting, expected) in [(Standard, standard), (MainnetEquivalent, protected)] {
+                let profile = Profile::builder_testnet_named(name, "s", "a", "n", "a")
+                    .protections(setting)
+                    .with_noop_engine()
+                    .build();
+                let result = ensure_write_admitted(&profile, name);
+                assert_eq!(result.map_err(|e| e.code()), expected, "{name} {setting:?}");
+            }
+        }
+
+        write_halt(root.path(), "protected", &marker(Some("incident"))).unwrap();
+        let err = ensure_not_halted_in(root.path(), "protected").unwrap_err();
+        assert_eq!(err.code(), HALTED_CODE);
     }
 
     /// A profile symlink into a directory without search permission is not an
-    /// absent profile: the marker reads as absent, and the latch refuses.
+    /// absent profile: the marker reads as absent, and admission refuses.
     #[cfg(unix)]
     #[test]
     #[allow(
         clippy::print_stderr,
         reason = "the skip notice tells the runner why the permission test asserted nothing"
     )]
-    fn a_profile_lookup_failure_refuses_through_the_latch() {
+    fn a_profile_lookup_failure_refuses_admission() {
         use std::os::unix::fs::PermissionsExt as _;
         let root = tempfile::tempdir().unwrap();
         let profiles = root.path().join("profiles");

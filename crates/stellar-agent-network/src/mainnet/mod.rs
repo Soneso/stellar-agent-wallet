@@ -7,7 +7,7 @@
 //!   approval or the verified policy's own decision.
 //! - [`authorization`]: sealed chain/use authority with shared typed Header
 //!   storage, compatible mainnet aliases, and shared binding, expiry, claim and
-//!   consumption-expectation checks. Protected Testnet execution stays latched;
+//!   consumption-expectation checks.
 //!   Mainnet authority remains unconstructible without mainnet write support.
 //! - [`canonical`]: the match of a rebuilt classic envelope against its
 //!   stored canonical intent.
@@ -25,7 +25,7 @@
 //!   transaction's unmuxed source restriction and the operation source's account
 //!   key equality. Classic resolution and Soroban intent resolution, use and
 //!   release, message resolution, consumption and receipt validation run on both
-//!   checked chains. Public protected Testnet workflows stay latched.
+//!   checked chains.
 //!   Accounting, restriction and unused-record invalidation checks share checked chains.
 //! - [`restriction`]: the live toolset grant evidence a restricted classic
 //!   payment binds to its checked profile, chain and protection requirements.

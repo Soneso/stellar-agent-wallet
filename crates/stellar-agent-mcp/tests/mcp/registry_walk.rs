@@ -1250,7 +1250,9 @@ fn value_kind_classification_matches_design() {
 ///
 /// The acquisition is `require_value_audit_writer(` for a handler that
 /// acquires the writer itself, `.submit_defi(` for swaps and vault operations,
-/// and `.write_audit()` for the four classic
+/// `.ordinary_x402_payment(` for both x402 payment handlers (whose shared
+/// `ordinary_x402_payment` acquires the writer before loading a signer), and
+/// `.write_audit()` for the four classic
 /// commit handlers, which acquire it through the server's `write_audit`:
 /// that routes a mainnet write through the anchored audit readiness and every
 /// other write through `require_value_audit_writer`, which
@@ -1298,12 +1300,12 @@ const MOVES_VALUE_COMMIT_HANDLER_SOURCES: &[(&str, &str, &str)] = &[
     (
         "stellar_x402_authenticated_payment",
         include_str!("../../src/tools/x402_authenticated_payment.rs"),
-        "require_value_audit_writer(",
+        ".ordinary_x402_payment(",
     ),
     (
         "stellar_x402_create_payment",
         include_str!("../../src/tools/x402_create_payment.rs"),
-        "require_value_audit_writer(",
+        ".ordinary_x402_payment(",
     ),
     (
         "stellar_mpp_charge_commit",
@@ -1384,6 +1386,40 @@ fn every_moves_value_commit_handler_calls_require_value_audit_writer() {
             ".submit(",
         ],
     );
+    assert_calls_in_order(
+        "x402_create_payment.rs",
+        include_str!("../../src/tools/x402_create_payment.rs"),
+        "pub(super) async fn ordinary_x402_payment(",
+        &[
+            "require_value_audit_writer(",
+            "lazy_signer_from_keyring(",
+            "enrolled_keyring_signer(",
+        ],
+    );
+    for (file, source, handler) in [
+        (
+            "x402_create_payment.rs",
+            include_str!("../../src/tools/x402_create_payment.rs"),
+            "async fn stellar_x402_create_payment(",
+        ),
+        (
+            "x402_authenticated_payment.rs",
+            include_str!("../../src/tools/x402_authenticated_payment.rs"),
+            "async fn stellar_x402_authenticated_payment(",
+        ),
+    ] {
+        assert_calls_in_order(
+            file,
+            source,
+            handler,
+            &[
+                "write_entry_refusal(",
+                "self.protected()",
+                ".protected_x402_payment(",
+                ".ordinary_x402_payment(",
+            ],
+        );
+    }
     for (tool_name, source, acquisition) in MOVES_VALUE_COMMIT_HANDLER_SOURCES {
         assert!(
             production_half(source).contains(acquisition),

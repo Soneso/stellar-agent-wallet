@@ -279,7 +279,7 @@ async fn mainnet_sign_payment_refuses_at_entry() {
         0
     );
 }
-fn single_rule_engine(
+pub(crate) fn single_rule_engine(
     profile: &str,
     tool: &str,
     criteria: Vec<Box<dyn stellar_agent_core::policy::v1::criteria::Criterion>>,

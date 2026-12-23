@@ -16,15 +16,12 @@
 //! does not resolve, so any request would fail the call. A server started
 //! on the protected profile, then one started on the same profile switched to
 //! standard, both report the same projection with `UNKNOWN` for its business
-//! id: the tool answers from cached results and asks no endpoint, and its
-//! protected settlement through MCP stays deferred.
+//! id: the tool answers from cached results and asks no endpoint.
+//! Neither server has evidence for protected settlement.
 //!
 //! # What this does not prove
 //!
-//! Public protected-Testnet submission stays latched, so the retained record
-//! comes from the library, not from a public tool. No portion claims paired
-//! protected-Testnet settlement or recovery, which a later delivery owns. MCP
-//! has no operator clear. The serial shared-wallet case inspecting a CLI clear
+//! The library seeds the retained record. MCP has no operator clear. The serial shared-wallet case inspecting a CLI clear
 //! through MCP lives in
 //! `status_receipt_testnet_acceptance::shared_wallet_cli_clear_is_visible_to_mcp_status`.
 //!

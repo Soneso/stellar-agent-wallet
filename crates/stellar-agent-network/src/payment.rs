@@ -1331,7 +1331,7 @@ impl PaymentSession<'_> {
     }
 
     /// The caller must enforce the halt marker (except ordinary build-only),
-    /// the protected testnet write latch, the mainnet refusal in builds without
+    /// the mainnet refusal in builds without
     /// `mainnet-write` and endpoint flag validation before dispatch.
     ///
     /// Routes by the loaded protections. Only full mode can request
@@ -1766,7 +1766,7 @@ impl<'a> Request<'a> {
     }
 
     /// The caller must enforce the halt marker,
-    /// the protected testnet write latch, the mainnet refusal in builds without
+    /// the mainnet refusal in builds without
     /// `mainnet-write` and endpoint flag validation before dispatch.
     ///
     /// Continues a protected payment from the stored context. A retained
@@ -2489,8 +2489,8 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
         })
     }
 
-    /// The caller must enforce build refusal, the halt marker, the runtime write
-    /// latch and freshness, then verify endpoint identity before calling.
+    /// The caller must enforce build refusal, the halt marker and freshness,
+    /// then verify endpoint identity before calling.
     /// The caller also validates the addresses, and an account creation's minimum
     /// with [`check_starting_balance`].
     /// On protected profiles pass both the signed cap and the business ID.
@@ -2713,7 +2713,7 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
     /// Commits the admitted payment, claim, trustline or account creation.
     /// The caller must compare the stored intent with the requested terms first.
     ///
-    /// The caller must first enforce the halt marker, the runtime write latch and
+    /// The caller must first enforce the halt marker and
     /// admission, look the operation up and verify the endpoint's identity.
     /// For a protected profile it passes the signed fee cap and the signed
     /// thresholds. A protected profile without the cap refuses with

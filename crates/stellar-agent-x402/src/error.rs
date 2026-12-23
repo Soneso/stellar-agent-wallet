@@ -487,11 +487,11 @@ mod tests {
     #[test]
     fn display_invalid_recipient_address() {
         let err = X402Error::InvalidRecipientAddress {
-            detail: "not a G/C/M strkey".to_owned(),
+            detail: "not a G/C/M/W strkey".to_owned(),
         };
         let d = err.to_string();
         assert!(d.contains("invalid recipient address"));
-        assert!(d.contains("not a G/C/M strkey"));
+        assert!(d.contains("not a G/C/M/W strkey"));
     }
 
     #[test]

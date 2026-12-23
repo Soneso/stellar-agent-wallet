@@ -1757,7 +1757,7 @@ async fn sep43_wide_fee_requires_cap() {
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial]
-async fn sep43_protected_contract_cap_and_latch() {
+async fn sep43_protected_contract_cap_and_entry_refusal() {
     use stellar_agent_core::policy::transaction_effects::FeeEffect;
 
     let mut fx = Fixture::new(tools(false)).await;
@@ -1814,8 +1814,6 @@ async fn sep43_protected_contract_cap_and_latch() {
 
     for policy in [no_contract_cap, full_policy] {
         fx.server.verified_policy = Some(Arc::new(policy));
-        // The transport's write latch refuses first; the direct calls below
-        // pass it and meet the refusal of the sequence.
         let check = async |tool: &str, result: CallToolResult| {
             assert_eq!(
                 refused(&result).0,

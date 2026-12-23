@@ -8,8 +8,10 @@
 //! Required flags: `--sponsor <G-strkey>` and `--starting-balance <amount>`.
 //! On standard testnet a signer source (`--secret-env <VAR>` or
 //! `--sign-with-ledger`) is required. Protected profiles refuse
-//! `--secret-env` before identity preflight; on mainnet, omitting signer
-//! flags signs with the enrolled seed in the keyring.
+//! `--secret-env` before identity preflight, and sign with the enrolled seed
+//! in the keyring when no signer flag is given. They also require
+//! `--business-id`. A retry with the same id resumes an operation that can
+//! still go on, or returns its stored state.
 //!
 //! The new account public key is supplied as a positional `<new-G-strkey>`
 //! argument OR generated in-process with `--generate`. The sponsor's public
@@ -23,13 +25,13 @@
 //! with `network.mainnet_write_forbidden`. A protected profile refuses
 //! `--generate` with `accounts.create.generate_refused_on_mainnet`. The run
 //! takes the stored profile of an explicit `--profile` selection, a verified
-//! signed policy with a `[mainnet]` table and its enablement, the enrolled
-//! sponsor signer, and the independent witness the effective witness rule
-//! requires. Under `allow` the run signs with policy authority and no passkey
-//! ceremony. An `approval_above` escalation or a `require_approval` rule runs
-//! the passkey ceremony, which records consent from an approval credential in
-//! the signed policy. The seed is read and the Ledger opened only after the
-//! wallet claims the authorization.
+//! signed policy with a `[protections]` or `[mainnet]` table and its
+//! enablement, the enrolled sponsor signer, and the independent witness the
+//! effective witness rule requires. Under `allow` the run signs with policy
+//! authority and no passkey ceremony. An `approval_above` escalation or a
+//! `require_approval` rule runs the passkey ceremony, which records consent
+//! from an approval credential in the signed policy. The seed is read and the
+//! Ledger opened only after the wallet claims the authorization.
 //!
 //! ## Mode B: Friendbot
 //!
@@ -501,7 +503,7 @@ where
         }
     };
     if let Err(e) =
-        crate::common::profile_access::ensure_cli_write_admitted(&profile, &resolved.name)
+        stellar_agent_core::profile::halt::ensure_write_admitted(&profile, &resolved.name)
     {
         print_error(&Envelope::<()>::err(&e), args.output);
         return 1;
@@ -509,7 +511,7 @@ where
     tracing::debug!(profile = %resolved.name, profile_source = resolved.source.as_str(), "accounts create: profile resolved");
     // On standard testnet a supplied business id is validated and echoed, and
     // no record exists.
-    if !context.chain_id.is_mainnet()
+    if !profile.protection_requirements().is_protected()
         && let Err(e) = entry_business_id(&profile, args.business_id.as_deref())
     {
         print_error(&Envelope::<()>::err(&e), args.output);
@@ -773,8 +775,7 @@ impl CreateArgs {
 
 /// Runs sponsored mode through the payment workflow and prints its result.
 ///
-/// The caller must enforce the halt marker, the protected testnet write
-/// latch, the mainnet refusal in builds without `mainnet-write` and endpoint
+/// The caller must enforce the halt marker, the mainnet refusal in builds without `mainnet-write` and endpoint
 /// flag validation before dispatch.
 pub(crate) async fn run_admitted(
     args: &CreateArgs,
@@ -977,6 +978,9 @@ pub(crate) mod tests {
                 let expected = match state {
                     "halted" => "profile.halted",
                     "unreadable" => "profile.halt_unreadable",
+                    "missing" if stage == 0 => "validation.profile_not_found",
+                    "disk-protected" => "profile.mainnet_enablement_invalid",
+                    "downgraded" if stage == 0 => "validation.config_invalid",
                     _ => "profile.protected_writes_unavailable",
                 };
                 assert_eq!(
@@ -3917,24 +3921,6 @@ pub(crate) mod tests {
             );
         }
 
-        /// Mainnet `accounts create` echoes the run's `business_id` on success.
-        #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial]
-        async fn mainnet_create_account_success_echoes_business_id() {
-            let fixture = Spec::new("mainnet-create-business-id").build().await;
-            let mut args = mainnet_args(&fixture);
-            args.business_id = Some("create-mainnet-bid-1".to_owned());
-
-            let run = run(&fixture, &args).await;
-
-            assert_eq!(run.code, 0, "{}", run.envelope);
-            assert_eq!(
-                run.envelope["data"]["business_id"], "create-mainnet-bid-1",
-                "{}",
-                run.envelope
-            );
-        }
-
         /// Mainnet sponsored creation refuses an unsupported endpoint protocol before readiness reads.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
@@ -4205,8 +4191,6 @@ pub(crate) mod tests {
         assert_eq!(err_rendered[0]["error"]["code"], "network.rpc_unreachable");
     }
 
-    /// The refusal stands in the Friendbot route itself, so it does not depend
-    /// on the write latch of the command.
     #[tokio::test]
     #[serial_test::serial]
     async fn friendbot_refuses_a_protected_testnet_profile() {

@@ -42,6 +42,10 @@ pub(crate) mod approval_fixture;
 pub(crate) mod business_entry;
 #[cfg(test)]
 mod capture_isolation;
+#[cfg(test)]
+mod checked_classic;
+#[cfg(test)]
+pub(crate) mod classic_rows;
 pub(crate) mod consent;
 #[cfg(test)]
 pub(crate) mod identity_fixture;

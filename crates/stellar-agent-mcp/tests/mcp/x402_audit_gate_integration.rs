@@ -1213,6 +1213,11 @@ async fn unverified_proof_signs_nothing() {
                 .await,
             );
         }
+        let other_tool = match tool {
+            Tool::CreatePayment => Tool::AuthenticatedPayment,
+            Tool::AuthenticatedPayment => Tool::CreatePayment,
+        };
+        assert_approval_refusal(&approved.pay(other_tool).await);
         let original_profile = approved.fixture.profile.clone();
         let mut changed = original_profile.clone();
         changed.mcp_signer_default.account = gstrkey_for_seed([0x92; 32]);
@@ -2346,7 +2351,11 @@ async fn authenticated_payment_keyring_platform_error_reports_auth_code() {
 
 /// The success path: the authorized row is in the log when the signed
 /// re-simulation arrives, and it is the only x402 row afterwards.
-async fn the_row_precedes_the_signed_resimulation(tool: Tool, profile_name: &str, seed: u8) {
+async fn the_row_precedes_the_signed_resimulation(
+    tool: Tool,
+    profile_name: &str,
+    seed: u8,
+) -> Fixture {
     let fixture = fixture(profile_name, [seed; 32], |_| {}).await;
     let result = call(&fixture, tool).await;
     let envelope = result_json(&result);
@@ -2376,6 +2385,7 @@ async fn the_row_precedes_the_signed_resimulation(tool: Tool, profile_name: &str
     assert_eq!(authorized[0]["tool"], tool.name());
     assert_eq!(authorized[0]["network"], "stellar:testnet");
     assert_eq!(authorized[0]["scheme"], "exact");
+    fixture
 }
 
 /// The testnet payment's ledger trace carries the protocol version its
@@ -2459,11 +2469,62 @@ async fn create_payment_writes_its_row_before_the_signed_resimulation() {
     the_row_precedes_the_signed_resimulation(Tool::CreatePayment, "x402-gate-ok-cp", 0x31).await;
 }
 
+/// After the payment, a policy rule that refuses the home domain denies the
+/// next call before any RPC request.
 #[tokio::test]
 #[serial]
 async fn authenticated_payment_writes_its_row_before_the_signed_resimulation() {
-    the_row_precedes_the_signed_resimulation(Tool::AuthenticatedPayment, "x402-gate-ok-ap", 0x32)
-        .await;
+    use stellar_agent_core::policy::v1::EvalContext;
+    use stellar_agent_core::policy::v1::criteria::Criterion;
+    use stellar_agent_core::policy::{DenyReason, PolicyError};
+
+    #[derive(Debug)]
+    struct RefuseHomeDomain(&'static str);
+    impl Criterion for RefuseHomeDomain {
+        fn kind(&self) -> &'static str {
+            "refuse_home_domain"
+        }
+        fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
+            if ctx
+                .args
+                .get("home_domain")
+                .and_then(serde_json::Value::as_str)
+                == Some(self.0)
+            {
+                return Ok(Some(DenyReason::CounterpartyDenied {
+                    kind: "HOME_DOMAIN".to_owned(),
+                    value: self.0.to_owned(),
+                }));
+            }
+            Ok(None)
+        }
+    }
+
+    let mut fixture = the_row_precedes_the_signed_resimulation(
+        Tool::AuthenticatedPayment,
+        "x402-gate-ok-ap",
+        0x32,
+    )
+    .await;
+    let methods_before = fixture.rpc.observed.lock().unwrap().methods.len();
+    fixture.server.set_policy_engine_for_test(Arc::new(
+        crate::toolset_sign_payment_gated_integration::single_rule_engine(
+            "x402-gate-ok-ap",
+            "stellar_x402_authenticated_payment",
+            vec![Box::new(RefuseHomeDomain("merchant.example"))],
+        ),
+    ));
+    let refused = call(&fixture, Tool::AuthenticatedPayment).await;
+    let (code, _message, text) = crate::common::assert_business_envelope(&refused);
+    assert_eq!(code, "policy.deny.counterparty_denied", "{text}");
+    assert!(!text.contains("paymentSignature"), "{text}");
+    assert_eq!(
+        fixture.rpc.observed.lock().unwrap().methods.len(),
+        methods_before
+    );
+    let (authorized, withheld) = x402_rows(&fixture.profile);
+    assert_eq!(authorized.len(), 1);
+    assert!(withheld.is_empty());
 }
 
 /// A refusing strict write at the gate: the log is rolled back after the
@@ -3470,13 +3531,11 @@ fn cap_engine_with_recipient(
     cap: i128,
     recipient: Option<&str>,
 ) -> stellar_agent_core::PolicyEngineV1 {
-    use stellar_agent_core::policy::Decision;
     use stellar_agent_core::policy::v1::criteria::per_period_cap::{PerPeriodCapCriterion, Window};
     use stellar_agent_core::policy::v1::criteria::{
         Criterion,
         counterparty_allowlist::{CounterpartyAllowlistCriterion, CounterpartyKind},
     };
-    use stellar_agent_core::{PolicyDocument, PolicyEngineV1, PolicyRule, RuleMatch, ScopeId};
     let mut criteria: Vec<Box<dyn Criterion>> = vec![Box::new(PerPeriodCapCriterion::new(
         ASSET.into(),
         Window::parse("1d").expect("window"),
@@ -3488,23 +3547,7 @@ fn cap_engine_with_recipient(
             vec![recipient.to_owned()],
         )));
     }
-    PolicyEngineV1::new(
-        PolicyDocument {
-            version: 1,
-            scope: ScopeId::AllProfiles,
-            signature: None,
-            rules: vec![PolicyRule {
-                r#match: RuleMatch {
-                    tool: "*".into(),
-                    chain: "*".into(),
-                },
-                criteria,
-                decision: Decision::Allow,
-                allow_opaque_signing: false,
-            }],
-        },
-        profile_name.into(),
-    )
+    crate::toolset_sign_payment_gated_integration::single_rule_engine(profile_name, "*", criteria)
 }
 
 /// The persisted spending window of the payment asset: the summed amount and

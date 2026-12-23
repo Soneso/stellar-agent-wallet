@@ -362,13 +362,12 @@ commit actions. See `references/toolsets-feature.md`.
   `halted`. On either code, stop and report the message to the operator. Never
   run `stellar-agent profile resume` yourself, and do not retry under another
   profile; the halt is the operator's decision.
-- A protected testnet profile (`protections = "mainnet-equivalent"`, schema
-  `version = 3`) refuses every runtime CLI verb that signs or submits, and every MCP
-  tool that is not read-only, with `profile.protected_writes_unavailable`.
-  Read-only tools and resources keep answering. Stop and report the message to
-  the operator.
+- Protected testnet (`protections = "mainnet-equivalent"`, schema version 3)
+  requires mainnet checks even in a build without `mainnet-write`. Use the
+  full payment flow. If an action returns `profile.protected_writes_unavailable`,
+  report it to the operator. Never switch profiles to avoid the refusal.
 - Protected testnet V1 initialization authors an actual-chain unsigned draft.
-  Enrollment, enablement and consent work in both builds; runtime writes remain latched.
+  Enrollment, enablement and consent work in both builds.
   With `--engine noop`, such a profile has no policy and answers only
   non-destructive tools.
 - Builds with default features carry `mainnet-write`, and `--version` reports
@@ -433,7 +432,7 @@ commit actions. See `references/toolsets-feature.md`.
   `accounts create`, `trustline`, and sending `pool init` paths. The x402
   payment tools are covered by a second simulation on the oracle, which
   simulates and compares the same unsigned transfer before the payer signs.
-  Mainnet x402 witnesses use the signed policy's threshold, which a profile
+  Protected x402 witnesses use the signed policy's threshold, which a profile
   threshold can only lower.
   Opaque staged envelopes and the SEP-43 signing tools remain uncovered.
   `fees.percentile_exceeds_cap` and
@@ -453,7 +452,7 @@ commit actions. See `references/toolsets-feature.md`.
   Builds with the feature on admit them after setup, as
   [classic MCP authorization](references/mcp-tools.md#classic-mainnet-authorization)
   describes. Enabled setup also admits the exact toolset payment pair; toolset
-  rule creation remains excluded. On an admitted mainnet server, an x402 payment
+  rule creation remains excluded. On an admitted protected server, an x402 payment
   under Allow returns the payment in one call. Under RequireApproval it takes
   two calls.
 - In builds without `mainnet-write`, the four classic prepare tools also refuse
@@ -501,15 +500,15 @@ with a unit), not a JSON number. `asset` is `"native"` or `"XLM"` for XLM, or
 a nonce. It signs nothing. Funds move only when `stellar_pay_commit` succeeds.
 Do not treat a successful `stellar_pay` as a sent payment.
 
-**The signing candidate is authoritative at commit.** Canonical mainnet
-`stellar_pay_commit` rebuilds from stored intent and evaluates the candidate's
+**The signing candidate is authoritative at commit.** On protected profiles,
+canonical `stellar_pay_commit` rebuilds from stored intent and evaluates the candidate's
 decoded arguments. Envelope-only commits decode the presented envelope.
 Altered commits are refused. An early policy or envelope-divergence
 refusal returns before submission audit recording.
 
 **Each build mints a fresh single-use nonce.** Envelope-only and canonical
 toolset commits verify the original invocation nonce before signing.
-Direct canonical mainnet commits need no nonce. Keep the business ID when
+Direct canonical commits on protected profiles need no nonce. Keep the business ID when
 checking or retrying a retained operation; a replay creates no second payment.
 
 **An MPP credential is one-shot.** Never retry MPP commit, replace its stored
@@ -556,7 +555,6 @@ not healthy or not current with `network.endpoint_not_ready`, and its result
 names the observed ledger as `operational`. Credential refusals use
 `network.rpc_credential_refused`. Protected profile probes require protocol 29 or 30.
 Standard testnet and matching custom-passphrase probes warn outside this range.
-Protected-testnet runtime writes remain latched.
 Signatures must verify under the endpoint network. See
 [network-binding codes](references/troubleshooting.md#network-binding-codes-submit-layer).
 A submission timeout requires reconciliation, not a new payment attempt.

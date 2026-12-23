@@ -24,7 +24,6 @@ use std::str::FromStr;
 use stellar_agent_core::error::{NetworkError, WalletError};
 use stellar_agent_core::profile::caip2::Caip2;
 pub(crate) use stellar_agent_core::profile::caip2::TESTNET_RPC_URL;
-use stellar_agent_network::operational::{OperationalReport, operational_check};
 use stellar_agent_network::{NetworkContext, StellarRpcClient};
 
 /// Deployments use the built-in inclusion fee. Dry runs skip fee flags and RPC.
@@ -239,34 +238,6 @@ pub(crate) async fn check_endpoint_identity(
     let deadline = tokio::time::Instant::now() + timeout;
     client.probe_endpoint(requirements, deadline).await?;
     Ok(())
-}
-
-/// Checks that the endpoint of `client` is healthy and current, under
-/// `deadline`.
-///
-/// A value verb runs this check after [`check_endpoint_identity`] on the same
-/// client and before the first account read, on every network, so the
-/// sequence, the fee, and the policy views it signs against come from an
-/// endpoint whose latest ledger closed within 60 seconds of the host clock.
-/// A mainnet build reads the account it signs against under the same
-/// `deadline` through
-/// [`stellar_agent_network::operational::read_within_readiness_deadline`],
-/// and a mainnet write hands the report to its summary. The value verbs set
-/// `deadline` a fresh
-/// [`PRE_SEND_BUDGET`](stellar_agent_network::PRE_SEND_BUDGET) ahead; a check
-/// that outlasts it refuses with `network.endpoint_not_ready`.
-///
-/// # Errors
-///
-/// Returns the refusal of
-/// [`stellar_agent_network::operational::operational_check`]:
-/// `network.endpoint_not_ready`, or `wallet.clock_error` when the host clock
-/// cannot be read.
-pub(crate) async fn check_endpoint_ready(
-    client: &StellarRpcClient,
-    deadline: tokio::time::Instant,
-) -> Result<OperationalReport, WalletError> {
-    operational_check(client, deadline).await
 }
 
 /// The submission timeout of a value verb: `flag`, the verb's

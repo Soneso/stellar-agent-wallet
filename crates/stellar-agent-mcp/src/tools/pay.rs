@@ -57,7 +57,7 @@ const COMMIT_TOOL: &str = "stellar_pay_commit";
 
 /// Arguments for the `stellar_pay` (simulate) MCP tool.
 ///
-/// A matching protected retry can return status alone. A simulation
+/// Pass business_id on a protected profile. A matching retry can return status alone. A simulation
 /// returns the payment preview and a single-use proof. Pass its
 /// `envelope_xdr`, `nonce` and `expires_at_unix_ms` unmodified to
 /// `stellar_pay_commit`.
@@ -194,8 +194,8 @@ pub struct StellarPayArgs {
 ///    `simulation.divergence`.
 /// 3. **Replay prevention:** the full 48-byte nonce (salt and tag) is
 ///    recorded in the in-memory `ReplayWindow` after verification.
-/// 4. **Mainnet admission:** a mainnet commit needs the V1 engine, a verified
-///    mainnet policy, and verified enablement. A missing requirement refuses
+/// 4. **Protected admission:** a protected commit needs the V1 engine, a verified
+///    matching policy, and verified enablement. A missing requirement refuses
 ///    with `network.mainnet_write_forbidden`.
 ///
 /// # SEP-29 re-check at commit time
@@ -266,7 +266,7 @@ pub struct StellarPayCommitArgs {
     /// Base64-url-no-pad nonce returned by the simulate step.
     ///
     /// HMAC-verified against `envelope_xdr`, `expires_at_unix_ms`, and the
-    /// registered commit tool name before signing. A direct mainnet operation whose
+    /// registered commit tool name before signing. A direct protected operation whose
     /// preparation stored its lasting intent needs none of the three fields;
     /// every other commit requires all three.
     #[serde(default)]
@@ -289,7 +289,7 @@ pub struct StellarPayCommitArgs {
     /// Wallet-issued approval nonce from the simulate-step `approval` block.
     ///
     /// Required when the simulate step returned an `approval` block. On
-    /// mainnet a supplied nonce is verified under `Allow` too.
+    /// protected profiles a supplied nonce is verified under `Allow` too.
     /// The server checks an ordinary approval against the envelope hash and
     /// verifies a protected approval against its durable record.
     #[serde(default)]
@@ -301,9 +301,9 @@ pub struct StellarPayCommitArgs {
     /// <approval_nonce> --profile <name>` after the operator approves. On
     /// standard testnet, the operator confirms at a terminal or on the
     /// `approve serve` page. The server verifies the HMAC in constant time.
-    /// On mainnet, the operator approves with a passkey. The server checks
-    /// the durable approval and its presence receipt. A protected nonce
-    /// cannot authorize a standard testnet commit.
+    /// On protected profiles, the operator approves with a passkey. The
+    /// server checks the durable approval and its presence receipt. A
+    /// protected nonce cannot authorize a standard testnet commit.
     ///
     /// Required alongside `approval_nonce` when the policy engine requires
     /// approval. An absent, invalid, or expired proof returns
@@ -311,8 +311,8 @@ pub struct StellarPayCommitArgs {
     /// approval returns its own code.
     #[serde(default)]
     pub approval_attestation: Option<String>,
-    /// The business id the preparation named. Required on
-    /// `stellar:mainnet`; an id other than the preparation's refuses with
+    /// The preparation's business id. Required on a protected profile.
+    /// A different id refuses with
     /// `operation.business_id_mismatch`.
     #[serde(default)]
     pub business_id: Option<String>,
@@ -1335,10 +1335,10 @@ impl WalletServer {
                        A canonical C contract or W muxed contract destination refuses with \
                        validation.contract_payment_unavailable, or \
                        validation.contract_payment_memo_unsupported with any memo, before any \
-                       request; on mainnet both steps check admission first. \
+                       request; both steps check protected admission first. \
                        Runs SEP-29 memo-required enforcement at simulate time on the primary RPC \
                        for a G destination; an M destination skips it. \
-                       A matching protected retry can return status alone or resume at the stored fee \
+                       Pass business_id on a protected profile. A matching retry can return status alone or resume at the stored fee \
                        within current caps. A simulation returns {envelope_xdr, nonce, expires_at_unix_ms, simulation}. \
                        The result carries operational {latest_ledger, close_time_unix, \
                        close_lag_seconds}, the endpoint ledger the readiness check observed. \
@@ -1849,7 +1849,7 @@ impl WalletServer {
     /// `(nonce, expires_at_unix_ms, envelope_xdr)` triple returned by
     /// `stellar_pay`, plus the original call arguments.
     ///
-    /// A direct mainnet commit under a `business_id` whose record holds a stored
+    /// A direct protected commit under a `business_id` whose record holds a stored
     /// intent takes none of the three: the arguments must name that intent,
     /// and after the destination, memo-requirement and trustline reads it
     /// rebuilds the envelope from that intent with a fresh sequence and
@@ -1874,8 +1874,8 @@ impl WalletServer {
     ///    `simulation.divergence`.
     /// 4. **Replay prevention:** the full 48-byte nonce (salt and tag) is
     ///    recorded in the in-memory `ReplayWindow` after verification.
-    /// 5. **Mainnet admission:** a mainnet commit needs the V1 engine, a
-    ///    verified mainnet policy, and verified enablement. A missing
+    /// 5. **Protected admission:** a protected commit needs the V1 engine, a
+    ///    verified matching policy, and verified enablement. A missing
     ///    requirement refuses with `network.mainnet_write_forbidden`.
     ///
     /// # Policy-evaluation order
@@ -1950,12 +1950,12 @@ impl WalletServer {
     #[tool(
         name = "stellar_pay_commit",
         description = "Sign and submit a Payment transaction (commit step). \
-                       On mainnet, ok:true and ledger describe the primary endpoint observation; \
+                       On a protected profile, ok:true and ledger describe the primary endpoint observation; \
                        the receipt stays unresolved until checked stellar_transaction_status recovery. \
                        An unresolved source and sequence refuses before signing with \
                        submission.tx_already_submitted and the blocking transaction hash. \
                        Takes the nonce, expires_at_unix_ms, and envelope_xdr returned \
-                       by stellar_pay. A direct mainnet commit of an intent stored under \
+                       by stellar_pay. A direct protected commit of an intent stored under \
                        business_id needs none of the three and rebuilds the envelope from \
                        that intent at the fee per operation of the prepared envelope. \
                        After compaction the envelope can supply an explicit fee. Policy or cap changes can prevent a match. \
@@ -1963,7 +1963,7 @@ impl WalletServer {
                        Toolset commits retain the original triple as invocation proof while \
                        refreshing canonical intent. Envelope-only commits require byte equality. Also pass \
                        approval_nonce and approval_attestation when the simulate step \
-                       returned an approval block. Pass business_id on mainnet. Checks SEP-29, \
+                       returned an approval block. Pass business_id on a protected profile. Checks SEP-29, \
                        rebuilds the envelope, obtains the cross-check witness, signs via keyring, and submits. \
                        Returns {tx_hash, ledger, cross_check}. \
                        On submission.tx_timeout the outcome is unknown: pass \

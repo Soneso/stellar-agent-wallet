@@ -27,12 +27,12 @@
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, PoisonError};
+
+use std::sync::{Arc, Mutex};
 
 use clap::Parser as _;
 use serde_json::Value;
-use sha2::Digest as _;
+
 use stellar_agent_core::approval::view::PendingApprovalView;
 use stellar_agent_core::approval::{
     DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, open_with_retry,
@@ -43,7 +43,7 @@ use stellar_agent_core::profile::schema::{
     KeyringEntryRef, PolicyEngineKind, PrimaryProviderRecord, Profile, ProviderRecord,
     default_approval_dir, default_policy_dir, default_profile_dir,
 };
-use stellar_agent_network::clock::TestClockGuard;
+
 use stellar_agent_network::policy_state::{OpenAuthorization, PersistedWindowStore};
 use stellar_agent_network::{
     MessagePayload, Signer, SmartAccountAuthDigest, SorobanAuthPayload, TxSigningPayload,
@@ -61,84 +61,9 @@ use crate::common::mainnet_presence::driver::{self, Ceremony, Driver, DriverGuar
 use crate::common::mainnet_write::{TestRoutesGuard, set_test_routes};
 use crate::common::signer_ceremony::{LedgerSignerFactoryGuard, set_ledger_signer_factory};
 use crate::common::tty::tests::{TestTty, test_tty, tty_checks_on_this_thread};
-use crate::test_rpc::{ClassicRpc, EnvSigner, PINNED_WALL_MS, methods};
+use crate::test_rpc::{ClassicRpc, EnvSigner, methods};
 
-/// Holds the mainnet clock, the calling thread's wall clock and the close
-/// times of every [`ClassicRpc`] at one instant until dropped.
-///
-/// Policy evaluations and approvals take their time from the wall clock, and
-/// the resolver refuses either when it lies after its own now. One instant
-/// for both keeps a test independent of the time its steps take.
-pub(crate) struct PinnedClock {
-    _wall: stellar_agent_core::timefmt::test_clock::Guard,
-    /// Moves the clocks. An endpoint script holds it weakly, because the
-    /// pooled mock server outlives the test.
-    pub(crate) hand: Arc<ClockHand>,
-}
-
-/// Moves the clocks of a [`PinnedClock`] from any thread, and nothing once
-/// that clock is dropped.
-pub(crate) struct ClockHand {
-    /// The mainnet override, `None` after the drop. Its lock orders each move
-    /// against the drop.
-    mainnet: Mutex<Option<TestClockGuard>>,
-}
-
-impl ClockHand {
-    /// Moves every pinned clock to `now_ms`.
-    pub(crate) fn set(&self, now_ms: u64) {
-        self.update(|| now_ms);
-    }
-
-    /// Moves every pinned clock to the instant `next_ms` returns. The clock's
-    /// drop waits for `next_ms`, so it can read the state of the test. It must
-    /// not move the clocks itself, because the lock is held.
-    pub(crate) fn update(&self, next_ms: impl FnOnce() -> u64) {
-        if let Some(mainnet) = &*self.mainnet.lock().unwrap() {
-            let now_ms = next_ms();
-            mainnet.set(now_ms);
-            PINNED_WALL_MS.store(now_ms, Ordering::SeqCst);
-        }
-    }
-
-    /// Moves the mainnet clock alone to `now_ms`.
-    fn set_mainnet(&self, now_ms: u64) {
-        if let Some(mainnet) = &*self.mainnet.lock().unwrap() {
-            mainnet.set(now_ms);
-        }
-    }
-}
-
-impl PinnedClock {
-    pub(crate) fn new(now_ms: u64) -> Self {
-        let mainnet = stellar_agent_network::clock::set_now_ms_for_test(now_ms);
-        PINNED_WALL_MS.store(now_ms, Ordering::SeqCst);
-        Self {
-            _wall: stellar_agent_core::timefmt::test_clock::install(Arc::new(
-                stellar_agent_core::timefmt::MockClock::new(|| {
-                    Ok(PINNED_WALL_MS.load(Ordering::SeqCst))
-                }),
-            )),
-            hand: Arc::new(ClockHand {
-                mainnet: Mutex::new(Some(mainnet)),
-            }),
-        }
-    }
-}
-
-impl Drop for PinnedClock {
-    fn drop(&mut self) {
-        // A panic inside `update` poisons the lock; the clocks still end here.
-        let mut mainnet = self
-            .hand
-            .mainnet
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        PINNED_WALL_MS.store(0, Ordering::SeqCst);
-        *mainnet = None;
-    }
-}
-
+pub(crate) use crate::test_rpc::{ClockHand, PinnedClock};
 /// Asserts that the signed envelope carries the deadline chosen at build time.
 pub(crate) fn assert_deadline_bound(envelope: &str, built_at_ms: u64) {
     use stellar_xdr::{Limits, Preconditions, ReadXdr as _, TransactionEnvelope};
@@ -153,20 +78,6 @@ pub(crate) fn assert_deadline_bound(envelope: &str, built_at_ms: u64) {
     assert_eq!(bounds.min_time.0, 0);
     assert!(bounds.max_time.0 > built_at_ms / 1000);
     assert!(bounds.max_time.0 <= built_at_ms / 1000 + 120);
-}
-
-/// The `precondition` field of each warning whose message is the mainnet
-/// refusal log line and whose `path` is `path`.
-pub(crate) fn refusal_warnings(capture: &WarningCapture, path: &str) -> Vec<String> {
-    capture
-        .seen()
-        .into_iter()
-        .filter(|event| {
-            event.get("message").map(String::as_str) == Some("mainnet authorization refused")
-                && event.get("path").map(String::as_str) == Some(&format!("{path:?}"))
-        })
-        .map(|event| event.get("precondition").cloned().unwrap_or_default())
-        .collect()
 }
 
 /// Asserts that `capture` saw no cleanup warning and `fixture` holds no
@@ -186,12 +97,15 @@ pub(crate) fn assert_no_invalidation(fixture: &MainnetFixture, capture: &Warning
     );
 }
 
+use super::checked_classic::decision_lines;
+pub(crate) use super::checked_classic::{
+    AGENT_SEED, DESTINATION, ISSUER, NEW_ACCOUNT, TRUSTLINE_ASSET, claim_rule, create_rule,
+    pay_rule, refusal_warnings, trustline_rule,
+};
 /// The host of the profile's primary endpoint.
 pub(crate) const PRIMARY_HOST: &str = "rpc.example.invalid";
 /// The host of the profile's oracle endpoint.
 pub(crate) const ORACLE_HOST: &str = "oracle.example.invalid";
-/// The seed of the enrolled agent signer.
-pub(crate) const AGENT_SEED: [u8; 32] = [0x41; 32];
 /// The variable holding the agent seed: the enrollment ceremony and testnet
 /// signing read it, and a mainnet verb given it as `--secret-env` refuses.
 pub(crate) const AGENT_VAR: &str = "STELLAR_AGENT_MAINNET_FIXTURE_AGENT_SK";
@@ -199,46 +113,12 @@ pub(crate) const AGENT_VAR: &str = "STELLAR_AGENT_MAINNET_FIXTURE_AGENT_SK";
 const OWNER_SEED: [u8; 32] = [0x42; 32];
 /// The variable holding the owner seed for the policy signature.
 const OWNER_VAR: &str = "STELLAR_AGENT_MAINNET_FIXTURE_OWNER_SK";
-/// The allowlisted payment destination.
-pub(crate) const DESTINATION: &str = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL";
-/// The allowlisted account a sponsored create opens.
-pub(crate) const NEW_ACCOUNT: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
-/// The mainnet issuer the wallet pins for USDC.
-pub(crate) const ISSUER: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
-/// The pinned trustline asset.
-pub(crate) const TRUSTLINE_ASSET: &str =
-    "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
 /// The native cross-check threshold, the 1000 XLM floor a signed threshold
 /// may not undercut: the 1 XLM payment and the 2 XLM create stay below it.
 pub(crate) const NATIVE_THRESHOLD_STROOPS: i64 = 10_000_000_000;
 
 /// The size of the window store's authenticated prefix.
 pub(crate) const WINDOW_HMAC_TAG_BYTES: usize = 32;
-
-/// The rule-lifetime line an approval rule needs; empty for other decisions.
-fn decision_lines(decision: &str) -> &'static str {
-    if decision == "require_approval" {
-        "ttl_secs = 300\n"
-    } else {
-        ""
-    }
-}
-
-/// The minimal valid native-pay rule: one pinned asset, an allowlisted
-/// destination, both caps and a rate limit, with `decision`.
-pub(crate) fn pay_rule(decision: &str, extra: &str) -> String {
-    format!(
-        "[[rules]]\nmatch = {{ tool = \"stellar_pay\", chain = \"stellar:mainnet\" }}\n\
-         criteria = [\n\
-         {{ kind = \"asset_allowlist\", assets = [\"native\"] }},\n\
-         {{ kind = \"counterparty_allowlist\", kinds = [\"G_ACCOUNT\"], allowlist = [\"{DESTINATION}\"] }},\n\
-         {{ kind = \"per_tx_cap\", asset = \"native\", max_stroops = \"1000000000\" }},\n\
-         {{ kind = \"per_period_cap\", window = \"1d\", asset = \"native\", max_stroops = \"10000000000\" }},\n\
-         {{ kind = \"rate_limit\", window = \"1d\", max_calls = 100 }},\n\
-         {extra}]\ndecision = \"{decision}\"\n{}",
-        decision_lines(decision)
-    )
-}
 
 /// The native-pay rule with the amount cap and the call cap given.
 pub(crate) fn pay_rule_capped(decision: &str, period_cap_stroops: i64, max_calls: u32) -> String {
@@ -251,46 +131,6 @@ pub(crate) fn pay_rule_capped(decision: &str, period_cap_stroops: i64, max_calls
          {{ kind = \"per_period_cap\", window = \"1d\", asset = \"native\", max_stroops = \"{period_cap_stroops}\" }},\n\
          {{ kind = \"rate_limit\", window = \"1d\", max_calls = {max_calls} }},\n\
          ]\ndecision = \"{decision}\"\n{}",
-        decision_lines(decision)
-    )
-}
-
-/// The minimal valid sponsored-create rule, with `extra` criteria.
-pub(crate) fn create_rule(decision: &str, extra: &str) -> String {
-    format!(
-        "[[rules]]\nmatch = {{ tool = \"stellar_create_account\", chain = \"stellar:mainnet\" }}\n\
-         criteria = [\n\
-         {{ kind = \"asset_allowlist\", assets = [\"native\"] }},\n\
-         {{ kind = \"counterparty_allowlist\", kinds = [\"G_ACCOUNT\"], allowlist = [\"{NEW_ACCOUNT}\"] }},\n\
-         {{ kind = \"per_tx_cap\", asset = \"native\", max_stroops = \"1000000000\" }},\n\
-         {{ kind = \"per_period_cap\", window = \"1d\", asset = \"native\", max_stroops = \"10000000000\" }},\n\
-         {{ kind = \"rate_limit\", window = \"1d\", max_calls = 100 }},\n\
-         {extra}]\ndecision = \"{decision}\"\n{}",
-        decision_lines(decision)
-    )
-}
-
-/// The claim rule whose one window criterion is a rate limit, with `extra`
-/// criteria.
-pub(crate) fn claim_rule(decision: &str, extra: &str) -> String {
-    format!(
-        "[[rules]]\nmatch = {{ tool = \"stellar_claim\", chain = \"stellar:mainnet\" }}\n\
-         criteria = [\n\
-         {{ kind = \"rate_limit\", window = \"1d\", max_calls = 100 }},\n\
-         {extra}]\ndecision = \"{decision}\"\n{}",
-        decision_lines(decision)
-    )
-}
-
-/// The trustline rule pinning [`TRUSTLINE_ASSET`] under a rate limit, with
-/// `extra` criteria.
-pub(crate) fn trustline_rule(decision: &str, extra: &str) -> String {
-    format!(
-        "[[rules]]\nmatch = {{ tool = \"stellar_trustline\", chain = \"stellar:mainnet\" }}\n\
-         criteria = [\n\
-         {{ kind = \"asset_allowlist\", assets = [\"{TRUSTLINE_ASSET}\"] }},\n\
-         {{ kind = \"rate_limit\", window = \"1d\", max_calls = 100 }},\n\
-         {extra}]\ndecision = \"{decision}\"\n{}",
         decision_lines(decision)
     )
 }
@@ -1379,31 +1219,10 @@ impl MainnetFixture {
     /// Asserts that `envelope` carries exactly one signature, verifying
     /// under the enrolled agent key over the mainnet payload.
     pub(crate) fn assert_signed_by_agent(&self, envelope: &str) {
-        use stellar_xdr::{Limits, ReadXdr as _, TransactionEnvelope, WriteXdr as _};
-        let TransactionEnvelope::Tx(v1) =
-            TransactionEnvelope::from_xdr_base64(envelope, Limits::none()).unwrap()
-        else {
-            panic!("not a v1 envelope");
-        };
-        assert_eq!(v1.signatures.len(), 1, "one signature");
-        let payload = stellar_xdr::TransactionSignaturePayload {
-            network_id: stellar_xdr::Hash(
-                sha2::Sha256::digest(stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE).into(),
-            ),
-            tagged_transaction: stellar_xdr::TransactionSignaturePayloadTaggedTransaction::Tx(
-                v1.tx.clone(),
-            ),
-        };
-        let digest: [u8; 32] = sha2::Sha256::digest(payload.to_xdr(Limits::none()).unwrap()).into();
-        let key = ed25519_dalek::SigningKey::from_bytes(&AGENT_SEED).verifying_key();
-        let signature =
-            ed25519_dalek::Signature::from_slice(v1.signatures[0].signature.0.as_slice()).unwrap();
-        use ed25519_dalek::Verifier as _;
-        key.verify(&digest, &signature).unwrap();
-        assert_eq!(
-            v1.signatures[0].hint.0,
-            key.as_bytes()[28..32],
-            "the hint is the agent key's"
+        super::checked_classic::verified_transaction(
+            envelope,
+            stellar_agent_core::profile::caip2::Caip2::Mainnet,
+            &ed25519_dalek::SigningKey::from_bytes(&AGENT_SEED).verifying_key(),
         );
     }
 }

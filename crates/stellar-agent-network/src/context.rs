@@ -281,7 +281,7 @@ impl CheckedChain for Mainnet {
 /// It performs configuration reads only. Callers must acquire current endpoint
 /// evidence through the protected probe before data requests.
 /// Policy, enablement freshness, signer authority and runtime write admission
-/// remain the caller's obligations. Protected-testnet public writes stay latched.
+/// remain the caller's obligations.
 ///
 /// `checked_context_fields_private`:
 /// ```compile_fail
@@ -405,18 +405,23 @@ impl MainnetWriteContext {
     ) -> Result<Self, WalletError> {
         #[cfg(feature = "mainnet-write")]
         {
-            MainnetWriteContext::build(merged, resolved, profiles_dir, flags).map_err(|error| {
-                match error {
-                    crate::mainnet::refusal::AuthorizedPathError::Refused(precondition) => {
-                        tracing::warn!(
-                            path = "mainnet_write_context",
-                            precondition = precondition.label(),
-                            "mainnet write context refused"
-                        );
-                        stellar_agent_core::error::NetworkError::MainnetWriteForbidden.into()
-                    }
-                    crate::mainnet::refusal::AuthorizedPathError::Wallet(error) => error,
+            Self::from_selected(
+                Mainnet { _private: () },
+                merged,
+                resolved,
+                profiles_dir,
+                flags,
+            )
+            .map_err(|error| match error {
+                crate::mainnet::refusal::AuthorizedPathError::Refused(precondition) => {
+                    tracing::warn!(
+                        path = "mainnet_write_context",
+                        precondition = precondition.label(),
+                        "mainnet write context refused"
+                    );
+                    stellar_agent_core::error::NetworkError::MainnetWriteForbidden.into()
                 }
+                crate::mainnet::refusal::AuthorizedPathError::Wallet(error) => error,
             })
         }
         #[cfg(not(feature = "mainnet-write"))]
@@ -424,21 +429,6 @@ impl MainnetWriteContext {
             let _ = (merged, resolved, profiles_dir, flags);
             Err(stellar_agent_core::error::NetworkError::MainnetWriteForbidden.into())
         }
-    }
-    #[cfg(feature = "mainnet-write")]
-    fn build(
-        merged: &Profile,
-        resolved: &stellar_agent_core::profile::name::ResolvedProfileName,
-        profiles_dir: &std::path::Path,
-        flags: MainnetEndpointFlags,
-    ) -> Result<Self, crate::mainnet::refusal::AuthorizedPathError> {
-        Self::from_selected(
-            Mainnet { _private: () },
-            merged,
-            resolved,
-            profiles_dir,
-            flags,
-        )
     }
 }
 
@@ -599,8 +589,7 @@ impl<C: CheckedChain> CheckedWriteContext<C> {
     /// this oracle about a `FAILED` confirmation of the primary endpoint. It
     /// checks the client again against the grant's signed oracle host and the
     /// profile's provider rules before any oracle request. The reservation
-    /// stands whatever the oracle answers. Public protected-Testnet writes
-    /// stay latched.
+    /// stands whatever the oracle answers.
     ///
     /// The stored oracle URL must name the owner-signed oracle host of
     /// `enablement`, normalized as the enablement normalizes it. The enablement
@@ -1179,23 +1168,6 @@ mod tests {
             assert_eq!(context.profile_name(), "context");
             assert_eq!(context.authority(), "https://primary.example");
             assert_eq!(context.signer_coordinate(), &profile.mcp_signer_default);
-        });
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn checked_context_snapshot_does_not_admit_writes() {
-        with_checked_testnet(|profile, dir| {
-            let context = checked_testnet(&profile, dir).unwrap();
-            assert_eq!(
-                stellar_agent_core::profile::protections::runtime_write_latch(
-                    context.profile_name(),
-                    context.profile().protection_requirements()
-                )
-                .unwrap_err()
-                .code(),
-                "profile.protected_writes_unavailable"
-            );
         });
     }
 
@@ -2096,7 +2068,15 @@ mod tests {
         dir: &std::path::Path,
         flags: MainnetEndpointFlags,
     ) -> crate::mainnet::MainnetPrecondition {
-        match MainnetWriteContext::build(profile, resolved, dir, flags).unwrap_err() {
+        match MainnetWriteContext::from_selected(
+            Mainnet { _private: () },
+            profile,
+            resolved,
+            dir,
+            flags,
+        )
+        .unwrap_err()
+        {
             crate::mainnet::refusal::AuthorizedPathError::Refused(p) => p,
             error => unreachable!("{error:?}"),
         }
@@ -2381,7 +2361,8 @@ mod tests {
             crate::mainnet::MainnetPrecondition::DiskViewMismatch
         );
         assert!(
-            MainnetWriteContext::build(
+            MainnetWriteContext::from_selected(
+                Mainnet { _private: () },
                 &profile,
                 &resolved,
                 dir.path(),

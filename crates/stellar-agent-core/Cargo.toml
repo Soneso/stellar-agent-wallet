@@ -90,12 +90,6 @@ test-helpers = [
     "stellar-agent-test-support/test-helpers",
 ]
 
-# Opens the write latch of a protected testnet profile while the process
-# environment holds STELLAR_AGENT_TEST_PROTECTED_WRITES=1. Only the CLI's
-# testnet-acceptance feature enables it. The change that opens protected
-# testnet to users deletes it.
-protected-testnet-writes = []
-
 [dev-dependencies]
 stellar-agent-core = { path = ".", features = ["test-helpers"] }
 proptest = { workspace = true }

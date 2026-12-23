@@ -2279,9 +2279,6 @@ pub(crate) fn check_report(value: &serde_json::Value) -> Result<(), Refusal> {
     }
     if checks.iter().any(|row| {
         row["status"] != "passed"
-            && !(row["item"] == "runtime_writes"
-                && row["status"] == "not_evaluated"
-                && row["code"] == "profile.protected_writes_unavailable")
             && !(row["status"] == "not_evaluated"
                 && row["detail"] == "no rule this requirement applies to"
                 && stellar_agent_core::policy::v1::mainnet_minimum::REQUIREMENTS

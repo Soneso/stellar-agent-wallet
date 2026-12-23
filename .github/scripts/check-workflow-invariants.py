@@ -1049,11 +1049,8 @@ CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
                           {'name': 'Run the test-support Friendbot unit tests',
                            'run': 'cargo test -p stellar-agent-test-support --no-default-features --features '
                                   'testnet-helpers --lib'},
-                          {'name': 'Run the protected testnet unlock tests',
-                           'run': 'cargo test -p stellar-agent-core -p stellar-agent-cli --no-default-features '
-                                  '--features stellar-agent-cli/testnet-acceptance --lib --bin stellar-agent '
-                                  '--test browser_origin -- the_latch_refuses_protected_testnet '
-                                  'unlocked_protected_testnet payment_child_meets_the_latch'},
+                          {'name': 'Verify that protected testnet pays once after separate consent',
+                           'run': 'cargo test -p stellar-agent-cli --no-default-features --features testnet-acceptance --bin stellar-agent -- commands::pay::tests::protected_testnet_pays_once_after_a_separate_consent --exact'},
                           {'name': 'Check the production test-helper boundary',
                            'run': 'python3 .github/scripts/check-production-surface.py'},
                           {'name': 'Check each test-support feature set',
@@ -1565,7 +1562,7 @@ EXECUTED_TEST_STEPS = {'Profile delete regressions, feature off': {
             'commands::approve::serve::tests::protected_serve_refusals_precede_presence_state '
             'commands::approve::serve::tests::run_remote_without_profile_block_exits_1_without_panic '
             'commands::approve::serve::tests::protected_testnet_serve_refuses_remote_before_effects '
-            'commands::profile::enable_mainnet::tests::protected_provisioning_cycle_keeps_runtime_writes_latched '
+            'commands::profile::enable_mainnet::tests::protected_provisioning_cycle_preserves_consent_and_signer_checks '
             'commands::profile::policy_authoring::tests::guard_open_does_not_truncate '
             'commands::tx::receipt::tests::a_clear_row_that_cannot_be_appended_keeps_the_disposition_clearable '
             'commands::tx::receipt::tests::an_unrepresentable_oracle_deadline_refuses_before_any_request '

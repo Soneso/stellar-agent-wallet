@@ -94,9 +94,9 @@ pub struct StellarCreateAccountArgs {
     #[serde(default, rename = "fee", skip_serializing_if = "Option::is_none")]
     pub classic_base: Option<String>,
     /// Business id naming this value operation: 1 to 64 printable ASCII
-    /// characters, no space. Required on `stellar:mainnet`, where a retry
-    /// with the same id returns the stored operation instead of new work;
-    /// on another chain it is validated and echoed.
+    /// characters, no space. Required on a protected profile, where a retry
+    /// with the same id returns the stored operation. Standard testnet
+    /// validates and echoes a supplied id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub business_id: Option<String>,
 }
@@ -105,7 +105,7 @@ pub struct StellarCreateAccountArgs {
 ///
 /// A commit by envelope passes the triple `(nonce, expires_at_unix_ms,
 /// envelope_xdr)` returned by the simulate step, plus the original call
-/// arguments, to sign and submit the transaction. A commit of a stored mainnet
+/// arguments, to sign and submit the transaction. A commit of a stored protected
 /// operation leaves the triple out.
 ///
 /// # Security invariants
@@ -114,9 +114,9 @@ pub struct StellarCreateAccountArgs {
 ///   `starting_balance` / current sequence; a divergence between the re-built
 ///   and the presented `envelope_xdr` returns `simulation.divergence`.
 /// - Before the signature, the nonce is HMAC-verified against the envelope XDR
-///   and expiry (`NonceMint::verify`). A stored mainnet intent needs no nonce,
+///   and expiry (`NonceMint::verify`). A stored protected intent needs no nonce,
 ///   and a retained operation answers before this check.
-/// - A mainnet commit needs the V1 engine, a verified mainnet policy, and
+/// - A protected commit needs the V1 engine, a verified matching policy, and
 ///   verified enablement. A missing requirement refuses with
 ///   `network.mainnet_write_forbidden`.
 ///
@@ -158,7 +158,7 @@ pub struct StellarCreateAccountCommitArgs {
     /// Base64-url-no-pad nonce returned by the simulate step.
     ///
     /// HMAC-verified against `envelope_xdr`, `expires_at_unix_ms`, and the
-    /// registered commit tool name before signing. A mainnet commit of an
+    /// registered commit tool name before signing. A protected commit of an
     /// intent stored under `business_id` needs none of the three fields; every
     /// other commit requires them.
     #[serde(default)]
@@ -180,7 +180,7 @@ pub struct StellarCreateAccountCommitArgs {
     /// Wallet-issued approval nonce from the simulate-step `approval` block.
     ///
     /// Required when the simulate step returned an `approval` block. On
-    /// mainnet a supplied nonce is verified under `Allow` too.
+    /// protected profiles a supplied nonce is verified under `Allow` too.
     /// The server checks an ordinary approval against the envelope hash and
     /// verifies a protected approval against its durable record.
     #[serde(default)]
@@ -192,9 +192,9 @@ pub struct StellarCreateAccountCommitArgs {
     /// <approval_nonce> --profile <name>` after the operator approves. On
     /// standard testnet, the operator confirms at a terminal or on the
     /// `approve serve` page. The server verifies the HMAC in constant time.
-    /// On mainnet, the operator approves with a passkey. The server checks
-    /// the durable approval and its presence receipt. A protected nonce
-    /// cannot authorize a standard testnet commit.
+    /// On protected profiles, the operator approves with a passkey. The
+    /// server checks the durable approval and its presence receipt. A
+    /// protected nonce cannot authorize a standard testnet commit.
     ///
     /// Required alongside `approval_nonce` when the policy engine requires
     /// approval. An absent, invalid, or expired proof returns
@@ -202,8 +202,8 @@ pub struct StellarCreateAccountCommitArgs {
     /// approval returns its own code.
     #[serde(default)]
     pub approval_attestation: Option<String>,
-    /// The business id the preparation named. Required on
-    /// `stellar:mainnet`; an id other than the preparation's refuses with
+    /// The preparation's business id. Required on a protected profile.
+    /// A different id refuses with
     /// `operation.business_id_mismatch`.
     #[serde(default)]
     pub business_id: Option<String>,
@@ -435,7 +435,7 @@ impl WalletServer {
     /// returns an unsigned envelope plus a nonce bound to
     /// `stellar_create_account_commit`.  A commit by envelope MUST pass all
     /// three returned fields (`envelope_xdr`, `nonce`, `expires_at_unix_ms`)
-    /// unmodified. A commit of a stored mainnet operation leaves them out.
+    /// unmodified. A commit of a stored protected operation leaves them out.
     ///
     /// # Simulate vs Soroban preflight
     ///
@@ -492,10 +492,10 @@ impl WalletServer {
                        The result carries operational {latest_ledger, close_time_unix, \
                        close_lag_seconds}, the endpoint ledger the readiness check observed. \
                        The approval response includes profile and chain_id. \
-                       On mainnet, a matching balance_floor rule adds an endpoint readiness \
+                       A matching balance_floor rule adds an endpoint readiness \
                        check and an operating account read. \
                        Pass all three to stellar_create_account_commit to sign \
-                       and submit; a commit of a stored mainnet operation leaves them out. \
+                       and submit; a commit of a stored protected operation leaves them out. \
                        destructive_hint=false; read_only_hint=false.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
@@ -690,7 +690,7 @@ impl WalletServer {
     /// agent supplies the `(nonce, expires_at_unix_ms, envelope_xdr)` triple
     /// returned by `stellar_create_account`, plus the original call arguments.
     ///
-    /// A mainnet commit under a `business_id` whose record holds a stored
+    /// A protected commit under a `business_id` whose record holds a stored
     /// intent takes none of the three: it rebuilds the envelope from that
     /// intent with a fresh sequence and deadline at the fee per operation of
     /// the prepared envelope, takes its authority from the stored record, and
@@ -712,8 +712,8 @@ impl WalletServer {
     ///    verification; a second call that reaches the check with the same
     ///    nonce returns `nonce.replayed`. A retained operation under the
     ///    `business_id` answers before it.
-    /// 4. **Mainnet admission:** a mainnet commit needs the V1 engine, a
-    ///    verified mainnet policy, and verified enablement. A missing
+    /// 4. **Protected admission:** a protected commit needs the V1 engine, a
+    ///    verified matching policy, and verified enablement. A missing
     ///    requirement refuses with `network.mainnet_write_forbidden`.
     ///
     /// # Security
@@ -809,19 +809,19 @@ impl WalletServer {
     #[tool(
         name = "stellar_create_account_commit",
         description = "Sign and submit a CreateAccount transaction (commit step). \
-                       On mainnet, ok:true and ledger describe the primary endpoint observation; \
+                       On a protected profile, ok:true and ledger describe the primary endpoint observation; \
                        the receipt stays unresolved until checked stellar_transaction_status recovery. \
                        An unresolved source and sequence refuses before signing with \
                        submission.tx_already_submitted and the blocking transaction hash. \
                        Takes the nonce, expires_at_unix_ms, and envelope_xdr returned \
-                       by stellar_create_account. A mainnet commit of an intent stored \
+                       by stellar_create_account. A protected commit of an intent stored \
                        under business_id needs none of the three and rebuilds the envelope \
                        from that intent at the fee per operation of the prepared envelope; \
                        every other commit requires them and verifies the nonce before signing. Also pass \
                        approval_nonce and approval_attestation when the simulate step \
-                       returned an approval block. Pass business_id on mainnet. Re-builds \
+                       returned an approval block. Pass business_id on a protected profile. Re-builds \
                        the envelope, obtains the cross-check witness, signs via keyring, \
-                       and submits. On mainnet, a matching balance_floor rule adds an \
+                       and submits. A matching balance_floor rule adds an \
                        endpoint readiness check and an operating account read. \
                        Returns {tx_hash, ledger, cross_check}. \
                        On submission.tx_timeout the outcome is unknown: pass \

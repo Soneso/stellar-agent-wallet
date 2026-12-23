@@ -130,7 +130,7 @@ each attempt's typed `result`, `class`, `earliest_retry_ms` and `next_action`. C
 again at the reported time. After `next_action: "RetryRecovery"`, or to start
 a stopped attempt's run early, pass `retry_recovery: true` (CLI
 `--retry-recovery`). That request starts one bounded evidence run and never
-resubmits. For a protected testnet attempt, only the CLI starts a run.
+resubmits.
 
 ## Tool shapes
 
@@ -170,11 +170,11 @@ with a `*_commit`).
    re-derives the authoritative destination, asset, and amount from the envelope
    (never from re-supplied arguments), verifies the nonce, signs from the
    keyring, and submits. On success `data` carries `tx_hash` and `ledger`.
-   On mainnet, including toolset commits, a primary-only success response is an
+   On a protected profile, including toolset commits, a primary-only success response is an
    observation: the receipt stays `pending` without a final ledger and the
    operation stays `sent_outcome_unknown` until checked `stellar_transaction_status`
    recovery establishes the outcome.
-   On mainnet, pass the same `business_id` to the build call and the commit
+   On a protected profile, pass the same `business_id` to the build call and the commit
    call; another id refuses with `operation.business_id_mismatch`.
 
 If the policy engine allows the action outright, the commit signs and submits
@@ -201,8 +201,8 @@ handshake:
    returns an `approval_attestation`, an HMAC blob bound to that exact envelope.
 3. The operator relays the `approval_attestation` to the agent over a trusted
    channel. The agent re-invokes the commit with `approval_nonce` and
-   `approval_attestation` added. On testnet the wallet verifies the attestation
-   with its keyring-held key. On mainnet it verifies the passkey consent under
+   `approval_attestation` added. On standard testnet the wallet verifies the attestation
+   with its keyring-held key. On a protected profile it verifies the passkey consent under
    the current signed policy. It then signs and submits.
 
 An agent limited to MCP cannot mint the attestation; the approval key stays in
@@ -210,12 +210,12 @@ the operator's keyring.
 A commit that reaches the gate without a valid attestation is refused with
 `policy.approval_required` (the same envelope whether the attestation is absent,
 forged, or expired, so a caller learns nothing from the failure).
-A live rejection returns `policy.approval_rejected`. A live consumed testnet
-approval, an approval held by a submission receipt, or a mainnet proof of
-another operation returns `policy.approval_consumed`. A revoked mainnet
-approval returns `approval.revoked`. A verified mainnet approval whose queued
-consent row has no exact Delivered evidence returns
-`approval.consent_undelivered`. Treat
+A live rejection returns `policy.approval_rejected`. An approval held
+by a submission receipt returns `policy.approval_consumed`. So does a live
+consumed approval on standard testnet, or a proof of another operation on a
+protected profile. On a protected profile, a revoked approval returns
+`approval.revoked`, and a verified approval whose queued consent row has no
+exact Delivered evidence returns `approval.consent_undelivered`. Treat
 `policy.approval_required` as "ask the operator to approve, then retry the commit"
 and never as a transient error to retry blindly.
 Call `stellar_approval_status` with `approval_id` to read the approval's state.
@@ -305,7 +305,7 @@ the settlement receipt. See [protocols.md](protocols.md) for the flow.
 
 Under RequireApproval, call either payment tool without approval arguments to obtain pending approval.
 After CLI approval, repeat the same request with both approval arguments.
-On mainnet both calls carry the same `business_id`.
+On a protected profile both calls carry the same `business_id`.
 Keep the authenticated home domain unchanged. Mainnet Allow without proof pays in one call; a supplied proof must verify.
 Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.
 See [x402](mcp.md#x402) for the approval rules.

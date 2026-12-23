@@ -1,0 +1,7 @@
+- The help of `claim --secret-env` states that every protected profile can use the enrolled seed.
+- The MCP descriptions of the four classic operations state the approval and receipt rules for every protected profile. They no longer limit the `balance_floor` reads to mainnet.
+- The guides and the agent skill state business ids, commit and approval rules, envelope deadlines and the signed `[protections]` table for protected testnet as well.
+- The MCP usage guide and the agent skill state how much time must remain when a protected classic envelope is sent.
+- The profile guide and the agent skill point to `profile delete` instead of describing removal by hand. They warn that the headless keyring file holds the keys of every profile, and that `profile delete` needs the same keyring variables as other commands.
+- The agent skill names the wallet state version that the home domain of an authenticated x402 payment requires, and the architecture page names `claim` among the verbs whose stages refuse a protected testnet profile.
+- The remote approval README states that a credential can be enrolled from an unsigned candidate policy.

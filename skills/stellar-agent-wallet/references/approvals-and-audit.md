@@ -130,11 +130,11 @@ outcome. Cancellation also disables them in a one-shot session.
 Inbox cancellation shows the result and keeps Approve and Reject available for
 a new ceremony. Disabled buttons have half opacity and a not-allowed cursor.
 Retryable failures keep decisions available.
-On mainnet, classic MCP approvals expire at the shorter prepare/commit
+On a protected profile, classic MCP approvals expire at the shorter prepare/commit
 lifetime, with Allow contributing 600 seconds. Both names need matching rules.
-On a mainnet MCP server, Allow signs without an approval, and RequireApproval
-needs a verified approval. On mainnet a commit evaluates both names, and the
-stricter decision governs. For a direct Testnet commit, its own rule decides, so
+On a protected MCP server, Allow signs without an approval, and RequireApproval
+needs a verified approval. A commit there evaluates both names, and the
+stricter decision governs. For a direct standard testnet commit, its own rule decides, so
 a commit rule needs its own `decision = "require_approval"` to require an
 approval.
 
@@ -148,12 +148,12 @@ with `approve.yes_refused_on_mainnet`. Standard testnet approvals keep the CLI y
 prompt, the local inbox, and the remote listener. CLI approval errors use
 `approval.*` codes. Protected testnet refuses `--yes` with
 `approval.presence_required`: consent requires a verified assertion from a
-passkey in the owner-signed policy. Public protected-testnet execution remains
-unavailable.
+passkey in the owner-signed policy.
 
-On testnet a live consumed approval or an approval held by a submission receipt
-uses `policy.approval_consumed`. Protected consumption markers also use
-`policy.approval_consumed`, including after collection or restoration.
+An approval
+held by a submission receipt uses `policy.approval_consumed`. On standard
+testnet a live consumed approval or a protected consumption marker also uses
+that code, including after collection or restoration.
 The protected time floor refuses a restored payload whose expiry has lapsed with `policy.approval_required`.
 It also refuses an approval that was never spent when its expiry lies at or below the floor, for example after the clock moves back. Profiles that share an attestation key share the floor.
 Standard testnet x402, SEP-43 sign-only and rule approvals consult the spent record's markers.
@@ -163,14 +163,14 @@ It reads the attestation key after these checks, with both snapshot locks releas
 Toolset invoke checks the rule approval's protected nonce marker before opening pending. For direct rule commits, x402 and SEP-43 sign-only approvals, payload expiry, including the protected floor, precedes rejection when no matching marker exists.
 Toolset invoke checks only the protected floor before matching the entry kind.
 Without a matching marker, a rejected entry above that floor returns JSON-RPC error `-32602` with `toolset.gated_missing_approval_nonce`, even if expired.
-Testnet payment, account-creation and trustline commits, including SEP-43 sign-and-submit, read only the floor, after the rejection, consumption and subject checks. An unreadable or malformed record refuses them with `policy.approval_required`.
+Standard testnet payment, account-creation and trustline commits, including SEP-43 sign-and-submit, read only the floor, after the rejection, consumption and subject checks. An unreadable or malformed record refuses them with `policy.approval_required`.
 Receipt-backed classic commits and SEP-43 sign-and-submit use receipts.
 Classic MCP commits decode arguments, check addresses, probe the endpoint and apply policy before checking consumption.
 On standard testnet under `Allow`, classic commits ignore ordinary proofs.
 They refuse a nonce from a protected approval or one whose history they cannot read.
 Under the same policy, x402 and SEP-43 tools ignore any proof without spending it.
 Expired tombstones without that evidence use `policy.approval_required`.
-On mainnet a repeated proof of a completed payment
+On a protected profile a repeated proof of a completed payment
 answers `policy.approval_required`; only a submission receipt or a proof of
 another operation answers `policy.approval_consumed`.
 If recording fails after authorization consumption, the wallet keeps the
@@ -297,7 +297,7 @@ integer within the `u32` range. A call is denied with
 counted calls.
 A submission counts when the wallet reserves it immediately before the send.
 A standard testnet x402 or MPP payment counts when the wallet records its authorization,
-before it signs. A mainnet x402 intent reserves headroom when it is minted and
+before it signs. A protected x402 intent reserves headroom when it is minted and
 records the debit when it is consumed.
 The policy gate only reads the count, so simulations and read-only calls do not
 count.
@@ -323,7 +323,7 @@ The classic envelopes the wallet builds on standard testnet carry no time bound.
 carry a deadline of at most 120 seconds, which bounds their horizon.
 Requirements-aware classic preparation gives protected testnet a zero minimum time and a deadline 120 seconds after the common clock's whole Unix seconds.
 The actual network passphrase, stored envelopes, and explicitly presented deadlines remain unchanged.
-Protected testnet writes currently refuse with `profile.protected_writes_unavailable`. Staged pay and claim modes, build-only included, refuse at their entry.
+Staged pay and claim modes, build-only included, refuse at their entry.
 The checked library can resolve and mint classic canonical transactions on
 protected Testnet in both builds. Its canonical rebuild binds the checked chain,
 fresh source sequence and current signed fee cap, and obtains one witness over
@@ -363,7 +363,7 @@ and evaluates both versions. Every nested value is signed.
   Under effective protected requirements, mainnet or mainnet-equivalent testnet,
   excess requests per-payment approval with the same reason and lifetime as approval mode.
   Approved spending counts in full. Standard testnet refuses excess with
-  `policy.deny.unlisted_budget_exceeded`. Protected-testnet runtime writes remain unavailable.
+  `policy.deny.unlisted_budget_exceeded`.
   A debit in another asset keeps the counterparty denial.
 - Approval and budget need `decision = "allow"`, and budget bounds must be
   strictly below the rule's matching hard caps. A rule carries one table.
@@ -391,15 +391,15 @@ and evaluates both versions. Every nested value is signed.
   `accounts create` read the operating balance and reservations for a matched floor.
   Standard testnet pay and claim include build-only, sign-only, and submit-only routes.
   MCP pay, claim, create-account, and trustline preparations and commits also
-  supply these facts. Off mainnet, direct commits select floors from their own rule.
+  supply these facts. On standard testnet, direct commits select floors from their own rule.
   Toolset payment preparations and commits also select the outer invocation rule
-  and share one observed source across their evaluations; on testnet, the early
+  and share one observed source across their evaluations; on standard testnet, the early
   outer gate defers the floor, and the routed preparation and envelope commit
   evaluate the outer rule strictly against that source while the early
   outcome's approval and absolute end still apply.
-  On mainnet, commits consider both preparation and commit rules, and signing
+  On a protected profile, commits consider both preparation and commit rules, and signing
   resolution binds the routed and outer first-rule floors under the mint lock.
-  Mainnet x402 tools also read the payer's balance and reservations.
+  On a protected profile, the x402 tools also read the payer's balance and reservations.
   A matched floor refuses `account.unread` before comparing the balance
   while the window store lacks the native coverage marker. A complete CLI
   operation, an MCP preparation or commit, or authorized signing sets the marker
@@ -630,16 +630,21 @@ tag minted by one local user cannot be replayed by another.
 For an ordinary approval, the MCP server recomputes the tag and compares it in constant time.
 For a protected approval, it checks the proof against the durable record.
 Switching to standard testnet cannot turn a protected approval into an ordinary one.
-A live rejection returns `policy.approval_rejected`. A live consumed
-testnet approval, an approval held by a submission receipt, or a mainnet proof
-of another operation returns `policy.approval_consumed`. A repeated mainnet
-proof of a completed payment returns `policy.approval_required`. Off mainnet, an
-entry whose stored payment destination is not a canonical G account or M
-address, or whose payment recovery binding is inconsistent, returns
-`approval.entry_inconsistent`. On mainnet a revoked
-approval returns `approval.revoked`, and a verified approval whose queued
-consent row has no exact Delivered evidence returns
-`approval.consent_undelivered`. Every other failure,
+A live rejection returns `policy.approval_rejected`. An approval held
+by a submission receipt returns `policy.approval_consumed`.
+
+On a protected profile, a proof of another operation returns
+`policy.approval_consumed`, and a repeated proof of a completed payment returns
+`policy.approval_required`. A revoked approval returns `approval.revoked`. A
+verified approval whose queued consent row has no exact Delivered evidence
+returns `approval.consent_undelivered`.
+
+On standard testnet, a live consumed approval returns
+`policy.approval_consumed`. An entry whose stored payment destination is not a
+canonical G account or M address, or whose payment recovery binding is
+inconsistent, returns `approval.entry_inconsistent`.
+
+Every other failure,
 such as an expired, missing, or forged approval, returns
 `policy.approval_required`, so a caller cannot probe which of those states a
 nonce is in. The CLI `approve` path
@@ -761,12 +766,12 @@ request changed after the page loaded, the approve is refused with
 reloads the page and reviews the request again.
 
 None of this changes what the agent does. The attestation also records who
-approved: the local operator, a remote operator credential on testnet, or an
-approval credential of the owner-signed policy on mainnet. A mainnet commit
+approved: the local operator, a remote operator credential on standard testnet, or an
+approval credential of the owner-signed policy on a protected profile. A protected commit
 verifies the consent against the current signed policy. An approval from a
 credential that policy does not list, or bound to another policy, returns
 `policy.approval_required` and needs fresh consent. Revoking a remote operator
-credential changes no mainnet approval. See
+credential changes no protected approval. See
 "The attestation" above. Setup for remote approval (the profile's
 `[remote_approval]` block, enrolling a passkey via `approve operator enroll`,
 the trust model, DNS requirements) is out of scope here; see
@@ -795,8 +800,8 @@ Toolset-routed payments use two distinct controls, and only one is suppressible.
 - The per-action payment approval (`PaymentSimulated`) fires on a
   toolset-routed payment when the stricter of the routed and outer policy
   decisions requires approval. Its attestation binds the actual executed
-  envelope, or on mainnet the stored intent of a payment that `stellar_pay`
-  prepared.
+  envelope, or on a protected profile the stored intent of a direct or toolset
+  payment.
 
 A matching grant requires a version 3 HMAC that verifies under the profile's
 attestation key and profile/chain binding. It must be unexpired, with a lifetime
@@ -981,7 +986,7 @@ Refusal retains existing records and attempts reservation recording, the
 submitted mark and approval consumption. No send starts. A resend that the reservation's
 duplicate check refuses after its row leaves that row open for the original
 submission's settlement. On standard testnet,
-an x402 refusal keeps the admitted spend. On mainnet, a consumed payment intent
+an x402 refusal keeps the admitted spend. On a protected profile, a consumed payment intent
 retains its debit after a later failure. A refusal before the signature
 invalidates the open intent and releases its holds. After the signature, the
 claimed intent stays charged until it is consumed or leaves the spending
@@ -1010,7 +1015,7 @@ identity mapper does not log that refusal again. A failed cleanup after a
 refused Message consumption emits `mainnet authorization cleanup failed`. It is
 separate from the primary refusal.
 
-On mainnet, the tool consumes any pending approval after it consumes the release authorization.
+On a protected profile, the tool consumes any pending approval after it consumes the release authorization.
 A failed or absent pending-record consume withholds the payload. The
 `payment withheld at terminal approval` prefix marks a refusal after the signed
 re-simulation. The x402 tombstone's `tx_hash` contains the lowercase
@@ -1405,7 +1410,7 @@ When an intent is open and the stored endpoint configuration cannot load, the in
 
 ### x402 owner approval
 
-These approval steps apply to mainnet and standard testnet.
+These approval steps apply to protected profiles and standard testnet.
 Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.
 On standard testnet, a clock reading before approval creation refuses the approval without consuming it.
 
@@ -1417,8 +1422,8 @@ Queueing reads no signing seed and runs no SEP-10 exchange.
 
 The approval binds the network, asset, payer, payee including its mux id, and amount.
 The authenticated tool also binds the home domain.
-On mainnet, a call that reuses a retained business id for a different payment intent, x402 tool or home domain answers `operation.business_id_conflict`.
-On mainnet, reusing a completed payment's id and intent returns the recorded outcome before proof verification.
+On a protected profile, a call that reuses a retained business id for a different payment intent, x402 tool or home domain answers `operation.business_id_conflict`.
+On a protected profile, reusing a completed payment's id and intent returns the recorded outcome before proof verification.
 A proof that fails verification because its terms changed or it expired answers `policy.approval_required` and signs nothing. Final verification follows attestation and payer-key reads,
 immediately before the signing primitive, with no intervening I/O or await.
 
@@ -1426,11 +1431,11 @@ An approval releases at most one signed authorization.
 A failed or interrupted call can spend it without returning a payment payload.
 On standard testnet a protected spent marker answers `policy.approval_consumed`, including after payload collection or restoration.
 Expired markers can be pruned; the protected time floor refuses a restored expired payload with `policy.approval_required`.
-On mainnet, if verification runs, a repeated proof of a completed payment answers `policy.approval_required`. Only a submission receipt or a proof of another operation answers `policy.approval_consumed`.
+On a protected profile, if verification runs, a repeated proof of a completed payment answers `policy.approval_required`. Only a submission receipt or a proof of another operation answers `policy.approval_consumed`.
 The authorization expires within 60 ledgers of the paying call's simulation ledger.
 The protocol estimates five seconds per ledger.
 
-On mainnet, Allow without approval arguments pays in one call under policy authority.
+On a protected profile, Allow without approval arguments pays in one call under policy authority.
 A supplied proof must verify, even under Allow.
 On standard testnet, Allow pays without owner approval and ignores supplied approval arguments for valid terms.
 Owner approval is required only when the policy requires it.
@@ -1440,11 +1445,11 @@ asset, amount, or payee terms, including a W payee on an unsupported protocol.
 A later protocol refusal keeps `x402.muxed_contract_protocol_unsupported`.
 On standard testnet, without approval arguments, an address mismatch under RequireApproval
 answers `policy.approval_required_unsupported`. Nothing is queued or signed.
-On mainnet, an address mismatch refuses with `x402.invalid_payment_required`
+On a protected profile, an address mismatch refuses with `x402.invalid_payment_required`
 before the policy decision.
 
 The CLI labels spent x402 approvals with `payment digest`.
-On mainnet, this hashes the final envelope's base64 text.
+On a protected profile, this hashes the final envelope's base64 text.
 On standard testnet, this hashes the XDR vector of signed authorization entries.
 Standard testnet spends approval inside the transmit gate before its authorized audit row and signed RPC request.
-Mainnet payments retain consumption in authorization state after releasing the consent payload.
+Protected payments retain consumption in authorization state after releasing the consent payload.

@@ -51,33 +51,29 @@ impl Verb {
     /// A profile name unique to this verb and `case`; the audit writer
     /// registry is process-wide.
     fn name(self, case: usize) -> &'static str {
-        const NAMES: [[&str; 5]; 4] = [
+        const NAMES: [[&str; 4]; 4] = [
             [
                 "row-approval-pay",
                 "row-operation-pay",
                 "row-outbox-pay",
-                "row-outcome-pay",
                 "row-valid-pay",
             ],
             [
                 "row-approval-claim",
                 "row-operation-claim",
                 "row-outbox-claim",
-                "row-outcome-claim",
                 "row-valid-claim",
             ],
             [
                 "row-approval-create",
                 "row-operation-create",
                 "row-outbox-create",
-                "row-outcome-create",
                 "row-valid-create",
             ],
             [
                 "row-approval-trustline",
                 "row-operation-trustline",
                 "row-outbox-trustline",
-                "row-outcome-trustline",
                 "row-valid-trustline",
             ],
         ];
@@ -338,7 +334,7 @@ async fn every_cli_row_reports_its_approval_without_consuming_it() {
         );
         drop(fixture);
 
-        let name = verb.name(4);
+        let name = verb.name(3);
         let mut fixture = verb.spec(name).build().await;
         let held = std::rc::Rc::new(std::cell::RefCell::new(None));
         present_while_another_process_holds_the_writer(&mut fixture, name, &held);
@@ -542,42 +538,6 @@ async fn every_cli_row_keeps_its_queued_consent_row_until_the_holder_drains() {
         release_holder(&held);
     }
     checks.assert_none();
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// audit.outcome_row on mainnet
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// For each verb on mainnet, a consented run that the endpoint reports
-/// applied writes exactly one value audit row: the `value_action_pending`
-/// row the mainnet recorder writes with its anchored facts before the send.
-/// The reported answer writes no further value row.
-#[tokio::test(flavor = "current_thread")]
-#[serial_test::serial]
-async fn every_cli_row_writes_one_value_row_on_mainnet() {
-    let mut failures = Vec::new();
-    for verb in Verb::ALL {
-        let name = verb.name(3);
-        let mut fixture = verb.spec(name).build().await;
-        present(&mut fixture, 5);
-        let business_id = crate::common::business_entry::fresh_business_id();
-        let (code, sent) = verb.run(&fixture, &business_id).await;
-        let counts: Vec<usize> = [
-            "value_action_pending",
-            "value_action_submitted",
-            "value_action_failed",
-        ]
-        .iter()
-        .map(|kind| fixture.audit_rows(kind).len())
-        .collect();
-        if code != 0 || counts != [1, 0, 0] {
-            failures.push(format!(
-                "{}: exit {code}, pending/submitted/failed rows {counts:?}: {sent}",
-                verb.id()
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -822,11 +782,10 @@ async fn every_cli_row_sizes_its_second_call_from_persisted_accounting() {
 #[test]
 fn the_verb_table_matches_its_matrix_cells() {
     const MODULE: &str = "common::proof_row_status_tests::";
-    const TESTS: [&str; 5] = [
+    const TESTS: [&str; 4] = [
         "every_cli_row_reports_its_approval_without_consuming_it",
         "every_cli_row_reports_its_operation_and_next_step",
         "every_cli_row_keeps_its_queued_consent_row_until_the_holder_drains",
-        "every_cli_row_writes_one_value_row_on_mainnet",
         "every_cli_row_sizes_its_second_call_from_persisted_accounting",
     ];
     let matrix: toml::Table = toml::from_str(include_str!(

@@ -25,27 +25,28 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use crate::classic_rows::{
+    self, commit_args, commit_prepared, prepare, result_json, rpc_requests, sent_envelopes,
+};
 use serde_json::{Value, json};
 use serial_test::serial;
 use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore, SubmissionReceipt};
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_mcp::server::{StellarTransactionStatusArgs, WalletServer};
+use stellar_agent_stablecoin::pins::USDC_TESTNET_ISSUER as USDC_ISSUER;
 use stellar_agent_test_support::StellarAgentHomeGuard;
 use stellar_agent_test_support::keyring_mock::DefaultStoreGuard;
 use stellar_agent_test_support::signed_envelope::{
     TESTNET_PASSPHRASE, envelope_hash, get_network_result, send_transaction_hash_hex,
     transaction_hash_hex,
 };
-use stellar_agent_test_support::xdr_fixtures::{
-    account_entry_xdr, account_ledger_key_xdr, data_ledger_key_xdr, trustline_ledger_key_xdr,
-};
+use stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr;
 use stellar_xdr::{
-    AccountId, AlphaNum4, Asset, AssetCode4, ChangeTrustAsset, ChangeTrustOp,
-    ClaimClaimableBalanceOp, ClaimableBalanceId, CreateAccountOp, Hash, HostFunction, Limits,
-    Memo as XdrMemo, MuxedAccount, OperationBody, PaymentOp, Preconditions, PublicKey,
-    ReadXdr as _, ScAddress, ScVal, SorobanAddressCredentials, SorobanAuthorizationEntry,
-    SorobanAuthorizedFunction, SorobanAuthorizedInvocation, SorobanCredentials,
-    TransactionEnvelope, Uint256, VecM, WriteXdr as _,
+    AlphaNum4, Asset, AssetCode4, ChangeTrustAsset, ChangeTrustOp, ClaimClaimableBalanceOp,
+    ClaimableBalanceId, CreateAccountOp, Hash, HostFunction, Limits, Memo as XdrMemo, MuxedAccount,
+    OperationBody, PaymentOp, Preconditions, ReadXdr as _, ScAddress, ScVal,
+    SorobanAddressCredentials, SorobanAuthorizationEntry, SorobanAuthorizedFunction,
+    SorobanAuthorizedInvocation, SorobanCredentials, TransactionEnvelope, VecM, WriteXdr as _,
 };
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -72,10 +73,6 @@ const DESTINATION: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4K
 
 /// The account a create-account row creates. The ledger does not hold it.
 const NEW_ACCOUNT: &str = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL";
-
-/// The pinned testnet USDC issuer a trustline row trusts. The ledger funds
-/// it, so the issuer-flag read answers.
-const USDC_ISSUER: &str = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
 
 /// The hash of the claimable balance a claim row claims, the one
 /// [`claimable_entry`] holds.
@@ -191,18 +188,7 @@ fn owner() -> Keypair {
     Keypair::from_seed(OWNER_SEED)
 }
 
-fn key_bytes(g: &str) -> Uint256 {
-    Uint256(
-        stellar_strkey::ed25519::PublicKey::from_string(g)
-            .unwrap()
-            .0,
-    )
-}
-
-fn account_id(g: &str) -> AccountId {
-    AccountId(PublicKey::PublicKeyTypeEd25519(key_bytes(g)))
-}
-
+use crate::classic_rows::{account_id, key_bytes};
 // ─────────────────────────────────────────────────────────────────────────────
 // Endpoints
 // ─────────────────────────────────────────────────────────────────────────────
@@ -245,15 +231,8 @@ struct ClassicRows {
 impl ClassicRows {
     fn new(answer: Answer) -> Self {
         let signer = signer();
-        let mut entries: Vec<(String, String)> = [signer.public(), DESTINATION, USDC_ISSUER]
-            .iter()
-            .map(|account| {
-                (
-                    account_ledger_key_xdr(account),
-                    account_entry_xdr(account, ACCOUNT_BALANCE, 0),
-                )
-            })
-            .collect();
+        let mut entries =
+            classic_rows::funded_entries(&[signer.public(), DESTINATION, USDC_ISSUER]);
         entries.push(claimable_entry(signer.public()));
         Self {
             entries: Arc::new(entries),
@@ -508,11 +487,8 @@ impl RowHome {
     /// The value audit rows of the profile, by kind, in log order.
     fn value_rows(&self) -> Vec<String> {
         let profile = self.home.load_profile(&self.name);
-        std::fs::read_to_string(&profile.audit_log_path)
-            .unwrap_or_default()
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        classic_rows::audit_rows(&profile)
+            .into_iter()
             .filter_map(|row| row["kind"].as_str().map(str::to_owned))
             .filter(|kind| VALUE_ROW_KINDS.contains(&kind.as_str()))
             .collect()
@@ -561,13 +537,6 @@ struct InProcess {
 // ─────────────────────────────────────────────────────────────────────────────
 // Row invocations
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// The JSON envelope a tool result carries as the text of its first content
-/// item.
-fn result_json(result: &impl serde::Serialize) -> Value {
-    let wire = serde_json::to_value(result).unwrap();
-    serde_json::from_str(wire["content"][0]["text"].as_str().unwrap()).unwrap()
-}
 
 /// Prepares the classic MCP `tool` on `server` with `args` and commits the
 /// prepared envelope; returns the commit envelope. A refused preparation
@@ -705,66 +674,20 @@ fn cli_args(row: Row, source: &str) -> Vec<String> {
         .collect()
 }
 
-async fn rpc_requests(rpc: &MockServer) -> Vec<Value> {
-    rpc.received_requests()
-        .await
-        .unwrap()
-        .iter()
-        .map(|request| serde_json::from_slice(&request.body).unwrap())
-        .collect()
-}
-
-fn sent_envelope(requests: &[Value]) -> &str {
-    requests
-        .iter()
-        .find(|request| request["method"] == "sendTransaction")
-        .and_then(|request| request["params"]["transaction"].as_str())
-        .unwrap()
-}
-
 /// The methods of `requests`, in order, each ledger read with the entries it
 /// asks for. Consecutive `getTransaction` polls count once, and so do
 /// consecutive `getLedgers` reads.
 fn request_log(requests: &[Value]) -> Vec<String> {
     let signer = signer();
     let signer = signer.public();
-    let names = [
-        ("source", account_ledger_key_xdr(signer)),
-        ("destination", account_ledger_key_xdr(DESTINATION)),
-        (
-            "destination memo_required",
-            data_ledger_key_xdr(DESTINATION, "config.memo_required"),
-        ),
-        ("new account", account_ledger_key_xdr(NEW_ACCOUNT)),
-        ("issuer", account_ledger_key_xdr(USDC_ISSUER)),
-        ("balance", claimable_entry(signer).0),
-        (
-            "trustline",
-            trustline_ledger_key_xdr(signer, "USDC", USDC_ISSUER),
-        ),
-    ];
-    let mut log: Vec<String> = requests
-        .iter()
-        .map(|request| {
-            let method = request["method"].as_str().unwrap();
-            if method != "getLedgerEntries" {
-                return method.to_owned();
-            }
-            let keys: Vec<&str> = request["params"]["keys"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|key| {
-                    let key = key.as_str().unwrap();
-                    names
-                        .iter()
-                        .find(|(_, known)| known == key)
-                        .map_or(key, |(name, _)| name)
-                })
-                .collect();
-            format!("{method}: {}", keys.join(", "))
-        })
-        .collect();
+    let mut log = classic_rows::request_log(
+        requests,
+        signer,
+        DESTINATION,
+        NEW_ACCOUNT,
+        USDC_ISSUER,
+        &claimable_entry(signer).0,
+    );
     log.dedup_by(|next, last| next == last && (last == "getTransaction" || last == "getLedgers"));
     log
 }
@@ -861,7 +784,7 @@ fn expected_send(row: Row) -> ExpectedSend {
             }),
             legs: json!([{
                 "action": "trustline",
-                "asset": "USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
+                "asset": format!("USDC:{USDC_ISSUER}"),
             }]),
             requests: &[
                 "getNetwork",
@@ -964,7 +887,7 @@ fn expected_send(row: Row) -> ExpectedSend {
             }),
             legs: json!([{
                 "action": "trustline",
-                "asset": "USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
+                "asset": format!("USDC:{USDC_ISSUER}"),
             }]),
             requests: &[
                 "getNetwork",
@@ -1050,7 +973,7 @@ async fn legacy_adapters_preserve_surface_contracts() {
         assert!(reports(row, Outcome::Applied, &result), "{row:?}: {result}");
         assert_eq!(ledger.sends(), 1, "{row:?}");
         let requests = rpc_requests(&rpc).await;
-        let envelope_xdr = sent_envelope(&requests);
+        let envelope_xdr = sent_envelopes(&requests).next().unwrap();
         let hash = transaction_hash_hex(envelope_xdr, TESTNET_PASSPHRASE);
         assert!(result.to_string().contains(&hash), "{row:?}: {result}");
         assert!(
@@ -1292,7 +1215,7 @@ async fn every_sent_row_reconciles_its_receipt_and_hold() {
             }
         };
         let requests = rpc_requests(&rpc).await;
-        let envelope = sent_envelope(&requests);
+        let envelope = sent_envelopes(&requests).next().unwrap();
         assert_eq!(tx_hash, transaction_hash_hex(envelope, TESTNET_PASSPHRASE));
         assert_eq!(digest, envelope_hash(envelope));
         let sends = ledger.sends();
@@ -1412,7 +1335,10 @@ async fn reach(row: Row, outcome: Outcome) -> (Value, RowHome, Option<String>) {
         let rpc = ledger.serve().await;
         let home = RowHome::provision(&profile, &rpc.uri());
         let answered = send_classic(&home, row).await;
-        let sent = sent_envelope(&rpc_requests(&rpc).await).to_owned();
+        let sent = sent_envelopes(&rpc_requests(&rpc).await)
+            .next()
+            .unwrap()
+            .to_owned();
         drop(rpc);
         (answered, home, Some(sent))
     } else {
@@ -2801,47 +2727,11 @@ async fn prepare_commit_args(
     tool: &str,
     args: Value,
 ) -> Result<Value, Value> {
-    fn from<T: serde::de::DeserializeOwned>(value: &Value) -> T {
-        serde_json::from_value(value.clone()).unwrap()
-    }
-    let prepared = result_json(
-        &match tool {
-            "stellar_pay" => server.call_stellar_pay(from(&args)).await,
-            "stellar_create_account" => server.call_stellar_create_account(from(&args)).await,
-            "stellar_claim" => server.call_stellar_claim(from(&args)).await,
-            "stellar_trustline" => server.call_stellar_trustline(from(&args)).await,
-            other => panic!("{other} has no commit handler"),
-        }
-        .unwrap(),
-    );
+    let prepared = prepare(server, tool, &args).await;
     if prepared["ok"] != true {
         return Err(prepared);
     }
-    let mut commit = args;
-    for field in ["nonce", "expires_at_unix_ms", "envelope_xdr"] {
-        commit[field] = prepared["data"][field].clone();
-    }
-    Ok(commit)
-}
-
-/// Commits the prepared classic MCP `tool` on `server`.
-async fn commit_prepared(server: &WalletServer, tool: &str, commit: Value) -> Value {
-    fn from<T: serde::de::DeserializeOwned>(value: &Value) -> T {
-        serde_json::from_value(value.clone()).unwrap()
-    }
-    result_json(
-        &match tool {
-            "stellar_pay" => server.call_stellar_pay_commit(from(&commit)).await,
-            "stellar_create_account" => {
-                server
-                    .call_stellar_create_account_commit(from(&commit))
-                    .await
-            }
-            "stellar_claim" => server.call_stellar_claim_commit(from(&commit)).await,
-            _ => server.call_stellar_trustline_commit(from(&commit)).await,
-        }
-        .unwrap(),
-    )
+    Ok(commit_args(args, &prepared["data"]))
 }
 
 /// Runs a classic row of `rows` under `input` on its own profile and

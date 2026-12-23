@@ -288,7 +288,26 @@ async fn selected_startup_verifies_the_installation_binding() {
             }
             .to_string()
         };
-        let server = selected(ProfileNameSource::Flag).unwrap();
+        let rpc = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::body_partial_json(
+            serde_json::json!({"method": "getNetwork"}),
+        ))
+        .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+            stellar_agent_test_support::signed_envelope::get_network_result(
+                &profile.network_passphrase,
+            ),
+        ))
+        .expect(u64::from(!mainnet))
+        .mount(&rpc)
+        .await;
+        let server = WalletServer::new_with_selection_and_routes_for_test(
+            profile.clone(),
+            ProfileNameSource::Flag,
+            &default_profile_dir().unwrap(),
+            &[("rpc.example.invalid", &rpc.uri())],
+        )
+        .unwrap()
+        .with_audit_binding_check(BindingCheck::Enforce);
         assert_selected_tools(server, &profile).await;
         let by_env = selected(ProfileNameSource::Env);
         assert!(by_env.is_err());
@@ -389,7 +408,7 @@ async fn assert_selected_tools(server: WalletServer, profile: &Profile) {
                     if profile.chain_id.is_mainnet() {
                         "network.mainnet_write_forbidden"
                     } else {
-                        "profile.protected_writes_unavailable"
+                        "validation.business_id_required"
                     },
                     "{envelope}"
                 );

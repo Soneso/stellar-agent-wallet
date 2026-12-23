@@ -3259,53 +3259,6 @@ fn payment_policy_asks_approval_of_the_least_amount() {
     );
 }
 
-/// The driver's own command line reaches the latch of the real binary. The
-/// variable opens it only in a build with the acceptance feature.
-#[test]
-#[serial_test::serial]
-fn payment_child_meets_the_latch_of_its_build() {
-    let home = StateSandbox::temporary().unwrap();
-    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
-    let profile = Profile::builder_testnet_named("p1", "s", "a", "n", "a")
-        .rpc_url("https://rpc.example.invalid")
-        .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
-        .with_noop_engine()
-        .build();
-    loader::save_to_dir("p1", &profile, &home.path().join("profiles")).unwrap();
-    let surface = ConsentSurface::pay(&ExpectedPayment {
-        business_id: "b1",
-        source: &signer_public_strkey(),
-        destination: DEMO_DESTINATION,
-        amount_stroops: DEMO_AMOUNT_STROOPS,
-    });
-    let latched = "profile.protected_writes_unavailable";
-    let opened = if cfg!(feature = "testnet-acceptance") {
-        "profile.mainnet_oracle_required"
-    } else {
-        latched
-    };
-    for (variable, expected) in [
-        (None, latched),
-        (Some("true"), latched),
-        (Some(consent::PROTECTED_WRITES.1), opened),
-    ] {
-        let mut command =
-            stellar_agent_test_support::cli_child::cli_command(binary(), home.path()).unwrap();
-        command.args(surface.cli_args("p1"));
-        if let Some(value) = variable {
-            command.env(consent::PROTECTED_WRITES.0, value);
-        }
-        let output = command.output().unwrap();
-        let outcome =
-            consent::parse_oneshot_envelope(output.status.success(), &output.stdout).unwrap();
-        assert_eq!(
-            outcome.error_code.as_deref(),
-            Some(expected),
-            "{variable:?}"
-        );
-    }
-}
-
 #[test]
 #[serial_test::serial]
 fn browser_authenticated_reject_and_oneshot_cancel() {
@@ -3577,7 +3530,6 @@ async fn browser_delivery_failure_recovers_once() {
     assert!(recovery.refused_while_held);
     assert!(recovery.partial_queued_state_observed);
     assert!(recovery.recovered.delivered);
-    assert!(recovery.recovered.runtime_write_latched);
     assert_eq!(recovery.recovered.audit_row_count, 1);
     assert!(recovery.repeat_matches_identity);
     assert_eq!(
@@ -4125,10 +4077,6 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         (ephemeral::RETIRED_SLOTS[4], "sentinel-tls-ref-value"),
         (ephemeral::RETIRED_SLOTS[5], "sentinel-tls-bundle-value"),
         ("AMBIENT_UNALLOWLISTED_SENTINEL", "sentinel-ambient-value"),
-        (
-            consent::PROTECTED_WRITES.0,
-            "sentinel-protected-writes-value",
-        ),
     ];
 
     let _guards: Vec<ScopedEnvVar> = CREDENTIAL_SENTINELS
@@ -4322,23 +4270,7 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         let mut cmd = consent::consent_command(&adapter, &cli_context, "prof", &surface).unwrap();
         assert!(cmd.status().unwrap().success());
         let captured = std::fs::read_to_string(&consent_env_log).unwrap();
-        let pays = matches!(surface, ConsentSurface::Pay { .. });
-        assert_clean(
-            "consent_cli_child",
-            &captured,
-            if pays {
-                &[consent::PROTECTED_WRITES.0]
-            } else {
-                &[]
-            },
-        );
-        assert_eq!(
-            captured
-                .lines()
-                .any(|line| line == "STELLAR_AGENT_TEST_PROTECTED_WRITES=1"),
-            pays,
-            "{surface:?}"
-        );
+        assert_clean("consent_cli_child", &captured, &[]);
     }
 
     // The refusal of a `pay` child names its code when the workspace knows it,
@@ -4519,7 +4451,7 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
 test "$1" = offline-grant || exit 2
 shift
 case "$*" in
-  "tx status hash --profile prof") test -z "$STELLAR_AGENT_TEST_PROTECTED_WRITES" || exit 2
+  "tx status hash --profile prof")
     echo '{"ok":true,"data":{"tx_hash":"hash","chain_status":"SUCCESS","ledger":42}}' ;;
   "pay owner 0.0000002 XLM --source source --business-id retry --profile prof") echo '{"ok":true,"data":{"status":"replayed","business_id":"retry","operation":{"state":"succeeded","tx_hash":"hash","ledger":42}}}' ;;
   "pay owner 0.0000001 XLM --source source --business-id retry --profile prof") echo '{"ok":false,"error":{"code":"operation.business_id_conflict"}}'; exit 1 ;;
@@ -5744,7 +5676,7 @@ async fn browser_launch_timeout_terminates_and_reaps_started_process() {
         attempt.paths().home(),
         &attempt.paths().tmp_dir(),
         None,
-        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(5),
     )
     .await;
     let pid: u32 = std::fs::read_to_string(pid_path).unwrap().parse().unwrap();

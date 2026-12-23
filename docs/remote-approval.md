@@ -155,7 +155,7 @@ Enrollment validates unsigned bootstrap inputs; consent requires current signed 
 
 The library admits mainnet and protected Stellar Testnet using their actual stored requirements.
 Protected-testnet CLI serving, credential enrollment and installation provisioning work in both builds.
-Listener admission and verified presence grant no transaction execution authority; protected-testnet runtime writes remain latched.
+Listener admission and verified presence grant no transaction execution authority.
 `from_profile` validates current profile identity, enabled configuration and RP before TLS preparation; `start_remote_serve` repeats admission.
 Standalone one-shot presence retains its admission snapshots through TLS preparation and startup, including remote and backend bind settings.
 The remote authority must use the default profile directory, including for standard Testnet.
@@ -249,8 +249,7 @@ Protected Testnet [browser-origin acceptance](maintainers/building.md#protected-
 exercises library enrollment, short-lived readiness checks, independent browser
 TLS trust and wallet SPKI pinning, separate real CLI consent children and
 verified delivered consent with a virtual authenticator. Queued CLI persistence
-(`audit.outbox_queued`) is distinct from verified delivered consent, and
-protected runtime writes remain latched.
+(`audit.outbox_queued`) is distinct from verified delivered consent.
 
 ## Starting the standard-testnet listener
 

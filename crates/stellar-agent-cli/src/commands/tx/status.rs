@@ -608,7 +608,6 @@ pub(crate) mod tests {
     }
 
     /// The policy rule that allows `stellar_transaction_status` on mainnet.
-    #[cfg(feature = "mainnet-write")]
     pub(crate) const STATUS_RULE: &str = "[[rules]]\nmatch = { tool = \"stellar_transaction_status\", \
                                chain = \"stellar:mainnet\" }\ncriteria = []\ndecision = \"allow\"\n";
 
@@ -1912,20 +1911,16 @@ pub(crate) mod tests {
     async fn cli_status(
         fixture: &crate::common::mainnet_write_fixture::MainnetFixture,
     ) -> (i32, serde_json::Value) {
-        cli_status_of(fixture, SEEDED_TX).await
+        cli_status_of(fixture.name, SEEDED_TX).await
     }
 
     /// Runs `tx status` on `tx_hash`.
-    #[cfg(feature = "mainnet-write")]
-    pub(crate) async fn cli_status_of(
-        fixture: &crate::common::mainnet_write_fixture::MainnetFixture,
-        tx_hash: &str,
-    ) -> (i32, serde_json::Value) {
+    pub(crate) async fn cli_status_of(name: &str, tx_hash: &str) -> (i32, serde_json::Value) {
         crate::common::render::take_rendered_for_test();
         let code = super::run(&super::StatusArgs {
             tx_hash: Some(tx_hash.to_owned()),
             business_id: None,
-            profile: Some(fixture.name.to_owned()),
+            profile: Some(name.to_owned()),
             output: stellar_agent_core::envelope::OutputFormat::Json,
             retry_recovery: false,
         })
@@ -2472,7 +2467,7 @@ pub(crate) mod tests {
     /// and report their latest ledger closed at the wallet clock.
     #[cfg(feature = "mainnet-write")]
     pub(crate) mod settle_path {
-        use std::sync::{Arc, Mutex};
+        use crate::test_rpc::Answers;
 
         use serde_json::{Value, json};
         use sha2::{Digest as _, Sha256};
@@ -2483,60 +2478,21 @@ pub(crate) mod tests {
         };
         use crate::test_rpc::ClassicRpc;
 
-        /// The `getTransaction` answers of `[primary, oracle]`; `None` keeps
-        /// the endpoint's own answer.
-        type Answers = Arc<Mutex<[Option<Value>; 2]>>;
-
         /// The latest ledger the primary reports in its transaction answer.
         const PRIMARY_LATEST: u32 = 2001;
         /// The latest ledger the oracle reports in its transaction answer.
         const ORACLE_LATEST: u32 = 2002;
-        /// The including ledger both endpoints report.
-        const INCLUDED_LEDGER: u32 = 1005;
-        /// The fee the result charges, equal to the envelope's cap.
-        const FEE_CHARGED: i64 = 100;
+        use crate::test_rpc::{INCLUDED_LEDGER, success_result};
+        use crate::test_rpc::{scripted, success};
         /// How many seconds before maxTime the including ledger closes.
         const INCLUSION_LEAD_SECS: u64 = 5;
         /// Seconds from the wallet clock to the fixture transaction's maxTime.
         const FIXTURE_TX_LIFETIME_SECS: u64 = 60;
 
-        /// The wallet clock in seconds, fixed or not, as the close time of
-        /// each endpoint's latest ledger.
-        fn wallet_close_secs() -> u64 {
-            stellar_agent_network::clock::now_ms().expect("clock") / 1_000
-        }
-
         pub(crate) fn funded() -> ClassicRpc {
             let agent =
                 stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
             ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
-        }
-
-        /// Close the latest ledger at wallet time and answer transaction
-        /// queries with the armed response for this endpoint.
-        pub(crate) fn scripted(base: ClassicRpc, answers: &Answers, role: usize) -> ClassicRpc {
-            let answers = Arc::clone(answers);
-            base.with_close_clock(wallet_close_secs)
-                .with_script(move |method, _, _| {
-                    if method == "getTransaction" {
-                        answers.lock().expect("answers")[role].clone()
-                    } else {
-                        None
-                    }
-                })
-        }
-
-        pub(crate) fn success(hash: &str, envelope: &str, close: u64, latest: u32) -> Value {
-            json!({
-                "status": "SUCCESS",
-                "txHash": hash,
-                "ledger": INCLUDED_LEDGER,
-                "createdAt": close.to_string(),
-                "envelopeXdr": envelope,
-                "resultXdr": success_result(),
-                "latestLedger": latest,
-                "oldestLedger": 1,
-            })
         }
 
         /// The canonical transaction answer in the order the recovery
@@ -2707,7 +2663,7 @@ pub(crate) mod tests {
 
             /// Runs `tx status` on the payment's hash.
             async fn cli(&self) -> (i32, Value) {
-                super::cli_status_of(&self.fixture, &self.tx_hash).await
+                super::cli_status_of(self.fixture.name, &self.tx_hash).await
             }
 
             /// Asserts the settled answer, the one `succeeded` row with the
@@ -2773,20 +2729,6 @@ pub(crate) mod tests {
                 );
                 assert!(self.holds(), "{surface}: the hold stays open");
             }
-        }
-
-        /// A successful transaction result charging [`FEE_CHARGED`].
-        fn success_result() -> String {
-            use stellar_xdr::WriteXdr as _;
-            stellar_xdr::TransactionResult {
-                fee_charged: FEE_CHARGED,
-                result: stellar_xdr::TransactionResultResult::TxSuccess(
-                    stellar_xdr::VecM::default(),
-                ),
-                ext: stellar_xdr::TransactionResultExt::V0,
-            }
-            .to_xdr_base64(stellar_xdr::Limits::none())
-            .expect("result XDR")
         }
 
         /// After the payment, both endpoints answer the same SUCCESS and
@@ -3200,7 +3142,7 @@ pub(crate) mod tests {
                 });
                 *answers.lock().expect("answers") = [Some(agreed.clone()), Some(agreed)];
                 let view = if !use_mcp {
-                    let (rc, env) = super::cli_status_of(&fixture, &tx_hex).await;
+                    let (rc, env) = super::cli_status_of(fixture.name, &tx_hex).await;
                     assert_eq!(rc, 0, "{label}: {env}");
                     env["data"].clone()
                 } else {
@@ -3408,7 +3350,7 @@ pub(crate) mod tests {
                 *answers.lock().expect("answers") =
                     [Some(primary_success.clone()), Some(oracle_nf)];
                 let orphan_view = if !use_mcp {
-                    let (rc, env) = super::cli_status_of(&fixture, &tx_hex).await;
+                    let (rc, env) = super::cli_status_of(fixture.name, &tx_hex).await;
                     assert_eq!(rc, 0, "{label}: {env}");
                     env["data"].clone()
                 } else {
@@ -3475,7 +3417,7 @@ pub(crate) mod tests {
                 *answers.lock().expect("answers") =
                     [Some(primary_success.clone()), Some(primary_success)];
                 let settled_view = if !use_mcp {
-                    let (rc, env) = super::cli_status_of(&fixture, &tx_hex).await;
+                    let (rc, env) = super::cli_status_of(fixture.name, &tx_hex).await;
                     assert_eq!(rc, 0, "{label}: {env}");
                     env["data"].clone()
                 } else {

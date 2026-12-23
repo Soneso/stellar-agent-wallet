@@ -685,11 +685,12 @@ pub(crate) mod driver {
     /// `authenticator` carrying `flags`, over the ceremony's challenge,
     /// origin and RP ID.
     pub(crate) fn credential(
-        authenticator: stellar_agent_test_support::webauthn::TestAuthenticator,
+        authenticator: impl std::borrow::Borrow<stellar_agent_test_support::webauthn::TestAuthenticator>
+        + 'static,
         flags: u8,
     ) -> Driver {
         Box::new(move |ceremony| {
-            let assertion = authenticator.assert(
+            let assertion = authenticator.borrow().assert(
                 ceremony.challenge,
                 &ceremony.origin,
                 ceremony.rp_id,

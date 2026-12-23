@@ -131,9 +131,9 @@ pub(crate) struct TrustlineArgs {
     #[arg(long, value_name = "SECONDS")]
     pub(crate) timeout_seconds: Option<u64>,
     /// Business id naming this value operation: 1 to 64 printable ASCII
-    /// characters, no space. Required on mainnet, where a retry with the
-    /// same id prints the stored operation instead of doing new work; on
-    /// another network it is validated and echoed.
+    /// characters, no space. Required on a protected profile, where a retry
+    /// with the same id prints the stored operation. Standard testnet
+    /// validates and echoes a supplied id.
     #[arg(long = "business-id", value_name = "ID")]
     pub(crate) business_id: Option<String>,
 }
@@ -212,7 +212,7 @@ where
         return write_envelope(out, &Envelope::<()>::err(&e), 1);
     }
     if let Err(e) =
-        crate::common::profile_access::ensure_cli_write_admitted(&profile, &resolved.name)
+        stellar_agent_core::profile::halt::ensure_write_admitted(&profile, &resolved.name)
     {
         return write_envelope(out, &Envelope::<()>::err(&e), 1);
     }
@@ -221,7 +221,7 @@ where
     run_admitted(args, &resolved, &profile, &context, init_keyring, out).await
 }
 
-/// The caller must enforce the halt marker, the protected testnet write latch
+/// The caller must enforce the halt marker
 /// and the mainnet refusal in builds without `mainnet-write` before dispatch.
 async fn run_admitted(
     args: &TrustlineArgs,
@@ -771,6 +771,9 @@ pub(crate) mod tests {
                 let expected = match state {
                     "halted" => "profile.halted",
                     "unreadable" => "profile.halt_unreadable",
+                    "missing" if stage == 0 => "validation.profile_not_found",
+                    "disk-protected" => "profile.mainnet_enablement_invalid",
+                    "downgraded" if stage == 0 => "validation.config_invalid",
                     _ => "profile.protected_writes_unavailable",
                 };
                 assert_eq!(
@@ -961,7 +964,7 @@ pub(crate) mod tests {
 
     #[test]
     fn parse_input_code_issuer() {
-        let issuer = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+        let issuer = stellar_agent_stablecoin::pins::USDC_TESTNET_ISSUER;
         let asset = format!("USDC:{issuer}");
         let input = parse_denomination_input(&asset);
         assert!(
@@ -1282,7 +1285,8 @@ pub(crate) mod tests {
     // ── One envelope on stdout ────────────────────────────────────────────────
 
     const ONE_ENVELOPE_FROM: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
-    const ONE_ENVELOPE_ISSUER: &str = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+    /// The testnet issuer the wallet pins for USDC.
+    const ONE_ENVELOPE_ISSUER: &str = stellar_agent_stablecoin::pins::USDC_TESTNET_ISSUER;
 
     /// A `USDC` trustline of [`ONE_ENVELOPE_FROM`] that sets no option.
     fn usdc_args() -> TrustlineArgs {
@@ -1947,7 +1951,7 @@ pub(crate) mod tests {
 
             const NAME: &str = "trustline-drain";
             const FROM: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
-            const ISSUER: &str = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+            use stellar_agent_stablecoin::pins::USDC_TESTNET_ISSUER as ISSUER;
 
             let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             assert!(
@@ -2572,15 +2576,14 @@ pub(crate) mod tests {
         use crate::common::signer_ceremony::signer_resolutions_on_this_thread;
         use crate::test_rpc::{ACCOUNT_SEQUENCE, ClassicRpc, account_key, account_xdr};
 
+        use stellar_agent_stablecoin::pins::USDC_TESTNET_ISSUER as TESTNET_ISSUER;
+
         /// The native balance the mocked endpoints report for every account.
         const BALANCE: i64 = 100_000_000_000;
         /// The protocol reserve of an account without subentries.
         const RESERVE: i64 = 10_000_000;
         /// The issuer flag that enables clawback on the assets it issues.
         const AUTH_CLAWBACK_ENABLED: u32 = 0x8;
-        /// The testnet issuer the wallet pins for USDC.
-        pub(crate) const TESTNET_ISSUER: &str =
-            "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
 
         fn agent() -> String {
             stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED)
@@ -3792,24 +3795,6 @@ pub(crate) mod tests {
             );
         }
 
-        /// Mainnet `trustline` echoes the run's `business_id` on success.
-        #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial]
-        async fn mainnet_trustline_success_echoes_business_id() {
-            let fixture = spec("mainnet-trustline-business-id").build().await;
-            let mut args = mainnet_args(&fixture);
-            args.business_id = Some("trustline-mainnet-bid-1".to_owned());
-
-            let run = run(&fixture, &args).await;
-
-            assert_eq!(run.code, 0, "{}", run.envelope);
-            assert_eq!(
-                run.envelope["data"]["business_id"], "trustline-mainnet-bid-1",
-                "{}",
-                run.envelope
-            );
-        }
-
         /// Mainnet `trustline` refuses an unsupported endpoint protocol before readiness reads.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
@@ -4060,7 +4045,7 @@ pub(crate) mod tests {
         lost(&run);
     }
 
-    /// Protected testnet, behind the write latch, reads the stored profile and
+    /// Protected testnet reads the stored profile and
     /// its signed policy, and refuses protocol 31 at the endpoint check.
     #[tokio::test]
     #[serial_test::serial]

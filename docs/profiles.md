@@ -31,8 +31,10 @@ For a first-run walkthrough, see [getting-started.md](getting-started.md).
 
 ## Provision a protected testnet profile
 
-Provisioning and passkey consent work in both builds. Public runtime signing
-and submission still refuse with `profile.protected_writes_unavailable`.
+Both builds apply mainnet checks to full payments, claims, sponsored account
+creation and trustline changes on protected testnet. MCP also supports toolset
+payments, x402 and SEP-24. Transaction status requires fresh evidence for
+protected settlement.
 Operator enrollment, binding and policy signatures remain permitted.
 These ceremonies do not establish live provider or browser acceptance evidence.
 
@@ -40,6 +42,24 @@ Use a dedicated nondefault name and select it explicitly for every ceremony.
 The installation command is `profile enable-protections`; `enable-mainnet` is
 its visible compatibility alias. Both names share enable, rotate, check and state.
 A profile named `default` cannot be enabled.
+
+### Unsupported writes on protected testnet
+
+The following actions return `profile.protected_writes_unavailable` in both builds.
+
+- **Funding and staged transactions.** Friendbot funding refuses on both surfaces.
+  CLI `pay` and `claim` refuse `--build-only`, `--sign-only` and `--submit-only`.
+- **Contracts and markets.** CLI `accounts deploy-c`, `pool init`, all smart-account
+  writes, DEX trades and vault deposits and withdrawals refuse. MCP also refuses
+  DEX trades, vault deposits and withdrawals, rule creation and its commit.
+- **Signing and toolsets.** MCP refuses SEP-43 signing and submission, SEP-53
+  message signing and toolset calls to claim, create a rule or commit a rule.
+- **MPP.** CLI charge authorization and MCP charge preparation, charge commit,
+  receipt recording and reconciliation refuse. CLI `mpp receipt record`,
+  `mpp settlement reconcile` and `mpp state prune` remain available.
+
+Sponsored account creation requires the new account's public key.
+The protected workflow rejects `--generate` with `accounts.create.generate_refused_on_mainnet`.
 
 ### Local bootstrap
 
@@ -391,7 +411,7 @@ secret.
 |-------|------|----------|---------|-------------|
 | `version` | integer | yes | none | Schema version. Must be `3` for a protected testnet profile (`protections = "mainnet-equivalent"`) and `2` for every other valid profile. |
 | `chain_id` | string (CAIP-2) | yes | none | `stellar:testnet` or `stellar:mainnet`. Drives passphrase resolution and the mainnet-write gate. |
-| `protections` | string | no | `"standard"` on testnet; `"mainnet-equivalent"` on mainnet | Protection level: `"standard"` or `"mainnet-equivalent"`. Mainnet refuses `"standard"`. Testnet with `"mainnet-equivalent"` requires `version = 3`, refuses standard-testnet overlays, loads only with `--profile`, and refuses runtime signing and submission actions with `profile.protected_writes_unavailable`. Not overlayable. |
+| `protections` | string | no | `"standard"` on testnet; `"mainnet-equivalent"` on mainnet | Protection level: `"standard"` or `"mainnet-equivalent"`. Mainnet refuses `"standard"`. Testnet with `"mainnet-equivalent"` requires `version = 3`, refuses standard-testnet overlays, loads only with `--profile`, and requires mainnet checks for supported writes. Not overlayable. |
 | `rpc_url` | string (URL) | on mainnet | testnet endpoint | Profile endpoint used by transaction commands. Omitted testnet values use `https://soroban-testnet.stellar.org`. Mainnet has no default endpoint, so a mainnet profile must set this field. Follows the endpoint rule in [Loader source order](#loader-source-order): `http` or `https`, and on protected profiles `https` with no username or password. Mainnet and protected testnet profiles refuse endpoint flags and overlays. `[providers.primary]` names its operator and host and can name a keyring credential for this endpoint. |
 | `network_passphrase` | string | resolved | from `chain_id` | The Stellar network passphrase. Resolved from `chain_id`; **not overridable** from the TOML or overlays. Surfaced for callers. |
 
@@ -618,7 +638,7 @@ or moved to another host runs no reconciliation. `tx status`, `tx receipt
 clear` and the value verbs refuse with `profile.mainnet_enablement_invalid`,
 or with `profile.mainnet_oracle_required` for a value verb whose oracle was
 removed, and the reservation stays until the URL is restored. A mainnet profile whose
-signed policy has no `[mainnet]` table runs no reconciliation either; `tx
+signed policy has no `[protections]` or `[mainnet]` table runs no reconciliation either; `tx
 status` uses checked stored evidence, or `UNKNOWN` for a wallet-owned mainnet subject; only an unrecorded hash uses the primary lookup.
 For each reservation the legacy pass examines, accounting expiry runs before any primary lookup.
 See [accounting horizons](concepts.md#accounting-horizons) for exposure expiry,
@@ -760,7 +780,7 @@ They hold public data; the pool master seed stays in the keyring.
 
 ### `[wallet]` block
 
-These controls apply to every CLI seed read from a `--*-secret-env` variable on standard testnet profiles, including `pay`, `claim`, and `accounts create`. Runtime signing on protected profiles (mainnet and protected testnet) refuses environment seeds; mainnet `pay`, `claim`, and `accounts create` sign with the enrolled seed in the keyring when no signer flag is passed. Keyring signers, the Ledger, and the MCP server never enter the unlock window. The zero-config testnet profile uses the `"warn"` posture and a 30-second TTL.
+These controls apply to every CLI seed read from a `--*-secret-env` variable on standard testnet profiles, including `pay`, `claim`, and `accounts create`. Runtime signing on protected profiles (mainnet and protected testnet) refuses environment seeds. On these profiles, `pay`, `claim`, and `accounts create` sign with the enrolled seed in the keyring when no signer flag is passed. Keyring signers, the Ledger, and the MCP server never enter the unlock window. The zero-config testnet profile uses the `"warn"` posture and a 30-second TTL.
 
 Controls the [unlock window](concepts.md): the period in which the unlocked
 wallet hands out its 32-byte signing seed. The seed stays in its zeroize-on-drop
@@ -897,11 +917,9 @@ No other key is accepted, and the file is at most 4096 bytes.
 After applicable structural, build, and endpoint refusals, every action that signs or submits refuses with
 `profile.halted`, and so does every MCP tool that is not read-only. A marker
 that cannot be read refuses the same actions with `profile.halt_unreadable`.
-On a protected testnet profile (`protections = "mainnet-equivalent"`), the same
-actions, except the staged `pay` and `claim` modes, refuse after the halt check with
-`profile.protected_writes_unavailable`.
-Every CLI command that signs or submits also checks the protections of the profile
-it loaded, so deleting or downgrading the file cannot remove the latch.
+Protected testnet uses the mainnet checks on supported routes.
+Unsupported actions return `profile.protected_writes_unavailable`.
+Deleting or downgrading the stored profile cannot relax the loaded requirements.
 For `pay` and `claim`, protected profiles refuse `--build-only`, `--sign-only` and `--submit-only`
 before the endpoint and halt checks: mainnet with `network.mainnet_write_forbidden`,
 protected testnet with `profile.protected_writes_unavailable`. Standard testnet
@@ -921,24 +939,17 @@ for the refused verbs and tools.
 
 ## Retire a profile
 
-No wallet command deletes a profile. To retire one, remove its files and its
-keyring entries by hand, in this order:
+`stellar-agent profile delete <NAME>` removes the profile's keyring entries and
+owned files. [Deleting a profile](#deleting-a-profile) describes what stays in
+place, and [profile delete](cli-reference/profile-and-governance.md#profile-delete-name---protected)
+the preview, resume rules, and error codes. Before you run it:
 
-1. Secure what the deletion destroys. Move the funds you keep out of the
-   signer account, and keep a copy of the signer seed if the account stays in
-   use. Copy the audit log and every file whose name begins with it out of
-   the data directory if you need its records.
-2. Stop every process that uses the profile, such as its `stellar-agent-mcp`
-   server and `stellar-agent approve serve`.
-3. Run `stellar-agent profile show <name>` and note `audit_log_path`, each key
-   reference (`mcp_signer_default`, `mcp_nonce_key_alias`, and the `*_key_id`
-   fields), and each `[providers.<role>].credential`. A reference the file sets
-   replaces the default coordinate in the keyring table below.
-4. Delete the profile's files.
-5. Delete the profile's keyring entries with the platform keyring tool, such
-   as Keychain Access on macOS, Seahorse on Linux, or Credential Manager on
-   Windows. Delete the entries under the default coordinates as well as those
-   under the configured references.
+- Secure what the deletion destroys. Move the funds you keep out of the
+  signer account, and keep a copy of the signer seed if the account stays in
+  use. Copy the audit log and every file whose name begins with it out of
+  the data directory if you need its records.
+- Stop every process that uses the profile, such as its `stellar-agent-mcp`
+  server and `stellar-agent approve serve`.
 
 The keyring holds the only copy of the pool master seed
 (`stellar-agent-pool-<name>` / `master`). The channel accounts start with a
@@ -946,20 +957,11 @@ zero balance, and the signer account sponsors their reserves. No `pool`
 command recovers those reserves. Deleting the seed gives up the channel
 accounts and the reserves the signer account sponsors for them.
 
-With `STELLAR_AGENT_KEYRING_BACKEND` set, the entries of every profile live in
-one file, `headless-keyring/store.keyring` in the data directory. No wallet
-command deletes one entry of that store, and deleting the file removes the
-keys of every profile. Leave that file in place and give the next profile a
-new name.
-
-Delete the policy pin and the mainnet enablement nonce together. A pin left
-behind binds a new profile of the same name to the old owner and sequence. A
-policy that another owner signs then refuses with
-`policy.owner_rotation_required`, and a policy below the old sequence refuses
-with `policy.sequence_rollback`. An enablement nonce left behind without its
-pin refuses every mainnet write with `policy.pin_absent`. A profile whose
-`policy_window_state_key_id` names another entry can still hold a nonce at the
-default `stellar-agent-policy-window-<name>` entry, and the wallet checks both.
+With `STELLAR_AGENT_KEYRING_BACKEND` set, the keys of every profile live in one
+file, `headless-keyring/store.keyring` in the data directory. Never delete that
+file by hand. Run `profile delete` with the same keyring variables as the
+profile's other commands. Without them it looks in the platform keyring and
+leaves the keys in the file.
 
 The files live in the data directory, the directory that holds `profiles/` in
 [File location and selection](#file-location-and-selection). In the audit and
@@ -982,12 +984,10 @@ digit, `_`, or `-` becomes `_`.
 | `remote-approval-tls/<name>-cert.pem` and `remote-approval-tls/<name>-key.pem` | Remote approval TLS certificate and key |
 | `mpp/<digest>.state` | MPP state, where `<digest>` is the lowercase hex SHA-256 of the profile name |
 
-In each of these directories, delete every lock file whose name begins with
-`<name>.` as well, such as `receipts/<name>.json.lock`,
-`profiles/<name>.pool-init.lock`, `approvals/<name>.producer.lock`, and
-`policies/<name>.toml.authoring.lock`. A `policy/policy-state-<digest>.lock`
-file takes its name from the window key, not from the profile. Once the pin and the enablement nonce are gone, a lock
-file left behind refuses nothing.
+Lock files whose names begin with `<name>.` sit in the same directories, such as
+`receipts/<name>.json.lock` and `profiles/<name>.pool-init.lock`. A
+`policy/policy-state-<digest>.lock` file takes its name from the window key, not
+from the profile.
 
 The keyring entries under their default coordinates:
 
@@ -1010,8 +1010,8 @@ from it keep that service, and their accounts begin with the reference's
 account. For example, the pin of a window key reference is that account with
 `-policy-pin` appended. The signer identity is always the `enrolled-identity`
 account of the signer reference's service. The `stellar-agent-owner-<name>`,
-`stellar-agent-auditbinding-<name>`, and `stellar-agent-mpp-state-<name>`
-entries belong to the profile whatever its file sets.
+`stellar-agent-auditbinding-<name>`, `stellar-agent-mpp-state-<name>`, and
+`stellar-agent-policy-window-<name>` entries belong to the profile whatever its file sets.
 
 ## Migration and key rotation
 
@@ -1127,7 +1127,7 @@ established owner's seed to add the owner's signature; on mainnet run it before
 `enable-mainnet`. Version 1 identities need this owner ceremony on protected
 profiles; standard testnet warns until enrollment writes a profile binding.
 Binding is an operator ceremony in both builds and grants no runtime write
-authority; protected testnet runtime writes remain latched. What happens to `[mcp_signer_default] account` depends on its current
+authority. What happens to `[mcp_signer_default] account` depends on its current
 value: a profile fresh from `profile init` (and a v1-migrated profile that
 still carries it) holds the
 placeholder `"default"`, which enrollment overwrites in place with the derived
@@ -1372,7 +1372,7 @@ decides `allow`, and sets `allow_opaque_signing = false`.
   four payment tools. Under protected requirements, a payment beyond either bound requests
   per-payment approval and counts in full when approved. Caps, rate limits,
   and the total allocation still apply. Standard requirements deny the excess.
-  Protected-testnet runtime writes remain unavailable.
+
 - The trustline tools of a USDC body allow USDC alone; the claim tools carry
   no asset allowlist. Both take 2 calls per 1m and 6 per 1h. An XLM body has
   no trustline rule.
@@ -1411,12 +1411,12 @@ the operating balance of the plan in the asset, and `R` in XLM.
 
 #### Approval origin configuration
 
-The signed origin and certificate pin admit mainnet and protected Stellar Testnet consent through the HTTPS library listener.
+The signed origin and certificate pin admit mainnet and protected Stellar Testnet consent through the HTTPS listener.
 Stored scope, profile identity, enabled RP configuration, current policy and actual TLS bytes are checked before binding, including after preparation.
 Standalone one-shot presence retains its admitted configuration through TLS preparation and startup.
 The requested backend may differ from stored `bind`; both are validated and neither changes the signed public origin.
 Signed listeners use the canonical profile counter store. Ordinary authorization refuses after protection is enabled on disk.
-Protected-testnet remote CLI provisioning and serving use signed admission in both builds; consent does not unlock runtime writes.
+Protected-testnet remote CLI provisioning and serving use signed admission in both builds. A payment still requires its own write checks.
 The origin's host is the relying-party ID; the profile's `rp_id` must match it.
 Configure `enabled = true`, `cert_path` and `key_path` in `[remote_approval]`.
 Use absolute paths for both TLS files.
@@ -1469,7 +1469,7 @@ nothing.
    It prints an enrollment code for the page and still asks for the page's confirmation code at the terminal.
    The operator runs it in the provisioning tier.
 2. Review the credential and add the entry to `approval_credentials` in the
-   `[mainnet]` table.
+   `[protections]` or `[mainnet]` table.
 3. Sign the policy with `profile sign-policy`, which assigns a higher sequence,
    then restart the MCP server and every `approve serve` inbox of the profile.
 
@@ -1593,7 +1593,7 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 | `policy.state_lock_io` | The lock cannot be opened. The detail identifies the I/O failure. |
 | `policy.mainnet_minimum_unmet` | A protected version 2 policy with a protections table fails a named minimum requirement, in either build. |
 | `policy.pin_unusable` | The installation pin cannot be read or is malformed. |
-| `profile.mainnet_enablement_invalid` | The message names the failed binding: `mainnet_table`, `profile`, `source`, `default`, `on_disk`, `chain_id`, `on_disk_host`, `merged_host`, `on_disk_oracle_host`, `merged_oracle_host`, `oracle_provider`, or `nonce_digest`. |
+| `profile.mainnet_enablement_invalid` | The message names the failed binding: `mainnet_table`, `profile`, `source`, `default`, `on_disk`, `chain_id`, `on_disk_host`, `merged_host`, `on_disk_oracle_host`, `merged_oracle_host`, `oracle_provider`, or `nonce_digest`. If a standard session finds that the stored profile now has mainnet protections, restart the command or server. |
 | `profile.enable_mainnet_profile_flag_required` | Supply an explicit `--profile`. |
 | `profile.enable_mainnet_default_refused` | Select a dedicated profile whose name is not `default`. |
 | `profile.enable_mainnet_not_mainnet` | Select a protected profile with an explicit nondefault name. |

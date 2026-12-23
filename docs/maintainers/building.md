@@ -77,8 +77,9 @@ rustup component add llvm-tools-preview
 
 ## Building
 
-The `mainnet-write` Cargo feature controls authorization representation,
-enabled-policy checks, and build reporting. `stellar-agent-cli` and
+The `mainnet-write` Cargo feature decides whether the `Mainnet` marker has
+values and whether the build admits writes on the real mainnet. Build reporting
+and protected testnet support are in both builds. `stellar-agent-cli` and
 `stellar-agent-mcp` enable it by default; the other library crates leave it
 off. The `stellar-agent` executable reports its state as
 `STELLAR_AGENT_BUILD_MAINNET_WRITE=off` or `=on` on the second line of
@@ -729,7 +730,7 @@ Run `cargo fmt --all` to format Rust sources.
 
 ```bash
 # operator-enroll-browser-acceptance covers browser acceptance tests of the approval pages.
-FEATURES_EXCEPT_MAINNET_WRITE=deploy-cli,operator-enroll-browser-acceptance,live-platform-keyring,protected-testnet-writes,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-helpers,testnet-integration,verifier-registry,wiremock-helpers
+FEATURES_EXCEPT_MAINNET_WRITE=deploy-cli,operator-enroll-browser-acceptance,live-platform-keyring,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-helpers,testnet-integration,verifier-registry,wiremock-helpers
 cargo clippy --workspace --all-targets --no-default-features --features "$FEATURES_EXCEPT_MAINNET_WRITE" -- -D warnings
 cargo clippy --workspace --all-targets --features "mainnet-write,$FEATURES_EXCEPT_MAINNET_WRITE" -- -D warnings
 ```
@@ -763,7 +764,7 @@ The `test` and `feature-on-test` jobs each partition the workspace into three
 nextest shards, with matrix fail-fast disabled. The offline shards disable
 default features; the feature-on shards enable `mainnet-write`.
 `test-extra` runs offline doctests, the feature-off proof matrix, Friendbot
-unit tests, the protected testnet unlock tests, the production test-helper boundary proof, and the
+unit tests, the protected testnet payment proof, the production test-helper boundary proof, and the
 test-support feature sets. `feature-on-test-extra` runs feature-on doctests,
 the isolated network check, and the feature-on proof matrix.
 Each proof matrix requires nonempty row, claim, and cell arrays and at least
@@ -1089,10 +1090,6 @@ declared on individual crates (and on `stellar-agent-test-support`), are:
   counterparty fetch address check) and the
   `accounts create --fund-with-friendbot` hook in `stellar-agent-cli` (active
   only with `STELLAR_AGENT_TEST_FRIENDBOT_LOOPBACK=1`).
-- `protected-testnet-writes`: opens the runtime write latch of
-  `stellar-agent-core` for protected testnet profiles (active only with
-  `STELLAR_AGENT_TEST_PROTECTED_WRITES=1`). Only the `testnet-acceptance`
-  feature of `stellar-agent-cli` enables it.
 - `testnet-helpers`: keypair generation, Friendbot HTTP, and live-network client
   helpers in `stellar-agent-test-support`. Pulled in transitively by the
   `testnet-acceptance` feature of the crates that submit on-chain.
@@ -1485,8 +1482,7 @@ contains source/build/configuration/setup identity, public verification results,
 audit count/digest/time and readiness time, and is complete only after cleanup.
 Offline fixtures cannot emit the live completion label. Neither this result nor
 provider preflight authorizes a later transaction. Browser consent, payments,
-transaction-time witnesses and runtime activation require their own evidence;
-protected runtime writes remain latched.
+transaction-time witnesses and runtime activation require their own evidence.
 
 The MPP acceptance target also requires Node.js and pnpm for the pinned released
 `@stellar/mpp` server harness. Its package and lock files must contain the exact
@@ -1819,8 +1815,7 @@ The harness drives three distinct public surfaces without CLI TTY automation:
   any other error ends the wait with its code.
   A `pay` child waits for consent, is interrupted and must leave no signature.
   An `approve --id` child then delivers the consent through the browser, and a
-  second `pay` child with the same business id signs and sends once. Only the
-  four `pay` children receive `STELLAR_AGENT_TEST_PROTECTED_WRITES=1`. The harness
+  second `pay` child with the same business id signs and sends once. The harness
   reads the receipt, approval record, spending window and audit rows. It compares
   them with the transaction that both endpoints report. Both endpoints must agree
   on the balances before the payment. After it, the signer must have lost the amount
@@ -1914,8 +1909,7 @@ The offline `browser_origin` target tests
 orchestration, route/TLS validation, seeding, redaction and cleanup without
 Chromium or a native keyring. Neither offline checks nor runner-local
 virtual-authenticator evidence establishes public reachability, physical
-authenticator guarantees or runtime activation. Protected
-runtime writes remain latched in every other process and build.
+authenticator guarantees or runtime activation.
 
 #### CAP-85 external-reference suites
 

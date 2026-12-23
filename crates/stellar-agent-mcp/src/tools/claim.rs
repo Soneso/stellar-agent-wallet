@@ -76,9 +76,9 @@ pub struct StellarClaimArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_account: Option<String>,
     /// Business id naming this value operation: 1 to 64 printable ASCII
-    /// characters, no space. Required on `stellar:mainnet`, where a retry
-    /// with the same id returns the stored operation instead of new work;
-    /// on another chain it is validated and echoed.
+    /// characters, no space. Required on a protected profile, where a retry
+    /// with the same id returns the stored operation. Standard testnet
+    /// validates and echoes a supplied id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub business_id: Option<String>,
 }
@@ -102,7 +102,7 @@ pub struct StellarClaimCommitArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_account: Option<String>,
 
-    /// Base64-url-no-pad nonce returned by the simulate step. A mainnet
+    /// Base64-url-no-pad nonce returned by the simulate step. A protected
     /// commit of an intent stored under `business_id` needs none of the three
     /// fields; every other commit requires them.
     #[serde(default)]
@@ -122,7 +122,7 @@ pub struct StellarClaimCommitArgs {
     /// Wallet-issued approval nonce from the simulate-step `approval` block.
     ///
     /// Required when the simulate step returned an `approval` block. On
-    /// mainnet a supplied nonce is verified under `Allow` too.
+    /// protected profiles a supplied nonce is verified under `Allow` too.
     #[serde(default)]
     pub approval_nonce: Option<String>,
 
@@ -132,8 +132,8 @@ pub struct StellarClaimCommitArgs {
     /// approval.
     #[serde(default)]
     pub approval_attestation: Option<String>,
-    /// The business id the preparation named. Required on
-    /// `stellar:mainnet`; an id other than the preparation's refuses with
+    /// The preparation's business id. Required on a protected profile.
+    /// A different id refuses with
     /// `operation.business_id_mismatch`.
     #[serde(default)]
     pub business_id: Option<String>,
@@ -327,7 +327,7 @@ impl WalletServer {
                        The result carries operational {latest_ledger, close_time_unix, \
                        close_lag_seconds}, the endpoint ledger the readiness check observed. \
                        The approval response includes profile and chain_id. \
-                       On mainnet, a matching balance_floor rule adds an endpoint readiness \
+                       A matching balance_floor rule adds an endpoint readiness \
                        check and an operating account read. \
                        For envelope commits, pass the triple to \
                        stellar_claim_commit to sign and submit. \
@@ -381,7 +381,7 @@ impl WalletServer {
         }
 
         // ── Business id ───────────────────────────────────────────────────────
-        // A mainnet call names its operation; the id is checked after the
+        // A protected call names its operation; the id is checked after the
         // argument and endpoint refusals above, so their codes stay.
         let business_id = match self.entry_business_id(&args.chain_id, args.business_id.as_deref())
         {
@@ -542,20 +542,20 @@ impl WalletServer {
     #[tool(
         name = "stellar_claim_commit",
         description = "Sign and submit a ClaimClaimableBalance transaction (commit step). \
-                       On mainnet, ok:true and ledger describe the primary endpoint observation; \
+                       On a protected profile, ok:true and ledger describe the primary endpoint observation; \
                        the receipt stays unresolved until checked stellar_transaction_status recovery. \
                        An unresolved source and sequence refuses before signing with \
                        submission.tx_already_submitted and the blocking transaction hash. \
                        Takes the nonce, expires_at_unix_ms, and envelope_xdr returned by \
-                       stellar_claim. A mainnet commit of an intent stored under business_id \
+                       stellar_claim. A protected commit of an intent stored under business_id \
                        requires balance_id, needs none of the three and rebuilds the envelope from that intent at \
                        the fee per operation of the prepared envelope; every other commit \
                        requires them and verifies the nonce. Supplied source_account and \
                        balance_id must match the envelope. Also pass approval_nonce and \
                        approval_attestation when the simulate step returned an approval \
-                       block. Pass business_id on mainnet. Re-fetches and re-checks the \
+                       block. Pass business_id on a protected profile. Re-fetches and re-checks the \
                        entry, re-builds the envelope, obtains the cross-check witness, signs \
-                       via keyring, and submits. On mainnet, a matching balance_floor rule \
+                       via keyring, and submits. A matching balance_floor rule \
                        adds an endpoint readiness check and an operating account read. \
                        Returns {tx_hash, ledger, cross_check}. \
                        On submission.tx_timeout the outcome is unknown: pass \

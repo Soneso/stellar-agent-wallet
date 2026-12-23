@@ -54,7 +54,7 @@ A handful of commands need neither model directly. `profile`, `credentials`, `ap
 | `mpp` | Classic | A testnet profile with an enrolled keyring signer for `mpp charge authorize`. The other `mpp` verbs record or reconcile the charge state the profile stores. |
 | `tx` | Classic | No signing key. `tx status` reconciles a submitted transaction against the network, and `tx receipt clear` closes a submission record. |
 | `friendbot` | Classic | The G-address to fund on testnet or Futurenet; no key. |
-| `accounts create` | Classic | A new G-address, or `--generate`, which returns the new secret only in successful JSON output. Friendbot mode needs no key. Profiles with mainnet protections refuse both. On standard testnet, sponsored mode signs with the sponsor key from `--secret-env` or `--sign-with-ledger`. On mainnet, it signs with the enrolled keyring seed or `--sign-with-ledger`. Protected-testnet runtime writes remain latched. |
+| `accounts create` | Classic | A new G-address, or `--generate`, which returns the new secret only in successful JSON output. Friendbot mode needs no key. Profiles with mainnet protections refuse both. On standard testnet, sponsored mode signs with the sponsor key from `--secret-env` or `--sign-with-ledger`. On protected profiles, it signs with the enrolled keyring seed or `--sign-with-ledger`. |
 | `accounts deploy-c` | Classic (bridge) | A funded classic deployer key; the command's output is the smart-account contract address. |
 | `smart-account` (alias `sa`) | Smart-account | For `rules`, `signers`, `list-rules`, `migrate-verifier`, `timelock`, `execute`, `multicall`: a deployed OZ smart-account contract address (from `accounts deploy-c`), plus at least one signer or context rule installed for write verbs. `list-verifiers`, `list-intents`, `register-multicall`, `unregister-multicall`, `deploy-webauthn-verifier`, `deploy-ed25519-verifier`, `deploy-spending-limit-policy`, and `deploy-policy` need no deployed contract. |
 | `trade`, `vault` (writes) | Smart-account | A smart-account contract address with a context rule authorizing the operation. |
@@ -210,7 +210,7 @@ Under effective protected requirements, mainnet or mainnet-equivalent testnet,
 a payment beyond either bound requests per-payment approval.
 Standard testnet refuses excess with `policy.deny.unlisted_budget_exceeded`.
 Approved spending counts in full against the budget. This policy requirement
-grants no authority; protected-testnet runtime writes remain unavailable.
+grants no authority.
 Each contributing debit must be nonnegative before summing, even when a mixed-sign
 sum would be positive.
 Every spelling of the budget asset, such as a classic asset and its asset
@@ -329,15 +329,15 @@ read with its reservation sum. On testnet and mainnet, CLI `pay`, `claim`,
 On standard testnet, `pay` and `claim` include build-only, sign-only, and submit-only
 routes; the staged signing and submission routes use their commit tool's rule.
 The MCP pay, claim, create-account, and trustline preparations and commits
-also supply both. Off mainnet, a direct commit reads floor facts only for its own
+also supply both. On standard testnet, a direct commit reads floor facts only for its own
 rule; a floor only on the preparation rule adds no floor read.
 Toolset payments also select the outer invocation rule for their shared floor read.
 On testnet the early outer gate defers the floor, and the routed preparation and
 envelope commit evaluate the outer rule strictly against that read.
 Mainnet resolution binds both routed and outer first-rule floors to the locked mint.
 The greater minimum applies under approval and policy authority.
-On mainnet, commits consider both rules, and signing resolution reads the
-facts again before the mint. On mainnet, both x402
+On protected profiles, commits consider both rules, and signing resolution reads the
+facts again before the mint. On protected profiles, both x402
 tools also read the payer and its reservations, so a breach refuses with
 `account.floor_refused`.
 The SEP-43 transaction tools supply a plain account view for payment legs, and
@@ -457,7 +457,7 @@ integer within the `u32` range. A call is denied with
 counted calls.
 A submission counts when the wallet reserves it immediately before the send.
 A standard testnet x402 or MPP payment counts when the wallet records its authorization,
-before it signs. A mainnet x402 intent reserves headroom when it is minted and
+before it signs. A protected x402 intent reserves headroom when it is minted and
 records the debit when it is consumed.
 The policy gate only reads the count, so simulations and read-only calls do not
 count.
@@ -466,7 +466,7 @@ recorded does not count either.
 A recorded x402 or MPP authorization stays counted when a later step fails,
 such as signing or delivering the credential.
 On standard testnet, a later endpoint identity refusal keeps the admitted spend.
-Both mainnet x402 tools check endpoint identity before minting the intent.
+On a protected profile both x402 tools check endpoint identity before minting the intent.
 A sent submission keeps counting after an endpoint report alone, including a failure on chain or a refusal at the send.
 Windowed value caps, unlisted budgets, and call limits account for submissions as follows:
 
@@ -489,8 +489,8 @@ Only cancellation with the original unexposed proof releases a signed intent's c
 The classic envelopes the wallet builds on standard testnet carry no time bound. Their window charges count until an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`; `total_budget` stays charged after that clear.
 Requirements-aware classic preparation gives protected testnet a zero minimum time and a deadline 120 seconds after the common clock's whole Unix seconds.
 Protection preserves the actual testnet passphrase. Stored envelopes and explicitly presented deadlines keep their bounds.
-Protected-testnet runtime writes remain latched, and staged `pay` and `claim` modes, `--build-only` included, refuse at their entry.
-Classic mainnet envelopes carry a deadline of at most 120 seconds, which bounds their horizon.
+Protected profiles refuse staged `pay` and `claim` modes, including `--build-only`, at entry.
+Classic envelopes of protected profiles carry a deadline of at most 120 seconds, which bounds their horizon.
 The authorization lifetime bounds when the wallet sends.
 The envelope's on-chain deadline bounds when the chain can apply it.
 The count is kept per profile and window, in the profile's window-state store.
@@ -592,7 +592,7 @@ The length prefixes on the variable fields prevent boundary-collision attacks (t
 For an ordinary approval, the MCP server recomputes the tag and compares it in constant time.
 For a protected approval, it checks the proof against the durable record.
 Switching to standard testnet cannot turn a protected approval into an ordinary one.
-It reports an absent, malformed, unknown, expired, or mismatched approval with the single wire code `policy.approval_required`, so a caller cannot probe which of these states a nonce is in. Internal debug tracing keeps the distinction. A live rejection returns `policy.approval_rejected`. A live consumed testnet approval, an approval held by a submission receipt, or a mainnet proof of another operation returns `policy.approval_consumed`. A revoked mainnet approval returns `approval.revoked`. A verified mainnet approval whose queued consent row has no exact Delivered evidence returns `approval.consent_undelivered`.
+It reports an absent, malformed, unknown, expired, or mismatched approval with the single wire code `policy.approval_required`, so a caller cannot probe which of these states a nonce is in. Internal debug tracing keeps the distinction. A live rejection returns `policy.approval_rejected`. An approval held by a submission receipt returns `policy.approval_consumed`. So does a live consumed approval on standard testnet, or a proof of another operation on a protected profile. On a protected profile, a revoked approval returns `approval.revoked`, and a verified approval whose queued consent row has no exact Delivered evidence returns `approval.consent_undelivered`.
 
 On standard testnet the attestation proves that **the keyring holder ran `approve`**, not that a human clicked "yes" in some agent-controlled UI. A protected attestation also binds a user-verified passkey assertion over the exact consent, so the HMAC key alone records no protected consent. The agent's own UI is not a trust input; the wallet-controlled `approve` step is.
 
@@ -740,11 +740,9 @@ every tool that is not read-only:
 
 After applicable structural, build, and CLI endpoint refusals, both refuse with `profile.halted`, naming the halt time, the reason, and the
 resume command. A marker that exists but cannot be read refuses with
-`profile.halt_unreadable`: the stop fails closed. On a protected testnet profile
-(`protections = "mainnet-equivalent"`), the same check sites, except those of the
-staged `pay` and `claim` modes, refuse after the halt check with
-`profile.protected_writes_unavailable`. The staged `pay` and `claim` modes
-refuse with that code before the endpoint flags and the halt check.
+`profile.halt_unreadable`. On protected testnet, unsupported actions return
+`profile.protected_writes_unavailable`. Staged `pay` and `claim` modes refuse
+with that code before the endpoint flags and the halt check.
 
 The halt stops new signatures, not the ones the wallet already handed out. A
 SEP-43 sign-only signature, an x402 payment payload, or an MPP credential
