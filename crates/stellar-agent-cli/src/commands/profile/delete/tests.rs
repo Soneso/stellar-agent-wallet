@@ -84,13 +84,20 @@ impl Fixture {
             profile,
         }
     }
+    /// Names an enrolled signer in the stored profile without seeding its key.
+    fn enroll(&mut self, name: &str) -> String {
+        self.profile.mcp_signer_default.account =
+            "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5".to_owned();
+        loader::save_to_dir(name, &self.profile, &self.home.path().join("profiles")).unwrap();
+        coordinate_label(&self.profile.mcp_signer_default)
+    }
     fn headless_store(&self) -> keyring_mock::DefaultStoreGuard {
         keyring_mock::DefaultStoreGuard::install(Arc::new(
             stellar_agent_headless_keyring::store::HeadlessStore::new(
                 self.home
                     .path()
-                    .join("headless-keyring")
-                    .join("store.keyring"),
+                    .join(HEADLESS_STORAGE_DIRECTORY)
+                    .join(HEADLESS_STORAGE_FILES[0]),
                 stellar_agent_headless_keyring::crypto::ProtectionMode::EnvKey(Arc::new(
                     zeroize::Zeroizing::new([0x42; 32]),
                 )),
@@ -319,6 +326,9 @@ fn code(envelope: &Envelope<DeleteData>) -> &str {
     &envelope.error.as_ref().unwrap().code
 }
 async fn accept(name: &str, protected: bool) -> Envelope<DeleteData> {
+    accept_with_preview(name, protected).await.0
+}
+async fn accept_with_preview(name: &str, protected: bool) -> (Envelope<DeleteData>, String) {
     let mut stderr = Vec::new();
     let mut prompted = false;
     let result = execute(
@@ -334,7 +344,7 @@ async fn accept(name: &str, protected: bool) -> Envelope<DeleteData> {
     )
     .await;
     assert!(prompted);
-    result
+    (result, String::from_utf8(stderr).unwrap())
 }
 
 async fn refuse_before_prompt(name: &str, protected: bool) -> Envelope<DeleteData> {
@@ -406,12 +416,17 @@ async fn cancellation_and_terminal_rules_leave_tree_and_keyring_unchanged() {
 #[tokio::test]
 #[serial_test::serial]
 async fn protection_flags_and_preview_follow_stored_identity_without_readiness() {
-    for (chain, protected) in [
-        (Caip2::Testnet, false),
-        (Caip2::Testnet, true),
-        (Caip2::Mainnet, true),
+    for (chain, protected, seeded) in [
+        (Caip2::Testnet, false, true),
+        (Caip2::Testnet, true, false),
+        (Caip2::Mainnet, true, true),
     ] {
         let fixture = Fixture::new("identity", chain, protected);
+        if !seeded {
+            raw(&fixture.profile.mcp_signer_default)
+                .delete_credential()
+                .unwrap();
+        }
         let _tty = test_tty(true, true);
         let before = tree(fixture.home.path());
         let mutations = keyring_mock::record_mutations().unwrap();
@@ -449,18 +464,8 @@ async fn protection_flags_and_preview_follow_stored_identity_without_readiness()
         }
         let _overlay = EnvGuard::set("STELLAR_AGENT_PROFILE".into(), "another");
         let _audit_overlay = EnvGuard::set("STELLAR_AGENT_AUDIT_LOG_PATH".into(), "/ignored");
-        let mut display = Vec::new();
-        let envelope = execute(
-            "identity",
-            protected,
-            &mut display,
-            || async { Ok(Some("identity\n".into())) },
-            std::future::pending(),
-            |_| Ok(()),
-        )
-        .await;
+        let (envelope, display) = accept_with_preview("identity", protected).await;
         assert!(envelope.ok, "{}", serde_json::to_string(&envelope).unwrap());
-        let display = String::from_utf8(display).unwrap();
         assert!(
             display.contains("identity")
                 && display.contains("Signer: unenrolled")
@@ -482,12 +487,14 @@ async fn protection_flags_and_preview_follow_stored_identity_without_readiness()
                 "{display}"
             );
         }
-        assert!(display.contains(&format!(
-            "Delete: {}",
-            coordinate_label(&fixture.profile.mcp_signer_default)
-        )));
+        let signer = coordinate_label(&fixture.profile.mcp_signer_default);
+        assert_eq!(display.contains(&format!("Delete: {signer}")), seeded);
         assert!(display.contains("Cannot locate: anonymous temporary files"));
-        assert!(display.contains("Stop every MCP server") && display.contains("backup"));
+        assert!(display.contains("Stop every MCP server"));
+        assert!(!display.contains("signer seed") && !display.contains("does not hold"));
+        let data = envelope.data.unwrap();
+        assert_eq!(data.removed.contains(&signer), seeded);
+        assert!(data.not_found.is_empty());
         assert!(!path.exists());
     }
 }
@@ -684,7 +691,8 @@ async fn every_owned_resource_is_removed_including_staged_and_prior_generations(
 async fn interrupted_stages_resume_and_pending_record_blocks_load_save_and_synthesis() {
     for name in ["resume", "default"] {
         for stage in ["record", "document", "entry", "file", "lock", "directory"] {
-            let fixture = Fixture::new(name, Caip2::Testnet, false);
+            let mut fixture = Fixture::new(name, Caip2::Testnet, false);
+            let signer = fixture.enroll(name);
             fixture.populate(name);
             let _tty = test_tty(true, true);
             let interrupted = execute(
@@ -703,6 +711,10 @@ async fn interrupted_stages_resume_and_pending_record_blocks_load_save_and_synth
             )
             .await;
             assert!(!interrupted.ok, "{stage}");
+            let entries_deleted = ["file", "lock", "directory"].contains(&stage);
+            let data = interrupted.data.unwrap();
+            assert_eq!(data.removed.contains(&signer), entries_deleted, "{stage}");
+            assert!(data.not_found.is_empty(), "{stage}");
             let dir = fixture.home.path().join("profiles");
             assert!(dir.join(format!("{name}.delete.json")).exists());
             assert_eq!(
@@ -784,12 +796,21 @@ async fn interrupted_stages_resume_and_pending_record_blocks_load_save_and_synth
                 assert!(error.requires_refusal());
                 assert_eq!(error.code(), "profile.deletion_pending");
             }
-            let envelope = accept(name, false).await;
+            let (envelope, preview) = accept_with_preview(name, false).await;
             assert!(
                 envelope.ok,
                 "{name} {stage}: {}",
                 serde_json::to_string(&envelope).unwrap()
             );
+            assert_eq!(
+                preview.contains("An earlier interrupted run may have removed it"),
+                entries_deleted,
+                "{stage}: {preview}"
+            );
+            assert!(!preview.contains("cancel and"), "{stage}: {preview}");
+            let data = envelope.data.unwrap();
+            assert_eq!(data.removed.contains(&signer), !entries_deleted, "{stage}");
+            assert_eq!(data.not_found.contains(&signer), entries_deleted, "{stage}");
             assert!(!dir.join(format!("{name}.delete.json")).exists());
             for entry in fixture.inventory(name).entries {
                 assert!(
@@ -806,7 +827,8 @@ async fn interrupted_stages_resume_and_pending_record_blocks_load_save_and_synth
 #[serial_test::serial]
 async fn delete_failure_is_classified_and_resume_removes_reappearing_entries() {
     for persistent in [false, true] {
-        let fixture = Fixture::new("retry", Caip2::Testnet, false);
+        let mut fixture = Fixture::new("retry", Caip2::Testnet, false);
+        let signer = fixture.enroll("retry");
         let key = fixture.profile.mcp_nonce_key_alias.clone();
         let reads = Arc::new(AtomicUsize::new(0));
         let observed_reads = reads.clone();
@@ -819,6 +841,9 @@ async fn delete_failure_is_classified_and_resume_removes_reappearing_entries() {
         )])
         .unwrap();
         fixture.populate("retry");
+        raw(&fixture.profile.mcp_signer_default)
+            .delete_credential()
+            .unwrap();
         let entry = raw(&key);
         let count = Arc::new(AtomicUsize::new(0));
         let observed = count.clone();
@@ -844,6 +869,8 @@ async fn delete_failure_is_classified_and_resume_removes_reappearing_entries() {
         let failed = accept("retry", false).await;
         assert_eq!(code(&failed), "auth.keyring_platform_error");
         assert!(failed.error.as_ref().unwrap().message.contains("delete"));
+        // The nonce key precedes the signer, which this run therefore never tried.
+        assert!(failed.data.unwrap().not_found.is_empty());
         assert!(
             mutations
                 .mutations()
@@ -852,12 +879,15 @@ async fn delete_failure_is_classified_and_resume_removes_reappearing_entries() {
         );
         reads.store(0, Ordering::SeqCst);
         let resumed = accept("retry", false).await;
+        let data = resumed.data.as_ref().unwrap();
+        assert_eq!(data.not_found, std::slice::from_ref(&signer));
+        assert!(!data.removed.contains(&signer));
         if persistent {
             assert_eq!(reads.load(Ordering::SeqCst), 3);
             assert_eq!(code(&resumed), "profile.delete_incomplete");
-            let removed = &resumed.data.as_ref().unwrap().removed;
+            assert_eq!(data.still_present, [coordinate_label(&key)]);
             assert_eq!(
-                removed
+                data.removed
                     .iter()
                     .filter(|item| **item == coordinate_label(&key))
                     .count(),
@@ -871,7 +901,26 @@ async fn delete_failure_is_classified_and_resume_removes_reappearing_entries() {
                     .join("retry.delete.json")
                     .exists()
             );
-            assert!(accept("retry", false).await.ok);
+            let returned = execute(
+                "retry",
+                false,
+                &mut Vec::new(),
+                || async { Ok(Some("retry".into())) },
+                std::future::pending(),
+                |stage| {
+                    if stage == "file" {
+                        seed(
+                            &fixture.profile.mcp_signer_default,
+                            "written between passes",
+                        );
+                    }
+                    Ok(())
+                },
+            )
+            .await;
+            assert!(returned.ok, "{}", serde_json::to_string(&returned).unwrap());
+            let data = returned.data.unwrap();
+            assert!(data.removed.contains(&signer) && data.not_found.is_empty());
         } else {
             assert!(resumed.ok, "{}", serde_json::to_string(&resumed).unwrap());
         }
@@ -891,7 +940,7 @@ async fn sharing_retains_provider_cross_fields_defaults_installation_audit_and_c
     fixture.profile.mcp_nonce_key_alias = KeyringEntryRef::new("stellar-agent-nonce", "default");
     fixture.profile.pool_master_key_id = Some(KeyringEntryRef::toolset_pin_key());
     let dir = fixture.home.path().join("profiles");
-    loader::save_to_dir("a.b", &fixture.profile, &dir).unwrap();
+    let signer = fixture.enroll("a.b");
     let provider = KeyringEntryRef::new("shared-provider", "token");
     let add_provider = |name: &str, role: &str| {
         let path = dir.join(format!("{name}.toml"));
@@ -913,6 +962,7 @@ async fn sharing_retains_provider_cross_fields_defaults_installation_audit_and_c
     )
     .with_noop_engine()
     .build();
+    sibling.mcp_signer_default = fixture.profile.mcp_signer_default.clone();
     sibling.audit_log_path = fixture.profile.audit_log_path.clone();
     sibling.policy_window_state_key_id = fixture.profile.policy_window_state_key_id.clone();
     loader::save_to_dir("a_b", &sibling, &dir).unwrap();
@@ -922,9 +972,12 @@ async fn sharing_retains_provider_cross_fields_defaults_installation_audit_and_c
     let installation = fixture.home.path().join("networks.toml");
     std::fs::write(&installation, "installation").unwrap();
     let _tty = test_tty(true, true);
-    let envelope = accept("a.b", false).await;
+    let (envelope, preview) = accept_with_preview("a.b", false).await;
     assert!(envelope.ok, "{}", serde_json::to_string(&envelope).unwrap());
+    assert!(preview.contains(&format!("Keep: {signer} (used by a_b)")));
+    assert!(!preview.contains("signer seed") && !preview.contains("does not hold"));
     for key in [
+        &fixture.profile.mcp_signer_default,
         &provider,
         &fixture.profile.attestation_key_id,
         &fixture.profile.mcp_nonce_key_alias,
@@ -942,6 +995,7 @@ async fn sharing_retains_provider_cross_fields_defaults_installation_audit_and_c
     }
     assert!(installation.exists());
     let data = envelope.data.unwrap();
+    assert!(!data.removed.contains(&signer) && data.not_found.is_empty());
     for user in [
         "installation",
         "synthesized CLI default",
@@ -1499,14 +1553,7 @@ async fn carrier_read_errors_and_excessive_generations_refuse_without_mutations(
 async fn deletion_record_is_private_and_contains_no_document_text() {
     let mut fixture = Fixture::new("metadata", Caip2::Testnet, false);
     fixture.profile.rpc_url = "https://user:CREDMARKER7@rpc.example".to_owned();
-    fixture.profile.mcp_signer_default.account =
-        "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5".to_owned();
-    loader::save_to_dir(
-        "metadata",
-        &fixture.profile,
-        &fixture.home.path().join("profiles"),
-    )
-    .unwrap();
+    fixture.enroll("metadata");
     let _tty = test_tty(true, true);
     let mut preview = Vec::new();
     let result = execute(
@@ -2483,7 +2530,7 @@ async fn installation_paths_and_non_pin_entries_stay_in_the_preview() {
         retain_shared(&mut record, &root, fixture.home.path(), &document).unwrap();
         let mut data = DeleteData::default();
         copy_report(&record, &mut data);
-        show_preview(&mut record, &data, &root, &mut preview).unwrap();
+        show_preview(&mut record, &data, &root, false, &mut preview).unwrap();
         let result = accept("installation", false).await;
         assert!(result.ok, "{}", serde_json::to_string(&result).unwrap());
         assert_eq!(
@@ -2969,6 +3016,171 @@ async fn absent_headless_directory_has_no_entries_to_delete() {
     let resumed = accept("headless", false).await;
     assert!(resumed.ok, "{}", serde_json::to_string(&resumed).unwrap());
     assert!(!storage.exists());
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn signer_in_another_store_is_not_found_and_stays() {
+    let mut fixture = Fixture::new("elsewhere", Caip2::Testnet, false);
+    let signer = fixture.enroll("elsewhere");
+    let root = fixture.home.path().canonicalize().unwrap();
+    let file = root
+        .join(HEADLESS_STORAGE_DIRECTORY)
+        .join(HEADLESS_STORAGE_FILES[0]);
+    {
+        let _store = fixture.headless_store();
+        seed(
+            &fixture.profile.mcp_signer_default,
+            "synthetic headless fixture",
+        );
+    }
+    let bytes = std::fs::read(&file).unwrap();
+    let _tty = test_tty(true, true);
+    let (result, preview) = accept_with_preview("elsewhere", false).await;
+    assert!(result.ok, "{}", serde_json::to_string(&result).unwrap());
+    let data = result.data.unwrap();
+    assert_eq!(data.backend, "platform");
+    assert_eq!(data.not_found, std::slice::from_ref(&signer));
+    assert!(!data.removed.contains(&signer));
+    let absent = coordinate_label(&fixture.profile.mcp_nonce_key_alias);
+    let report = serde_json::to_string(&data).unwrap();
+    assert!(!report.contains(&absent), "{report}");
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    assert!(preview.contains("Keyring backend: platform"), "{preview}");
+    assert!(
+        preview.contains("The platform keyring backend does not hold the signer key"),
+        "{preview}"
+    );
+    assert!(preview.contains(&file.display().to_string()), "{preview}");
+    assert!(!preview.contains("signer seed"), "{preview}");
+
+    #[cfg(unix)]
+    for link in [file.as_path(), file.parent().unwrap()] {
+        fixture.enroll("elsewhere");
+        fixture.replace_with_link(link);
+        let (result, preview) = accept_with_preview("elsewhere", false).await;
+        assert_eq!(
+            result.data.unwrap().not_found,
+            std::slice::from_ref(&signer)
+        );
+        assert!(!preview.contains("store.keyring"), "{preview}");
+        std::fs::remove_file(link).unwrap();
+        std::fs::rename(root.join("unowned"), link).unwrap();
+    }
+
+    seed(
+        &fixture.profile.mcp_signer_default,
+        "synthetic platform fixture",
+    );
+    let store = fixture.headless_store();
+    for held in [true, false] {
+        fixture.enroll("elsewhere");
+        let (result, preview) = accept_with_preview("elsewhere", false).await;
+        assert!(result.ok, "{}", serde_json::to_string(&result).unwrap());
+        let data = result.data.unwrap();
+        assert_eq!(data.backend, "headless-env");
+        assert_eq!(data.removed.contains(&signer), held);
+        assert_eq!(data.not_found.contains(&signer), !held);
+        assert!(
+            preview.contains("Keyring backend: headless-env"),
+            "{preview}"
+        );
+        assert_eq!(preview.contains("signer seed"), held, "{preview}");
+        assert_eq!(preview.contains("does not hold"), !held, "{preview}");
+        assert_eq!(
+            preview.contains("cancel and unset STELLAR_AGENT_KEYRING_BACKEND"),
+            !held,
+            "{preview}"
+        );
+        assert!(!preview.contains("store.keyring"), "{preview}");
+        assert!(
+            read_for_deletion(&fixture.profile.mcp_signer_default)
+                .unwrap()
+                .is_none()
+        );
+    }
+    drop(store);
+    assert_eq!(
+        raw(&fixture.profile.mcp_signer_default)
+            .get_password()
+            .unwrap(),
+        "synthetic platform fixture"
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn absent_signer_is_told_apart_from_a_present_related_entry() {
+    for outbox in [true, false] {
+        let mut fixture = Fixture::new("related", Caip2::Testnet, false);
+        let profile = &mut fixture.profile;
+        let present = if outbox {
+            let entry = AuditKeyringEntries::for_path_digest(
+                &profile.audit_log_hash_chain_key_id,
+                &log_path_sha256(&profile.audit_log_path),
+            )
+            .outbox_state;
+            profile.mcp_signer_default = outbox_generation_entry(&entry, 7);
+            entry
+        } else {
+            // Both entries have the same label.
+            profile.mcp_signer_default = KeyringEntryRef::new("stellar-agent-nonce/a", "b");
+            profile.mcp_nonce_key_alias = KeyringEntryRef::new("stellar-agent-nonce", "a/b");
+            profile.mcp_nonce_key_alias.clone()
+        };
+        loader::save_to_dir(
+            "related",
+            &fixture.profile,
+            &fixture.home.path().join("profiles"),
+        )
+        .unwrap();
+        seed(&present, "owned fixture");
+        let _tty = test_tty(true, true);
+        let (result, preview) = accept_with_preview("related", false).await;
+        assert!(result.ok, "{}", serde_json::to_string(&result).unwrap());
+        let data = result.data.unwrap();
+        assert!(data.removed.contains(&coordinate_label(&present)));
+        assert_eq!(
+            data.not_found,
+            [coordinate_label(&fixture.profile.mcp_signer_default)]
+        );
+        assert!(preview.contains("does not hold"), "{preview}");
+        assert!(!preview.contains("signer seed"), "{preview}");
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn signer_deleted_once_stays_removed_when_the_second_deletion_misses_it() {
+    let mut fixture = Fixture::new("twice", Caip2::Testnet, false);
+    let signer = fixture.enroll("twice");
+    let key = &fixture.profile.mcp_signer_default;
+    seed(key, "owned fixture");
+    let _tty = test_tty(true, true);
+    let mut returned = false;
+    let result = execute(
+        "twice",
+        false,
+        &mut Vec::new(),
+        || async { Ok(Some("twice".into())) },
+        std::future::pending(),
+        |stage| {
+            if stage == "file" {
+                // The nonce key precedes the signer in the second pass.
+                seed(&fixture.profile.mcp_nonce_key_alias, "returned");
+                seed(key, "returned");
+                returned = true;
+            } else if stage == "entry" && std::mem::take(&mut returned) {
+                raw(key).delete_credential().unwrap();
+            }
+            Ok(())
+        },
+    )
+    .await;
+    assert!(result.ok, "{}", serde_json::to_string(&result).unwrap());
+    let data = result.data.unwrap();
+    assert!(data.removed.contains(&signer));
+    assert!(data.not_found.is_empty());
 }
 
 #[cfg(unix)]
@@ -4018,7 +4230,7 @@ fn recorded_tls_refuses_undetermined_target_identity() {
         document_sha256: document.sha256,
         protection_level: ProtectionSetting::Standard,
         chain: Caip2::Testnet,
-        signer_label: "unenrolled".into(),
+        signer: None,
         backend: active_keyring_backend().label().into(),
         storage_scope: None,
         external_tls: vec![external],

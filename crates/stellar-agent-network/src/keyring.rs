@@ -2318,16 +2318,17 @@ pub fn read_for_deletion(
     }
 }
 
-/// Removes a credential, treating an absent entry as already removed.
+/// Removes a credential and returns whether the active store held it.
 ///
 /// # Errors
 /// Classifies construction and deletion failures by the operation that failed.
-pub fn delete_profile_entry(reference: &KeyringEntryRef) -> Result<(), WalletError> {
+pub fn delete_profile_entry(reference: &KeyringEntryRef) -> Result<bool, WalletError> {
     let entry = KeyringEntry::new(&reference.service, &reference.account).map_err(|e| {
         map_keyring_operation_error(&e, KeyringOperation::Construct, &reference.service)
     })?;
     match entry.delete_credential() {
-        Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
+        Ok(()) => Ok(true),
+        Err(keyring_core::Error::NoEntry) => Ok(false),
         Err(e) => Err(map_keyring_operation_error(
             &e,
             KeyringOperation::Delete,
@@ -2376,6 +2377,20 @@ mod tests {
         assert_eq!(&*value, b"fixture");
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn delete_profile_entry_reports_whether_the_store_held_the_entry() {
+        let _restore = keyring_mock::DefaultStoreGuard::cleared();
+        keyring_mock::install().unwrap();
+        let reference = KeyringEntryRef::new("service", "account");
+        KeyringEntry::new(&reference.service, &reference.account)
+            .unwrap()
+            .set_password("fixture")
+            .unwrap();
+        assert!(delete_profile_entry(&reference).unwrap());
+        assert!(!delete_profile_entry(&reference).unwrap());
     }
 
     #[test]

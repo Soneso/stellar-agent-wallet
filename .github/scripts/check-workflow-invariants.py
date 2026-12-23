@@ -1389,7 +1389,7 @@ EXECUTED_TEST_STEPS = {'Profile delete regressions, feature off': {
      'shell': 'bash',
      'run': 'set -euo pipefail\n'
             'timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features test-helpers --bin stellar-agent -- commands::profile::delete:: 2>&1 | tee windows-profile-delete-off.log\n'
-            "grep -q 'test result: ok. 31 passed' windows-profile-delete-off.log\n"},
+            "grep -q 'test result: ok. 34 passed' windows-profile-delete-off.log\n"},
  'Profile ownership regressions (stellar-agent-core)': {
      'name': 'Profile ownership regressions (stellar-agent-core)',
      'shell': 'bash',

@@ -961,7 +961,11 @@ With `STELLAR_AGENT_KEYRING_BACKEND` set, the keys of every profile live in one
 file, `headless-keyring/store.keyring` in the data directory. Never delete that
 file by hand. Run `profile delete` with the same keyring variables as the
 profile's other commands. Without them it looks in the platform keyring and
-leaves the keys in the file.
+leaves the keys in the file. If the profile owns an enrolled signer, the preview
+then says that the platform keyring does not hold the signer key and, unless
+the deletion is resumed, names the file. Cancel there and set the variables.
+After a confirmed deletion that signer stands under `not_found` in the result,
+and its key is still in the file.
 
 The files live in the data directory, the directory that holds `profiles/` in
 [File location and selection](#file-location-and-selection). In the audit and
@@ -1696,6 +1700,7 @@ Add `--protected` for mainnet or protected testnet, then type the profile name a
 The command accepts no `--profile` and resolves no default profile.
 Stop every MCP server and command using the profile first; deletion cannot stop a running server.
 Keep a signer backup if you need the seed again.
+Deletion searches only the active keyring backend, which the preview and the result name; copies in another store stay.
 
 Shared resources, installation state, external files, and unlocatable temporary files stay in place.
 An empty audit path, a `.` or `..` segment, or a custom audit path inside the data root refuses deletion.

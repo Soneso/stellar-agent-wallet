@@ -80,6 +80,10 @@ fn keyring_platform_roundtrip() {
         Err(keyring_core::Error::NoEntry) => {}
         other => panic!("a deleted entry reads as missing, not {other:?}"),
     }
+    match entry.delete_credential() {
+        Err(keyring_core::Error::NoEntry) => {}
+        other => panic!("a second deletion finds no entry, not {other:?}"),
+    }
     assert_eq!(
         active_keyring_backend(),
         KeyringBackend::Platform,
