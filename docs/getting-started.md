@@ -643,7 +643,21 @@ sponsored `accounts create`, and `trustline` ask for passkey confirmation for
 `policy.approval_required`. `smart-account multicall` refuses it with
 `sa.multicall_failed`, and its denied audit row records
 `multicall.approval_required`. MCP signing tools without an approval flow
-refuse with `policy.approval_required_unsupported`.
+and `stellar_sep24_interactive_url` refuse with `policy.approval_required_unsupported`.
+
+To open SEP-24 anchor sessions under this policy, add an `allow` rule for that
+tool before the last rule, because the first matching rule wins:
+
+```toml
+[[rules]]
+match = { tool = "stellar_sep24_interactive_url", chain = "stellar:testnet" }
+criteria = []
+decision = "allow"
+```
+
+This rule lets the caller choose the anchor and the token. The policy sees
+neither value, only which anchor field is present.
+
 Review the rules before signing. See [policy rules](concepts.md#the-policy-engine)
 for additional restrictions.
 

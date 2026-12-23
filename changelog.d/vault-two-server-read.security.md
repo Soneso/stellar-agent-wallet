@@ -1,0 +1,2 @@
+- The vault commands and tools read the upgradable flag, the four roles, the assets, and the strategies of a DeFindex vault from both RPC endpoints. They refuse with `vault.rpc_divergence` when the endpoints disagree, in the first inspection and again before signing. Previously these values came from the primary endpoint alone.
+- The vault commands and tools take the values of a vault only from an answer that itself names the pinned WASM hash. Previously a vault that was upgraded after the hash check could supply them. The refusal is the one of the hash check.

@@ -7,8 +7,9 @@
 //!
 //! 1. `inspect_vault`: the two-RPC WASM-hash pin check against the pinned
 //!    DeFindex vault hash, then one read of the upgradable flag, the roles and
-//!    the assets, with the arg lengths validated against the asset count and
-//!    Blend strategies detected by WASM hash.
+//!    the assets from both endpoints, which must agree. Each answer must itself
+//!    run the pinned code. The arg lengths are validated against the asset count,
+//!    and Blend strategies are detected by WASM hash.
 //! 2. The value-carrying policy gate, for a withdrawal before the inspection.
 //! 3. `VaultInspection::refuse_upgradable`: refuse if `upgradable:true` for delegated
 //!    or not-manager vaults (self-managed exempt; opt-in override).
@@ -67,7 +68,7 @@ use super::submission_record::defi_rpcs;
 use stellar_agent_defindex::{
     abi::{VaultCall, VaultDepositArgs, VaultWithdrawArgs, WalletAssetStrategySet},
     adapter::{DefindexVaultAdapter, refuse_request},
-    inspection::{VaultInspection, VaultInspectionError, inspect_vault},
+    inspection::{DIVERGENCE_CODE, VaultInspection, VaultInspectionError, inspect_vault},
     pins::vault_contract_pin,
     roles::VaultManagementMode,
 };
@@ -478,6 +479,7 @@ async fn inspect_for_tool<Call: VaultCall>(
                 "vault.assets_read_failed",
                 "could not read vault assets".to_owned(),
             ),
+            VaultInspectionError::Divergent(_) => (DIVERGENCE_CODE, error.to_string()),
             VaultInspectionError::AssetCount(e) => ("vault.asset_count_mismatch", e.to_string()),
         };
         tracing::warn!(event = code, vault_redacted = vault_redacted, error = %error);
@@ -1017,11 +1019,10 @@ pub(super) mod shared_step_tests {
     };
     use stellar_agent_core::profile::schema::Profile;
     use stellar_agent_defindex::pins::DEFINDEX_VAULT_WASM_HASH;
-    use stellar_agent_defindex::storage::build_unit_variant_scval_key;
     use stellar_agent_network::StellarRpcClient;
     use stellar_agent_test_support::echo_id_responder::KeyedLedgerEntriesResponder;
     use stellar_agent_test_support::xdr_fixtures::{
-        contract_instance_responder, defindex_vault_storage,
+        contract_instance_responder, defindex_vault_storage, with_defindex_value,
     };
 
     const VAULT: &str = "CBMVK2JK6NTOT2O4HNQAIQFJY232BHKGLIMXDVQVHIIZKDACXDFZDWHN";
@@ -1037,15 +1038,10 @@ pub(super) mod shared_step_tests {
         strategies: &[&str],
         replaced: Option<(&str, stellar_xdr::ScVal)>,
     ) -> KeyedLedgerEntriesResponder {
-        let mut storage = defindex_vault_storage(Some(false), &[(&asset(), strategies)])
-            .0
-            .into_vec();
-        if let Some((name, val)) = replaced {
-            let key = build_unit_variant_scval_key(name).unwrap();
-            storage.retain(|entry| entry.key != key);
-            storage.push(stellar_xdr::ScMapEntry { key, val });
+        let mut storage = defindex_vault_storage(Some(false), &[(&asset(), strategies)]);
+        if let Some((name, value)) = replaced {
+            storage = with_defindex_value(storage, name, Some(value));
         }
-        let storage = stellar_xdr::ScMap(storage.try_into().unwrap());
         contract_instance_responder(VAULT, DEFINDEX_VAULT_WASM_HASH, storage)
     }
 
@@ -1213,7 +1209,7 @@ pub(super) mod shared_step_tests {
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let fixture = crate::tools::message_signing_tests::Fixture::new();
         let rpc = gate_rpc(&[FROM], None)
-            .answering(3, Duration::from_secs(30))
+            .answering(4, Duration::from_secs(30))
             .serve()
             .await;
         let mut profile = gate_profile(&fixture, &rpc);
@@ -1350,8 +1346,8 @@ pub(super) mod shared_step_tests {
             assert_business_envelope(&deposit).0,
             "policy.approval_required_unsupported"
         );
-        // The pin on both endpoints, then one read of the instance.
-        assert_eq!(rpc.received_requests().await.unwrap().len(), 3);
+        // The pin, then the instance, each on both endpoints.
+        assert_eq!(rpc.received_requests().await.unwrap().len(), 4);
     }
 
     /// What the wallet decides alone is refused by both tools before the policy

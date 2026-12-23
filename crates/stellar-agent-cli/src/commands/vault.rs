@@ -9,7 +9,9 @@
 //! # Order of the checks
 //!
 //! 1. `inspect_vault`: the two-RPC pin check against the pinned DeFindex vault
-//!    WASM hash, then one read of the upgradable flag, the roles and the assets.
+//!    WASM hash, then one read of the upgradable flag, the roles and the assets
+//!    from both endpoints, which must agree. Each answer must itself run the
+//!    pinned code.
 //! 2. The operator policy, sized from the inspected assets for a deposit. The
 //!    policy of a withdrawal sees only the shares.
 //! 3. `VaultInspection::refuse_upgradable`: refuse an upgradable vault.
@@ -69,7 +71,7 @@ use crate::common::render::render_json;
 use stellar_agent_defindex::{
     abi::{VaultCall, VaultDepositArgs, VaultWithdrawArgs},
     adapter::{DefindexVaultAdapter, refuse_request},
-    inspection::{VaultInspectionError, inspect_vault},
+    inspection::{DIVERGENCE_CODE, VaultInspectionError, inspect_vault},
     pins::vault_contract_pin,
 };
 use stellar_agent_network::init_platform_keyring_store;
@@ -344,6 +346,7 @@ where
         Ok(inspection) => inspection,
         Err(e) => {
             let (code, message) = match e {
+                VaultInspectionError::Divergent(_) => (DIVERGENCE_CODE, e.to_string()),
                 VaultInspectionError::Pin(e) => (
                     "vault.wasm_pin_failed",
                     format!("vault WASM hash mismatch: {e}"),
@@ -460,8 +463,11 @@ mod tests {
     use super::*;
     use clap::Parser as _;
     use stellar_agent_defindex::pins::DEFINDEX_VAULT_WASM_HASH;
-    use stellar_agent_test_support::echo_id_responder::KeyedLedgerEntriesResponder;
+    use stellar_agent_test_support::echo_id_responder::{
+        KeyedLedgerEntriesResponder, rpc_request_count,
+    };
     use stellar_agent_test_support::second_loopback_host;
+    use stellar_agent_test_support::timing::{RpcAnswers, drive_call};
     use stellar_agent_test_support::xdr_fixtures::{
         contract_instance_responder, defindex_vault_storage,
     };
@@ -963,11 +969,11 @@ mod tests {
             .expect("request recording is enabled by default");
         assert_eq!(
             requests.len(),
-            3,
-            "the inspection must complete (WASM pin on both endpoints, then flag, \
-             roles and assets in one getLedgerEntries call) BEFORE the audit pre-flight refuses; \
-             a different count means the inspection was bypassed, \
-             short-circuited, or read the instance more than once"
+            4,
+            "the inspection must complete (WASM pin, then flag, roles and assets in one \
+             getLedgerEntries call, each on both endpoints) BEFORE the audit pre-flight \
+             refuses; a different count means the inspection was bypassed, short-circuited, \
+             or read the instance again without a disagreement"
         );
     }
 
@@ -1015,7 +1021,7 @@ mod tests {
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
         for (answered, stage, expected) in [
             (2, "vault_instance", "vault.upgradable_read_failed"),
-            (3, "vault_strategy", "vault.assets_read_failed"),
+            (4, "vault_strategy", "vault.assets_read_failed"),
         ] {
             let server = vault_rpc(VAULT_C, false, FROM_C, &[FROM_C])
                 .answering(answered, std::time::Duration::from_secs(30))
@@ -1044,6 +1050,69 @@ mod tests {
             let message = envelope["error"]["message"].as_str().unwrap();
             assert!(message.contains("budget of 1s elapsed"), "{message}");
             assert!(message.contains(stage), "{message}");
+        }
+    }
+
+    /// A second endpoint that keeps reporting another flag refuses both verbs with one
+    /// code: at the preview when it agrees on the pin alone, and before signing when it
+    /// also agrees on the instance of the preview. Nothing follows the last read.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[serial_test::serial]
+    async fn endpoints_that_disagree_are_refused_at_the_preview_and_before_signing() {
+        for (name, withdraw, agrees_for, requests) in [
+            ("vault-deposit-preview-differs", false, 1, 3),
+            ("vault-deposit-signing-differs", false, 2, 5),
+            ("vault-withdraw-preview-differs", true, 1, 3),
+            ("vault-withdraw-signing-differs", true, 2, 5),
+        ] {
+            let (home, _guard) = crate::commands::submission_record::intent_gate_fixture::home();
+            let primary = vault_rpc(VAULT_C, false, FROM_C, &[]).serve().await;
+            let secondary = vault_rpc(VAULT_C, false, FROM_C, &[])
+                .serve_then(agrees_for, vault_rpc(VAULT_C, true, FROM_C, &[]))
+                .await;
+            let mut profile =
+                crate::test_rpc::witness_profile(name, &primary.uri(), None, home.path());
+            profile.secondary_rpc_url = Some(second_loopback_host(&secondary.uri()));
+            crate::common::identity_fixture::enroll_signer_seed(name, &mut profile, [0x9a; 32]);
+            let load = |_: &str| Ok(profile.clone());
+            let run = async {
+                if withdraw {
+                    run_withdraw_with_dependencies(&withdraw_args(name), load, || Ok(())).await
+                } else {
+                    run_deposit_with_dependencies(&deposit_args(name), load, || Ok(())).await
+                }
+            };
+            // The retry follows the last answer before it by one ledger interval.
+            let answers = 2 * (requests - 1);
+            let retry = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            let (read, _count) = RpcAnswers::count();
+            let code = drive_call(run, |probe| async move {
+                read.wake_after(answers, &probe, retry, "the retry").await;
+            })
+            .await;
+            let envelope = crate::test_rpc::last_rendered();
+            assert_eq!(code, 1, "{name}: {envelope}");
+            assert_eq!(
+                envelope["error"]["code"], "vault.rpc_divergence",
+                "{name}: {envelope}"
+            );
+            assert_eq!(
+                envelope["error"]["message"],
+                "the two RPC endpoints disagree on this vault: upgradable flag",
+                "{name}"
+            );
+            for server in [&primary, &secondary] {
+                assert_eq!(
+                    rpc_request_count(server, "getLedgerEntries").await,
+                    requests,
+                    "{name}"
+                );
+                assert_eq!(
+                    server.received_requests().await.unwrap().len(),
+                    requests,
+                    "{name}: nothing is simulated or sent"
+                );
+            }
         }
     }
 
@@ -1111,11 +1180,11 @@ mod tests {
             .expect("request recording is enabled by default");
         assert_eq!(
             requests.len(),
-            3,
-            "the inspection must complete (WASM pin on both endpoints, then flag, \
-             roles and assets in one getLedgerEntries call) BEFORE the audit pre-flight refuses; \
-             a different count means the inspection was bypassed, \
-             short-circuited, or read the instance more than once"
+            4,
+            "the inspection must complete (WASM pin, then flag, roles and assets in one \
+             getLedgerEntries call, each on both endpoints) BEFORE the audit pre-flight \
+             refuses; a different count means the inspection was bypassed, short-circuited, \
+             or read the instance again without a disagreement"
         );
     }
 

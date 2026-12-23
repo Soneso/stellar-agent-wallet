@@ -816,25 +816,43 @@ async fn assert_refused_without_requests(
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial]
-async fn sep24_without_mainnet_write_evidence_refuses_before_contacting_the_anchor() {
+async fn sep24_missing_write_evidence_refuses_before_the_policy_and_the_url() {
+    use crate::tools::vault::shared_step_tests::RequireApprovalEngine;
+    use stellar_agent_core::policy::PolicyEngine;
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
-    let anchor = stellar_agent_test_support::ConnectionCounter::start().unwrap();
-    let response = crate::server::tests::call_over_transport(
-        mainnet_server(&anchor.https_uri(), true),
-        "stellar_sep24_interactive_url",
-        serde_json::json!({
-            "chain_id": "stellar:mainnet",
-            "transfer_server_sep0024": anchor.https_uri(),
-            "operation": "deposit",
-            "asset_code": "USDC",
-            "jwt": "fixture"
-        }),
+    let mainnet = mainnet_server("https://rpc.example.invalid", false);
+    let testnet = WalletServer::new(
+        Profile::builder_testnet_named("entry", "s", "a", "n", "a")
+            .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+            .rpc_url("https://rpc.example.invalid")
+            .with_noop_engine()
+            .build(),
     )
-    .await;
-    let result = serde_json::from_value(response["result"].clone()).unwrap();
-    assert_mainnet_write_forbidden(&result);
-    assert_eq!(anchor.accepted().unwrap(), 0);
+    .unwrap();
+    let engines: [Arc<dyn PolicyEngine>; 2] = [
+        Arc::new(AllowAllPolicyEngine),
+        Arc::new(RequireApprovalEngine),
+    ];
+    for (mut server, chain_id) in [(mainnet, "stellar:mainnet"), (testnet, "stellar:testnet")] {
+        for engine in &engines {
+            server.policy_engine = engine.clone();
+            let response = crate::server::tests::call_over_transport(
+                server.clone(),
+                "stellar_sep24_interactive_url",
+                serde_json::json!({
+                    "chain_id": chain_id,
+                    "transfer_server_sep0024": "http://example.invalid",
+                    "operation": "deposit",
+                    "asset_code": "USDC",
+                    "jwt": "fixture"
+                }),
+            )
+            .await;
+            let result = serde_json::from_value(response["result"].clone()).unwrap();
+            assert_mainnet_write_forbidden(&result);
+        }
+    }
 }
 
 #[cfg(not(feature = "mainnet-write"))]

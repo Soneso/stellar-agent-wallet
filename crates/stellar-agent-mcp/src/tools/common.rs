@@ -53,12 +53,13 @@ use crate::server::WalletServer;
 /// Commit handlers map `RequireApproval` to an attestation-verification block.
 ///
 /// Single-shot sign tools, such as the SEP-43 auth-entry and message verbs and
-/// SEP-53 `sign_message`, have no second call. Each rejects every
+/// SEP-53 `sign_message`, have no second call, and neither has
+/// `stellar_sep24_interactive_url`. Each rejects every
 /// `RequireApproval` fail-closed via
-/// [`single_shot_require_approval_error`] rather than silently proceeding to
-/// sign. The SEP-43 transaction tools take two calls: the first returns a
-/// pending approval, and the repeat with `approval_nonce` and
-/// `approval_attestation` signs.
+/// [`single_shot_require_approval_error`] rather than silently proceeding.
+/// The SEP-43 transaction tools take two calls: the first returns a pending
+/// approval, and the repeat with `approval_nonce` and `approval_attestation`
+/// signs.
 #[must_use]
 #[derive(Debug)]
 pub(super) enum DispatchOutcome {
@@ -2481,9 +2482,10 @@ pub(super) fn rule_proposal_consumed_error() -> rmcp::model::CallToolResult {
 }
 
 /// Returns the fail-closed wire error for a `RequireApproval` verdict on a
-/// single-shot sign tool.
+/// call without an approval route.
 ///
 /// The SEP-43 auth-entry and message verbs, SEP-53 `sign_message`, and the DeFi tools refuse approval requirements.
+/// `stellar_sep24_interactive_url` refuses them before it contacts the anchor.
 /// The SEP-43 transaction tools take two calls: the first returns a pending
 /// approval, and the repeat with `approval_nonce` and `approval_attestation`
 /// signs. They return this error
@@ -2494,16 +2496,14 @@ pub(super) fn rule_proposal_consumed_error() -> rmcp::model::CallToolResult {
 /// # Security
 ///
 /// Returning this error preserves the policy engine's intent: the operator
-/// configured a criterion that requires approval before signing, and the wallet
-/// MUST NOT sign without it.  Silently discarding `RequireApproval` would be a
+/// configured a rule that requires approval before the action, and the wallet
+/// MUST NOT act without it.  Silently discarding `RequireApproval` would be a
 /// security defect.
 pub(super) fn single_shot_require_approval_error() -> rmcp::model::CallToolResult {
     business_error_result(
         "policy.approval_required_unsupported",
-        "this tool requires approval before signing; \
-         single-shot sign tools do not support the two-phase approval flow; \
-         configure a policy that allows this operation without \
-         approval, or use a two-phase tool that supports the approval flow",
+        "the policy requires approval for this call, and the call has no approval route; \
+         it needs a policy that allows it without approval",
     )
 }
 
@@ -6129,12 +6129,12 @@ pub(crate) mod tests {
 
     /// Returns the configured `Decision` or `Err(PolicyError::NotImplemented)`
     /// on demand.  Used to drive explicit-arm tests on `dispatch_gate`.
-    struct MockPolicyEngine {
+    pub(crate) struct MockPolicyEngine {
         result: Result<Decision, PolicyError>,
     }
 
     impl MockPolicyEngine {
-        fn returns(result: Result<Decision, PolicyError>) -> Self {
+        pub(crate) fn returns(result: Result<Decision, PolicyError>) -> Self {
             Self { result }
         }
     }

@@ -154,6 +154,8 @@ impl WalletServer {
                        handoff_note ('open this URL in a secure browser context'). \
                        This wallet NEVER opens/scrapes/follows the interactive URL (browser hand-off only). \
                        NEVER transmits SEP-9 KYC fields (privacy posture). \
+                       No approval route: a policy that requires approval refuses with \
+                       policy.approval_required_unsupported before any request. \
                        read_only_hint=false (accesses JWT Bearer token); destructive_hint=false.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
@@ -169,12 +171,17 @@ impl WalletServer {
             "has_anchor_domain": args.anchor_domain.is_some(),
             "has_transfer_server_sep0024": args.transfer_server_sep0024.is_some(),
         });
-        // Non-signing tool: RequireApproval produces no signing material; proceed.
-        if let Err(e) = self
+        // The session acts with the caller's token and the tool has no approval
+        // route, so a RequireApproval verdict refuses before any request.
+        match self
             .dispatch_gate("stellar_sep24_interactive_url", &args_value, &args.chain_id)
             .await
         {
-            return e.into_result();
+            Ok(crate::tools::common::DispatchOutcome::Allow(_)) => {}
+            Ok(crate::tools::common::DispatchOutcome::RequireApproval(_)) => {
+                return Ok(crate::tools::common::single_shot_require_approval_error());
+            }
+            Err(e) => return e.into_result(),
         }
 
         // Parse operation. A caller-supplied value outside the two accepted
@@ -380,6 +387,63 @@ mod tests {
         let (code, message, _text) = crate::tools::common::assert_business_envelope(&result);
         assert_eq!(code, "anchor.invalid_direct_url");
         assert_eq!(message, "transfer server URL must use https://");
+    }
+
+    /// The policy verdict precedes the operation and the anchor: each call here
+    /// also fails a later check, whose code an allowed call reports. The test
+    /// above allows the direct URL.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn a_policy_refusal_precedes_the_anchor_checks() {
+        use crate::tools::{
+            common::{assert_business_envelope, tests::MockPolicyEngine},
+            message_signing_tests::{Fixture, assert_refusal},
+            vault::shared_step_tests::RequireApprovalEngine,
+        };
+        use std::sync::Arc;
+        use stellar_agent_core::policy::{Decision, DenyReason};
+
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let fixture = Fixture::new();
+        let allow = fixture.server();
+        let mut ask = fixture.server();
+        ask.policy_engine = Arc::new(RequireApprovalEngine);
+        let mut deny = fixture.server();
+        deny.policy_engine = Arc::new(MockPolicyEngine::returns(Ok(Decision::Deny(
+            DenyReason::NoMatchingRule,
+        ))));
+        let approval = "policy.approval_required_unsupported";
+        let denied = "policy.deny.no_matching_rule";
+        let direct = ("transfer_server_sep0024", "http://example.invalid");
+        let domain = ("anchor_domain", "bad/domain");
+        for (server, operation, (field, anchor), code) in [
+            (&ask, "deposit", direct, approval),
+            (&deny, "deposit", direct, denied),
+            (&allow, "deposit", domain, "anchor.fetch_failed"),
+            (&ask, "deposit", domain, approval),
+            (&deny, "deposit", domain, denied),
+            (&ask, "unknown", direct, approval),
+        ] {
+            let args = serde_json::from_value(serde_json::json!({
+                "chain_id": "stellar:testnet",
+                field: anchor,
+                "operation": operation,
+                "asset_code": "USDC",
+                "jwt": "fixture-token"
+            }))
+            .unwrap();
+            let result = server
+                .stellar_sep24_interactive_url(Parameters(args))
+                .await
+                .unwrap();
+            assert_refusal(&result, code);
+            if code == approval {
+                let (_, message, _) = assert_business_envelope(&result);
+                assert!(message.contains("no approval route"), "{message}");
+                assert!(!message.contains("signing"), "{message}");
+            }
+        }
     }
 
     use stellar_agent_core::amount::AnchorAmount;
