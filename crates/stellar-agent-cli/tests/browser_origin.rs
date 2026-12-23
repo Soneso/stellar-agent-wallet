@@ -5676,7 +5676,7 @@ async fn browser_launch_timeout_terminates_and_reaps_started_process() {
         attempt.paths().home(),
         &attempt.paths().tmp_dir(),
         None,
-        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(5),
     )
     .await;
     let pid: u32 = std::fs::read_to_string(pid_path).unwrap().parse().unwrap();

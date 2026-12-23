@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use stellar_agent_test_support::signed_envelope::{
     TESTNET_PASSPHRASE, get_network_result, send_transaction_hash_hex,
 };
-use stellar_agent_test_support::xdr_fixtures::{account_entry_xdr, account_ledger_key_xdr};
+
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -58,7 +58,7 @@ pub fn readiness_result(rpc_method: &str) -> Option<Value> {
 }
 
 /// The native balance of every account the ledger funds: 10 000 XLM.
-pub const ACCOUNT_BALANCE: i64 = 100_000_000_000;
+pub(crate) use crate::classic_rows::ACCOUNT_BALANCE;
 
 /// The inclusion fee a new ledger quotes, in stroops.
 const DEFAULT_INCLUSION_FEE: u32 = 100;
@@ -76,15 +76,7 @@ impl ClassicLedger {
     /// master key, plus the `extra` `(key, entry)` pairs, quoting a
     /// 100-stroop inclusion fee.
     pub fn new(accounts: &[&str], extra: &[(String, String)]) -> Self {
-        let mut entries: Vec<(String, String)> = accounts
-            .iter()
-            .map(|account| {
-                (
-                    account_ledger_key_xdr(account),
-                    account_entry_xdr(account, ACCOUNT_BALANCE, 0),
-                )
-            })
-            .collect();
+        let mut entries = crate::classic_rows::funded_entries(accounts);
         entries.extend(extra.iter().cloned());
         Self {
             entries: Arc::new(entries),

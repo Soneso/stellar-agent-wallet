@@ -1103,13 +1103,13 @@ pub(crate) fn show_summary(rendered: &[u8]) -> Result<(), WalletError> {
 }
 
 /// The summaries the confirmation showed on this thread, oldest first.
-#[cfg(all(test, feature = "mainnet-write"))]
+#[cfg(test)]
 pub(crate) fn shown_summaries() -> Vec<String> {
     SHOWN_SUMMARIES.with(|shown| shown.borrow().clone())
 }
 
 /// Forgets the summaries shown on this thread.
-#[cfg(all(test, feature = "mainnet-write"))]
+#[cfg(test)]
 pub(crate) fn clear_shown_summaries() {
     SHOWN_SUMMARIES.with(|shown| shown.borrow_mut().clear());
 }

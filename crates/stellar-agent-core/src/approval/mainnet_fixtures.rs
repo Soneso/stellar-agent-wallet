@@ -266,13 +266,18 @@ impl MainnetConsentFixture {
         edit: impl FnOnce(&mut Profile),
     ) -> Self {
         Self::with_profile(name, |profile| {
-            profile.chain_id = chain;
-            profile.network_passphrase = chain.network_passphrase().to_owned();
-            profile.protections =
-                Some(crate::profile::protections::ProtectionSetting::MainnetEquivalent);
-            profile.version = profile.protection_requirements().schema_version();
+            Self::set_chain(profile, chain);
             edit(profile);
         })
+    }
+
+    /// Selects the actual chain of a protected fixture profile.
+    pub fn set_chain(profile: &mut Profile, chain: crate::profile::caip2::Caip2) {
+        profile.chain_id = chain;
+        profile.network_passphrase = chain.network_passphrase().to_owned();
+        profile.protections =
+            Some(crate::profile::protections::ProtectionSetting::MainnetEquivalent);
+        profile.version = profile.protection_requirements().schema_version();
     }
 
     /// [`Self::new`] with `edit` applied to the profile before it is saved.
@@ -282,16 +287,72 @@ impl MainnetConsentFixture {
     /// Panics when a setup step fails.
     #[must_use]
     pub fn with_profile(name: &str, edit: impl FnOnce(&mut Profile)) -> Self {
-        stellar_agent_test_support::keyring_mock::install().expect("mock keyring");
-        let home =
-            stellar_agent_test_support::sandbox::StateSandbox::new().expect("temporary home");
-        assert!(
-            home.path()
-                .join(stellar_agent_test_support::sandbox::MARKER)
-                .is_file(),
-            "owned wallet root is marked before the home guard"
+        let mut fixture = Self::without_policy(None, name, edit);
+        fixture.sign_policy(&[&fixture_authenticator()]);
+        fixture.pin_policy();
+        fixture
+    }
+
+    /// Verifies and pins the policy before the first protected call.
+    ///
+    /// # Panics
+    /// Panics if the policy cannot be pinned.
+    pub fn pin_policy(&self) {
+        let name = self.name();
+        let path = self.policy_path();
+        let window = crate::profile::schema::default_policy_window_state_path_for(name);
+        std::fs::create_dir_all(window.parent().expect("window directory"))
+            .expect("create window directory");
+        crate::policy::v1::verified::load_verified_policy(
+            &crate::policy::v1::verified::PolicyLoad {
+                path: &path,
+                profile: &self.profile,
+                profile_name: name,
+                owner_pubkey: &self.owner.verifying_key().to_bytes(),
+                owner_source: crate::policy::v1::verified::OwnerKeySource::Keyring,
+                window_path: &window,
+            },
+            crate::policy::v1::PolicyStateStore::new(),
+            crate::policy::v1::verified::PinMode::Advance,
+        )
+        .expect("first policy load pins the fixture policy");
+        put(
+            &crate::profile::schema::mainnet_enablement_entry_ref(
+                &self.profile.policy_window_state_key_id,
+            ),
+            ENABLEMENT_NONCE,
         );
-        let guard = StellarAgentHomeGuard::new(home.path());
+    }
+
+    /// Starts a fresh profile in the previous sandbox, leaving its first policy to the caller.
+    ///
+    /// # Panics
+    /// Panics if the sandbox or profile cannot be created.
+    #[must_use]
+    pub fn without_policy(
+        previous: Option<Self>,
+        name: &str,
+        edit: impl FnOnce(&mut Profile),
+    ) -> Self {
+        let (home, guard, owner) = if let Some(previous) = previous {
+            (previous.home, previous._guard, previous.owner)
+        } else {
+            stellar_agent_test_support::keyring_mock::install().expect("mock keyring");
+            let home =
+                stellar_agent_test_support::sandbox::StateSandbox::new().expect("temporary home");
+            assert!(
+                home.path()
+                    .join(stellar_agent_test_support::sandbox::MARKER)
+                    .is_file(),
+                "owned wallet root is marked before the home guard"
+            );
+            let guard = StellarAgentHomeGuard::new(home.path());
+            (
+                home,
+                guard,
+                ed25519_dalek::SigningKey::from_bytes(&OWNER_SEED),
+            )
+        };
         let mut profile = Profile::builder_mainnet_named(
             name,
             format!("https://{ENDPOINT_HOST}"),
@@ -304,7 +365,7 @@ impl MainnetConsentFixture {
         set_fixture_oracle(&mut profile);
         profile.audit_log_path = home.path().join("audit").join(format!("{name}.jsonl"));
         edit(&mut profile);
-        let owner = ed25519_dalek::SigningKey::from_bytes(&OWNER_SEED);
+
         put(
             &profile.policy_owner_key_id,
             &stellar_strkey::ed25519::PublicKey(owner.verifying_key().to_bytes()).to_string(),
@@ -315,39 +376,14 @@ impl MainnetConsentFixture {
         );
         crate::profile::loader::save_to_dir(name, &profile, &home.path().join("profiles"))
             .expect("save fixture profile");
-        let mut fixture = Self {
+        Self {
             home,
             _guard: guard,
             name: name.to_owned(),
             profile,
             owner,
             sequence: 0,
-        };
-        fixture.sign_policy(&[&fixture_authenticator()]);
-        let path = fixture.policy_path();
-        let window = crate::profile::schema::default_policy_window_state_path_for(name);
-        std::fs::create_dir_all(window.parent().expect("window directory"))
-            .expect("create window directory");
-        crate::policy::v1::verified::load_verified_policy(
-            &crate::policy::v1::verified::PolicyLoad {
-                path: &path,
-                profile: &fixture.profile,
-                profile_name: name,
-                owner_pubkey: &fixture.owner.verifying_key().to_bytes(),
-                owner_source: crate::policy::v1::verified::OwnerKeySource::Keyring,
-                window_path: &window,
-            },
-            crate::policy::v1::PolicyStateStore::new(),
-            crate::policy::v1::verified::PinMode::Advance,
-        )
-        .expect("first policy load pins the fixture policy");
-        put(
-            &crate::profile::schema::mainnet_enablement_entry_ref(
-                &fixture.profile.policy_window_state_key_id,
-            ),
-            ENABLEMENT_NONCE,
-        );
-        fixture
+        }
     }
 
     /// The temporary `STELLAR_AGENT_HOME`.

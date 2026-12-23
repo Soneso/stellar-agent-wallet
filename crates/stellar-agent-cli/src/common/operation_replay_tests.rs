@@ -106,12 +106,9 @@ fn assert_receipt_and_hold(
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn payment_process_lost_response_replays_without_effects() {
-    use crate::Commands;
-    use crate::commands::tx::status::tests::{
-        STATUS_RULE, cli_status_of,
-        settle_path::{scripted, success},
-    };
+    use crate::commands::tx::status::tests::{STATUS_RULE, cli_status_of};
     use crate::common::mainnet_write_fixture::{NEW_ACCOUNT, ORACLE_HOST, PRIMARY_HOST};
+    use crate::test_rpc::{scripted, success};
     use stellar_agent_core::approval::fixtures::{restore_process_keyring, save_process_keyring};
     use stellar_agent_core::profile::receipt::ReceiptStatus;
     const ID: &str = "lost-response";
@@ -173,23 +170,7 @@ async fn payment_process_lost_response_replays_without_effects() {
                 }
             });
         }
-        let rendered = |code| {
-            let raw = crate::common::render::take_rendered_raw_for_test();
-            assert_eq!(raw.len(), 1);
-            (
-                code,
-                crate::common::render::single_json_document(raw[0].as_bytes()),
-            )
-        };
-        let (code, result) = match cli.command {
-            Commands::Pay(args) => rendered(crate::commands::pay::run(&args).await),
-            Commands::Accounts(args) => rendered(crate::commands::accounts::run(&args).await),
-            Commands::Claim(args) => crate::commands::claim::tests::run_capturing(&args).await,
-            Commands::Trustline(args) => {
-                crate::commands::trustline::tests::run_capturing(&args).await
-            }
-            _ => unreachable!(),
-        };
+        let (code, result) = super::checked_classic::dispatch(cli).await;
         if mode == "stall" {
             assert_eq!(code, 1, "{result}");
             assert_eq!(result["error"]["code"], "submission.tx_timeout", "{result}");
@@ -359,7 +340,7 @@ async fn payment_process_lost_response_replays_without_effects() {
         *answers.lock().unwrap() =
             [2001, 2002].map(|latest| Some(success(&hash, &sent[0], max_time - 5, latest)));
         let resolutions = signer_resolutions_on_this_thread();
-        let (code, status) = cli_status_of(&fixture, &hash).await;
+        let (code, status) = cli_status_of(fixture.name, &hash).await;
         assert_eq!(code, 0, "{verb:?}: {status}");
         assert_eq!(status["data"]["chain_status"], "SUCCESS", "{status}");
         assert_eq!(status["data"]["ledger"], 1005);
@@ -660,7 +641,10 @@ impl Verb {
 
 /// The USDC asset of the testnet issuer the wallet pins.
 fn testnet_asset() -> String {
-    format!("USDC:{}", trustline::TESTNET_ISSUER)
+    format!(
+        "USDC:{}",
+        stellar_agent_stablecoin::pins::USDC_TESTNET_ISSUER
+    )
 }
 
 /// The operations section of the fixture's window file, `null` without one.

@@ -3919,24 +3919,6 @@ pub(crate) mod tests {
             );
         }
 
-        /// Mainnet `accounts create` echoes the run's `business_id` on success.
-        #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial]
-        async fn mainnet_create_account_success_echoes_business_id() {
-            let fixture = Spec::new("mainnet-create-business-id").build().await;
-            let mut args = mainnet_args(&fixture);
-            args.business_id = Some("create-mainnet-bid-1".to_owned());
-
-            let run = run(&fixture, &args).await;
-
-            assert_eq!(run.code, 0, "{}", run.envelope);
-            assert_eq!(
-                run.envelope["data"]["business_id"], "create-mainnet-bid-1",
-                "{}",
-                run.envelope
-            );
-        }
-
         /// Mainnet sponsored creation refuses an unsupported endpoint protocol before readiness reads.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]

@@ -1669,7 +1669,7 @@ claim = "audit.outcome_row"
 rows = ["cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
 tests = [
   { package = "stellar-agent-cli", target = "test:cli", name = "proof_row_claims::every_terminal_outcome_writes_one_audit_row" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::proof_row_status_tests::every_cli_row_writes_one_value_row_on_mainnet", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::checked_classic::checked_classic_rows", builds = "feature-on" },
 ]
 
 [[cell]]

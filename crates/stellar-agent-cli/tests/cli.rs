@@ -34,6 +34,8 @@ mod audit_verify_codes;
 mod balances_validation;
 #[path = "cli/classic_ledger.rs"]
 mod classic_ledger;
+#[path = "../src/common/classic_rows.rs"]
+mod classic_rows;
 #[path = "cli/consent_drain_source_order.rs"]
 mod consent_drain_source_order;
 #[path = "cli/cross_check_witness.rs"]

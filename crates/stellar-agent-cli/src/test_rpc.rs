@@ -146,7 +146,84 @@ pub(crate) mod bounds {
         assert_eq!(TransactionEnvelope::Tx(bounded), standard);
     }
 }
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, atomic::Ordering};
+use stellar_agent_network::clock::TestClockGuard;
+/// Holds the mainnet clock, the calling thread's wall clock and the close
+/// times of every [`ClassicRpc`] at one instant until dropped.
+///
+/// Policy evaluations and approvals take their time from the wall clock, and
+/// the resolver refuses either when it lies after its own now. One instant
+/// for both keeps a test independent of the time its steps take.
+pub(crate) struct PinnedClock {
+    _wall: stellar_agent_core::timefmt::test_clock::Guard,
+    /// Moves the clocks. An endpoint script holds it weakly, because the
+    /// pooled mock server outlives the test.
+    pub(crate) hand: Arc<ClockHand>,
+}
+
+/// Moves the clocks of a [`PinnedClock`] from any thread, and nothing once
+/// that clock is dropped.
+pub(crate) struct ClockHand {
+    /// The mainnet override, `None` after the drop. Its lock orders each move
+    /// against the drop.
+    mainnet: Mutex<Option<TestClockGuard>>,
+}
+
+impl ClockHand {
+    /// Moves every pinned clock to `now_ms`.
+    pub(crate) fn set(&self, now_ms: u64) {
+        self.update(|| now_ms);
+    }
+
+    /// Moves every pinned clock to the instant `next_ms` returns. The clock's
+    /// drop waits for `next_ms`, so it can read the state of the test. It must
+    /// not move the clocks itself, because the lock is held.
+    pub(crate) fn update(&self, next_ms: impl FnOnce() -> u64) {
+        if let Some(mainnet) = &*self.mainnet.lock().unwrap() {
+            let now_ms = next_ms();
+            mainnet.set(now_ms);
+            PINNED_WALL_MS.store(now_ms, Ordering::SeqCst);
+        }
+    }
+
+    /// Moves the mainnet clock alone to `now_ms`.
+    #[cfg(feature = "mainnet-write")]
+    pub(crate) fn set_mainnet(&self, now_ms: u64) {
+        if let Some(mainnet) = &*self.mainnet.lock().unwrap() {
+            mainnet.set(now_ms);
+        }
+    }
+}
+
+impl PinnedClock {
+    pub(crate) fn new(now_ms: u64) -> Self {
+        let mainnet = stellar_agent_network::clock::set_now_ms_for_test(now_ms);
+        PINNED_WALL_MS.store(now_ms, Ordering::SeqCst);
+        Self {
+            _wall: stellar_agent_core::timefmt::test_clock::install(Arc::new(
+                stellar_agent_core::timefmt::MockClock::new(|| {
+                    Ok(PINNED_WALL_MS.load(Ordering::SeqCst))
+                }),
+            )),
+            hand: Arc::new(ClockHand {
+                mainnet: Mutex::new(Some(mainnet)),
+            }),
+        }
+    }
+}
+
+impl Drop for PinnedClock {
+    fn drop(&mut self) {
+        // A panic inside `update` poisons the lock; the clocks still end here.
+        let mut mainnet = self
+            .hand
+            .mainnet
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        PINNED_WALL_MS.store(0, Ordering::SeqCst);
+        *mainnet = None;
+    }
+}
 
 use serde_json::{Value, json};
 use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
@@ -160,7 +237,7 @@ use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 /// The native balance every account the endpoint reports holds: 10 000 XLM.
-pub(crate) const ACCOUNT_BALANCE_STROOPS: i64 = 100_000_000_000;
+pub(crate) use crate::common::classic_rows::ACCOUNT_BALANCE as ACCOUNT_BALANCE_STROOPS;
 
 /// The sequence number of every account [`ClassicRpc::testnet`] reports. An
 /// oracle fixture that agrees with such a primary builds its account entry
@@ -222,7 +299,7 @@ impl ClassicRpc {
         )
     }
 
-    fn on_network(passphrase: &'static str, accounts: &[&str]) -> Self {
+    pub(crate) fn on_network(passphrase: &'static str, accounts: &[&str]) -> Self {
         Self {
             network: Arc::new(Mutex::new(passphrase.to_owned())),
             send_passphrase: passphrase,
@@ -236,22 +313,7 @@ impl ClassicRpc {
             entries_ledger: Arc::new(std::sync::atomic::AtomicU32::new(1001)),
             accounts: Arc::new(accounts.iter().map(|a| (*a).to_owned()).collect()),
             accepted_sends: Arc::default(),
-            entries: Arc::new(
-                accounts
-                    .iter()
-                    .map(|account| {
-                        (
-                            account_ledger_key_xdr(account),
-                            account_entry_xdr_with_seq(
-                                account,
-                                ACCOUNT_BALANCE_STROOPS,
-                                0,
-                                ACCOUNT_SEQUENCE,
-                            ),
-                        )
-                    })
-                    .collect(),
-            ),
+            entries: Arc::new(crate::common::classic_rows::funded_entries(accounts)),
         }
     }
 
@@ -308,7 +370,6 @@ impl ClassicRpc {
 
     /// Reports `account`'s sequence `sends` higher from now on, as accepted
     /// sends from another wallet would.
-    #[cfg(feature = "mainnet-write")]
     pub(crate) fn advance_sequence(&self, account: &str, sends: i64) {
         *self
             .accepted_sends
@@ -344,11 +405,22 @@ impl ClassicRpc {
     /// Starts a server answering every `POST` with this endpoint.
     pub(crate) async fn serve(&self) -> MockServer {
         let server = MockServer::start().await;
+        self.mount(&server).await;
+        server
+    }
+    pub(crate) async fn mount(&self, server: &MockServer) {
         Mock::given(method("POST"))
             .respond_with(self.clone())
-            .mount(&server)
+            .mount(server)
             .await;
-        server
+    }
+    /// Share ledger fixtures but isolate request counts and sequence advances.
+    pub(crate) fn fresh(&self) -> Self {
+        Self {
+            accepted_sends: Arc::default(),
+            counts: Arc::default(),
+            ..self.clone()
+        }
     }
 
     /// Answers `getLedgerEntries` at the readiness ledger 2000, as an
@@ -367,7 +439,6 @@ impl ClassicRpc {
     }
 
     /// Uses the test's clock for readiness ledger close times.
-    #[cfg(feature = "mainnet-write")]
     pub(crate) fn with_close_clock(
         mut self,
         clock: impl Fn() -> u64 + Send + Sync + 'static,
@@ -585,6 +656,59 @@ fn sent_source(body: &Value) -> String {
         .to_string()
 }
 
+/// The `getTransaction` answers of `[primary, oracle]`; `None` keeps
+/// the endpoint's own answer.
+pub(crate) type Answers = Arc<Mutex<[Option<Value>; 2]>>;
+
+/// The wallet clock in seconds, fixed or not, as the close time of
+/// each endpoint's latest ledger.
+pub(crate) fn wallet_close_secs() -> u64 {
+    stellar_agent_network::clock::now_ms().expect("clock") / 1_000
+}
+
+/// Close the latest ledger at wallet time and answer transaction
+/// queries with the armed response for this endpoint.
+pub(crate) fn scripted(base: ClassicRpc, answers: &Answers, role: usize) -> ClassicRpc {
+    let answers = Arc::clone(answers);
+    base.with_close_clock(wallet_close_secs)
+        .with_script(move |method, _, _| {
+            if method == "getTransaction" {
+                answers.lock().expect("answers")[role].clone()
+            } else {
+                None
+            }
+        })
+}
+
+/// The including ledger both endpoints report.
+pub(crate) const INCLUDED_LEDGER: u32 = 1005;
+/// The fee the result charges, equal to the envelope's cap.
+const FEE_CHARGED: i64 = 100;
+pub(crate) fn success(hash: &str, envelope: &str, close: u64, latest: u32) -> Value {
+    json!({
+        "status": "SUCCESS",
+        "txHash": hash,
+        "ledger": INCLUDED_LEDGER,
+        "createdAt": close.to_string(),
+        "envelopeXdr": envelope,
+        "resultXdr": success_result(),
+        "latestLedger": latest,
+        "oldestLedger": 1,
+    })
+}
+
+/// A successful transaction result charging [`FEE_CHARGED`].
+pub(crate) fn success_result() -> String {
+    use stellar_xdr::WriteXdr as _;
+    stellar_xdr::TransactionResult {
+        fee_charged: FEE_CHARGED,
+        result: stellar_xdr::TransactionResultResult::TxSuccess(stellar_xdr::VecM::default()),
+        ext: stellar_xdr::TransactionResultExt::V0,
+    }
+    .to_xdr_base64(stellar_xdr::Limits::none())
+    .expect("result XDR")
+}
+
 /// The JSON-RPC methods `server` received, in order.
 pub(crate) async fn methods(server: &MockServer) -> Vec<String> {
     server
@@ -756,10 +880,8 @@ pub(crate) fn witness_profile(
 
 /// The audit rows of `kind` in `profile`'s audit log.
 pub(crate) fn audit_rows(profile: &Profile, kind: &str) -> Vec<Value> {
-    std::fs::read_to_string(&profile.audit_log_path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    crate::common::classic_rows::audit_rows(profile)
+        .into_iter()
         .filter(|row| row["kind"] == kind)
         .collect()
 }
@@ -1092,14 +1214,9 @@ pub(crate) async fn signers_resolved_by<F: Future>(call: F) -> (F::Output, usize
 
 /// The envelopes `server` was asked to send, base64.
 pub(crate) async fn sent_envelopes(server: &MockServer) -> Vec<String> {
-    server
-        .received_requests()
-        .await
-        .unwrap()
-        .iter()
-        .map(|request| serde_json::from_slice::<Value>(&request.body).unwrap())
-        .filter(|body| body["method"] == "sendTransaction")
-        .map(|body| body["params"]["transaction"].as_str().unwrap().to_owned())
+    use crate::common::classic_rows;
+    classic_rows::sent_envelopes(&classic_rows::rpc_requests(server).await)
+        .map(str::to_owned)
         .collect()
 }
 

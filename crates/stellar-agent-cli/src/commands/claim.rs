@@ -2430,7 +2430,7 @@ pub(crate) mod tests {
     }
 
     /// The 64-hex hash of the claimable balance [`mount_claim_rpc`] serves.
-    const CLAIM_RPC_BALANCE_HEX64: &str =
+    pub(crate) const CLAIM_RPC_BALANCE_HEX64: &str =
         "abababababababababababababababababababababababababababababababab";
 
     /// Returns the ledger key and the entry XDR of an unconditional 10 XLM
@@ -6073,24 +6073,6 @@ decision = "allow"
                     .filter(|method| *method == "getTransaction")
                     .count(),
                 1
-            );
-        }
-
-        /// Mainnet `claim` echoes the run's `business_id` on success.
-        #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial]
-        async fn mainnet_claim_success_echoes_business_id() {
-            let fixture = spec("mainnet-claim-business-id").build().await;
-            let mut args = mainnet_args(&fixture);
-            args.business_id = Some("claim-mainnet-bid-1".to_owned());
-
-            let run = run(&fixture, &args).await;
-
-            assert_eq!(run.code, 0, "{}", run.envelope);
-            assert_eq!(
-                run.envelope["data"]["business_id"], "claim-mainnet-bid-1",
-                "{}",
-                run.envelope
             );
         }
     }
