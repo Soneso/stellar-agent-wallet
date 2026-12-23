@@ -522,8 +522,8 @@ mod tests {
             "wire code must be policy.approval_required_unsupported"
         );
         assert!(
-            message.contains("single-shot"),
-            "error message must mention single-shot; got: {message}"
+            message.contains("no approval route"),
+            "error message must name the missing approval route; got: {message}"
         );
         assert!(
             !text.contains("\"signature\""),

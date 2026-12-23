@@ -15,7 +15,7 @@ before signing.
 `stellar_mpp_reconcile_transaction`, and `stellar_mpp_authorization_status`
 run without a policy verdict. Tools with an approval flow wait for operator
 consent. The SEP-43 auth-entry and message tools, `stellar_sep53_sign_message`,
-and the DeFi tools refuse `RequireApproval` with
+the DeFi tools, and `stellar_sep24_interactive_url` refuse `RequireApproval` with
 `policy.approval_required_unsupported`. The x402 payment tools queue an
 approval. The two SEP-43 transaction tools
 approve one payment, path payment, account creation or trustline change in two
@@ -1766,7 +1766,7 @@ that `stellar_sep24_interactive_url` consumes; it has no standalone tool. See
 | --- | --- | --- |
 | `stellar_sep6_deposit_info` | SEP-6 anchor capability discovery: `GET /info` only. Returns the decoded anchor capabilities, including `authentication_required` per asset. Never calls `/deposit`, `/withdraw`, or any KYC endpoint. | Read-only. |
 | `stellar_sep7_parse_uri` | Parse an inbound `web+stellar:tx?...` or `web+stellar:pay?...` URI into a structured preview, optionally fetching the `stellar.toml` and verifying the ed25519 origin signature. Never auto-signs or auto-POSTs. | Read-only. |
-| `stellar_sep24_interactive_url` | SEP-24 interactive deposit/withdraw hand-off: resolve the SEP-24 transfer server, POST the interactive endpoint with a SEP-10/45 JWT, and return the interactive URL, transaction id, and a hand-off note. The wallet never opens or scrapes the URL and never transmits KYC fields. | This tool neither signs nor submits. On mainnet without write evidence, it returns `network.mainnet_write_forbidden` before policy evaluation or any anchor request. This always applies on mainnet in builds without `mainnet-write`. |
+| `stellar_sep24_interactive_url` | SEP-24 interactive deposit/withdraw hand-off: resolve the SEP-24 transfer server, POST the interactive endpoint with a SEP-10/45 JWT, and return the interactive URL, transaction id, and a hand-off note. The wallet never opens or scrapes the URL and never transmits KYC fields. | This tool neither signs nor submits. It has no approval route: when the policy requires approval, it returns `policy.approval_required_unsupported` before any anchor request. Under a last rule that requires approval for every tool, it needs an `allow` rule before that rule, because the first match wins. On mainnet without write evidence, it returns `network.mainnet_write_forbidden` before policy evaluation or any anchor request. This always applies on mainnet in builds without `mainnet-write`. |
 
 ### x402
 
@@ -1819,7 +1819,7 @@ A spent approval does not prove the RPC receives a signature.
 The counterparty can stop honoring requirements while the owner waits.
 Account-identity criteria lack account-view inputs and fail closed.
 On a protected profile both payment tools read the enrolled payer for `minimum_reserve` and `balance_floor`. On standard testnet `minimum_reserve` fails closed and a matched `balance_floor` refuses with `account.unread`.
-The SEP-43 auth-entry and message tools, SEP-53 signing, and the DeFi tools refuse an approval requirement with `policy.approval_required_unsupported`.
+The SEP-43 auth-entry and message tools, SEP-53 signing, the DeFi tools, and `stellar_sep24_interactive_url` refuse an approval requirement with `policy.approval_required_unsupported`.
 
 
 | Tool | Purpose | Gating |

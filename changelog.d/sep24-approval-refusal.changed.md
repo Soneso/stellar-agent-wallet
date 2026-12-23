@@ -1,0 +1,1 @@
+- The message of `policy.approval_required_unsupported` now says that the call has no approval route, for signing and other tools alike. The code is unchanged.
