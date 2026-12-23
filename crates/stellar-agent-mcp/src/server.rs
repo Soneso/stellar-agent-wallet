@@ -56,6 +56,7 @@
 //! - `mcp-resource://profiles/<name>` - non-secret profile metadata.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
@@ -67,9 +68,9 @@ use rmcp::{
     RoleServer, ServerHandler,
     handler::server::router::tool::ToolRouter,
     model::{
-        AnnotateAble, Implementation, InitializeResult, ListResourcesResult,
-        PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResult,
-        ResourceContents, ServerCapabilities,
+        CallToolResponse, CustomRequest, CustomResult, ErrorCode, Implementation, InitializeResult,
+        ListResourcesResult, PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams,
+        ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ServerCapabilities,
     },
     service::RequestContext,
     tool_handler,
@@ -102,10 +103,22 @@ const USAGE_RESOURCE_URI: &str = "mcp-resource://usage.md";
 const PROFILE_RESOURCE_PREFIX: &str = "mcp-resource://profiles/";
 const ACCOUNT_RESOURCE_PREFIX: &str = "mcp-resource://accounts/";
 
-/// Maximum Unicode scalar values of a tool name included in a halt-refusal
-/// warning log; local log-amplification bound passed to
-/// `stellar_agent_toolsets::sanitise_display`.
-const MAX_LOGGED_TOOL_NAME_CHARS: usize = 128;
+/// The MCP revisions the server offers, oldest first.
+///
+/// The list is explicit, so an rmcp update that knows a further revision does
+/// not add it here. `initialize` negotiates the revisions before `2026-07-28`;
+/// `server/discover` and requests without a session name any of them.
+const SUPPORTED_PROTOCOL_VERSIONS: &[ProtocolVersion] = &[
+    ProtocolVersion::V_2024_11_05,
+    ProtocolVersion::V_2025_03_26,
+    ProtocolVersion::V_2025_06_18,
+    ProtocolVersion::V_2025_11_25,
+    ProtocolVersion::V_2026_07_28,
+];
+
+/// The label a halt-refusal warning logs in place of a name the client chose
+/// that has no descriptor.
+const UNREGISTERED_TOOL_LABEL: &str = "unregistered tool";
 
 #[derive(Debug, Serialize)]
 #[serde(crate = "rmcp::serde")]
@@ -186,15 +199,15 @@ const ROUTED_HALT_CHECK_TOOL: &str = "stellar_toolset_invoke";
 pub(crate) fn halt_checked_tool_name<'a>(
     tool: &'a str,
     arguments: Option<&serde_json::Map<String, serde_json::Value>>,
-) -> std::borrow::Cow<'a, str> {
+) -> Cow<'a, str> {
     if tool == ROUTED_HALT_CHECK_TOOL
         && let Some(action) = arguments
             .and_then(|arguments| arguments.get("action"))
             .and_then(serde_json::Value::as_str)
     {
-        return std::borrow::Cow::Owned(action.to_owned());
+        return Cow::Owned(action.to_owned());
     }
-    std::borrow::Cow::Borrowed(tool)
+    Cow::Borrowed(tool)
 }
 
 /// Start of the text rmcp returns for a tool call whose arguments fail to
@@ -226,7 +239,7 @@ fn fixed_argument_refusal(
 /// The fixed tool result for arguments of `tool` with a missing field or a
 /// field of the wrong type or value.
 pub(crate) fn argument_refusal(tool: &str) -> rmcp::model::CallToolResult {
-    rmcp::model::CallToolResult::error(vec![rmcp::model::Content::text(format!(
+    rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(format!(
         "{tool}: the arguments have a missing field or a field of the wrong type or value"
     ))])
 }
@@ -243,12 +256,11 @@ fn profile_resource_name_from_uri(uri: &str) -> Option<&str> {
     Some(name)
 }
 
-fn profile_resource_for_name(name: &str) -> rmcp::model::Resource {
-    rmcp::model::RawResource::new(
+fn profile_resource_for_name(name: &str) -> Resource {
+    Resource::new(
         profile_resource_uri(name),
         format!("Non-secret metadata for profile `{name}`"),
     )
-    .no_annotation()
 }
 
 fn profile_metadata_json(profile: &Profile, halt: &HaltState) -> Result<String, rmcp::ErrorData> {
@@ -263,8 +275,9 @@ fn profile_resource_load_error(name: &str) -> rmcp::ErrorData {
     )
 }
 
-fn resource_not_found(uri: &str) -> rmcp::ErrorData {
-    rmcp::ErrorData::resource_not_found("resource_not_found", Some(json!({ "uri": uri })))
+/// The refusal of a URI that names no resource. It leaves the client's URI out.
+fn resource_not_found() -> rmcp::ErrorData {
+    rmcp::ErrorData::resource_not_found("resource_not_found", None)
 }
 
 fn account_resource_uri(account_id: &str) -> String {
@@ -274,12 +287,12 @@ fn account_resource_uri(account_id: &str) -> String {
 fn account_resource_id_from_uri(uri: &str) -> Result<&str, rmcp::ErrorData> {
     let account_id = uri
         .strip_prefix(ACCOUNT_RESOURCE_PREFIX)
-        .ok_or_else(|| resource_not_found(uri))?;
+        .ok_or_else(resource_not_found)?;
     if account_id.is_empty() || account_id.contains('/') || account_id.contains('\\') {
-        return Err(account_resource_invalid_account_id(uri));
+        return Err(account_resource_invalid_account_id());
     }
     stellar_agent_core::payment_accounts::PaymentAccount::parse(account_id)
-        .map_err(|_| account_resource_invalid_account_id(uri))?;
+        .map_err(|_| account_resource_invalid_account_id())?;
     Ok(account_id)
 }
 
@@ -293,8 +306,10 @@ fn account_resource_base(account_id: &str) -> Option<String> {
         .map(|address| address.base_account().to_owned())
 }
 
-fn account_resource_invalid_account_id(uri: &str) -> rmcp::ErrorData {
-    rmcp::ErrorData::invalid_params("invalid_account_resource_id", Some(json!({ "uri": uri })))
+/// The refusal of an account URI without a valid account id. It leaves the
+/// client's URI out.
+fn account_resource_invalid_account_id() -> rmcp::ErrorData {
+    rmcp::ErrorData::invalid_params("invalid_account_resource_id", None)
 }
 
 fn profile_enrolled_account_id(profile: &Profile) -> Option<&str> {
@@ -336,12 +351,11 @@ fn enrolled_account_ids(active_profile: &Profile) -> Vec<String> {
     account_ids
 }
 
-fn account_resource_for_id(account_id: &str) -> rmcp::model::Resource {
-    rmcp::model::RawResource::new(
+fn account_resource_for_id(account_id: &str) -> Resource {
+    Resource::new(
         account_resource_uri(account_id),
         format!("Public account directory entry for `{account_id}`"),
     )
-    .no_annotation()
 }
 
 fn account_directory_json(account_id: &str, profile: &Profile) -> Result<String, rmcp::ErrorData> {
@@ -1289,6 +1303,17 @@ impl WalletServer {
         })
     }
 
+    /// The registered name equal to `name`, or a fixed label.
+    ///
+    /// A halt refusal logs the name it checks. A name the client chose passes
+    /// here first, so the log repeats no client text. The label has no
+    /// descriptor either, so the checks decide it like the unknown name.
+    pub(crate) fn registered_tool_name(&self, name: &str) -> &'static str {
+        self.tool_registry
+            .get_key_value(name)
+            .map_or(UNREGISTERED_TOOL_LABEL, |(registered, _)| *registered)
+    }
+
     fn halt_refusal_for_tool(&self, tool_name: &str) -> Option<rmcp::model::CallToolResult> {
         if !halt_check_applies(self.tool_registry.get(tool_name)) {
             return None;
@@ -1298,10 +1323,7 @@ impl WalletServer {
             .err()
             .map(|error| {
                 tracing::warn!(
-                    tool = %stellar_agent_toolsets::sanitise_display(
-                        tool_name,
-                        MAX_LOGGED_TOOL_NAME_CHARS,
-                    ),
+                    tool = %tool_name,
                     code = error.code(),
                     "stellar-agent-mcp: tool call refused"
                 );
@@ -1537,19 +1559,46 @@ impl ServerHandler for WalletServer {
     /// dispatch. The toolset handler checks the routed action again before its
     /// gates. The marker and on-disk profile are read at each check, so a halt
     /// or resume takes effect without a restart.
+    ///
+    /// rmcp calls this method for a request of a session and for one without a
+    /// session alike, so both pass the halt check here, and the policy and the
+    /// write admission in the tool's own handler.
     async fn call_tool(
         &self,
         request: rmcp::model::CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+    ) -> Result<CallToolResponse, rmcp::ErrorData> {
         let checked = halt_checked_tool_name(&request.name, request.arguments.as_ref());
-        if let Some(refusal) = self.write_entry_refusal(&request.name, Some(&checked)) {
-            return Ok(refusal);
+        if let Some(refusal) = self.write_entry_refusal(
+            self.registered_tool_name(&request.name),
+            Some(self.registered_tool_name(&checked)),
+        ) {
+            return Ok(refusal.into());
         }
         let tool = request.name.clone();
         let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        let result = self.tool_router.call(call).await?;
-        Ok(fixed_argument_refusal(&tool, result))
+        Ok(match self.tool_router.call(call).await? {
+            CallToolResponse::Complete(result) => fixed_argument_refusal(&tool, result).into(),
+            other => other,
+        })
+    }
+
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(SUPPORTED_PROTOCOL_VERSIONS)
+    }
+
+    /// Refuses a method the server does not know with a fixed text. rmcp's
+    /// default returns the client's method name as the message.
+    async fn on_custom_request(
+        &self,
+        _request: CustomRequest,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CustomResult, rmcp::ErrorData> {
+        Err(rmcp::ErrorData::new(
+            ErrorCode::METHOD_NOT_FOUND,
+            "method not found",
+            None,
+        ))
     }
 
     fn get_info(&self) -> InitializeResult {
@@ -1737,13 +1786,10 @@ impl ServerHandler for WalletServer {
     ) -> Result<ListResourcesResult, rmcp::ErrorData> {
         let profile_names = loader::list_profiles()
             .map_err(|_| rmcp::ErrorData::internal_error("profile_resource_list_failed", None))?;
-        let mut resources = vec![
-            rmcp::model::RawResource::new(
-                USAGE_RESOURCE_URI,
-                "Tool usage documentation".to_owned(),
-            )
-            .no_annotation(),
-        ];
+        let mut resources = vec![Resource::new(
+            USAGE_RESOURCE_URI,
+            "Tool usage documentation",
+        )];
         resources.extend(
             profile_names
                 .iter()
@@ -1755,29 +1801,26 @@ impl ServerHandler for WalletServer {
                 .map(|account_id| account_resource_for_id(account_id)),
         );
 
-        Ok(ListResourcesResult {
-            resources,
-            next_cursor: None,
-            meta: None,
-        })
+        Ok(ListResourcesResult::with_all_items(resources))
     }
 
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
         _ctx: RequestContext<RoleServer>,
-    ) -> Result<ReadResourceResult, rmcp::ErrorData> {
+    ) -> Result<ReadResourceResponse, rmcp::ErrorData> {
         match request.uri.as_str() {
             USAGE_RESOURCE_URI => {
                 let content = usage_md_content();
                 Ok(ReadResourceResult::new(vec![ResourceContents::text(
                     content,
                     USAGE_RESOURCE_URI,
-                )]))
+                )])
+                .into())
             }
             uri if uri.starts_with(PROFILE_RESOURCE_PREFIX) => {
                 let Some(name) = profile_resource_name_from_uri(uri) else {
-                    return Err(resource_not_found(uri));
+                    return Err(resource_not_found());
                 };
                 let profile_names = loader::list_profiles().map_err(|_| {
                     rmcp::ErrorData::internal_error("profile_resource_list_failed", None)
@@ -1786,7 +1829,7 @@ impl ServerHandler for WalletServer {
                     .iter()
                     .any(|profile_name| profile_name == name)
                 {
-                    return Err(resource_not_found(uri));
+                    return Err(resource_not_found());
                 }
 
                 let profile =
@@ -1794,7 +1837,8 @@ impl ServerHandler for WalletServer {
                 let content = profile_metadata_json(&profile, &halt::halt_state(name))?;
                 Ok(ReadResourceResult::new(vec![
                     ResourceContents::text(content, uri).with_mime_type("application/json"),
-                ]))
+                ])
+                .into())
             }
             uri if uri.starts_with(ACCOUNT_RESOURCE_PREFIX) => {
                 let account_id = account_resource_id_from_uri(uri)?;
@@ -1803,15 +1847,16 @@ impl ServerHandler for WalletServer {
                     .iter()
                     .any(|enrolled| base.as_deref() == Some(enrolled.as_str()))
                 {
-                    return Err(resource_not_found(uri));
+                    return Err(resource_not_found());
                 }
 
                 let content = account_directory_json(account_id, &self.profile)?;
                 Ok(ReadResourceResult::new(vec![
                     ResourceContents::text(content, uri).with_mime_type("application/json"),
-                ]))
+                ])
+                .into())
             }
-            _ => Err(resource_not_found(&request.uri)),
+            _ => Err(resource_not_found()),
         }
     }
 }
@@ -2517,12 +2562,14 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    #[serial_test::serial(keyring)]
-    #[serial_test::serial]
-    fn admission_refusal_records_its_own_entry_name() {
-        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+    /// A server on a halted profile, with the home that holds its marker.
+    fn halted_server() -> (
+        stellar_agent_test_support::sandbox::StateSandbox,
+        stellar_agent_test_support::StellarAgentHomeGuard,
+        WalletServer,
+    ) {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let server = WalletServer::new(
             Profile::builder_testnet_named("entry", "s", "a", "n", "a")
@@ -2530,7 +2577,16 @@ pub(crate) mod tests {
                 .build(),
         )
         .unwrap();
-        halt::write_halt(home.path(), "entry", &halt::HaltMarker::now(None).unwrap()).unwrap();
+        let marker = halt::HaltMarker::now(None).unwrap();
+        halt::write_halt(sandbox.path(), "entry", &marker).unwrap();
+        (sandbox, home, server)
+    }
+
+    #[test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    fn admission_refusal_records_its_own_entry_name() {
+        let (_sandbox, _home, server) = halted_server();
         let (capture, _guard) =
             stellar_agent_test_support::log_capture::WarningCapture::capture(None);
         assert!(
@@ -2541,6 +2597,35 @@ pub(crate) mod tests {
         let events = capture.seen();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["tool"], "mainnet_write_admission");
+    }
+
+    /// The toolset handler repeats the halt check with the client's action. It
+    /// logs a registered action by its name and another one by the fixed label.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn the_toolset_handler_logs_no_unknown_action() {
+        let (_sandbox, _home, server) = halted_server();
+        for (action, logged) in [
+            ("credmarker7", "unregistered tool"),
+            ("stellar_pay_commit", "stellar_pay_commit"),
+        ] {
+            let (capture, _guard) =
+                stellar_agent_test_support::log_capture::WarningCapture::capture(None);
+            let result = crate::tools::mainnet_entry_refusal_tests::call_direct(
+                &server,
+                "stellar_toolset_invoke",
+                serde_json::json!({"toolset":"absent","action":action,"args":{}}),
+            )
+            .await;
+            assert_eq!(
+                crate::tools::common::assert_business_envelope(&result).0,
+                "profile.halted"
+            );
+            let events = capture.seen();
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert_eq!(events[0]["tool"], logged);
+        }
     }
 
     #[tokio::test]
@@ -5143,8 +5228,8 @@ reason = "operator review"
     #[test]
     fn profile_resource_for_name_uses_profile_uri() {
         let resource = profile_resource_for_name("alice");
-        assert_eq!(resource.raw.uri, "mcp-resource://profiles/alice");
-        assert_eq!(resource.raw.name, "Non-secret metadata for profile `alice`");
+        assert_eq!(resource.uri, "mcp-resource://profiles/alice");
+        assert_eq!(resource.name, "Non-secret metadata for profile `alice`");
     }
 
     #[test]
@@ -5240,9 +5325,9 @@ reason = "operator review"
         let resources = enrolled_account_ids_from_profiles([&test_account_profile()]);
         assert_eq!(resources, [ACCOUNT_G]);
         let resource = account_resource_for_id(ACCOUNT_G);
-        assert_eq!(resource.raw.uri, uri);
+        assert_eq!(resource.uri, uri);
         assert_eq!(
-            resource.raw.name,
+            resource.name,
             format!("Public account directory entry for `{ACCOUNT_G}`")
         );
     }

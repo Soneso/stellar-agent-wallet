@@ -3,7 +3,7 @@
 use crate::server::WalletServer;
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, Content},
+    model::{CallToolResult, ContentBlock},
     schemars, serde, tool, tool_router,
 };
 use stellar_agent_core::envelope::Envelope;
@@ -57,7 +57,7 @@ impl WalletServer {
         let json = envelope.to_json_pretty().map_err(|_| {
             rmcp::ErrorData::internal_error("intent view serialization refuses", None)
         })?;
-        Ok(CallToolResult::success(vec![Content::text(json)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
     }
 }
 
@@ -147,7 +147,7 @@ mod tests {
             .stellar_signed_intents_list(Parameters(SignedIntentsArgs {}))
             .await
             .unwrap();
-        let rmcp::model::RawContent::Text(text) = &result.content[0].raw else {
+        let rmcp::model::ContentBlock::Text(text) = &result.content[0] else {
             panic!("text");
         };
         let value: serde_json::Value = serde_json::from_str(&text.text).unwrap();
@@ -185,7 +185,7 @@ mod tests {
             .stellar_signed_intents_list(Parameters(SignedIntentsArgs {}))
             .await
             .unwrap();
-        let rmcp::model::RawContent::Text(text) = &result.content[0].raw else {
+        let rmcp::model::ContentBlock::Text(text) = &result.content[0] else {
             panic!("text");
         };
         let value: serde_json::Value = serde_json::from_str(&text.text).unwrap();
@@ -196,7 +196,7 @@ mod tests {
             .stellar_signed_intents_list(Parameters(SignedIntentsArgs {}))
             .await
             .unwrap();
-        let rmcp::model::RawContent::Text(text) = &result.content[0].raw else {
+        let rmcp::model::ContentBlock::Text(text) = &result.content[0] else {
             panic!("text");
         };
         let value: serde_json::Value = serde_json::from_str(&text.text).unwrap();

@@ -17,9 +17,11 @@
 //! Windows, a real Ctrl-Break or console close reaches a server in its own
 //! console.
 //!
-//! Three more tests drive `serve_on_until` over a duplex stream. A shutdown
-//! future stops a live session, and the shutdown wait bounds a session that
-//! cannot stop. A shutdown before initialization returns cleanly.
+//! Further tests drive `serve_on_until` over a duplex stream. A shutdown
+//! future stops a live session, and rmcp's two-second response drain bounds a
+//! blocked write. A shutdown before initialization returns cleanly. Others
+//! hold a handler across a cancel, the end of the input and a shutdown. The
+//! tests that measure a wait run on a paused clock.
 //!
 //! The tools under test come from the server's own descriptors, so a tool
 //! added later is covered without editing this file.
@@ -44,14 +46,25 @@ use serde_json::{Value, json};
 use serial_test::serial;
 use stellar_agent_core::audit_log::outbox::OUTBOX_LOCK_WAIT_ENV;
 use stellar_agent_core::audit_log::{AuditEntry, AuditOutbox, inspect_outbox};
-use stellar_agent_core::policy::ToolValueKind;
+use stellar_agent_core::observability::FormatChoice;
+use stellar_agent_core::policy::v1::{
+    AccountIdentityView, AccountReservesView, CheckedSizing, CounterpartyCacheView, OpaqueReason,
+    Sep10SessionView, Sep45SessionView, SizingOutcome, ValueClass,
+};
+use stellar_agent_core::policy::{
+    Decision, PolicyEngine, PolicyError, ToolDescriptor, ToolValueKind,
+};
+use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
 use stellar_agent_core::profile::halt::{self, HaltMarker};
 use stellar_agent_core::profile::loader;
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_mcp::server::WalletServer;
-use stellar_agent_mcp::transport::{BoundedTransport, SHUTDOWN_WAIT, serve_on_until};
+use stellar_agent_mcp::transport::{BoundedTransport, serve_on_until};
 use stellar_agent_network::keyring::KeyringTipAnchorStore;
+use stellar_agent_test_support::EchoIdResponder;
 use stellar_agent_test_support::keyring_mock::DefaultStoreGuard;
+use stellar_agent_test_support::signed_envelope::{SignedTestEnvelope, get_network_result};
+use stellar_agent_test_support::timing::{ClockHold, wait_until};
 use stellar_agent_test_support::{StellarAgentHomeGuard, keyring_mock};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
@@ -60,7 +73,13 @@ use crate::common::child_process::ChildDriver;
 use crate::common::child_process::{EXIT_DEADLINE, StderrWait};
 use crate::common::policy_mock::MockPolicyEngine;
 
-/// Profile name every test serves.
+use super::protocol_revisions::{SESSIONLESS_REVISION, versioned};
+use super::rejected_client_input::{
+    ClientLines, MARKER, TraceCapture, all_answers, answer_to, lines, next_answer, parse_error,
+    remaining_answers, session,
+};
+
+/// The profile name of every test that does not name its own.
 const PROFILE: &str = "halt-e2e";
 
 /// Keyring service of the profile's signer.
@@ -75,7 +94,7 @@ const AUDIT_KEY: [u8; 32] = [0x5a; 32];
 /// A JSON-RPC client over the client half of a duplex stream.
 pub(super) struct Client {
     write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
-    lines: tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+    lines: ClientLines,
     next_id: u64,
 }
 
@@ -127,23 +146,21 @@ impl Client {
         self.write.flush().await.unwrap();
     }
 
-    /// Sends one request and returns its response, skipping notifications.
+    /// Sends one request and returns its response, skipping notifications. A
+    /// reply to another request fails the test.
     async fn request(&mut self, method: &str, params: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
         self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
             .await;
         loop {
-            let line =
-                tokio::time::timeout(std::time::Duration::from_secs(30), self.lines.next_line())
-                    .await
-                    .expect("the server answers within the timeout")
-                    .unwrap()
-                    .expect("the server keeps the stream open");
-            let message: Value = serde_json::from_str(&line).unwrap();
+            let message = next_answer(&mut self.lines)
+                .await
+                .expect("the server keeps the stream open");
             if message["id"] == json!(id) {
                 return message;
             }
+            assert!(message["method"].is_string(), "unexpected: {message}");
         }
     }
 
@@ -178,6 +195,7 @@ fn envelope_message(response: &Value) -> String {
 
 /// Everything one test holds for the lifetime of its server.
 struct Fixture {
+    name: &'static str,
     _home: StellarAgentHomeGuard,
     root: stellar_agent_test_support::sandbox::StateSandbox,
     rpc: wiremock::MockServer,
@@ -187,6 +205,12 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::named(PROFILE).await
+    }
+
+    /// A fixture on the profile `name`. A process registers one audit writer
+    /// per profile name, so each test whose calls sign has its own name.
+    async fn named(name: &'static str) -> Self {
         let root = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         assert!(
             root.path()
@@ -208,9 +232,9 @@ impl Fixture {
         .unwrap();
         let profile =
             Profile::builder_testnet(SIGNER_SERVICE, SIGNER_ACCOUNT, "halt-e2e-nonce", "default")
-                .with_profile_name(PROFILE)
+                .with_profile_name(name)
                 .rpc_url(rpc.uri())
-                .audit_log_path(root.path().join("audit").join(format!("{PROFILE}.jsonl")))
+                .audit_log_path(root.path().join("audit").join(format!("{name}.jsonl")))
                 .with_noop_engine()
                 .build();
         // A signing call acquires the keyed audit writer before it reads the
@@ -223,16 +247,17 @@ impl Fixture {
                 AUDIT_KEY,
             ))
             .unwrap();
-        loader::save(PROFILE, &profile).unwrap();
+        loader::save(name, &profile).unwrap();
         // The signer is enrolled: its identity record is stored, so an
         // allowed signing call reaches the seed read the hook counts.
         crate::common::store_named_signer_identity(
-            PROFILE,
+            name,
             SIGNER_SERVICE,
             SIGNER_ACCOUNT,
             [0x48; 32],
         );
         Self {
+            name,
             root,
             _home: home,
             rpc,
@@ -253,7 +278,7 @@ impl Fixture {
     /// A server on the profile with `engine` as its policy engine.
     fn server_with(&self, engine: MockPolicyEngine) -> WalletServer {
         let mut server = WalletServer::new(self.profile.clone()).unwrap();
-        assert_eq!(server.profile_name_for_approval(), PROFILE);
+        assert_eq!(server.profile_name_for_approval(), self.name);
         server.set_policy_engine_for_test(Arc::new(engine));
         server
     }
@@ -261,7 +286,7 @@ impl Fixture {
     fn halt(&self, reason: Option<&str>) {
         let marker =
             HaltMarker::new("2026-10-31T12:00:00Z".to_owned(), reason.map(str::to_owned)).unwrap();
-        halt::write_halt(self.data_root(), PROFILE, &marker).unwrap();
+        halt::write_halt(self.data_root(), self.name, &marker).unwrap();
     }
 
     fn signer_reads(&self) -> usize {
@@ -628,9 +653,45 @@ async fn the_signer_read_and_request_witnesses_count_an_unhalted_call() {
     );
 }
 
+/// Serves `server` over a duplex stream of `capacity` bytes until the returned
+/// sender signals the shutdown or drops.
+fn serve_until_signalled(
+    server: WalletServer,
+    capacity: usize,
+) -> (
+    tokio::io::DuplexStream,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), String>>,
+) {
+    let (client_side, server_side) = tokio::io::duplex(capacity);
+    let (server_read, server_write) = tokio::io::split(server_side);
+    let (shutdown, signalled) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        serve_on_until(
+            server,
+            BoundedTransport::over(server_read, server_write),
+            async {
+                let _ = signalled.await;
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())
+    });
+    (client_side, shutdown, task)
+}
+
+/// Asserts that `elapsed` on the paused clock is `expected`. The clock moves
+/// in steps of a millisecond.
+fn assert_waited(elapsed: Duration, expected: Duration) {
+    assert!(
+        elapsed >= expected && elapsed < expected + Duration::from_millis(10),
+        "{elapsed:?}, not {expected:?}"
+    );
+}
+
 /// A resolved shutdown future cancels a live session while its client stays
-/// connected, and the session stops before the fallback wait expires.
-#[tokio::test]
+/// connected, and the session stops without a wait.
+#[tokio::test(start_paused = true)]
 #[serial]
 async fn serve_on_until_returns_after_the_shutdown_future_resolves() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -642,44 +703,25 @@ async fn serve_on_until_returns_after_the_shutdown_future_resolves() {
             .build(),
     )
     .unwrap();
-    let (client_side, server_side) = tokio::io::duplex(1 << 20);
-    let (server_read, server_write) = tokio::io::split(server_side);
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(async move {
-        serve_on_until(
-            server,
-            BoundedTransport::over(server_read, server_write),
-            async {
-                let _ = rx.await;
-            },
-        )
-        .await
-        .map_err(|error| error.to_string())
-    });
+    let (client_side, shutdown, task) = serve_until_signalled(server, 1 << 20);
     let mut client = Client::over(client_side).await;
     // A response after initialization proves shutdown reaches the running session.
     let ping = client.request("ping", json!({})).await;
     assert!(ping.get("result").is_some(), "ping failed: {ping}");
 
-    let signalled_at = Instant::now();
-    tx.send(()).unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(10), task)
-        .await
-        .expect("the serving task returns within ten seconds")
-        .expect("the serving task joins");
+    let signalled_at = tokio::time::Instant::now();
+    shutdown.send(()).unwrap();
+    let result = task.await.expect("the serving task joins");
     assert!(result.is_ok(), "the session stops cleanly: {result:?}");
-    assert!(
-        signalled_at.elapsed() < SHUTDOWN_WAIT,
-        "cancellation stops the session before the shutdown wait expires"
-    );
+    assert_waited(signalled_at.elapsed(), Duration::ZERO);
     drop(client);
 }
 
-/// A session whose write is blocked cannot stop on cancel; the shutdown wait
-/// bounds it and the function returns on the warn path.
-#[tokio::test]
+/// A blocked write holds the session until rmcp's response drain aborts it
+/// after two seconds, before the shutdown wait of five seconds ends.
+#[tokio::test(start_paused = true)]
 #[serial]
-async fn serve_on_until_returns_after_the_shutdown_wait_when_the_session_cannot_stop() {
+async fn serve_on_until_returns_after_the_response_drain_when_a_write_is_blocked() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -689,20 +731,7 @@ async fn serve_on_until_returns_after_the_shutdown_wait_when_the_session_cannot_
             .build(),
     )
     .unwrap();
-    let (client_side, server_side) = tokio::io::duplex(256);
-    let (server_read, server_write) = tokio::io::split(server_side);
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(async move {
-        serve_on_until(
-            server,
-            BoundedTransport::over(server_read, server_write),
-            async {
-                let _ = rx.await;
-            },
-        )
-        .await
-        .map_err(|error| error.to_string())
-    });
+    let (client_side, shutdown, task) = serve_until_signalled(server, 256);
     let mut client = Client::over(client_side).await;
     let ping = client.request("ping", json!({})).await;
     assert!(ping.get("result").is_some(), "ping failed: {ping}");
@@ -723,21 +752,523 @@ async fn serve_on_until_returns_after_the_shutdown_wait_when_the_session_cannot_
     .expect("the reply write starts")
     .unwrap();
 
-    let signalled_at = Instant::now();
-    tx.send(()).unwrap();
-    let result = tokio::time::timeout(SHUTDOWN_WAIT + Duration::from_secs(5), task)
-        .await
-        .expect("the serving task returns within the shutdown wait plus five seconds")
-        .expect("the serving task joins");
-    assert!(
-        result.is_ok(),
-        "the warn path returns successfully: {result:?}"
-    );
-    assert!(
-        signalled_at.elapsed() >= SHUTDOWN_WAIT,
-        "the blocked session reaches the shutdown wait"
-    );
+    let signalled_at = tokio::time::Instant::now();
+    shutdown.send(()).unwrap();
+    let result = task.await.expect("the serving task joins");
+    assert!(result.is_ok(), "the session stops cleanly: {result:?}");
+    assert_waited(signalled_at.elapsed(), Duration::from_secs(2));
     drop(client);
+}
+
+/// A halted profile and a denying policy refuse a tool call without a session
+/// with the answer a session gets, and no call reads the signer or sends a
+/// request.
+#[tokio::test]
+#[serial]
+async fn halt_and_policy_refuse_a_call_without_a_session_as_in_one() {
+    let fixture = Fixture::new().await;
+    let sign = |id: u64| {
+        let params = json!({ "name": "stellar_sep43_sign_message",
+            "arguments": sign_message_args() });
+        versioned(SESSIONLESS_REVISION, id, "tools/call", params)
+    };
+    for (halted, code) in [
+        (false, "policy.deny.no_matching_rule"),
+        (true, halt::HALTED_CODE),
+    ] {
+        if halted {
+            fixture.halt(None);
+        }
+        let in_session = Client::connect(fixture.server())
+            .await
+            .call("stellar_sep43_sign_message", sign_message_args())
+            .await;
+        assert_eq!(envelope_code(&in_session).as_deref(), Some(code));
+
+        let frames = lines(&[sign(1), sign(2)]);
+        let (answers, outcome) = all_answers(fixture.server(), &frames).await;
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(answers.len(), 2, "{answers:?}");
+        for id in [1, 2] {
+            let answer = answer_to(&answers, id);
+            let result = &answer["result"];
+            assert_eq!(result["isError"], true, "{result}");
+            assert_eq!(envelope_code(answer).as_deref(), Some(code), "{answer}");
+            assert_eq!(envelope_message(answer), envelope_message(&in_session));
+        }
+    }
+    assert_eq!(fixture.signer_reads(), 0);
+    assert_eq!(fixture.rpc_requests().await, 0);
+}
+
+/// A call with the field `task` is an ordinary call: an allowed one runs, and
+/// a halted profile refuses it.
+#[tokio::test]
+#[serial]
+async fn a_call_with_a_task_field_runs_as_an_ordinary_call() {
+    let fixture = Fixture::named("halt-task").await;
+    let mut client = Client::connect(fixture.server_with(MockPolicyEngine::allow())).await;
+    let params = json!({ "name": "stellar_sep43_sign_message",
+        "arguments": sign_message_args(), "task": { "ttl": 60_000 } });
+
+    let response = client.request("tools/call", params.clone()).await;
+    assert!(response["result"]["content"].is_array(), "{response}");
+    assert_eq!(fixture.signer_reads(), 1, "the call runs: {response}");
+
+    fixture.halt(None);
+    let response = client.request("tools/call", params).await;
+    assert_eq!(
+        envelope_code(&response).as_deref(),
+        Some(halt::HALTED_CODE),
+        "{response}"
+    );
+    assert_eq!(fixture.signer_reads(), 1);
+}
+
+/// A signing call that is no valid request is refused with rmcp's error, reads
+/// no signer and leaves the session open: the next signing call reaches its
+/// signer, which has no seed here. The lines have `arguments: null`, keys of a
+/// request and of a reply, two `id` fields, or are a batch. The client's text
+/// is in no answer and no log.
+#[tokio::test(flavor = "current_thread")]
+#[serial]
+async fn a_malformed_signing_call_is_refused_and_reads_no_signer() {
+    let fixture = Fixture::named("halt-malformed").await;
+    let sign = |id: u64| {
+        json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+            "name": "stellar_sep43_sign_message", "arguments": sign_message_args() } })
+    };
+    let with = |key: &str, value: Value| {
+        let mut line = sign(2);
+        line[key] = value;
+        line.to_string()
+    };
+    let error = json!({ "code": 1, "message": MARKER });
+    let mut null_arguments = sign(2);
+    null_arguments["params"]["arguments"] = Value::Null;
+    let two_ids = |line: String| line.replacen("\"id\":2", "\"id\":2,\"id\":4", 1);
+    let malformed = || parse_error("Parse error");
+    let cases = [
+        (
+            null_arguments.to_string(),
+            json!({ "jsonrpc": "2.0", "id": 2, "error": {
+                "code": -32602, "message": "invalid parameters for tools/call" } }),
+        ),
+        (with("result", json!({ "text": MARKER })), malformed()),
+        (with("error", error.clone()), malformed()),
+        (
+            json!({ "jsonrpc": "2.0", "id": 2, "result": { "text": MARKER }, "error": error })
+                .to_string(),
+            malformed(),
+        ),
+        (two_ids(sign(2).to_string()), malformed()),
+        (two_ids(with("result", json!({}))), malformed()),
+        (json!([sign(2), sign(4)]).to_string(), malformed()),
+    ];
+    for (case, (line, refusal)) in cases.into_iter().enumerate() {
+        let capture = TraceCapture::start(FormatChoice::Pretty);
+        let frames = session(&[format!("{line}\n").into_bytes(), lines(&[sign(3)])].concat());
+        let server = fixture.server_with(MockPolicyEngine::allow());
+        let (answers, outcome) = all_answers(server, &frames).await;
+
+        assert_eq!(outcome, Ok(()), "{line}");
+        assert_eq!(answers.len(), 3, "{line}: {answers:?}");
+        assert!(answer_to(&answers, 1)["result"].is_object(), "{line}");
+        assert!(answers.contains(&refusal), "{line}: {answers:?}");
+        assert_eq!(
+            envelope_code(answer_to(&answers, 3)).as_deref(),
+            Some("sep43.wallet_unlock_failed"),
+            "{line}: the next call reaches the missing seed: {answers:?}"
+        );
+        assert_eq!(
+            fixture.signer_reads(),
+            case + 1,
+            "{line}: the next call alone reads the signer"
+        );
+        assert!(!format!("{answers:?}").contains(MARKER), "{answers:?}");
+        let logs = capture.logs();
+        assert!(logs.contains("serve finished"), "{line}: {logs}");
+        assert!(!logs.contains(MARKER), "{line}: {logs}");
+    }
+}
+
+/// A halted server logs the registered name of a refused tool or routed
+/// action. An unknown name gets a fixed label and stays out of the log.
+#[tokio::test(flavor = "current_thread")]
+#[serial]
+async fn a_halted_server_logs_no_unknown_tool_name() {
+    let fixture = Fixture::new().await;
+    fixture.halt(None);
+    let cases = [
+        (MARKER, json!({}), "unregistered tool"),
+        (
+            "stellar_toolset_invoke",
+            json!({ "action": MARKER }),
+            "unregistered tool",
+        ),
+        (
+            "stellar_toolset_invoke",
+            json!({ "action": "stellar_pay_commit" }),
+            "stellar_pay_commit",
+        ),
+        ("stellar_friendbot", json!({}), "stellar_friendbot"),
+    ];
+    for (tool, arguments, logged) in cases {
+        let capture = TraceCapture::start(FormatChoice::Pretty);
+        let frames = session(&lines(&[
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": tool, "arguments": arguments } }),
+        ]));
+        let (answers, outcome) = all_answers(fixture.server(), &frames).await;
+
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(answers.len(), 2, "{answers:?}");
+        assert!(answer_to(&answers, 1)["result"].is_object());
+        let answer = answer_to(&answers, 2);
+        assert_eq!(
+            envelope_code(answer).as_deref(),
+            Some(halt::HALTED_CODE),
+            "{answer}"
+        );
+        assert!(!format!("{answers:?}").contains(MARKER), "{answers:?}");
+        let logs = capture.logs();
+        assert!(logs.contains("tool call refused"), "{logs}");
+        assert!(logs.contains(logged), "{logs}");
+        assert!(!logs.contains(MARKER), "{logs}");
+    }
+}
+
+/// Whether a gate is open, with a signal for the change.
+#[derive(Default)]
+struct GateState(std::sync::Mutex<bool>, std::sync::Condvar);
+
+impl GateState {
+    /// Blocks the thread until the gate is open.
+    fn wait_until_open(&self) {
+        let open = self.0.lock().unwrap();
+        drop(self.1.wait_while(open, |open| !*open).unwrap());
+    }
+}
+
+/// Holds the threads that wait on its state until it opens. It opens when it
+/// drops, so a failed test leaves no thread waiting.
+#[derive(Default)]
+pub(super) struct Gate(Arc<GateState>);
+
+impl Gate {
+    pub(super) fn open(&self) {
+        *self.0.0.lock().unwrap() = true;
+        self.0.1.notify_all();
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.open();
+    }
+}
+
+/// Allows every call once the gate is open, and reports each evaluation that
+/// starts.
+struct GatedPolicyEngine {
+    entered: tokio::sync::mpsc::UnboundedSender<()>,
+    gate: Arc<GateState>,
+    allow: MockPolicyEngine,
+}
+
+impl PolicyEngine for GatedPolicyEngine {
+    fn record_confirmed_checked(
+        &self,
+        tool: &ToolDescriptor,
+        profile: &Profile,
+        value: &ValueClass,
+    ) -> Result<SizingOutcome, PolicyError> {
+        self.allow.record_confirmed_checked(tool, profile, value)
+    }
+
+    fn size_unvalued_call(
+        &self,
+        tool: &ToolDescriptor,
+        profile: &Profile,
+        reason: OpaqueReason,
+        now_ms: u64,
+    ) -> Result<SizingOutcome, PolicyError> {
+        self.allow.size_unvalued_call(tool, profile, reason, now_ms)
+    }
+
+    fn size_no_value(
+        &self,
+        tool: &ToolDescriptor,
+        profile: &Profile,
+        now_ms: u64,
+    ) -> Result<CheckedSizing, PolicyError> {
+        self.allow.size_no_value(tool, profile, now_ms)
+    }
+
+    fn evaluate(
+        &self,
+        tool: &ToolDescriptor,
+        args: &Value,
+        profile: &Profile,
+        account_view: Option<&dyn AccountReservesView>,
+        identity_view: Option<&dyn AccountIdentityView>,
+        counterparty_cache: Option<&dyn CounterpartyCacheView>,
+        sep10_sessions: Option<&dyn Sep10SessionView>,
+        sep45_sessions: Option<&dyn Sep45SessionView>,
+        now_ms: u64,
+    ) -> Result<Decision, PolicyError> {
+        let _ = self.entered.send(());
+        self.gate.wait_until_open();
+        self.allow.evaluate(
+            tool,
+            args,
+            profile,
+            account_view,
+            identity_view,
+            counterparty_cache,
+            sep10_sessions,
+            sep45_sessions,
+            now_ms,
+        )
+    }
+}
+
+/// Gives `server` a policy engine that holds each evaluation until the
+/// returned gate opens. The receiver gets a message for each evaluation that
+/// starts, and ends when the server drops.
+pub(super) fn gate_policy(
+    server: &mut WalletServer,
+) -> (Gate, tokio::sync::mpsc::UnboundedReceiver<()>) {
+    let gate = Gate::default();
+    let (entered, entries) = tokio::sync::mpsc::unbounded_channel();
+    server.set_policy_engine_for_test(Arc::new(GatedPolicyEngine {
+        entered,
+        gate: Arc::clone(&gate.0),
+        allow: MockPolicyEngine::allow(),
+    }));
+    (gate, entries)
+}
+
+/// A session whose signing call waits in its policy evaluation.
+struct GatedSession {
+    client: Client,
+    gate: Gate,
+    entries: tokio::sync::mpsc::UnboundedReceiver<()>,
+    /// Its drop would stop the session.
+    _shutdown: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Result<(), String>>,
+    call_id: u64,
+}
+
+impl GatedSession {
+    /// Starts the session, sends the call and waits until its handler is in
+    /// the gate.
+    async fn start(fixture: &Fixture) -> Self {
+        let mut server = WalletServer::new(fixture.profile.clone()).unwrap();
+        let (gate, mut entries) = gate_policy(&mut server);
+        let (client_side, shutdown, task) = serve_until_signalled(server, 1 << 20);
+        let mut client = Client::over(client_side).await;
+        let call_id = client.next_id;
+        client.next_id += 1;
+        client
+            .send(
+                &json!({ "jsonrpc": "2.0", "id": call_id, "method": "tools/call",
+                    "params": { "name": "stellar_sep43_sign_message",
+                        "arguments": sign_message_args() } }),
+            )
+            .await;
+        tokio::time::timeout(Duration::from_secs(30), entries.recv())
+            .await
+            .expect("the handler reaches the gate")
+            .unwrap();
+        Self {
+            client,
+            gate,
+            entries,
+            _shutdown: shutdown,
+            task,
+            call_id,
+        }
+    }
+
+    async fn cancel_call(&mut self) {
+        self.client
+            .send(
+                &json!({ "jsonrpc": "2.0", "method": "notifications/cancelled",
+                    "params": { "requestId": self.call_id, "reason": MARKER } }),
+            )
+            .await;
+        // The session handles messages in order, so the cancel is handled
+        // once this later request is answered.
+        let answer = self.client.request("ping", json!({})).await;
+        assert_eq!(answer["result"], json!({}), "{answer}");
+    }
+
+    /// Closes the input and asserts that the session writes nothing more and
+    /// ends, and that its handlers return.
+    async fn assert_no_more_output(mut self) {
+        self.client.write.shutdown().await.unwrap();
+        assert_eq!(
+            remaining_answers(&mut self.client.lines).await,
+            Vec::<Value>::new()
+        );
+        assert_eq!(self.task.await.unwrap(), Ok(()));
+        let ended = async { while self.entries.recv().await.is_some() {} };
+        tokio::time::timeout(Duration::from_secs(30), ended)
+            .await
+            .expect("the handlers return");
+    }
+}
+
+/// A cancel before the reply is ready drops the reply and does not stop the
+/// handler: the held call still reads its signer. The session goes on. Every
+/// message of the output is read, and none answers the canceled call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_canceled_call_runs_on_and_gets_no_reply() {
+    let fixture = Fixture::named("halt-cancel-before").await;
+    let mut session = GatedSession::start(&fixture).await;
+    session.cancel_call().await;
+    assert_eq!(fixture.signer_reads(), 0, "the gate holds the handler");
+
+    session.gate.open();
+    wait_until("the held call's signer read", || {
+        fixture.signer_reads() == 1
+    })
+    .await;
+    let answer = session
+        .client
+        .call("stellar_sep43_sign_message", sign_message_args())
+        .await;
+    assert!(
+        answer["result"].is_object(),
+        "the session goes on: {answer}"
+    );
+    // The session waits for its handlers at the end of the input, so a reply
+    // to the canceled call would be in the rest of the output.
+    session.assert_no_more_output().await;
+}
+
+/// A cancel after the reply changes nothing: the client has the reply, and
+/// the session goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_cancel_after_the_reply_changes_nothing() {
+    let fixture = Fixture::named("halt-cancel-after").await;
+    let mut session = GatedSession::start(&fixture).await;
+    session.gate.open();
+    let reply = next_answer(&mut session.client.lines)
+        .await
+        .expect("the reply arrives");
+    assert_eq!(reply["id"], session.call_id);
+    assert!(reply["result"].is_object(), "{reply}");
+
+    session.cancel_call().await;
+    session.assert_no_more_output().await;
+}
+
+/// An endpoint that holds each request until its gate opens. It then answers
+/// with the network and with the accounts of `envelope`.
+struct HeldEndpoint {
+    arrived: tokio::sync::mpsc::UnboundedSender<()>,
+    gate: Arc<GateState>,
+    envelope: SignedTestEnvelope,
+}
+
+impl wiremock::Respond for HeldEndpoint {
+    fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+        let _ = self.arrived.send(());
+        self.gate.wait_until_open();
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        let result = if body["method"] == "getNetwork" {
+            get_network_result(TESTNET_PASSPHRASE)
+        } else {
+            self.envelope.ledger_entries_result()
+        };
+        EchoIdResponder::new(result).respond(request)
+    }
+}
+
+/// Ends a session whose signing call waits for its endpoint. The session ends
+/// after `drain` without a reply, and the call has not read its signer. The
+/// handler still runs: it reads the signer once the endpoint answers.
+async fn assert_a_held_handler_outlives_its_session(
+    profile: &'static str,
+    by_shutdown: bool,
+    drain: Duration,
+) {
+    let fixture = Fixture::named(profile).await;
+    // The call reads the signers of a transaction source that is not the
+    // wallet before it reads the wallet's own signer.
+    let envelope = SignedTestEnvelope::for_source([0x51; 32]);
+    let transaction = envelope.envelope_xdr().to_owned();
+    let gate = Gate::default();
+    let (arrived, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(HeldEndpoint {
+            arrived,
+            gate: Arc::clone(&gate.0),
+            envelope,
+        })
+        .mount(&fixture.rpc)
+        .await;
+    // The paused clock stands still while the call reaches its endpoint.
+    let clock = ClockHold::new();
+    let server = fixture.server_with(MockPolicyEngine::allow());
+    let (client_side, shutdown, task) = serve_until_signalled(server, 1 << 20);
+    let mut client = Client::over(client_side).await;
+    client
+        .send(
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "stellar_sep43_sign_transaction", "arguments": {
+                    "chain_id": "stellar:testnet", "transaction_xdr": transaction } } }),
+        )
+        .await;
+    arrivals.recv().await.unwrap();
+
+    let stopped_at = tokio::time::Instant::now();
+    let _connected = if by_shutdown {
+        shutdown.send(()).unwrap();
+        None
+    } else {
+        client.write.shutdown().await.unwrap();
+        Some(shutdown)
+    };
+    drop(clock);
+    assert_eq!(task.await.unwrap(), Ok(()));
+    assert_waited(stopped_at.elapsed(), drain);
+    assert_eq!(
+        remaining_answers(&mut client.lines).await,
+        Vec::<Value>::new()
+    );
+    assert_eq!(fixture.signer_reads(), 0, "the endpoint holds the handler");
+
+    tokio::time::resume();
+    gate.open();
+    wait_until("the held handler's signer read", || {
+        fixture.signer_reads() == 1
+    })
+    .await;
+}
+
+/// The end of the input does not wait for a held handler beyond rmcp's drain
+/// of five seconds. The handler is not stopped: it goes on when its endpoint
+/// answers, as long as the process runs.
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn the_end_of_the_input_does_not_wait_for_a_held_handler() {
+    let drain = Duration::from_secs(5);
+    assert_a_held_handler_outlives_its_session("halt-held-input", false, drain).await;
+}
+
+/// A shutdown does not wait for a held handler beyond rmcp's drain of two
+/// seconds, which ends before the shutdown wait. The handler goes on as after
+/// the end of the input.
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn a_shutdown_does_not_wait_for_a_held_handler() {
+    let drain = Duration::from_secs(2);
+    assert_a_held_handler_outlives_its_session("halt-held-shutdown", true, drain).await;
 }
 
 /// The source of the transport, which passes one cancellation token to rmcp.
@@ -1141,14 +1672,14 @@ const SIGNAL_PAIRS: [(&str, &str); 4] = [
     ("TERM", "TERM"),
 ];
 
+/// The event the transport logs when its session starts.
+#[cfg(target_os = "linux")]
+const READY_EVENT: &str = "stellar-agent-mcp: MCP server ready";
+
 /// The event the transport logs when a shutdown reaches a running session,
 /// right before the shutdown wait starts.
 #[cfg(target_os = "linux")]
 const STOPPING_EVENT: &str = "stellar-agent-mcp: shutdown signal received; stopping the MCP server";
-
-/// The warning that ends a shutdown wait the session outlasted.
-#[cfg(target_os = "linux")]
-const SHUTDOWN_WAIT_ENDED: &str = "did not stop within the shutdown wait";
 
 /// The event the server logs after the exit drain returns.
 const DRAIN_FINISHED: &str = "drained cached audit outboxes at exit";
@@ -1177,79 +1708,81 @@ fn send_signal(pid: u32, signal: &str) {
     assert!(delivered.success(), "SIG{signal} must be delivered");
 }
 
-/// A second signal during the shutdown wait ends the process with exit code
-/// 3 while the session still cannot stop.
+/// Sends `second` to a server that stops after `first`, and returns its stderr.
+/// Asserts that the server exits with code 3 and completes no drain.
+#[cfg(unix)]
+fn assert_second_signal_exits(mut server: ChildDriver, first: &str, second: &str) -> String {
+    send_signal(server.id(), second);
+    let status = server.wait_for_exit(EVENT_DEADLINE);
+    let stderr = server.stderr();
+    let status = status
+        .unwrap_or_else(|| panic!("SIG{first}, SIG{second}: the server exits.\nstderr: {stderr}"));
+    assert_eq!(
+        status.code(),
+        Some(EXIT_SECOND_SIGNAL),
+        "SIG{first}, SIG{second}: the second signal exits with code 3.\nstderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains(DRAIN_FINISHED),
+        "SIG{first}, SIG{second}: the drain does not complete.\nstderr: {stderr}"
+    );
+    stderr
+}
+
+/// A second signal during the shutdown wait ends the process with exit code 3
+/// before the exit drain starts.
 ///
-/// The test stops reading the server's stdout and requests enough tool lists
-/// to fill the pipe, so a response write blocks and the session cannot stop on
-/// cancel. It observes the full pipe, sends the first signal, waits for the
-/// transport's stopping event, and sends the second. The process exits before
-/// the shutdown wait ends, while the pipe is still full and unread, and runs
-/// no drain.
+/// The test holds the server in the wait through its stderr pipe, which has
+/// room for the transport's stopping event alone. The session logs its end
+/// before it stops, and the transport logs a wait that ends without it. Both
+/// writes block on the full pipe, so the transport cannot return and the drain
+/// cannot start, however slow the host is. The full pipe shows that the
+/// stopping event is written, and the test then sends the second signal. The
+/// log filter drops the events of the signal supervisor, which must not block.
 #[cfg(target_os = "linux")]
 #[test]
 #[serial]
 fn second_signal_exits_during_shutdown_wait() {
     for (first, second) in SIGNAL_PAIRS {
         let fixture = HeadlessHome::new();
-        let mut server = start_server(fixture.command());
-        let list = server.request("tools/list", &json!({}));
-        let list_bytes = serde_json::to_string(&list).unwrap().len();
-        // Four times the largest pipe Linux allows, so a write blocks whatever
-        // the pipe's size.
-        let requests = (4 * (1 << 20) / list_bytes).max(2);
+        let mut command = fixture.command();
+        command
+            .env("STELLAR_AGENT_LOG", "info,stellar_agent_mcp::entry=off")
+            // The blocked session takes one worker; the supervisor needs
+            // another on a host with one core.
+            .env("TOKIO_WORKER_THREADS", "4");
+        let mut server = start_server(command);
+        // The last event before the server is idle.
+        server.wait_for_stderr("client initialized", EVENT_DEADLINE);
+        let logged = server.wait_for_stderr(READY_EVENT, EVENT_DEADLINE);
+        // The two events differ in their message alone, and a line ends with
+        // a newline.
+        let ready = logged
+            .lines()
+            .find(|line| line.contains(READY_EVENT))
+            .unwrap();
+        let stopping_line = ready.len() - READY_EVENT.len() + STOPPING_EVENT.len() + 1;
 
-        server.pause_stdout();
-        for index in 0..requests {
-            server.send(&json!({
-                "jsonrpc": "2.0",
-                "id": 10_000 + index,
-                "method": "tools/list",
-                "params": {}
-            }));
-        }
+        let pipe = server.fill_stderr(stopping_line);
+        send_signal(server.id(), first);
         let deadline = Instant::now() + EVENT_DEADLINE;
-        while !server.stdout_pipe_is_full() {
+        while !pipe.is_full() {
             assert!(
                 Instant::now() < deadline,
-                "SIG{first}, SIG{second}: the server fills its stdout pipe.\nstderr: {}",
-                server.stderr()
+                "SIG{first}, SIG{second}: the stopping event fills the stderr pipe"
             );
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(1));
         }
-
-        send_signal(server.id(), first);
-        server.wait_for_stderr(STOPPING_EVENT, EVENT_DEADLINE);
-        let signalled_at = Instant::now();
-        send_signal(server.id(), second);
-        let status = server.wait_for_exit(SHUTDOWN_WAIT + EVENT_DEADLINE);
-        let elapsed = signalled_at.elapsed();
-        let blocker_held = server.stdout_is_paused() && server.stdout_pipe_is_full();
-        let stderr = server.stderr();
-
-        let status = status.unwrap_or_else(|| {
-            panic!("SIG{first}, SIG{second}: the server exits.\nstderr: {stderr}")
-        });
-        assert_eq!(
-            status.code(),
-            Some(EXIT_SECOND_SIGNAL),
-            "SIG{first}, SIG{second}: the second signal exits with code 3.\nstderr: {stderr}"
-        );
+        drop(pipe);
+        let stderr = assert_second_signal_exits(server, first, second);
         assert!(
-            elapsed < SHUTDOWN_WAIT,
-            "SIG{first}, SIG{second}: the process ends before the shutdown wait does: \
-             {elapsed:?}"
-        );
-        assert!(
-            blocker_held,
-            "SIG{first}, SIG{second}: the unread stdout pipe still blocks the session at exit"
-        );
-        assert!(
-            !stderr.contains(SHUTDOWN_WAIT_ENDED) && !stderr.contains(DRAIN_FINISHED),
-            "SIG{first}, SIG{second}: neither the shutdown wait nor the drain completes.\n\
+            stderr
+                .lines()
+                .last()
+                .is_some_and(|line| line.contains(STOPPING_EVENT)),
+            "SIG{first}, SIG{second}: the server logs nothing after the stopping event.\n\
              stderr: {stderr}"
         );
-        server.resume_stdout();
     }
 }
 
@@ -1281,35 +1814,19 @@ fn second_signal_exits_during_exit_drain() {
         assert_eq!(outbox_pending(&fixture.profile.audit_log_path), 1);
         let queued = fixture.outbox_bytes();
         let log_before = std::fs::read(&fixture.profile.audit_log_path).unwrap();
-
         let lock =
             stellar_agent_core::audit_log::test_helpers::hold_audit_lock(&fixture.outbox_lock())
                 .unwrap();
+
         send_signal(server.id(), first);
         server.wait_for_stderr(OUTBOX_WAIT_EVENT, EVENT_DEADLINE);
         let signalled_at = Instant::now();
-        send_signal(server.id(), second);
-        let status = server.wait_for_exit(EVENT_DEADLINE);
+        assert_second_signal_exits(server, first, second);
         let elapsed = signalled_at.elapsed();
-        let stderr = server.stderr();
-        drop(server);
-
-        let status = status.unwrap_or_else(|| {
-            panic!("SIG{first}, SIG{second}: the server exits.\nstderr: {stderr}")
-        });
-        assert_eq!(
-            status.code(),
-            Some(EXIT_SECOND_SIGNAL),
-            "SIG{first}, SIG{second}: the second signal exits with code 3.\nstderr: {stderr}"
-        );
         assert!(
             elapsed < HELD_LOCK_WAIT,
             "SIG{first}, SIG{second}: the process ends before the drain's lock wait: \
              {elapsed:?}"
-        );
-        assert!(
-            !stderr.contains(DRAIN_FINISHED),
-            "SIG{first}, SIG{second}: the drain does not complete.\nstderr: {stderr}"
         );
         assert_eq!(
             outbox_pending(&fixture.profile.audit_log_path),

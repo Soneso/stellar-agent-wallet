@@ -34,11 +34,13 @@ submission checks. See
 - Transport: MCP JSON-RPC over stdio. The client spawns the binary as a
   subprocess and exchanges newline-delimited JSON-RPC on the subprocess
   stdin/stdout.
-- Protocol version: the server answers `initialize` with the requested version
-  when it is `2024-11-05`, `2025-03-26`, `2025-06-18`, or `2025-11-25`.
-  For a version it does not know, it answers with `2024-11-05`.
-  The `2026-07-28` revision is not supported. Declared capabilities: `tools`
-  and `resources`.
+- Protocol version: the server offers `2024-11-05`, `2025-03-26`, `2025-06-18`,
+  `2025-11-25`, and `2026-07-28`, and `server/discover` lists them. It answers
+  `initialize` with the requested version when it is one of the first four, and
+  with `2024-11-05` otherwise. `2026-07-28` has no `initialize`: each request
+  carries its version and client capabilities in `_meta`. Policy, the halt
+  check, and the write checks apply to such a request as in a session. Declared
+  capabilities: `tools` and `resources`.
 - Server identity reported at initialize: name `stellar-agent-mcp`, version
   equal to the crate's package version.
 
@@ -48,13 +50,31 @@ captures `stderr` receives already-redacted output. Mixing log lines into
 `stdout` would corrupt the protocol stream, which is why the split is strict.
 
 The transport reads one line at a time and enforces a 1 MiB maximum length on
-each inbound line. An empty line, or one that holds only `\r`, is skipped. A
-line that is not a JSON-RPC message, or one over the 1 MiB limit, is answered
-with a JSON-RPC `-32700` error without an `id`, and the session continues. A
-line that is not a JSON-RPC message and holds a `method` the server does not
-know and no `id` is skipped without an answer. The session ends at end of
-input, on a read error, or when an answer cannot be written. The server's own
-outbound frames are not checked against the limit.
+each line in both directions, without its newline. An empty line, or one that
+holds only `\r`, is skipped. A line that is not a JSON-RPC message, or one over
+the 1 MiB limit, is answered with a JSON-RPC `-32700` error without an `id`, and
+the session continues. A line that is not a JSON-RPC message and holds a
+`method` the server does not know and no `id` is skipped without an answer. The
+session ends at end of input, on a read error, or when the `-32700` answer
+cannot be written. Before the session starts, a reply that cannot be written
+ends the server too. In a running session, a failed write of an ordinary reply
+is logged, and the session continues.
+
+A tool call without arguments omits `arguments` or sends an empty object,
+because `null` is refused with `-32602`.
+
+A reply over the 1 MiB limit is replaced with a JSON-RPC `-32603` error with the
+same `id`. Its text says that the call may have taken effect: do not repeat the
+call blindly. If the `id` is so long that this error exceeds the limit too, the
+error has no `id`, and the client cannot match it to its call. A notification
+over the limit is dropped, and the server logs that.
+
+A client that cancels a request before its reply is ready gets no reply. The
+cancel does not stop the call: a payment can still be signed and submitted.
+Neither the end of the input nor a shutdown guarantees that a running call
+finishes. After any of these, and after a reply over the limit, check the
+outcome before you repeat a call. For a submission whose transaction hash or
+business ID you know, use `stellar_transaction_status`.
 
 This alpha does not offer an HTTP or SSE transport. stdio is the only transport.
 
@@ -342,8 +362,8 @@ Notes:
 - The exact location and schema of the configuration file depend on the MCP
   client. Consult that client's documentation for where to place the stanza.
 
-After the client connects it issues an MCP `initialize`, then `tools/list` and
-`resources/list`. The tool catalog below is what `tools/list` returns.
+After the client connects it issues an MCP `initialize` or `server/discover`,
+then `tools/list` and `resources/list`. The tool catalog below is what `tools/list` returns.
 
 ### Manual JSON-RPC requests
 
@@ -369,14 +389,32 @@ After the initialize response, send this notification:
 {"jsonrpc": "2.0", "method": "notifications/initialized"}
 ```
 
-The first request must be `initialize`. A `ping` request before it is answered.
-Any other first JSON-RPC message, including notifications with unknown methods and `2026-07-28`'s `server/discover`, ends the session without a stdout answer.
-The server logs that the client must open the session with an initialize request and exits 1.
-Restart the server and open the session with `initialize`.
-A line before it that is not a JSON-RPC message, or one over the line
-limit, gets its `-32700` answer, and the server keeps waiting for
-`initialize`. A line before it that is not a JSON-RPC message and holds a
-`method` the server does not know and no `id` is skipped without an answer.
+A session starts with `initialize`. Before it, the server answers these messages
+and keeps waiting:
+
+- `ping` gets its answer.
+- `server/discover` with its `_meta` gets the offered versions and capabilities.
+- Any other request without a complete `_meta` gets a `-32602` error that names
+  the missing fields.
+- A request with a version the server does not offer gets a `-32022` error whose
+  `data.supported` lists the offered versions.
+- A line that is not a JSON-RPC message, or one over the line limit, gets its
+  `-32700` answer.
+- A notification gets no answer. Neither does a line that is not a JSON-RPC
+  message and holds a `method` the server does not know and no `id`.
+
+Without `initialize`, the first request with a complete `_meta` and an offered
+version, other than `server/discover` and `ping`, starts requests without a
+session. Each later request except `initialize` then needs its `_meta`, and
+`ping` is refused with `-32601`:
+
+```json
+{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}}}
+```
+
+A JSON-RPC response or error as the first message ends the session without a
+stdout answer. The server logs that the client must open the session with an
+initialize request and exits 1. Restart the server and start again.
 
 List the tools and the resources, and read one resource:
 

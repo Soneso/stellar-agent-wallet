@@ -64,7 +64,7 @@
 
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, Content},
+    model::{CallToolResult, ContentBlock},
     schemars, serde, tool, tool_router,
 };
 use serde_json::json;
@@ -268,7 +268,7 @@ fn success_result(view: serde_json::Value) -> CallToolResult {
     let json_out = Envelope::ok(view)
         .to_json_pretty()
         .unwrap_or_else(|_| String::from("{}"));
-    CallToolResult::success(vec![Content::text(json_out)])
+    CallToolResult::success(vec![ContentBlock::text(json_out)])
 }
 
 /// The hash view, or null hash keys when no exposed hash was targeted, with

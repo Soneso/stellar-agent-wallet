@@ -7,7 +7,7 @@
 
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, Content},
+    model::{CallToolResult, ContentBlock},
     schemars, serde, tool, tool_router,
 };
 use serde_json::json;
@@ -502,7 +502,7 @@ impl WalletServer {
         let json_out = envelope
             .to_json_pretty()
             .unwrap_or_else(|_| String::from("{}"));
-        Ok(CallToolResult::success(vec![Content::text(json_out)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(json_out)]))
     }
 
     /// Signs and submits a `ClaimClaimableBalance` transaction (commit step).

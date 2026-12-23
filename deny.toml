@@ -27,35 +27,16 @@ ignore = [
     # soroban-env-host accepts elliptic-curve 0.14 and the workspace p256 pin
     # moves to 0.14.
     "RUSTSEC-2026-0387", # crypto-bigint: secret-dependent branches
-    # RUSTSEC-2026-0462: the Streamable HTTP clients of rmcp before 3.9.0 read
-    # non-streaming HTTP response bodies into memory without a size limit. That
-    # code compiles only under the rmcp features
-    # transport-streamable-http-client-reqwest and
-    # transport-streamable-http-client-unix-socket. The workspace enables
-    # server, macros, transport-io and schemars, no crate adds a feature, and
-    # no other dependency depends on rmcp. The MCP server speaks over stdio and
-    # test MCP sessions over stdio or in-process duplex streams; the wallet
-    # never runs an rmcp HTTP client. The fix is only in rmcp 3.9.0, two major
-    # versions above the pinned 1.8.0. Remove this entry once the server moves
-    # to rmcp 3.9 or later.
-    "RUSTSEC-2026-0462", # rmcp: unbounded response bodies in the HTTP clients
     # RUSTSEC-2026-0543: chrono is unmaintained, and no release resolves the
-    # advisory. Dependency paths to chrono 0.4.45: rmcp 1.8.0, as a
-    # non-optional dependency; the rmcp schemars feature -> schemars 1.2.1 with
-    # its chrono04 feature; stellar-rpc-client 30.0.0 -> serde-aux 4.7.0 with
-    # its default chrono feature. rmcp uses chrono for the lastModified field of
-    # content annotations (src/model/annotated.rs:21), the RFC 3339 timestamps
-    # of its task manager (src/task_manager.rs:104), and the text of its request
-    # timeout error (src/service.rs:87). schemars uses it only for the JSON
-    # schemas of chrono types (src/json_schema_impls/chrono04.rs, compiled
-    # through src/json_schema_impls/mod.rs:66). serde-aux uses it only in two
-    # timestamp deserializers (src/field_attributes.rs:200 and :235) that
+    # advisory. One dependency path to chrono 0.4.45 is active:
+    # stellar-rpc-client 30.0.0 -> serde-aux 4.7.0 with its default chrono
+    # feature. The lock file also lists chrono under serde_with, whose chrono
+    # feature nothing enables. serde-aux uses chrono only in two timestamp
+    # deserializers (src/field_attributes.rs:200 and :235) that
     # stellar-rpc-client does not import. No workspace crate names or calls
-    # chrono, sets an annotation timestamp, or runs the rmcp task manager. An
-    # unmaintained advisory reports no vulnerability. Remove this entry once
-    # rmcp and schemars release versions without chrono and stellar-rpc-client
-    # stops enabling the serde-aux chrono feature, or chrono gets a maintained
-    # release.
+    # chrono. An unmaintained advisory reports no vulnerability. Remove this
+    # entry once stellar-rpc-client stops enabling the serde-aux chrono feature,
+    # or chrono gets a maintained release.
     "RUSTSEC-2026-0543", # chrono: unmaintained
 ]
 

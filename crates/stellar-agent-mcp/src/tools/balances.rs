@@ -5,7 +5,7 @@
 
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, Content},
+    model::{CallToolResult, ContentBlock},
     schemars, serde, tool, tool_router,
 };
 use serde_json::json;
@@ -218,7 +218,7 @@ impl WalletServer {
                 let json = envelope
                     .to_json_pretty()
                     .unwrap_or_else(|_| String::from("{}"));
-                Ok(CallToolResult::success(vec![Content::text(json)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
             }
             Err(BalanceReadCompositionError::Validation(error)) => {
                 let message = match error {
@@ -246,7 +246,7 @@ impl WalletServer {
                     .to_json_pretty()
                     .unwrap_or_else(|_| String::from("{}"));
                 // Tool-level error: is_error = true but JSON-RPC level succeeds.
-                let mut result = CallToolResult::success(vec![Content::text(json)]);
+                let mut result = CallToolResult::success(vec![ContentBlock::text(json)]);
                 result.is_error = Some(true);
                 Ok(result)
             }

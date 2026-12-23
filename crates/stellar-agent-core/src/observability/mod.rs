@@ -1783,9 +1783,10 @@ fn raw_transport_logging_off(filter: EnvFilter) -> Result<EnvFilter, InitError> 
 /// Dependency targets whose verbose events quote a value a check refused,
 /// each with the most verbose level the subscriber admits from it.
 ///
-/// `rmcp::service::server` warns with the protocol version a client requested
-/// and the server refused. `rmcp::transport::async_rw` logs a frame that
-/// failed to parse at debug level. Their remaining events carry neither value.
+/// `rmcp::service::server` logs the protocol version a client requested and
+/// the server does not negotiate, and a notification that arrives before the
+/// session starts. `rmcp::transport::async_rw` logs a frame that failed to
+/// parse at debug level. Their remaining events carry no such value.
 const HELD_DEPENDENCY_TARGETS: [(&str, Level); 2] = [
     ("rmcp::service::server", Level::ERROR),
     ("rmcp::transport::async_rw", Level::INFO),
@@ -1794,11 +1795,42 @@ const HELD_DEPENDENCY_TARGETS: [(&str, Level); 2] = [
 /// Target of rmcp's session loop.
 const HELD_SERVICE_TARGET: &str = "rmcp::service";
 
-/// Fields of [`HELD_SERVICE_TARGET`] events that format a whole inbound client
-/// message: the initialize parameters with the requested protocol version, a
-/// request with its tool arguments, or a notification. The target's other
-/// events carry no client text and stay.
-const HELD_SERVICE_FIELDS: [&str; 4] = ["evt", "notification", "peer_info", "request"];
+/// Fields of [`HELD_SERVICE_TARGET`] events that carry client text. An event
+/// with one of them is held at every level. The target's other events, such as
+/// "serve finished", carry no client text and stay.
+const HELD_SERVICE_FIELDS: [&str; 10] = [
+    // "new event": the whole message.
+    "evt",
+    // The request `id`, which can be a string: "received request", "received
+    // request payload", "rejected peer request", "response message", "response
+    // message payload", "response error", "dropping response for cancelled
+    // request", "cancelled", and "Error sending response".
+    "id",
+    // "received request" and "received notification": the method name.
+    "method",
+    // "received notification payload".
+    "notification",
+    // "Service started as server": the initialize parameters.
+    "peer_info",
+    // "progress timeout watcher channel is full": the token can be a string.
+    "progress_token",
+    // "cancelled": the client's cancel reason.
+    "reason",
+    // "received request payload": the request with its tool arguments.
+    "request",
+    // "ignoring cancellation of unknown subscription": the canceled id.
+    "request_id",
+    // "response message payload": a result can repeat arguments.
+    "result",
+];
+
+/// Field of [`HELD_SERVICE_TARGET`] events that is held below ERROR.
+///
+/// "response error" and "received id-less peer error" carry a JSON-RPC error
+/// with its message and data. "Error sending notification" is held with them;
+/// the wallet's handler returns no such error. At ERROR the field holds a
+/// failure of the transport or of a task, which stays visible.
+const HELD_SERVICE_FIELD_BELOW_ERROR: &str = "error";
 
 /// Whether the subscriber admits an event or span with `metadata`.
 ///
@@ -1811,9 +1843,14 @@ fn is_admitted(metadata: &tracing::Metadata<'_>) -> bool {
             .iter()
             .all(|(held, level)| target != *held || metadata.level() <= level)
         && (target != HELD_SERVICE_TARGET
-            || !HELD_SERVICE_FIELDS
+            || !(HELD_SERVICE_FIELDS
                 .iter()
-                .any(|field| metadata.fields().field(field).is_some()))
+                .any(|field| metadata.fields().field(field).is_some())
+                || *metadata.level() > Level::ERROR
+                    && metadata
+                        .fields()
+                        .field(HELD_SERVICE_FIELD_BELOW_ERROR)
+                        .is_some()))
 }
 
 /// Whether `target` belongs to the raw transport logging.

@@ -133,10 +133,11 @@ chromiumoxide = { version = "=0.9.1", default-features = false }
 # futures: StreamExt for chromiumoxide's CDP event handler.
 futures = { version = "=0.3.32", default-features = false, features = ["std"] }
 # MCP stdio server binary (stellar-agent-mcp) deps.
-# rmcp: MCP server framework. The default IntoTransport adapter is not used;
-# the transport is constructed explicitly with a bounded JsonRpcMessageCodec
-# (1 MiB max line) at the transport construction site.
-rmcp = { version = "=1.8.0", default-features = false, features = ["server", "macros", "transport-io", "schemars"] }
+# rmcp: MCP server framework. Its own stdio transport is not used: the MCP crate
+# implements the transport, limits each line to 1 MiB in both directions, and
+# enables the tokio io-std feature itself. The default features stay off,
+# because they add chrono.
+rmcp = { version = "=3.17.0", default-features = false, features = ["server", "macros"] }
 # tokio-util: codec framing for the bounded-line transport (FramedRead / FramedWrite).
 tokio-util = { version = "=0.7.18", default-features = false, features = ["codec"] }
 # libc: raw prctl(2) on Linux for process isolation in the MCP and CLI crates,
