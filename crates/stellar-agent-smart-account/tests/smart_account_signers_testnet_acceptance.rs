@@ -63,6 +63,9 @@
     reason = "test-only; panics are acceptable in testnet acceptance tests"
 )]
 
+mod common;
+use common::{assert_change_is_address_v2, fresh_signer};
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -80,6 +83,7 @@ use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::observability::{RedactedStrkey, redact_strkey_first5_last5};
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
 use stellar_agent_network::signing::envelope_signing::attach_signature;
+use stellar_agent_network::signing::test_doubles::CountingSigner;
 use stellar_agent_network::{
     Signer, SoftwareSigningKey, StellarRpcClient, fetch_account, submit_transaction_and_wait,
 };
@@ -149,24 +153,6 @@ fn view_signer_ids(view: &SignerSetView) -> Vec<u32> {
         SignerSetView::V1(state) => state.signer_ids.clone(),
         SignerSetView::V2(snapshot) => snapshot.signers.iter().map(|e| e.id).collect(),
     }
-}
-
-/// Generates a fresh ed25519 keypair and returns `(g_strkey, boxed_signer)`.
-fn fresh_signer() -> (String, Box<dyn Signer + Send + Sync>) {
-    let signing_key = SigningKey::from_bytes(&{
-        let mut bytes = [0u8; 32];
-        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
-        bytes
-    });
-    let verifying_key = signing_key.verifying_key();
-    let g_strkey = format!(
-        "{}",
-        stellar_strkey::ed25519::PublicKey(verifying_key.to_bytes())
-    );
-    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(signing_key.to_bytes());
-    let signer: Box<dyn Signer + Send + Sync> =
-        Box::new(SoftwareSigningKey::new_from_zeroizing(seed));
-    (g_strkey, signer)
 }
 
 /// Generates a fresh deployer keypair wrapped in `DeployerKeypair::SecretEnv`.
@@ -640,7 +626,7 @@ fn encode_simple_threshold_params(threshold: u32) -> ScVal {
 async fn install_threshold_policy_on_fresh_sa(
     sa_addr: stellar_xdr::ScAddress,
     signer_g: &str,
-    signer_box: &(dyn Signer + Send + Sync),
+    signer_box: &CountingSigner,
     signers_manager: &Arc<SignersManager>,
     audit_writer: &Arc<Mutex<AuditWriter>>,
 ) -> (u32, String) {
@@ -667,7 +653,7 @@ async fn install_threshold_policy_on_fresh_sa(
 
     let install_out = rule_manager
         .install_rule(
-            sa_addr,
+            sa_addr.clone(),
             definition,
             vec![ContextRuleId::new(0)], // bootstrap rule authorises the install
             signer_box,
@@ -678,6 +664,7 @@ async fn install_threshold_policy_on_fresh_sa(
         )
         .await
         .expect("install_threshold_policy_on_fresh_sa: install_rule must succeed");
+    assert_change_is_address_v2(signer_box, &sa_addr.to_string()).await;
     let new_rule_id = install_out.rule_id;
 
     (new_rule_id, policy_strkey)
@@ -892,9 +879,11 @@ async fn b1_threshold_brick_refusal() {
         )
         .await
         .expect("adding a second signer must succeed");
+    assert_change_is_address_v2(&signer_box, &sa_strkey).await;
     mgr.remove_signer(sa_addr, rule_id, signer2_id, signer_box.as_ref(), rid())
         .await
         .expect("removing the second signer must succeed");
+    assert_change_is_address_v2(&signer_box, &sa_strkey).await;
     assert_eq!(
         signer_mutation_counts(&audit_writer),
         (1, 0),
@@ -1193,6 +1182,7 @@ async fn b7_add_external_signer_to_existing_rule() {
         )
         .await
         .expect("add_signer (External) must succeed on testnet");
+    assert_change_is_address_v2(&signer_box, &sa_strkey).await;
 
     // list_signers post-add must show signer_count = 2.
     let post_add = mgr
@@ -1403,6 +1393,7 @@ async fn b8_add_webauthn_signer_to_existing_rule() {
         )
         .await
         .expect("add_signer (WebAuthn External) must succeed on testnet");
+    assert_change_is_address_v2(&signer_box, &sa_strkey).await;
 
     // list_signers post-add must show signer_count = 2.
     let post_add = mgr
@@ -1543,6 +1534,7 @@ async fn b2_set_threshold_single_op() {
         )
         .await
         .expect("install_rule must succeed");
+    assert_change_is_address_v2(&signer_box, &sa_strkey).await;
     let new_rule_id = b2_install_out.rule_id;
 
     // ── Step 3: Refresh the baseline the install recorded ────────────────────
@@ -1586,6 +1578,7 @@ async fn b2_set_threshold_single_op() {
     )
     .await
     .expect("set_threshold to 2-of-2 must succeed");
+    assert_change_is_address_v2(&signer_box, &sa_strkey).await;
 
     // ── Step 5: Verify post-op state ─────────────────────────────────────────
     let post_op = mgr

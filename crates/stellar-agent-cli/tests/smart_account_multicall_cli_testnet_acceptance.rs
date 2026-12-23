@@ -55,8 +55,11 @@ use smart_account_fixtures::{
     fetch_testnet_sequence, fresh_keypair, fund_via_friendbot, sign_testnet_envelope,
     submit_testnet_signed_xdr, wait_until_account_queryable,
 };
+use stellar_agent_core::profile::receipt::ReceiptStore;
 use stellar_agent_smart_account::multicall::{MULTICALL_WASM, MULTICALL_WASM_SHA256};
-use stellar_agent_test_support::testnet_helpers::upload_and_create_contract;
+use stellar_agent_test_support::testnet_helpers::{
+    assert_submitted_address_v2, upload_and_create_contract,
+};
 use stellar_xdr::{Limits, ReadXdr as _, ScString, ScVal};
 use v1_ceremony::{IsolatedHome, Keypair, policy_document, policy_rule};
 
@@ -215,6 +218,23 @@ async fn smart_account_multicall_cli_confirms_three_native_sac_symbol_calls() {
             "each inner returns the native asset's symbol: {inner}"
         );
     }
+
+    // The result carries a redacted hash; the bundle's one receipt has it whole.
+    let [receipt] = <[_; 1]>::try_from(
+        ReceiptStore::open_at(&home.path().join("receipts"), PROFILE)
+            .expect("the receipt store opens")
+            .all()
+            .expect("the receipt store reads"),
+    )
+    .expect("the bundle leaves one receipt");
+    assert_submitted_address_v2(
+        TESTNET_RPC_URL,
+        &receipt.tx_hash,
+        &smart_account,
+        &[signer.public()],
+        TESTNET_PASSPHRASE,
+    )
+    .await;
     eprintln!(
         "[multicall-cli] PASS: {INNER_COUNT} symbol calls confirmed at ledger {}",
         data["ledger"]

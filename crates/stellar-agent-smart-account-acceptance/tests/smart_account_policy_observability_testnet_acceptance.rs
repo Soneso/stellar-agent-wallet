@@ -71,8 +71,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use common::{
     TESTNET_FRIENDBOT_URL, TESTNET_PASSPHRASE, TESTNET_RPC_URL, XLM_SAC_TESTNET,
-    build_sac_transfer_invoke, fetch_testnet_sequence, fund_via_friendbot, sign_testnet_envelope,
-    submit_testnet_signed_xdr, transfer_host_function,
+    assert_change_is_address_v2, build_sac_transfer_invoke, fetch_testnet_sequence, fresh_signer,
+    fund_via_friendbot, sign_testnet_envelope, submit_testnet_signed_xdr, transfer_host_function,
 };
 use ed25519_dalek::SigningKey;
 use rand_core::{OsRng, RngCore};
@@ -180,24 +180,6 @@ const VALID_UNTIL_HORIZON_LEDGERS: u32 = 900;
 /// Generates a fresh UUID-v4 request-id string for forensic correlation.
 fn rid() -> String {
     Uuid::new_v4().to_string()
-}
-
-/// Generates a fresh ed25519 keypair. Returns `(g_strkey, software_signer)`.
-fn fresh_signer() -> (String, Box<dyn Signer + Send + Sync>) {
-    let signing_key = SigningKey::from_bytes(&{
-        let mut bytes = [0u8; 32];
-        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
-        bytes
-    });
-    let verifying_key = signing_key.verifying_key();
-    let g_strkey = format!(
-        "{}",
-        stellar_strkey::ed25519::PublicKey(verifying_key.to_bytes())
-    );
-    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(signing_key.to_bytes());
-    let signer: Box<dyn Signer + Send + Sync> =
-        Box::new(SoftwareSigningKey::new_from_zeroizing(seed));
-    (g_strkey, signer)
 }
 
 /// Generates a fresh deployer keypair wrapped in `DeployerKeypair::SecretEnv`.
@@ -722,6 +704,7 @@ async fn policy_observability_full_flow_testnet_acceptance() {
         )
         .await
         .expect("CallContract rule install (threshold(1) + spending-limit) must succeed");
+    assert_change_is_address_v2(&operator_signer_box, &smart_account_strkey).await;
     let rule_id = install_out.rule_id;
     assert!(
         rule_id != 0,

@@ -106,8 +106,9 @@ impl fmt::Display for AuthDigest {
 /// # Arguments
 ///
 /// - `signature_payload`: The raw signing payload produced by the Soroban host.
-///   32 bytes; the hash bytes of `HashIdPreimageSorobanAuthorization` as
-///   computed by `Env::crypto().sha256()` in the guest environment.
+///   32 bytes; the SHA-256 of the entry's `HashIdPreimage` XDR. The wallet
+///   signs `HashIdPreimageSorobanAuthorizationWithAddress`, which binds the
+///   smart account.
 /// - `context_rule_ids_xdr`: The XDR serialisation of
 ///   `AuthPayload::context_rule_ids` (a Soroban `Vec<u32>`).  MUST be the
 ///   exact bytes produced by `Vec<u32>::to_xdr(env)` in the Soroban guest

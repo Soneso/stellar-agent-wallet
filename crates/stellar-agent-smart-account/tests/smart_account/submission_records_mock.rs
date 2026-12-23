@@ -1209,16 +1209,13 @@ async fn confirmed_multicall_submits_the_router_exec_under_wallet_authorization(
 
     let subtree = exec_subtree(&invoke);
     assert_eq!(subtree.len(), 2, "one sub-invocation per inner call");
-    let wallet_entries: Vec<&SorobanAuthorizationEntry> = auth
-        .iter()
-        .filter(|entry| {
-            matches!(&entry.credentials, SorobanCredentials::Address(credentials)
-                if credentials.address == wallet)
-        })
-        .collect();
-    let [entry] = wallet_entries.as_slice() else {
-        panic!("the wallet authorizes the bundle with one entry: {auth:?}")
-    };
+    // The signatures bind the wallet as the authorizing account.
+    let entry = stellar_agent_test_support::signed_auth::verified_smart_account_entry(
+        sent,
+        &wallet,
+        PASSPHRASE,
+        &[fixture.signer.inner.key_bytes()],
+    );
     assert_eq!(
         entry.root_invocation.function,
         SorobanAuthorizedFunction::ContractFn(invoke.clone()),

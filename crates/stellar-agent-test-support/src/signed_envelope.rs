@@ -39,11 +39,12 @@ use sha2::{Digest, Sha256};
 use stellar_xdr::{
     AccountEntry, AccountEntryExt, AccountId, Asset, ClaimClaimableBalanceOp, ClaimableBalanceId,
     DecoratedSignature, FeeBumpTransaction, FeeBumpTransactionEnvelope, FeeBumpTransactionExt,
-    FeeBumpTransactionInnerTx, Hash, LedgerEntryData, LedgerKey, LedgerKeyAccount, Limits, Memo,
-    MuxedAccount, Operation, OperationBody, PaymentOp, Preconditions, PublicKey, SequenceNumber,
-    Signature, SignatureHint, Signer as XdrSigner, SignerKey, String32, Thresholds, Transaction,
-    TransactionEnvelope, TransactionExt, TransactionSignaturePayload,
-    TransactionSignaturePayloadTaggedTransaction, TransactionV1Envelope, Uint256, WriteXdr,
+    FeeBumpTransactionInnerTx, Hash, InvokeHostFunctionOp, LedgerEntryData, LedgerKey,
+    LedgerKeyAccount, Limits, Memo, MuxedAccount, Operation, OperationBody, PaymentOp,
+    Preconditions, PublicKey, SequenceNumber, Signature, SignatureHint, Signer as XdrSigner,
+    SignerKey, String32, Thresholds, Transaction, TransactionEnvelope, TransactionExt,
+    TransactionSignaturePayload, TransactionSignaturePayloadTaggedTransaction,
+    TransactionV1Envelope, Uint256, WriteXdr,
 };
 
 /// The canonical Stellar testnet passphrase.
@@ -332,6 +333,7 @@ pub struct SignedTestEnvelopeBuilder {
     muxed_source_id: Option<u64>,
     muxed_destination_id: Option<u64>,
     claim_balance_id: Option<[u8; 32]>,
+    invocation: Option<InvokeHostFunctionOp>,
     fee_bump_source: Option<[u8; 32]>,
     inner_signatures: Option<Vec<SignatureSpec>>,
     outer_signatures: Vec<SignatureSpec>,
@@ -358,6 +360,7 @@ impl SignedTestEnvelopeBuilder {
             muxed_source_id: None,
             muxed_destination_id: None,
             claim_balance_id: None,
+            invocation: None,
             fee_bump_source: None,
             inner_signatures: None,
             outer_signatures: Vec::new(),
@@ -432,6 +435,14 @@ impl SignedTestEnvelopeBuilder {
     #[must_use]
     pub fn claim_claimable_balance(mut self, balance_id: [u8; 32]) -> Self {
         self.claim_balance_id = Some(balance_id);
+        self
+    }
+
+    /// Replaces the payment with `invocation`, whose authorization entries the
+    /// envelope carries unchanged.
+    #[must_use]
+    pub fn invoke_host_function(mut self, invocation: InvokeHostFunctionOp) -> Self {
+        self.invocation = Some(invocation);
         self
     }
 
@@ -555,11 +566,14 @@ impl SignedTestEnvelopeBuilder {
         let source_key = public_key_for_seed(self.source_seed);
         let source_strkey = account_id_for_seed(self.source_seed);
 
-        let body = match self.claim_balance_id {
-            Some(balance_id) => OperationBody::ClaimClaimableBalance(ClaimClaimableBalanceOp {
-                balance_id: ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash(balance_id)),
-            }),
-            None => OperationBody::Payment(PaymentOp {
+        let body = match (self.invocation, self.claim_balance_id) {
+            (Some(invocation), _) => OperationBody::InvokeHostFunction(invocation),
+            (None, Some(balance_id)) => {
+                OperationBody::ClaimClaimableBalance(ClaimClaimableBalanceOp {
+                    balance_id: ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash(balance_id)),
+                })
+            }
+            (None, None) => OperationBody::Payment(PaymentOp {
                 destination: match self.muxed_destination_id {
                     Some(id) => MuxedAccount::MuxedEd25519(stellar_xdr::MuxedAccountMed25519 {
                         id,

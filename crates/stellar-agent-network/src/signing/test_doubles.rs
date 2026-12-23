@@ -4,8 +4,8 @@
 //! `public_key` call counts because a software key derives it from its seed,
 //! and every `sign_*` call counts as a signing.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use stellar_agent_core::error::WalletError;
@@ -32,8 +32,9 @@ pub(crate) fn refused_preconditions(
         .collect()
 }
 
-/// Wraps a software key and counts each call of each [`Signer`] method.
-/// Clones share their key and counters.
+/// Wraps a software key, counts each call of each [`Signer`] method and keeps
+/// the last transaction hash it was asked to sign.
+/// Clones share their key, counters and hash.
 #[derive(Clone)]
 pub struct CountingSigner {
     key: Arc<SoftwareSigningKey>,
@@ -47,6 +48,7 @@ pub struct CountingSigner {
     advance_before_signing: bool,
     public_keys: Arc<AtomicUsize>,
     signs: Arc<AtomicUsize>,
+    last_tx_hash: Arc<Mutex<Option<[u8; 32]>>>,
 }
 
 impl CountingSigner {
@@ -66,6 +68,7 @@ impl CountingSigner {
             advance_before_signing: false,
             public_keys: Arc::new(AtomicUsize::new(0)),
             signs: Arc::new(AtomicUsize::new(0)),
+            last_tx_hash: Arc::default(),
         }
     }
 
@@ -127,6 +130,15 @@ impl CountingSigner {
         self.signs.load(Ordering::SeqCst)
     }
 
+    /// Takes the last payload of [`Signer::sign_tx_payload`], whose bytes are
+    /// the transaction hash. `None` means no such call since the last take.
+    pub fn take_last_tx_hash(&self) -> Option<[u8; 32]> {
+        self.last_tx_hash
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
     /// Every key access together.
     pub fn key_accesses(&self) -> usize {
         self.public_key_calls() + self.sign_calls()
@@ -160,6 +172,10 @@ impl Signer for CountingSigner {
     async fn sign_tx_payload(&self, payload: &TxSigningPayload) -> Result<[u8; 64], WalletError> {
         #[cfg(any(test, feature = "test-hooks"))]
         self.advance_clock(true);
+        *self
+            .last_tx_hash
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(*payload.as_bytes());
         self.finish(self.key.sign_tx_payload(payload).await)
     }
 
@@ -197,5 +213,29 @@ impl Signer for CountingSigner {
     async fn public_key(&self) -> Result<stellar_strkey::ed25519::PublicKey, WalletError> {
         self.public_keys.fetch_add(1, Ordering::SeqCst);
         self.key.public_key().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "test assertions")]
+
+    use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
+    use stellar_xdr::{TransactionEnvelope, TransactionV1Envelope};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_transaction_hash_is_taken_once() {
+        let signer = CountingSigner::new([5; 32]);
+        let payload = TxSigningPayload::for_envelope(
+            &TransactionEnvelope::Tx(TransactionV1Envelope::default()),
+            TESTNET_PASSPHRASE,
+        )
+        .unwrap();
+        signer.sign_tx_payload(&payload).await.unwrap();
+
+        assert_eq!(signer.take_last_tx_hash(), Some(*payload.as_bytes()));
+        assert_eq!(signer.take_last_tx_hash(), None);
     }
 }

@@ -5682,6 +5682,7 @@ mod tests {
         use stellar_agent_core::policy::v1::{CheckedSizing, SizingBasis};
         use stellar_xdr::*;
         let cases = [
+            "address_form",
             "credential",
             "nonce",
             "expiration",
@@ -5824,7 +5825,7 @@ mod tests {
             }
             if case == "added" {
                 let mut added = auth[0].clone();
-                if let SorobanCredentials::Address(credentials) = &mut added.credentials {
+                if let SorobanCredentials::AddressV2(credentials) = &mut added.credentials {
                     credentials.nonce += 1;
                 }
                 auth.push(added);
@@ -5837,7 +5838,7 @@ mod tests {
                     entry.root_invocation.sub_invocations =
                         vec![entry.root_invocation.clone()].try_into().unwrap();
                 }
-                let SorobanCredentials::Address(credentials) = &mut entry.credentials else {
+                let SorobanCredentials::AddressV2(credentials) = &mut entry.credentials else {
                     unreachable!()
                 };
                 match case {
@@ -5892,6 +5893,9 @@ mod tests {
                 }
             }
             op.auth = auth.try_into().unwrap();
+            if case == "address_form" {
+                *op = crate::signed_intent::test_helpers::address_form_invocation();
+            }
             tx.tx.operations = operations.try_into().unwrap();
             if case == "legs" {
                 let entry = &recorder.window_entries[0];
@@ -5930,7 +5934,9 @@ mod tests {
                 .pre_send_bound(&intent, &crate::IntentBinding::new(&exposure, &envelope))
                 .await;
             let expected = match case {
-                "credential" | "duplicate" | "added" | "removed" => "auth_subjects",
+                "address_form" | "credential" | "duplicate" | "added" | "removed" => {
+                    "auth_subjects"
+                }
                 "external_verifier" | "external_key" | "delegated" => "signers",
                 "operation_source" => "envelope_source",
                 "envelope_bound_missing"

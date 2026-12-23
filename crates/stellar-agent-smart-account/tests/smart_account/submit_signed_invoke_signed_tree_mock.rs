@@ -33,6 +33,7 @@ use stellar_agent_smart_account::{
     },
 };
 use stellar_agent_test_support::second_loopback_host;
+use stellar_agent_test_support::signed_auth::verified_smart_account_entry;
 use stellar_agent_test_support::signed_envelope::{
     account_id_for_seed, get_network_result, public_key_for_seed, send_transaction_hash_hex,
 };
@@ -234,26 +235,20 @@ struct Outcome {
 }
 
 impl Outcome {
-    /// The root invocation of the wallet's entry in the one sent envelope.
-    fn signed_root(&self) -> SorobanAuthorizedInvocation {
+    /// The root invocation of the wallet's entry in the one sent envelope,
+    /// which the key of `signer_seed` signs with the wallet as the authorizing
+    /// account.
+    fn signed_root(&self, signer_seed: [u8; 32]) -> SorobanAuthorizedInvocation {
         assert_eq!(self.sent.len(), 1, "one envelope is sent");
-        let TransactionEnvelope::Tx(tx) =
-            TransactionEnvelope::from_xdr_base64(&self.sent[0], Limits::none()).unwrap()
-        else {
-            panic!("v1 envelope")
-        };
-        let OperationBody::InvokeHostFunction(op) = &tx.tx.operations[0].body else {
-            panic!("invoke operation")
-        };
-        op.auth
-            .iter()
-            .find(|entry| {
-                matches!(&entry.credentials,
-                    SorobanCredentials::Address(creds) if creds.address == wallet())
-            })
-            .expect("the wallet's entry is in the envelope")
-            .root_invocation
-            .clone()
+        let envelope = TransactionEnvelope::from_xdr_base64(&self.sent[0], Limits::none()).unwrap();
+        verified_smart_account_entry(
+            &envelope,
+            &wallet(),
+            PASSPHRASE,
+            &[public_key_for_seed(signer_seed)],
+        )
+        .root_invocation
+        .clone()
     }
 
     /// Asserts the submission was refused with the signed-tree divergence
@@ -440,7 +435,7 @@ async fn an_honest_entrypoint_root_signs() {
     )
     .await;
     outcome.signed_and_sent();
-    assert_eq!(outcome.signed_root(), leaf(entrypoint()));
+    assert_eq!(outcome.signed_root(SEED), leaf(entrypoint()));
 }
 
 // ── Declared sub-invocations: none ───────────────────────────────────────────
@@ -484,7 +479,7 @@ async fn a_declared_transfer_within_its_bound_signs() {
     )
     .await;
     outcome.signed_and_sent();
-    assert_eq!(outcome.signed_root(), node(swap(), vec![drawn]));
+    assert_eq!(outcome.signed_root(SEED), node(swap(), vec![drawn]));
 }
 
 #[tokio::test]
@@ -620,7 +615,7 @@ async fn declared_calls_in_order_sign() {
     )
     .await;
     outcome.signed_and_sent();
-    assert_eq!(outcome.signed_root(), node(entrypoint(), subs));
+    assert_eq!(outcome.signed_root(SEED), node(entrypoint(), subs));
 }
 
 #[tokio::test]
@@ -800,7 +795,7 @@ async fn the_quorum_path_signs_an_entrypoint_with_an_empty_subtree() {
     )
     .await;
     outcome.signed_and_sent();
-    assert_eq!(outcome.signed_root(), leaf(entrypoint()));
+    assert_eq!(outcome.signed_root(QUORUM_SEED), leaf(entrypoint()));
 }
 
 /// A submission that declares nothing accepts no sub-invocations.

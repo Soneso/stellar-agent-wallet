@@ -1580,6 +1580,14 @@ mod tests {
         let entries = sign_quorum_plan(&plan, &signers, &gate).await.unwrap();
         assert_eq!(entries.len(), 4);
         assert_eq!((a.sign_calls(), b.sign_calls()), (2, 2));
+        // Each group's entry precedes the delegated entry of its one signer.
+        for (entry, key) in entries.iter().zip([keys[0], keys[0], keys[1], keys[1]]) {
+            stellar_agent_test_support::signed_auth::verified_address_v2(
+                entry,
+                TESTNET_PASSPHRASE,
+                &[key],
+            );
+        }
 
         let actual: Vec<_> = entries
             .iter()

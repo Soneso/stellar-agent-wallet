@@ -46,6 +46,9 @@
     reason = "test-only; panics and diagnostic output are acceptable in testnet acceptance tests"
 )]
 
+mod common;
+use common::{assert_change_is_address_v2, fresh_signer};
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -104,23 +107,6 @@ const TIMEOUT_SECS: u64 = 120;
 
 fn rid() -> String {
     Uuid::new_v4().to_string()
-}
-
-fn fresh_signer() -> (String, Box<dyn Signer + Send + Sync>) {
-    let signing_key = SigningKey::from_bytes(&{
-        let mut bytes = [0u8; 32];
-        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
-        bytes
-    });
-    let verifying_key = signing_key.verifying_key();
-    let g_strkey = format!(
-        "{}",
-        stellar_strkey::ed25519::PublicKey(verifying_key.to_bytes())
-    );
-    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(signing_key.to_bytes());
-    let signer: Box<dyn Signer + Send + Sync> =
-        Box::new(SoftwareSigningKey::new_from_zeroizing(seed));
-    (g_strkey, signer)
 }
 
 fn fresh_deployer() -> (String, DeployerKeypair) {
@@ -549,6 +535,7 @@ async fn h3_add_policy_increments_count_and_emits_audit_row() {
         )
         .await
         .expect("[h3] install_rule must succeed on testnet");
+    assert_change_is_address_v2(&signer_box, &sa_strkey).await;
 
     let rule_id = install_output.rule_id;
     eprintln!("[h3] installed policyless rule: rule_id = {rule_id}");
@@ -588,6 +575,7 @@ async fn h3_add_policy_increments_count_and_emits_audit_row() {
         .await;
 
     let policy_id = add_policy_result.expect("[h3] add_policy must succeed on testnet");
+    assert_change_is_address_v2(&signer_box, &sa_strkey).await;
     eprintln!("[h3] add_policy succeeded: policy_id = {policy_id}");
 
     // ── Step 7: Fetch the rule and assert policy_count == 1 ──────────────────
@@ -835,6 +823,7 @@ async fn h4_remove_policy_decrements_count_and_emits_audit_row() {
         )
         .await
         .expect("[h4] install_rule must succeed on testnet");
+    assert_change_is_address_v2(&signer_box, &sa_strkey).await;
 
     let rule_id = install_output.rule_id;
     eprintln!("[h4] installed policyless rule: rule_id = {rule_id}");
@@ -858,6 +847,7 @@ async fn h4_remove_policy_decrements_count_and_emits_audit_row() {
         )
         .await
         .expect("[h4] add_policy(policy_addr_a) must succeed (establishing policy_count=1)");
+    assert_change_is_address_v2(&signer_box, &sa_strkey).await;
 
     eprintln!("[h4] add_policy succeeded: policy_id_to_remove = {policy_id_to_remove}");
 
@@ -895,6 +885,7 @@ async fn h4_remove_policy_decrements_count_and_emits_audit_row() {
         .await;
 
     remove_result.expect("[h4] remove_policy must succeed on testnet");
+    assert_change_is_address_v2(&signer_box, &sa_strkey).await;
     eprintln!("[h4] remove_policy succeeded");
 
     // ── Step 7: Fetch the rule and assert policy_count == 0 ──────────────────
@@ -1136,6 +1127,7 @@ async fn h5_add_policy_type_mismatched_install_param_no_success_audit() {
         )
         .await
         .expect("[h5] install_rule must succeed on testnet");
+    assert_change_is_address_v2(&signer_box, &sa_strkey).await;
 
     let rule_id = install_output.rule_id;
     eprintln!("[h5] installed 1-policy rule (policy_addr_a): rule_id = {rule_id}");

@@ -6,11 +6,11 @@
 //! where the address is a G-key (`ScAddress::Account`) passed as a function
 //! argument.
 //!
-//! This means the Soroban host expects a `SorobanAuthorizationEntry` with:
-//! - `credentials: SorobanCredentials::Address { address: G_KEY, … }`
+//! This module therefore signs a `SorobanAuthorizationEntry` with:
+//! - `credentials: SorobanCredentials::AddressV2 { address: G_KEY, … }`
 //! - `root_invocation.function: ContractFn(timelock, "schedule"|"cancel"|"execute", args)`
-//! - Signature over `sha256(HashIdPreimageSorobanAuthorization { network_id, nonce,
-//!   signature_expiration_ledger, invocation })`.
+//! - Signature over `sha256(HashIdPreimageSorobanAuthorizationWithAddress {
+//!   network_id, nonce, signature_expiration_ledger, address, invocation })`.
 //!
 //! The submit flow used by [`crate::submit::submit_signed_invoke`] builds
 //! SMART-ACCOUNT auth entries (going through `build_authorization_entry` which
@@ -41,22 +41,23 @@
 //!
 //! # Auth preimage shape
 //!
-//! `HashIdPreimageSorobanAuthorization {`
+//! `HashIdPreimageSorobanAuthorizationWithAddress {`
 //! `  network_id: Hash(sha256(network_passphrase)),`
 //! `  nonce: <from simulate SorobanCredentials>,`
 //! `  signature_expiration_ledger: lower witnessed ledger + 100,`
+//! `  address: <the signer's G-key>,`
 //! `  invocation: <the wallet's own timelock call, no sub-invocations>,`
 //! `}`
 //!
 //! Every timelock authorization entry is validated before any signature.
-//! SourceAccount and signer Address credentials must name the wallet's exact
-//! invocation with no sub-invocations. Other credential variants are refused.
-//! The G-key signature is a classic-account Address authorization: no context
+//! Recorded SourceAccount and signer Address credentials must name the wallet's
+//! exact invocation with no sub-invocations. Other credential variants are refused.
+//! The wallet signs the signer's entry as AddressV2.
+//! The G-key signature is a classic-account address authorization: no context
 //! rule narrows it, and it is not bound to a transaction, so the wallet signs
 //! only the invocation it built.
-//! Canonical source: `stellar_xdr::HashIdPreimageSorobanAuthorization`
-//! (mirroring the preimage used in `managers/auth_entry.rs::compute_signature_payload`
-//! and `managers/auth_entry.rs::build_and_sign_delegated_g_key_entry`).
+//! Builder: `managers/auth_entry.rs::soroban_authorization_preimage`, which the
+//! smart-account and delegated G-key entries use as well.
 //!
 //! # Signature ScVal shape
 //!
@@ -77,15 +78,16 @@ use stellar_baselib::transaction::TransactionBehavior;
 use stellar_baselib::transaction_builder::{TransactionBuilder, TransactionBuilderBehavior};
 use stellar_rpc_client::Client;
 use stellar_xdr::{
-    AccountId, Hash, HashIdPreimage, HashIdPreimageSorobanAuthorization, HostFunction,
-    InvokeContractArgs, InvokeHostFunctionOp, LedgerBounds, Limits, Operation, OperationBody,
-    Preconditions, PreconditionsV2, PublicKey as XdrPublicKey, ScAddress, ScVal,
-    SorobanAddressCredentials, SorobanAuthorizationEntry, SorobanAuthorizedFunction,
+    AccountId, HostFunction, InvokeContractArgs, InvokeHostFunctionOp, LedgerBounds, Limits,
+    Operation, OperationBody, Preconditions, PreconditionsV2, PublicKey as XdrPublicKey, ScAddress,
+    ScVal, SorobanAddressCredentials, SorobanAuthorizationEntry, SorobanAuthorizedFunction,
     SorobanAuthorizedInvocation, SorobanCredentials, TransactionEnvelope, Uint256, VecM, WriteXdr,
 };
 
 use crate::SaError;
-use crate::managers::auth_entry::{PreSubmitBudget, bound_pre_submit_stage};
+use crate::managers::auth_entry::{
+    PreSubmitBudget, bound_pre_submit_stage, soroban_authorization_preimage,
+};
 use crate::managers::rules::{
     BASE_FEE_STROOPS, SimulationFailure, fingerprint_invocation, parse_min_resource_fee,
     simulation_refusal, validate_latest_ledger,
@@ -451,10 +453,8 @@ pub(crate) async fn submit_timelock_invoke_described(
     // (`validate_timelock_auth_entries` refuses any other address and any other
     // credential variant), and each one is signed.
     //
-    // Auth preimage: `HashIdPreimageSorobanAuthorization { network_id, nonce,
-    // signature_expiration_ledger, invocation }` (same shape as
-    // `auth_entry.rs::compute_signature_payload`, which is canonical for all
-    // Soroban address-credential auth across the Stellar SDK ecosystem).
+    // The signed entry carries `AddressV2` credentials over the preimage of
+    // `auth_entry.rs::soroban_authorization_preimage`, which binds the G-key.
     //
     // Signature shape: `ScVal::Vec([ScVal::Map([{public_key, signature}])])`
     // (same encoding as `auth_entry.rs::build_and_sign_delegated_g_key_entry`;
@@ -564,13 +564,13 @@ pub(crate) async fn submit_timelock_invoke_described(
                     // Compute the auth preimage over the wallet's own invocation.
                     // `signature_expiration_ledger` is the witnessed bound
                     // (overrides the `0` placeholder the RPC returns).
-                    let preimage =
-                        HashIdPreimage::SorobanAuthorization(HashIdPreimageSorobanAuthorization {
-                            network_id: Hash(network_id),
-                            nonce: creds.nonce,
-                            signature_expiration_ledger,
-                            invocation: wallet_root.clone(),
-                        });
+                    let preimage = soroban_authorization_preimage(
+                        &creds.address,
+                        network_id,
+                        creds.nonce,
+                        signature_expiration_ledger,
+                        wallet_root.clone(),
+                    );
                     let signature_payload =
                         SorobanAuthPayload::from_preimage(&preimage).map_err(|e| {
                             auth_err(
@@ -616,7 +616,7 @@ pub(crate) async fn submit_timelock_invoke_described(
                         .map_err(|e| auth_err("auth_payload", format!("{}: {e}", args.op_label)))?;
 
                     signed_entries.push(SorobanAuthorizationEntry {
-                        credentials: SorobanCredentials::Address(SorobanAddressCredentials {
+                        credentials: SorobanCredentials::AddressV2(SorobanAddressCredentials {
                             address: creds.address,
                             nonce: creds.nonce,
                             signature_expiration_ledger,
@@ -1216,22 +1216,22 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         use serde_json::{Value, json};
-        use sha2::{Digest, Sha256};
         use stellar_agent_core::error::WalletError;
+        use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
         use stellar_agent_network::signing::test_doubles::CountingSigner;
         use stellar_agent_network::signing::{
             MessagePayload, Signer, SmartAccountAuthDigest, SorobanAuthPayload, TxSigningPayload,
             WebAuthnAssertion,
         };
         use stellar_agent_test_support::second_loopback_host;
+        use stellar_agent_test_support::signed_auth::verified_address_v2;
         use stellar_agent_test_support::signed_envelope::{
             account_id_for_seed, get_network_result, ledger_entries_result_for,
             public_key_for_seed, send_transaction_hash_hex,
         };
         use stellar_xdr::{
-            AccountId, ContractId, Hash, HashIdPreimage, HashIdPreimageSorobanAuthorization,
-            HostFunction, Int128Parts, InvokeContractArgs, Limits, OperationBody,
-            PublicKey as XdrPublicKey, ReadXdr, ScAddress, ScSymbol, ScVal,
+            AccountId, ContractId, Hash, HostFunction, Int128Parts, InvokeContractArgs, Limits,
+            OperationBody, PublicKey as XdrPublicKey, ReadXdr, ScAddress, ScSymbol, ScVal,
             SorobanAddressCredentials, SorobanAddressCredentialsWithDelegates,
             SorobanAuthorizationEntry, SorobanAuthorizedFunction, SorobanAuthorizedInvocation,
             SorobanCredentials, SorobanTransactionData, TransactionEnvelope, Uint256, VecM,
@@ -1897,12 +1897,6 @@ mod tests {
             let [signed] = outcome.resimulated.as_slice() else {
                 panic!("one signed entry: {:?}", outcome.resimulated)
             };
-            assert_eq!(signed.root_invocation, leaf(schedule()));
-            let SorobanCredentials::Address(creds) = &signed.credentials else {
-                panic!("address credentials")
-            };
-            assert_eq!(creds.address, operator());
-            assert_eq!(creds.nonce, NONCE);
             assert_signed_at(
                 signed,
                 schedule(),
@@ -2150,7 +2144,6 @@ mod tests {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _storage_home =
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-            use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
             use stellar_xdr::{LedgerBounds, Preconditions};
 
             let source = SorobanAuthorizationEntry {
@@ -2295,55 +2288,20 @@ mod tests {
             }
         }
 
-        /// Asserts that `signed` expires at `expiration` and that its signature
-        /// verifies under the operator's key over the preimage of `call`, the
-        /// simulated nonce and `expiration`, built here from those values
-        /// alone.
+        /// Asserts that `signed` authorizes `call` for the operator under the
+        /// simulated nonce and `expiration`, and that the operator's key alone
+        /// signs it, once, over the type 10 payload of those values.
         fn assert_signed_at(
             signed: &SorobanAuthorizationEntry,
             call: InvokeContractArgs,
             expiration: u32,
         ) {
-            let SorobanCredentials::Address(creds) = &signed.credentials else {
-                panic!("address credentials")
-            };
+            assert_eq!(signed.root_invocation, leaf(call));
+            let creds =
+                verified_address_v2(signed, TESTNET_PASSPHRASE, &[public_key_for_seed(SEED)]);
+            assert_eq!(creds.address, operator());
+            assert_eq!(creds.nonce, NONCE);
             assert_eq!(creds.signature_expiration_ledger, expiration);
-            let preimage =
-                HashIdPreimage::SorobanAuthorization(HashIdPreimageSorobanAuthorization {
-                    network_id: Hash(
-                        Sha256::digest(
-                            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE.as_bytes(),
-                        )
-                        .into(),
-                    ),
-                    nonce: NONCE,
-                    signature_expiration_ledger: expiration,
-                    invocation: leaf(call),
-                });
-            let payload: [u8; 32] = Sha256::digest(preimage.to_xdr(Limits::none()).unwrap()).into();
-            let ScVal::Vec(Some(signatures)) = &creds.signature else {
-                panic!("a signature vector: {:?}", creds.signature)
-            };
-            let [ScVal::Map(Some(fields))] = signatures.as_slice() else {
-                panic!("one signature map: {signatures:?}")
-            };
-            let field = |name: &str| -> Vec<u8> {
-                let entry = fields
-                    .iter()
-                    .find(|entry| entry.key == ScVal::Symbol(ScSymbol::try_from(name).unwrap()))
-                    .unwrap_or_else(|| panic!("the {name} field"));
-                let ScVal::Bytes(bytes) = &entry.val else {
-                    panic!("{name} is bytes")
-                };
-                bytes.to_vec()
-            };
-            assert_eq!(field("public_key"), public_key_for_seed(SEED).to_vec());
-            let signature = ed25519_dalek::Signature::from_slice(&field("signature"))
-                .unwrap_or_else(|err| panic!("a 64-byte signature: {err}"));
-            ed25519_dalek::VerifyingKey::from_bytes(&public_key_for_seed(SEED))
-                .unwrap()
-                .verify_strict(&payload, &signature)
-                .unwrap_or_else(|err| panic!("the signature covers the expected preimage: {err}"));
         }
 
         // ── The ledger witness ──────────────────────────────────────────────
@@ -2371,7 +2329,10 @@ mod tests {
             use super::super::super::{
                 SubmitInvokeResult, TimelockSubmitArgs, submit_timelock_invoke_with_g_key_auth,
             };
-            use super::{Chain, Rpc, SEED, assert_signed_at, leaf, schedule};
+            use super::{
+                Chain, Rpc, SEED, assert_signed_at, leaf, public_key_for_seed, schedule,
+                verified_address_v2,
+            };
             use crate::SaError;
             use crate::signing::recovery_test_fixtures::{REPLACEMENT_VALUE, RecoveryCase};
             use crate::timelock::{
@@ -3754,11 +3715,11 @@ mod tests {
                             outcome.result.as_ref().unwrap().return_val,
                             ScVal::U32(REPLACEMENT_VALUE)
                         );
-                        let stellar_xdr::SorobanCredentials::Address(creds) =
-                            &outcome.resimulated[0].credentials
-                        else {
-                            panic!("address")
-                        };
+                        let creds = verified_address_v2(
+                            &outcome.resimulated[0],
+                            TESTNET_PASSPHRASE,
+                            &[public_key_for_seed(SEED)],
+                        );
                         assert_eq!(
                             creds.nonce,
                             i64::from(REPLACEMENT_VALUE),

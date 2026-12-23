@@ -117,6 +117,95 @@ fn plan(
     .unwrap()
 }
 
+/// A smart-account signer and an account key sign the type 10 payload of
+/// their subject's facts, and the source signs the envelope. The plan permits
+/// nothing else, so no signer may produce the type 9 payload.
+#[test]
+fn the_plan_permits_the_type_10_payload_only() {
+    use stellar_agent_soroban_auth::{
+        AuthCredentialsVersion, auth_signature_payload, build_auth_preimage,
+    };
+    use stellar_agent_test_support::signed_auth::{address_v2_payload, rule_bound_digest};
+    let host = HostFunction::InvokeContract(call("transfer", false, false));
+    let root = tree(call("transfer", false, false), vec![]);
+    let plan = SignedIntentPlan::new(
+        TESTNET_PASSPHRASE,
+        SOURCE,
+        SOURCE,
+        1,
+        intent_xdr_hash(&host).unwrap(),
+        vec![
+            IntentSubject::smart_account(
+                &contract(1),
+                7,
+                100,
+                &root,
+                vec![3],
+                vec![SignerDescriptor::Delegated { account: [2; 32] }],
+            )
+            .unwrap(),
+            IntentSubject::account_key(&account(2), 7, 100, &root).unwrap(),
+        ],
+        Some(100),
+    )
+    .unwrap();
+
+    let type_10 = |address| {
+        address_v2_payload(
+            TESTNET_PASSPHRASE,
+            &stellar_xdr::SorobanAddressCredentials {
+                address,
+                nonce: 7,
+                signature_expiration_ledger: 100,
+                signature: ScVal::Void,
+            },
+            &root,
+        )
+    };
+    let type_9 = auth_signature_payload(&build_auth_preimage(
+        AuthCredentialsVersion::V1,
+        Sha256::digest(TESTNET_PASSPHRASE).into(),
+        7,
+        100,
+        &contract(1),
+        root.clone(),
+    ))
+    .unwrap();
+    let rule_ids = ScVal::Vec(Some(vec![ScVal::U32(3)].try_into().unwrap()));
+    // The signings of the two subjects, given the payload each one covers.
+    let signings = |smart_account_payload, account_payload| {
+        [
+            PermittedSigning {
+                subject: AuthSubject::smart_account(&contract(1)).unwrap(),
+                signer: SignerDescriptor::Delegated { account: [2; 32] },
+                payload: PlannedPayload::AuthDigest(rule_bound_digest(
+                    smart_account_payload,
+                    &rule_ids,
+                )),
+            },
+            PermittedSigning {
+                subject: AuthSubject::account_key(&account(2)).unwrap(),
+                signer: SignerDescriptor::AccountKey {
+                    public_key: [2; 32],
+                },
+                payload: PlannedPayload::AddressPayload(account_payload),
+            },
+        ]
+    };
+    let mut permitted = signings(type_10(contract(1)), type_10(account(2))).to_vec();
+    permitted.push(PermittedSigning {
+        subject: AuthSubject::source(SOURCE).unwrap(),
+        signer: SignerDescriptor::AccountKey {
+            public_key: [0; 32],
+        },
+        payload: PlannedPayload::Envelope,
+    });
+    assert_eq!(plan.permitted_signings(), permitted);
+    for unbound in signings(type_9, type_9) {
+        assert!(!plan.permitted_signings().contains(&unbound), "{unbound:?}");
+    }
+}
+
 #[test]
 fn purpose_veto_visits_every_validated_function() {
     let normal = call("transfer", false, false);

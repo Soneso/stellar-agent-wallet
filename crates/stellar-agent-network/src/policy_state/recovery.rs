@@ -4035,6 +4035,47 @@ mod tests {
         }
     }
 
+    /// A pending submission whose envelope carries an `Address` entry, the form
+    /// a new plan refuses, settles from matching endpoint evidence.
+    #[test]
+    fn recovery_settles_a_pending_envelope_with_an_address_entry() {
+        use stellar_agent_test_support::signed_envelope::SignedTestEnvelope;
+        use stellar_xdr::{Limits, ReadXdr, TransactionEnvelope};
+        let signed = SignedTestEnvelope::builder([1; 32])
+            .sequence(7)
+            .time_bounds(0, 10)
+            .invoke_host_function(crate::signed_intent::test_helpers::address_form_invocation())
+            .build();
+        let envelope =
+            TransactionEnvelope::from_xdr_base64(signed.envelope_xdr(), Limits::none()).unwrap();
+        assert_eq!(
+            crate::BindFacts::from_envelope(
+                &envelope,
+                stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE
+            )
+            .unwrap_err(),
+            "auth_subjects"
+        );
+        let envelope_sha256 = Sha256::digest(signed.envelope_xdr()).into();
+        let mut attempt = exposed(false);
+        attempt.exposure = ExposureIdentity::Classic {
+            envelope_sha256,
+            tx_hash: stellar_agent_core::hex::decode_lower_hex32(signed.tx_hash_hex()).unwrap(),
+            sequence: 7,
+            max_time: 10,
+            receipt: stellar_agent_core::hex::encode(&envelope_sha256),
+        };
+        let answer = OutcomeAnswer {
+            tx_hash: Some(signed.tx_hash_hex().to_owned()),
+            envelope_xdr: Some(signed.envelope_xdr().to_owned()),
+            ..included("SUCCESS", result_text(true, 50))
+        };
+        assert!(matches!(
+            classify_outcome(&attempt, &[answer.clone(), answer]),
+            OutcomeClass::Decided(DecidedTransition::Succeeded(_))
+        ));
+    }
+
     #[test]
     fn claimed_pair_inclusion_requires_unsigned_identity() {
         use stellar_agent_core::profile::caip2::Caip2;

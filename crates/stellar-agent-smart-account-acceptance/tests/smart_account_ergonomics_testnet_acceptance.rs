@@ -120,7 +120,10 @@ use chromiumoxide::cdp::browser_protocol::web_authn::{
     VirtualAuthenticatorOptions,
 };
 use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
-use common::{TESTNET_PASSPHRASE, TESTNET_RPC_URL, fund_via_friendbot};
+use common::{
+    TESTNET_PASSPHRASE, TESTNET_RPC_URL, assert_change_is_address_v2, fresh_signer,
+    fund_via_friendbot,
+};
 use ed25519_dalek::SigningKey;
 use futures::StreamExt as _;
 use rand_core::{OsRng, RngCore};
@@ -195,24 +198,6 @@ const TEST_RP_ID: &str = "localhost";
 
 fn rid() -> String {
     Uuid::new_v4().to_string()
-}
-
-/// Generates a fresh ed25519 keypair. Returns `(g_strkey, software_signer)`.
-fn fresh_signer() -> (String, Box<dyn Signer + Send + Sync>) {
-    let signing_key = SigningKey::from_bytes(&{
-        let mut bytes = [0u8; 32];
-        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
-        bytes
-    });
-    let verifying_key = signing_key.verifying_key();
-    let g_strkey = format!(
-        "{}",
-        stellar_strkey::ed25519::PublicKey(verifying_key.to_bytes())
-    );
-    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(signing_key.to_bytes());
-    let signer: Box<dyn Signer + Send + Sync> =
-        Box::new(SoftwareSigningKey::new_from_zeroizing(seed));
-    (g_strkey, signer)
 }
 
 /// Generates a fresh ed25519 keypair and returns `(g_strkey, raw_seed)` so the
@@ -817,6 +802,7 @@ async fn weighted_threshold_ordering_proof_testnet_acceptance() {
             "weighted-threshold rule install with a mixed Delegated+External \
              signer_weights map must succeed on-chain",
         );
+    assert_change_is_address_v2(&operator_signer_box, &smart_account_strkey).await;
     let rule_id = install_out.rule_id;
     assert!(rule_id != 0, "installed rule_id must differ from bootstrap");
 
@@ -986,6 +972,7 @@ async fn weighted_threshold_enforcement_proof_testnet_acceptance() {
         )
         .await
         .expect("two-Delegated-signer weighted-threshold rule install must succeed");
+    assert_change_is_address_v2(&bootstrap_signer, &smart_account_strkey).await;
     let rule_id = install_out.rule_id;
 
     let auth_rule_ids = vec![ContextRuleId::new(rule_id)];
@@ -1363,6 +1350,7 @@ async fn deploy_c_external_ed25519_genesis_testnet_acceptance() {
         )
         .await
         .expect("simple-threshold rule install must succeed");
+    assert_change_is_address_v2(&admin_signer, &fallback_smart_account_strkey).await;
     let rule_id = install_out.rule_id;
 
     // `add_signer` requires an established audit-log baseline
@@ -1398,6 +1386,7 @@ async fn deploy_c_external_ed25519_genesis_testnet_acceptance() {
         )
         .await
         .expect("add_signer (Delegated fallback co-signer) must succeed");
+    assert_change_is_address_v2(&admin_signer, &fallback_smart_account_strkey).await;
     assert!(new_signer_id > 0, "new signer id must be assigned");
 
     let final_signers = signers_mgr
@@ -1476,6 +1465,7 @@ async fn batch_add_delegated_signers_testnet_acceptance() {
         )
         .await
         .expect("simple-threshold rule install must succeed");
+    assert_change_is_address_v2(&admin_signer, &smart_account_strkey).await;
     let rule_id = install_out.rule_id;
 
     // `batch_add_signers` requires an established audit-log baseline, which
@@ -1523,6 +1513,7 @@ async fn batch_add_delegated_signers_testnet_acceptance() {
         )
         .await
         .expect("batch_add_signers (3 Delegated signers) must succeed in one transaction");
+    assert_change_is_address_v2(&admin_signer, &smart_account_strkey).await;
     assert_eq!(
         new_signer_ids.len(),
         3,
@@ -1705,6 +1696,7 @@ async fn weighted_threshold_negatives_testnet_acceptance() {
         )
         .await
         .expect("weighted-only rule install must succeed");
+    assert_change_is_address_v2(&bootstrap_signer, &smart_account_strkey).await;
     let weighted_only_rule_id = install_out.rule_id;
 
     // The weighted policy is not a simple-threshold policy, so the rule
@@ -2221,6 +2213,7 @@ async fn deploy_c_webauthn_genesis_and_batch_add_testnet_acceptance() {
         )
         .await
         .expect("simple-threshold rule install must succeed");
+    assert_change_is_address_v2(&admin_signer, &batch_smart_account_strkey).await;
     let rule_id = install_out.rule_id;
 
     // `batch_add_signers` requires an established audit-log baseline
@@ -2292,6 +2285,7 @@ async fn deploy_c_webauthn_genesis_and_batch_add_testnet_acceptance() {
         )
         .await
         .expect("batch_add_signers (3 signer kinds) must succeed in one transaction");
+    assert_change_is_address_v2(&admin_signer, &batch_smart_account_strkey).await;
     assert_eq!(
         new_signer_ids.len(),
         3,

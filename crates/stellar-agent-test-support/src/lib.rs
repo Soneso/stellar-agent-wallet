@@ -19,6 +19,8 @@
 //! - `second_loopback_host` names a loopback mock server under a second
 //!   host, reached through a forwarder on both loopback families, for the
 //!   secondary endpoint of a smart-account signing path.
+//! - `signed_auth` verifies the authorization entries a smart-account flow
+//!   signs against the payload of CAP-0071-02.
 //! - `signed_envelope` — envelopes whose signatures are real and whose
 //!   source accounts are answerable by a mocked `getLedgerEntries`, for tests
 //!   that exercise a submit path.
@@ -82,6 +84,8 @@ pub mod rejected_value;
 pub mod rule_install_fixture;
 pub mod sandbox;
 pub mod secret_patterns;
+#[cfg(any(feature = "test-helpers", feature = "testnet-helpers"))]
+pub mod signed_auth;
 #[cfg(feature = "test-helpers")]
 pub mod signed_envelope;
 pub mod source_order;

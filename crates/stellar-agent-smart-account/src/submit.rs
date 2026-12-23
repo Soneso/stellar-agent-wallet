@@ -1549,8 +1549,9 @@ pub async fn submit_signed_invoke(
         let subjects = quorum.intent_subjects();
         (SigningPlan::Quorum(quorum), subjects)
     } else {
-        let mut partial: PartialSorobanAuthorizationEntry =
+        let partial: PartialSorobanAuthorizationEntry =
             build_authorization_entry_with_sub_invocations(
+                auth_scaddr.clone(),
                 invoke.contract_address.clone(),
                 function_name.clone(),
                 invoke.args.to_vec(),
@@ -1560,7 +1561,6 @@ pub async fn submit_signed_invoke(
                 signed_root.sub_invocations.clone(),
             )
             .await?;
-        partial.smart_account = auth_scaddr.clone();
         let descriptor = if let Some((resolved, verifier)) = &rule_signer {
             let key = resolved
                 .public_key()
@@ -3657,28 +3657,26 @@ mod tests {
     /// The External-Ed25519 single-signer arm of `submit_signed_invoke` signs
     /// through `collect_external_ed25519_entries` with a single
     /// `ExternalEd25519` descriptor. This test runs the same composition as
-    /// the arm: it builds a partial via `build_authorization_entry` (pure
-    /// computation, no network I/O), patches `partial.smart_account` to the
-    /// wallet address (the same credential patch the arm applies for
-    /// external-contract calls), and signs via the external-Ed25519
+    /// the arm: it builds a partial for the wallet address over a call of
+    /// another contract via `build_authorization_entry_with_sub_invocations`
+    /// (pure computation, no network I/O), and signs via the external-Ed25519
     /// collector. It asserts:
     ///  - exactly one `SorobanAuthorizationEntry` is produced (no G-key
     ///    sub-entry, per the OZ `authenticate(External)` on-chain branch,
     ///    `storage.rs:341-350`, SHA `a9c4216`);
-    ///  - the entry's credential address is the patched wallet address, not
-    ///    the invocation-target contract the partial was originally built for
-    ///    (the external-contract shape, e.g. `SAC.transfer` invoked as a
-    ///    sub-invocation of an external router).
+    ///  - the entry's credential and its signature bind the wallet address,
+    ///    not the invocation-target contract (the external-contract shape,
+    ///    e.g. a router call).
     #[tokio::test]
     #[serial_test::serial(clock)]
     #[serial_test::serial]
-    async fn ed25519_rule_signer_arm_patches_credential_and_omits_g_key() {
+    async fn ed25519_rule_signer_arm_binds_the_wallet_and_omits_g_key() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
         use crate::managers::auth_entry::{
-            ExternalEd25519Signer, build_authorization_entry, collect_external_ed25519_entries,
+            ExternalEd25519Signer, collect_external_ed25519_entries,
         };
         use crate::signing::divergence::AuthContextFingerprint;
         use stellar_agent_network::SoftwareSigningKey;
@@ -3725,20 +3723,18 @@ mod tests {
         let wallet_address = ScAddress::Contract(ContractId(Hash([0x40u8; 32])));
         let verifier = ScAddress::Contract(ContractId(Hash([0x50u8; 32])));
 
-        let mut partial = build_authorization_entry(
+        let partial = build_authorization_entry_with_sub_invocations(
+            wallet_address.clone(),
             invocation_target,
             ScSymbol::try_from("transfer").unwrap(),
             vec![],
             rule_ids,
             &simulation,
             &envelope,
+            Default::default(),
         )
         .await
         .unwrap();
-
-        // The credential-address patch `submit_signed_invoke`'s single-signer
-        // branch applies before routing to either signing arm.
-        partial.smart_account = wallet_address.clone();
 
         let rule_signer_key = SoftwareSigningKey::new_from_bytes([0x60u8; 32]);
         let mixed_signers = [ExternalEd25519Signer {
@@ -3762,12 +3758,14 @@ mod tests {
             "External-Ed25519 single-signer arm must produce exactly one entry \
              (no G-key sub-entry)"
         );
-        let SorobanCredentials::Address(creds) = &entries[0].credentials else {
-            panic!("entry must carry Address credentials");
-        };
+        let creds = stellar_agent_test_support::signed_auth::verified_address_v2(
+            &entries[0],
+            "Test SDF Network ; September 2015",
+            &[stellar_agent_test_support::signed_envelope::public_key_for_seed([0x60; 32])],
+        );
         assert_eq!(
             creds.address, wallet_address,
-            "credential address must be the patched wallet address, not the \
+            "credential address must be the wallet address, not the \
              invocation-target contract"
         );
     }
@@ -4817,14 +4815,15 @@ mod tests {
                 let rule_ids_xdr = encode_context_rule_ids(rule_ids).unwrap();
                 for entry in op.auth.iter() {
                     let SorobanAuthorizationEntry {
-                        credentials: SorobanCredentials::Address(credentials),
+                        credentials: SorobanCredentials::AddressV2(credentials),
                         root_invocation,
                     } = entry
                     else {
-                        panic!("{case}: address credentials")
+                        panic!("{case}: AddressV2 credentials")
                     };
                     assert_eq!(credentials.signature_expiration_ledger, expiry, "{case}");
                     let preimage = soroban_authorization_preimage(
+                        &credentials.address,
                         network_id_of(TESTNET_PASSPHRASE),
                         credentials.nonce,
                         expiry,
@@ -5349,6 +5348,71 @@ mod tests {
             outcome.assert_refused(SKEW_CODE, "an inflated primary");
         }
 
+        /// The simulation with signed entries decides the final envelope: its
+        /// fee, resources and footprint replace those of the unsigned one.
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn the_signed_simulation_decides_the_fee_resources_and_footprint() {
+            use stellar_xdr::{
+                LedgerKey, SorobanResources, SorobanTransactionData, SorobanTransactionDataExt,
+                TransactionExt, Uint256,
+            };
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            // Simulation 1 is unsigned, simulation 2 carries the signed entries.
+            let data = |simulation: u32| SorobanTransactionData {
+                ext: SorobanTransactionDataExt::V0,
+                resources: SorobanResources {
+                    footprint: stellar_xdr::LedgerFootprint {
+                        read_only: vec![LedgerKey::Account(stellar_xdr::LedgerKeyAccount {
+                            account_id: stellar_xdr::AccountId(
+                                stellar_xdr::PublicKey::PublicKeyTypeEd25519(Uint256(
+                                    [u8::try_from(simulation).unwrap(); 32],
+                                )),
+                            ),
+                        })]
+                        .try_into()
+                        .unwrap(),
+                        read_write: Default::default(),
+                    },
+                    instructions: 1_000 * simulation,
+                    disk_read_bytes: 100 * simulation,
+                    write_bytes: 10 * simulation,
+                },
+                resource_fee: 5_000 * i64::from(simulation),
+            };
+            let primary = endpoint(LEDGER)
+                .simulation_response(move |n, response| {
+                    let data = data(u32::try_from(n).unwrap());
+                    response["minResourceFee"] = data.resource_fee.to_string().into();
+                    response["transactionData"] =
+                        data.to_xdr_base64(Limits::none()).unwrap().into();
+                })
+                .start()
+                .await;
+            let secondary = endpoint(LEDGER).start().await;
+            let outcome = submit_with(
+                SigningPath::Single,
+                &primary,
+                Some(&second_loopback_host(&secondary.uri())),
+                None,
+            )
+            .await;
+            assert!(outcome.result.is_ok(), "{:?}", outcome.result.err());
+            assert_eq!(primary.simulations(), 2);
+            assert_eq!(outcome.signed_simulations, 1);
+            let [TransactionEnvelope::Tx(sent)] = outcome.sent.as_slice() else {
+                panic!("one sent v1 envelope")
+            };
+            let TransactionExt::V1(sent_data) = &sent.tx.ext else {
+                panic!("the envelope carries transaction data")
+            };
+            assert_eq!(sent_data, &data(2));
+            assert_eq!(
+                i64::from(sent.tx.fee),
+                i64::from(crate::managers::rules::BASE_FEE_STROOPS) + data(2).resource_fee
+            );
+        }
+
         #[tokio::test]
         #[serial_test::serial]
         async fn allowed_skew_has_exact_bounded_expiry() {
@@ -5471,8 +5535,8 @@ mod tests {
                     let OperationBody::InvokeHostFunction(op) = &tx.tx.operations[0].body else {
                         panic!("invoke")
                     };
-                    let SorobanCredentials::Address(creds) = &op.auth[0].credentials else {
-                        panic!("address")
+                    let SorobanCredentials::AddressV2(creds) = &op.auth[0].credentials else {
+                        panic!("AddressV2")
                     };
                     assert_eq!(
                         creds.nonce,

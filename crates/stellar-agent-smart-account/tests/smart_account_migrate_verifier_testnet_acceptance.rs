@@ -62,6 +62,7 @@
 )]
 
 mod common;
+use common::{assert_change_is_address_v2, fresh_signer};
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -204,24 +205,6 @@ fn fresh_deployer() -> (String, DeployerKeypair) {
             signer,
         },
     )
-}
-
-/// Generates a fresh ed25519 keypair and returns `(g_strkey, boxed_signer)`.
-fn fresh_signer() -> (String, Box<dyn Signer + Send + Sync>) {
-    let signing_key = SigningKey::from_bytes(&{
-        let mut bytes = [0u8; 32];
-        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
-        bytes
-    });
-    let verifying_key = signing_key.verifying_key();
-    let g_strkey = format!(
-        "{}",
-        stellar_strkey::ed25519::PublicKey(verifying_key.to_bytes())
-    );
-    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(signing_key.to_bytes());
-    let signer: Box<dyn Signer + Send + Sync> =
-        Box::new(SoftwareSigningKey::new_from_zeroizing(seed));
-    (g_strkey, signer)
 }
 
 /// Funds a G-strkey via testnet Friendbot and waits for ledger settlement.
@@ -1223,6 +1206,7 @@ async fn d2_migrate_verifier_dry_run_identifies_one_external_signer() {
         )
         .await
         .expect("install_rule must succeed");
+    assert_change_is_address_v2(&signer_box, &smart_account_strkey).await;
     let new_rule_id = install_out.rule_id;
 
     eprintln!("External signer rule installed as rule_id={new_rule_id}");
@@ -1629,6 +1613,7 @@ async fn d3_migrate_verifier_on_chain_submit() {
         )
         .await
         .expect("install_rule must succeed on testnet");
+    assert_change_is_address_v2(&signer_box, &smart_account_strkey).await;
     let new_rule_id = install_out.rule_id;
     eprintln!("D3-RECORD install-tx {}", install_out.tx_hash);
     assert_eq!(
@@ -1799,6 +1784,16 @@ async fn d3_migrate_verifier_on_chain_submit() {
         step.add_tx_hash.chars().all(|c| c.is_ascii_hexdigit()),
         "add_tx_hash must be hex"
     );
+    for tx_hash in [&step.remove_tx_hash, &step.add_tx_hash] {
+        stellar_agent_test_support::testnet_helpers::assert_submitted_address_v2(
+            TESTNET_RPC_URL,
+            tx_hash,
+            &smart_account_strkey,
+            &[&signer_g],
+            TESTNET_PASSPHRASE,
+        )
+        .await;
+    }
 
     eprintln!(
         "submit complete — successful_steps={}, failed_step_index={:?}",

@@ -3985,6 +3985,9 @@ registered_at_unix_ms = 1700000000000
     /// reaches the ceremony and times out. Returns the result, the number of
     /// `on_url` calls (the ceremony starts exactly when it is called) and the
     /// number of audit lines written.
+    ///
+    /// A started ceremony must offer the browser the type 10 digest of
+    /// `partial`, computed from its fields.
     async fn sign_entry(
         partial: &crate::managers::auth_entry::PartialSorobanAuthorizationEntry,
     ) -> (
@@ -3994,6 +3997,9 @@ registered_at_unix_ms = 1700000000000
     ) {
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
         use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let expected_digest =
+            crate::managers::auth_entry::test_helpers::cap_digest(&partial.smart_account, partial);
 
         let dir = TempDir::new().unwrap();
         let mgr = test_manager(&dir);
@@ -4008,8 +4014,16 @@ registered_at_unix_ms = 1700000000000
                 sm,
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 19911),
                 Duration::from_millis(100),
-                |_| {
+                |url| {
                     url_calls.fetch_add(1, Ordering::SeqCst);
+                    let store = mgr.approval_store.as_ref().unwrap().try_lock().unwrap();
+                    let nonce = url.rsplit('/').next().unwrap();
+                    let ApprovalKind::SignWithPasskey { auth_digest, .. } =
+                        &store.get(nonce).unwrap().kind
+                    else {
+                        panic!("a passkey signing request")
+                    };
+                    assert_eq!(auth_digest, &expected_digest);
                 },
                 false,
             )
@@ -4030,7 +4044,9 @@ registered_at_unix_ms = 1700000000000
         stellar_agent_test_support::keyring_mock::install().unwrap();
         crate::signing::intent_test_helpers::assert_envelope_bounds_refuse_before_signing().await;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        for wrong_credential in [false, true] {
+        // No plan, the account changed after the digests were built, and the
+        // account changed with the digests recomputed for it.
+        for (wrong_credential, recomputed) in [(false, false), (true, false), (true, true)] {
             let dir = TempDir::new().unwrap();
             let mgr = test_manager(&dir);
             let metadata = make_metadata("entry-check");
@@ -4047,7 +4063,12 @@ registered_at_unix_ms = 1700000000000
                     stellar_xdr::Hash([9; 32]),
                 ));
             }
-            partial.validate().unwrap();
+            if recomputed {
+                crate::managers::auth_entry::test_helpers::recompute_digests(&mut partial);
+            }
+            // `validate` refuses stale digests; the gate refuses the rest.
+            let stale = wrong_credential && !recomputed;
+            assert_eq!(partial.validate().is_err(), stale);
             let url_calls = AtomicUsize::new(0);
             let error = mgr
                 .sign_with_passkey_rule(
@@ -4064,9 +4085,30 @@ registered_at_unix_ms = 1700000000000
                 )
                 .await
                 .unwrap_err();
-            assert!(
-                matches!(error, CredentialsError::AuthEntryInvalid { source } if matches!(*source, crate::SaError::IntentBindingMismatch { field: "signing_request" }))
-            );
+            let CredentialsError::AuthEntryInvalid { source } = &error else {
+                panic!("{error:?}")
+            };
+            if stale {
+                assert!(
+                    matches!(
+                        **source,
+                        crate::SaError::AuthEntryBindingMismatch {
+                            field: "signature_payload"
+                        }
+                    ),
+                    "{error:?}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        **source,
+                        crate::SaError::IntentBindingMismatch {
+                            field: "signing_request"
+                        }
+                    ),
+                    "{error:?}"
+                );
+            }
             assert_eq!(url_calls.load(Ordering::SeqCst), 0);
             assert!(mgr.approval_store.as_ref().unwrap().lock().await.is_empty());
             assert!(gate.take_unexposed().is_some());

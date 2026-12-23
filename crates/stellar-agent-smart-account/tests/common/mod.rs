@@ -19,8 +19,10 @@
 use std::error::Error;
 use std::time::Duration;
 
+use rand_core::RngCore as _;
 use stellar_agent_core::StellarAmount;
 use stellar_agent_network::signing::envelope_signing::attach_signature;
+use stellar_agent_network::signing::test_doubles::CountingSigner;
 use stellar_agent_network::submit::{
     SubmissionResult, SubmissionSignerKind, submit_transaction_and_wait,
 };
@@ -66,6 +68,50 @@ pub async fn fund_via_friendbot(g_strkey: &str) {
     stellar_agent_test_support::testnet_helpers::friendbot_fund(&url)
         .await
         .expect("Friendbot funds the account");
+}
+
+/// Generates an ed25519 signer that keeps the hash of the last transaction it
+/// signed, and returns it with its G-strkey.
+pub fn fresh_signer() -> (String, Box<CountingSigner>) {
+    let (g_strkey, _, signer) = fresh_signer_with_secret();
+    (g_strkey, signer)
+}
+
+/// Generates the signer of [`fresh_signer`], and returns it with its G-strkey
+/// and the S-strkey that `--signer-secret-env` reads.
+pub fn fresh_signer_with_secret() -> (String, String, Box<CountingSigner>) {
+    let mut seed = Zeroizing::new([0u8; 32]);
+    rand_core::OsRng.fill_bytes(seed.as_mut());
+    let signer = CountingSigner::new(*seed);
+    let g_strkey = stellar_strkey::ed25519::PublicKey(signer.key_bytes());
+    let s_strkey = stellar_strkey::ed25519::PrivateKey(*seed);
+    (
+        g_strkey.to_string().as_str().to_owned(),
+        s_strkey.as_unredacted().to_string().as_str().to_owned(),
+        Box::new(signer),
+    )
+}
+
+/// Asserts that the operation that just returned submitted a transaction that
+/// `signer` signed, and that its envelope authorizes for `smart_account` with
+/// `AddressV2` entries signed by `signer`.
+///
+/// Takes the hash from `signer`, so an operation that submits nothing fails
+/// here instead of passing on the previous transaction.
+pub async fn assert_change_is_address_v2(signer: &CountingSigner, smart_account: &str) {
+    let tx_hash = signer
+        .take_last_tx_hash()
+        .expect("the operation signs a transaction");
+    stellar_agent_test_support::testnet_helpers::assert_submitted_address_v2(
+        TESTNET_RPC_URL,
+        &hex::encode(tx_hash),
+        smart_account,
+        &[stellar_strkey::ed25519::PublicKey(signer.key_bytes())
+            .to_string()
+            .as_str()],
+        TESTNET_PASSPHRASE,
+    )
+    .await;
 }
 
 /// Fetches an account's current sequence number via the testnet RPC.

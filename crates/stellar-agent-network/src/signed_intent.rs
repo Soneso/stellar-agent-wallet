@@ -350,6 +350,9 @@ impl IntentSubject {
 
     /// Decodes the authorization subject of an envelope entry.
     ///
+    /// Reads `SourceAccount` and `AddressV2` credentials, the forms this
+    /// wallet signs under a plan.
+    ///
     /// # Errors
     /// Refuses unsupported credentials or malformed signature payloads.
     pub fn of_entry(
@@ -360,7 +363,7 @@ impl IntentSubject {
             SorobanCredentials::SourceAccount => {
                 Self::source_account(envelope_source, &entry.root_invocation)
             }
-            SorobanCredentials::Address(credentials) => match &credentials.address {
+            SorobanCredentials::AddressV2(credentials) => match &credentials.address {
                 ScAddress::Contract(_) => {
                     let facts =
                         decode_auth_payload(&credentials.signature).map_err(|_| "auth_subjects")?;
@@ -483,7 +486,7 @@ pub enum PlannedPayload {
 }
 
 /// One permitted signing, with repeated values preserving multiplicity.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PermittedSigning {
     /// The credential this signature authorizes.
     pub subject: AuthSubject,
@@ -733,7 +736,7 @@ impl SignedIntentPlan {
                     SubjectKind::SourceAccount => return Err(mismatch("plan")),
                 };
                 let preimage = stellar_agent_soroban_auth::build_auth_preimage(
-                    stellar_agent_soroban_auth::AuthCredentialsVersion::V1,
+                    stellar_agent_soroban_auth::AuthCredentialsVersion::V2,
                     Sha256::digest(network_passphrase.as_bytes()).into(),
                     nonce,
                     signature_expiration_ledger,

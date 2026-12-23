@@ -96,6 +96,9 @@
     reason = "test-only; panics are acceptable in testnet acceptance tests"
 )]
 
+mod common;
+use common::{assert_change_is_address_v2, fresh_signer};
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -160,23 +163,6 @@ const TIMEOUT_SECS: u64 = 120;
 
 fn rid() -> String {
     Uuid::new_v4().to_string()
-}
-
-fn fresh_signer() -> (String, Box<dyn Signer + Send + Sync>) {
-    let signing_key = SigningKey::from_bytes(&{
-        let mut bytes = [0u8; 32];
-        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
-        bytes
-    });
-    let verifying_key = signing_key.verifying_key();
-    let g_strkey = format!(
-        "{}",
-        stellar_strkey::ed25519::PublicKey(verifying_key.to_bytes())
-    );
-    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(signing_key.to_bytes());
-    let signer: Box<dyn Signer + Send + Sync> =
-        Box::new(SoftwareSigningKey::new_from_zeroizing(seed));
-    (g_strkey, signer)
 }
 
 fn fresh_deployer() -> (String, DeployerKeypair) {
@@ -602,6 +588,7 @@ async fn pin_and_install_with_canonical_oz_threshold_policy_no_drift() {
         )
         .await
         .expect("install_rule with canonical OZ threshold-policy must succeed");
+    assert_change_is_address_v2(&signer_box, &sa_strkey).await;
     let rule_id = p1_out.rule_id;
     assert!(
         !p1_out.pin_result.mutable_override,
@@ -850,6 +837,7 @@ async fn p3_policy_hash_drift_detection_at_signing_time() {
         )
         .await
         .expect("install_rule must succeed on testnet");
+    assert_change_is_address_v2(&signer_box, &sa_strkey).await;
     let rule_id = p3_out.rule_id;
     assert!(
         !p3_out.pin_result.mutable_override,
@@ -1104,6 +1092,7 @@ async fn p4_unknown_verifier_override_real_hash_stored_drift_regression() {
         )
         .await
         .expect("install_rule must succeed on testnet");
+    assert_change_is_address_v2(&signer_box, &sa_strkey).await;
     let rule_id = p4_out.rule_id;
     assert!(
         !p4_out.pin_result.mutable_override,
@@ -1411,6 +1400,7 @@ async fn p5_drift_check_infra_failure_routes_to_drift_check_unavailable_not_drif
         )
         .await
         .expect("install_rule must succeed on testnet");
+    assert_change_is_address_v2(&signer_box, &sa_strkey).await;
     let rule_id = p5_out.rule_id;
     assert!(
         !p5_out.pin_result.mutable_override,

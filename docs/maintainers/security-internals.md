@@ -4100,7 +4100,7 @@ The auth digest binds a Soroban signing payload to the context-rule ids that gov
 auth_digest = SHA-256( signature_payload || context_rule_ids_xdr )
 ```
 
-`signature_payload` is the 32-byte hash produced by the Soroban host (`HashIdPreimageSorobanAuthorization`). `context_rule_ids_xdr` is the XDR serialization of `AuthPayload::context_rule_ids`: an `ScVal::Vec(Some(ScVec([ScVal::U32(...)])))`. It contains a 4-byte `SCV_VEC` discriminant (`0x00000010`), a 4-byte `Some` marker (`0x00000001`), a 4-byte big-endian element count, then per element a 4-byte `SCV_U32` discriminant (`0x00000003`) and the 4-byte big-endian `u32` value. The result is the 32-byte `AuthDigest`, rendered as 64 lowercase hex chars by `Display`.
+`signature_payload` is the 32-byte SHA-256 of the entry's authorization preimage. The wallet signs every smart-account entry as `AddressV2`, whose preimage (`HashIdPreimageSorobanAuthorizationWithAddress`, envelope type 10) names the smart account. A signature for one account therefore does not verify for another account that holds the same key under the same rule ids. `context_rule_ids_xdr` is the XDR serialization of `AuthPayload::context_rule_ids`: an `ScVal::Vec(Some(ScVec([ScVal::U32(...)])))`. It contains a 4-byte `SCV_VEC` discriminant (`0x00000010`), a 4-byte `Some` marker (`0x00000001`), a 4-byte big-endian element count, then per element a 4-byte `SCV_U32` discriminant (`0x00000003`) and the 4-byte big-endian `u32` value. The result is the 32-byte `AuthDigest`, rendered as 64 lowercase hex chars by `Display`.
 
 ### Canonical rule-id encoding
 
@@ -4151,7 +4151,7 @@ A pin or override row that the audit log refuses after a confirmed change return
 
 The timelock path signs `schedule`, `execute`, and `cancel` with the operator's classic key. `submit_timelock_invoke_described` (`crates/stellar-agent-smart-account/src/timelock_submit.rs`) validates every authorization entry before any auth or envelope signature. SourceAccount and signer Address credentials must name the wallet's exact invocation with no sub-invocations. Address credentials must name the operator's key, which also supplies the transaction source. The signing pass reconstructs every accepted invocation from the wallet's call.
 
-A foreign root or any sub-invocation returns `simulation.divergence.auth_contexts`. AddressV2 and AddressWithDelegates return `sa.auth_entry_construction_failed` at stage `credential_variant`. Use a simulation result containing SourceAccount or signer Address credentials. The mandatory ledger witness supplies the expiry and first-signature freshness under the shared deadline.
+A foreign root or any sub-invocation returns `simulation.divergence.auth_contexts`. In a simulation result, AddressV2 and AddressWithDelegates return `sa.auth_entry_construction_failed` at stage `credential_variant`. Use a simulation result containing SourceAccount or signer Address credentials. The wallet signs each Address entry as `AddressV2`, which binds the operator's account. The mandatory ledger witness supplies the expiry and first-signature freshness under the shared deadline.
 
 The public `schedule_upgrade`, `execute`, and `cancel` operations preserve the refusal text in `sa.timelock_schedule_failed`, `sa.timelock_execute_failed`, and `sa.timelock_cancel_failed`, respectively. The mainnet, policy, total-budget epoch, intent, and ledger witness refusals retain their own codes. For `execute`, an unresolved submission also retains its own code.
 

@@ -78,8 +78,8 @@ use stellar_agent_smart_account::deployment::{
 use stellar_agent_test_support::{
     retry_rpc,
     testnet_helpers::{
-        DeploySmartAccountOutcome, DeploySmartAccountRequest, deploy_funded_smart_account,
-        fund_sac_balance, redact_strkey,
+        DeploySmartAccountOutcome, DeploySmartAccountRequest, assert_submitted_address_v2,
+        deploy_funded_smart_account, fund_sac_balance, redact_strkey,
     },
 };
 use zeroize::Zeroizing;
@@ -949,6 +949,14 @@ async fn acceptance_submit_and_confirm() {
             && receipt.ledger.is_some(),
         "the receipt of the pending row is Success with a ledger: {receipt:?}"
     );
+    assert_submitted_address_v2(
+        TESTNET_RPC_URL,
+        &receipt.tx_hash,
+        &wallet_c,
+        &[&deployed.signer_g_strkey],
+        TESTNET_PASSPHRASE,
+    )
+    .await;
 
     // The confirmed swap is charged once against the durable daily `native`
     // window, and its exposure stays open.
