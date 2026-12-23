@@ -1,5 +1,5 @@
-//! The commit of a canonical account creation, trustline or claim, and the
-//! lookup of every canonical classic operation. A payment commits through the
+//! The commit of a canonical account creation or trustline, and the
+//! lookup of every canonical classic operation. Payments and claims commit through the
 //! payment workflow of `stellar-agent-network`.
 //!
 //! A canonical preparation stores the lasting intent under its business id.

@@ -350,10 +350,11 @@ reason, or `not_required` with reason `below_threshold`.
 
 ## stellar_claim
 
-Simulate step: fetches the claimable-balance entry, renders a typed preview, enforces the claim guards (claimant, predicate, trustline, fee affordability), builds a `ClaimClaimableBalance` envelope, and mints a single-use nonce. Pass `envelope_xdr`, `nonce`, and `expires_at_unix_ms` unmodified to `stellar_claim_commit`.
+Simulate step: fetches the claimable-balance entry, renders a typed preview, selects the fee, checks policy, claimant, predicate, trustline, fee cap and affordability, builds a `ClaimClaimableBalance` envelope, and mints a single-use nonce. Pass `envelope_xdr`, `nonce`, and `expires_at_unix_ms` unmodified to `stellar_claim_commit`.
 
 **Arguments:**
 - `chain_id` (string, required): CAIP-2 chain identifier.
+- `fee` (optional string) accepts stroops, `auto` or `auto:pNN`. Omitting it uses the profile bid. A resumed claim checks the stored fee.
 - `balance_id` (string, required): Claimable-balance id: a `B...` strkey, the canonical 72-hex id, or the bare 64-hex hash.
 - `source_account` (string, optional): G-strkey of the claiming account. Defaults to the profile's default MCP signer account.
 - `business_id` (string, required on `stellar:mainnet`): 1 to 64 printable ASCII characters without a space, naming this value operation. A mainnet retry with the same id returns the stored operation. On another chain a supplied id is validated and echoed.
@@ -364,12 +365,12 @@ Simulate step: fetches the claimable-balance entry, renders a typed preview, enf
 
 ## stellar_claim_commit
 
-Commit step for `stellar_claim`: verifies the nonce, re-builds the `ClaimClaimableBalance` envelope for the divergence check, signs via the profile keyring, and submits. A mainnet commit of an intent stored under `business_id` needs no `nonce`, `expires_at_unix_ms` or `envelope_xdr`: it rebuilds the envelope from that intent with a fresh sequence and deadline at the fee per operation of the prepared envelope, and verifies no nonce. Configured mainnet writes require a feature-enabled build and per-action authorization. Carries the same pre-send endpoint-identity probe, signature-binding check and submission record as the other commit tools.
+Commit step for `stellar_claim`: checks policy, eligibility and fee cap, rebuilds and compares the envelope, obtains the witness, checks the signer, verifies the nonce, signs via the profile keyring, and submits. A mainnet commit of an intent stored under `business_id` needs no `nonce`, `expires_at_unix_ms` or `envelope_xdr`: it rebuilds the envelope from that intent with a fresh sequence and deadline at the fee per operation of the prepared envelope, and verifies no nonce. Configured mainnet writes require a feature-enabled build and per-action authorization. Carries the same pre-send endpoint-identity probe, signature-binding check and submission record as the other commit tools.
 
 **Arguments:**
 - `chain_id` (string, required): CAIP-2 chain identifier.
-- `balance_id` (string, required): Claimable-balance id (same as simulate).
-- `source_account` (string, optional): G-strkey of the claiming account (same as simulate).
+- `balance_id` is required for a stored intent. A compacted canonical claim returns `operation.business_id_conflict` even if you supply `envelope_xdr`. Check `stellar_transaction_status` with that `business_id` before using a new one.
+- `source_account` is optional. For an envelope commit both fields may be omitted. A supplied balance or account that differs from the envelope returns `simulation.divergence`.
 - `business_id` (string, required on `stellar:mainnet`): The business id the simulate step named. Another id refuses with `operation.business_id_mismatch`.
 - `nonce` (string): Base64 nonce from the simulate step. Required except on a mainnet commit of an intent stored under `business_id`.
 - `expires_at_unix_ms` (number): Expiry from the simulate step. Required as `nonce` is.

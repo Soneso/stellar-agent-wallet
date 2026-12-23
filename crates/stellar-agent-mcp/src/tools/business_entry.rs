@@ -151,6 +151,15 @@ fn refusal(error: &WalletError) -> CallToolResult {
     crate::tools::common::ledger_err_result(error)
 }
 
+fn closed_operation(error: &WalletError, outcome: &str) -> CallToolResult {
+    super::common::business_error_result(
+        error.code(),
+        format!(
+            "An operation with this business_id is already closed{outcome}. Its terms can no longer be compared with this call. Ask stellar_transaction_status for this business_id before using a new one."
+        ),
+    )
+}
+
 fn classic_refusal(error: &WalletError, payment: bool) -> CallToolResult {
     if payment
         && matches!(
@@ -158,10 +167,7 @@ fn classic_refusal(error: &WalletError, payment: bool) -> CallToolResult {
             WalletError::Validation(ValidationError::CompactedOperationConflict)
         )
     {
-        return super::common::business_error_result(
-            error.code(),
-            "An operation with this business_id is already closed and may have paid. Its terms can no longer be compared with this call. Ask stellar_transaction_status for this business_id before using a new one.",
-        );
+        return closed_operation(error, " and may have paid");
     }
     refusal(error)
 }
@@ -1382,10 +1388,12 @@ impl WalletServer {
             if matches_compacted(view.intent_digest) {
                 replay_result(view)
             } else {
-                classic_refusal(
-                    &ValidationError::CompactedOperationConflict.into(),
-                    kind == OperationKind::Pay,
-                )
+                let error = ValidationError::CompactedOperationConflict.into();
+                if kind == OperationKind::Claim {
+                    closed_operation(&error, "")
+                } else {
+                    classic_refusal(&error, kind == OperationKind::Pay)
+                }
             }
         };
         if let Some(view) = tombstone {

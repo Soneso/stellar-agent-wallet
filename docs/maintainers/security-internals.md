@@ -3030,7 +3030,9 @@ envelope, or none, refuses with `operation.business_id_conflict`. A tombstone
 answers only when it holds an envelope slot whose digest is the identity of the
 intent the supplied envelope decodes to. That identity is computed under the
 current policy, with the envelope's fee or the cap bound as the fee bound. Any
-other tombstone refuses with that conflict. Before returning a replay, MCP rebuilds
+other tombstone refuses with that conflict. A claim checks any supplied source
+and balance ID against the decoded envelope before lookup. A mismatch returns
+`simulation.divergence`. Before returning a replay, MCP rebuilds
 payments, account creations and trustlines from caller terms using the envelope's
 sequence, fee and original bounds. An expired deadline is valid for comparison.
 A difference returns `simulation.divergence`. This read takes no lock and writes
@@ -3044,11 +3046,12 @@ when the call presents all three fields. A call that omits one answers the
 fixed argument refusal for an envelope record, and for a missing, malformed
 or unknown id or an unreadable window the id's own refusal. A present value,
 empty or zero included, keeps its own refusal. A payment through a toolset selects the same record kind and requires its
-original invocation proof. On a canonical record, endpoint probing precedes
-target lookup and retained-state answers.
-A matching live preparation already consumed returns `nonce.replayed` when its canonical operation resumes, before envelope binding and queueing.
+original invocation proof. A canonical claim requires the balance ID even with
+all three fields. On a canonical record, endpoint probing precedes target lookup
+and retained-state answers.
+For toolset payments, a matching live preparation already consumed returns `nonce.replayed` when its canonical operation resumes, before envelope binding and queueing.
 An unreadable clock for a matching consumed preparation returns `wallet.clock_error` without queueing or consuming the nonce.
-Every other resumable record must bind the presented envelope, or the call refuses with
+Every other resumable toolset payment must bind the presented envelope, or the call refuses with
 `operation.business_id_conflict` and sends nothing. Consent binds stored intent,
 and one open attempt holds across both routes. After the argument checks and the endpoint
 probe, the canonical route looks the id up under the recorder. The commit's
@@ -3061,6 +3064,8 @@ matching record that does no further work answers with its stored state.
 After compaction the canonical payment compares the caller's terms under the current policy with the retained digest.
 It tries the current fee cap and, when available, the fee in the envelope.
 An unmatched digest can reflect a changed policy or cap. MCP warns that the operation may have paid and directs the caller to `stellar_transaction_status`.
+A compacted canonical claim lacks the asset and amount needed to compare its intent.
+It refuses with `operation.business_id_conflict` and directs the caller to `stellar_transaction_status`.
 A payment also reads the destination's base account for the policy's identity
 criteria and the oracle witness, with the memo requirement and the source
 trustline. The route builds through `build_canonical_provisional` using its
@@ -3075,8 +3080,9 @@ MCP toolset payments also clip it to the grant's end.
 Signing authority expires at its end; a ledger closing exactly at the envelope's `maxTime` may still include the transaction.
 The transaction deadline therefore precedes the authority end.
 Expiry alone permits no retry; [status recovery](../cli-reference/stellar-ops.md#stellar-agent-tx-status-hash-flags) must prove non-inclusion and update the receipt first.
-The
-policy gate evaluates the rebuilt envelope's arguments with a source read
+Both claim routes read the balance before the source and evaluate policy and proof before eligibility.
+A canonical claim uses the prepared envelope for policy and rebuilds after the guards.
+For payments, trustlines and account creation the policy gate evaluates the rebuilt envelope's arguments with a source read
 that requests a trustline intent's trustline, so removing a held trustline
 adds no reserve; a payment's source read requests none, as on the envelope
 route. A proof verifies

@@ -1265,10 +1265,8 @@ async fn a_canonical_commit_pays_the_prepared_fee() {
 }
 
 /// A canonical claim commit pays the fee per operation of the envelope its
-/// record stores. A claim preparation takes no fee argument, so the record is
-/// seeded: its intent and envelope carry 200 stroops, above the fee the
-/// fixture's claim preparation selects. The commit rebuilds the envelope, takes
-/// a fresh sequence, and sends 200.
+/// record stores. The seeded intent and envelope carry 200 stroops, above
+/// the fixture's default. The commit takes a fresh sequence and sends 200.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(mainnet_clock)]
@@ -2607,6 +2605,10 @@ async fn canonical_refusals_reach_the_mcp_result() {
     let result = run.commit_with(nonce_free(&run)).await;
     assert_eq!(result["error"]["code"], "simulation.divergence", "{result}");
     assert_eq!(
+        run.control.ledger_keys.lock().unwrap().first(),
+        Some(&claim_key)
+    );
+    assert_eq!(
         stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(),
         signs,
         "no signature call"
@@ -2650,6 +2652,15 @@ async fn canonical_refusals_reach_the_mcp_result() {
 async fn nonce_free_commits_resolve_their_business_id() {
     for tool in Tool::ALL {
         let run = ClassicRun::allowed(tool).await;
+        if tool == Tool::Claim {
+            let mut args = run.args.clone();
+            args.as_object_mut().unwrap().remove("balance_id");
+            let result = run.commit_raw(args).await.unwrap();
+            assert_eq!(
+                super::common::tests::mainnet::answer_text(&result),
+                "stellar_claim_commit: the arguments have a missing field or a field of the wrong type or value"
+            );
+        }
         for (id, code) in [
             (None, "validation.business_id_required"),
             (Some("two words"), "validation.business_id_invalid"),

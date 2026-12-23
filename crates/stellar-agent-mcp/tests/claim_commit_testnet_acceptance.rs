@@ -386,6 +386,7 @@ async fn t1_claim_two_phase_happy_path() {
     // ── 1. Simulate: build the envelope, run the claim guards, persist approval ──
     let sim = server
         .call_stellar_claim(StellarClaimArgs {
+            classic_base: None,
             chain_id: TESTNET_CHAIN_ID.to_owned(),
             balance_id: balance_id_hex72.clone(),
             source_account: Some(claimant_g.clone()),
@@ -489,7 +490,7 @@ async fn t1_claim_two_phase_happy_path() {
     let commit = server
         .call_stellar_claim_commit(StellarClaimCommitArgs {
             chain_id: TESTNET_CHAIN_ID.to_owned(),
-            balance_id: balance_id_hex72.clone(),
+            balance_id: Some(balance_id_hex72.clone()),
             source_account: Some(claimant_g.clone()),
             nonce: Some(nonce),
             expires_at_unix_ms: Some(expires_at_unix_ms),
@@ -626,6 +627,7 @@ async fn t2_predicate_expired_refused() {
 
     let sim = server
         .call_stellar_claim(StellarClaimArgs {
+            classic_base: None,
             chain_id: TESTNET_CHAIN_ID.to_owned(),
             balance_id: balance_id_hex72,
             source_account: Some(claimant_g.clone()),

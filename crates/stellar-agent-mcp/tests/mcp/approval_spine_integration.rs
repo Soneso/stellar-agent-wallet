@@ -10,8 +10,8 @@
 //!    un-parseable nonce returns `policy.approval_required`: its attestation
 //!    gate precedes the nonce parse.
 //! 4. Commit `stellar_create_account_commit` with `RequireApproval` engine and
-//!    an un-parseable nonce returns `nonce.expired`: its nonce parse precedes
-//!    its attestation gate.
+//!    an un-parseable nonce returns `policy.approval_required`: its attestation
+//!    gate precedes the nonce parse.
 //! 5. Commit `stellar_pay_commit` with `Allow` engine, a valid envelope, no
 //!    attestation fields, and an un-parseable nonce returns
 //!    `simulation.divergence`: under `Allow` the attestation gate is a no-op, and
@@ -34,8 +34,8 @@
 //! regression that reverses the order would instead return `nonce.expired` (HMAC
 //! mismatch collapsed for indistinguishability), and test 7 would fail.
 //!
-//! Tests 3 and 4 remain as parse-failure path exercises and are kept for
-//! completeness; test 7 is the authoritative attestation-before-nonce gate test.
+//! Tests 3 and 4 show that missing attestation stops both commits before
+//! either parses the malformed nonce.
 //!
 //! # `#[serial]` requirement
 //!
@@ -486,23 +486,10 @@ fn t7_account_ledger_key_xdr(account_id: &str) -> String {
         .expect("key XDR encoding must succeed")
 }
 
-/// `RequireApproval` engine + freshly-minted valid nonce + zero attestation
-/// fields → asserts SPECIFICALLY `policy.approval_required`.
-///
-/// # Ordering invariant
-///
-/// The commit path enforces: `dispatch_gate → input_validation → nonce_parse →
-/// rpc_fetch → divergence_check → attestation_gate → nonce_hmac_verify`.
-/// This test ensures the attestation gate fires BEFORE nonce HMAC verify:
-///
-/// - Correct order: `policy.approval_required` (attestation gate) because
-///   `approval_nonce` and `approval_attestation` are both `None`.
-/// - Regression (nonce first): `nonce.expired` (HMAC mismatch collapsed for
-///   indistinguishability).
-///
-/// The mock RPC returns a deterministic account with seq=100.  The test builds
-/// the matching envelope XDR locally using `ClassicOpBuilder` with the same
-/// parameters, so the divergence check passes and the attestation gate is reached.
+/// A payment with a valid nonce but no attestation returns
+/// `policy.approval_required`. After the ledger reads and policy checks,
+/// the attestation gate refuses before the envelope rebuild, witness,
+/// nonce parse and nonce verification.
 #[tokio::test]
 #[serial]
 async fn commit_with_valid_nonce_but_no_attestation_returns_indistinguishable_approval_required() {

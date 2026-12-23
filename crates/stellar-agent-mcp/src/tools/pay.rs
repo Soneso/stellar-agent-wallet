@@ -39,7 +39,10 @@ use stellar_agent_network::{
     mainnet::{authority::MainnetAuthority, restriction::ToolsetRestriction},
     operation_entry::envelope_result_destinations,
     parse_memo_fields,
-    payment::{CommitTerms, PayPreparation, PreparationError, payment_payload},
+    payment::{
+        Binding, CommitTerms, Operation, PayPreparation, PaymentSimulation, PreparationError,
+        Transfer, payment_facts, payment_payload,
+    },
     policy_state::{BusinessId, OperationId, OperationKind},
     submit::SubmitGrant,
 };
@@ -543,6 +546,11 @@ impl From<Result<CallToolResult, rmcp::ErrorData>> for ToolError {
 impl From<PreparationError> for ToolError {
     fn from(error: PreparationError) -> Self {
         let message = match error {
+            PreparationError::ClaimRead(error) => {
+                use stellar_agent_claimable::error::ClaimError;
+                let error = error.map_or(ClaimError::BalanceNotFound, ClaimError::Wallet);
+                return Self::Business(super::claim::claim_error_result(&error));
+            }
             PreparationError::Fee(e) => {
                 return Self::Protocol(rmcp::ErrorData::invalid_params(
                     format!("invalid fee: {}", e.code()),
@@ -685,8 +693,8 @@ pub(super) struct ToolsetPaymentContext {
     pub(super) outer: Option<DispatchOutcome>,
 }
 
-/// A payment commit past its entry checks, whichever way the client took.
-struct PaymentCommit<'a> {
+/// A payment or claim admitted by its stored intent or presented proof.
+pub(super) struct PaymentCommit<'a> {
     client: stellar_agent_network::StellarRpcClient,
     deadline: tokio::time::Instant,
     business_id: Option<BusinessId>,
@@ -701,6 +709,37 @@ struct PaymentCommit<'a> {
     /// The stored intent to rebuild, only under a guard; otherwise the
     /// presented envelope is signed.
     target: Option<super::canonical_commit::CanonicalTarget>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CommitAction<'a> {
+    Pay(&'a StellarPayCommitArgs, &'a Asset, StellarAmount),
+    Claim(
+        &'a super::claim::StellarClaimCommitArgs,
+        &'a str,
+        &'a stellar_agent_claimable::id::BalanceId,
+    ),
+}
+
+impl<'a> PaymentCommit<'a> {
+    pub(super) fn stored(
+        client: stellar_agent_network::StellarRpcClient,
+        target: super::canonical_commit::CanonicalTarget,
+        deadline: tokio::time::Instant,
+        proof: Option<(&'a str, &'a str, u64)>,
+        memo: Memo,
+    ) -> Self {
+        Self {
+            client,
+            deadline,
+            business_id: Some(target.business_id.clone()),
+            envelope: proof.map_or("", |(xdr, ..)| xdr),
+            nonce: proof.map(|(_, nonce, end)| (nonce, end)),
+            memo: Ok(memo),
+            operation: Some(target.handle.id()),
+            target: Some(target),
+        }
+    }
 }
 
 fn approval_storage_error(error: impl std::error::Error + Send + Sync + 'static) -> ApprovalError {
@@ -1013,16 +1052,7 @@ impl WalletServer {
             self.canonical_payment_envelope(&target.business_id, target.handle.id(), proof)
                 .await?;
         }
-        Ok(PaymentCommit {
-            client,
-            deadline,
-            business_id: Some(target.business_id.clone()),
-            envelope: proof.map_or("", |(envelope, ..)| envelope),
-            nonce: proof.map(|(_, nonce, expires)| (nonce, expires)),
-            memo: Ok(memo),
-            operation: Some(target.handle.id()),
-            target: Some(target),
-        })
+        Ok(PaymentCommit::stored(client, target, deadline, proof, memo))
     }
 
     /// The entry of a commit that presents the `envelope` its nonce binds. A
@@ -1045,6 +1075,36 @@ impl WalletServer {
         validate_g_strkey(&args.source, "source").map_err(ToolError::Protocol)?;
         validate_payment_destination(&args.destination, "destination")
             .map_err(ToolError::Protocol)?;
+        self.presented_entry(
+            policy,
+            OperationKind::Pay,
+            &args.chain_id,
+            args.business_id.as_deref(),
+            (envelope, nonce, expires_at_ms),
+            || args.commit_memo(),
+            |memo| {
+                let facts = super::common::ClassicCommit::replay(self, &args.source, envelope)?;
+                let memo = memo.as_ref().map_err(Clone::clone)?;
+                rebuild_commit(facts, envelope, &args.destination, amount, asset, memo).map(drop)
+            },
+        )
+        .await
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "entry validates the ID before parsing the memo and comparing replay terms"
+    )]
+    pub(super) async fn presented_entry<'a>(
+        &self,
+        policy: Option<&stellar_agent_core::mainnet::verified_policy::VerifiedPolicy>,
+        kind: OperationKind,
+        chain: &str,
+        id: Option<&str>,
+        (envelope, nonce, expires_at_ms): (&'a str, &'a str, u64),
+        memo: impl FnOnce() -> Result<Memo, CallToolResult>,
+        check: impl FnOnce(&Result<Memo, CallToolResult>) -> Result<(), CallToolResult>,
+    ) -> Result<PaymentCommit<'a>, ToolError> {
         let client = self
             .write_primary_client()
             .map_err(|error| super::common::rpc_client_failure(&error))?;
@@ -1053,19 +1113,12 @@ impl WalletServer {
             .await
             .map_err(|error| super::common::endpoint_refusal_result(&error))?;
         // The id is checked after the refusals above, so their codes stay.
-        let business_id = self.entry_business_id(&args.chain_id, args.business_id.as_deref())?;
-        let memo = args.commit_memo();
-        let operation = self.classic_commit_lookup(
-            policy,
-            OperationKind::Pay,
-            business_id.as_ref(),
-            envelope,
-            || {
-                let facts = super::common::ClassicCommit::replay(self, &args.source, envelope)?;
-                let memo = memo.as_ref().map_err(Clone::clone)?;
-                rebuild_commit(facts, envelope, &args.destination, amount, asset, memo).map(drop)
-            },
-        )?;
+        let business_id = self.entry_business_id(chain, id)?;
+        let memo = memo();
+        let operation =
+            self.classic_commit_lookup(policy, kind, business_id.as_ref(), envelope, || {
+                check(&memo)
+            })?;
         Ok(PaymentCommit {
             client,
             deadline,
@@ -1285,14 +1338,220 @@ impl WalletServer {
 
     pub(super) fn payment_admission(
         &self,
+        consumer: stellar_agent_network::mainnet::MainnetConsumer,
     ) -> Result<Option<crate::server::ClassicWriteGuard<'_>>, CallToolResult> {
         if !self.protected() {
             return Ok(None);
         }
-        let guard =
-            self.write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay)?;
+        let guard = self.write_admission(consumer)?;
         self.verify_mainnet_freshness(&guard)?;
         Ok(Some(guard))
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the handler supplies parsed terms and its policy arguments"
+    )]
+    pub(super) async fn prepare_payment(
+        &self,
+        preparation: &PayPreparation<'_, ToolError>,
+        client: &stellar_agent_network::StellarRpcClient,
+        deadline: tokio::time::Instant,
+        chain: &str,
+        business_id: Option<&BusinessId>,
+        fee: Option<&str>,
+        toolset: Option<ToolsetPreparationContext>,
+        facts: impl FnOnce(u32) -> serde_json::Value,
+    ) -> Result<
+        (
+            super::business_entry::PreparedEnvelope,
+            DispatchOutcome,
+            PaymentSimulation,
+        ),
+        ToolError,
+    > {
+        use stellar_agent_network::{
+            mainnet::MainnetConsumer,
+            operation_entry::canonical_max_time_s,
+            policy_state::{OperationKind, OperationTool},
+        };
+        let (consumer, tool, commit, storage, kind, memo) = match &preparation.operation {
+            Operation::Pay(pay) => (
+                MainnetConsumer::McpPay,
+                "stellar_pay",
+                COMMIT_TOOL,
+                OperationTool::StellarPay,
+                OperationKind::Pay,
+                pay.memo,
+            ),
+            Operation::Claim(..) => (
+                MainnetConsumer::McpClaim,
+                "stellar_claim",
+                "stellar_claim_commit",
+                OperationTool::StellarClaim,
+                OperationKind::Claim,
+                &Memo::None,
+            ),
+        };
+        let mut floor_tools = vec![tool, commit];
+        if toolset.is_some() {
+            floor_tools.push("stellar_toolset_invoke");
+        }
+        let mut cross_check = None;
+        let result = preparation
+            .prepare(
+                client,
+                deadline,
+                &crate::sequence_floor::hook(&self.sequence_floor),
+                self.signed_classic_fee_cap(),
+                business_id,
+                ("fee", fee),
+                |id, choice, facts| {
+                    let operation = self
+                        .canonical_prepare_entry(
+                            id,
+                            consumer,
+                            preparation.source,
+                            choice,
+                            memo,
+                            facts,
+                        )
+                        .map_err(ToolError::Business)?;
+                    let stored = operation.stored_envelope().map(str::to_owned);
+                    Ok((operation, stored))
+                },
+                self.classic_floor_source(client, preparation.source, &floor_tools),
+                async |fee, views| {
+                    let mut facts = facts(fee);
+                    facts["chain_id"] = json!(chain);
+                    facts["source"] = json!(preparation.source);
+                    self.dispatch_gate_with_views(
+                        tool,
+                        &facts,
+                        chain,
+                        Some(views.source),
+                        views.destination,
+                    )
+                    .await
+                },
+                async |outcome, xdr, views, operation, binding| {
+                    let mut outcome = self
+                        .paired_commit_outcome(
+                            outcome,
+                            xdr,
+                            commit,
+                            chain,
+                            Some(views.source),
+                            views.destination,
+                        )
+                        .await?;
+                    if let Some(context) = toolset {
+                        let mut authoritative =
+                            decode_authoritative_args(xdr, "stellar_pay_commit").map_err(
+                                |error| {
+                                    ToolError::Business(super::common::business_error_result(
+                                        "simulation.divergence",
+                                        error.to_string(),
+                                    ))
+                                },
+                            )?;
+                        authoritative["chain_id"] = json!(chain);
+                        outcome = self
+                            .toolset_governing_outcome(
+                                outcome,
+                                context.outer,
+                                &context.toolset,
+                                &context.action,
+                                &authoritative,
+                                chain,
+                                Some(views.source),
+                                views.destination,
+                            )
+                            .await?;
+                    }
+                    let mut shorten = None;
+                    if let Some(operation) = operation {
+                        let payload = match binding {
+                            Binding::Pay(payload) => payload,
+                            Binding::Claim(inputs, fee) => {
+                                if !operation.is_canonical_candidate() {
+                                    return Ok((outcome, None));
+                                }
+                                // Compare current observations at today's sequence even when
+                                // the simulation must return a retained envelope.
+                                let fresh;
+                                let candidate = if operation.stored_envelope().is_some() {
+                                    fresh = preparation.assemble(
+                                        inputs.source.sequence,
+                                        fee,
+                                        None,
+                                        None,
+                                    )?;
+                                    &fresh
+                                } else {
+                                    xdr
+                                };
+                                let checked = self
+                                    .classic_witness(
+                                        stellar_agent_core::cross_check::CrossCheckValue::Unvalued,
+                                        *inputs,
+                                        candidate,
+                                        tool,
+                                    )
+                                    .await
+                                    .map_err(|e| super::common::endpoint_refusal_result(&e))?;
+                                use stellar_agent_network::mainnet::canonical::witnessed_claim_payload;
+                                let payload = witnessed_claim_payload(checked.witness())
+                                    .map_err(|e| ledger_err_result(&e))?;
+                                cross_check = Some(checked);
+                                payload
+                            }
+                        };
+                        self.stage_canonical(Some(operation), payload, &outcome)
+                            .map_err(ToolError::Business)?;
+                        if kind == OperationKind::Pay && operation.stored_envelope().is_none() {
+                            let (_, end) = outcome.captured_interval()?;
+                            let now = stellar_agent_network::clock::now_ms()
+                                .map_err(|e| ToolError::Business(ledger_err_result(&e)))?;
+                            let cap = canonical_max_time_s(now, end);
+                            let presented = super::common::presented_classic_deadline(xdr)
+                                .map_err(ToolError::Business)?;
+                            shorten = (presented > cap).then_some(cap);
+                        }
+                    }
+                    Ok((outcome, shorten))
+                },
+                |operation, xdr| {
+                    let prepared = self
+                        .prepared_envelope(
+                            operation.as_ref(),
+                            storage,
+                            kind,
+                            xdr,
+                        )
+                        .map_err(ToolError::Business)?;
+                    let stored = prepared.stored;
+                    Ok((prepared, stored))
+                },
+            )
+            .await?;
+        if let Some(checked) = cross_check
+            && let Some(handle) = &result.0.handle
+        {
+            let policy = self.current_mainnet_policy().ok_or_else(|| {
+                ledger_err_result(&stellar_agent_core::WalletError::Approval(
+                    stellar_agent_core::error::ApprovalFailure::PresencePolicyUnavailable,
+                ))
+            })?;
+            stellar_agent_network::operation_entry::require_retained_witnessed_claim(
+                handle,
+                self.security_profile(),
+                policy,
+                checked.witness(),
+            )
+            .map_err(|e| ledger_err_result(&e))?;
+        }
+        Ok(result)
     }
 
     /// Prepares through the ordinary payment gates, composing the verified
@@ -1306,7 +1565,9 @@ impl WalletServer {
             return Ok(result);
         }
         let pay_deadline = stellar_agent_network::operational::readiness_deadline();
-        if let Err(result) = self.payment_admission() {
+        if let Err(result) =
+            self.payment_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay)
+        {
             return Ok(result);
         }
         // ── Parse asset and amount ────────────────────────────────────────────
@@ -1365,126 +1626,38 @@ impl WalletServer {
             Err(result) => return Ok(result),
         };
 
-        use stellar_agent_network::{
-            mainnet::MainnetConsumer,
-            operation_entry::canonical_max_time_s,
-            policy_state::{OperationKind, OperationTool},
-        };
         let is_toolset = toolset.is_some();
-        let mut floor_tools = vec!["stellar_pay", "stellar_pay_commit"];
-        if is_toolset {
-            floor_tools.push("stellar_toolset_invoke");
-        }
         let preparation = PayPreparation {
             profile: self.security_profile(),
             context: &self.context,
             source: &args.source,
-            destination: &args.destination,
-            amount: payment_amount,
-            asset: &asset,
-            memo: &memo,
+            operation: Operation::Pay(Transfer {
+                destination: &args.destination,
+                amount: payment_amount,
+                asset: &asset,
+                memo: &memo,
+            }),
         };
-        let result = preparation
-            .prepare(
+        let result = self
+            .prepare_payment(
+                &preparation,
                 &client,
                 pay_deadline,
-                &crate::sequence_floor::hook(&self.sequence_floor),
-                self.signed_classic_fee_cap(),
+                &args.chain_id,
                 business_id.as_ref(),
-                ("fee", args.classic_base.as_deref()),
-                (&args.asset, &policy_memo),
-                |id, choice, facts| {
-                    let operation = self
-                        .canonical_prepare_entry(
-                            id,
-                            MainnetConsumer::McpPay,
-                            &args.source,
-                            choice,
-                            &memo,
-                            facts,
-                        )
-                        .map_err(ToolError::Business)?;
-                    let stored = operation.stored_envelope().map(str::to_owned);
-                    Ok((operation, stored))
-                },
-                self.classic_floor_source(&client, &args.source, &floor_tools),
-                async |mut facts, views| {
-                    facts["chain_id"] = json!(args.chain_id);
-                    facts["source"] = json!(args.source);
+                args.classic_base.as_deref(),
+                toolset,
+                |fee| {
+                    let mut facts = payment_facts(
+                        payment_amount.as_stroops(),
+                        &args.asset,
+                        &args.destination,
+                        &policy_memo,
+                        fee,
+                    );
                     facts["amount"] = json!(args.amount);
                     facts["amount_in_stroops"] = json!(args.amount_in_stroops);
-
-                    self.dispatch_gate_with_views(
-                        "stellar_pay",
-                        &facts,
-                        &args.chain_id,
-                        Some(views.source),
-                        views.destination,
-                    )
-                    .await
-                },
-                async |outcome, xdr, views, operation, payload| {
-                    let mut outcome = self
-                        .paired_commit_outcome(
-                            outcome,
-                            xdr,
-                            "stellar_pay_commit",
-                            &args.chain_id,
-                            Some(views.source),
-                            views.destination,
-                        )
-                        .await?;
-                    if let Some(context) = toolset {
-                        let mut authoritative =
-                            decode_authoritative_args(xdr, "stellar_pay_commit").map_err(
-                                |error| {
-                                    ToolError::Business(super::common::business_error_result(
-                                        "simulation.divergence",
-                                        error.to_string(),
-                                    ))
-                                },
-                            )?;
-                        authoritative["chain_id"] = args.chain_id.clone().into();
-                        outcome = self
-                            .toolset_governing_outcome(
-                                outcome,
-                                context.outer,
-                                &context.toolset,
-                                &context.action,
-                                &authoritative,
-                                &args.chain_id,
-                                Some(views.source),
-                                views.destination,
-                            )
-                            .await?;
-                    }
-                    let mut shorten = None;
-                    if let Some(operation) = operation {
-                        self.stage_canonical(Some(operation), payload, &outcome)
-                            .map_err(ToolError::Business)?;
-                        if operation.stored_envelope().is_none() {
-                            let (_, end) = outcome.captured_interval()?;
-                            let now = stellar_agent_network::clock::now_ms()
-                                .map_err(|e| ToolError::Business(ledger_err_result(&e)))?;
-                            let cap = canonical_max_time_s(now, end);
-                            let presented = super::common::presented_classic_deadline(xdr)
-                                .map_err(ToolError::Business)?;
-                            shorten = (presented > cap).then_some(cap);
-                        }
-                    }
-                    Ok((outcome, shorten))
-                },
-                |operation, xdr| {
-                    let prepared = self
-                        .prepared_envelope(
-                            operation.as_ref(),
-                            OperationTool::StellarPay,
-                            OperationKind::Pay,
-                            xdr,
-                        )
-                        .map_err(ToolError::Business)?;
-                    let stored = prepared.stored;
-                    Ok((prepared, stored))
+                    facts
                 },
             )
             .await;
@@ -1791,10 +1964,11 @@ impl WalletServer {
         if let Some(result) = self.write_entry_refusal(COMMIT_TOOL, None) {
             return Ok(result);
         }
-        let protected = match self.payment_admission() {
-            Ok(guard) => guard,
-            Err(result) => return Ok(result),
-        };
+        let protected =
+            match self.payment_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay) {
+                Ok(guard) => guard,
+                Err(result) => return Ok(result),
+            };
         let (asset, payment_amount) = args.parse_asset_and_amount()?;
         if let Some(refusal) = contract_payment_refusal(
             self.context.chain_id,
@@ -1805,7 +1979,6 @@ impl WalletServer {
         ) {
             return Ok(refusal);
         }
-        use crate::server::WriteContext;
         use crate::tools::business_entry::{CommitRoute, EnvelopeFields};
         let fields = EnvelopeFields {
             envelope_xdr: args.envelope_xdr.as_deref(),
@@ -1839,14 +2012,31 @@ impl WalletServer {
             Ok(entry) => entry,
             Err(error) => return error.into_result(),
         };
-        // A guard holds the context of one chain; a standard profile has no guard.
-        let testnet = protected.as_ref().and_then(|guard| {
+        self.commit_on_chain(
+            protected.as_ref(),
+            CommitAction::Pay(&args, &asset, payment_amount),
+            entry,
+            toolset,
+        )
+        .await
+    }
+
+    pub(super) async fn commit_on_chain(
+        &self,
+        protected: Option<&crate::server::ClassicWriteGuard<'_>>,
+        action: CommitAction<'_>,
+        entry: PaymentCommit<'_>,
+        toolset: Option<ToolsetPaymentContext>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        use crate::server::WriteContext;
+        // A guard executes on its own chain; a standard profile has none.
+        let testnet = protected.and_then(|guard| {
             guard.for_chain(|context| match context {
                 WriteContext::Testnet(context) => Some(context),
                 WriteContext::Mainnet(_) => None,
             })
         });
-        let mainnet = protected.as_ref().and_then(|guard| {
+        let mainnet = protected.and_then(|guard| {
             guard.for_chain(|context| match context {
                 WriteContext::Mainnet(context) => Some(context),
                 WriteContext::Testnet(_) => None,
@@ -1854,9 +2044,9 @@ impl WalletServer {
         });
         // Boxed: the workflow's future is large for a worker thread's stack.
         let committed = if testnet.is_some() {
-            Box::pin(self.commit_payment(testnet, &args, terms, entry, toolset)).await
+            Box::pin(self.commit_payment(testnet, action, entry, toolset)).await
         } else {
-            Box::pin(self.commit_payment(mainnet, &args, terms, entry, toolset)).await
+            Box::pin(self.commit_payment(mainnet, action, entry, toolset)).await
         };
         committed.or_else(ToolError::into_result)
     }
@@ -1866,8 +2056,7 @@ impl WalletServer {
     async fn commit_payment<C: CheckedChain>(
         &self,
         guard: Option<MainnetWriteGuard<'_, CheckedWriteContext<C>>>,
-        args: &StellarPayCommitArgs,
-        (asset, amount): (&Asset, StellarAmount),
+        action: CommitAction<'_>,
         commit: PaymentCommit<'_>,
         mut toolset: Option<ToolsetPaymentContext>,
     ) -> Result<CallToolResult, ToolError>
@@ -1875,9 +2064,36 @@ impl WalletServer {
         RecorderSubmitGrant: From<SubmitGrant<C>>,
     {
         let profile = self.security_profile();
-        let mut floor_tools = vec![COMMIT_TOOL];
+        use super::common::GatedApprovalKind;
+        use stellar_agent_network::mainnet::MainnetConsumer;
+        let (source, chain, nonce, attestation, tool, prepare_tool, kind, approval_kind, consumer) =
+            match action {
+                CommitAction::Pay(args, ..) => (
+                    args.source.as_str(),
+                    args.chain_id.as_str(),
+                    &args.approval_nonce,
+                    &args.approval_attestation,
+                    COMMIT_TOOL,
+                    "stellar_pay",
+                    OperationKind::Pay,
+                    GatedApprovalKind::Payment,
+                    MainnetConsumer::McpPay,
+                ),
+                CommitAction::Claim(args, source, _) => (
+                    source,
+                    args.chain_id.as_str(),
+                    &args.approval_nonce,
+                    &args.approval_attestation,
+                    "stellar_claim_commit",
+                    "stellar_claim",
+                    OperationKind::Claim,
+                    GatedApprovalKind::Claim,
+                    MainnetConsumer::McpClaim,
+                ),
+            };
+        let mut floor_tools = vec![tool];
         if guard.is_some() {
-            floor_tools.push("stellar_pay");
+            floor_tools.push(prepare_tool);
         }
         if toolset.is_some() {
             floor_tools.push("stellar_toolset_invoke");
@@ -1889,33 +2105,51 @@ impl WalletServer {
         };
         let network;
         let terms = match (&guard, &commit.target) {
-            (Some(guard), Some(target)) => CommitTerms::Stored {
-                context: guard.context(),
-                policy: guard.policy,
-                handle: &target.handle,
-            },
+            (Some(guard), Some(target)) => {
+                let (context, policy, handle) = (guard.context(), guard.policy, &target.handle);
+                match action {
+                    CommitAction::Pay(..) => CommitTerms::Stored {
+                        context,
+                        policy,
+                        handle,
+                    },
+                    CommitAction::Claim(..) => CommitTerms::StoredClaim {
+                        context,
+                        policy,
+                        handle,
+                        preview: super::claim::claim_preview(None),
+                    },
+                }
+            }
             _ => {
-                network = guard.as_ref().map_or_else(
-                    || self.context.clone(),
-                    |guard| guard.context().network_context(),
-                );
-                CommitTerms::Presented {
-                    payment: PayPreparation {
-                        profile,
-                        context: &network,
-                        source: &args.source,
+                network = guard
+                    .as_ref()
+                    .map_or_else(|| self.context.clone(), |g| g.context().network_context());
+                let operation = match action {
+                    CommitAction::Pay(args, asset, amount) => Operation::Pay(Transfer {
                         destination: &args.destination,
                         amount,
                         asset,
                         memo: &memo,
+                    }),
+                    CommitAction::Claim(_, _, id) => {
+                        Operation::Claim(id.hash(), super::claim::claim_preview(None))
+                    }
+                };
+                CommitTerms::Presented {
+                    payment: PayPreparation {
+                        profile,
+                        context: &network,
+                        source,
+                        operation,
                     },
                     envelope: commit.envelope,
                 }
             }
         };
         let proof = super::common::SuppliedProof {
-            nonce: args.approval_nonce.clone(),
-            attestation: args.approval_attestation.clone(),
+            nonce: nonce.clone(),
+            attestation: attestation.clone(),
         };
         let outer = toolset.as_mut().and_then(|context| context.outer.take());
         let floor_hook = crate::sequence_floor::hook(&self.sequence_floor);
@@ -1929,23 +2163,22 @@ impl WalletServer {
                 &floor_hook,
                 self.signed_classic_fee_cap(),
                 &self.mainnet_thresholds(profile),
-                COMMIT_TOOL,
-                self.classic_floor_source(&commit.client, &args.source, &floor_tools),
+                tool,
+                self.classic_floor_source(&commit.client, source, &floor_tools),
                 async |envelope, views| {
-                    let mut facts = decode_authoritative_args(envelope, COMMIT_TOOL)
+                    let mut facts = decode_authoritative_args(envelope, tool)
                         .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))
                         .map_err(ToolError::Protocol)?;
                     // The envelope names no chain, so the call supplies it.
-                    facts["chain_id"] = args.chain_id.clone().into();
+                    facts["chain_id"] = chain.to_owned().into();
                     let (source, identity) = (Some(views.source), views.destination);
-                    let chain = &args.chain_id;
                     let outcome = self
-                        .dispatch_gate_with_views(COMMIT_TOOL, &facts, chain, source, identity)
+                        .dispatch_gate_with_views(tool, &facts, chain, source, identity)
                         .await?;
                     let mut outcome = self
                         .commit_governing_outcome(
                             outcome,
-                            "stellar_pay",
+                            prepare_tool,
                             &facts,
                             chain,
                             source,
@@ -1994,11 +2227,11 @@ impl WalletServer {
                         let verified = super::common::mainnet_authority(
                             self,
                             &outcome,
-                            super::common::GatedApprovalKind::Payment.expectation(subject),
+                            approval_kind.expectation(subject),
                             intent,
                             &proof,
                             commit.operation,
-                            COMMIT_TOOL,
+                            tool,
                             slot,
                         )
                         .await
@@ -2012,11 +2245,11 @@ impl WalletServer {
                         verify_attestation_gate(
                             self,
                             &outcome,
-                            super::common::GatedApprovalKind::Payment,
+                            approval_kind,
                             commit.envelope,
                             proof.nonce.as_deref(),
                             proof.attestation.as_deref(),
-                            COMMIT_TOOL,
+                            tool,
                         )
                         .await?;
                     }
@@ -2026,10 +2259,20 @@ impl WalletServer {
                     Ok(((outcome, facts), end))
                 },
                 |sequence, fee| {
-                    let live =
-                        super::common::ClassicCommit::live(self, &args.source, sequence, fee);
-                    let (xdr, to) = (commit.envelope, &args.destination);
-                    rebuild_commit(live, xdr, to, amount, asset, &memo)?;
+                    let live = super::common::ClassicCommit::live(self, source, sequence, fee);
+                    match action {
+                        CommitAction::Pay(args, asset, amount) => rebuild_commit(
+                            live,
+                            commit.envelope,
+                            &args.destination,
+                            amount,
+                            asset,
+                            &memo,
+                        )?,
+                        CommitAction::Claim(_, _, id) => {
+                            super::claim::rebuild_commit(live, commit.envelope, id)?
+                        }
+                    };
                     Ok(())
                 },
                 async |(outcome, facts), candidate| {
@@ -2049,11 +2292,9 @@ impl WalletServer {
                     };
                     #[cfg(any(test, feature = "test-helpers"))]
                     let effects = sized_effects_hook::take().or(effects);
-                    let legs = stellar_agent_network::submission_flow::audit_legs(
-                        COMMIT_TOOL,
-                        effects.as_ref(),
-                    )
-                    .map_err(|error| ledger_err_result(&error))?;
+                    let legs =
+                        stellar_agent_network::submission_flow::audit_legs(tool, effects.as_ref())
+                            .map_err(|error| ledger_err_result(&error))?;
                     let now_ms =
                         now_unix_ms().map_err(|e| super::common::policy_clock_result(&e))?;
                     let (audit, readiness) = self
@@ -2065,7 +2306,7 @@ impl WalletServer {
                         Some(_) => None,
                         None => self.classic_commit_entry(
                             guard.as_ref().map(|guard| guard.policy),
-                            OperationKind::Pay,
+                            kind,
                             commit.business_id.as_ref(),
                             commit.envelope,
                         )?,
@@ -2094,16 +2335,16 @@ impl WalletServer {
                         guard.as_ref(),
                         authority.get(),
                         readiness,
-                        stellar_agent_network::mainnet::MainnetConsumer::McpPay,
+                        consumer,
                         &commit.client,
                         &envelope,
-                        &args.source,
+                        source,
                         super::submission_record::CommitRecord {
                             policy_decision: outcome.audit_decision(),
                             profile,
                             profile_name: self.profile_name_for_approval(),
-                            tool: COMMIT_TOOL,
-                            chain_id: args.chain_id.clone(),
+                            tool,
+                            chain_id: chain.to_owned(),
                             legs,
                             engine: self.policy_engine.as_ref(),
                             registry: &self.tool_registry,
@@ -2129,15 +2370,20 @@ impl WalletServer {
                                     nonce,
                                     commit.envelope,
                                     *expires,
-                                    &args.chain_id,
-                                    COMMIT_TOOL,
+                                    chain,
+                                    tool,
                                     now,
                                     restriction,
                                     candidate.bounds.map(|(deadline, end, _)| (deadline, end)),
                                 )
                                 .await?;
-                                let mut prepared = self.prepared_payments.lock().await;
-                                if let Some(prepared) = prepared.get_mut(&nonce.to_base64()) {
+                                if kind == OperationKind::Pay
+                                    && let Some(prepared) = self
+                                        .prepared_payments
+                                        .lock()
+                                        .await
+                                        .get_mut(&nonce.to_base64())
+                                {
                                     prepared.consumed = true;
                                 }
                                 Ok::<_, ToolError>(())
@@ -2146,11 +2392,11 @@ impl WalletServer {
                     )
                     .await?;
                     tracing::info!(
-                        tool = COMMIT_TOOL,
-                        chain = %args.chain_id,
+                        tool = tool,
+                        chain = %chain,
                         nonce_id,
                         decision = "submitted",
-                        "stellar_pay_commit: tx submitted"
+                        "{tool}: tx submitted"
                     );
                     let mut view = json!({
                         "tx_hash": result.tx_hash,
@@ -2159,12 +2405,14 @@ impl WalletServer {
                     });
                     // The destination of the sent envelope is the payment's
                     // complete one.
-                    if let (Some(view), Ok(serde_json::Value::Object(fields))) = (
-                        view.as_object_mut(),
-                        serde_json::to_value(DestinationFields(envelope_result_destinations(
-                            &envelope,
-                        ))),
-                    ) {
+                    if kind == OperationKind::Pay
+                        && let (Some(view), Ok(serde_json::Value::Object(fields))) = (
+                            view.as_object_mut(),
+                            serde_json::to_value(DestinationFields(envelope_result_destinations(
+                                &envelope,
+                            ))),
+                        )
+                    {
                         view.extend(fields);
                     }
                     let id = commit.business_id.as_ref();
@@ -2298,10 +2546,12 @@ pub(crate) mod tests {
             profile: server.security_profile(),
             context: &server.context,
             source,
-            destination,
-            amount: StellarAmount::from_stroops(234),
-            asset,
-            memo,
+            operation: Operation::Pay(Transfer {
+                destination,
+                amount: StellarAmount::from_stroops(234),
+                asset,
+                memo,
+            }),
         }
     }
     #[allow(
@@ -2310,11 +2560,11 @@ pub(crate) mod tests {
         clippy::panic,
         reason = "bounds regression assertions"
     )]
-    mod protection_bounds {
+    pub(in crate::tools) mod protection_bounds {
         use super::*;
 
         /// The protocol fault of a failed preparation build.
-        fn protocol(error: PreparationError) -> rmcp::ErrorData {
+        pub(in crate::tools) fn protocol(error: PreparationError) -> rmcp::ErrorData {
             let error = ToolError::from(error);
             assert!(
                 matches!(error, ToolError::Protocol(_)),
@@ -2336,14 +2586,9 @@ pub(crate) mod tests {
             let _clock = stellar_agent_network::clock::set_now_ms_for_test(support::NOW);
             let (source, destination) = (support::source(), support::destination());
             let asset = stellar_agent_network::Asset::Native;
-            let memo = Memo::Id(45);
             let server = support::server(true);
-            let preparation = preparation(&server, &source, &destination, &asset, &memo);
             let bad_memo = Memo::Text(vec![255].try_into().unwrap());
-            let bad = PayPreparation {
-                memo: &bad_memo,
-                ..preparation
-            };
+            let bad = preparation(&server, &source, &destination, &asset, &bad_memo);
             let result = bad.assemble(91, 137, None, None).map_err(protocol);
             assert_eq!(
                 result.as_ref().unwrap_err().code,
@@ -2366,15 +2611,11 @@ pub(crate) mod tests {
             let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
             let _clock = stellar_agent_network::clock::set_now_ms_for_test(support::NOW);
-            let (source, destination) = (support::source(), support::destination());
+            let source = support::source();
             let asset = stellar_agent_network::Asset::Native;
             let memo = Memo::Id(45);
             let server = support::server(true);
-            let preparation = preparation(&server, &source, &destination, &asset, &memo);
-            let bad = PayPreparation {
-                destination: "invalid",
-                ..preparation
-            };
+            let bad = preparation(&server, &source, "invalid", &asset, &memo);
             let result = bad.assemble(91, 137, None, None).map_err(protocol);
             assert_eq!(
                 result.as_ref().unwrap_err().code,

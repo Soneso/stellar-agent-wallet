@@ -1370,7 +1370,11 @@ async fn a_commit_under_a_tombstone_of_another_slot_kind_conflicts() {
             Err("the slot-kind step appends no audit row".to_owned())
         }
     }
-    for tool in Tool::ALL {
+    for (tool, slot) in Tool::ALL
+        .into_iter()
+        .map(|t| (t, SlotKind::X402))
+        .chain([(Tool::Claim, SlotKind::Canonical)])
+    {
         let id = fresh_business_id();
         let (run, _clock) = compacted_run(tool, &id, None).await;
         let id = run.args["business_id"].as_str().unwrap().to_owned();
@@ -1381,7 +1385,7 @@ async fn a_commit_under_a_tombstone_of_another_slot_kind_conflicts() {
             &mut audit,
             "slot-kind",
         )
-        .set_tombstone_slot_kind_for_test(&BusinessId::parse(&id).unwrap(), SlotKind::X402)
+        .set_tombstone_slot_kind_for_test(&BusinessId::parse(&id).unwrap(), slot)
         .unwrap();
         assert!(stored, "{tool:?}: the tombstone exists");
         let before = Effects::of(&run.f);
@@ -1391,6 +1395,12 @@ async fn a_commit_under_a_tombstone_of_another_slot_kind_conflicts() {
             result["error"]["code"], "operation.business_id_conflict",
             "{tool:?}: {result}"
         );
+        if slot == SlotKind::Canonical {
+            assert_eq!(
+                result["error"]["message"],
+                "An operation with this business_id is already closed. Its terms can no longer be compared with this call. Ask stellar_transaction_status for this business_id before using a new one."
+            );
+        }
         assert_eq!(run.control.methods(), BEFORE_LOOKUP, "{tool:?}");
         assert_eq!(Effects::of(&run.f), before, "{tool:?}");
     }
@@ -1426,7 +1436,7 @@ async fn a_commit_retried_under_its_tombstone_replays() {
 /// A commit retried under the business id of a tombstone whose preparation
 /// named an explicit fee answers with the stored operation. The explicit fee
 /// differs from the cap bound, so only the identity under the envelope's own
-/// fee per operation matches the tombstone. A claim names no fee.
+/// fee per operation matches the tombstone.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(mainnet_clock)]
@@ -1434,7 +1444,7 @@ async fn a_commit_retried_under_its_tombstone_replays() {
 async fn a_commit_retried_under_a_tombstone_of_an_explicit_fee_replays() {
     use stellar_agent_network::fees::ClassicFeeChoice;
     const FEE: &str = "137";
-    for tool in [Tool::Pay, Tool::CreateAccount, Tool::Trustline] {
+    for tool in Tool::ALL {
         let id = fresh_business_id();
         let (run, _clock) = compacted_run(tool, &id, Some(FEE)).await;
         let profile = run.f.server.security_profile();

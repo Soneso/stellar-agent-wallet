@@ -716,7 +716,17 @@ async fn a_present_empty_nonce_or_zero_expiry_answers_the_nonce_refusal_on_testn
     };
     let _data_root = crate::common::isolated_data_root();
     stellar_agent_test_support::keyring_mock::install().unwrap();
-    let account = stellar_agent_test_support::signed_envelope::account_id_for_seed([5; 32]);
+    let seed = [5; 32];
+    keyring_core::Entry::new("svc", "acct")
+        .unwrap()
+        .set_password(
+            &stellar_strkey::ed25519::PrivateKey(seed)
+                .as_unredacted()
+                .to_string(),
+        )
+        .unwrap();
+    crate::common::store_signer_identity("svc", "acct", seed);
+    let account = stellar_agent_test_support::signed_envelope::account_id_for_seed(seed);
     let other = stellar_agent_test_support::signed_envelope::account_id_for_seed([6; 32]);
     let issuer = stellar_agent_test_support::signed_envelope::account_id_for_seed([7; 32]);
     let balance_id = ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash([0xab; 32]));

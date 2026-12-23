@@ -471,6 +471,7 @@ async fn claim_wire_text() {
     let before = host_seconds();
     let prepare = server
         .call_stellar_claim(StellarClaimArgs {
+            classic_base: None,
             chain_id: "stellar:testnet".to_owned(),
             balance_id: BALANCE_ID_HEX64.to_owned(),
             source_account: Some(claimant.clone()),
@@ -484,7 +485,7 @@ async fn claim_wire_text() {
     let commit = server
         .call_stellar_claim_commit(StellarClaimCommitArgs {
             chain_id: "stellar:testnet".to_owned(),
-            balance_id: BALANCE_ID_HEX64.to_owned(),
+            balance_id: Some(BALANCE_ID_HEX64.to_owned()),
             source_account: Some(claimant),
             nonce: Some(nonce),
             expires_at_unix_ms: Some(expires_at_unix_ms),
@@ -1292,6 +1293,7 @@ async fn claim_commit_skips_prepare_only_floor_off_mainnet() {
     let (_prep_rpc, prep_server) = classic_server(account, seed, entries.clone()).await;
     let prepared_res = prep_server
         .call_stellar_claim(StellarClaimArgs {
+            classic_base: None,
             chain_id: "stellar:testnet".to_owned(),
             balance_id: BALANCE_ID_HEX64.to_owned(),
             source_account: Some(claimant.clone()),
@@ -1315,7 +1317,7 @@ async fn claim_commit_skips_prepare_only_floor_off_mainnet() {
     let commit = server
         .call_stellar_claim_commit(StellarClaimCommitArgs {
             chain_id: "stellar:testnet".to_owned(),
-            balance_id: BALANCE_ID_HEX64.to_owned(),
+            balance_id: Some(BALANCE_ID_HEX64.to_owned()),
             source_account: Some(claimant),
             nonce: Some(nonce),
             expires_at_unix_ms: Some(expires_at_unix_ms),

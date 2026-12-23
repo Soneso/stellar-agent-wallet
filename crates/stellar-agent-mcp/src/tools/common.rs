@@ -5141,7 +5141,6 @@ impl WalletServer {
             self.signed_classic_fee_cap(),
             choice,
             "fee",
-            None,
         )
         .await
         .map_err(Into::into)
@@ -17797,22 +17796,6 @@ pub(crate) mod tests {
                         );
                     }
                 }
-                if tool == Tool::Claim {
-                    // The claim commit reads its balance and source from the
-                    // approved envelope only; the arguments do not steer it.
-                    let mut chain = mismatched.clone();
-                    chain["chain_id"] = serde_json::json!("stellar:testnet");
-                    let error = run.commit_raw(chain).await.unwrap_err();
-                    assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-                    let result = run.commit_with(mismatched).await;
-                    assert_eq!(result["ok"], true, "{result}");
-                    assert_approved_bytes_sent(
-                        run.args["envelope_xdr"].as_str().unwrap(),
-                        &run.control.sent()[0],
-                        false,
-                    );
-                    continue;
-                }
                 assert_refused_before_mint(
                     &run,
                     &run.commit_with(mismatched).await,
@@ -18874,10 +18857,8 @@ pub(crate) mod tests {
                     with_floor(&raw, tool.commit_name(), BALANCE - spent)
                 })
                 .await;
-                // The second preparation signs another envelope, so its
-                // commit could submit; a claim has no argument to change,
-                // and its repeat refuses as already submitted before any
-                // send, so only its code is asserted.
+                // Only the claim repeats identical terms here. Its repeat
+                // refuses as already submitted, so only its code is asserted.
                 let second = run
                     .prepare_variant(|args| match tool {
                         Tool::CreateAccount => args["starting_balance"] = "2 XLM".into(),
@@ -19557,10 +19538,7 @@ pub(crate) mod tests {
                         }
                         let expected = match (tool, conflict) {
                             (_, "fee_approval") => "policy.approval_required",
-                            (_, "sequence") | (Tool::Claim, "fee_sequence") => {
-                                "simulation.divergence"
-                            }
-                            (Tool::Claim, "fee_missing") => "simulation.deadline_invalid",
+                            (_, "sequence") => "simulation.divergence",
                             _ => "fees.percentile_exceeds_cap",
                         };
                         let result = run.commit().await;
@@ -23932,6 +23910,7 @@ pub(super) mod restricted_nonce_tests {
                 "stellar_claim",
                 server
                     .call_stellar_claim(crate::server::StellarClaimArgs {
+                        classic_base: None,
                         chain_id: chain_id.to_owned(),
                         balance_id: balance_id.clone(),
                         source_account: Some(source.clone()),
@@ -24021,7 +24000,7 @@ pub(super) mod restricted_nonce_tests {
                 server
                     .call_stellar_claim_commit(crate::server::StellarClaimCommitArgs {
                         chain_id: chain_id.to_owned(),
-                        balance_id: balance_id.clone(),
+                        balance_id: Some(balance_id.clone()),
                         source_account: Some(source.clone()),
                         nonce: Some("nonce".to_owned()),
                         expires_at_unix_ms: Some(u64::MAX),
@@ -24038,7 +24017,7 @@ pub(super) mod restricted_nonce_tests {
                 server
                     .call_stellar_claim_commit(crate::server::StellarClaimCommitArgs {
                         chain_id: chain_id.to_owned(),
-                        balance_id: balance_id.clone(),
+                        balance_id: Some(balance_id.clone()),
                         source_account: Some(source.clone()),
                         nonce: None,
                         expires_at_unix_ms: None,
@@ -24676,6 +24655,7 @@ pub(super) mod restricted_nonce_tests {
             serde_json::from_str(&prep_pay.content[0].as_text().unwrap().text).unwrap();
         let prep_claim = server
             .call_stellar_claim(crate::server::StellarClaimArgs {
+                classic_base: None,
                 chain_id: "stellar:testnet".to_owned(),
                 balance_id: balance_id.clone(),
                 source_account: Some(source.clone()),
@@ -24802,7 +24782,7 @@ pub(super) mod restricted_nonce_tests {
                 server
                     .call_stellar_claim_commit(crate::server::StellarClaimCommitArgs {
                         chain_id: "stellar:testnet".to_owned(),
-                        balance_id: balance_id.clone(),
+                        balance_id: Some(balance_id.clone()),
                         source_account: Some(source.clone()),
                         nonce: Some(
                             prep_claim_json["data"]["nonce"]

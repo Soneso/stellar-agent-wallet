@@ -218,6 +218,7 @@ async fn a_timed_out_claim_records_the_submission_and_reports_the_hash() {
 
     let sim = server
         .call_stellar_claim(StellarClaimArgs {
+            classic_base: None,
             chain_id: "stellar:testnet".to_owned(),
             balance_id: "ab".repeat(32),
             source_account: Some(claimant_g.clone()),
@@ -236,7 +237,7 @@ async fn a_timed_out_claim_records_the_submission_and_reports_the_hash() {
     let commit = server
         .call_stellar_claim_commit(StellarClaimCommitArgs {
             chain_id: "stellar:testnet".to_owned(),
-            balance_id: "ab".repeat(32),
+            balance_id: Some("ab".repeat(32)),
             source_account: Some(claimant_g),
             nonce: Some(data["nonce"].as_str().expect("nonce").to_owned()),
             expires_at_unix_ms: Some(data["expires_at_unix_ms"].as_u64().expect("expires")),

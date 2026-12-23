@@ -1272,7 +1272,7 @@ const MOVES_VALUE_COMMIT_HANDLER_SOURCES: &[(&str, &str, &str)] = &[
     ),
     (
         "stellar_claim_commit",
-        include_str!("../../src/tools/claim.rs"),
+        include_str!("../../src/tools/pay.rs"),
         ".write_audit()",
     ),
     (
@@ -1393,7 +1393,7 @@ fn every_moves_value_commit_handler_calls_require_value_audit_writer() {
     }
 }
 
-/// The server's `write_audit`, which the four classic commit handlers call,
+/// The server's `write_audit`, which the classic commit paths call,
 /// acquires the anchored audit readiness on a mainnet write and the keyed
 /// `require_value_audit_writer` pre-flight on every other write.
 #[test]
@@ -1473,6 +1473,18 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
         "pay.rs",
         pay,
         "pub(super) async fn stellar_pay_commit_impl(",
+        &["self.commit_on_chain(", "CommitAction::Pay("],
+    );
+    assert_calls_in_order(
+        "claim.rs",
+        include_str!("../../src/tools/claim.rs"),
+        "async fn stellar_claim_commit(",
+        &["self.commit_on_chain(", "CommitAction::Claim("],
+    );
+    assert_calls_in_order(
+        "pay.rs",
+        pay,
+        "pub(super) async fn commit_on_chain(",
         &["self.commit_payment(testnet", "self.commit_payment(mainnet"],
     );
     for read in ["mainnet_authority(", "verify_attestation_gate("] {
@@ -1685,11 +1697,6 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
             "pay.rs",
             include_str!("../../src/tools/pay.rs"),
             "async fn commit_payment<",
-        ),
-        (
-            "claim.rs",
-            include_str!("../../src/tools/claim.rs"),
-            "async fn stellar_claim_commit(",
         ),
         (
             "create_account.rs",
