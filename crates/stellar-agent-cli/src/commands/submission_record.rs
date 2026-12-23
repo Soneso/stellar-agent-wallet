@@ -637,7 +637,7 @@ mod tests {
             fixture.oracle_methods().await,
         ));
         // Identity and readiness, a second readiness check before the build
-        // (pay and claim), the verb's reads, the rebuild's readiness check and
+        // (pay, claim and create), the verb's reads, the rebuild's readiness check and
         // source read, the resolver's probe and reads (a claim rereads its
         // balance), the submit probe, the send.
         let fresh = ["getHealth", "getLedgers"];
@@ -701,7 +701,7 @@ mod tests {
             ),
             (
                 "create",
-                primary_of(&[], &["getLedgerEntries"], &account),
+                primary_of(&fresh, &["getLedgerEntries"], &account),
                 oracle_of(&[]),
             ),
         ];

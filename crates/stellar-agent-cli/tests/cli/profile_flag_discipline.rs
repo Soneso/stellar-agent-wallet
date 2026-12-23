@@ -898,11 +898,6 @@ fn every_seed_and_ledger_resolver_checks_enrollment() {
         ),
         ("commands/pay.rs", "payment_signer", [0, 2, 1, 1, 1]),
         (
-            "commands/accounts/create.rs",
-            "sign_envelope",
-            [0, 2, 1, 1, 1],
-        ),
-        (
             "commands/smart_account/common.rs",
             "resolve_signer_for_role",
             [0, 2, 1, 1, 1],

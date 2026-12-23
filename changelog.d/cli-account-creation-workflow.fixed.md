@@ -1,0 +1,5 @@
+- Refuse a sponsored `accounts create` with a starting balance below two base reserves, zero and negative amounts included, before the policy decision.
+- Refuse a sponsored `accounts create` with `ledger.insufficient_balance` before signing when the sponsor cannot spend the starting balance and the fee.
+- Refuse an invalid `--sponsor` with `validation.address_invalid` before any request.
+- Stop a sponsored `accounts create` on standard testnet before signing if the signed policy changes between evaluation and recording.
+- Refuse `accounts create --fund-with-friendbot` on a protected testnet profile in the Friendbot route itself, before any request or key, besides the write latch.

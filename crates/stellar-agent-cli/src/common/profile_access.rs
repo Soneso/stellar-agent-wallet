@@ -347,8 +347,8 @@ pub(crate) fn profile_access_envelope(err: &ProfileAccessError) -> Envelope<()> 
 ///   continues past a failed attempt for a `ProfileOrigin::Synthesized`
 ///   profile. A host with no platform keyring store, such as a container
 ///   without a Secret Service, therefore never blocks the zero-config
-///   quickstart's signing. Both `pay` and `claim` call [`init_keyring_for_origin`].
-///   Sponsored `accounts create` handles the failure inline.
+///   quickstart's signing. `pay`, `claim` and sponsored `accounts create` call
+///   [`init_keyring_for_origin`].
 /// - The smart-account signing opener
 ///   ([`crate::commands::smart_account::common::open_audit_writer`]) returns a
 ///   keyring store registration failure for a `ProfileOrigin::Persisted`

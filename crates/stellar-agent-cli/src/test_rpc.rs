@@ -1090,6 +1090,19 @@ pub(crate) async fn signers_resolved_by<F: Future>(call: F) -> (F::Output, usize
     (output, resolved)
 }
 
+/// The envelopes `server` was asked to send, base64.
+pub(crate) async fn sent_envelopes(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| serde_json::from_slice::<Value>(&request.body).unwrap())
+        .filter(|body| body["method"] == "sendTransaction")
+        .map(|body| body["params"]["transaction"].as_str().unwrap().to_owned())
+        .collect()
+}
+
 /// Whether `server` received a `sendTransaction`.
 pub(crate) async fn sent(server: &MockServer) -> bool {
     methods(server).await.iter().any(|m| m == "sendTransaction")
@@ -1212,7 +1225,7 @@ pub(crate) mod classic_floor_fixture {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum FloorCase {
         /// The endpoint reports unhealthy once the verb's account read has run,
-        /// failing `classic_floor_source` with `network.endpoint_not_ready`.
+        /// failing `read_floor_source` with `network.endpoint_not_ready`.
         ReadUnhealthy,
         /// The endpoint stays healthy and covered, and the source balance
         /// (`40_000_000`) sits below the signed floor (`50_000_000`), refusing

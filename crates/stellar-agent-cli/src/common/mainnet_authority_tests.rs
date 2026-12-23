@@ -749,92 +749,94 @@ pub(crate) async fn assert_authorized(fixture: &MainnetFixture, approval: bool, 
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[test]
 #[serial_test::serial]
-async fn every_value_verb_follows_the_decision() {
-    let names = [
-        [
-            "authority-pay-allow",
-            "authority-pay-approval",
-            "authority-pay-refused",
-        ],
-        [
-            "authority-claim-allow",
-            "authority-claim-approval",
-            "authority-claim-refused",
-        ],
-        [
-            "authority-create-allow",
-            "authority-create-approval",
-            "authority-create-refused",
-        ],
-        [
-            "authority-trustline-allow",
-            "authority-trustline-approval",
-            "authority-trustline-refused",
-        ],
-    ];
-    for (verb, names) in Verb::ALL.into_iter().zip(names) {
-        for (row, name) in names.into_iter().enumerate() {
-            let approval = row != 0;
-            let spec = verb.spec(name);
-            let spec = if approval {
-                spec
-            } else {
-                spec.rules(vec![verb.rule("allow", "")])
-            };
-            let mut fixture = spec.build().await;
-            fixture.present_with(crate::common::mainnet_presence::driver::credential(
-                stellar_agent_test_support::webauthn::fixture_authenticator(),
-                if row == 1 { 5 } else { 1 },
-            ));
-            let before = signer_resolutions_on_this_thread();
-            let (code, envelope) = verb.run(&fixture).await;
-            if row == 2 {
-                assert_eq!(code, 1, "{envelope}");
-                assert_eq!(envelope["error"]["code"], "approval.presence_invalid");
-                assert_eq!(signer_resolutions_on_this_thread(), before);
-                assert!(fixture.sent_envelopes().await.is_empty());
-                assert_eq!(
-                    fixture.pending_entries().len(),
-                    1,
-                    "the parked entry stays with its durable record"
-                );
-                assert!(fixture.audit_rows("approval_attested").is_empty());
-            } else {
-                assert_eq!(code, 0, "{envelope}");
-                assert_eq!(signer_resolutions_on_this_thread(), before + 1);
-                assert_authorized(&fixture, approval, if approval { verb.index() } else { 0 })
-                    .await;
+fn every_value_verb_follows_the_decision() {
+    crate::test_rpc::on_body_stack(|| async {
+        let names = [
+            [
+                "authority-pay-allow",
+                "authority-pay-approval",
+                "authority-pay-refused",
+            ],
+            [
+                "authority-claim-allow",
+                "authority-claim-approval",
+                "authority-claim-refused",
+            ],
+            [
+                "authority-create-allow",
+                "authority-create-approval",
+                "authority-create-refused",
+            ],
+            [
+                "authority-trustline-allow",
+                "authority-trustline-approval",
+                "authority-trustline-refused",
+            ],
+        ];
+        for (verb, names) in Verb::ALL.into_iter().zip(names) {
+            for (row, name) in names.into_iter().enumerate() {
+                let approval = row != 0;
+                let spec = verb.spec(name);
+                let spec = if approval {
+                    spec
+                } else {
+                    spec.rules(vec![verb.rule("allow", "")])
+                };
+                let mut fixture = spec.build().await;
+                fixture.present_with(crate::common::mainnet_presence::driver::credential(
+                    stellar_agent_test_support::webauthn::fixture_authenticator(),
+                    if row == 1 { 5 } else { 1 },
+                ));
+                let before = signer_resolutions_on_this_thread();
+                let (code, envelope) = verb.run(&fixture).await;
+                if row == 2 {
+                    assert_eq!(code, 1, "{envelope}");
+                    assert_eq!(envelope["error"]["code"], "approval.presence_invalid");
+                    assert_eq!(signer_resolutions_on_this_thread(), before);
+                    assert!(fixture.sent_envelopes().await.is_empty());
+                    assert_eq!(
+                        fixture.pending_entries().len(),
+                        1,
+                        "the parked entry stays with its durable record"
+                    );
+                    assert!(fixture.audit_rows("approval_attested").is_empty());
+                } else {
+                    assert_eq!(code, 0, "{envelope}");
+                    assert_eq!(signer_resolutions_on_this_thread(), before + 1);
+                    assert_authorized(&fixture, approval, if approval { verb.index() } else { 0 })
+                        .await;
+                }
+                assert_eq!(fixture.ceremonies().len(), usize::from(approval));
             }
-            assert_eq!(fixture.ceremonies().len(), usize::from(approval));
         }
-    }
-    for (verb, name) in Verb::ALL.into_iter().zip([
-        "authority-pay-hold",
-        "authority-claim-hold",
-        "authority-create-hold",
-        "authority-trustline-hold",
-    ]) {
-        let fixture = verb
-            .spec(name)
-            .rules(vec![verb.rule("allow", "")])
-            .primary(verb.ledger().with_script(|method, _, _| {
-                (method == "getTransaction").then(|| {
-                    json!({
-                        "status": "FAILED", "latestLedger": 1006, "oldestLedger": 1,
-                        "resultXdr": "AAAAAAAAAGT////7AAAAAA=="
+        for (verb, name) in Verb::ALL.into_iter().zip([
+            "authority-pay-hold",
+            "authority-claim-hold",
+            "authority-create-hold",
+            "authority-trustline-hold",
+        ]) {
+            let fixture = verb
+                .spec(name)
+                .rules(vec![verb.rule("allow", "")])
+                .primary(verb.ledger().with_script(|method, _, _| {
+                    (method == "getTransaction").then(|| {
+                        json!({
+                            "status": "FAILED", "latestLedger": 1006, "oldestLedger": 1,
+                            "resultXdr": "AAAAAAAAAGT////7AAAAAA=="
+                        })
                     })
-                })
-            }))
-            .build()
-            .await;
-        let (code, envelope) = verb.run(&fixture).await;
-        assert_eq!(code, 1, "{envelope}");
-        assert_eq!(envelope["error"]["code"], "submission.tx_timeout");
-        assert_eq!(fixture.pending_reservations(), 1);
-        assert_authorized(&fixture, false, 0).await;
-    }
+                }))
+                .build()
+                .await;
+            let (code, envelope) = verb.run(&fixture).await;
+            assert_eq!(code, 1, "{envelope}");
+            assert_eq!(envelope["error"]["code"], "submission.tx_timeout");
+            assert_eq!(fixture.pending_reservations(), 1);
+            assert_authorized(&fixture, false, 0).await;
+        }
+    });
 }
 
 /// The presence answers a mainnet commit of every value verb meets: each
@@ -1100,15 +1102,10 @@ async fn cli_policy_refusals_render_once_at_the_boundary() {
     assert!(!body.contains("unexpected_decision()"));
     assert!(body.contains("MainnetAuthority::from_decision(&decision, None)"));
     assert!(body.contains("AuthorityRefusal::Internal(error)"));
-    for source in [
-        include_str!("../commands/pay.rs"),
-        include_str!("../commands/trustline.rs"),
-        include_str!("../commands/accounts/create.rs"),
-    ] {
-        let start = source.find("evaluate_mainnet_policy(").unwrap();
-        let boundary = &source[start..start + source[start..].find("\n}").unwrap()];
-        assert_eq!(boundary.matches("render_authority_refusal(").count(), 1);
-    }
+    let source = include_str!("../commands/pay.rs");
+    let start = source.find("evaluate_mainnet_policy(").unwrap();
+    let boundary = &source[start..start + source[start..].find("\n}").unwrap()];
+    assert_eq!(boundary.matches("render_authority_refusal(").count(), 1);
 }
 
 /// Under a decision that requires approval, every mainnet value verb refuses
@@ -1211,102 +1208,104 @@ async fn assert_refused_before_confirmation(
 /// `[mainnet]` table, a removed policy file and a removed enablement entry
 /// each refuse before the confirmation and any signer. With the removed
 /// file or entry put back, the same verb commits.
-#[tokio::test(flavor = "current_thread")]
+#[test]
 #[serial_test::serial]
-async fn every_value_verb_refuses_without_the_signed_policy_or_enablement() {
-    let names = [
-        [
-            "unsigned-pay-table",
-            "unsigned-pay-file",
-            "unsigned-pay-enable",
-        ],
-        [
-            "unsigned-claim-table",
-            "unsigned-claim-file",
-            "unsigned-claim-enable",
-        ],
-        [
-            "unsigned-create-table",
-            "unsigned-create-file",
-            "unsigned-create-enable",
-        ],
-        [
-            "unsigned-trustline-table",
-            "unsigned-trustline-file",
-            "unsigned-trustline-enable",
-        ],
-    ];
-    for (verb, [table, file, enable]) in Verb::ALL.into_iter().zip(names) {
-        let context = format!("{} without the mainnet table", verb.name());
-        let fixture = verb.spec(table).pre_enable().build().await;
-        let before = signer_resolutions_on_this_thread();
-        let (exit, envelope) = verb.run(&fixture).await;
-        assert_refused_before_confirmation(
-            &context,
-            &fixture,
-            exit,
-            &envelope,
-            "network.mainnet_write_forbidden",
-            before,
-        )
-        .await;
-        drop(fixture);
+fn every_value_verb_refuses_without_the_signed_policy_or_enablement() {
+    crate::test_rpc::on_body_stack(|| async {
+        let names = [
+            [
+                "unsigned-pay-table",
+                "unsigned-pay-file",
+                "unsigned-pay-enable",
+            ],
+            [
+                "unsigned-claim-table",
+                "unsigned-claim-file",
+                "unsigned-claim-enable",
+            ],
+            [
+                "unsigned-create-table",
+                "unsigned-create-file",
+                "unsigned-create-enable",
+            ],
+            [
+                "unsigned-trustline-table",
+                "unsigned-trustline-file",
+                "unsigned-trustline-enable",
+            ],
+        ];
+        for (verb, [table, file, enable]) in Verb::ALL.into_iter().zip(names) {
+            let context = format!("{} without the mainnet table", verb.name());
+            let fixture = verb.spec(table).pre_enable().build().await;
+            let before = signer_resolutions_on_this_thread();
+            let (exit, envelope) = verb.run(&fixture).await;
+            assert_refused_before_confirmation(
+                &context,
+                &fixture,
+                exit,
+                &envelope,
+                "network.mainnet_write_forbidden",
+                before,
+            )
+            .await;
+            drop(fixture);
 
-        let context = format!("{} without the policy file", verb.name());
-        let mut fixture = verb.spec(file).build().await;
-        let policy = std::fs::read(fixture.policy_path()).unwrap();
-        std::fs::remove_file(fixture.policy_path()).unwrap();
-        let before = signer_resolutions_on_this_thread();
-        let (exit, envelope) = verb.run(&fixture).await;
-        assert_refused_before_confirmation(
-            &context,
-            &fixture,
-            exit,
-            &envelope,
-            match verb {
-                Verb::Trustline => "trustline.policy_engine_unavailable",
-                _ => "policy.engine_unavailable",
-            },
-            before,
-        )
-        .await;
-        std::fs::write(fixture.policy_path(), policy).unwrap();
-        fixture.present_with(crate::common::mainnet_presence::driver::fixture_credential());
-        let (exit, envelope) = verb.run(&fixture).await;
-        assert_eq!(exit, 0, "{context} restored: {envelope}");
-        assert_eq!(fixture.sent_envelopes().await.len(), 1, "{context}");
-        drop(fixture);
+            let context = format!("{} without the policy file", verb.name());
+            let mut fixture = verb.spec(file).build().await;
+            let policy = std::fs::read(fixture.policy_path()).unwrap();
+            std::fs::remove_file(fixture.policy_path()).unwrap();
+            let before = signer_resolutions_on_this_thread();
+            let (exit, envelope) = verb.run(&fixture).await;
+            assert_refused_before_confirmation(
+                &context,
+                &fixture,
+                exit,
+                &envelope,
+                match verb {
+                    Verb::Trustline => "trustline.policy_engine_unavailable",
+                    _ => "policy.engine_unavailable",
+                },
+                before,
+            )
+            .await;
+            std::fs::write(fixture.policy_path(), policy).unwrap();
+            fixture.present_with(crate::common::mainnet_presence::driver::fixture_credential());
+            let (exit, envelope) = verb.run(&fixture).await;
+            assert_eq!(exit, 0, "{context} restored: {envelope}");
+            assert_eq!(fixture.sent_envelopes().await.len(), 1, "{context}");
+            drop(fixture);
 
-        let context = format!("{} without the enablement", verb.name());
-        let mut fixture = verb.spec(enable).build().await;
-        let entry = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
-            &fixture.profile().policy_window_state_key_id,
-        );
-        let value = keyring_core::Entry::new(&entry.service, &entry.account)
-            .unwrap()
-            .get_password()
-            .unwrap();
-        fixture.delete_keyring_entry(&entry);
-        let before = signer_resolutions_on_this_thread();
-        let (exit, envelope) = verb.run(&fixture).await;
-        assert_refused_before_confirmation(
-            &context,
-            &fixture,
-            exit,
-            &envelope,
-            "profile.mainnet_enablement_invalid",
-            before,
-        )
-        .await;
-        keyring_core::Entry::new(&entry.service, &entry.account)
-            .unwrap()
-            .set_password(&value)
-            .unwrap();
-        fixture.present_with(crate::common::mainnet_presence::driver::fixture_credential());
-        let (exit, envelope) = verb.run(&fixture).await;
-        assert_eq!(exit, 0, "{context} restored: {envelope}");
-        assert_eq!(fixture.sent_envelopes().await.len(), 1, "{context}");
-    }
+            let context = format!("{} without the enablement", verb.name());
+            let mut fixture = verb.spec(enable).build().await;
+            let entry = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+                &fixture.profile().policy_window_state_key_id,
+            );
+            let value = keyring_core::Entry::new(&entry.service, &entry.account)
+                .unwrap()
+                .get_password()
+                .unwrap();
+            fixture.delete_keyring_entry(&entry);
+            let before = signer_resolutions_on_this_thread();
+            let (exit, envelope) = verb.run(&fixture).await;
+            assert_refused_before_confirmation(
+                &context,
+                &fixture,
+                exit,
+                &envelope,
+                "profile.mainnet_enablement_invalid",
+                before,
+            )
+            .await;
+            keyring_core::Entry::new(&entry.service, &entry.account)
+                .unwrap()
+                .set_password(&value)
+                .unwrap();
+            fixture.present_with(crate::common::mainnet_presence::driver::fixture_credential());
+            let (exit, envelope) = verb.run(&fixture).await;
+            assert_eq!(exit, 0, "{context} restored: {envelope}");
+            assert_eq!(fixture.sent_envelopes().await.len(), 1, "{context}");
+        }
+    });
 }
 
 /// Whether the stored window still holds the reservation `id`.

@@ -11,6 +11,8 @@
 //! The four MCP classic commit tools submit through one shared helper. Each
 //! tool's file owes exactly one call to that helper, and the helper's file is
 //! a covered source whose seam calls carry the recorders.
+//!
+//! A payment commit authorizes, then obtains the witness, then executes.
 
 #![allow(clippy::expect_used, clippy::panic, reason = "source-scan assertions")]
 
@@ -50,8 +52,8 @@ const ALLOWED_NONE: &[(&str, usize, &str)] = &[
 ];
 
 /// The callee names of the submission seam: the submit layer's own entry
-/// point, and the injected submission step of the trustline verb, which
-/// production fills with that entry point and which takes the same six
+/// point, and the injected submission step of sponsored `accounts create`,
+/// which production fills with that entry point and which takes the same six
 /// arguments. The recorder is the last argument.
 const SEAM_CALLEES: &[&str] = &["submit_transaction_and_wait", "submit_and_wait"];
 
@@ -124,8 +126,6 @@ const REQUIRED_FILES: &[&str] = &[
     "crates/stellar-agent-pool/src/init.rs",
     "crates/stellar-agent-pool/src/submit.rs",
     "crates/stellar-agent-network/src/payment.rs",
-    "crates/stellar-agent-cli/src/commands/trustline.rs",
-    "crates/stellar-agent-cli/src/commands/accounts/create.rs",
     "crates/stellar-agent-cli/src/commands/smart_account/execute.rs",
     "crates/stellar-agent-cli/src/commands/smart_account/timelock/execute.rs",
     "crates/stellar-agent-cli/src/commands/smart_account/timelock/schedule.rs",
@@ -1069,6 +1069,26 @@ impl<'ast> Visit<'ast> for RecorderSites {
 }
 
 #[test]
+fn a_payment_commit_authorizes_before_the_witness_and_the_execution() {
+    let file = "crates/stellar-agent-network/src/payment.rs";
+    let source = std::fs::read_to_string(workspace_root().join(file)).expect("source file");
+    stellar_agent_test_support::source_order::assert_calls_in_order(
+        file,
+        &source,
+        "pub async fn commit<",
+        &[
+            "checked_rebuild_intent(",
+            "= match self {",
+            "authorize(&envelope",
+            "finalize_canonical(",
+            "obtain_classic_witness_bound(",
+            "obtain_classic_witness(",
+            "execute(decision",
+        ],
+    );
+}
+
+#[test]
 fn every_value_submission_carries_a_recorder() {
     let root = workspace_root();
     let mut files = Vec::new();
@@ -1193,7 +1213,7 @@ fn every_value_submission_carries_a_recorder() {
     );
     let count: usize = found.values().map(Vec::len).sum();
     assert!(
-        count >= 28,
-        "expected at least 28 submission/recorder sites, found {count}"
+        count >= 26,
+        "expected at least 26 submission/recorder sites, found {count}"
     );
 }

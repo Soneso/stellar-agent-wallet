@@ -214,9 +214,8 @@ pub(crate) fn staged_mode_refusal(
 /// this check on that client before the first such read, so an endpoint
 /// serving another network never supplies a value the verb signs. The submit
 /// layer checks the sending client again before the send. Each check gets its
-/// own budget, `timeout` from the moment it starts. The verbs
-/// `accounts create` and `trustline` pass
-/// [`PRE_SEND_BUDGET`](stellar_agent_network::PRE_SEND_BUDGET), so their
+/// own budget, `timeout` from the moment it starts. `accounts create` passes
+/// [`PRE_SEND_BUDGET`](stellar_agent_network::PRE_SEND_BUDGET), so its
 /// `--timeout-seconds` bounds only the send and the confirmation poll; `pool
 /// init` passes its own flag.
 ///

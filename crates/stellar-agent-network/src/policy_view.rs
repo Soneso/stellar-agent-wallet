@@ -137,6 +137,24 @@ pub fn pay_policy_args(
     ])
 }
 
+/// Builds the `stellar_create_account` policy args. Account creation debits
+/// the native asset and carries no memo.
+#[must_use]
+pub fn create_policy_args(
+    starting_balance_stroops: i64,
+    destination: &str,
+) -> serde_json::Map<String, serde_json::Value> {
+    serde_json::Map::from_iter([
+        (
+            "starting_balance_stroops".to_owned(),
+            starting_balance_stroops.to_string().into(),
+        ),
+        ("destination".to_owned(), destination.into()),
+        ("memo_kind".to_owned(), "none".into()),
+        ("memo".to_owned(), serde_json::Value::Null),
+    ])
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // AccountViewAdapter
 // ─────────────────────────────────────────────────────────────────────────────

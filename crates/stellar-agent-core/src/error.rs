@@ -2433,6 +2433,18 @@ pub enum ValidationError {
         profile: String,
     },
 
+    /// The starting balance of a new account is below two base reserves, the
+    /// least an account holds without a reserve sponsor.
+    ///
+    /// # Wire code
+    ///
+    /// `"validation.starting_balance_below_reserve"`.
+    #[error("the starting balance of a new account must be at least {minimum}, two base reserves")]
+    StartingBalanceBelowReserve {
+        /// Two base reserves.
+        minimum: crate::StellarAmount,
+    },
+
     /// A mainnet value call names no business id.
     ///
     /// # Wire code
@@ -2891,6 +2903,7 @@ impl ValidationError {
             Self::ResetWindowStateOpenAuthorizations { .. } => {
                 "profile.reset_window_state_open_authorizations"
             }
+            Self::StartingBalanceBelowReserve { .. } => "validation.starting_balance_below_reserve",
             Self::BusinessIdRequired => "validation.business_id_required",
             Self::BusinessIdInvalid => "validation.business_id_invalid",
             // Operation and reset taxonomy codes on validation-class variants:
@@ -5354,6 +5367,12 @@ mod tests {
             (
                 ValidationError::WindowChainUnverifiable,
                 "policy.window_chain_unverifiable",
+            ),
+            (
+                ValidationError::StartingBalanceBelowReserve {
+                    minimum: crate::StellarAmount::from_stroops(10_000_000),
+                },
+                "validation.starting_balance_below_reserve",
             ),
             (
                 ValidationError::BusinessIdRequired,

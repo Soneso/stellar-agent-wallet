@@ -13,8 +13,9 @@
 //!    an un-parseable nonce returns `nonce.expired`: its nonce parse precedes
 //!    its attestation gate.
 //! 5. Commit `stellar_pay_commit` with `Allow` engine, a valid envelope, no
-//!    attestation fields, and an un-parseable nonce returns `nonce.expired`:
-//!    under `Allow` the attestation gate is a no-op and the nonce parse refuses.
+//!    attestation fields, and an un-parseable nonce returns
+//!    `simulation.divergence`: under `Allow` the attestation gate is a no-op, and
+//!    the rebuild refuses before the nonce parse.
 //! 6. `dispatch_gate` with `RequireApproval` engine returns a non-error outcome
 //!    (indirectly verified: the simulate call does NOT return a `policy.deny.*`
 //!    error when the engine says RequireApproval — it returns a tool result with
@@ -284,7 +285,7 @@ async fn stellar_pay_commit_require_approval_no_attestation_is_blocked() {
         memo_id: None,
         memo_hash_hex: None,
         memo_return_hex: None,
-        // Unparseable nonce: triggers nonce.expired before attestation gate.
+        // Unparseable, and never read: the attestation gate refuses first.
         nonce: Some("not-a-valid-nonce".to_owned()),
         expires_at_unix_ms: Some(9_999_999_999_000),
         envelope_xdr: Some(envelope_xdr),
@@ -357,15 +358,15 @@ async fn stellar_create_account_commit_require_approval_no_attestation_is_blocke
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Test 5: stellar_pay_commit with Allow + absent attestation passes the
-// attestation gate and refuses at the nonce parse
+// attestation gate and refuses at the rebuild
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// When the dispatch gate returns `Allow`, the attestation gate is a no-op.
 ///
 /// The commit carries a valid payment envelope and no attestation fields, so
 /// it passes the endpoint check, the account reads, the policy gate, and the
-/// attestation gate. The un-parseable nonce then refuses with `nonce.expired`.
-/// An attestation gate that fired under `Allow` would refuse with
+/// attestation gate. The rebuild then refuses the envelope's stale fields,
+/// before the un-parseable nonce is read. An attestation gate that fired under `Allow` would refuse with
 /// `policy.approval_required` instead.
 #[tokio::test]
 #[serial]
@@ -401,12 +402,13 @@ async fn stellar_pay_commit_allow_engine_no_attestation_gate() {
     let result = server
         .call_stellar_pay_commit(commit_args)
         .await
-        .expect("the nonce refusal is a tool result, not a protocol error");
+        .expect("the rebuild's refusal is a tool result, not a protocol error");
     let (code, _message, text) = crate::common::assert_business_envelope(&result);
     assert_eq!(
-        code, "nonce.expired",
-        "under Allow the attestation gate passes and the nonce parse refuses: {text}"
+        code, "simulation.divergence",
+        "under Allow the attestation gate passes and the rebuild refuses: {text}"
     );
+    assert!(text.contains("re-built envelope"), "{text}");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -326,8 +326,8 @@ The grant lease spans nonce consumption, final resolution and submission.
 Submission holds it through the send, any oracle reads and the complete outcome report.
 Final resolution independently checks intent, exact grant facts and grant expiry.
 The commit reuses the catch-up source account and obtains one witness over the
-final rebuilt bytes. A witness or final cap, margin or grant refusal before
-nonce consumption leaves the original nonce usable. A later resolver or
+final rebuilt bytes. A witness, endpoint, signer or final cap, margin or grant
+refusal before nonce consumption leaves the original nonce usable. A later resolver or
 revalidation failure after consumption leaves it spent even if nothing is signed.
 
 Legacy envelope-only records retain their original bound and byte equality.
@@ -403,7 +403,9 @@ carry the `envelope_xdr` produced by a prior `stellar_pay` simulate call, and it
 are decoded authoritatively from that envelope.
 If the first-invoke gate fires, the call returns
 `toolset.first_invoke_approval_required` with the approval nonce; once a grant
-exists, the composed payment policies determine whether consent is required. For a
+exists, the composed payment policies determine whether consent is required. A
+payment commit with only one of `approval_nonce` and `approval_attestation`
+answers `policy.approval_required` and queues nothing. For a
 `sign-rule-create` toolset, `action: "stellar_rule_create_commit"` takes the same
 gated route, and the operator attestation over the proposal is always required.
 That route requires `args.approval_nonce` from `stellar_rule_create` and refuses

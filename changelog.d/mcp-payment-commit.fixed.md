@@ -1,0 +1,1 @@
+- Refuse a toolset payment commit that supplies only one of `approval_nonce` and `approval_attestation` with `policy.approval_required`, without queueing an approval.

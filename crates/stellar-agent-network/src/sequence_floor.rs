@@ -180,7 +180,7 @@ async fn catch_up(
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
@@ -195,12 +195,12 @@ mod tests {
     /// In-memory [`SequenceFloorHook`] for tests: a plain `HashMap` behind a
     /// `std::sync::Mutex`, matching the "brief, non-blocking lock" discipline
     /// the trait's docs require of implementations.
-    struct FakeHook {
+    pub(crate) struct FakeHook {
         floors: Mutex<HashMap<String, i64>>,
     }
 
     impl FakeHook {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 floors: Mutex::new(HashMap::new()),
             }

@@ -277,9 +277,9 @@ At the mainnet signature stage, the message also says:
 
 ### Submit-layer network binding
 
-The submit layer does not take the declared network on trust. Before sending, it asks the endpoint which network it serves and which protocol it runs, on the client that sends. That answer is authoritative. `pay`, `claim`, sponsored `accounts create`, `trustline`, and `pool init` ask the same question earlier, on that same client, before the first read whose answer they sign or gate on. That read is the fee, the sequence, the claim entry, a policy view, or the reservation reconcile. Ordinary submission refuses a mainnet endpoint with `network.mainnet_write_forbidden`. Authorized submission verifies its bound context. One reporting a different network than declared is refused with `network.endpoint_network_mismatch`. One whose identity cannot be established is refused with `network.endpoint_identity_unavailable`, and a submit-layer read that does not answer within the 30-second pre-send budget with `network.pre_send_timeout`. A signed simulation may already have reached the endpoint. One that answers the identity request with HTTP 401 or 403 is refused with `network.rpc_credential_refused`. The check is retried with bounded backoff inside the pre-send budget and never falls back to the declaration. An answer that does not parse, and a 401 or 403 answer, is not retried. After the identity check the same verbs except `pool init` check that the endpoint reports a healthy status and that its latest ledger closed within 60 seconds of the host clock, and refuse with `network.endpoint_not_ready` (or `wallet.clock_error` on clock failure) otherwise. The check runs before the first account read, and on mainnet all four verbs re-check readiness after operator consent immediately before authorization minting. Mainnet `pay` and `claim` also repeat it with a fresh deadline after reservation reconciliation, policy reload, and operation start. The source account read shares that fresh deadline. On testnet and mainnet, a matched floor on these four verbs adds a readiness check and observed source read under a separate readiness deadline. The mainnet summary of a canonical record renders the stored intent and has no ledger line. The summary of an envelope record names the ledger of the last check before the build.
+The submit layer does not take the declared network on trust. Before sending, it asks the endpoint which network it serves and which protocol it runs, on the client that sends. That answer is authoritative. `pay`, `claim`, sponsored `accounts create`, `trustline`, and `pool init` ask the same question earlier, on that same client, before the first read whose answer they sign or gate on. That read is the fee, the sequence, the claim entry, a policy view, or the reservation reconcile. Ordinary submission refuses a mainnet endpoint with `network.mainnet_write_forbidden`. Authorized submission verifies its bound context. One reporting a different network than declared is refused with `network.endpoint_network_mismatch`. One whose identity cannot be established is refused with `network.endpoint_identity_unavailable`, and a submit-layer read that does not answer within the 30-second pre-send budget with `network.pre_send_timeout`. A signed simulation may already have reached the endpoint. One that answers the identity request with HTTP 401 or 403 is refused with `network.rpc_credential_refused`. The check is retried with bounded backoff inside the pre-send budget and never falls back to the declaration. An answer that does not parse, and a 401 or 403 answer, is not retried. After the identity check the same verbs except `pool init` check that the endpoint reports a healthy status and that its latest ledger closed within 60 seconds of the host clock, and refuse with `network.endpoint_not_ready` (or `wallet.clock_error` on clock failure) otherwise. The check runs before the first account read, and on mainnet all four verbs re-check readiness after operator consent immediately before authorization minting. Mainnet `pay`, `claim`, and sponsored `accounts create` also repeat it with a fresh deadline after reservation reconciliation, policy reload, and operation start. The source account read shares that fresh deadline. On testnet and mainnet, a matched floor on these four verbs adds a readiness check and observed source read under a separate readiness deadline. The mainnet summary of a canonical record renders the stored intent and has no ledger line. The summary of an envelope record names the ledger of the last check before the build.
 
-An endpoint refusal precedes every refusal that follows a read: a missing account or claim entry, a policy denial, the audit pre-flight, and the amount, asset, and fee checks. `pool init` runs its audit pre-flight before the check. The full payment pipeline validates the asset and amount before endpoint identity and reservation reconciliation. Fee validation follows reconciliation. A `claim` or `trustline` refused at the early check carries no preview. Each check gets a budget of its own: the 30-second pre-send budget on `pay`, `claim`, `accounts create`, and `trustline`, and `--timeout-seconds` on `pool init`. `--build-only` checks before its reads. `--sign-only` checks before the account reads of an envelope it decodes and signs an envelope it cannot decode without any request.
+An endpoint refusal precedes every refusal that follows a read: a missing account or claim entry, a policy denial, the audit pre-flight, and the amount, asset, and fee checks. `pool init` runs its audit pre-flight before the check. The full payment pipeline validates the asset and amount before endpoint identity and reservation reconciliation. A sponsored creation also validates both accounts there; on standard testnet it reads the sponsor before the reconcile. Fee validation follows reconciliation. A `claim` or `trustline` refused at the early check carries no preview. Each check gets a budget of its own: the 30-second pre-send budget on `pay`, `claim`, `accounts create`, and `trustline`, and `--timeout-seconds` on `pool init`. `--build-only` checks before its reads. `--sign-only` checks before the account reads of an envelope it decodes and signs an envelope it cannot decode without any request.
 
 This release supports protocol versions 29 and 30. Profile-aware probes enforce this range on protected testnet and mainnet. Standard testnet and matching custom-passphrase probes log a warning outside it. Ordinary submission refuses mainnet before this rule. Public mainnet write probes without `mainnet-write` refuse before any request. Protected-testnet runtime writes remain latched.
 
@@ -293,23 +293,25 @@ Account-management group. Subcommands: `create`, `deploy-c`.
 
 ### `accounts create [NEW_G_STRKEY] [flags]`
 
-Creates a new account in one of two mutually exclusive modes: sponsored `CreateAccount`, or Friendbot funding. Sponsored mode signs with the sponsor key; Friendbot mode signs nothing. Configured sponsored mainnet creation requires feature-enabled authorization. Friendbot refuses mainnet with `network.friendbot_mainnet_forbidden`. Mainnet requires an existing destination G-strkey. Feature-on `--generate` uses `accounts.create.generate_refused_on_mainnet` after the signer flags and the mainnet write context are checked, so their refusals answer first; feature-off builds refuse before all of them with `network.mainnet_write_forbidden`.
+Creates a new account in one of two mutually exclusive modes: sponsored `CreateAccount`, or Friendbot funding. Sponsored mode signs with the sponsor key. Friendbot mode signs nothing and needs no key. Configured sponsored mainnet creation requires feature-enabled authorization. Friendbot refuses mainnet with `network.friendbot_mainnet_forbidden` and protected testnet with `profile.protected_writes_unavailable`. Sponsored creation on a protected profile requires an existing destination G-strkey. On mainnet, feature-on `--generate` uses `accounts.create.generate_refused_on_mainnet` after the signer flags and the mainnet write context are checked, so their refusals answer first; feature-off builds refuse before all of them with `network.mainnet_write_forbidden`.
 
-Argument groups (parser-enforced): mode (exactly one) `--sponsor` xor `--fund-with-friendbot`; account (exactly one) positional `<NEW_G_STRKEY>` xor `--generate`; signer (sponsored) `--secret-env` xor `--sign-with-ledger`.
+Argument groups (parser-enforced): mode (exactly one) `--sponsor` xor `--fund-with-friendbot`; account (exactly one) positional `<NEW_G_STRKEY>` xor `--generate`; signer (sponsored, at most one) `--secret-env` xor `--sign-with-ledger`. Standard testnet needs a signer flag. A protected profile without one signs with the enrolled keyring seed.
 
 | Flag / arg | Meaning | Default |
 |---|---|---|
 | `<NEW_G_STRKEY>` (positional) | G-strkey of the account to create | none |
-| `--generate` | Mint a fresh ed25519 keypair in-process; returns G- and S-strkey in JSON (`data.secret_key`, never in `table`, never logged) | `false` |
+| `--generate` | Mint a fresh ed25519 keypair in-process; only successful JSON output returns the S-strkey (`data.secret_key`, never in `table`, never logged) | `false` |
 | `--sponsor <G_STRKEY>` | Sponsor/source for `CreateAccount` | none |
-| `--starting-balance <AMOUNT>` | Starting balance with units, e.g. `"5 XLM"` (sponsored mode) | none |
-| `--secret-env <VAR>` | Env-var name holding sponsor S-strkey; refused on protected profiles; mainnet signs with the enrolled seed in the keyring | none |
+| `--starting-balance <AMOUNT>` | Starting balance with units, e.g. `"5 XLM"` (sponsored mode); at least two base reserves (1 XLM) | none |
+| `--secret-env <VAR>` | Env-var name holding sponsor S-strkey; refused on protected profiles | none |
 | `--sign-with-ledger` / `--account-index <INDEX>` | Ledger signer / BIP index | `false` / `0` |
-| `--fund-with-friendbot` | Fund via Friendbot (testnet only) | `false` |
+| `--fund-with-friendbot` | Fund via Friendbot (standard testnet only) | `false` |
 | `--friendbot-url <URL>` | Friendbot endpoint (Friendbot mode); validated against the allow-list (`friendbot.stellar.org`, `friendbot-futurenet.stellar.org`), refusing others with `network.rpc_unreachable` | `https://friendbot.stellar.org` |
 | `--network` / `--fee` / `--timeout-seconds` / `--rpc-url` / `--output` | shared (sponsored mode) | as above |
 
-The sponsor public key must match the public key derived from the signer. `--generate` prints the new account's seed in `data.secret_key`; the command output holds the seed, so do not write it to a log or a shared terminal.
+The sponsor public key must match the public key derived from the signer. An invalid `--sponsor` refuses with `validation.address_invalid` before any request. A sponsored creation refuses a starting balance below two base reserves (1 XLM), zero and negative amounts included, with `validation.starting_balance_below_reserve` before any request. After the policy decision, a sponsor that cannot spend the starting balance and the fee above its own reserve refuses with `ledger.insufficient_balance`. This check precedes the fee cap. If the signed policy changes between its evaluation and the submission record on standard testnet, the creation refuses with `submission.record_unavailable` before the signer. On mainnet the business id lookup precedes the sponsor read and the fee read. A repeated id resumes an operation that can still go on, such as one waiting for approval; the run then reads the sponsor and an `auto` fee again and can sign and send. For any other operation it prints the stored state without those reads.
+
+`--generate` prints the new account's seed in `data.secret_key`; the command output holds the seed, so do not write it to a log or a shared terminal. A run that fails after the send returns no seed, although the account can exist. To exclude that loss, create and save the key first and pass its G-strkey.
 
 In the operator's terminal, run this line on its own, paste the sponsor seed when prompted, and press Enter. The line reads the seed from the terminal, so the operator runs it, not the agent.
 
@@ -328,6 +330,9 @@ Sponsored creation checks its selected fee against
 One sponsor observation on the primary feeds the witness and envelope
 sequence. Policy uses it unless a matched balance floor requires another
 observed sponsor read with retained reservations.
+On a protected profile, the rebuild before signing reads the sponsor again for
+the sequence and the witness. The authorization resolver then reads it once more
+for the policy.
 The submission separately reads the sponsor's signer set to
 verify the signature binding. The starting balance determines whether the
 witness is required, with a native floor of 1000 XLM.
@@ -529,6 +534,18 @@ loading the signer. Its default fee comes from `classic_fee_per_op_stroops`, or 
 unset. Cap refusals distinguish the profile fee from the built-in default.
 Only an absent issuer produces `trustline.gate_refused`; other issuer read
 errors retain their own codes and scrubbed messages.
+The issuer and source reads end at the readiness deadline and then refuse with
+`network.endpoint_not_ready`.
+On standard testnet, when policy supplies value effects, the command reloads the
+signed policy after signing. A changed policy digest refuses with
+`trustline.submit_failed` before reservation or submission.
+The profile's keyring signer must be the `--from` account. Any other key, such
+as an additional signer of the account, is refused: on standard testnet with
+`auth.signer_key_mismatch` when the signer loads, and on mainnet
+earlier with `auth.enrolled_identity_unusable`, before the confirmation.
+Mainnet reads the clawback opt-in again after the confirmation. When no valid
+opt-in is left, the command refuses with
+`trustline.clawback_opt_in_required` before it loads the signer.
 The JSON result includes `cross_check`; the pending row carries a passed
 witness.
 Witness, signing, and submission refusals carry `error.details.preview` after preview approval.

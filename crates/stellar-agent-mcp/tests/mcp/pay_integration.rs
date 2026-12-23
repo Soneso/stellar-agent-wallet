@@ -1695,11 +1695,10 @@ async fn mainnet_profile_commit_refuses_with_mainnet_write_forbidden() {
 /// `Decision::Allow`, `dispatch_gate` returns `Ok(DispatchOutcome::Allow)`
 /// and the commit step proceeds past the policy gate.
 ///
-/// The commit step is expected to fail at the nonce gate — the nonce `"dGVzdA"`
-/// is too short to verify as a valid HMAC-minted 48-byte blob, so `nonce.expired`
-/// is the expected post-policy-gate error.  The key assertion is the absence of
+/// The commit step then refuses with `audit.chain_key_unavailable`, because the
+/// fixture stores no audit chain key.  The key assertion is the absence of
 /// `policy.engine_required`, which proves the V1 engine was consulted and
-/// returned Allow before the nonce gate was reached.
+/// returned Allow before the audit pre-flight was reached.
 #[tokio::test]
 #[serial]
 async fn policy_v1_engine_allow_rule_passes_gate() {
@@ -1736,15 +1735,15 @@ async fn policy_v1_engine_allow_rule_passes_gate() {
     let result = server
         .call_stellar_pay_commit(args)
         .await
-        .expect("commit reaches the nonce gate, surfaced as Ok(is_error) envelope");
+        .expect("commit reaches the audit pre-flight, surfaced as Ok(is_error) envelope");
     let (code, _message, _text) = crate::common::assert_business_envelope(&result);
     assert_ne!(
         code, "policy.engine_required",
         "V1 Allow path must NOT emit policy.engine_required"
     );
     assert_eq!(
-        code, "nonce.expired",
-        "V1 Allow path must reach the nonce gate (proof of gate-pass)"
+        code, "audit.chain_key_unavailable",
+        "V1 Allow path must reach the audit pre-flight (proof of gate-pass)"
     );
 }
 
@@ -1940,32 +1939,16 @@ async fn commit_returns_nonce_expired_on_wrong_length_nonce() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Commit step: divergence check
+// Commit step: account read failure
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Commit step with a tampered `envelope_xdr` that doesn't match the presented
-/// nonce returns `simulation.divergence`.
+/// Commit step whose source read fails refuses with that read's code.
 ///
-/// This test uses a validly-encoded 48-byte nonce (all zeros) so the handler
-/// reaches the divergence check after the nonce parse step.  The HMAC check
-/// will fail before divergence for a real nonce — but the divergence check
-/// fires before the HMAC in the handler's new-account divergence check order.
-///
-/// For the pay commit handler the order is:
-///   1. policy gate
-///   2. chain_id
-///   3. strkeys
-///   4. nonce parse
-///   5. asset parse
-///   6. memo parse
-///   7. source account fetch + re-build
-///   8. divergence check
-///   9. HMAC
-///
-/// This test exercises the path up to step 7/8. Its mock RPC passes the
-/// endpoint check and then answers the account fetch with a JSON-RPC error,
-/// so the divergence check is NOT reached here. The test confirms the commit
-/// passes validation and the endpoint check and fails on the account fetch.
+/// The handler verifies the endpoint, reads the accounts, runs the policy gate,
+/// rebuilds the envelope and obtains the witness before it parses the nonce.
+/// Here the mock RPC passes the endpoint check and answers the first account
+/// read with a JSON-RPC error. The commit reaches neither the divergence check
+/// nor the nonce.
 #[tokio::test]
 #[serial]
 async fn commit_handles_rpc_error_during_rebuild() {
@@ -2005,7 +1988,7 @@ async fn commit_handles_rpc_error_during_rebuild() {
     let profile = testnet_profile_with_rpc(&mock_server.uri());
     let server = WalletServer::new(profile).expect("WalletServer::new");
 
-    // Use a validly-encoded 48-byte zero nonce so the parse step succeeds.
+    // A well-formed nonce, so only the account read can refuse.
     use base64::Engine;
     let zero_nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0u8; 48]);
 
@@ -2129,12 +2112,25 @@ async fn commit_invalid_memo_parse_matches_nonce_hmac_wire_response() {
     let _data_root = crate::common::isolated_data_root();
     keyring_mock::install().expect("mock keyring store init");
     install_test_nonce_key(46);
+    // The signer loads before the nonce is verified, so the key must exist.
+    let seed = [0x46_u8; 32];
+    keyring_core::Entry::new("svc", "acct")
+        .expect("Entry::new")
+        .set_password(&sstrkey_for_seed(seed))
+        .expect("set_password");
+    crate::common::store_signer_identity("svc", "acct", seed);
+    let source = gstrkey_for_seed(seed);
+    let envelope = stellar_agent_test_support::SignedTestEnvelope::builder(seed)
+        .unsigned()
+        .sequence(101)
+        .amount_stroops(100_000_000)
+        .build();
 
     let mock_server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(AccountOnlyResponder {
-            account_key_xdr: account_ledger_key_xdr(SOURCE_G),
-            account_xdr: account_entry_xdr_with_seq(SOURCE_G, 100_000_000_000, 0, 100),
+            account_key_xdr: account_ledger_key_xdr(&source),
+            account_xdr: account_entry_xdr_with_seq(&source, 100_000_000_000, 0, 100),
         })
         .mount(&mock_server)
         .await;
@@ -2146,8 +2142,8 @@ async fn commit_invalid_memo_parse_matches_nonce_hmac_wire_response() {
     let zero_nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0u8; 48]);
     let base_args = StellarPayCommitArgs {
         chain_id: "stellar:testnet".to_owned(),
-        source: SOURCE_G.to_owned(),
-        destination: DEST_G.to_owned(),
+        source,
+        destination: envelope.destination().to_owned(),
         amount: Some(serde_json::from_str(r#""10 XLM""#).unwrap()),
         amount_in_stroops: None,
         asset: "native".to_owned(),
@@ -2157,7 +2153,7 @@ async fn commit_invalid_memo_parse_matches_nonce_hmac_wire_response() {
         memo_return_hex: None,
         nonce: Some(zero_nonce),
         expires_at_unix_ms: Some(3_000_000_000_000),
-        envelope_xdr: Some(valid_payment_envelope_b64()),
+        envelope_xdr: Some(envelope.envelope_xdr().to_owned()),
         approval_nonce: None,
         approval_attestation: None,
         business_id: None,

@@ -5,10 +5,9 @@
 //! [`CheckedWriteContext`]. The write latch keeps every verb from reaching it
 //! on protected testnet.
 //!
-//! A verb builds its unsigned envelope, evaluates the verified policy, checks
-//! the fee and obtains its witness in its own mainnet pipeline. It then hands
-//! the result to [`authorize_and_submit`], which runs the same order for all
-//! four verbs:
+//! The envelope arrives unsigned, with its fee checked, its policy evaluated
+//! and its witness obtained. [`authorize_and_submit`] then runs the same order
+//! for all four verbs:
 //!
 //! 1. the enrolled signer proof, which reads the identity record and never a
 //!    seed;
@@ -17,7 +16,8 @@
 //!    operational check, and a canonical record's shows its stored intent;
 //! 3. for a canonical record, the rebuild of its envelope from the stored
 //!    intent with a fresh sequence, fee, deadline and oracle check;
-//! 4. the consent drain, the audit readiness, and the recorder preparation;
+//! 4. the second read of the verb's own consent, the consent drain, the audit
+//!    readiness, and the recorder preparation;
 //! 5. the authorization mint and the operation attempt, committed as
 //!    `Sending` before any signature: a canonical record mints inside the
 //!    attempt's begin, an envelope record mints, then begins;
@@ -54,6 +54,7 @@ use stellar_agent_network::operation_entry::{
     next_attempt_link, preparation_intent, rebuild_canonical,
 };
 use stellar_agent_network::operational::OperationalReport;
+use stellar_agent_network::payment::ConsentRecheck;
 use stellar_agent_network::policy_state::{OperationHandle, PersistedWindowStore};
 use stellar_agent_network::submission_flow::{
     AuthorizedSubmissionRequest, sign_and_submit_authorized,
@@ -235,9 +236,9 @@ pub(crate) struct MainnetWriteRequest<'a, C: CheckedChain> {
     /// The independent witness, when one was obtained.
     pub(crate) witness: Option<&'a CrossCheckWitness>,
     /// What the last operational check before the build observed on
-    /// `client`; its deadline bounds the build's pre-send reads. Pay and
-    /// claim run that check after reconciliation, the policy reload and the
-    /// operation start; trustline and account creation run their only check
+    /// `client`; its deadline bounds the build's pre-send reads. Pay,
+    /// account creation and claim run that check after reconciliation, the
+    /// policy reload and the operation start; trustline runs its only check
     /// before them. The submission observation reuses this report, and an
     /// envelope record's summary names its ledger.
     pub(crate) ledger: OperationalReport,
@@ -249,6 +250,8 @@ pub(crate) struct MainnetWriteRequest<'a, C: CheckedChain> {
     /// confirmation. Without them the run signs `unsigned_xdr`, which the
     /// resolver refuses for a canonical record.
     pub(crate) rebuild: Option<RebuildInputs<'a>>,
+    /// Reads the verb's own consent again between the rebuild and the mint.
+    pub(crate) recheck: Option<&'a ConsentRecheck<'a>>,
 }
 
 /// A checked submission whose primary endpoint reported success.
@@ -461,6 +464,7 @@ where
         ledger,
         operation,
         rebuild,
+        recheck,
     } = req;
     stellar_agent_network::signing::envelope_signing::check_envelope_address_forms(unsigned_xdr)
         .map_err(|e| Envelope::<()>::err(&e))?;
@@ -579,6 +583,10 @@ where
         None => (unsigned_xdr, cross_check_witness),
     };
 
+    if let Some(recheck) = recheck {
+        recheck(profile, &policy.verified)
+            .map_err(|envelope| render_mainnet_refusal(envelope, RenderStage::SignatureWithheld))?;
+    }
     drain_consent_rows_before_signing(profile, name)
         .map_err(|e| refused(context, PipelineStep::ConsentDrain, &e, verb, None))?;
     consent_delivered(
@@ -1103,6 +1111,7 @@ mod tests {
                 },
                 operation: &handle,
                 rebuild: None,
+                recheck: None,
             })
             .await;
             let Err(envelope) = result else {
@@ -1219,6 +1228,7 @@ mod tests {
             },
             operation: &handle,
             rebuild: None,
+            recheck: None,
         })
         .await;
         let Err(refusal) = result else {
@@ -1753,9 +1763,13 @@ mod tests {
         );
         let mut changed = fixture.profile().clone();
         changed.policy.engine = stellar_agent_core::profile::schema::PolicyEngineKind::Noop;
-        assert_eq!(
-            refusal(require_v1_engine("pay", &admit(&changed).unwrap()).unwrap_err()),
-            "network.mainnet_write_forbidden"
+        let refused = require_v1_engine("pay", &admit(&changed).unwrap()).unwrap_err();
+        let refused = refused.error.unwrap();
+        assert_eq!(refused.code, "network.mainnet_write_forbidden");
+        assert!(
+            refused.message.contains("profile enable-protections"),
+            "{}",
+            refused.message
         );
 
         let context = admit(fixture.profile()).unwrap();
@@ -1789,7 +1803,7 @@ mod tests {
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn protected_testnet_signs_and_submits_through_the_checked_body() {
-        use crate::commands::pay;
+        use crate::commands::{accounts::create, pay};
         use crate::common::mainnet_presence::driver;
         use crate::common::profile_access::ProfileOrigin;
         use stellar_agent_core::approval::mainnet_fixtures::{
@@ -1797,7 +1811,12 @@ mod tests {
         };
         use stellar_xdr::{Limits, ReadXdr as _, TransactionEnvelope};
         const SEED: [u8; 32] = [8; 32];
-        for (approval, timeout) in [(false, false), (true, false), (false, true)] {
+        for (approval, timeout, creates) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
             let envelope = stellar_agent_test_support::SignedTestEnvelope::builder(SEED)
                 .muxed_destination_id(7)
                 .time_bounds(
@@ -1806,7 +1825,7 @@ mod tests {
                 )
                 .build();
             let recipient = stellar_agent_test_support::SignedTestEnvelope::builder(SEED).build();
-            let name = format!("cli-testnet-write-{approval}-{timeout}");
+            let name = format!("cli-testnet-write-{approval}-{timeout}-{creates}");
             let fixture =
                 MainnetConsentFixture::with_chain_profile(&name, Caip2::Testnet, |profile| {
                     profile.mcp_signer_default.account = envelope.source().to_owned();
@@ -1826,6 +1845,12 @@ mod tests {
                     .replace("\"require_approval\"", "\"allow\"")
                     .replace("ttl_secs = 3600", "");
             }
+            if creates {
+                body = body
+                    .replace("\"stellar_pay\"", "\"stellar_create_account\"")
+                    .replace("max_stroops = \"100\"", "max_stroops = \"100000000000\"")
+                    .replace("max_stroops = \"200\"", "max_stroops = \"100000000000\"");
+            }
             fixture.write_signed(&body);
             let profile = fixture.profile();
             let chain_key = &profile.audit_log_hash_chain_key_id;
@@ -1844,6 +1869,93 @@ mod tests {
                 set_test_routes(&[(ENDPOINT_HOST, &rpc.uri()), (ORACLE_HOST, &rpc.uri())]);
             let _presence = driver::install(driver::fixture_credential());
             let (capture, _capture) = WarningCapture::capture(Some("stellar_agent"));
+            let network = NetworkContext::from_profile(profile);
+            let resolved = ResolvedProfileName::from_flag(&name);
+            if creates {
+                // One id serves every run: only the affordable creation may
+                // record an operation, and a later one meets that record
+                // before the sponsor read.
+                for (account, balance, refusal, reads_sponsor) in [
+                    (
+                        "--generate",
+                        "1 XLM",
+                        "accounts.create.generate_refused_on_mainnet",
+                        false,
+                    ),
+                    (
+                        recipient.destination(),
+                        "9999 XLM",
+                        "ledger.insufficient_balance",
+                        true,
+                    ),
+                    (recipient.destination(), "1 XLM", "", true),
+                    (
+                        recipient.destination(),
+                        "2 XLM",
+                        "operation.business_id_conflict",
+                        false,
+                    ),
+                ] {
+                    let args = create::tests::try_parse_create(&[
+                        "create",
+                        account,
+                        "--profile",
+                        &name,
+                        "--sponsor",
+                        envelope.source(),
+                        "--starting-balance",
+                        balance,
+                        "--business-id",
+                        &name,
+                        "--output",
+                        "json",
+                    ])
+                    .unwrap();
+                    let start = crate::test_rpc::methods(&rpc).await.len();
+                    let code = create::run_admitted(
+                        &args,
+                        envelope.source(),
+                        &resolved,
+                        profile,
+                        ProfileOrigin::Persisted,
+                        &network,
+                        || Ok(()),
+                    )
+                    .await;
+                    let response = crate::test_rpc::last_rendered();
+                    assert_eq!(
+                        code,
+                        i32::from(!refusal.is_empty()),
+                        "{response} {:?}",
+                        capture.seen()
+                    );
+                    assert_eq!(
+                        response["error"]["code"].as_str().unwrap_or_default(),
+                        refusal,
+                        "{response}"
+                    );
+                    assert_eq!(
+                        crate::test_rpc::methods(&rpc).await[start..]
+                            .iter()
+                            .any(|m| m == "getLedgerEntries"),
+                        reads_sponsor,
+                        "{refusal}"
+                    );
+                }
+                let sent = crate::test_rpc::sent_envelopes(&rpc).await;
+                let TransactionEnvelope::Tx(tx) = crate::test_rpc::bounds::decode(&sent[0]) else {
+                    panic!("expected a V1 transaction")
+                };
+                let stellar_xdr::OperationBody::CreateAccount(op) = &tx.tx.operations[0].body
+                else {
+                    panic!("expected an account creation")
+                };
+                assert_eq!((op.starting_balance, tx.tx.fee), (10_000_000, 100));
+                assert!(matches!(tx.tx.cond, stellar_xdr::Preconditions::Time(_)));
+                let audit = std::fs::read_to_string(fixture.audit_path()).unwrap();
+                assert!(audit.contains("\"stellar_create_account\""), "{audit}");
+                continue;
+            }
             let mut args = pay::tests::try_parse_pay(&[
                 "pay",
                 envelope.destination(),
@@ -1862,8 +1974,6 @@ mod tests {
                 "json",
             ])
             .unwrap();
-            let network = NetworkContext::from_profile(profile);
-            let resolved = ResolvedProfileName::from_flag(&name);
             let run = async |args: &pay::PayArgs| {
                 pay::run_admitted(
                     args,

@@ -1167,21 +1167,30 @@ supplied. `stellar_dex_quote` requires a `chain_id` but never matches it
 against the profile; it selects the router from it.
 
 The four classic MCP commits obtain a witness after their policy and fee checks
-and before the audit pre-flight, nonce consumption, and signer load.
+and before the audit pre-flight. The nonce follows, in one of these orders:
+
+- A payment finds its submission record and checks the signer, then consumes the
+  nonce, reads the enrollment again and signs. On a protected profile the endpoint's
+  readiness, the enrollment, the receipts and the spending window come before the
+  nonce, and the key loads at the signature. On standard testnet the key loads
+  before the nonce.
+- The other three commits check the enrollment on a protected profile, consume the
+  nonce, then find the record and load the signer.
+
 Canonical direct and toolset commits obtain one witness over the final rebuilt
-envelope after policy, fee and deadline selection, before audit pre-flight,
-nonce consumption and signing. A toolset continuation authenticates its original
+envelope after policy, fee and deadline selection, before the audit pre-flight. A toolset continuation authenticates its original
 preparation proof; a direct canonical commit needs no nonce.
 Results include `cross_check`; the pending row carries a passed witness.
 Trustline and claim commits are unvalued. Standard testnet without an oracle reports
 `skipped`; a configured but unavailable oracle refuses `network.witness_unavailable`.
 Disagreements refuse `simulation.divergence`. Credential failures keep
 `network.rpc_credential_refused` or the keyring code of the oracle credential
-read (`auth.keyring_*`). A witness or final cap, margin or grant refusal before
-nonce consumption leaves the nonce usable; a later resolver or revalidation
-failure after consumption leaves it spent.
-The nonce expiry is checked against the clock read after the witness, so a nonce
-that expires while the oracle answers refuses `nonce.expired`.
+read (`auth.keyring_*`). A refusal before nonce consumption leaves the nonce
+usable. A later refusal, such as one of the resolver or of the second enrollment
+read, leaves it spent.
+The nonce expiry is checked against a clock read after the audit pre-flight. A
+payment reads that clock after the signer check, before it waits for the replay
+window. A nonce that expires while the oracle answers refuses `nonce.expired`.
 
 ### Cross-check status and reason
 

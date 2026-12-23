@@ -1,4 +1,6 @@
-//! The commit of a canonical classic operation.
+//! The commit of a canonical account creation, trustline or claim, and the
+//! lookup of every canonical classic operation. A payment commits through the
+//! payment workflow of `stellar-agent-network`.
 //!
 //! A canonical preparation stores the lasting intent under its business id.
 //! The commit looks the id up, rebuilds the envelope from the stored intent
@@ -7,16 +9,12 @@
 //! record: its approval record or a fresh policy decision. The deadline is
 //! the earlier of 120 seconds after the rebuild and the last whole second
 //! strictly before the authority's end, which for a successor is also
-//! bounded by the record's execution end. Toolset commits also retain the
-//! original invocation proof and clip the deadline to the grant's end.
-//! Direct commits need no process nonce and can continue after a restart.
+//! bounded by the record's execution end. A commit needs no process nonce and
+//! can continue after a restart.
 
 use rmcp::model::{CallToolResult, Content};
-use serde_json::{Value, json};
+use serde_json::json;
 use stellar_agent_core::approval::ClassicIntent;
-use stellar_agent_core::audit_log::ValueLegRecord;
-use stellar_agent_core::policy::v1::AccountIdentityView;
-use stellar_agent_core::profile::receipt::DestinationFields;
 use stellar_agent_network::cross_check::{AccountObservation, ClassicInputs};
 use stellar_agent_network::fees::ClassicFeeChoice;
 use stellar_agent_network::mainnet::MainnetConsumer;
@@ -51,24 +49,6 @@ pub(super) struct CanonicalCommit<'a> {
     /// The oracle observations of the operation; the rebuild replaces the
     /// source observation with its own read.
     pub(super) witness_inputs: ClassicInputs,
-    /// The account the policy's identity criteria read: a payment's
-    /// destination base account; `None` for the other tools and for a
-    /// destination that does not exist.
-    pub(super) identity_view: Option<&'a dyn AccountIdentityView>,
-    /// Whether the commit is a payment, whose audit legs record the SHA-256
-    /// of the complete destination and whose result names the destination of
-    /// the sent envelope.
-    pub(super) payment: bool,
-    /// The original invocation proof and verified grant for a toolset payment.
-    pub(super) toolset: Option<ToolsetCommit<'a>>,
-}
-
-/// A toolset invocation's original proof, separate from its rebuilt candidate.
-pub(super) struct ToolsetCommit<'a> {
-    pub(super) context: super::pay::ToolsetPaymentContext,
-    pub(super) envelope: &'a str,
-    pub(super) nonce: &'a str,
-    pub(super) expires_at_ms: u64,
 }
 
 /// The source observation a commit hands to the rebuild, which replaces it
@@ -84,7 +64,7 @@ pub(super) fn placeholder_source(intent: &ClassicIntent) -> AccountObservation {
 }
 
 /// Checks the clipped toolset candidate before any lease or nonce use.
-fn check_toolset_candidate(
+pub(super) fn check_toolset_candidate(
     envelope: &str,
     intent: &ClassicIntent,
     fee_cap: u32,
@@ -177,23 +157,20 @@ impl WalletServer {
     /// fee check and of the rebuild name the envelope as the fee's source. The
     /// policy gate evaluates the rebuilt envelope's arguments with the source
     /// read before the rebuild, which requests a trustline intent's trustline
-    /// as the envelope route does, and a payment's destination view. A matched
-    /// balance floor on the commit, preparation, or applicable outer toolset
-    /// rule supplies one observed source view to those evaluations; the
-    /// stricter of the commit's, preparation's and applicable outer toolset
-    /// decisions governs. A
+    /// as the envelope route does. A matched balance floor on the commit or
+    /// preparation rule supplies one observed source view to those
+    /// evaluations; the stricter of the two decisions governs. A
     /// proof must be the consent to the stored intent. The signed deadline is
     /// the earlier of 120 seconds after the rebuild and the last whole second
     /// strictly before the authority's end, which for a successor is also
-    /// bounded by the record's execution end and any verified toolset grant.
-    /// The authorization is minted
+    /// bounded by the record's execution end. The authorization is minted
     /// inside the attempt's begin.
     ///
     /// # Errors
     ///
     /// The call's whole answer as a tool result: the rebuild's endpoint, fee
     /// and oracle refusals, the policy and authority refusals, and the
-    /// submission's refusals. After the preceding restriction, source and fee
+    /// submission's refusals. After the preceding source and fee
     /// checks pass, a rebuilt field differing from stored intent renders
     /// `simulation.divergence`.
     pub(super) async fn canonical_commit(
@@ -224,7 +201,7 @@ impl WalletServer {
         client: &stellar_agent_network::StellarRpcClient,
         target: &CanonicalTarget,
         readiness_deadline: tokio::time::Instant,
-        mut commit: CanonicalCommit<'_>,
+        commit: CanonicalCommit<'_>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let profile = self.security_profile();
         let intent = &target.intent;
@@ -314,16 +291,12 @@ impl WalletServer {
         )
         .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
         args["chain_id"] = serde_json::Value::String(commit.chain_id.to_owned());
-        let mut floor_tools = vec![commit.commit_tool, commit.prepare_tool];
-        if commit.toolset.is_some() {
-            floor_tools.push("stellar_toolset_invoke");
-        }
         let floor = match self
             .classic_floor_source_requesting(
                 client,
                 &rebuilt.account().account_id,
                 &requested,
-                &floor_tools,
+                &[commit.commit_tool, commit.prepare_tool],
             )
             .await
         {
@@ -332,15 +305,8 @@ impl WalletServer {
         };
         let adapter = crate::policy_adapter::AccountViewAdapter::new(&source_view);
         let view = FloorSource::view_or(floor.as_ref(), &adapter);
-        let identity_view = commit.identity_view;
         let outcome = match self
-            .dispatch_gate_with_views(
-                commit.commit_tool,
-                &args,
-                commit.chain_id,
-                Some(view),
-                identity_view,
-            )
+            .dispatch_gate_with_views(commit.commit_tool, &args, commit.chain_id, Some(view), None)
             .await
         {
             Ok(outcome) => outcome,
@@ -353,45 +319,13 @@ impl WalletServer {
                 &args,
                 commit.chain_id,
                 Some(view),
-                identity_view,
+                None,
             )
             .await
         {
             Ok(outcome) => outcome,
             Err(error) => return error.into_result(),
         };
-        let outcome = match commit.toolset.as_mut() {
-            Some(toolset) => match self
-                .toolset_governing_outcome(
-                    outcome,
-                    toolset.context.outer.take(),
-                    &toolset.context.toolset,
-                    &toolset.context.action,
-                    &args,
-                    commit.chain_id,
-                    Some(view),
-                    identity_view,
-                )
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(error) => return error.into_result(),
-            },
-            None => outcome,
-        };
-        if let Some(toolset) = &commit.toolset
-            && !(commit.proof.nonce.is_some() && commit.proof.attestation.is_some())
-            && let DispatchOutcome::RequireApproval(approval) = &outcome
-        {
-            return self
-                .queue_toolset_payment(
-                    (toolset.envelope, toolset.nonce, toolset.expires_at_ms),
-                    Some(target.handle.id()),
-                    &outcome,
-                    &approval.request,
-                )
-                .await;
-        }
         let mut witness = None;
         let expected = stellar_agent_core::approval::witness::ApprovalExpectation {
             kind: intent.approved_kind(),
@@ -432,10 +366,7 @@ impl WalletServer {
                 policy.governing_until_ms()
             }
         }
-        .min(target.handle.execution_expires_at_ms().unwrap_or(u64::MAX))
-        .min(commit.toolset.as_ref().map_or(u64::MAX, |toolset| {
-            toolset.context.grant.expires_at_unix_ms()
-        }));
+        .min(target.handle.execution_expires_at_ms().unwrap_or(u64::MAX));
         let rebuilt = match stellar_agent_network::operation_entry::finalize_canonical(
             context,
             &rebuild_request,
@@ -448,45 +379,16 @@ impl WalletServer {
             Err(error) => return Ok(crate::tools::common::endpoint_refusal_result(&error)),
         };
         let envelope = rebuilt.unsigned_envelope_b64.as_str();
-        if commit.toolset.is_some()
-            && let Err(result) = check_toolset_candidate(envelope, intent, fee_cap)
-        {
-            return Ok(result);
-        }
-        // Candidate mutations exercise final resolution after entry validation.
-        #[cfg(any(test, feature = "test-helpers"))]
-        let rebuilt = {
-            let mut rebuilt = rebuilt;
-            candidate_hook::apply(&mut rebuilt.unsigned_envelope_b64);
-            rebuilt
-        };
-        let envelope = rebuilt.unsigned_envelope_b64.as_str();
         let effects = match &outcome {
             DispatchOutcome::Allow(allowed) => allowed.value_effects.clone(),
             DispatchOutcome::RequireApproval(approval) => approval.value_effects.clone(),
-        };
-        #[cfg(any(test, feature = "test-helpers"))]
-        let effects = if commit.payment {
-            super::pay::sized_effects_hook::take().or(effects)
-        } else {
-            effects
         };
         let legs = effects
             .as_ref()
             .map_or(&[][..], |effects| effects.legs())
             .iter()
-            .map(|leg| {
-                if commit.payment && leg.destination.is_some() {
-                    ValueLegRecord::from_payment_leg(leg)
-                } else {
-                    Ok(leg.into())
-                }
-            })
-            .collect::<Result<Vec<_>, _>>();
-        let legs = match legs {
-            Ok(legs) => legs,
-            Err(error) => return Ok(ledger_err_result(&error)),
-        };
+            .map(Into::into)
+            .collect();
         let (audit_writer, readiness) = match self.write_audit() {
             Ok(write) => write,
             Err(error) => return Ok(ledger_err_result(&error)),
@@ -501,64 +403,14 @@ impl WalletServer {
                 ));
             }
         };
-        // The lease spans original-proof consumption and the complete submission.
-        // Audit readiness and the final clipped rebuild precede both steps.
-        let (execution, restriction, nonce_id) = if let Some(toolset) = commit.toolset {
-            let nonce = match stellar_agent_nonce::Nonce::from_base64(toolset.nonce) {
-                Ok(nonce) => nonce,
-                Err(_) => {
-                    return Ok(super::common::commit_path_error_result(
-                        "nonce parse failed",
-                    ));
-                }
-            };
-            let restriction = match self.lease_toolset_grant(&toolset.context, &args) {
-                Ok(lease) => self.toolset_restriction(lease),
-                Err(result) => return Ok(result),
-            };
-            let execution = match self.nonce_execution(Some(guard)) {
-                Ok(execution) => execution,
-                Err(result) => return Ok(result),
-            };
-            if let Err(error) = super::common::commit_envelope_and_verify_nonce_with_candidate(
-                &self.nonce_mint,
-                &self.replay_window,
-                &nonce,
-                toolset.envelope,
-                toolset.expires_at_ms,
-                commit.chain_id,
-                commit.commit_tool,
-                now_ms,
-                Some(&restriction),
-                Some((rebuilt.max_time_s, authority_end_ms)),
-            )
-            .await
-            {
-                return error.into_result();
-            }
-            if let Some(prepared) = self
-                .prepared_payments
-                .lock()
-                .await
-                .get_mut(&nonce.to_base64())
-            {
-                prepared.consumed = true;
-            }
-            (
-                execution,
-                Some(restriction),
-                Some(super::common::nonce_id_prefix(&nonce)),
-            )
-        } else {
-            match guard.execution() {
-                Ok(guard) => (Some(guard), None, None),
-                Err(result) => return Ok(result),
-            }
+        let execution = match guard.execution() {
+            Ok(guard) => guard,
+            Err(result) => return Ok(result),
         };
         let floor_hook = crate::sequence_floor::hook(&self.sequence_floor);
         let submitted = crate::tools::submission_record::sign_and_submit_classic(
             self,
-            execution.as_ref(),
+            Some(&execution),
             Some(&authority),
             readiness,
             commit.consumer,
@@ -579,7 +431,7 @@ impl WalletServer {
                     stellar_agent_core::policy::v1::ValueClass::Value,
                 ),
                 audit: std::sync::Arc::clone(&audit_writer),
-                nonce_id,
+                nonce_id: None,
                 approval_nonce: commit.proof.nonce.clone(),
                 approval_dir: self.resolve_approval_dir().ok(),
                 now_ms,
@@ -590,7 +442,8 @@ impl WalletServer {
             rebuilt.cross_check.witness(),
             Some(&floor_hook),
             Some(&target.handle),
-            restriction,
+            None,
+            None::<crate::tools::submission_record::NoConsume>,
         )
         .await;
         let result = match submitted {
@@ -602,16 +455,6 @@ impl WalletServer {
             "ledger": result.ledger,
             "cross_check": rebuilt.cross_check.view(),
         });
-        if commit.payment
-            && let (Some(view), Ok(Value::Object(fields))) = (
-                view.as_object_mut(),
-                serde_json::to_value(DestinationFields(
-                    stellar_agent_network::operation_entry::envelope_result_destinations(envelope),
-                )),
-            )
-        {
-            view.extend(fields);
-        }
         crate::tools::business_entry::echo_business_id(&mut view, Some(&target.business_id));
         let json = stellar_agent_core::envelope::Envelope::ok(view)
             .to_json_pretty()
@@ -626,10 +469,11 @@ pub(super) mod candidate_hook {
     type Edit = fn(&mut String);
     pub(in crate::tools) static NEXT: Mutex<Option<Edit>> = Mutex::new(None);
 
-    pub(super) fn apply(envelope: &mut String) {
+    pub(in crate::tools) fn applied(mut envelope: String) -> String {
         if let Some(edit) = NEXT.lock().unwrap_or_else(PoisonError::into_inner).take() {
-            edit(envelope);
+            edit(&mut envelope);
         }
+        envelope
     }
 }
 

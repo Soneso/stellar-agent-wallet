@@ -933,7 +933,11 @@ impl MainnetFixture {
 
         let mut document = format!(
             "version = {}\nscope = \"profile:{name}\"\n",
-            if spec.enable { 2 } else { 1 }
+            if spec.enable || spec.rules.iter().any(|r| r.contains("balance_floor")) {
+                2
+            } else {
+                1
+            }
         );
         for rule in &spec.rules {
             document.push('\n');
@@ -1369,15 +1373,7 @@ impl MainnetFixture {
 
     /// The envelopes the primary was asked to send, base64.
     pub(crate) async fn sent_envelopes(&self) -> Vec<String> {
-        self.primary
-            .received_requests()
-            .await
-            .unwrap()
-            .iter()
-            .map(|request| serde_json::from_slice::<Value>(&request.body).unwrap())
-            .filter(|body| body["method"] == "sendTransaction")
-            .map(|body| body["params"]["transaction"].as_str().unwrap().to_owned())
-            .collect()
+        crate::test_rpc::sent_envelopes(&self.primary).await
     }
 
     /// Asserts that `envelope` carries exactly one signature, verifying

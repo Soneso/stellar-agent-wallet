@@ -219,8 +219,10 @@ Commit step: verifies the nonce, re-builds the envelope for divergence check, si
 **Fee cap:** Before signing, the presented envelope's per-operation fee is
 checked against the effective signed/profile `classic_max_fee_per_op_stroops`. A fee above the
 cap returns `fees.percentile_exceeds_cap` with a message naming the envelope's
-fee; prepare the transaction again with a fee within the cap. A mainnet action
-without an effective cap returns `validation.mainnet_fee_cap_required`.
+fee. Prepare the transaction again with a fee within the cap. If an operation
+record stores the envelope, first let the record's window end, then prepare under
+a new `business_id`. A mainnet action without an effective cap returns
+`validation.mainnet_fee_cap_required`.
 
 **Error codes:** `nonce.expired`, `nonce.replayed`, `simulation.divergence`,
 `fees.percentile_exceeds_cap`, `validation.mainnet_fee_cap_required`,
@@ -295,7 +297,7 @@ After compaction the original envelope can supply an explicit fee, but a policy 
 A compacted payment returning `operation.business_id_conflict` may already have paid. Check `stellar_transaction_status` with the original `business_id` before using a new one.
 A retry of an older envelope record with different payment arguments returns `simulation.divergence`.
 
-Canonical commits obtain one witness over the final rebuilt envelope. A witness or final cap, margin or grant refusal before nonce consumption leaves the original nonce usable; a later resolver or revalidation failure after consumption leaves it spent even if nothing is signed.
+Canonical commits obtain one witness over the final rebuilt envelope, and exact-envelope commits over the presented one. A direct commit by `business_id` has no nonce. For the others, a refusal of the witness, the endpoint, the submission record, the first enrollment check, or the final cap, margin or grant leaves the nonce usable, and every refusal after the consumption leaves it spent, even if nothing is signed. The consumption precedes the second enrollment read, the authorization and the signature.
 
 **Arguments:**
 - `chain_id` (string, required): CAIP-2 chain identifier.
@@ -326,8 +328,10 @@ other failed destination read refuses with the read's own code.
 **Fee cap:** Before signing, the presented envelope's per-operation fee is
 checked against the effective signed/profile `classic_max_fee_per_op_stroops`. A fee above the
 cap returns `fees.percentile_exceeds_cap` with a message naming the envelope's
-fee; prepare the transaction again with a fee within the cap. A mainnet action
-without an effective cap returns `validation.mainnet_fee_cap_required`.
+fee. Prepare the transaction again with a fee within the cap. If an operation
+record stores the envelope, first let the record's window end, then prepare under
+a new `business_id`. A mainnet action without an effective cap returns
+`validation.mainnet_fee_cap_required`.
 
 **Error codes:** `nonce.expired`, `nonce.replayed`, `simulation.divergence`,
 `fees.percentile_exceeds_cap`, `validation.mainnet_fee_cap_required`,
@@ -408,8 +412,10 @@ with a reason. A witness refusal keeps the nonce usable.
 **Fee cap:** Before signing, the presented envelope's per-operation fee is
 checked against the effective signed/profile `classic_max_fee_per_op_stroops`. A fee above the
 cap returns `fees.percentile_exceeds_cap` with a message naming the envelope's
-fee; prepare the transaction again with a fee within the cap. A mainnet action
-without an effective cap returns `validation.mainnet_fee_cap_required`.
+fee. Prepare the transaction again with a fee within the cap. If an operation
+record stores the envelope, first let the record's window end, then prepare under
+a new `business_id`. A mainnet action without an effective cap returns
+`validation.mainnet_fee_cap_required`.
 
 **Error codes:** `nonce.expired`, `nonce.replayed`, `simulation.divergence`,
 `fees.percentile_exceeds_cap`, `validation.mainnet_fee_cap_required`,
@@ -474,8 +480,10 @@ with a reason. A witness refusal keeps the nonce usable.
 **Fee cap:** Before signing, the presented envelope's per-operation fee is
 checked against the effective signed/profile `classic_max_fee_per_op_stroops`. A fee above the
 cap returns `fees.percentile_exceeds_cap` with a message naming the envelope's
-fee; prepare the transaction again with a fee within the cap. A mainnet action
-without an effective cap returns `validation.mainnet_fee_cap_required`.
+fee. Prepare the transaction again with a fee within the cap. If an operation
+record stores the envelope, first let the record's window end, then prepare under
+a new `business_id`. A mainnet action without an effective cap returns
+`validation.mainnet_fee_cap_required`.
 
 **Error codes:** `nonce.expired`, `nonce.replayed`, `simulation.divergence`,
 `fees.percentile_exceeds_cap`, `validation.mainnet_fee_cap_required`,
