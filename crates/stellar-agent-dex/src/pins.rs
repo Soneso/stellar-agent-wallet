@@ -39,13 +39,15 @@
 //!
 //! # Ordered trust gate
 //!
-//! The router WASM is pin-verified FIRST (`?`-early-return), before any quote
-//! or route state is read from the router.
+//! A swap submission pin-verifies the router WASM FIRST (`?`-early-return),
+//! before it reads a quote or route state from the router. The swap preview and
+//! the `stellar_dex_quote` tool read a quote from the pinned address without
+//! this check.
 //!
 //! # Behavior
 //!
-//! Pins the router address and WASM hash per network and pin-verifies the
-//! router WASM before any router state is read.
+//! Pins the router address and WASM hash per network and verifies the router
+//! WASM for a swap submission.
 
 use stellar_agent_core::{hex::decode_hex32_const, observability::redact_strkey_first5_last5};
 use stellar_agent_defi::pins::{DefiContractPin, PinVerifyError, verify_pin_for_sign};
@@ -168,9 +170,10 @@ pub fn router_contract_pin(network: &str) -> Result<DefiContractPin, DexPinError
 
 /// Verifies the Soroswap router WASM hash against the pinned value (two-RPC).
 ///
-/// This is the **first step** of the ordered trust gate (pin-verify-FIRST).
-/// No quote, route, or state is read
-/// from the router until this returns `Ok(())`.
+/// This is the first on-chain read of a swap submission (pin-verify-FIRST).
+/// The submission reads no quote, route, or state from the router until this
+/// returns `Ok(())`. The swap preview and the `stellar_dex_quote` tool do not
+/// call it.
 ///
 /// # Ordered trust invariant
 ///
@@ -179,12 +182,12 @@ pub fn router_contract_pin(network: &str) -> Result<DefiContractPin, DexPinError
 /// // Only then: router_get_amounts_out (quote/reverify) and swap submission.
 /// ```
 ///
-/// Enforced at the dispatch site by `?`-early-return sequencing.
+/// `DexSwapAdapter::submit` enforces this order by `?`-early-return.
 ///
 /// # Arguments
 ///
-/// - `network`: `"stellar:testnet"` / `"testnet"` or `"stellar:pubnet"` /
-///   `"pubnet"` / `"mainnet"`.
+/// - `network`: `"stellar:testnet"` / `"testnet"` or `"stellar:mainnet"` /
+///   `"stellar:pubnet"` / `"pubnet"` / `"mainnet"`.
 /// - `primary_rpc`: primary Stellar RPC client.
 /// - `secondary_rpc`: optional secondary RPC for two-RPC divergence detection.
 ///   `None` means single-RPC trust (permitted only when the profile has no
@@ -266,7 +269,7 @@ pub(crate) enum DexNetwork {
 pub(crate) fn parse_network(network: &str) -> Option<DexNetwork> {
     match network {
         "stellar:testnet" | "testnet" => Some(DexNetwork::Testnet),
-        "stellar:pubnet" | "pubnet" | "mainnet" => Some(DexNetwork::Pubnet),
+        "stellar:mainnet" | "stellar:pubnet" | "pubnet" | "mainnet" => Some(DexNetwork::Pubnet),
         _ => None,
     }
 }
@@ -276,7 +279,8 @@ pub(crate) fn parse_network(network: &str) -> Option<DexNetwork> {
 /// # Errors
 ///
 /// Returns [`DexPinError::UnrecognisedNetwork`] when `network` is not
-/// `"stellar:testnet"`, `"testnet"`, `"stellar:pubnet"`, `"pubnet"`, or `"mainnet"`.
+/// `"stellar:testnet"`, `"testnet"`, `"stellar:mainnet"`, `"stellar:pubnet"`,
+/// `"pubnet"`, or `"mainnet"`.
 pub fn pinned_router_for_network(network: &str) -> Result<(&'static str, [u8; 32]), DexPinError> {
     match parse_network(network) {
         Some(DexNetwork::Testnet) => Ok((
@@ -305,8 +309,8 @@ pub fn pinned_router_for_network(network: &str) -> Result<(&'static str, [u8; 32
 /// # Errors
 ///
 /// Returns [`DexPinError::UnrecognisedNetwork`] when `network` is not
-/// `"stellar:testnet"`, `"testnet"`, `"stellar:pubnet"`, `"pubnet"`, or
-/// `"mainnet"`.
+/// `"stellar:testnet"`, `"testnet"`, `"stellar:mainnet"`, `"stellar:pubnet"`,
+/// `"pubnet"`, or `"mainnet"`.
 pub(super) fn passphrase_for_network(network: &str) -> Result<&'static str, DexPinError> {
     match parse_network(network) {
         Some(DexNetwork::Testnet) => Ok(stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE),
@@ -384,10 +388,15 @@ mod tests {
 
     #[test]
     fn pinned_router_pubnet_returns_expected_address() {
-        let (addr, hash) = pinned_router_for_network("stellar:pubnet").unwrap();
-        assert_eq!(addr, SOROSWAP_ROUTER_ADDRESS_PUBNET);
-        // Pubnet hash is TBD sentinel.
-        assert_eq!(hash, [0u8; 32]);
+        for network in ["stellar:pubnet", "stellar:mainnet"] {
+            let (addr, hash) = pinned_router_for_network(network).unwrap();
+            assert_eq!(
+                addr, "CAG5LRYQ5JVEUI5TEID72EYOVX44TTUJT5BQR2J6J77FH65PCCFAJDDH",
+                "{network}"
+            );
+            // Pubnet hash is TBD sentinel.
+            assert_eq!(hash, [0u8; 32], "{network}");
+        }
     }
 
     #[test]
@@ -423,14 +432,13 @@ mod tests {
             passphrase_for_network("testnet").unwrap(),
             "Test SDF Network ; September 2015"
         );
-        assert_eq!(
-            passphrase_for_network("stellar:pubnet").unwrap(),
-            "Public Global Stellar Network ; September 2015"
-        );
-        assert_eq!(
-            passphrase_for_network("mainnet").unwrap(),
-            "Public Global Stellar Network ; September 2015"
-        );
+        for network in ["stellar:pubnet", "stellar:mainnet", "mainnet"] {
+            assert_eq!(
+                passphrase_for_network(network).unwrap(),
+                "Public Global Stellar Network ; September 2015",
+                "{network}"
+            );
+        }
         assert!(matches!(
             passphrase_for_network("stellar:futurenet"),
             Err(DexPinError::UnrecognisedNetwork { .. })

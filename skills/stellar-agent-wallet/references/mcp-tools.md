@@ -617,7 +617,7 @@ redacted destination.
 
 `chain_id` carries the CAIP-2 chain id (`stellar:testnet` or `stellar:mainnet`)
 and must match the loaded profile. The x402 requirement `network` spells mainnet
-`stellar:pubnet`; that spelling is not a valid `chain_id`.
+`stellar:pubnet`; only `stellar_dex_quote` accepts that spelling as a `chain_id`.
 
 - Required by every tool EXCEPT: `stellar_x402_parse_receipt`,
   `stellar_toolset_list`, `stellar_toolset_invoke`,
@@ -633,7 +633,8 @@ and must match the loaded profile. The x402 requirement `network` spells mainnet
   optional and defaults to the profile chain when omitted, but is still validated
   against the profile when supplied.
 - `stellar_dex_quote` requires a `chain_id` but never matches it against the
-  profile; it selects the router from it.
+  profile; it selects the router from it. It accepts `stellar:testnet`,
+  `stellar:mainnet`, and `stellar:pubnet`; the last two select the same router.
 
 A mismatch is refused before policy evaluation. On testnet and in builds with
 `mainnet-write`, classic simulate tools check the endpoint and read accounts

@@ -1709,33 +1709,9 @@ mod tests {
     /// the end of the pause.
     #[tokio::test(start_paused = true)]
     async fn friendbot_timeout_retries_then_succeeds() {
-        use crate::timing::{ClockHold, Probe, drive_call, wait_until};
+        use crate::timing::{ClockHold, drive_call, wait_until, wake_at};
         const TIMEOUT: Duration = Duration::from_millis(150);
         const PAUSE: Duration = Duration::from_millis(200);
-        const TICK: Duration = Duration::from_millis(1);
-
-        /// Moves the held clock onto `at` through the barrier above; `early`
-        /// runs at one tick before `at`.
-        async fn wake_at(probe: &Probe, at: Instant, what: &str, early: impl FnOnce()) {
-            wait_until("the call parks before the clock moves", || probe.parked()).await;
-            let woken = probe.wakes().len();
-            tokio::time::advance(at - TICK - Instant::now()).await;
-            // A call that ended early never parks again; the check below
-            // reports its wake.
-            wait_until("the call parks one tick before the bound", || {
-                probe.parked() || probe.finished()
-            })
-            .await;
-            let woke_early = probe.wakes().split_off(woken);
-            assert!(
-                woke_early.is_empty(),
-                "the call woke at {woke_early:?}, before {what} at {at:?}"
-            );
-            early();
-            tokio::time::advance(TICK).await;
-            wait_until(what, || probe.wakes().len() > woken).await;
-            assert_eq!(probe.wakes()[woken], at, "{what} wakes the call");
-        }
 
         let _hold = ClockHold::new();
         let friendbot = friendbot_serving(vec![stall(), bytes(OK)]).await;

@@ -108,7 +108,7 @@ Swaps require standard testnet. Before the policy or any request, the wallet che
 | `--amount-out-min <i128>` | Minimum output amount, as an absolute floor (not a percent) | Required | none |
 | `--path <ASSET>` | One swap-path element; repeat the flag to build the path. First element is the input token, last is the output token. The path is validated to have at least two and at most five elements before signing. Each value is a C-strkey, `native`, or `CODE:ISSUER` | Required | none |
 | `--deadline <UNIX_SECS>` | Swap deadline as a Unix timestamp in seconds; refused when at or before the current time or more than 3600 seconds (1 hour) in the future | Optional | `now + 300s` |
-| `--secondary-rpc-url <URL>` | Second RPC endpoint for the two-RPC router WASM-hash cross-check and the ledger observation of signing | Required to sign | profile `secondary_rpc_url`, else signing refuses |
+| `--secondary-rpc-url <URL>` | Second RPC endpoint for the two-RPC router WASM-hash cross-check and the ledger observation of signing | Required, here or in the profile | profile `secondary_rpc_url`, else the command refuses before any request |
 
 Example:
 

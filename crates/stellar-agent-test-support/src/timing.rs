@@ -11,6 +11,8 @@
 //! - [`drive_call`] joins the code under test with a driver that moves the
 //!   clock, bounds the whole joined run in real time, and lets the driver
 //!   observe through a [`Probe`] when the call is parked and when it wakes.
+//! - [`wake_at`] moves the clock onto a bound and proves that the bound, and
+//!   nothing before it, wakes the call.
 
 // The `expect` calls in this module are on `std::sync::Mutex::lock()` results
 // and on joins of blocking tasks that cannot panic.
@@ -277,4 +279,42 @@ where
     };
     drop(cancel);
     output
+}
+
+/// Moves the held clock onto `at` and checks that the driven call's next wake
+/// reads `at`.
+///
+/// The call must already be in the state the bound follows, with no I/O left
+/// for it to read. It parks, then the clock moves to one millisecond before
+/// `at`, the resolution of Tokio's timers. There the call is parked again and
+/// has not woken, and `early` runs the caller's own checks. The last
+/// millisecond then wakes it.
+///
+/// # Panics
+///
+/// Panics, naming `what`, when the call wakes before `at` or when its next
+/// wake reads another instant, and when a wait exceeds [`HANG_LIMIT`].
+pub async fn wake_at(probe: &Probe, at: Instant, what: &str, early: impl FnOnce()) {
+    const TICK: Duration = Duration::from_millis(1);
+    wait_until(&format!("parking before the clock moves to {what}"), || {
+        probe.parked()
+    })
+    .await;
+    let woken = probe.wakes().len();
+    tokio::time::advance(at - TICK - Instant::now()).await;
+    // A call that ended early never parks again; the check below reports its
+    // wake.
+    wait_until(&format!("parking one tick before {what}"), || {
+        probe.parked() || probe.finished()
+    })
+    .await;
+    let woke_early = probe.wakes().split_off(woken);
+    assert!(
+        woke_early.is_empty(),
+        "the call woke at {woke_early:?}, before {what} at {at:?}"
+    );
+    early();
+    tokio::time::advance(TICK).await;
+    wait_until(what, || probe.wakes().len() > woken).await;
+    assert_eq!(probe.wakes()[woken], at, "{what} wakes the call");
 }

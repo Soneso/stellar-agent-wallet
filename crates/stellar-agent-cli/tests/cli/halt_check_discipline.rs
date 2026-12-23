@@ -1,10 +1,12 @@
 //! Source-scan pin: every CLI verb that builds a signer checks the profile's
 //! halt marker and refuses a protected profile its route does not support.
 //!
-//! Each verb checks halt after loading the profile and applying its pure
-//! structural/build and endpoint checks, because
-//! the signer constructors are shared with the MCP server and several verbs
-//! make RPC requests before they build a signer. `profile_halt.rs` runs one
+//! Each verb checks halt after loading the profile and before its first
+//! request, because the signer constructors are shared with the MCP server and
+//! several verbs make RPC requests before they build a signer. `pay`, `claim`
+//! and `accounts create` check the endpoint flags before halt. The other verbs,
+//! the smart-account and DeFi entries included, check halt before they build
+//! the network context. `profile_halt.rs` runs one
 //! invocation per existing check site and proves each refuses before any
 //! signer read or request. That placement has no single chokepoint a new
 //! verb would pass through, so this scan holds the rule for files and verbs

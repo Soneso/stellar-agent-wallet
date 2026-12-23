@@ -33,7 +33,9 @@ use stellar_agent_network::idempotent_submit::submit_transaction_idempotent;
 use stellar_agent_test_support::signed_envelope::{
     SignedTestEnvelope, TESTNET_PASSPHRASE, get_network_result,
 };
-use stellar_agent_test_support::timing::{ClockHold, Probe, Stamp, drive_call, wait_until};
+use stellar_agent_test_support::timing::{
+    ClockHold, Probe, Stamp, drive_call, wait_until, wake_at,
+};
 use stellar_agent_test_support::{EchoIdResponder, rpc_request_count};
 use tokio::time::Instant;
 use wiremock::matchers::{body_partial_json, method};
@@ -48,9 +50,6 @@ const FINAL_CHECK_BOUND: Duration = Duration::from_secs(2);
 /// The hang every held-open request below uses: far past the deadline and
 /// the final-check bound, so a request left to run would overrun both.
 const HANG: Duration = Duration::from_secs(10);
-
-/// The clock step that separates "before the bound ends" from "at it".
-const TICK: Duration = Duration::from_millis(1);
 
 /// The start of every warning a deadline exit emits before it writes the
 /// receipt.
@@ -276,13 +275,10 @@ async fn mount(server: &MockServer, rpc: &str, responder: impl Respond + 'static
 /// Moves the held clock onto `at` and checks that the submission's
 /// `transition` begins there and not a tick before.
 ///
-/// The submission must already be in the state the wait follows, with no
-/// I/O left for it to read. The barrier is acknowledged by the submission's
-/// own polls: it parks, then the clock moves to one tick before `at`, and
-/// there it is parked again, has not woken, and has begun neither
-/// `transition` nor the deadline exit. After the last tick, its first wake
-/// and `transition` both read `at`. `transition` is an event the submission
-/// emits in the task poll its timer wakes, before any I/O follows.
+/// [`wake_at`] moves the clock and proves the wake. One tick before `at` the
+/// submission has begun neither `transition` nor the deadline exit.
+/// `transition` is an event the submission emits in the task poll its timer
+/// wakes, before any I/O follows.
 async fn transition_at(
     probe: &Probe,
     signals: &Signals,
@@ -290,39 +286,16 @@ async fn transition_at(
     what: &str,
     transition: impl Fn() -> Option<Instant>,
 ) {
-    wait_until("the submission parks before the clock moves", || {
-        probe.parked()
+    wake_at(probe, at, what, || {
+        assert_eq!(transition(), None, "{what} began before the bound");
+        assert_eq!(
+            signals.exit.at(),
+            None,
+            "the deadline exit began before the bound"
+        );
     })
     .await;
-    let woken = probe.wakes().len();
-    assert_eq!(transition(), None, "{what} began before the clock moved");
-
-    tokio::time::advance(at - TICK - Instant::now()).await;
-    // A submission that ended early never parks again; the checks below
-    // report its wake.
-    wait_until("the submission parks one tick before the bound", || {
-        probe.parked() || probe.finished()
-    })
-    .await;
-    let early = probe.wakes().split_off(woken);
-    assert!(
-        early.is_empty(),
-        "the submission woke at {early:?}, before {what} at {at:?}"
-    );
-    assert_eq!(transition(), None, "{what} began before the bound");
-    assert_eq!(
-        signals.exit.at(),
-        None,
-        "the deadline exit began before the bound"
-    );
-
-    tokio::time::advance(TICK).await;
     wait_until(what, || transition().is_some()).await;
-    assert_eq!(
-        probe.wakes().get(woken).copied(),
-        Some(at),
-        "the submission first wakes at the bound"
-    );
     assert_eq!(transition(), Some(at), "{what} begins at the bound");
 }
 

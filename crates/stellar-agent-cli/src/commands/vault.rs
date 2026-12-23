@@ -10,7 +10,8 @@
 //!
 //! 1. `inspect_vault`: the two-RPC pin check against the pinned DeFindex vault
 //!    WASM hash, then one read of the upgradable flag, the roles and the assets.
-//! 2. The operator policy, sized from the inspected assets.
+//! 2. The operator policy, sized from the inspected assets for a deposit. The
+//!    policy of a withdrawal sees only the shares.
 //! 3. `VaultInspection::refuse_upgradable`: refuse an upgradable vault.
 //!
 //! Only after these steps pass, the `vault` verb is dispatched via

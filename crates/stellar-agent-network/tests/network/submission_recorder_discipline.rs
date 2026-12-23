@@ -6,11 +6,14 @@
 //!
 //! A file that builds a submit-capable DeFi context owes one recorder
 //! attachment or a call to the shared submission step per construction.
-//! Each shared step must attach the recorder before calling the adapter.
+//! Each shared step, `submit_defi`, must attach a recorder to its context. The
+//! scan does not check that the attachment precedes the adapter call.
 //!
-//! The four MCP classic commit tools submit through one shared helper. Each
-//! tool's file owes exactly one call to that helper, and the helper's file is
-//! a covered source whose seam calls carry the recorders.
+//! The MCP classic commit tools submit through two shared helpers. `pay.rs`
+//! owes exactly one call to `sign_and_submit_classic`. The files of the other
+//! three owe exactly one call each to `commit_on_chain`, which `pay.rs`
+//! defines. The file that defines `sign_and_submit_classic` is a covered
+//! source whose seam calls carry the recorders.
 //!
 //! A payment commit authorizes, then obtains the witness, then executes.
 

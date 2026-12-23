@@ -113,6 +113,8 @@ struct Recorder<'a> {
     inner: WalletSubmissionRecorder<'a>,
     intents: Mutex<Vec<SubmissionIntent>>,
     outcomes: Mutex<Vec<SubmissionOutcome>>,
+    /// When the first outcome reached the recorder.
+    reported: stellar_agent_test_support::timing::Stamp,
     tamper: Option<u8>,
     pause_pre_send: bool,
     lease: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
@@ -142,6 +144,7 @@ fn recorder<'a, C: CheckedChain>(
         ),
         intents: Mutex::new(vec![]),
         outcomes: Mutex::new(vec![]),
+        reported: Default::default(),
         tamper: None,
         pause_pre_send: false,
         lease: None,
@@ -193,6 +196,7 @@ impl SubmissionRecorder for Recorder<'_> {
     }
 
     async fn outcome(&self, intent: &SubmissionIntent, outcome: &SubmissionOutcome) {
+        self.reported.mark();
         if let Some(lease) = &self.lease {
             assert_eq!(lease.load(std::sync::atomic::Ordering::SeqCst), 0);
             self.entered.notify_one();
@@ -2648,12 +2652,9 @@ enum OracleTx {
     Http(u16),
     /// A body that is not JSON.
     Malformed,
-    /// The oracle's usable `FAILED` answer, after a delay.
-    Late(Duration),
 }
 
 async fn oracle_transaction<C: CheckedChain>(case: &ClassicCase<C>, answer: OracleTx) {
-    use wiremock::Respond as _;
     let echo = |status: &str, result: Option<String>| {
         SubmissionEchoResponder::new(
             json!({"status": status, "txHash": "", "ledger": 101, "createdAt": "1700000000", "resultXdr": result}),
@@ -2671,12 +2672,6 @@ async fn oracle_transaction<C: CheckedChain>(case: &ClassicCase<C>, answer: Orac
         OracleTx::Malformed => {
             mock.respond_with(wiremock::ResponseTemplate::new(200).set_body_string("{not json"))
         }
-        OracleTx::Late(delay) => {
-            let responder = echo("FAILED", oracle_failure());
-            mock.respond_with(move |request: &wiremock::Request| {
-                responder.respond(request).set_delay(delay)
-            })
-        }
     }
     .with_priority(1)
     .mount(&case._oracle)
@@ -2689,12 +2684,9 @@ enum OracleId {
     Network(&'static str, u32),
     /// An HTTP status without a JSON-RPC body.
     Http(u16),
-    /// The case chain's report, after a delay.
-    Late(Duration),
 }
 
 async fn oracle_identity<C: CheckedChain>(case: &ClassicCase<C>, answer: OracleId) {
-    use wiremock::Respond as _;
     let mock = Mock::given(method("POST")).and(body_partial_json(json!({"method":"getNetwork"})));
     match answer {
         OracleId::Network(passphrase, protocol) => {
@@ -2705,19 +2697,32 @@ async fn oracle_identity<C: CheckedChain>(case: &ClassicCase<C>, answer: OracleI
             })))
         }
         OracleId::Http(status) => mock.respond_with(wiremock::ResponseTemplate::new(status)),
-        OracleId::Late(delay) => mock.respond_with(move |request: &wiremock::Request| {
-            stellar_agent_test_support::EchoIdResponder::new(
-                stellar_agent_test_support::signed_envelope::get_network_result(
-                    C::CHAIN.network_passphrase(),
-                ),
-            )
-            .respond(request)
-            .set_delay(delay)
-        }),
     }
     .with_priority(1)
     .mount(&case._oracle)
     .await;
+}
+
+/// Makes the case's oracle hold its answer to `rpc` for longer than
+/// `drive_call` lets a call run. The returned flag is set when a request
+/// arrives.
+async fn oracle_holds<C: CheckedChain>(
+    case: &ClassicCase<C>,
+    rpc: &str,
+) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let arrived = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = arrived.clone();
+    Mock::given(method("POST"))
+        .and(body_partial_json(json!({"method": rpc})))
+        .respond_with(move |_: &wiremock::Request| {
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            wiremock::ResponseTemplate::new(200)
+                .set_delay(stellar_agent_test_support::timing::HANG_LIMIT * 2)
+        })
+        .with_priority(1)
+        .mount(&case._oracle)
+        .await;
+    arrived
 }
 
 async fn bodies(server: &wiremock::MockServer) -> Vec<serde_json::Value> {
@@ -2734,13 +2739,14 @@ async fn bodies(server: &wiremock::MockServer) -> Vec<serde_json::Value> {
 struct Observed {
     result: Result<SubmissionResult, WalletError>,
     outcomes: Vec<SubmissionOutcome>,
+    /// When the first outcome reached the recorder.
+    reported: Option<tokio::time::Instant>,
     consumptions: usize,
     local_hash: String,
     /// The JSON-RPC methods the case's oracle received during the call.
     oracle_methods: Vec<String>,
     /// The hashes the oracle's `getTransaction` requests named.
     oracle_lookups: Vec<String>,
-    elapsed: Duration,
 }
 
 impl Observed {
@@ -2813,7 +2819,6 @@ where
     answers(case, send, poll).await;
     let before = bodies(&case._oracle).await.len();
     let envelope = signed(case).await;
-    let started = tokio::time::Instant::now();
     let result = submit_authorized_transaction_and_wait(
         &case.client,
         oracle,
@@ -2826,13 +2831,13 @@ where
         SubmitGrant::Tx(auth),
     )
     .await;
-    let elapsed = started.elapsed();
     let during = bodies(&case._oracle).await.split_off(before);
     let outcomes = rec.outcomes.lock().unwrap().clone();
     let consumptions = rec.intents.lock().unwrap().len();
     Observed {
         result,
         outcomes,
+        reported: rec.reported.at(),
         consumptions,
         local_hash: stellar_agent_test_support::signed_envelope::transaction_hash_hex(
             &envelope,
@@ -2847,7 +2852,6 @@ where
             .filter(|body| body["method"] == "getTransaction")
             .map(|body| body["params"]["hash"].as_str().unwrap().to_owned())
             .collect(),
-        elapsed,
     }
 }
 
@@ -3060,11 +3064,13 @@ async fn substituted_oracle_host_never_certifies_failure() {
         .confirmed(ORACLE_CODE);
 }
 
-#[tokio::test]
+/// The clock stands still, so the send deadline never ends a loopback read.
+#[tokio::test(start_paused = true)]
 #[serial_test::serial(keyring, mainnet_clock)]
 #[serial_test::serial]
 async fn oracle_negative_classification_uses_only_usable_oracle_evidence() {
-    let late = Duration::from_secs(3);
+    use stellar_agent_test_support::timing::{ClockHold, drive_call};
+    let _hold = ClockHold::new();
     for (identity, transaction, reason, lookups) in [
         (
             None,
@@ -3114,18 +3120,6 @@ async fn oracle_negative_classification_uses_only_usable_oracle_evidence() {
             "the oracle could not be read",
             1,
         ),
-        (
-            Some(OracleId::Late(late)),
-            None,
-            "the oracle did not establish",
-            0,
-        ),
-        (
-            None,
-            Some(OracleTx::Late(late)),
-            "the oracle did not answer before the submission deadline",
-            1,
-        ),
     ] {
         let c = case("oracle-classify", MainnetConsumer::CliPay).await;
         oracle_transaction(
@@ -3138,22 +3132,29 @@ async fn oracle_negative_classification_uses_only_usable_oracle_evidence() {
         }
         let auth = resolve_tx_sign(c.request(None)).await.unwrap();
         let id = auth.id();
-        let observed =
-            observe_grant(&c, auth, "PENDING", "FAILED", Some(&c.checked_oracle())).await;
+        let observed = drive_call(
+            observe_grant(&c, auth, "PENDING", "FAILED", Some(&c.checked_oracle())),
+            |_| async {},
+        )
+        .await;
         observed.unconfirmed(reason, lookups);
-        assert!(observed.elapsed < Duration::from_millis(3500), "{reason}");
         assert_exposure_retained(&c, id);
     }
     // A primary SUCCESS stays the successful result and asks no oracle.
     let (c, oracle) = confirmed_case("oracle-classify-success", MainnetConsumer::CliPay).await;
-    let observed = observe(&c, "PENDING", "SUCCESS", Some(&oracle)).await;
+    let observed = drive_call(
+        observe(&c, "PENDING", "SUCCESS", Some(&oracle)),
+        |_| async {},
+    )
+    .await;
     assert!(observed.result.is_ok(), "{:?}", observed.result);
     assert!(observed.oracle_methods.is_empty());
     // The oracle's own failure code wins over the primary's.
     let (c, oracle) = confirmed_case("oracle-classify-code", MainnetConsumer::CliPay).await;
-    observe(&c, "PENDING", "FAILED", Some(&oracle))
-        .await
-        .confirmed(ORACLE_CODE);
+    drive_call(observe(&c, "PENDING", "FAILED", Some(&oracle)), |_| async {
+    })
+    .await
+    .confirmed(ORACLE_CODE);
 }
 
 /// The oracle's `FAILED` answer naming `tx_hash` (none when `None`), with
@@ -3431,10 +3432,11 @@ async fn oracle_deadline_and_outcome_keep_original_lease() {
     let auth = resolve_tx_sign(request).await.unwrap();
     let rec = recorder(&c, &auth);
     answers(&c, "PENDING", "FAILED").await;
-    oracle_identity(&c, OracleId::Late(Duration::from_secs(30))).await;
+    let arrived = oracle_holds(&c, "getNetwork").await;
     let oracle = c.checked_oracle();
     let envelope = signed(&c).await;
-    let before = bodies(&c._oracle).await.len();
+    tokio::time::pause();
+    let hold = stellar_agent_test_support::timing::ClockHold::new();
     let mut future = Box::pin(submit_authorized_transaction_and_wait(
         &c.client,
         Some(&oracle),
@@ -3446,17 +3448,16 @@ async fn oracle_deadline_and_outcome_keep_original_lease() {
         c.consumer,
         SubmitGrant::Tx(auth),
     ));
-    loop {
-        tokio::select! {
-            result = &mut future => panic!("returned during the oracle identity: {result:?}"),
-            () = tokio::time::sleep(Duration::from_millis(20)) => {}
-        }
-        if bodies(&c._oracle).await.len() > before {
-            break;
-        }
+    tokio::select! {
+        result = &mut future => panic!("returned during the oracle identity: {result:?}"),
+        () = stellar_agent_test_support::timing::wait_until("the oracle identity request", || {
+            arrived.load(Ordering::SeqCst)
+        }) => {}
     }
     assert_eq!(drops.load(Ordering::SeqCst), 0);
     drop(future);
+    drop(hold);
+    tokio::time::resume();
     assert_eq!(drops.load(Ordering::SeqCst), 1);
     assert!(rec.outcomes.lock().unwrap().is_empty());
     assert_eq!(
@@ -3471,34 +3472,6 @@ async fn oracle_deadline_and_outcome_keep_original_lease() {
             .len(),
         1
     );
-
-    // The oracle spends what remains of the send deadline, never a fresh one.
-    for (identity, transaction, reason, lookups) in [
-        (
-            Some(OracleId::Late(Duration::from_secs(10))),
-            None,
-            "the oracle did not establish",
-            0,
-        ),
-        (
-            None,
-            Some(OracleTx::Late(Duration::from_secs(10))),
-            "the oracle did not answer before the submission deadline",
-            1,
-        ),
-    ] {
-        let c = case("oracle-deadline", MainnetConsumer::CliPay).await;
-        oracle_transaction(
-            &c,
-            transaction.unwrap_or(OracleTx::Echo("FAILED", oracle_failure())),
-        )
-        .await;
-        if let Some(identity) = identity {
-            oracle_identity(&c, identity).await;
-        }
-        let observed = observe(&c, "PENDING", "FAILED", Some(&c.checked_oracle())).await;
-        observed.unconfirmed(reason, lookups);
-    }
 
     // No oracle request starts at or after the deadline.
     let (c, oracle) = confirmed_case("oracle-expired", MainnetConsumer::CliPay).await;
@@ -3559,6 +3532,57 @@ async fn oracle_deadline_and_outcome_keep_original_lease() {
                 lookups,
             );
         }
+        assert_exposure_retained(&c, id);
+    }
+}
+
+/// The oracle has what remains of the send deadline, never a fresh one. The
+/// primary's answer takes the first half of the paused clock's two seconds.
+/// The oracle then holds its identity or its lookup, so only the deadline ends
+/// the wait, and the outcome reaches the recorder at that instant.
+#[tokio::test(start_paused = true)]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn the_send_deadline_ends_a_late_oracle_identity_and_lookup() {
+    use stellar_agent_test_support::timing::{ClockHold, drive_call, wait_until, wake_at};
+    let _hold = ClockHold::new();
+    let half = Duration::from_secs(1);
+    for (late, reason, lookups) in [
+        (
+            "getNetwork",
+            "the oracle did not establish its identity before the submission deadline",
+            0,
+        ),
+        (
+            "getTransaction",
+            "the oracle did not answer before the submission deadline",
+            1,
+        ),
+    ] {
+        let c = case("oracle-deadline", MainnetConsumer::CliPay).await;
+        let auth = resolve_tx_sign(c.request(None)).await.unwrap();
+        let id = auth.id();
+        let arrived = oracle_holds(&c, late).await;
+        let oracle = c.checked_oracle();
+        confirmation_trace::reset();
+        let primary = confirmation_trace::hold_answers();
+        let deadline = tokio::time::Instant::now() + half * 2;
+        let observed = drive_call(
+            observe_grant(&c, auth, "PENDING", "FAILED", Some(&oracle)),
+            |probe| async move {
+                wait_until("the primary's answer", || {
+                    confirmation_trace::snapshot().answer_held
+                })
+                .await;
+                tokio::time::advance(half).await;
+                primary.release();
+                wait_until(late, || arrived.load(std::sync::atomic::Ordering::SeqCst)).await;
+                wake_at(&probe, deadline, "the send deadline", || {}).await;
+            },
+        )
+        .await;
+        observed.unconfirmed(reason, lookups);
+        assert_eq!(observed.reported, Some(deadline), "{late}");
         assert_exposure_retained(&c, id);
     }
 }

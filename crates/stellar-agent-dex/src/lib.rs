@@ -27,7 +27,7 @@
 //! - **Venue allowlist** — Soroswap is the only wired venue; a route
 //!   through an un-allowlisted venue is refused.
 //! - **Aggregator pin** — Soroswap router address + WASM hash pinned
-//!   per network; ordered trust gate pin-verifies the router WASM FIRST.
+//!   per network; a swap submission pin-verifies the router WASM FIRST.
 //! - **Trade tool surface** — `trade` (signing) and `quote` (read-only)
 //!   verbs in a `trade` namespace on both MCP and CLI.
 //!

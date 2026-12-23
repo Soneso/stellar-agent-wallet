@@ -23,10 +23,12 @@
 //!    the vault is upgradable and the management mode is not self-managed,
 //!    unless `override_upgradable = true`.
 //!
-//! The dispatch site (MCP/CLI) builds the `VaultOperationPreview` (role
-//! disclosure, Blend-strategy detection) and the policy gate's legs from its own
-//! [`crate::inspection::inspect_vault`] before it calls `submit`. `submit` reads
-//! again, because the vault can change between that preview and the signature.
+//! The dispatch site (MCP/CLI) runs [`crate::inspection::inspect_vault`] before
+//! it calls `submit`. That first inspection supplies the data of the
+//! `VaultOperationPreview` (role disclosure, Blend-strategy detection) and, for a
+//! deposit, the assets that the policy sizes. The policy of a withdrawal sees
+//! only the shares. `submit` reads again, because the vault can change between
+//! the first inspection and the signature.
 //!
 //! # Signed invocation tree
 //!

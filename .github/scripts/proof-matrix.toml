@@ -122,6 +122,7 @@
 # stellar-agent-network / lib / submit::shared_tests::oracle_failure_with_an_inner_success_result_stays_unknown (both; loopback)
 # stellar-agent-network / lib / submit::shared_tests::protected_send_refusal_and_confirmed_failure_keep_exposure (both; loopback)
 # stellar-agent-network / lib / submit::shared_tests::oracle_deadline_and_outcome_keep_original_lease (both; loopback)
+# stellar-agent-network / lib / submit::shared_tests::the_send_deadline_ends_a_late_oracle_identity_and_lookup (both; loopback)
 # stellar-agent-network / lib / submit::shared_tests::oracle_submission_checks_do_not_change_read_capabilities (both; loopback)
 # stellar-agent-network / lib / submit::shared_tests::acceptance_hook_runs_the_production_oracle_verifier (both; test-hooks, loopback)
 # stellar-agent-network / lib / submit::tests::authorized::a_failed_confirmation_without_an_oracle_scope_asks_no_oracle (on)
@@ -223,8 +224,9 @@
 # stellar-agent-core / lib / approval::presence::tests::protected_presence_rejects_substitution_and_replay
 # stellar-agent-core / lib / approval::attest::tests::protected_testnet_attestation_uses_shared_transaction
 # stellar-agent-core / lib / approval::witness::tests::protected_testnet_witnesses_reverify_consent
-# stellar-agent-core / lib / approval::witness::tests::protected_testnet_witness_rejects_receipt_and_policy_changes
-# stellar-agent-core / lib / approval::presence::tests::protected_testnet_opt_in_reverifies_consent
+# stellar-agent-core / lib / approval::witness::tests::mainnet_witness_reverifies_the_assertion (Mainnet and Testnet)
+# stellar-agent-core / lib / approval::witness::tests::mainnet_witness_reloads_current_policy (Mainnet and Testnet)
+# stellar-agent-core / lib / approval::presence::tests::protected_opt_in_verifies_consent_and_refuses_wrong_scope
 # stellar-agent-core / lib / approval::inspection::tests::protected_testnet_inspection_reverifies_retained_receipts
 # stellar-agent-network / lib / operation_entry::tests::protected_testnet_consent_restart_keeps_one_authority
 # stellar-agent-network / lib / operation_entry::tests::protected_delivery_preserves_refusals
@@ -2955,6 +2957,7 @@ tests = [
   { package = "stellar-agent-network", target = "test:network", name = "policy_engine::signed_fee_cap_precedence", builds = "both" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::sep43_effects::tests::sep43_wide_fee_requires_cap", builds = "both" },
   { package = "stellar-agent-mcp", target = "lib", name = "server::tests::selected_enabled_profiles_preserve_read_only_startup", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::toolsets_mainnet_tests::public_refreshed_toolset_fee_cap_drop_signs_nothing", builds = "feature-on" },
 ]
 
 [[cell]]
