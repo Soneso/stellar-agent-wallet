@@ -7,7 +7,7 @@
 //! id up before its gates and continues the record its preparation opened.
 //! On a standard profile a supplied id is validated and echoed, and no record exists.
 
-use rmcp::model::{CallToolResult, Content};
+use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::Value;
 use stellar_agent_core::approval::{
     ApprovalError, PendingApproval, PendingApprovalStore,
@@ -135,7 +135,7 @@ fn replay_result(view: &stellar_agent_network::policy_state::OperationView) -> C
     let json = envelope
         .to_json_pretty()
         .unwrap_or_else(|_| String::from("{}"));
-    CallToolResult::success(vec![Content::text(json)])
+    CallToolResult::success(vec![ContentBlock::text(json)])
 }
 
 /// Adds `business_id` to a result's data when the call names one, on every

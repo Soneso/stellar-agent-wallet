@@ -106,68 +106,6 @@ struct StdoutQueue {
     arrived: Condvar,
 }
 
-/// Lets a test stop the stdout reader right after it delivers one response.
-#[derive(Default)]
-struct StdoutGate {
-    state: Mutex<GateState>,
-    changed: Condvar,
-}
-
-#[derive(Default)]
-struct GateState {
-    /// The id of the response after which the reader parks.
-    park_after: Option<Value>,
-    /// The reader has parked and reads nothing until the gate is released.
-    parked: bool,
-}
-
-impl StdoutGate {
-    /// Arms the gate for the response with `id`.
-    fn arm(&self, id: Value) {
-        self.state.lock().unwrap().park_after = Some(id);
-    }
-
-    /// Parks the reader when `id` is the armed response's id, acknowledging
-    /// the park, until the gate is released.
-    fn park_after(&self, id: &Value) {
-        let mut state = self.state.lock().unwrap();
-        if state.park_after.as_ref() != Some(id) {
-            return;
-        }
-        state.park_after = None;
-        state.parked = true;
-        self.changed.notify_all();
-        while state.parked {
-            state = self.changed.wait(state).unwrap();
-        }
-    }
-
-    /// Disarms the gate and lets a parked reader go on.
-    fn release(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.park_after = None;
-        state.parked = false;
-        self.changed.notify_all();
-    }
-
-    /// Waits until the reader acknowledges the park, or `deadline` passes.
-    fn wait_parked(&self, deadline: Instant) -> bool {
-        let mut state = self.state.lock().unwrap();
-        while !state.parked {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return false;
-            }
-            state = self.changed.wait_timeout(state, left).unwrap().0;
-        }
-        true
-    }
-
-    fn is_parked(&self) -> bool {
-        self.state.lock().unwrap().parked
-    }
-}
-
 /// The stderr text collected so far, with a signal for each new chunk and for
 /// the close of the pipe.
 #[derive(Default)]
@@ -358,7 +296,6 @@ pub struct ChildDriver {
     /// Messages read while a wait looked for another id.
     unclaimed: VecDeque<Value>,
     stdout_closed: bool,
-    gate: Arc<StdoutGate>,
     stderr: Arc<StderrBuffer>,
     stdout_reader: Option<JoinHandle<()>>,
     stderr_reader: Option<JoinHandle<()>>,
@@ -367,11 +304,45 @@ pub struct ChildDriver {
     /// The time source of every deadline in the response wait.
     clock: Clock,
     next_id: u64,
+    /// The read end that the stderr reader owns.
     #[cfg(target_os = "linux")]
-    stdout_fd: std::os::fd::RawFd,
+    stderr_fd: std::os::fd::RawFd,
     /// The pseudoconsole that hosts the child, for a hosted child.
     #[cfg(windows)]
     console: Option<pseudo_console::Console>,
+}
+
+/// A second write end of a child's stderr pipe.
+#[cfg(target_os = "linux")]
+pub struct StderrPipe(std::fs::File);
+
+#[cfg(target_os = "linux")]
+impl StderrPipe {
+    /// Whether the pipe holds as many unread bytes as it can.
+    pub fn is_full(&self) -> bool {
+        let (unread, capacity) = self.usage();
+        unread == capacity
+    }
+
+    /// The unread bytes in the pipe and its capacity.
+    fn usage(&self) -> (usize, usize) {
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&self.0);
+        let mut unread: libc::c_int = 0;
+        // SAFETY: `fd` is open while `self` lives. FIONREAD writes one c_int
+        // through the valid pointer, and F_GETPIPE_SZ reads nothing.
+        #[allow(unsafe_code, reason = "FIONREAD and F_GETPIPE_SZ on a pipe")]
+        let (queried, capacity) = unsafe {
+            (
+                libc::ioctl(fd, libc::FIONREAD, &raw mut unread),
+                libc::fcntl(fd, libc::F_GETPIPE_SZ),
+            )
+        };
+        assert_eq!(queried, 0, "the stderr pipe can be queried");
+        (
+            usize::try_from(unread).unwrap(),
+            usize::try_from(capacity).unwrap(),
+        )
+    }
 }
 
 /// The time source the response wait computes and checks its deadline with.
@@ -421,7 +392,7 @@ impl ChildDriver {
         let stdout_pipe = child.stdout.take().expect("child stdout is piped");
         let stderr_pipe = child.stderr.take().expect("child stderr is piped");
         #[cfg(target_os = "linux")]
-        let stdout_fd = std::os::fd::AsRawFd::as_raw_fd(&stdout_pipe);
+        let stderr_fd = std::os::fd::AsRawFd::as_raw_fd(&stderr_pipe);
         let pid = child.id();
         Self::from_parts(
             Process::Std(child),
@@ -430,7 +401,7 @@ impl ChildDriver {
             Box::new(stdout_pipe),
             Box::new(stderr_pipe),
             #[cfg(target_os = "linux")]
-            stdout_fd,
+            stderr_fd,
         )
         .expect("the child's reader threads start")
     }
@@ -499,14 +470,12 @@ impl ChildDriver {
         stdin: Box<dyn Write + Send>,
         stdout_pipe: Box<dyn Read + Send>,
         stderr_pipe: Box<dyn Read + Send>,
-        #[cfg(target_os = "linux")] stdout_fd: std::os::fd::RawFd,
+        #[cfg(target_os = "linux")] stderr_fd: std::os::fd::RawFd,
     ) -> std::io::Result<Self> {
         let process = ProcessGuard(Some(process));
         let stdin = std::io::BufWriter::new(stdin);
-        let gate = Arc::new(StdoutGate::default());
         let stdout = Arc::new(StdoutQueue::default());
         let stdout_reader = {
-            let gate = Arc::clone(&gate);
             let stdout = Arc::clone(&stdout);
             start_worker("child-stdout", stdout_pipe, move |stdout_pipe| {
                 let mut lines = std::io::BufReader::new(stdout_pipe);
@@ -521,17 +490,10 @@ impl ChildDriver {
                         },
                     };
                     let closed = matches!(event, StdoutEvent::Closed | StdoutEvent::ReadError(..));
-                    let id = match &event {
-                        StdoutEvent::Message(message) => message.get("id").cloned(),
-                        _ => None,
-                    };
                     stdout.events.lock().unwrap().push_back(event);
                     stdout.arrived.notify_all();
                     if closed {
                         return;
-                    }
-                    if let Some(id) = id {
-                        gate.park_after(&id);
                     }
                 }
             })
@@ -564,7 +526,6 @@ impl ChildDriver {
             stdout,
             unclaimed: VecDeque::new(),
             stdout_closed: false,
-            gate,
             stderr,
             stdout_reader: Some(stdout_reader),
             stderr_reader: Some(stderr_reader),
@@ -573,7 +534,7 @@ impl ChildDriver {
             clock: Clock::system(),
             next_id: 1,
             #[cfg(target_os = "linux")]
-            stdout_fd,
+            stderr_fd,
             #[cfg(windows)]
             console: None,
         })
@@ -743,78 +704,43 @@ impl ChildDriver {
         )
     }
 
-    /// Arms the stdout reader to park right after it delivers the response
-    /// with `id`. Until [`ChildDriver::resume_stdout`], nothing reads the
-    /// child's stdout after that response.
-    pub fn pause_after_response(&self, id: impl Into<Value>) {
-        self.gate.arm(id.into());
-    }
-
-    /// Waits at most `deadline` for the reader to acknowledge its park.
-    pub fn wait_until_paused(&self, deadline: Duration) -> bool {
-        self.gate.wait_parked(Instant::now() + deadline)
-    }
-
-    /// Stops the stdout reader right after it delivers the response to a
-    /// `ping`, and returns once the reader acknowledges the stop. Until
-    /// [`ChildDriver::resume_stdout`], nothing reads the child's stdout, so
-    /// the pipe fills and the child's next large write blocks.
-    ///
-    /// # Panics
-    ///
-    /// When the ping fails or the reader does not acknowledge within
-    /// [`RESPONSE_DEADLINE`].
-    pub fn pause_stdout(&mut self) {
-        let id = self.next_id;
-        self.pause_after_response(id);
-        let ping = self.request("ping", &json!({}));
-        assert!(ping.get("result").is_some(), "ping failed: {ping}");
-        assert!(
-            self.wait_until_paused(RESPONSE_DEADLINE),
-            "the stdout reader acknowledges the pause"
-        );
-    }
-
-    /// Lets the stdout reader read again.
-    pub fn resume_stdout(&self) {
-        self.gate.release();
-    }
-
-    /// Whether the stdout reader is parked by a pause.
-    pub fn stdout_is_paused(&self) -> bool {
-        self.gate.is_parked()
-    }
-
     /// The number of stdout events the reader delivered that no wait has
     /// taken yet.
     pub fn queued_stdout_events(&self) -> usize {
         self.stdout.events.lock().unwrap().len()
     }
 
-    /// Whether the unread bytes in the stdout pipe fill all but its last
-    /// page, so a writer with more to write is blocked.
+    /// Holds the stderr reader and fills the child's stderr pipe up to `room`
+    /// bytes. The child's next lines fit when they take at most `room` bytes
+    /// together. A longer one blocks the thread that writes it until the reader
+    /// goes on.
+    ///
+    /// The pipe stays open for the reader until the returned end drops.
     ///
     /// # Panics
     ///
-    /// When the pipe cannot be queried.
+    /// When the pipe cannot be filled, or the child writes to it meanwhile.
     #[cfg(target_os = "linux")]
-    pub fn stdout_pipe_is_full(&self) -> bool {
-        let mut unread: libc::c_int = 0;
-        // SAFETY: `stdout_fd` is the read end the stdout reader owns, and the
-        // reader keeps it open until the child closes stdout. FIONREAD writes
-        // one c_int through the valid pointer, and F_GETPIPE_SZ reads nothing.
-        #[allow(unsafe_code, reason = "FIONREAD and F_GETPIPE_SZ on a pipe")]
-        let (queried, capacity) = unsafe {
-            (
-                libc::ioctl(self.stdout_fd, libc::FIONREAD, &raw mut unread),
-                libc::fcntl(self.stdout_fd, libc::F_GETPIPE_SZ),
-            )
-        };
+    pub fn fill_stderr(&self, room: usize) -> StderrPipe {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        self.hold_stderr();
+        let mut pipe = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(format!("/proc/self/fd/{}", self.stderr_fd))
+            .map(StderrPipe)
+            .expect("the child's stderr pipe opens");
+        // The reader takes this byte out of the pipe and then holds.
+        pipe.0.write_all(b"\n").unwrap();
         assert!(
-            queried == 0 && capacity > 0,
-            "the stdout pipe can be queried"
+            self.wait_until_stderr_held(EXIT_DEADLINE),
+            "the stderr reader holds"
         );
-        unread >= capacity - 4096
+        let (unread, capacity) = pipe.usage();
+        assert_eq!(unread, 0, "the child writes nothing to its stderr");
+        let filler = vec![b'\n'; capacity - room];
+        assert_eq!(pipe.0.write(&filler).unwrap(), filler.len());
+        pipe
     }
 
     /// The stderr text collected so far.
@@ -919,10 +845,9 @@ impl ChildDriver {
     }
 
     /// Waits at most `deadline` for the child to exit and returns its status,
-    /// or `None` when it is still running. After the exit, the stderr reader
-    /// is joined within what remains of `deadline`. Collected stderr can be
-    /// incomplete when the reader fails or outlives that bound. The stdout reader stays as it is, so a
-    /// paused reader stays paused.
+    /// or `None` when it is still running. After the exit, a held stderr reader
+    /// goes on, and is joined within what remains of `deadline`. Collected
+    /// stderr can be incomplete when the reader fails or outlives that bound.
     ///
     /// # Panics
     ///
@@ -930,6 +855,7 @@ impl ChildDriver {
     pub fn wait_for_exit(&mut self, deadline: Duration) -> Option<ExitStatus> {
         let deadline = Instant::now() + deadline;
         let status = self.exit_by(deadline)?;
+        self.release_stderr();
         join_by(self.stderr_reader.take(), deadline);
         Some(status)
     }
@@ -951,7 +877,6 @@ impl ChildDriver {
         if exited.is_none() {
             self.reap_by(deadline);
         }
-        self.resume_stdout();
         join_by(self.stderr_reader.take(), deadline);
         join_by(self.stdout_reader.take(), deadline);
         let stderr = self.stderr();
@@ -1019,7 +944,6 @@ impl Drop for ChildDriver {
         let deadline = Instant::now() + self.exit_deadline;
         self.reap_by(deadline);
         self.stdin = None;
-        self.resume_stdout();
         self.release_stderr();
         #[cfg(windows)]
         self.close_pseudo_console();

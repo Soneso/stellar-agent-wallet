@@ -550,7 +550,8 @@ pub(super) fn envelope_error_result(
     let json = envelope
         .to_json_pretty()
         .unwrap_or_else(|_| String::from("{}"));
-    let mut result = rmcp::model::CallToolResult::success(vec![rmcp::model::Content::text(json)]);
+    let mut result =
+        rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(json)]);
     result.is_error = Some(true);
     result
 }

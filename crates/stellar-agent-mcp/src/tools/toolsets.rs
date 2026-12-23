@@ -36,7 +36,7 @@
 
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, Content},
+    model::{CallToolResult, ContentBlock},
     schemars, serde, tool, tool_router,
 };
 use serde_json::json;
@@ -279,7 +279,7 @@ impl WalletServer {
         })?;
 
         Ok(CallToolResult::success(vec![
-            Content::json(result_json).map_err(|e| {
+            ContentBlock::json(result_json).map_err(|e| {
                 rmcp::ErrorData::internal_error(format!("toolset.content_error: {e}"), None)
             })?,
         ]))
@@ -379,7 +379,10 @@ impl WalletServer {
         // check: the action names the tool whose handler runs in this
         // process, and that tool's descriptor decides, before any gate,
         // store, keyring, or network access of the call.
-        if let Some(refusal) = self.write_entry_refusal("stellar_toolset_invoke", Some(&action)) {
+        if let Some(refusal) = self.write_entry_refusal(
+            "stellar_toolset_invoke",
+            Some(self.registered_tool_name(&action)),
+        ) {
             return Ok(refusal);
         }
 

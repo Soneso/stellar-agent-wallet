@@ -1145,8 +1145,8 @@ mod tests {
         .after_signed_request(Some(456));
         let result = defi_submit_error_result(&(&error).into(), "vault.submit_failed");
         assert_eq!(result.is_error, Some(true));
-        let text = match &result.content[0].raw {
-            rmcp::model::RawContent::Text(t) => t.text.clone(),
+        let text = match &result.content[0] {
+            rmcp::model::ContentBlock::Text(t) => t.text.clone(),
             other => panic!("expected text content; got {other:?}"),
         };
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -1221,8 +1221,8 @@ mod tests {
             };
             for fallback in ["vault.submit_failed", "dex.submit_failed"] {
                 let result = defi_submit_error_result(&error, fallback);
-                let text = match &result.content[0].raw {
-                    rmcp::model::RawContent::Text(t) => t.text.clone(),
+                let text = match &result.content[0] {
+                    rmcp::model::ContentBlock::Text(t) => t.text.clone(),
                     other => panic!("expected text content; got {other:?}"),
                 };
                 let json: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -1244,8 +1244,8 @@ mod tests {
         };
 
         let result = defi_submit_error_result(&error, "vault.submit_failed");
-        let text = match &result.content[0].raw {
-            rmcp::model::RawContent::Text(t) => t.text.clone(),
+        let text = match &result.content[0] {
+            rmcp::model::ContentBlock::Text(t) => t.text.clone(),
             other => panic!("expected text content; got {other:?}"),
         };
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -1265,8 +1265,8 @@ mod tests {
         };
 
         let result = defi_submit_error_result(&error, "vault.submit_failed");
-        let text = match &result.content[0].raw {
-            rmcp::model::RawContent::Text(t) => t.text.clone(),
+        let text = match &result.content[0] {
+            rmcp::model::ContentBlock::Text(t) => t.text.clone(),
             other => panic!("expected text content; got {other:?}"),
         };
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -1279,8 +1279,8 @@ mod tests {
 
     /// The result envelope's error code and message.
     fn rendered(result: &CallToolResult) -> (String, String) {
-        let text = match &result.content[0].raw {
-            rmcp::model::RawContent::Text(t) => t.text.clone(),
+        let text = match &result.content[0] {
+            rmcp::model::ContentBlock::Text(t) => t.text.clone(),
             other => panic!("expected text content; got {other:?}"),
         };
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -1329,8 +1329,8 @@ mod tests {
         let err = WalletError::PolicyDenied {
             reason: Box::new(per_period_denial()),
         };
-        let text = match &submission_error_result(&err, SIGNED_XDR).content[0].raw {
-            rmcp::model::RawContent::Text(t) => t.text.clone(),
+        let text = match &submission_error_result(&err, SIGNED_XDR).content[0] {
+            rmcp::model::ContentBlock::Text(t) => t.text.clone(),
             other => panic!("expected text content; got {other:?}"),
         };
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -1408,8 +1408,8 @@ mod tests {
         };
 
         let result = defi_submit_error_result(&error, "vault.submit_failed");
-        let text = match &result.content[0].raw {
-            rmcp::model::RawContent::Text(t) => t.text.clone(),
+        let text = match &result.content[0] {
+            rmcp::model::ContentBlock::Text(t) => t.text.clone(),
             other => panic!("expected text content; got {other:?}"),
         };
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();

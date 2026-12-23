@@ -85,10 +85,9 @@ inventory = { workspace = true }
 # G-strkey validation at the tool boundary.
 stellar-strkey = { workspace = true }
 
-# MCP server framework. The default IntoTransport adapter is not used; the
-# transport is the wallet's own BoundedTransport in transport.rs, built with
-# JsonRpcMessageCodec::new_with_max_length (1 MiB), which entry.rs serves
-# through.
+# MCP server framework. The transport is the wallet's own BoundedTransport in
+# transport.rs, which entry.rs serves through. It limits each line to 1 MiB in
+# both directions.
 rmcp      = { workspace = true }
 schemars  = { workspace = true }
 
@@ -110,7 +109,7 @@ uuid = { workspace = true }
 # URL parsing for secondary override validation in server.rs.
 url = { workspace = true }
 
-# Codec and framed writer of the bounded max-line transport (Decoder /
+# Codec and framed writer of the bounded max-line transport (Decoder, Encoder,
 # FramedWrite, BytesMut), and the session's CancellationToken.
 tokio-util = { workspace = true }
 

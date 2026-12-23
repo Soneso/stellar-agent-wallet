@@ -27,9 +27,11 @@ use stellar_agent_test_support::CaptureWriter;
 use stellar_agent_test_support::log_capture::inert_dispatcher;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWriteExt as _, BufReader, ReadBuf};
 
-const MARKER: &str = "credmarker7";
+use super::protocol_revisions::{request_meta, unsupported_version};
 
-fn testnet_server() -> WalletServer {
+pub(super) const MARKER: &str = "credmarker7";
+
+pub(super) fn testnet_server() -> WalletServer {
     WalletServer::new(
         Profile::builder_testnet_named("rejected-input", "s", "a", "n", "a")
             .with_noop_engine()
@@ -38,16 +40,19 @@ fn testnet_server() -> WalletServer {
     .expect("server builds")
 }
 
+/// The TRACE event each capture starts with, under rmcp's target.
+const TRACE_SENTINEL: &str = "the capture holds TRACE events";
+
 /// A capture of the wallet's subscriber stack at the most verbose directive,
 /// active on this thread until the returned guards drop.
-struct TraceCapture {
+pub(super) struct TraceCapture {
     writer: CaptureWriter,
     _default: tracing::dispatcher::DefaultGuard,
     _inert: tracing::Dispatch,
 }
 
 impl TraceCapture {
-    fn start(format: FormatChoice) -> Self {
+    pub(super) fn start(format: FormatChoice) -> Self {
         let writer = CaptureWriter::new();
         let sink = writer.clone();
         let inert = inert_dispatcher();
@@ -60,6 +65,7 @@ impl TraceCapture {
         .expect("the wallet subscriber builds");
         let default = tracing::subscriber::set_default(subscriber);
         tracing::callsite::rebuild_interest_cache();
+        tracing::trace!(target: "rmcp::service", "{TRACE_SENTINEL}");
         Self {
             writer,
             _default: default,
@@ -67,23 +73,68 @@ impl TraceCapture {
         }
     }
 
-    fn logs(&self) -> String {
-        self.writer.captured_str()
+    /// The captured log. Without rmcp's TRACE events it would prove nothing
+    /// about them, so the sentinel must be in it.
+    pub(super) fn logs(&self) -> String {
+        let logs = self.writer.captured_str();
+        assert!(logs.contains(TRACE_SENTINEL), "no TRACE events: {logs}");
+        logs
     }
 }
 
-/// Serves `frames` to a fresh server and returns the outcome of the session.
-async fn serve_frames(frames: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+type ServerSide = tokio::io::DuplexStream;
+pub(super) type ClientLines = tokio::io::Lines<BufReader<tokio::io::ReadHalf<ServerSide>>>;
+type ClientWrite = tokio::io::WriteHalf<ServerSide>;
+type ServerTransport =
+    BoundedTransport<tokio::io::ReadHalf<ServerSide>, tokio::io::WriteHalf<ServerSide>>;
+
+/// A transport over an in-memory stream, and the client's side of it.
+fn in_memory() -> (ServerTransport, ClientLines, ClientWrite) {
     let (client, server_side) = tokio::io::duplex(4 << 20);
     let (server_read, server_write) = tokio::io::split(server_side);
-    let (_client_read, mut client_write) = tokio::io::split(client);
-    client_write.write_all(frames).await.unwrap();
-    client_write.shutdown().await.unwrap();
-    serve_on(
-        testnet_server(),
+    let (client_read, client_write) = tokio::io::split(client);
+    (
         BoundedTransport::over(server_read, server_write),
+        BufReader::new(client_read).lines(),
+        client_write,
     )
-    .await
+}
+
+/// Serves `server` to a client that writes `frames` at once.
+async fn serve_frames(
+    server: WalletServer,
+    frames: &[u8],
+) -> (
+    ClientLines,
+    ClientWrite,
+    tokio::task::JoinHandle<Result<(), String>>,
+) {
+    let (transport, lines, mut client_write) = in_memory();
+    client_write.write_all(frames).await.unwrap();
+    let session = tokio::spawn(async move {
+        serve_on(server, transport)
+            .await
+            .map_err(|error| error.to_string())
+    });
+    (lines, client_write, session)
+}
+
+/// The next answer of the server, or `None` at the end of its output.
+pub(super) async fn next_answer(lines: &mut ClientLines) -> Option<Value> {
+    let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
+        .await
+        .expect("the server answers or ends its output within the wait")
+        .unwrap()?;
+    Some(serde_json::from_str(&line).unwrap())
+}
+
+/// Every answer up to the end of the server's output.
+pub(super) async fn remaining_answers(lines: &mut ClientLines) -> Vec<Value> {
+    let mut answers = Vec::new();
+    while let Some(answer) = next_answer(lines).await {
+        answers.push(answer);
+    }
+    answers
 }
 
 fn frame(message: &Value) -> Vec<u8> {
@@ -92,7 +143,12 @@ fn frame(message: &Value) -> Vec<u8> {
     line
 }
 
-fn initialize(protocol_version: &str) -> Value {
+/// The lines of `messages`.
+pub(super) fn lines(messages: &[Value]) -> Vec<u8> {
+    messages.iter().flat_map(frame).collect()
+}
+
+pub(super) fn initialize(protocol_version: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -105,23 +161,40 @@ fn initialize(protocol_version: &str) -> Value {
     })
 }
 
-/// A request other than `ping` before `initialize` is refused with the fixed text,
+/// The input of a session: `initialize`, `notifications/initialized` and
+/// `rest`.
+pub(super) fn session(rest: &[u8]) -> Vec<u8> {
+    let mut frames = lines(&[
+        initialize("2024-11-05"),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    ]);
+    frames.extend_from_slice(rest);
+    frames
+}
+
+/// A response to no request, which ends a session that has not started. Its
+/// result holds the marker.
+fn client_response() -> Value {
+    json!({ "jsonrpc": "2.0", "id": 1, "result": { "text": MARKER } })
+}
+
+/// A client response as the first message ends the session with the fixed text,
 /// and neither the error's forms nor its source chain hold the message.
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
-async fn a_request_before_initialize_is_refused_without_its_payload() {
+async fn a_response_before_initialize_is_refused_without_its_payload() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     let capture = TraceCapture::start(FormatChoice::Pretty);
-    let error = serve_frames(&frame(&json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/list",
-        "params": { "cursor": MARKER },
-    })))
-    .await
-    .expect_err("the session refuses");
+    let (transport, _lines, mut client_write) = in_memory();
+    client_write
+        .write_all(&frame(&client_response()))
+        .await
+        .unwrap();
+    let error = serve_on(testnet_server(), transport)
+        .await
+        .expect_err("the session refuses");
 
     assert_eq!(
         error.to_string(),
@@ -137,45 +210,13 @@ async fn a_request_before_initialize_is_refused_without_its_payload() {
     assert!(!logs.contains(MARKER), "{logs}");
 }
 
-/// A first `server/discover` request gets no stdout response and exits 1.
-#[test]
-#[serial_test::serial]
-fn server_discover_before_initialize_gets_no_response_and_exits_1() {
-    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    let mut child = crate::common::server_binary::server_command(home.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&frame(&json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "server/discover",
-        })))
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(output.stdout.is_empty(), "{:?}", output.stdout);
-    assert!(
-        stderr.contains("the MCP client must open the session with an initialize request"),
-        "{stderr}"
-    );
-}
-
 /// The `tools/list` request with id 2 that follows each refused line.
 fn tools_list() -> Vec<u8> {
     frame(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
 }
 
 /// The `-32700` answer without an `id` that refuses a line with `message`.
-fn parse_error(message: &str) -> Value {
+pub(super) fn parse_error(message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "error": { "code": -32700, "message": message } })
 }
 
@@ -193,46 +234,53 @@ fn oversized_line() -> Vec<u8> {
     line.into_bytes()
 }
 
-/// `initialize`, `notifications/initialized`, `line`, and the `tools/list`
-/// request with id 2.
+/// A session with `line` and the `tools/list` request with id 2.
 fn after_initialize(line: &[u8]) -> Vec<u8> {
-    let mut frames = frame(&initialize("2024-11-05"));
-    frames.extend(frame(
-        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
-    ));
-    frames.extend_from_slice(line);
-    frames.extend(tools_list());
-    frames
+    session(&[line, &tools_list()].concat())
 }
 
-/// Serves a session whose client writes `frames` at once and reads the
-/// server's answers up to the one with id 2, then closes its input.
+/// Serves `server` to a client that writes `frames` at once and closes its
+/// input. Returns every answer of the session and its outcome.
+pub(super) async fn all_answers(
+    server: WalletServer,
+    frames: &[u8],
+) -> (Vec<Value>, Result<(), String>) {
+    let (mut lines, mut client_write, session) = serve_frames(server, frames).await;
+    client_write.shutdown().await.unwrap();
+    let answers = remaining_answers(&mut lines).await;
+    (answers, session.await.unwrap())
+}
+
+/// The one answer with `id`.
+pub(super) fn answer_to(answers: &[Value], id: impl Into<Value>) -> &Value {
+    let id = id.into();
+    let mut found = answers.iter().filter(|answer| answer["id"] == id);
+    let answer = found
+        .next()
+        .unwrap_or_else(|| panic!("no answer to {id}: {answers:?}"));
+    assert!(found.next().is_none(), "one answer to {id}: {answers:?}");
+    answer
+}
+
+/// Serves `server` to a client that writes `frames` at once, reads the answers
+/// up to the one with id 2, and then closes its input.
 ///
 /// Returns the answers in order and the outcome of the session.
-async fn answers_up_to_id_2(frames: &[u8]) -> (Vec<Value>, Result<(), String>) {
-    let (client, server_side) = tokio::io::duplex(4 << 20);
-    let (server_read, server_write) = tokio::io::split(server_side);
-    let session = tokio::spawn(serve_on_send(testnet_server(), server_read, server_write));
-    let (client_read, mut client_write) = tokio::io::split(client);
-    client_write.write_all(frames).await.unwrap();
-    let mut lines = BufReader::new(client_read).lines();
-    let mut answers = Vec::new();
-    loop {
-        let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
-            .await
-            .expect("the server answers within the wait")
-            .unwrap()
-            .expect("the server answers id 2 before its output ends");
-        let answer: Value = serde_json::from_str(&line).unwrap();
-        let last = answer["id"] == 2;
-        answers.push(answer);
-        if last {
-            break;
-        }
+async fn answers_up_to_id_2(
+    server: WalletServer,
+    frames: &[u8],
+) -> (Vec<Value>, Result<(), String>) {
+    let (mut lines, mut client_write, session) = serve_frames(server, frames).await;
+    let mut answers: Vec<Value> = Vec::new();
+    while answers.last().is_none_or(|answer| answer["id"] != 2) {
+        answers.push(
+            next_answer(&mut lines)
+                .await
+                .expect("the server answers id 2 before its output ends"),
+        );
     }
     client_write.shutdown().await.unwrap();
-    let outcome = session.await.unwrap();
-    (answers, outcome)
+    (answers, session.await.unwrap())
 }
 
 /// Asserts that `answers` hold the `initialize` result, `refusal` when it is
@@ -288,7 +336,8 @@ async fn a_refused_line_after_initialize_leaves_the_session_open() {
     ];
     for (case, line, refusal, event) in cases {
         let capture = TraceCapture::start(FormatChoice::Pretty);
-        let (answers, outcome) = answers_up_to_id_2(&after_initialize(&line)).await;
+        let (answers, outcome) =
+            answers_up_to_id_2(testnet_server(), &after_initialize(&line)).await;
 
         assert_answers(&answers, refusal);
         assert_eq!(outcome, Ok(()), "{case}");
@@ -317,12 +366,15 @@ async fn a_malformed_frame_is_answered_and_logs_its_position_alone() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     for format in [FormatChoice::Pretty, FormatChoice::Json] {
         let capture = TraceCapture::start(format);
-        let (answers, outcome) = answers_up_to_id_2(&after_initialize(&frame(&json!({
-            "jsonrpc": "2.0",
-            "id": { MARKER: true },
-            "method": 7,
-            "params": MARKER,
-        }))))
+        let (answers, outcome) = answers_up_to_id_2(
+            testnet_server(),
+            &after_initialize(&frame(&json!({
+                "jsonrpc": "2.0",
+                "id": { MARKER: true },
+                "method": 7,
+                "params": MARKER,
+            }))),
+        )
         .await;
 
         assert_answers(&answers, Some(&parse_error("Parse error")));
@@ -346,7 +398,8 @@ async fn an_oversized_frame_is_answered_with_the_line_limit() {
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     let capture = TraceCapture::start(FormatChoice::Pretty);
-    let (answers, outcome) = answers_up_to_id_2(&after_initialize(&oversized_line())).await;
+    let (answers, outcome) =
+        answers_up_to_id_2(testnet_server(), &after_initialize(&oversized_line())).await;
 
     assert_answers(&answers, Some(&line_limit_error()));
     assert_eq!(outcome, Ok(()));
@@ -374,7 +427,7 @@ async fn a_refused_line_before_initialize_is_answered_and_initialize_is_served()
         let capture = TraceCapture::start(FormatChoice::Pretty);
         let mut frames = line;
         frames.extend(after_initialize(b""));
-        let (answers, outcome) = answers_up_to_id_2(&frames).await;
+        let (answers, outcome) = answers_up_to_id_2(testnet_server(), &frames).await;
 
         assert_eq!(answers.len(), 3, "{answers:?}");
         assert_eq!(answers[0], refusal);
@@ -388,8 +441,8 @@ async fn a_refused_line_before_initialize_is_answered_and_initialize_is_served()
 
 /// A `ping` request before `initialize` is answered, and the session goes on
 /// to serve `initialize` and the next request. The test pins rmcp's handshake
-/// through the wallet's transport, as the guard of the documented first-message
-/// rule.
+/// through the wallet's transport, as the guard of the documented rules for the
+/// start of a session.
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn a_ping_before_initialize_is_answered_and_initialize_is_served() {
@@ -398,7 +451,7 @@ async fn a_ping_before_initialize_is_answered_and_initialize_is_served() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     let mut frames = frame(&json!({ "jsonrpc": "2.0", "id": 7, "method": "ping" }));
     frames.extend(after_initialize(b""));
-    let (answers, outcome) = answers_up_to_id_2(&frames).await;
+    let (answers, outcome) = answers_up_to_id_2(testnet_server(), &frames).await;
 
     assert_eq!(answers.len(), 3, "{answers:?}");
     assert_eq!(
@@ -455,12 +508,19 @@ async fn held_rmcp_events_stay_out_of_a_real_session() {
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     let capture = TraceCapture::start(FormatChoice::Pretty);
-    let mut frames = frame(&initialize(MARKER));
-    frames.extend(frame(
-        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
-    ));
+    let mut frames = lines(&[
+        initialize(MARKER),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    ]);
     frames.extend_from_slice(format!("{{\"id\": \"{MARKER}\"\n").as_bytes());
-    serve_frames(&frames).await.expect("the session ends");
+    let (answers, outcome) = all_answers(testnet_server(), &frames).await;
+    assert_eq!(outcome, Ok(()), "the session ends");
+    assert_eq!(answers.len(), 2, "{answers:?}");
+    assert_eq!(
+        answer_to(&answers, 1)["result"]["protocolVersion"],
+        "2024-11-05"
+    );
+    assert!(!format!("{answers:?}").contains(MARKER), "{answers:?}");
 
     let logs = capture.logs();
     assert!(logs.contains("MCP server ready"), "{logs}");
@@ -500,49 +560,14 @@ async fn tool_response(name: &str, arguments: Value) -> Value {
 
 /// The tool call response for `name` with `arguments` from `server`.
 async fn tool_response_on(server: WalletServer, name: &str, arguments: Value) -> Value {
-    let (client, server_side) = tokio::io::duplex(1 << 20);
-    let (server_read, server_write) = tokio::io::split(server_side);
-    let session = tokio::spawn(async move {
-        let _ = serve_on_send(server, server_read, server_write).await;
-    });
-    let (client_read, mut client_write) = tokio::io::split(client);
-    let mut lines = BufReader::new(client_read).lines();
-    client_write
-        .write_all(&frame(&initialize("2024-11-05")))
-        .await
-        .unwrap();
-    lines.next_line().await.unwrap().expect("initialize result");
-    client_write
-        .write_all(&frame(
-            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
-        ))
-        .await
-        .unwrap();
-    client_write
-        .write_all(&frame(&json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": { "name": name, "arguments": arguments },
-        })))
-        .await
-        .unwrap();
-    let response = lines.next_line().await.unwrap().expect("tool response");
-    client_write.shutdown().await.unwrap();
-    drop(lines);
-    session.abort();
-    serde_json::from_str(&response).unwrap()
-}
-
-/// [`serve_on`] with a text error, so that a spawned task can hold it.
-async fn serve_on_send(
-    server: WalletServer,
-    read: tokio::io::ReadHalf<tokio::io::DuplexStream>,
-    write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
-) -> Result<(), String> {
-    serve_on(server, BoundedTransport::over(read, write))
-        .await
-        .map_err(|e| e.to_string())
+    let call = frame(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": { "name": name, "arguments": arguments },
+    }));
+    let (mut answers, _) = answers_up_to_id_2(server, &session(&call)).await;
+    answers.pop().expect("tool response")
 }
 
 /// A field of the wrong type or an unknown variant is refused with the route
@@ -827,24 +852,190 @@ async fn a_present_empty_nonce_or_zero_expiry_answers_the_nonce_refusal_on_testn
     }
 }
 
-/// An unknown route answers rmcp's fixed text without the requested name.
-#[tokio::test]
+/// Client text in a refused request of a session reaches neither the replies
+/// nor the log: an unsupported version, a malformed `tools/call`, an unknown
+/// method, an unknown resource, a cursor and an unknown tool. The session
+/// answers the next request.
+#[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
-async fn an_unknown_route_name_is_not_interpolated() {
-    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    assert!(
-        home.path()
-            .join(stellar_agent_test_support::sandbox::MARKER)
-            .is_file(),
-        "owned wallet root is marked before the home guard"
-    );
-    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
-    let response = tool_response(&format!("{MARKER}_tool"), json!({})).await;
-    assert_eq!(response["error"]["message"], "tool not found", "{response}");
-    assert!(!response.to_string().contains(MARKER), "{response}");
+async fn a_refused_request_is_answered_without_its_text() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let malformed = json!({ "code": -32602, "message": "invalid parameters for tools/call" });
+    let unknown_method = json!({ "code": -32601, "message": "method not found" });
+    let unknown_resource = json!({ "code": -32002, "message": "resource_not_found" });
+    let invalid_account = json!({ "code": -32602, "message": "invalid_account_resource_id" });
+    let cases = [
+        (
+            "tools/list",
+            json!({ "_meta": request_meta(MARKER) }),
+            unsupported_version(),
+        ),
+        (
+            "tools/call",
+            json!({ "name": "t", "arguments": MARKER }),
+            malformed.clone(),
+        ),
+        ("tools/call", json!({ "name": { MARKER: 1 } }), malformed),
+        (MARKER, json!({ "text": MARKER }), unknown_method),
+        (
+            "resources/read",
+            json!({ "uri": format!("mcp-resource://{MARKER}") }),
+            unknown_resource.clone(),
+        ),
+        (
+            "resources/read",
+            json!({ "uri": format!("mcp-resource://profiles/{MARKER}") }),
+            unknown_resource.clone(),
+        ),
+        (
+            "resources/read",
+            json!({ "uri": format!("mcp-resource://profiles/{MARKER}/x") }),
+            unknown_resource,
+        ),
+        (
+            "resources/read",
+            json!({ "uri": format!("mcp-resource://accounts/{MARKER}") }),
+            invalid_account.clone(),
+        ),
+        (
+            "resources/read",
+            json!({ "uri": format!("mcp-resource://accounts/{MARKER}/x") }),
+            invalid_account,
+        ),
+        (
+            "tools/list",
+            json!({ "cursor": MARKER }),
+            json!({ "code": -32602,
+                "message": "this list is not paginated, so the server issued no cursor" }),
+        ),
+        (
+            "tools/call",
+            json!({ "name": MARKER, "arguments": {} }),
+            json!({ "code": -32602, "message": "tool not found" }),
+        ),
+    ];
+    for (method, params, error) in cases {
+        let capture = TraceCapture::start(FormatChoice::Pretty);
+        let case = format!("{method} {params}");
+        let frames = session(&lines(&[
+            json!({ "jsonrpc": "2.0", "id": 2, "method": method, "params": params }),
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+        ]));
+        let (answers, outcome) = all_answers(testnet_server(), &frames).await;
+
+        assert_eq!(outcome, Ok(()), "{case}");
+        assert_eq!(answers.len(), 3, "{case}: {answers:?}");
+        assert_eq!(answer_to(&answers, 2)["error"], error, "{case}");
+        assert!(
+            answer_to(&answers, 3)["result"]["tools"].is_array(),
+            "{case}"
+        );
+        assert!(
+            !format!("{answers:?}").contains(MARKER),
+            "{case}: {answers:?}"
+        );
+        let logs = capture.logs();
+        assert!(logs.contains("serve finished"), "{case}: {logs}");
+        assert!(!logs.contains(MARKER), "{case}: {logs}");
+    }
 }
 
-/// The binary's final startup log states the refusal without the payload.
+/// A string `id`, a progress token, a cancel reason, a custom notification, a
+/// client's response and a client's error stay out of the log. A reply names
+/// the `id` of its request and holds no other client text.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn client_text_of_an_accepted_message_stays_out_of_the_log() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let request = |id: &str, method: &str, params: Value| json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+    let refused_id = format!("{MARKER}-refused");
+    let unread_id = format!("{MARKER}-unread");
+    let notification = |method: &str, params: Value| json!({ "jsonrpc": "2.0", "method": method, "params": params });
+    let frames = session(&lines(&[
+        request(
+            MARKER,
+            "tools/list",
+            json!({ "_meta": { "progressToken": MARKER } }),
+        ),
+        request(&refused_id, "test/unknown", json!({})),
+        request(&unread_id, "tools/call", json!({ "arguments": MARKER })),
+        notification(
+            "notifications/cancelled",
+            json!({ "requestId": MARKER, "reason": MARKER }),
+        ),
+        notification(
+            "notifications/progress",
+            json!({ "progressToken": MARKER, "progress": 1, "message": MARKER }),
+        ),
+        notification(&format!("notifications/{MARKER}"), json!({ "a": MARKER })),
+        json!({ "jsonrpc": "2.0", "id": MARKER, "result": { "text": MARKER } }),
+        json!({ "jsonrpc": "2.0", "id": MARKER, "error": { "code": 1, "message": MARKER } }),
+        json!({ "jsonrpc": "2.0", "error": { "code": 1, "message": MARKER, "data": MARKER } }),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+    ]));
+    for format in [FormatChoice::Pretty, FormatChoice::Json] {
+        let capture = TraceCapture::start(format);
+        let (mut answers, outcome) = all_answers(testnet_server(), &frames).await;
+
+        assert_eq!(outcome, Ok(()));
+        assert!(answer_to(&answers, 3)["result"]["tools"].is_array());
+        for id in [&refused_id, &unread_id] {
+            assert!(answer_to(&answers, id.as_str())["error"].is_object());
+        }
+        // The cancel arrives before or after the reply to its request.
+        let canceled = answers.iter().filter(|answer| answer["id"] == MARKER);
+        let canceled = canceled.count();
+        assert!(canceled <= 1, "{answers:?}");
+        assert_eq!(answers.len(), 4 + canceled, "{answers:?}");
+        assert!(answer_to(&answers, 1)["result"].is_object());
+        for answer in &mut answers {
+            if [MARKER, &refused_id, &unread_id].contains(&answer["id"].as_str().unwrap_or("")) {
+                answer["id"].take();
+            }
+        }
+        assert!(!format!("{answers:?}").contains(MARKER), "{answers:?}");
+        let logs = capture.logs();
+        assert!(logs.contains("serve finished"), "{logs}");
+        assert!(!logs.contains(MARKER), "{logs}");
+    }
+}
+
+/// A result that repeats an argument reaches the client and stays out of the
+/// log: the resource of an enrolled account keeps the requested URI.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn a_result_stays_out_of_the_log_and_a_found_resource_keeps_its_uri() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let account = stellar_agent_test_support::signed_envelope::account_id_for_seed([5; 32]);
+    let server = WalletServer::new(
+        Profile::builder_testnet_named("found-resource", "s", &account, "n", "a")
+            .with_noop_engine()
+            .build(),
+    )
+    .unwrap();
+    let uri = format!("mcp-resource://accounts/{account}");
+    let capture = TraceCapture::start(FormatChoice::Pretty);
+    let frames = session(&frame(
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "resources/read",
+        "params": { "uri": uri } }),
+    ));
+    let (answers, _) = all_answers(server, &frames).await;
+
+    let answer = answer_to(&answers, 2);
+    assert_eq!(answer["result"]["contents"][0]["uri"], uri, "{answer}");
+    let logs = capture.logs();
+    assert!(logs.contains("serve finished"), "{logs}");
+    assert!(!logs.contains(&account), "{logs}");
+}
+
+/// A client response as the first message exits 1, and the binary's final
+/// startup log states the refusal without the payload.
 #[test]
 fn the_startup_log_holds_no_rejected_message() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -879,17 +1070,13 @@ fn the_startup_log_holds_no_rejected_message() {
         .stdin
         .take()
         .unwrap()
-        .write_all(&frame(&json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/list",
-            "params": { "cursor": MARKER },
-        })))
+        .write_all(&frame(&client_response()))
         .unwrap();
     let output = child.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty(), "{:?}", output.stdout);
     assert!(
         stderr.contains("the MCP client must open the session with an initialize request"),
         "{stderr}"

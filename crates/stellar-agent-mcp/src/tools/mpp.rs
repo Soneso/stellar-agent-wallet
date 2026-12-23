@@ -3,7 +3,7 @@
 
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, Content},
+    model::{CallToolResult, ContentBlock},
     schemars, serde, tool, tool_router,
 };
 use serde_json::json;
@@ -676,7 +676,7 @@ impl WalletServer {
 /// The success envelope of `value` as a tool result.
 pub(super) fn success(value: impl serde::Serialize) -> CallToolResult {
     let envelope = stellar_agent_core::envelope::Envelope::ok(value);
-    CallToolResult::success(vec![Content::text(
+    CallToolResult::success(vec![ContentBlock::text(
         envelope
             .to_json_pretty()
             .unwrap_or_else(|_| "{}".to_owned()),

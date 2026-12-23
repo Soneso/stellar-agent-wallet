@@ -1,7 +1,7 @@
 //! Bounded stdio transport for the MCP JSON-RPC protocol.
 //!
 //! Provides `BoundedStdioTransport`, a wallet-owned `Transport<RoleServer>`
-//! implementation that enforces the 1 MiB max-line bound, and the startup
+//! implementation that enforces the 1 MiB max-line bound in both directions, and the startup
 //! functions that wire a `WalletServer` to it as separate steps:
 //! [`crate::transport::build_selected_server`] for the binary's startup,
 //! [`crate::transport::build_server`], and [`crate::transport::serve`], with
@@ -17,6 +17,7 @@
 use futures::SinkExt;
 use rmcp::{
     ErrorData, RoleServer, ServiceExt,
+    model::{ErrorCode, GetMeta as _, JsonRpcMessage},
     service::{RxJsonRpcMessage, ServerInitializeError, TxJsonRpcMessage},
     transport::{
         Transport,
@@ -28,7 +29,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::Mutex as TokioMutex;
 use tokio_util::bytes::BytesMut;
-use tokio_util::codec::{Decoder, FramedWrite};
+use tokio_util::codec::{Decoder, Encoder, FramedWrite};
 use tokio_util::sync::CancellationToken;
 
 use crate::STELLAR_AGENT_MCP_MAX_LINE_BYTES;
@@ -100,7 +101,119 @@ pub fn load_selected_profile(
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Codec-framed writer of the bounded transport.
-type BoundedWriter<W> = FramedWrite<W, JsonRpcMessageCodec<TxJsonRpcMessage<RoleServer>>>;
+type BoundedWriter<W> = FramedWrite<W, BoundedEncoder>;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// BoundedEncoder: outbound line limit and removal of client text
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The message of the error that replaces a reply over the line limit.
+const REPLY_LIMIT_MESSAGE: &str = "The reply exceeds the size limit. The call may have taken \
+     effect: do not repeat it blindly. For a submission whose transaction hash or business ID you \
+     know, use `stellar_transaction_status`.";
+
+/// The encoder of every outbound frame.
+///
+/// It wraps rmcp's codec, which checks no length. A frame may hold at most
+/// [`STELLAR_AGENT_MCP_MAX_LINE_BYTES`] bytes without its newline:
+///
+/// - A reply over the limit becomes a `-32603` error with the same `id` and
+///   the text of [`REPLY_LIMIT_MESSAGE`]. If the `id` makes that error too
+///   long, the error goes out without the `id`.
+/// - A notification over the limit is dropped with a log line.
+/// - A request over the limit fails to encode, so its sender gets the error.
+///   The server sends no requests.
+///
+/// The encoder also removes the client text that rmcp puts into the errors it
+/// builds itself. Some of them never pass the server handler.
+struct BoundedEncoder {
+    codec: JsonRpcMessageCodec<TxJsonRpcMessage<RoleServer>>,
+}
+
+impl BoundedEncoder {
+    fn new() -> Self {
+        Self {
+            codec: JsonRpcMessageCodec::new(),
+        }
+    }
+
+    /// Appends `item` to `buf` and returns whether it is within the limit. A
+    /// frame over the limit leaves `buf` as it was.
+    fn encode_within_limit(
+        &mut self,
+        item: TxJsonRpcMessage<RoleServer>,
+        buf: &mut BytesMut,
+    ) -> Result<bool, JsonRpcMessageCodecError> {
+        let start = buf.len();
+        self.codec.encode(item, buf)?;
+        let within = buf.len() - start - 1 <= STELLAR_AGENT_MCP_MAX_LINE_BYTES;
+        if !within {
+            buf.truncate(start);
+        }
+        Ok(within)
+    }
+}
+
+impl Encoder<TxJsonRpcMessage<RoleServer>> for BoundedEncoder {
+    type Error = JsonRpcMessageCodecError;
+
+    fn encode(
+        &mut self,
+        mut item: TxJsonRpcMessage<RoleServer>,
+        buf: &mut BytesMut,
+    ) -> Result<(), Self::Error> {
+        let reply_id = match &mut item {
+            JsonRpcMessage::Response(response) => Some(Some(response.id.clone())),
+            JsonRpcMessage::Error(error) => {
+                remove_client_text(&mut error.error);
+                Some(error.id.clone())
+            }
+            JsonRpcMessage::Notification(_) | JsonRpcMessage::Request(_) => None,
+        };
+        let is_request = matches!(item, JsonRpcMessage::Request(_));
+        if self.encode_within_limit(item, buf)? {
+            return Ok(());
+        }
+        let Some(id) = reply_id else {
+            if is_request {
+                return Err(JsonRpcMessageCodecError::MaxLineLengthExceeded);
+            }
+            tracing::error!("a notification over the line limit is dropped");
+            return Ok(());
+        };
+        tracing::error!("a reply over the line limit is replaced with an error");
+        let error = || ErrorData::internal_error(REPLY_LIMIT_MESSAGE, None);
+        if !self.encode_within_limit(TxJsonRpcMessage::<RoleServer>::error(error(), id), buf)? {
+            self.encode_within_limit(TxJsonRpcMessage::<RoleServer>::error(error(), None), buf)?;
+        }
+        Ok(())
+    }
+}
+
+/// Removes the client text from the two errors rmcp builds with it: the
+/// `requested` version of an unsupported protocol version, and the parse
+/// detail of a malformed `tools/call`.
+///
+/// Both are recognized by code, message and the shape of `data`. Every other
+/// error passes unchanged.
+fn remove_client_text(error: &mut ErrorData) {
+    let Some(data) = error.data.as_mut().and_then(|data| data.as_object_mut()) else {
+        return;
+    };
+    match (error.code, error.message.as_ref()) {
+        (ErrorCode::UNSUPPORTED_PROTOCOL_VERSION, "Unsupported protocol version")
+            if data.contains_key("supported") =>
+        {
+            data.remove("requested");
+        }
+        (ErrorCode::INVALID_PARAMS, "invalid parameters for tools/call")
+            if data.contains_key("detail") =>
+        {
+            error.data = None;
+        }
+        _ => {}
+    }
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // BoundedTransport: max-line mitigation
@@ -111,11 +224,10 @@ type BoundedWriter<W> = FramedWrite<W, JsonRpcMessageCodec<TxJsonRpcMessage<Role
 /// The reader reads one line at a time and holds at most
 /// [`STELLAR_AGENT_MCP_MAX_LINE_BYTES`] of it. Each complete line is parsed by
 /// a `JsonRpcMessageCodec` constructed with
-/// `JsonRpcMessageCodec::new_with_max_length(STELLAR_AGENT_MCP_MAX_LINE_BYTES)`,
-/// and the writer is a `FramedWrite<W, JsonRpcMessageCodec>` built the same
-/// way, bypassing the default `usize::MAX` codec that `AsyncRwTransport::new`
-/// uses. rmcp's encoder does not check `max_length`, so outbound frames are
-/// not bounded.
+/// `JsonRpcMessageCodec::new_with_max_length(STELLAR_AGENT_MCP_MAX_LINE_BYTES)`.
+/// The writer is a `FramedWrite<W, BoundedEncoder>`, which applies the same
+/// bound to every outbound frame: a reply over it becomes a `-32603` error,
+/// and a notification over it is dropped.
 ///
 /// A line that is empty or holds only `\r` is skipped. A line that is not a
 /// JSON-RPC message, or one over the bound, is answered with a JSON-RPC
@@ -125,8 +237,16 @@ type BoundedWriter<W> = FramedWrite<W, JsonRpcMessageCodec<TxJsonRpcMessage<Role
 /// compatibility parse. A line that is not a JSON-RPC message and holds an
 /// `id` and a `notifications/` method the server does not know is skipped too.
 /// A JSON-RPC notification with a method the server does not know is returned
-/// as a message. The session ends at end of input, on a read error, or when an
-/// answer cannot be written.
+/// as a message.
+///
+/// A request loses the `progressToken` of its `_meta`. The server sends no
+/// progress, and rmcp keeps the token, the `id` and the cancel reason of up to
+/// 1,024 canceled requests that carry one, each up to the bound.
+///
+/// The session ends at end of input, on a read error, or when the answer to a
+/// refused line cannot be written. [`Transport::send`] returns the error of a
+/// failed write. Before the session starts, rmcp ends the start with it. In a
+/// running session, rmcp logs it for an ordinary reply and continues.
 ///
 /// # Implements
 ///
@@ -163,7 +283,7 @@ impl Default for BoundedStdioTransport {
 }
 
 impl BoundedStdioTransport {
-    /// Constructs a `BoundedStdioTransport` with the 1 MiB max-line codec.
+    /// Constructs a `BoundedStdioTransport` with the 1 MiB line limit.
     ///
     /// # Panics
     ///
@@ -176,17 +296,11 @@ impl BoundedStdioTransport {
 }
 
 impl<R: AsyncRead, W: AsyncWrite> BoundedTransport<R, W> {
-    /// Constructs the transport over `read` and `write` with the 1 MiB
-    /// max-line codec on both directions.
-    ///
-    /// The bound applies to inbound lines. rmcp's encoder does not check
-    /// `max_length`, so the server's own outbound frames are not bounded.
+    /// Constructs the transport over `read` and `write` with the 1 MiB line
+    /// limit in both directions.
     #[must_use]
     pub fn over(read: R, write: W) -> Self {
         let codec_rx = JsonRpcMessageCodec::<RxJsonRpcMessage<RoleServer>>::new_with_max_length(
-            STELLAR_AGENT_MCP_MAX_LINE_BYTES,
-        );
-        let codec_tx = JsonRpcMessageCodec::<TxJsonRpcMessage<RoleServer>>::new_with_max_length(
             STELLAR_AGENT_MCP_MAX_LINE_BYTES,
         );
         Self {
@@ -196,7 +310,10 @@ impl<R: AsyncRead, W: AsyncWrite> BoundedTransport<R, W> {
             discarding: false,
             answer: None,
             flush_owed: false,
-            write: Arc::new(TokioMutex::new(Some(FramedWrite::new(write, codec_tx)))),
+            write: Arc::new(TokioMutex::new(Some(FramedWrite::new(
+                write,
+                BoundedEncoder::new(),
+            )))),
         }
     }
 }
@@ -234,7 +351,12 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> BoundedTransport<R, W> {
         // either parses it, skips it under rmcp's compatibility rule
         // (`Ok(None)`), or returns its `Serde` error.
         match self.codec.decode(&mut frame) {
-            Ok(message) => message,
+            Ok(mut message) => {
+                if let Some(JsonRpcMessage::Request(request)) = &mut message {
+                    request.request.get_meta_mut().remove("progressToken");
+                }
+                message
+            }
             Err(err) => {
                 log_frame_error(&err);
                 self.answer = Some(parse_error_answer());
@@ -490,7 +612,7 @@ pub async fn serve_until<F>(
 where
     F: std::future::Future<Output = ()>,
 {
-    // BoundedStdioTransport enforces the STELLAR_AGENT_MCP_MAX_LINE_BYTES inbound line bound.
+    // BoundedStdioTransport enforces the STELLAR_AGENT_MCP_MAX_LINE_BYTES line bound.
     serve_on_until(server, BoundedStdioTransport::new(), shutdown).await
 }
 
@@ -598,8 +720,9 @@ where
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SessionStartError {
-    /// The client's first message other than a `ping` request is not an
-    /// initialize request.
+    /// The client sent a response or an error before the session started. A
+    /// session starts with an `initialize` request, or with a request that
+    /// carries its protocol version and client capabilities in `_meta`.
     ExpectedInitializeRequest,
     /// The connection ended during the initialization handshake.
     ConnectionClosed,
@@ -656,21 +779,34 @@ pub const STARTUP_STATE_LAYOUT: ProfileStateLayout = ProfileStateLayout::Derived
 mod receive_tests {
     #![allow(
         clippy::expect_used,
+        clippy::panic,
         clippy::unwrap_used,
         reason = "test-only; panics acceptable in unit tests"
     )]
 
-    use super::BoundedTransport;
+    use super::{BoundedEncoder, BoundedTransport, serve_on_until};
     use crate::STELLAR_AGENT_MCP_MAX_LINE_BYTES;
+    use crate::server::WalletServer;
+    use rmcp::model::{
+        CallToolResult, ClientRequest, ContentBlock, CustomNotification, CustomRequest,
+        GetMeta as _, JsonRpcMessage, ProtocolVersion, RequestId, ServerNotification,
+        ServerRequest, ServerResult,
+    };
+    use rmcp::service::TxJsonRpcMessage;
     use rmcp::transport::Transport;
+    use rmcp::transport::async_rw::JsonRpcMessageCodecError;
+    use rmcp::{ErrorData, RoleServer};
     use serde_json::{Value, json};
     use std::pin::Pin;
     use std::task::{Context, Poll};
     use std::time::Duration;
+    use stellar_agent_core::profile::schema::Profile;
     use tokio::io::{
-        AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader, DuplexStream, ReadHalf,
-        WriteHalf,
+        AsyncBufReadExt as _, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
+        DuplexStream, ReadHalf, WriteHalf,
     };
+    use tokio_util::bytes::BytesMut;
+    use tokio_util::codec::Encoder as _;
 
     type Peer = (BufReader<ReadHalf<DuplexStream>>, WriteHalf<DuplexStream>);
 
@@ -703,9 +839,15 @@ mod receive_tests {
 
     /// Every line the transport wrote, read after the transport is dropped.
     async fn written(peer: &mut Peer) -> Vec<Value> {
-        let mut written = String::new();
-        peer.0.read_to_string(&mut written).await.unwrap();
-        written
+        let mut written = Vec::new();
+        peer.0.read_to_end(&mut written).await.unwrap();
+        frames(&written)
+    }
+
+    /// The lines of `buf` as JSON.
+    fn frames(buf: &[u8]) -> Vec<Value> {
+        std::str::from_utf8(buf)
+            .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
@@ -952,13 +1094,8 @@ mod receive_tests {
             .receive()
             .await
             .map(|message| serde_json::to_value(message).unwrap()["id"].clone());
-        let written: Vec<Value> = String::from_utf8(gate.lock().unwrap().written.clone())
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
         assert_eq!(
-            written,
+            frames(&gate.lock().unwrap().written),
             [json!({ "jsonrpc": "2.0", "error": { "code": -32700, "message": "Parse error" } })]
         );
         assert_eq!(id, Some(json!(1)));
@@ -1030,6 +1167,335 @@ mod receive_tests {
             .unwrap();
 
         assert!(transport.receive().await.is_none());
+    }
+
+    type Reply = TxJsonRpcMessage<RoleServer>;
+
+    /// The line limit of the wire: 1 MiB without the newline.
+    const LINE_LIMIT: usize = 1_048_576;
+
+    /// The bytes `item` adds to an empty buffer.
+    fn encoded(item: Reply) -> BytesMut {
+        let mut buf = BytesMut::new();
+        BoundedEncoder::new().encode(item, &mut buf).unwrap();
+        buf
+    }
+
+    fn text_reply(id: RequestId, text: &str) -> Reply {
+        let result = CallToolResult::success(vec![ContentBlock::text(text)]);
+        Reply::response(ServerResult::CallToolResult(result), id)
+    }
+
+    /// The line of a [`text_reply`] with the id 7, without its newline.
+    /// `text` is in its escaped form.
+    fn text_line(text: &str) -> String {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":7,"result":{{"resultType":"complete","content":[{{"type":"text","text":"{text}"}}],"isError":false}}}}"#
+        )
+    }
+
+    fn reply_limit_error(id: Option<Value>) -> Value {
+        let mut frame = json!({ "jsonrpc": "2.0", "error": { "code": -32603, "message":
+            "The reply exceeds the size limit. The call may have taken effect: do not repeat it \
+             blindly. For a submission whose transaction hash or business ID you know, use \
+             `stellar_transaction_status`." } });
+        if let Some(id) = id {
+            frame["id"] = id;
+        }
+        frame
+    }
+
+    /// A reply of exactly the limit is written; one byte more becomes the
+    /// fixed error with the same `id`.
+    #[test]
+    fn a_reply_over_the_limit_becomes_the_fixed_error() {
+        let text = "x".repeat(LINE_LIMIT - text_line("").len());
+        let exact = encoded(text_reply(RequestId::Number(7), &text));
+        assert_eq!(exact.len(), LINE_LIMIT + 1);
+        assert!(exact == format!("{}\n", text_line(&text)).as_bytes());
+
+        let over = encoded(text_reply(RequestId::Number(7), &format!("{text}x")));
+        assert_eq!(frames(&over), [reply_limit_error(Some(json!(7)))]);
+    }
+
+    /// The limit counts the escaped bytes: a newline in a text takes two.
+    #[test]
+    fn the_limit_counts_escaped_bytes() {
+        let room = LINE_LIMIT - text_line("").len();
+        let (pairs, rest) = (room / 2, "x".repeat(room % 2));
+        let text = format!("{}{rest}", "\n".repeat(pairs));
+        let exact = encoded(text_reply(RequestId::Number(7), &text));
+        assert_eq!(exact.len(), LINE_LIMIT + 1);
+        let escaped = format!("{}{rest}", "\\n".repeat(pairs));
+        assert!(exact == format!("{}\n", text_line(&escaped)).as_bytes());
+
+        let over = encoded(text_reply(RequestId::Number(7), &format!("{text}x")));
+        assert_eq!(frames(&over), [reply_limit_error(Some(json!(7)))]);
+    }
+
+    /// An `id` that leaves exactly enough room stays on the fixed error. With
+    /// one byte more the error goes out without it.
+    #[test]
+    fn an_id_that_does_not_fit_is_left_out_of_the_fixed_error() {
+        let overhead = serde_json::to_vec(&reply_limit_error(Some(json!(""))))
+            .unwrap()
+            .len();
+        let id = "i".repeat(LINE_LIMIT - overhead);
+        let text = "x".repeat(1024);
+
+        let fits = encoded(text_reply(RequestId::String(id.as_str().into()), &text));
+        assert_eq!(fits.len(), LINE_LIMIT + 1);
+        assert_eq!(frames(&fits), [reply_limit_error(Some(json!(id)))]);
+
+        let longer = RequestId::String(format!("{id}i").into());
+        let over = encoded(text_reply(longer, &text));
+        assert_eq!(frames(&over), [reply_limit_error(None)]);
+    }
+
+    /// An error of the server itself over the limit becomes the fixed one.
+    #[test]
+    fn an_error_over_the_limit_becomes_the_fixed_error() {
+        let long = "x".repeat(LINE_LIMIT);
+        let error = Reply::error(
+            ErrorData::invalid_params(long, None),
+            Some(RequestId::Number(7)),
+        );
+        assert_eq!(frames(&encoded(error)), [reply_limit_error(Some(json!(7)))]);
+    }
+
+    /// An oversized reply or notification leaves the frame queued before it
+    /// and the frame after it intact, and each is logged with a fixed text.
+    #[test]
+    fn an_oversized_frame_leaves_its_neighbors_intact() {
+        let log = stellar_agent_test_support::CaptureWriter::new();
+        let _inert = stellar_agent_test_support::log_capture::inert_dispatcher();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .without_time()
+                .with_target(false)
+                .with_writer(log.clone())
+                .finish(),
+        );
+        tracing::callsite::rebuild_interest_cache();
+        let long = "x".repeat(LINE_LIMIT);
+        let mut encoder = BoundedEncoder::new();
+        let mut buf = BytesMut::new();
+        encoder
+            .encode(text_reply(RequestId::Number(1), "before"), &mut buf)
+            .unwrap();
+        let queued = buf.clone();
+
+        let notification = Reply::notification(ServerNotification::CustomNotification(
+            CustomNotification::new("notifications/test", Some(json!({ "text": long }))),
+        ));
+        encoder.encode(notification, &mut buf).unwrap();
+        assert_eq!(buf, queued, "the notification leaves no byte");
+        assert_eq!(
+            log.captured_str(),
+            "ERROR a notification over the line limit is dropped\n"
+        );
+
+        encoder
+            .encode(text_reply(RequestId::Number(2), &long), &mut buf)
+            .unwrap();
+        encoder
+            .encode(text_reply(RequestId::Number(3), "after"), &mut buf)
+            .unwrap();
+        assert!(buf.starts_with(&queued));
+        let frames = frames(&buf);
+        assert_eq!(frames.len(), 3, "{frames:?}");
+        assert_eq!(frames[0]["result"]["content"][0]["text"], "before");
+        assert_eq!(frames[1], reply_limit_error(Some(json!(2))));
+        assert_eq!(frames[2]["id"], 3);
+        assert_eq!(frames[2]["result"]["content"][0]["text"], "after");
+    }
+
+    /// A request over the limit fails to encode and leaves the buffer as it
+    /// was, so its sender does not wait for an answer.
+    #[test]
+    fn a_request_over_the_limit_fails() {
+        let long = "x".repeat(LINE_LIMIT);
+        let request =
+            ServerRequest::CustomRequest(CustomRequest::new("test", Some(json!({ "text": long }))));
+        let mut buf = BytesMut::from(&b"queued\n"[..]);
+        let refused =
+            BoundedEncoder::new().encode(Reply::request(request, RequestId::Number(1)), &mut buf);
+        assert!(matches!(
+            refused,
+            Err(JsonRpcMessageCodecError::MaxLineLengthExceeded)
+        ));
+        assert_eq!(&buf[..], b"queued\n");
+    }
+
+    /// The transport writes the fixed error for an oversized reply, and the
+    /// next reply after it.
+    #[tokio::test]
+    async fn the_transport_bounds_the_replies_it_sends() {
+        let (mut transport, mut peer) = transport();
+        let long = "x".repeat(LINE_LIMIT);
+        transport
+            .send(text_reply(RequestId::Number(1), &long))
+            .await
+            .unwrap();
+        transport
+            .send(text_reply(RequestId::Number(2), "after"))
+            .await
+            .unwrap();
+        drop(transport);
+
+        let written = written(&mut peer).await;
+        assert_eq!(written.len(), 2, "{written:?}");
+        assert_eq!(written[0], reply_limit_error(Some(json!(1))));
+        assert_eq!(written[1]["result"]["content"][0]["text"], "after");
+    }
+
+    /// The encoder removes the client text of rmcp's two errors and keeps the
+    /// supported versions.
+    #[test]
+    fn the_client_text_of_rmcp_errors_is_removed() {
+        let unsupported = ErrorData::unsupported_protocol_version(
+            serde_json::from_value(json!("credmarker7")).unwrap(),
+            &[ProtocolVersion::V_2025_11_25],
+        );
+        assert_eq!(
+            frames(&encoded(Reply::error(
+                unsupported,
+                Some(RequestId::Number(1))
+            ))),
+            [json!({ "jsonrpc": "2.0", "id": 1, "error": {
+                "code": -32022, "message": "Unsupported protocol version",
+                "data": { "supported": ["2025-11-25"] } } })]
+        );
+        let malformed = ErrorData::invalid_params(
+            "invalid parameters for tools/call",
+            Some(json!({ "detail": "credmarker7" })),
+        );
+        assert_eq!(
+            frames(&encoded(Reply::error(
+                malformed,
+                Some(RequestId::Number(1))
+            ))),
+            [json!({ "jsonrpc": "2.0", "id": 1, "error": {
+                "code": -32602, "message": "invalid parameters for tools/call" } })]
+        );
+    }
+
+    /// A tool result and another error with the keys `requested`, `supported`
+    /// and `detail` pass unchanged.
+    #[test]
+    fn other_frames_with_the_same_keys_pass_unchanged() {
+        let data = json!({ "requested": "a", "supported": ["b"], "detail": "c" });
+        let mut result = CallToolResult::structured(data.clone());
+        result.content = vec![ContentBlock::text("text")];
+        let reply = Reply::response(ServerResult::CallToolResult(result), RequestId::Number(1));
+        assert_eq!(
+            frames(&encoded(reply)),
+            [json!({ "jsonrpc": "2.0", "id": 1, "result": {
+                "content": [{ "type": "text", "text": "text" }], "isError": false,
+                "resultType": "complete",
+                "structuredContent":
+                    { "requested": "a", "supported": ["b"], "detail": "c" } } })]
+        );
+        let error = Reply::error(
+            ErrorData::invalid_params("Unsupported protocol version", Some(data)),
+            Some(RequestId::Number(2)),
+        );
+        assert_eq!(
+            frames(&encoded(error)),
+            [json!({ "jsonrpc": "2.0", "id": 2, "error": {
+                "code": -32602, "message": "Unsupported protocol version",
+                "data": { "requested": "a", "supported": ["b"], "detail": "c" } } })]
+        );
+    }
+
+    /// A request leaves the transport without its progress token, so rmcp
+    /// keeps nothing of it after a cancel. Its other metadata and its
+    /// parameters are unchanged. The token of a method the server does not
+    /// know is removed too.
+    #[tokio::test]
+    async fn a_request_loses_its_progress_token_alone() {
+        let (mut transport, mut peer) = transport();
+        for (id, method) in [(1, "tools/call"), (2, "tools/list"), (3, "test/unknown")] {
+            for token in [json!("t".repeat(1024)), json!(5)] {
+                let line = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": {
+                    "name": "stellar_balances", "arguments": { "progressToken": "argument" },
+                    "_meta": { "progressToken": token, "other": { "progressToken": "inner" },
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28" } } });
+                peer.1
+                    .write_all(format!("{line}\n").as_bytes())
+                    .await
+                    .unwrap();
+                let Some(JsonRpcMessage::Request(read)) = transport.receive().await else {
+                    panic!("{method}: the request is read");
+                };
+                assert_eq!(read.id, RequestId::Number(id));
+                let meta = read.request.get_meta();
+                assert_eq!(meta.get_progress_token(), None, "{method}");
+                assert_eq!(
+                    Value::Object(meta.0.0.clone()),
+                    json!({ "other": { "progressToken": "inner" },
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28" }),
+                    "{method}"
+                );
+                if let ClientRequest::CallToolRequest(call) = &read.request {
+                    assert_eq!(call.params.name, "stellar_balances");
+                    assert_eq!(
+                        call.params.arguments.clone().map(Value::Object),
+                        Some(json!({ "progressToken": "argument" }))
+                    );
+                } else {
+                    assert_ne!(method, "tools/call");
+                }
+            }
+        }
+    }
+
+    /// A `close` that waits for a held writer is bounded by the shutdown
+    /// wait of five seconds. The clock is paused, so the wait passes at once.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn the_shutdown_wait_bounds_a_close_that_blocks() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let server = WalletServer::new(
+            Profile::builder_testnet_named("shutdown-close", "s", "a", "n", "a")
+                .with_noop_engine()
+                .build(),
+        )
+        .unwrap();
+        let (transport, mut peer) = transport();
+        let lock = std::sync::Arc::clone(&transport.write);
+        let (signal, signalled) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            serve_on_until(server, transport, async {
+                let _ = signalled.await;
+            })
+            .await
+            .map_err(|error| error.to_string())
+        });
+        let initialize = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": { "name": "close", "version": "0" } } });
+        peer.1
+            .write_all(format!("{initialize}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        peer.0.read_line(&mut answer).await.unwrap();
+        assert!(answer.contains("\"result\""), "{answer}");
+
+        let guard = lock.lock().await;
+        let signalled_at = tokio::time::Instant::now();
+        signal.send(()).unwrap();
+        assert_eq!(task.await.unwrap(), Ok(()));
+        // The paused clock moves in steps of a millisecond.
+        let elapsed = signalled_at.elapsed();
+        assert!(
+            (Duration::from_secs(5)..Duration::from_millis(5_010)).contains(&elapsed),
+            "{elapsed:?}"
+        );
+        drop(guard);
     }
 
     /// An answer after the transport is closed ends the session.

@@ -199,7 +199,7 @@ fn extract_text(result: rmcp::model::CallToolResult) -> String {
         .content
         .into_iter()
         .find_map(|c| {
-            if let rmcp::model::RawContent::Text(t) = c.raw {
+            if let rmcp::model::ContentBlock::Text(t) = c {
                 Some(t.text)
             } else {
                 None

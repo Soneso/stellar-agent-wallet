@@ -53,7 +53,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, Content},
+    model::{CallToolResult, ContentBlock},
     schemars, serde, tool, tool_router,
 };
 use serde_json::json;
@@ -1040,7 +1040,7 @@ impl WalletServer {
         let json_out = envelope
             .to_json_pretty()
             .unwrap_or_else(|_| String::from("{}"));
-        Ok(CallToolResult::success(vec![Content::text(json_out)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(json_out)]))
     }
 
     /// Verifies the operator's attestation and installs the proposed context
@@ -1509,7 +1509,7 @@ impl WalletServer {
                     let json_out = envelope
                         .to_json_pretty()
                         .unwrap_or_else(|_| String::from("{}"));
-                    Ok(CallToolResult::success(vec![Content::text(json_out)]))
+                    Ok(CallToolResult::success(vec![ContentBlock::text(json_out)]))
                 }
                 Err(error) => creation_error_result(error, &self.profile_name_for_approval()),
                 _ => Err(unexpected_creation_stage()),

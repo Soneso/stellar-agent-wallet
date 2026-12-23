@@ -2352,6 +2352,19 @@ fn held_rmcp_events_stay_out_at_the_most_verbose_directive() {
             tracing::trace!(target: "rmcp::service", evt = frame, "new event");
             tracing::debug!(target: "rmcp::service", request = frame, "received request");
             tracing::info!(target: "rmcp::service", notification = frame, "notification");
+            tracing::debug!(target: "rmcp::service", method = frame, "received request");
+            tracing::info!(target: "rmcp::service", reason = frame, "cancelled");
+            tracing::debug!(target: "rmcp::service", id = frame, "response message");
+            tracing::debug!(target: "rmcp::service", request_id = frame, "unknown subscription");
+            tracing::trace!(target: "rmcp::service", result = frame, "response payload");
+            tracing::trace!(target: "rmcp::service", progress_token = frame, "channel is full");
+            tracing::warn!(target: "rmcp::service", error = frame, "response error");
+            tracing::info!(target: "rmcp::service", error = frame, "info error");
+            tracing::debug!(target: "rmcp::service", error = frame, "peer error");
+            tracing::trace!(target: "rmcp::service", error = frame, "trace error");
+            tracing::error!(target: "rmcp::service", error = "broken pipe", "send failure kept");
+            tracing::warn!(target: "rmcp::service::client", error = "e", "other error kept");
+            tracing::info!(target: "rmcp::service", quit_reason = "Closed", "serve finished");
             tracing::info!(target: "rmcp::service", "session event kept");
         });
         tracing::callsite::rebuild_interest_cache();
@@ -2361,6 +2374,10 @@ fn held_rmcp_events_stay_out_at_the_most_verbose_directive() {
             "server error kept",
             "codec info kept",
             "other target kept",
+            "send failure kept",
+            "broken pipe",
+            "other error kept",
+            "serve finished",
             "session event kept",
         ] {
             assert!(text.contains(kept), "{directive}: {text}");

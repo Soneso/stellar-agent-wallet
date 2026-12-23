@@ -63,7 +63,7 @@
 
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, Content},
+    model::{CallToolResult, ContentBlock},
     schemars, serde, tool, tool_router,
 };
 use serde_json::json;
@@ -1840,7 +1840,7 @@ fn approval_response(view: &ApprovalView<'_>) -> CallToolResult {
     let text = stellar_agent_core::envelope::Envelope::ok(data)
         .to_json_pretty()
         .unwrap_or_else(|_| String::from("{}"));
-    CallToolResult::success(vec![Content::text(text)])
+    CallToolResult::success(vec![ContentBlock::text(text)])
 }
 
 /// Where the release of a built protected payment failed.
@@ -2069,7 +2069,7 @@ fn payment_response(
         .map_err(|_| stellar_agent_x402::X402Error::TransactionBuildFailed {
             detail: "payment response serialization failed".to_owned(),
         })?;
-    Ok(CallToolResult::success(vec![Content::text(text)]))
+    Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
 }
 
 /// A failure after `create_payment` was called, as the withheld-row stage

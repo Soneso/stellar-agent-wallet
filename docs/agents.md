@@ -49,7 +49,7 @@ The server resolves its profile from `--profile <NAME>`, then
 `STELLAR_AGENT_PROFILE`, then the name `default`; pass
 `"args": ["--profile", "alice"]` to bind it to a different one. Keys are
 resolved from the platform keyring named by that profile. After connecting, the
-client issues `initialize`, then
+client issues `initialize` or `server/discover`, then
 `tools/list` and `resources/list`. The tool schemas returned by `tools/list` are
 the authoritative argument contract. Prefer them over any example here. See
 [mcp.md](mcp.md#configuring-an-mcp-client) for startup details and the resources

@@ -65,18 +65,24 @@ approval attestations) see `./approvals-and-audit.md` and `./security.md`.
   with usage code 2.
 - Transport: MCP JSON-RPC over stdio (newline-delimited). `stdout` is the
   protocol wire; logs go to `stderr` (already redacted). The transport enforces a
-  1 MiB maximum length on each inbound line; the server's own outbound frames
-  are not checked against it. An empty line, or one that holds only `\r`, is
-  skipped. A line that is not a JSON-RPC message, or one over the 1 MiB limit,
+  1 MiB maximum length on each line in both directions. A reply over it is
+  replaced with a `-32603` error with the same `id`, or without the `id` if that
+  does not fit; the call may have taken effect, so do not repeat it blindly.
+  An empty line, or one that holds only `\r`, is skipped. A line that is not a JSON-RPC message, or one over the 1 MiB limit,
   is answered with a JSON-RPC `-32700` error without an `id`, and the session
   continues. A line that is not a JSON-RPC message and holds a `method` the
   server does not know and no `id` is skipped without an answer. There is no
   HTTP or SSE transport.
-- Protocol version: the server answers `initialize` with the requested version
-  when it is `2024-11-05`, `2025-03-26`, `2025-06-18`, or `2025-11-25`.
-  For a version it does not know, it answers with `2024-11-05`.
-  The `2026-07-28` revision is not supported. Declared capabilities: `tools`
-  and `resources`.
+- A canceled request gets no reply if the reply was not ready, and the call runs
+  on. Neither the end of the input nor a shutdown guarantees that a running call
+  finishes. For a submission whose transaction hash or business ID you know, use
+  `stellar_transaction_status`.
+- Protocol version: the server offers `2024-11-05`, `2025-03-26`, `2025-06-18`,
+  `2025-11-25`, and `2026-07-28`, and `server/discover` lists them. It answers
+  `initialize` with the requested version when it is one of the first four, and
+  with `2024-11-05` otherwise. `2026-07-28` has no `initialize`: each request
+  carries its version and client capabilities in `_meta`. Declared
+  capabilities: `tools` and `resources`.
 - Server identity at `initialize`: name `stellar-agent-mcp`, version matching
   the workspace package version, `0.2.0-alpha.2`.
 - The server refuses to start if the active profile sets `mcp_disabled = true`,
@@ -169,14 +175,18 @@ After the initialize response, send this notification:
 {"jsonrpc": "2.0", "method": "notifications/initialized"}
 ```
 
-The first request must be `initialize`. A `ping` request before it is answered.
-Any other first JSON-RPC message, including notifications with unknown methods and `2026-07-28`'s `server/discover`, ends the session without a stdout answer.
-The server exits 1.
-Restart the server and open the session with `initialize`.
-A line before it that is not a JSON-RPC message, or one over the
-line limit, gets its `-32700` answer, and the server keeps waiting for
-`initialize`. A line before it that is not a JSON-RPC message and holds a
-`method` the server does not know and no `id` is skipped without an answer.
+A session starts with `initialize`. Before it, the server answers `ping` and
+`server/discover`, and drops notifications. Another request without a complete
+`_meta` gets a `-32602` error, and one with a version the server does not offer
+gets a `-32022` error. A line that is not a JSON-RPC message, or one over the
+line limit, gets its `-32700` answer. A line that is not a JSON-RPC message and
+holds a `method` the server does not know and no `id` is skipped without an
+answer. The server keeps waiting after each of them.
+
+A request with a complete `_meta` and an offered version is served without
+`initialize`; each later request except `initialize` then needs its `_meta` too.
+A JSON-RPC response or error as the first message ends the session without a
+stdout answer, and the server exits 1. Restart the server and start again.
 
 List the tools and the resources, and read one resource:
 

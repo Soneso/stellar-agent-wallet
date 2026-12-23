@@ -68,6 +68,8 @@ mod profile_selection_integration;
 mod protected_oracle_required_integration;
 #[path = "mcp/protections_integration.rs"]
 mod protections_integration;
+#[path = "mcp/protocol_revisions.rs"]
+mod protocol_revisions;
 #[path = "mcp/registry_walk.rs"]
 mod registry_walk;
 #[path = "mcp/rejected_client_input.rs"]

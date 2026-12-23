@@ -1,0 +1,6 @@
+- The MCP server uses rmcp 3.17.0, which resolves RUSTSEC-2026-0462. The advisory concerns HTTP clients that the server does not compile.
+- The MCP server offers the MCP revision `2026-07-28` beside the four older ones. It answers `server/discover` and serves requests without a session under the same policy, halt and write checks.
+- An MCP reply over 1 MiB is replaced with a `-32603` error, which says that the call may have taken effect. A notification over 1 MiB is dropped.
+- A canceled MCP request gets no reply if the reply was not ready. The call runs on: use `stellar_transaction_status` to find the outcome of a submission.
+- An MCP tool call without arguments omits `arguments` or sends an empty object: `null` is refused with `-32602`.
+- MCP errors and logs repeat no unknown method, resource URI, tool name or protocol version that the client sent.

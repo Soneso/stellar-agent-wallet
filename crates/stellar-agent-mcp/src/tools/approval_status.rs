@@ -2,7 +2,7 @@
 
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, Content},
+    model::{CallToolResult, ContentBlock},
     schemars, serde, tool, tool_router,
 };
 use stellar_agent_core::{
@@ -77,7 +77,7 @@ impl WalletServer {
                 let json = Envelope::ok(view).to_json_pretty().map_err(|_| {
                     rmcp::ErrorData::internal_error("approval status serialization failed", None)
                 })?;
-                Ok(CallToolResult::success(vec![Content::text(json)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
             }
             Err(error) => Ok(business_error_result(error.code(), error.to_string())),
         }

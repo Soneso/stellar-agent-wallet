@@ -446,8 +446,8 @@ mod tests {
 
     /// The error code a tool result reports.
     fn result_code(result: &CallToolResult) -> String {
-        let text = match &result.content[0].raw {
-            rmcp::model::RawContent::Text(t) => t.text.clone(),
+        let text = match &result.content[0] {
+            rmcp::model::ContentBlock::Text(t) => t.text.clone(),
             other => panic!("expected text content; got {other:?}"),
         };
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();

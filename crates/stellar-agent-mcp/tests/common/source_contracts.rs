@@ -32,7 +32,7 @@ const MIGRATED_TESTS: [(&str, &[&str]); 3] = [
             "an_unreadable_marker_refuses_without_a_signer_read",
             "the_signer_read_and_request_witnesses_count_an_unhalted_call",
             "serve_on_until_returns_after_the_shutdown_future_resolves",
-            "serve_on_until_returns_after_the_shutdown_wait_when_the_session_cannot_stop",
+            "serve_on_until_returns_after_the_response_drain_when_a_write_is_blocked",
             "the_server_drains_a_queued_halt_row_when_its_stdin_closes",
             "the_server_drains_a_queued_halt_row_on_sigterm",
         ],
