@@ -111,11 +111,11 @@ zero in every class and keeps an all-zero crate row: schema and baseline stay; l
 keys cannot be removed, and ungated and moved are append-only; each class
 count except doctest, and each unassigned count, only falls; an identity
 whose gates fall to zero needs an ungated row or a moved row from it; a
-moved row stays in its crate and moves a gated identity or the target of an
-earlier row that the pair adds; no gate site but a
+new moved row stays in its crate and moves a gated identity or the target of
+an earlier row that the pair adds; no gate site but a
 doctest lands on an ungated identity or inside one; a newly gated identity
 needs a retained row that the pair adds, at any position, of any change
-the pair lands, or a moved row to it; R6: a member's doctest count may
+the pair lands, or a new moved row to it; R6: a member's doctest count may
 fall only when the changes the pair lands declare doctests_removed for it
 with exactly the number removed, and a declaration for a member whose count
 did not fall fails too; a rise is allowed. B6: a donor row is never

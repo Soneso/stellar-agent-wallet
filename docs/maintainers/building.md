@@ -2649,12 +2649,12 @@ first-parent pair from the merge base to `HEAD`, then `HEAD` against a dirty
 tree. In a pair, no count except `doctest` rises. The pair rules cover the
 members of both trees, so a member that leaves the workspace or is renamed
 falls to zero in every class and keeps an all-zero row. A named identity that
-loses its last gate needs an `ungated` row or a `moved` row from it. A `moved`
-row starts at an identity gated in the parent or at the target of an earlier
-`moved` row that the pair adds. A non-doctest gate on an ungated identity, or
-inside one, fails. A newly gated identity needs a
+loses its last gate needs an `ungated` row or a `moved` row from it. A new
+`moved` row starts at an identity gated in the parent or at the target of an
+earlier `moved` row that the pair adds. A non-doctest gate on an ungated
+identity, or inside one, fails. A newly gated identity needs a
 `retained` row, added in that pair, of any change that the pair lands,
-unless a `moved` row names it as its target. A member's `doctest` count
+unless a new `moved` row names it as its target. A member's `doctest` count
 may fall only when the changes the pair lands declare
 `doctests_removed = { "<member>" = N }` with their total N equal to the number removed.
 A fall without declarations, a different total, and declarations for a
