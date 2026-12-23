@@ -39,7 +39,7 @@ mod tests {
         );
     }
 
-    fn summary_for(envelope: &str, verb: usize) -> MainnetWriteSummary {
+    fn summary_for(envelope: &str, verb: usize) -> ProtectedWriteSummary {
         use stellar_xdr::*;
         let TransactionEnvelope::Tx(mut tx) =
             TransactionEnvelope::from_xdr_base64(envelope, Limits::none()).unwrap()
@@ -72,7 +72,7 @@ mod tests {
                 ClassicCliConsumer::Claim
             }
             _ => {
-                return MainnetWriteSummary::from_envelope(
+                return ProtectedWriteSummary::from_envelope(
                     &trustline_envelope(envelope, *b"USD\0", b""),
                     ClassicCliConsumer::Trustline,
                     500,
@@ -80,7 +80,7 @@ mod tests {
                 .unwrap();
             }
         };
-        MainnetWriteSummary::from_envelope(
+        ProtectedWriteSummary::from_envelope(
             &TransactionEnvelope::Tx(tx)
                 .to_xdr_base64(Limits::none())
                 .unwrap(),
@@ -117,7 +117,7 @@ mod tests {
                     )
                     .unwrap();
                 }
-                let result = confirm_mainnet_write(
+                let result = confirm_protected_write(
                     &summary,
                     300_000,
                     &context,
@@ -245,7 +245,7 @@ mod tests {
             let _presence = driver::install(driver::fixture_credential());
             let handle = prepared_operation(&context, "unready", &summary.envelope);
             let unreadable = UnreadableSiblingProfile::plant();
-            let result = confirm_mainnet_write(
+            let result = confirm_protected_write(
                 &summary,
                 300_000,
                 &context,
@@ -274,7 +274,7 @@ mod tests {
             assert_eq!(durable_record(&context, &handle), None);
             drop(unreadable);
             drop(_enabled);
-            confirm_mainnet_write(
+            confirm_protected_write(
                 &summary,
                 300_000,
                 &context,
@@ -308,7 +308,7 @@ mod tests {
                 "verb {verb}: the production capability is on"
             );
             let production = prepared_operation(&context, "production", &summary.envelope);
-            confirm_mainnet_write(
+            confirm_protected_write(
                 &summary,
                 300_000,
                 &context,
@@ -343,7 +343,7 @@ mod tests {
     /// Switches ownership during presence, forcing the real queued sink.
     fn queued_presence(
         context: &stellar_agent_network::MainnetWriteContext,
-    ) -> crate::common::mainnet_presence::driver::DriverGuard {
+    ) -> crate::common::presence::driver::DriverGuard {
         let mut answer = driver::fixture_credential();
         let profile = context.profile().clone();
         let name = context.profile_name().to_owned();

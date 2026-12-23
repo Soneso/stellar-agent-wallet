@@ -16,7 +16,7 @@ use stellar_agent_network::policy_state::{
 use stellar_xdr::{Limits, ReadXdr as _, TransactionEnvelope};
 
 use super::{Verb, claim, create, pay, trustline};
-use crate::common::mainnet_write_fixture::{AGENT_SEED, MainnetFixture};
+use crate::common::protected_write_fixture::{AGENT_SEED, ProtectedWriteFixture};
 use crate::test_rpc::ClassicRpc;
 
 /// How many sends another wallet makes from the agent while the run waits.
@@ -123,7 +123,7 @@ impl Moves {
 }
 
 /// Runs `verb` under `business_id` with an automatic fee.
-async fn run(verb: Verb, fixture: &MainnetFixture, business_id: &str) -> (i32, Value) {
+async fn run(verb: Verb, fixture: &ProtectedWriteFixture, business_id: &str) -> (i32, Value) {
     run_with_fee(verb, fixture, business_id, Some("auto")).await
 }
 
@@ -131,7 +131,7 @@ async fn run(verb: Verb, fixture: &MainnetFixture, business_id: &str) -> (i32, V
 /// without one for `None`.
 async fn run_with_fee(
     verb: Verb,
-    fixture: &MainnetFixture,
+    fixture: &ProtectedWriteFixture,
     business_id: &str,
     fee: Option<&str>,
 ) -> (i32, Value) {
@@ -144,23 +144,23 @@ async fn run_with_fee(
     crate::common::render::take_rendered_for_test();
     match verb {
         Verb::Pay => {
-            let mut args = pay::mainnet_args(fixture);
+            let mut args = pay::protected_args(fixture);
             (args.business_id, args.fee) = (id, fee);
             rendered(pay::run_code(fixture, &args).await)
         }
         Verb::Claim => {
-            let mut args = claim::mainnet_args(fixture);
+            let mut args = claim::protected_args(fixture);
             (args.business_id, args.fee) = (id, fee);
             let run = claim::run(fixture, &args).await;
             (run.code, run.envelope)
         }
         Verb::Create => {
-            let mut args = create::mainnet_args(fixture);
+            let mut args = create::protected_args(fixture);
             (args.business_id, args.fee) = (id, fee);
             rendered(create::run_code(fixture, &args).await)
         }
         Verb::Trustline => {
-            let mut args = trustline::mainnet_args(fixture);
+            let mut args = trustline::protected_args(fixture);
             (args.business_id, args.classic_base) = (id, fee);
             let run = trustline::run(fixture, &args).await;
             (run.code, run.envelope)
@@ -192,7 +192,7 @@ fn deadline(envelope: &str) -> u64 {
 }
 
 /// The record or tombstone `business_id` names.
-fn operation(fixture: &MainnetFixture, business_id: &str) -> OperationView {
+fn operation(fixture: &ProtectedWriteFixture, business_id: &str) -> OperationView {
     OperationStatus::new(
         &PersistedWindowStore::for_profile(fixture.name),
         &fixture.profile(),
@@ -248,7 +248,7 @@ const REBUILD_CLOCK_STEP_MS: u64 = 60_000;
 /// The operations of an envelope built from the intent the record under
 /// `business_id` stores, validated under the profile's current policy.
 fn stored_intent_operations(
-    fixture: &MainnetFixture,
+    fixture: &ProtectedWriteFixture,
     business_id: &str,
 ) -> Vec<stellar_xdr::Operation> {
     use stellar_agent_network::operation_entry::{
@@ -256,10 +256,10 @@ fn stored_intent_operations(
     };
     use stellar_agent_network::policy_state::OperationRecorder;
     let profile = fixture.profile();
-    let policy = crate::commands::policy_engine::load_mainnet_policy_engine(
+    let policy = crate::commands::policy_engine::load_protected_policy_engine(
         "pay",
         "policy.engine_unavailable",
-        &crate::common::mainnet_write::checked_context(
+        &crate::common::protected_write::checked_context(
             stellar_agent_network::NetworkContext::mainnet_write,
             &profile,
             &stellar_agent_core::profile::name::resolve_profile_name(Some(fixture.name)),
@@ -267,7 +267,7 @@ fn stored_intent_operations(
         )
         .unwrap(),
         stellar_agent_core::profile::name::ProfileNameSource::Flag,
-        &crate::common::mainnet_write::mainnet_profiles_dir().unwrap(),
+        &crate::common::protected_write::protected_profiles_dir().unwrap(),
     )
     .unwrap();
     let view = operation(fixture, business_id);
@@ -461,7 +461,7 @@ async fn a_rebuilt_fee_above_the_cap_refuses_before_any_side_effect() {
             .build()
             .await;
         let fee = Arc::clone(&moves.fee);
-        let mut answer = crate::common::mainnet_presence::driver::fixture_credential();
+        let mut answer = crate::common::presence::driver::fixture_credential();
         fixture.present_with(move |ceremony| {
             fee.store(FEE_ABOVE_CAP, Ordering::SeqCst);
             answer(ceremony)
@@ -521,7 +521,7 @@ async fn a_rebuilt_fee_above_the_cap_refuses_before_any_side_effect() {
 const CAP_BELOW_DEFAULT: u32 = 50;
 
 /// Stores `fee` as the default fee of the fixture's profile.
-fn store_profile_fee(fixture: &MainnetFixture, fee: Option<u32>) {
+fn store_profile_fee(fixture: &ProtectedWriteFixture, fee: Option<u32>) {
     let mut profile = fixture.profile();
     profile.classic_fee_per_op_stroops = fee;
     stellar_agent_core::profile::loader::save_to_dir(
@@ -615,7 +615,7 @@ async fn a_fee_above_the_cap_names_the_verbs_fee_source() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn resumed_canonical_policy_uses_the_higher_selected_fee() {
-    use crate::common::mainnet_write_fixture::minimum_reserve;
+    use crate::common::protected_write_fixture::minimum_reserve;
 
     for (verb, name, margin) in [
         (Verb::Pay, "pay-resume-policy-fee", pay::FEE_CROSSING_MARGIN),
@@ -832,10 +832,11 @@ async fn a_refused_canonical_begin_leaves_no_authorization() {
     let id = crate::common::business_entry::fresh_business_id();
     let armed = std::rc::Rc::new(std::cell::RefCell::new(None));
     let slot = std::rc::Rc::clone(&armed);
-    let hook = crate::common::mainnet_write::consent_test::on_witness(fixture.name, move |_, _| {
-        // The begin is the next window commit after the consent check.
-        *slot.borrow_mut() = Some(arm_accounting_fault(COMMIT_FAULT_AFTER_PREPARED));
-    });
+    let hook =
+        crate::common::protected_write::consent_test::on_witness(fixture.name, move |_, _| {
+            // The begin is the next window commit after the consent check.
+            *slot.borrow_mut() = Some(arm_accounting_fault(COMMIT_FAULT_AFTER_PREPARED));
+        });
     let (code, result) = run(Verb::Pay, &fixture, &id).await;
     drop(hook);
     assert!(
@@ -879,8 +880,13 @@ async fn a_refused_canonical_begin_leaves_no_authorization() {
 }
 
 /// Opens an earlier version's envelope record for the verb's arguments.
-fn open_envelope_record(verb: Verb, fixture: &MainnetFixture, id: &str, max_time_s: u64) -> String {
-    use crate::common::mainnet_write_fixture::{DESTINATION, ISSUER, NEW_ACCOUNT};
+fn open_envelope_record(
+    verb: Verb,
+    fixture: &ProtectedWriteFixture,
+    id: &str,
+    max_time_s: u64,
+) -> String {
+    use crate::common::protected_write_fixture::{DESTINATION, ISSUER, NEW_ACCOUNT};
     use stellar_agent_core::approval::{IntentAsset, IntentPayload, MemoFact};
     use stellar_agent_network::operation_entry::{
         IdentityFacts, IntentBaseFacts, Preparation, classic_intent, intent_envelope,
@@ -888,10 +894,10 @@ fn open_envelope_record(verb: Verb, fixture: &MainnetFixture, id: &str, max_time
     };
     use stellar_agent_network::policy_state::{OperationKind, OperationRecorder, OperationTool};
     let profile = fixture.profile();
-    let policy = crate::commands::policy_engine::load_mainnet_policy_engine(
+    let policy = crate::commands::policy_engine::load_protected_policy_engine(
         verb.name(),
         "policy.engine_unavailable",
-        &crate::common::mainnet_write::checked_context(
+        &crate::common::protected_write::checked_context(
             stellar_agent_network::NetworkContext::mainnet_write,
             &profile,
             &stellar_agent_core::profile::name::resolve_profile_name(Some(fixture.name)),
@@ -899,7 +905,7 @@ fn open_envelope_record(verb: Verb, fixture: &MainnetFixture, id: &str, max_time
         )
         .unwrap(),
         stellar_agent_core::profile::name::ProfileNameSource::Flag,
-        &crate::common::mainnet_write::mainnet_profiles_dir().unwrap(),
+        &crate::common::protected_write::protected_profiles_dir().unwrap(),
     )
     .unwrap();
     let base = IntentBaseFacts::new(
@@ -943,7 +949,7 @@ fn open_envelope_record(verb: Verb, fixture: &MainnetFixture, id: &str, max_time
             OperationKind::Claim,
             IntentPayload::Claim {
                 balance_id: stellar_agent_claimable::id::BalanceId::parse(
-                    &claim::mainnet_args(fixture).balance_id,
+                    &claim::protected_args(fixture).balance_id,
                 )
                 .unwrap()
                 .to_hex72(),
@@ -1089,7 +1095,7 @@ async fn an_envelope_record_summary_names_the_ledger() {
     assert!(lines[at - 1].starts_with("Fee cap: "), "{lines:?}");
     assert_eq!(
         lines[at + 1],
-        crate::common::mainnet_confirm::CONSENT_LINE,
+        crate::common::protected_confirm::CONSENT_LINE,
         "{lines:?}"
     );
     assert!(lines[at].ends_with(" s ago"), "{lines:?}");
@@ -1104,7 +1110,7 @@ async fn an_envelope_record_summary_names_the_ledger() {
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn an_elapsed_envelope_record_refuses_before_signing() {
-    use crate::common::mainnet_write_fixture::{PinnedClock, refusal_warnings};
+    use crate::common::protected_write_fixture::{PinnedClock, refusal_warnings};
     use crate::common::signer_ceremony::signer_resolutions_on_this_thread;
     let fixture = Verb::Pay
         .spec("canonical-legacy-expired")
@@ -1518,7 +1524,7 @@ async fn cli_canonical_full_path_matrix() {
                 .rules(rules(verb, approval))
                 .build()
                 .await;
-            let mut answer = crate::common::mainnet_presence::driver::fixture_credential();
+            let mut answer = crate::common::presence::driver::fixture_credential();
             fixture.present_with(move |ceremony| {
                 MATRIX_CLOCK_MS.fetch_add(60_000, Ordering::SeqCst);
                 answer(ceremony)
@@ -1538,7 +1544,7 @@ async fn cli_canonical_full_path_matrix() {
             assert_eq!(code, 0, "{name}: {result}");
             let sent = fixture.sent_envelopes().await;
             assert_eq!(sent.len(), 1, "{name}");
-            crate::common::mainnet_write_fixture::assert_deadline_bound(&sent[0], retry_at);
+            crate::common::protected_write_fixture::assert_deadline_bound(&sent[0], retry_at);
             assert_eq!(
                 sequence_and_fee(&sent[0]).0,
                 crate::test_rpc::ACCOUNT_SEQUENCE + if moved { OTHER_SENDS } else { 0 } + 1,

@@ -1300,7 +1300,7 @@ async fn unavailable_run(setup: &SignedSetup, path: &std::path::Path) -> SignedR
         let (end, ()) = tokio::join!(
             enroll_until_done(
                 handle,
-                crate::common::mainnet_presence::OpenMode::Operator,
+                crate::common::presence::OpenMode::Operator,
                 refuse_opener,
                 Duration::from_secs(30),
                 std::future::pending(),

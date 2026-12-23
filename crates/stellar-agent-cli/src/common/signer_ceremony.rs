@@ -19,7 +19,7 @@
 //! environment keeps the exported seed for the life of the process. Runtime
 //! signing for a profile with mainnet protections refuses environment-variable
 //! seed sources through [`check_runtime_signer_source`],
-//! [`runtime_env_signer_preflight`], and [`MainnetSignerChoice::from_flags`].
+//! [`runtime_env_signer_preflight`], and [`ProtectedSignerChoice::from_flags`].
 //! Standard-testnet software signing and enrollment use this ceremony. Policy
 //! signing, signer binding, and window-state resets read owner seeds through
 //! `commands::profile::owner_seed`.
@@ -90,16 +90,16 @@ pub(crate) struct SignerCeremonyOutcome {
 thread_local! {
     /// Calls to [`resolve_software_signer_from_env`] on this thread.
     static SIGNER_RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Calls to [`mainnet_signer`] on this thread.
-    static MAINNET_SIGNERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Calls to [`protected_signer`] on this thread.
+    static PROTECTED_SIGNERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// How many signer resolutions the calling thread attempted: the
 /// environment ceremonies of [`resolve_software_signer_from_env`] plus the
-/// mainnet signers [`mainnet_signer`] constructs.
+/// protected signers [`protected_signer`] constructs.
 ///
 /// An attempt counts when it starts, before it succeeds or fails. The lazy
-/// keyring signer of [`mainnet_signer`] opens its seed only at the
+/// keyring signer of [`protected_signer`] opens its seed only at the
 /// signature, so a counted keyring resolution has read no seed yet.
 ///
 /// A command test on a current-thread runtime reads it before and after one
@@ -107,7 +107,7 @@ thread_local! {
 /// any signer, from the environment, the keyring or a Ledger.
 #[cfg(test)]
 pub(crate) fn signer_resolutions_on_this_thread() -> usize {
-    SIGNER_RESOLUTIONS.with(std::cell::Cell::get) + MAINNET_SIGNERS.with(std::cell::Cell::get)
+    SIGNER_RESOLUTIONS.with(std::cell::Cell::get) + PROTECTED_SIGNERS.with(std::cell::Cell::get)
 }
 
 /// Supplies the device public key and Ledger signer for a test on this thread.
@@ -249,7 +249,7 @@ pub(crate) fn runtime_signer_preflight(
     let (source, flag) = expected.unwrap_or((&pin, "mcp_signer_default.account"));
     let expected_key = stellar_strkey::ed25519::PublicKey::from_string(source)
         .map_err(|_| ValidationError::address_argument(flag))?;
-    let directory = super::mainnet_write::mainnet_profiles_dir()?;
+    let directory = super::protected_write::protected_profiles_dir()?;
     protected_signer_preflight(
         name,
         profile,
@@ -478,7 +478,7 @@ pub(crate) fn record_mlock_degradation(
 /// The signer a mainnet write signs with, resolved from the verb's flags
 /// without any I/O.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum MainnetSignerChoice {
+pub(crate) enum ProtectedSignerChoice {
     /// The connected Ledger at `account_index`.
     Ledger {
         /// The BIP-44 account index.
@@ -488,7 +488,7 @@ pub(crate) enum MainnetSignerChoice {
     Keyring,
 }
 
-impl MainnetSignerChoice {
+impl ProtectedSignerChoice {
     /// The mainnet runtime signer of a verb that takes `--sign-with-ledger`
     /// and `--secret-env`, chosen from the flags alone:
     ///
@@ -540,12 +540,12 @@ impl MainnetSignerChoice {
 ///
 /// `unavailable` records a keyring handle failure or a deferred Ledger opening
 /// failure. A device refusal during signing does not set it.
-pub(super) struct MainnetSigner {
+pub(super) struct ProtectedSigner {
     signer: Box<dyn Signer + Send + Sync>,
     unavailable: Arc<AtomicBool>,
 }
 
-impl MainnetSigner {
+impl ProtectedSigner {
     /// The signer the authorized attach signs with.
     #[must_use]
     pub(super) fn signer(&self) -> &(dyn Signer + Send + Sync) {
@@ -571,13 +571,13 @@ impl MainnetSigner {
 /// Refuses a malformed source address or a source that differs from the enrolled
 /// evidence (`auth.enrolled_identity_unusable`) before constructing a signer.
 /// Also returns the refusal of [`lazy_signer_from_keyring`] for the keyring.
-pub(super) async fn mainnet_signer(
+pub(super) async fn protected_signer(
     profile_name: &str,
-    choice: &MainnetSignerChoice,
+    choice: &ProtectedSignerChoice,
     enrolled: &EnrolledSigner,
     source: &str,
     source_flag: &'static str,
-) -> Result<MainnetSigner, WalletError> {
+) -> Result<ProtectedSigner, WalletError> {
     let key = stellar_strkey::ed25519::PublicKey::from_string(source)
         .map_err(|_| ValidationError::address_argument(source_flag))?;
     if key.0 != enrolled.public_key() {
@@ -599,11 +599,11 @@ pub(super) async fn mainnet_signer(
         );
     }
     #[cfg(test)]
-    MAINNET_SIGNERS.with(|count| count.set(count.get() + 1));
+    PROTECTED_SIGNERS.with(|count| count.set(count.get() + 1));
     match choice {
-        MainnetSignerChoice::Ledger { account_index } => {
+        ProtectedSignerChoice::Ledger { account_index } => {
             let unavailable = Arc::new(AtomicBool::new(false));
-            Ok(MainnetSigner {
+            Ok(ProtectedSigner {
                 signer: Box::new(LazyLedgerSigner {
                     account_index: *account_index,
                     public_key: key,
@@ -613,10 +613,10 @@ pub(super) async fn mainnet_signer(
                 unavailable,
             })
         }
-        MainnetSignerChoice::Keyring => {
+        ProtectedSignerChoice::Keyring => {
             let handle = lazy_signer_from_keyring(enrolled.seed_entry(), source)?;
             let failed = Arc::new(AtomicBool::new(false));
-            Ok(MainnetSigner {
+            Ok(ProtectedSigner {
                 signer: Box::new(KeyringHandleSigner {
                     handle,
                     failed: Arc::clone(&failed),
@@ -1294,7 +1294,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn keyring_handle_signer_refuses_another_mainnet_key() {
-        use crate::common::mainnet_write_fixture::{AGENT_SEED, DESTINATION, Spec};
+        use crate::common::protected_write_fixture::{AGENT_SEED, DESTINATION, Spec};
         use clap::Parser;
 
         struct ForwardingSigner {
@@ -1658,14 +1658,14 @@ mod tests {
         assert!(result.is_err(), "TTL above MAX_TTL_SECONDS must be refused");
     }
 
-    // ── MainnetSignerChoice::from_flags ─────────────────────────────────────
+    // ── ProtectedSignerChoice::from_flags ─────────────────────────────────────
 
     /// `--secret-env` alone is refused without reading the variable, no
     /// signer flag selects the enrolled keyring seed, and `--sign-with-ledger`
     /// selects the Ledger even beside `--secret-env`.
     #[test]
-    fn mainnet_choice_maps_the_three_flag_cases() {
-        let refused = MainnetSignerChoice::from_flags(false, 0, Some("PROBE_SEED_VAR"))
+    fn protected_choice_maps_the_three_flag_cases() {
+        let refused = ProtectedSignerChoice::from_flags(false, 0, Some("PROBE_SEED_VAR"))
             .expect_err("an environment seed is refused on mainnet");
         assert_eq!(refused.code(), "validation.mainnet_secret_env_refused");
         assert!(
@@ -1673,12 +1673,12 @@ mod tests {
             "the refusal names no variable: {refused}"
         );
         assert_eq!(
-            MainnetSignerChoice::from_flags(false, 0, None).expect("no flag is the keyring"),
-            MainnetSignerChoice::Keyring
+            ProtectedSignerChoice::from_flags(false, 0, None).expect("no flag is the keyring"),
+            ProtectedSignerChoice::Keyring
         );
         assert_eq!(
-            MainnetSignerChoice::from_flags(true, 3, Some("X")).expect("the Ledger is chosen"),
-            MainnetSignerChoice::Ledger { account_index: 3 }
+            ProtectedSignerChoice::from_flags(true, 3, Some("X")).expect("the Ledger is chosen"),
+            ProtectedSignerChoice::Ledger { account_index: 3 }
         );
     }
 
@@ -1943,8 +1943,8 @@ mod tests {
             )
             .unwrap();
             for choice in [
-                MainnetSignerChoice::Keyring,
-                MainnetSignerChoice::Ledger { account_index: 0 },
+                ProtectedSignerChoice::Keyring,
+                ProtectedSignerChoice::Ledger { account_index: 0 },
             ] {
                 for source in [
                     stellar_strkey::ed25519::PublicKey([21; 32])
@@ -1954,7 +1954,7 @@ mod tests {
                 ] {
                     let before = signer_resolutions_on_this_thread();
                     let factories = calls.get();
-                    let error = mainnet_signer("enrolled", &choice, &proof, &source, "--source")
+                    let error = protected_signer("enrolled", &choice, &proof, &source, "--source")
                         .await
                         .err()
                         .unwrap();
@@ -1993,7 +1993,7 @@ mod tests {
                     assert_eq!(signer_resolutions_on_this_thread(), before);
                 }
                 let before = calls.get();
-                let signer = mainnet_signer(
+                let signer = protected_signer(
                     "enrolled",
                     &choice,
                     &proof,
@@ -2005,7 +2005,7 @@ mod tests {
                 assert_eq!(calls.get(), before);
                 assert_eq!(signer.signer().public_key().await.unwrap(), key);
                 assert_eq!(calls.get(), before);
-                if matches!(choice, MainnetSignerChoice::Ledger { .. }) {
+                if matches!(choice, ProtectedSignerChoice::Ledger { .. }) {
                     signer
                         .signer()
                         .sign_message(&MessagePayload::sep53(b"lazy-ledger"))
@@ -2133,18 +2133,18 @@ mod tests {
 
         let expected_msg = "runtime signing for a profile with mainnet protections does not read a seed from the environment";
         // The mainnet choice applies the requirements-aware source policy.
-        let refused = MainnetSignerChoice::from_flags(false, 0, Some("PROBE_SECRET_VAR"))
+        let refused = ProtectedSignerChoice::from_flags(false, 0, Some("PROBE_SECRET_VAR"))
             .expect_err("mainnet env-only must refuse");
         assert_eq!(refused.code(), "validation.mainnet_secret_env_refused");
         assert_eq!(refused.to_string(), expected_msg);
         assert!(!refused.to_string().contains("PROBE_SECRET_VAR"));
         assert_eq!(
-            MainnetSignerChoice::from_flags(false, 0, None).unwrap(),
-            MainnetSignerChoice::Keyring
+            ProtectedSignerChoice::from_flags(false, 0, None).unwrap(),
+            ProtectedSignerChoice::Keyring
         );
         assert_eq!(
-            MainnetSignerChoice::from_flags(true, 4, Some("PROBE_SECRET_VAR")).unwrap(),
-            MainnetSignerChoice::Ledger { account_index: 4 }
+            ProtectedSignerChoice::from_flags(true, 4, Some("PROBE_SECRET_VAR")).unwrap(),
+            ProtectedSignerChoice::Ledger { account_index: 4 }
         );
 
         // The source policy is identical for protected testnet and mainnet.

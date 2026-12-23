@@ -120,7 +120,7 @@ const INSTALLATION_NONCE_BYTES: usize = 32;
 
 /// Arguments for `profile enable-protections` (alias `enable-mainnet`).
 #[derive(Debug, Args)]
-pub(crate) struct EnableMainnetArgs {
+pub(crate) struct EnableProtectionsArgs {
     /// Explicit name of the nondefault protected profile.
     #[arg(long)]
     pub(super) profile: Option<String>,
@@ -249,16 +249,16 @@ const DEFAULT_PROFILE_REFUSED: (&str, &str) = (
     "profile 'default' cannot be enabled for protections; pass a dedicated named profile with \
      --profile <name>",
 );
-const NOT_MAINNET: (&str, &str) = (
+const NOT_PROTECTED: (&str, &str) = (
     "profile.enable_mainnet_not_mainnet",
     "enablement requires a protected profile",
 );
 
 /// Checks that `profile` is protected and that the selected keyring
 /// backend is the platform keyring, before any keyring initialization.
-fn check_mainnet_and_keyring_backend(profile: &Profile) -> Result<(), Failure> {
+fn check_protected_and_keyring_backend(profile: &Profile) -> Result<(), Failure> {
     if !profile.protection_requirements().is_protected() {
-        return Err((NOT_MAINNET.0, NOT_MAINNET.1.into()));
+        return Err((NOT_PROTECTED.0, NOT_PROTECTED.1.into()));
     }
     stellar_agent_network::checked::audit_readiness::require_platform_keyring(
         profile.protection_requirements(),
@@ -319,7 +319,7 @@ fn check_stored_configuration(name: &str, profile: &Profile, dir: &Path) -> Resu
 }
 
 /// Runs the ceremony or its read-only inspection and renders a JSON envelope.
-pub(crate) fn run(args: &EnableMainnetArgs) -> i32 {
+pub(crate) fn run(args: &EnableProtectionsArgs) -> i32 {
     run_with_keyring(
         args,
         stellar_agent_network::keyring::init_platform_keyring_store,
@@ -328,7 +328,7 @@ pub(crate) fn run(args: &EnableMainnetArgs) -> i32 {
 
 /// Runs enablement with keyring initialization supplied.
 fn run_with_keyring(
-    args: &EnableMainnetArgs,
+    args: &EnableProtectionsArgs,
     init_keyring: impl FnOnce() -> Result<(), stellar_agent_core::error::WalletError>,
 ) -> i32 {
     let mut stderr = std::io::stderr();
@@ -354,7 +354,7 @@ fn run_with_keyring(
             "policy_window_state_key_id",
         )
         .map_err(|e| (e.code(), e.to_string()))?;
-        check_mainnet_and_keyring_backend(&profile)?;
+        check_protected_and_keyring_backend(&profile)?;
         #[cfg(test)]
         tests::BEFORE_ADMISSION.with(|slot| {
             if let Some(action) = slot.borrow_mut().take() {
@@ -423,7 +423,7 @@ fn exit_code(result: &Result<serde_json::Value, Failure>) -> i32 {
               write"
 )]
 pub(super) fn execute(
-    args: &EnableMainnetArgs,
+    args: &EnableProtectionsArgs,
     name: &str,
     profile: &Profile,
     profile_dir: &Path,
@@ -433,7 +433,7 @@ pub(super) fn execute(
     write_policy: impl FnOnce(&Path, &str) -> std::io::Result<()>,
     preview: &mut SpendingPreview<'_>,
 ) -> Result<serde_json::Value, Failure> {
-    check_mainnet_and_keyring_backend(profile)?;
+    check_protected_and_keyring_backend(profile)?;
     admit_stored_scope(name, profile, profile_dir)?;
     if args.state {
         let coordinate = protections_enablement_entry_ref(&profile.policy_window_state_key_id);
@@ -1463,7 +1463,7 @@ mod tests {
             let seen = calls.clone();
             render::take_rendered_for_test();
             let result = run_with_keyring(
-                &EnableMainnetArgs {
+                &EnableProtectionsArgs {
                     profile: Some("protected-op".to_owned()),
                     check,
                     state,
@@ -1512,7 +1512,7 @@ mod tests {
     struct Fixture {
         dir: stellar_agent_test_support::sandbox::StateSandbox,
         profile: Profile,
-        args: EnableMainnetArgs,
+        args: EnableProtectionsArgs,
         owner: SigningKey,
         window: std::path::PathBuf,
         /// What the ceremony wrote as its spending preview.
@@ -1614,7 +1614,7 @@ mod tests {
             let fixture = Self {
                 dir,
                 profile,
-                args: EnableMainnetArgs {
+                args: EnableProtectionsArgs {
                     profile: Some("operator".into()),
                     check: false,
                     state: false,
@@ -2916,7 +2916,7 @@ mod tests {
     /// failed check with its detail, exits 1, and writes nothing.
     #[test]
     #[serial]
-    fn mainnet_oracle_required_check_fails_without_an_oracle() {
+    fn protected_oracle_required_check_fails_without_an_oracle() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -2998,7 +2998,7 @@ mod tests {
     /// the successful rotation that follows once the oracle is restored.
     #[test]
     #[serial]
-    fn mainnet_oracle_required_enablement_refuses_without_an_oracle() {
+    fn protected_oracle_required_enablement_refuses_without_an_oracle() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -3357,7 +3357,7 @@ mod tests {
     /// named, in ceremony and check modes, and nothing is written.
     #[test]
     #[serial]
-    fn a_headless_keyring_backend_refuses_enable_mainnet() {
+    fn a_headless_keyring_backend_refuses_enable_protections() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -3448,7 +3448,7 @@ mod tests {
             }
             let (code, detail) = fixture.run().unwrap_err();
             let (expected_code, expected_detail) = match defect {
-                "chain_id" => NOT_MAINNET,
+                "chain_id" => NOT_PROTECTED,
                 "disk_chain" => (
                     "profile.enable_mainnet_precondition",
                     "stored and supplied protection requirements differ",
@@ -3491,7 +3491,7 @@ mod tests {
             (None, PROFILE_FLAG_REQUIRED),
             (Some("default".to_owned()), DEFAULT_PROFILE_REFUSED),
         ] {
-            let args = EnableMainnetArgs {
+            let args = EnableProtectionsArgs {
                 profile,
                 check: false,
                 state: false,
@@ -3558,7 +3558,7 @@ mod tests {
     /// form through `run_with_keyring`, `execute`, and `rewrite_policy`.
     #[test]
     #[serial]
-    fn enable_mainnet_precondition_messages_name_check_and_accepted_form() {
+    fn enable_protections_precondition_messages_name_check_and_accepted_form() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -3593,7 +3593,7 @@ mod tests {
             ),
         ];
         for (profile, expected_code, expected_message) in cases {
-            let args = EnableMainnetArgs {
+            let args = EnableProtectionsArgs {
                 profile,
                 check: false,
                 state: false,
@@ -3811,7 +3811,7 @@ mod tests {
         let mut profile = Profile::builder_testnet_named(name, "s", "a", "n", "a").build();
         profile.policy_window_state_key_id = fixture.coordinate.clone();
         loader::save_to_dir(name, &profile, &fixture.home().join("profiles")).unwrap();
-        let args = EnableMainnetArgs {
+        let args = EnableProtectionsArgs {
             profile: Some(name.to_owned()),
             check: false,
             state: false,
@@ -3856,7 +3856,7 @@ mod tests {
     /// keyring, in every mode and whether or not the headless key is valid.
     #[test]
     #[serial]
-    fn enable_mainnet_refuses_non_platform_backend_before_keyring_init() {
+    fn enable_protections_refuses_non_platform_backend_before_keyring_init() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3908,7 +3908,7 @@ mod tests {
                 ("state", false, true, false),
                 ("rotate", false, false, true),
             ] {
-                let args = EnableMainnetArgs {
+                let args = EnableProtectionsArgs {
                     profile: Some("operator".to_owned()),
                     check,
                     state,
@@ -3969,7 +3969,7 @@ mod tests {
     /// `STELLAR_AGENT_KEYRING_BACKEND` (platform keyring) keeps working.
     #[test]
     #[serial]
-    fn enable_mainnet_preserves_refusal_order_and_platform_backend() {
+    fn enable_protections_preserves_refusal_order_and_platform_backend() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3998,7 +3998,7 @@ mod tests {
                 ("ceremony", false, false),
                 ("check", false, true),
             ] {
-                let args = EnableMainnetArgs {
+                let args = EnableProtectionsArgs {
                     profile: Some("testnet-op".to_owned()),
                     check,
                     state,
@@ -4033,7 +4033,7 @@ mod tests {
         let _env = keyring_backend_env(None, None);
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_spy = Arc::clone(&calls);
-        let args = EnableMainnetArgs {
+        let args = EnableProtectionsArgs {
             profile: Some("operator".to_owned()),
             check: false,
             state: true,
@@ -4658,7 +4658,7 @@ mod tests {
         #[derive(Debug, Parser)]
         struct Command {
             #[command(flatten)]
-            args: EnableMainnetArgs,
+            args: EnableProtectionsArgs,
         }
         for conflict in ["--check", "--rotate"] {
             assert_eq!(
@@ -6027,12 +6027,10 @@ mod tests {
                 })
             };
             if remote {
-                crate::common::mainnet_presence::bound_listener::take();
+                crate::common::presence::bound_listener::take();
                 let browser = async {
                     let address = loop {
-                        if let Some(address) =
-                            crate::common::mainnet_presence::bound_listener::take()
-                        {
+                        if let Some(address) = crate::common::presence::bound_listener::take() {
                             break address;
                         }
                         tokio::task::yield_now().await;
@@ -6048,7 +6046,7 @@ mod tests {
                 .unwrap();
                 assert_eq!(code, 0);
             } else {
-                let _driver = crate::common::mainnet_presence::listener_driver::install(5);
+                let _driver = crate::common::presence::listener_driver::install(5);
                 assert_eq!(invoke().await, 0);
             }
             let pending = PendingApprovalStore::open(store_path).unwrap();
@@ -6938,6 +6936,6 @@ mod tests {
         }
     }
 
-    include!("enable_mainnet_authoring_tests.rs");
-    include!("enable_mainnet_usage_tests.rs");
+    include!("enable_protections_authoring_tests.rs");
+    include!("enable_protections_usage_tests.rs");
 }

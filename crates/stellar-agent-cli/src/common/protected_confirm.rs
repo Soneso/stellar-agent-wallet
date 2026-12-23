@@ -1,6 +1,6 @@
 //! Presence-gated consent for one decoded transaction of a protected profile.
 //!
-//! [`confirm_mainnet_write`] renders the authoritative summary of the
+//! [`confirm_protected_write`] renders the authoritative summary of the
 //! stored intent or envelope, parks its pending entry, releases the pending store and awaits
 //! the verified WebAuthn presence of an approval credential in the
 //! owner-signed policy. It then reopens the store and records the version 5 or 6
@@ -10,7 +10,7 @@
 
 use super::business_entry::approval_step;
 use super::consent::{OperatorRowSink, acquire_operator_row_sink, consent_outbox};
-use super::mainnet_presence::acquire_mainnet_presence;
+use super::presence::acquire_presence;
 use std::io::Write;
 use std::path::Path;
 use stellar_agent_core::audit_log::{AuditOutbox, EvidenceReservation, PolicyDecision};
@@ -81,7 +81,7 @@ pub(crate) enum ClassicCliConsumer {
 
 impl ClassicCliConsumer {
     /// Maps this CLI consumer to the shared network-layer consumer enum.
-    pub(crate) const fn mainnet_consumer(self) -> CheckedConsumer {
+    pub(crate) const fn checked_consumer(self) -> CheckedConsumer {
         match self {
             Self::Pay => CheckedConsumer::CliPay,
             Self::CreateAccount => CheckedConsumer::CliCreateAccount,
@@ -142,7 +142,7 @@ pub(crate) const CONSENT_LINE: &str =
 pub(crate) const SIGNED_CONSENT_LINE: &str =
     "Review this transaction at the signed approval origin and approve with a policy passkey.";
 
-pub(crate) struct MainnetWriteSummary {
+pub(crate) struct ProtectedWriteSummary {
     envelope: String,
     policy_tool: &'static str,
     kind: ApprovedKind,
@@ -182,7 +182,7 @@ fn store_error(error: ApprovalError) -> WalletError {
     record_error(&error)
 }
 
-impl MainnetWriteSummary {
+impl ProtectedWriteSummary {
     /// Summarizes a classic envelope for confirmation. A contract transfer
     /// never reaches it: the payment verb refuses a contract recipient
     /// before confirmation, and the classic decoder refuses its envelope.
@@ -377,9 +377,9 @@ impl MainnetWriteSummary {
     clippy::too_many_arguments,
     reason = "CliAuthorityRefusal preserves typed gate errors; the ceremony takes each input explicitly"
 )]
-pub(crate) async fn cli_mainnet_authority<'w>(
+pub(crate) async fn cli_protected_authority<'w>(
     decision: &ProtectedDecision,
-    summary: &MainnetWriteSummary,
+    summary: &ProtectedWriteSummary,
     context: &CheckedWriteContext<impl CheckedChain>,
     policy: &VerifiedPolicy,
     store_path: &Path,
@@ -389,7 +389,7 @@ pub(crate) async fn cli_mainnet_authority<'w>(
 ) -> Result<ProtectedAuthority<'w>, CliAuthorityRefusal> {
     match decision.decision() {
         Decision::RequireApproval(_) => {
-            let w = confirm_mainnet_write(
+            let w = confirm_protected_write(
                 summary,
                 decision.governing_ttl_ms(),
                 context,
@@ -472,15 +472,15 @@ pub(crate) fn render_authority_refusal(verb: &str, refusal: CliAuthorityRefusal)
 /// for a full scope; `approval.presence_unavailable` when the summary cannot be
 /// shown; the summary's, the attestation key's and the consent sink's refusals
 /// before anything is parked; the store refusals of the record's read, open and
-/// consent; the presence refusals of [`acquire_mainnet_presence`]; the
+/// consent; the presence refusals of [`acquire_presence`]; the
 /// attester's, the store's and the witness's refusals; and the refusals of
 /// [`verify_committed`].
 #[allow(
     clippy::too_many_arguments,
     reason = "the ceremony takes each input explicitly"
 )]
-pub(crate) async fn confirm_mainnet_write(
-    summary: &MainnetWriteSummary,
+pub(crate) async fn confirm_protected_write(
+    summary: &ProtectedWriteSummary,
     ttl_ms: u64,
     context: &CheckedWriteContext<impl CheckedChain>,
     policy: &VerifiedPolicy,
@@ -578,7 +578,7 @@ pub(crate) async fn confirm_mainnet_write(
     }
     let approval_context = ApprovalContext::from_profile(name, profile);
     // Boxed so callers' futures do not carry the presence ceremony's state.
-    let presence = Box::pin(acquire_mainnet_presence(
+    let presence = Box::pin(acquire_presence(
         &entry,
         &approval_context,
         &authority,
@@ -1129,7 +1129,7 @@ fn open_store(store_path: &Path) -> Result<PendingApprovalStore, WalletError> {
     reason = "the ceremony's inputs and its durable check are each explicit"
 )]
 fn persist_confirmation(
-    summary: &MainnetWriteSummary,
+    summary: &ProtectedWriteSummary,
     context: &CheckedWriteContext<impl CheckedChain>,
     policy: &VerifiedPolicy,
     store_path: &Path,
@@ -1220,13 +1220,13 @@ pub(crate) mod tests {
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
         async fn claim_summary_uses_preview_asset_amount_and_claimant() {
-            crate::commands::claim::tests::mainnet_full::assert_claim_confirmation().await;
+            crate::commands::claim::tests::protected_full::assert_claim_confirmation().await;
         }
 
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
         async fn a_claim_preview_for_another_balance_id_refuses() {
-            crate::commands::claim::tests::mainnet_full::wrong_balance_before_consent().await;
+            crate::commands::claim::tests::protected_full::wrong_balance_before_consent().await;
         }
     }
     #[cfg(feature = "mainnet-write")]
@@ -1235,7 +1235,7 @@ pub(crate) mod tests {
     mod publication;
     use super::*;
     #[cfg(feature = "mainnet-write")]
-    use crate::common::mainnet_presence::driver;
+    use crate::common::presence::driver;
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     #[cfg(feature = "mainnet-write")]
     use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
@@ -1248,7 +1248,7 @@ pub(crate) mod tests {
             ClassicCliConsumer::Trustline,
             ClassicCliConsumer::Claim,
         ] {
-            let tools = classic_consumer_tools(consumer.mainnet_consumer()).unwrap();
+            let tools = classic_consumer_tools(consumer.checked_consumer()).unwrap();
             assert_eq!(consumer.decoder_tool(), tools.decoder_tool);
             assert_eq!(consumer.policy_tool(), tools.policy_tool);
             assert_eq!(consumer.approved_kind(), tools.approved_kind);
@@ -1292,7 +1292,7 @@ pub(crate) mod tests {
                 unreachable!()
             };
             tx.tx.memo = memo;
-            let summary = MainnetWriteSummary::from_envelope(
+            let summary = ProtectedWriteSummary::from_envelope(
                 &TransactionEnvelope::Tx(tx)
                     .to_xdr_base64(Limits::none())
                     .unwrap(),
@@ -1436,7 +1436,7 @@ pub(crate) mod tests {
             let encoded = TransactionEnvelope::Tx(tx)
                 .to_xdr_base64(Limits::none())
                 .unwrap();
-            let summary = MainnetWriteSummary::from_envelope(&encoded, consumer, 500).unwrap();
+            let summary = ProtectedWriteSummary::from_envelope(&encoded, consumer, 500).unwrap();
             let mut output = Vec::new();
             summary.render(&context, &mut output).unwrap();
             let output = String::from_utf8(output).unwrap();
@@ -1536,7 +1536,7 @@ pub(crate) mod tests {
         let unlimited_encoded = TransactionEnvelope::Tx(unlimited_tx)
             .to_xdr_base64(Limits::none())
             .unwrap();
-        let unlimited_summary = MainnetWriteSummary::from_envelope(
+        let unlimited_summary = ProtectedWriteSummary::from_envelope(
             &unlimited_encoded,
             ClassicCliConsumer::Trustline,
             500,
@@ -1563,13 +1563,13 @@ pub(crate) mod tests {
     #[serial_test::serial]
     fn summary_names_the_ledger_after_the_fee_lines() {
         let (_dir, context, envelope) = confirmation_fixture("confirm-ledger");
-        let render = |summary: &MainnetWriteSummary| {
+        let render = |summary: &ProtectedWriteSummary| {
             let mut output = Vec::new();
             summary.render(&context, &mut output).unwrap();
             String::from_utf8(output).unwrap()
         };
         let plain =
-            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         assert!(!render(&plain).contains("Ledger "), "{}", render(&plain));
 
         let summary = plain.with_ledger(OperationalReport {
@@ -1624,7 +1624,7 @@ pub(crate) mod tests {
         let (_dir, _context, envelope) = confirmation_fixture("confirm-asset");
         let encoded = trustline_envelope(&envelope, [b'U', 0x1b, b'[', 0x07], b"order");
         let Err(error) =
-            MainnetWriteSummary::from_envelope(&encoded, ClassicCliConsumer::Trustline, 500)
+            ProtectedWriteSummary::from_envelope(&encoded, ClassicCliConsumer::Trustline, 500)
         else {
             panic!("an asset code with control bytes must be refused");
         };
@@ -1645,7 +1645,7 @@ pub(crate) mod tests {
         let (_dir, context, envelope) = confirmation_fixture("confirm-memo-escape");
         let encoded = trustline_envelope(&envelope, *b"USD\0", b"U\x1b[2K\x07");
         let summary =
-            MainnetWriteSummary::from_envelope(&encoded, ClassicCliConsumer::Trustline, 500)
+            ProtectedWriteSummary::from_envelope(&encoded, ClassicCliConsumer::Trustline, 500)
                 .unwrap();
         let mut output = Vec::new();
         summary.render(&context, &mut output).unwrap();
@@ -1722,10 +1722,10 @@ pub(crate) mod tests {
     async fn confirm(
         fixture: &ProtectedConsentFixture,
         context: &stellar_agent_network::MainnetWriteContext,
-        summary: &MainnetWriteSummary,
+        summary: &ProtectedWriteSummary,
     ) -> Result<ApprovalWitness, WalletError> {
         let handle = prepared_operation(context, "confirm-op", &summary.envelope);
-        confirm_mainnet_write(
+        confirm_protected_write(
             summary,
             600_000,
             context,
@@ -1806,14 +1806,14 @@ pub(crate) mod tests {
     #[cfg(feature = "mainnet-write")]
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]
-    async fn cli_mainnet_authority_follows_the_decision() {
+    async fn cli_protected_authority_follows_the_decision() {
         use stellar_agent_core::policy::ApprovalRequest;
         use stellar_agent_core::protected::decision::AuthorityScope;
         let (fixture, context, envelope) = confirmation_fixture("authority-wrapper");
         clear_shown_summaries();
         let _presence = driver::install(driver::fixture_credential());
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         let policy = fixture.current_policy();
         let decision = ProtectedDecision::for_test(
             Decision::Allow,
@@ -1829,7 +1829,7 @@ pub(crate) mod tests {
         );
         let mut witness = None;
         let allowed = prepared_operation(&context, "authority-allow", &envelope);
-        let authority = cli_mainnet_authority(
+        let authority = cli_protected_authority(
             &decision,
             &summary,
             &context,
@@ -1874,7 +1874,7 @@ pub(crate) mod tests {
             AuthorityScope::Classic,
         );
         let approved = prepared_operation(&context, "authority-approval", &envelope);
-        let authority = cli_mainnet_authority(
+        let authority = cli_protected_authority(
             &decision,
             &summary,
             &context,
@@ -1907,7 +1907,7 @@ pub(crate) mod tests {
         }));
         let mut slot = None;
         let refused = prepared_operation(&context, "authority-refused", &envelope);
-        let refusal = cli_mainnet_authority(
+        let refusal = cli_protected_authority(
             &decision,
             &summary,
             &context,
@@ -2019,7 +2019,7 @@ pub(crate) mod tests {
         let (fixture, context, envelope) = confirmation_fixture("confirm-accepts");
         let _presence = driver::install(driver::fixture_credential());
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         let witness = confirm(&fixture, &context, &summary).await.unwrap();
         assert_eq!(witness.subject(), approval_subject_classic(&envelope));
         assert_eq!(witness.expires_at_ms() - witness.created_at_ms(), 600_000);
@@ -2068,7 +2068,8 @@ pub(crate) mod tests {
             .to_xdr_base64(Limits::none())
             .unwrap();
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Claim, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Claim, 500)
+                .unwrap();
         let witness = confirm(&fixture, &context, &summary).await.unwrap();
         assert_eq!(witness.kind(), ApprovedKind::Claim);
         let pending = pending_store(&fixture);
@@ -2140,7 +2141,7 @@ pub(crate) mod tests {
             answer(ceremony)
         }));
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         let result = confirm(&fixture, &context, &summary).await;
         stellar_agent_core::audit_log::outbox::test_seam::disarm(outbox.path());
         drop(held.borrow_mut().take());
@@ -2249,7 +2250,7 @@ pub(crate) mod tests {
             .to_xdr_base64(Limits::none())
             .unwrap();
         let summary =
-            MainnetWriteSummary::from_envelope(&encoded, ClassicCliConsumer::Claim, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&encoded, ClassicCliConsumer::Claim, 500).unwrap();
         let profile = context.profile().clone();
         let name = context.profile_name().to_owned();
         let name = name.as_str();
@@ -2298,7 +2299,7 @@ pub(crate) mod tests {
         );
         let mut slot = None;
         let operation = prepared_operation(&context, "claim-authority", &encoded);
-        let authority = cli_mainnet_authority(
+        let authority = cli_protected_authority(
             &decision,
             &summary,
             &context,
@@ -2432,7 +2433,7 @@ pub(crate) mod tests {
         let path = stellar_agent_core::profile::schema::default_policy_window_state_path_for(name);
         let bytes = std::fs::read(path).unwrap();
         let body: serde_json::Value = serde_json::from_slice(
-            &bytes[crate::common::mainnet_write_fixture::WINDOW_HMAC_TAG_BYTES..],
+            &bytes[crate::common::protected_write_fixture::WINDOW_HMAC_TAG_BYTES..],
         )
         .unwrap();
         let rows = body["authorizations"].as_array().unwrap();
@@ -2481,7 +2482,7 @@ pub(crate) mod tests {
         let (fixture, context, envelope) = confirmation_fixture(name);
         let _presence = driver::install(presence);
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         let code = confirm(&fixture, &context, &summary)
             .await
             .unwrap_err()
@@ -2587,7 +2588,7 @@ pub(crate) mod tests {
             answer(ceremony)
         }));
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         confirm(&fixture, &context, &summary).await.unwrap();
         assert!(seen.get(), "the ceremony ran with the store released");
         assert_eq!(consent_rows(&context), 1);
@@ -2616,9 +2617,9 @@ pub(crate) mod tests {
             answer(ceremony)
         }));
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         let handle = prepared_operation(&context, "confirm-policy-changed", &envelope);
-        let error = confirm_mainnet_write(
+        let error = confirm_protected_write(
             &summary,
             600_000,
             &context,
@@ -2649,7 +2650,7 @@ pub(crate) mod tests {
             .delete_credential()
             .unwrap();
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         confirm(&fixture, &context, &summary).await.unwrap_err();
         assert!(driver::ceremonies().is_empty(), "no ceremony starts");
         assert_eq!(pending_store(&fixture).len(), 0);
@@ -2668,7 +2669,7 @@ pub(crate) mod tests {
             .delete_credential()
             .unwrap();
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         let error = confirm(&fixture, &context, &summary).await.unwrap_err();
         assert_eq!(error.code(), "audit.chain_key_unavailable");
         assert!(driver::ceremonies().is_empty(), "no ceremony starts");
@@ -2690,7 +2691,7 @@ pub(crate) mod tests {
             .amount_stroops(17)
             .build();
         let code = |envelope: &str, consumer| {
-            MainnetWriteSummary::from_envelope(envelope, consumer, 500)
+            ProtectedWriteSummary::from_envelope(envelope, consumer, 500)
                 .err()
                 .unwrap()
                 .code()
@@ -2740,9 +2741,12 @@ pub(crate) mod tests {
             .unsigned()
             .amount_stroops(17)
             .build();
-        let summary =
-            MainnetWriteSummary::from_envelope(built.envelope_xdr(), ClassicCliConsumer::Pay, 500)
-                .unwrap();
+        let summary = ProtectedWriteSummary::from_envelope(
+            built.envelope_xdr(),
+            ClassicCliConsumer::Pay,
+            500,
+        )
+        .unwrap();
         let entry = summary.pending("1000".into(), 600_000).unwrap();
         let five = URL_SAFE_NO_PAD.encode([5; 32]);
         let mut stored_with = |blob: Option<&str>| {
@@ -2773,8 +2777,8 @@ pub(crate) mod tests {
         ttl_ms: u64,
     ) -> Result<ApprovalWitness, WalletError> {
         let summary =
-            MainnetWriteSummary::from_envelope(envelope, ClassicCliConsumer::Pay, 500).unwrap();
-        confirm_mainnet_write(
+            ProtectedWriteSummary::from_envelope(envelope, ClassicCliConsumer::Pay, 500).unwrap();
+        confirm_protected_write(
             &summary,
             ttl_ms,
             context,
@@ -2811,7 +2815,7 @@ pub(crate) mod tests {
         );
         let bytes = std::fs::read(path).unwrap();
         let body: serde_json::Value = serde_json::from_slice(
-            &bytes[crate::common::mainnet_write_fixture::WINDOW_HMAC_TAG_BYTES..],
+            &bytes[crate::common::protected_write_fixture::WINDOW_HMAC_TAG_BYTES..],
         )
         .unwrap();
         let id = serde_json::to_value(handle.id()).unwrap();
@@ -2845,7 +2849,7 @@ pub(crate) mod tests {
         };
         let (fixture, context, envelope) = confirmation_fixture("canonical-orphans");
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         let policy = fixture.current_policy();
         let ClassicOperation::Payment { destination, .. } = &summary.classic.operation else {
             unreachable!()
@@ -3229,7 +3233,7 @@ pub(crate) mod tests {
         let (fixture, context, envelope) = confirmation_fixture("durable-codes");
         let _presence = driver::install(driver::fixture_credential());
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         let policy = fixture.current_policy();
         let decision = ProtectedDecision::for_test(
             Decision::RequireApproval(ApprovalRequest::new("fixture".to_owned(), 300)),
@@ -3246,7 +3250,7 @@ pub(crate) mod tests {
         let handle = prepared_operation(&context, "durable-codes", &envelope);
         let mut slot = None;
         let armed = arm_accounting_fault(COMMIT_FAULT_AFTER_PREPARED);
-        let refusal = cli_mainnet_authority(
+        let refusal = cli_protected_authority(
             &decision,
             &summary,
             &context,
@@ -3482,7 +3486,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let body: serde_json::Value = serde_json::from_slice(
-            &window[crate::common::mainnet_write_fixture::WINDOW_HMAC_TAG_BYTES..],
+            &window[crate::common::protected_write_fixture::WINDOW_HMAC_TAG_BYTES..],
         )
         .unwrap();
         assert_eq!(body["approvals"]["records"].as_array().unwrap().len(), 1);
@@ -3502,7 +3506,7 @@ pub(crate) mod tests {
             .amount_stroops(17)
             .build();
         for parked in [envelope.as_str(), other.envelope_xdr()] {
-            let entry = MainnetWriteSummary::from_envelope(parked, ClassicCliConsumer::Pay, 500)
+            let entry = ProtectedWriteSummary::from_envelope(parked, ClassicCliConsumer::Pay, 500)
                 .unwrap()
                 .pending("1000".into(), 300_000)
                 .unwrap();
@@ -3537,7 +3541,7 @@ pub(crate) mod tests {
         };
         let (fixture, context, envelope) = confirmation_fixture("durable-resumed");
         let _presence = driver::install(driver::fixture_credential());
-        let orphan = MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500)
+        let orphan = ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500)
             .unwrap()
             .pending("1000".into(), 300_000)
             .unwrap();
@@ -3587,7 +3591,7 @@ pub(crate) mod tests {
         let (fixture, context, envelope) = confirmation_fixture("durable-allow");
         let _presence = driver::install(driver::fixture_credential());
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
         let policy = fixture.current_policy();
         let decision = ProtectedDecision::for_test(
             Decision::Allow,
@@ -3603,7 +3607,7 @@ pub(crate) mod tests {
         );
         let handle = prepared_operation(&context, "durable-allow", &envelope);
         let mut slot = None;
-        let authority = cli_mainnet_authority(
+        let authority = cli_protected_authority(
             &decision,
             &summary,
             &context,

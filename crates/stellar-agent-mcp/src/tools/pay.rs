@@ -12,7 +12,7 @@ use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 use stellar_xdr::Memo;
 
-use crate::server::{MainnetWriteGuard, WalletServer};
+use crate::server::{ProtectedWriteGuard, WalletServer};
 #[cfg(any(test, feature = "test-helpers"))]
 use crate::tools::canonical_commit::candidate_hook;
 use crate::tools::canonical_commit::check_toolset_candidate;
@@ -1362,7 +1362,7 @@ impl WalletServer {
             return Ok(None);
         }
         let guard = self.write_admission(consumer)?;
-        self.verify_mainnet_freshness(&guard)?;
+        self.verify_protected_freshness(&guard)?;
         Ok(Some(guard))
     }
 
@@ -1573,7 +1573,7 @@ impl WalletServer {
         if let Some(checked) = cross_check
             && let Some(handle) = &result.0.handle
         {
-            let policy = self.current_mainnet_policy().ok_or_else(|| {
+            let policy = self.current_protected_policy().ok_or_else(|| {
                 ledger_err_result(&stellar_agent_core::WalletError::Approval(
                     stellar_agent_core::error::ApprovalFailure::PresencePolicyUnavailable,
                 ))
@@ -2090,7 +2090,7 @@ impl WalletServer {
     /// policy, approval, witness, audit, lease, nonce, signature, submission.
     async fn commit_payment<C: CheckedChain>(
         &self,
-        guard: Option<MainnetWriteGuard<'_, CheckedWriteContext<C>>>,
+        guard: Option<ProtectedWriteGuard<'_, CheckedWriteContext<C>>>,
         action: CommitAction<'_>,
         commit: PaymentCommit<'_>,
         mut toolset: Option<ToolsetPaymentContext>,
@@ -2243,7 +2243,7 @@ impl WalletServer {
                 commit.deadline,
                 &floor_hook,
                 self.signed_classic_fee_cap(),
-                &self.mainnet_thresholds(profile),
+                &self.protected_thresholds(profile),
                 tool,
                 self.classic_floor_source_requesting(&commit.client, source, &lines, &floor_tools),
                 async |envelope, views| {
@@ -2305,7 +2305,7 @@ impl WalletServer {
                             || approval_subject_classic(commit.envelope),
                             |intent| *intent.digest().as_bytes(),
                         );
-                        let verified = super::common::mainnet_authority(
+                        let verified = super::common::protected_authority(
                             self,
                             &outcome,
                             approval_kind.expectation(subject),
@@ -2444,7 +2444,7 @@ impl WalletServer {
                             approval_nonce: proof.nonce.clone(),
                             approval_dir: self.resolve_approval_dir().ok(),
                             now_ms,
-                            provenance: outcome.mainnet_decision().map(ProtectedDecision::provenance),
+                            provenance: outcome.protected_decision().map(ProtectedDecision::provenance),
                         },
                         candidate.cross_check.witness(),
                         Some(&floor_hook),
@@ -3124,7 +3124,7 @@ pub(crate) mod tests {
             IntentBaseFacts {
                 chain_id: "stellar:mainnet",
                 source,
-                policy_digest: server.current_mainnet_policy().unwrap().digest(),
+                policy_digest: server.current_protected_policy().unwrap().digest(),
                 signed_fee_cap: Some(500),
                 profile_fee_cap: None,
                 fee_choice: stellar_agent_network::fees::ClassicFeeChoice::ProfileDefault,

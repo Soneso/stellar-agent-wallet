@@ -14,28 +14,28 @@ use stellar_agent_test_support::source_order::{
 };
 
 /// The shared mainnet steps, from the signer choice to the submit.
-const MAINNET_WRITE: &str = include_str!("../../src/common/mainnet_write.rs");
+const PROTECTED_WRITE: &str = include_str!("../../src/common/protected_write.rs");
 
-fn mainnet_write_pipeline() -> &'static str {
-    let production = production_half(MAINNET_WRITE);
+fn protected_write_pipeline() -> &'static str {
+    let production = production_half(PROTECTED_WRITE);
     let wrapper = function_body(
-        "common/mainnet_write.rs",
+        "common/protected_write.rs",
         production,
         "pub(crate) async fn authorize_and_submit<",
     );
     let parsed: syn::ItemFn = syn::parse_str(wrapper).unwrap();
     let [syn::Stmt::Expr(syn::Expr::Await(awaited), None)] = parsed.block.stmts.as_slice() else {
         panic!(
-            "common/mainnet_write.rs: authorize_and_submit must only await authorize_and_submit_inner"
+            "common/protected_write.rs: authorize_and_submit must only await authorize_and_submit_inner"
         );
     };
     let syn::Expr::Call(pin_call) = &*awaited.base else {
         panic!(
-            "common/mainnet_write.rs: authorize_and_submit must Box::pin authorize_and_submit_inner"
+            "common/protected_write.rs: authorize_and_submit must Box::pin authorize_and_submit_inner"
         );
     };
     let syn::Expr::Path(pin_path) = &*pin_call.func else {
-        panic!("common/mainnet_write.rs: authorize_and_submit must call Box::pin");
+        panic!("common/protected_write.rs: authorize_and_submit must call Box::pin");
     };
     let pin_segments: Vec<_> = pin_path
         .path
@@ -46,10 +46,10 @@ fn mainnet_write_pipeline() -> &'static str {
     assert_eq!(pin_segments, ["Box", "pin"]);
     assert_eq!(pin_call.args.len(), 1);
     let syn::Expr::Call(inner_call) = &pin_call.args[0] else {
-        panic!("common/mainnet_write.rs: Box::pin must wrap authorize_and_submit_inner(req)");
+        panic!("common/protected_write.rs: Box::pin must wrap authorize_and_submit_inner(req)");
     };
     let syn::Expr::Path(inner_path) = &*inner_call.func else {
-        panic!("common/mainnet_write.rs: Box::pin must call authorize_and_submit_inner");
+        panic!("common/protected_write.rs: Box::pin must call authorize_and_submit_inner");
     };
     assert!(inner_path.path.is_ident("authorize_and_submit_inner"));
     assert_eq!(inner_call.args.len(), 1);
@@ -58,14 +58,14 @@ fn mainnet_write_pipeline() -> &'static str {
         syn::Expr::Path(arg) if arg.path.is_ident("req")
     ));
     function_body(
-        "common/mainnet_write.rs",
+        "common/protected_write.rs",
         production,
         "async fn authorize_and_submit_inner<",
     )
 }
 
 #[test]
-fn confirm_mainnet_write_has_one_production_caller() {
+fn confirm_protected_write_has_one_production_caller() {
     use syn::visit::Visit as _;
     #[derive(Default)]
     struct Calls {
@@ -101,7 +101,7 @@ fn confirm_mainnet_write_has_one_production_caller() {
                     .path
                     .segments
                     .last()
-                    .is_some_and(|s| s.ident == "confirm_mainnet_write")
+                    .is_some_and(|s| s.ident == "confirm_protected_write")
             {
                 self.found.push(self.caller.clone());
             }
@@ -121,7 +121,7 @@ fn confirm_mainnet_write_has_one_production_caller() {
             }
         }
     }
-    assert_eq!(calls.found, ["cli_mainnet_authority"]);
+    assert_eq!(calls.found, ["cli_protected_authority"]);
 }
 
 #[test]
@@ -143,7 +143,7 @@ fn the_wrapper_calls_the_ceremony_only_under_require_approval() {
                     .path
                     .segments
                     .last()
-                    .is_some_and(|s| s.ident == "confirm_mainnet_write")
+                    .is_some_and(|s| s.ident == "confirm_protected_write")
                 {
                     self.ceremonies += 1;
                 }
@@ -166,12 +166,12 @@ fn the_wrapper_calls_the_ceremony_only_under_require_approval() {
             syn::visit::visit_expr_method_call(self, node);
         }
     }
-    let parsed = syn::parse_file(include_str!("../../src/common/mainnet_confirm.rs")).unwrap();
+    let parsed = syn::parse_file(include_str!("../../src/common/protected_confirm.rs")).unwrap();
     let wrapper = parsed
         .items
         .iter()
         .find_map(|item| match item {
-            syn::Item::Fn(function) if function.sig.ident == "cli_mainnet_authority" => {
+            syn::Item::Fn(function) if function.sig.ident == "cli_protected_authority" => {
                 Some(function)
             }
             _ => None,
@@ -286,7 +286,7 @@ fn trustline_acquires_the_writer_between_the_opt_in_read_and_the_signer() {
             "async fn run_checked<",
             &[
                 "Some(&*trustline.recheck)",
-                "authorize_and_submit(MainnetWriteRequest {",
+                "authorize_and_submit(ProtectedWriteRequest {",
                 " recheck,",
             ],
         ),
@@ -302,8 +302,8 @@ fn trustline_acquires_the_writer_between_the_opt_in_read_and_the_signer() {
             ],
         ),
         (
-            "common/mainnet_write.rs",
-            mainnet_write_pipeline(),
+            "common/protected_write.rs",
+            protected_write_pipeline(),
             "async fn authorize_and_submit_inner<",
             &[
                 "rebuild_canonical(",
@@ -317,38 +317,38 @@ fn trustline_acquires_the_writer_between_the_opt_in_read_and_the_signer() {
 }
 
 #[test]
-fn the_mainnet_confirmation_follows_the_enrolled_proof() {
+fn the_protected_confirmation_follows_the_enrolled_proof() {
     assert_called_between(
-        "common/mainnet_write.rs",
-        mainnet_write_pipeline(),
+        "common/protected_write.rs",
+        protected_write_pipeline(),
         "async fn authorize_and_submit_inner<",
         "enrolled_signer(",
-        "cli_mainnet_authority(",
+        "cli_protected_authority(",
         "drain_consent_rows_before_signing(",
     );
 }
 
 #[test]
-fn the_mainnet_drain_sits_between_the_confirmation_and_the_readiness_proof() {
+fn the_protected_drain_sits_between_the_confirmation_and_the_readiness_proof() {
     let delivery = function_body(
-        "common/mainnet_write.rs",
-        production_half(MAINNET_WRITE),
+        "common/protected_write.rs",
+        production_half(PROTECTED_WRITE),
         "fn consent_delivered(",
     );
     assert!(delivery.contains("operation_entry::require_consent_delivery("));
     assert!(!delivery.contains(".consent_delivery("));
     assert!(!delivery.contains("require_consent_delivered("));
     assert_called_between(
-        "common/mainnet_write.rs",
-        mainnet_write_pipeline(),
+        "common/protected_write.rs",
+        protected_write_pipeline(),
         "async fn authorize_and_submit_inner<",
-        "cli_mainnet_authority(",
+        "cli_protected_authority(",
         "drain_consent_rows_before_signing(",
         "consent_delivered(",
     );
     assert_called_between(
-        "common/mainnet_write.rs",
-        mainnet_write_pipeline(),
+        "common/protected_write.rs",
+        protected_write_pipeline(),
         "async fn authorize_and_submit_inner<",
         "drain_consent_rows_before_signing(",
         "consent_delivered(",
@@ -358,19 +358,19 @@ fn the_mainnet_drain_sits_between_the_confirmation_and_the_readiness_proof() {
 
 /// The confirmation's durable join, where the inbox is released and the
 /// consent commits.
-const MAINNET_CONFIRM: &str = include_str!("../../src/common/mainnet_confirm.rs");
+const PROTECTED_CONFIRM: &str = include_str!("../../src/common/protected_confirm.rs");
 
 #[test]
 fn the_committed_consent_is_verified_from_the_captured_proof_after_the_commit() {
     assert_calls_in_order(
-        "common/mainnet_confirm.rs",
-        MAINNET_CONFIRM,
+        "common/protected_confirm.rs",
+        PROTECTED_CONFIRM,
         "fn start_integrated(",
         &["drop(guard)", ".reconcile_approval("],
     );
     assert_calls_in_order(
-        "common/mainnet_confirm.rs",
-        MAINNET_CONFIRM,
+        "common/protected_confirm.rs",
+        PROTECTED_CONFIRM,
         "fn commit_durable(",
         &[
             "persisted_attestation(&pending, nonce)",
@@ -381,8 +381,8 @@ fn the_committed_consent_is_verified_from_the_captured_proof_after_the_commit() 
         ],
     );
     assert_calls_in_order(
-        "common/mainnet_confirm.rs",
-        MAINNET_CONFIRM,
+        "common/protected_confirm.rs",
+        PROTECTED_CONFIRM,
         "fn verify_committed(",
         &[
             "find_approval_holder(nonce, &lineage)",
@@ -393,43 +393,43 @@ fn the_committed_consent_is_verified_from_the_captured_proof_after_the_commit() 
 }
 
 #[test]
-fn the_mainnet_recorder_is_prepared_between_the_readiness_proof_and_the_mint() {
+fn the_checked_recorder_is_prepared_between_the_readiness_proof_and_the_mint() {
     for resolver in ["resolve_tx_sign(", "resolve_canonical_tx_sign("] {
         assert_called_between(
-            "common/mainnet_write.rs",
-            mainnet_write_pipeline(),
+            "common/protected_write.rs",
+            protected_write_pipeline(),
             "async fn authorize_and_submit_inner<",
             "audit_readiness(",
-            "prepare_mainnet_recorder(",
+            "prepare_checked_recorder(",
             resolver,
         );
     }
 }
 
 #[test]
-fn the_mainnet_signer_is_built_between_the_mint_and_the_attach() {
+fn the_protected_signer_is_built_between_the_mint_and_the_attach() {
     for mint in ["resolve_tx_sign(", "begin_canonical_attempt("] {
         assert_called_between(
-            "common/mainnet_write.rs",
-            mainnet_write_pipeline(),
+            "common/protected_write.rs",
+            protected_write_pipeline(),
             "async fn authorize_and_submit_inner<",
             mint,
-            "mainnet_signer(",
+            "protected_signer(",
             "sign_and_submit_authorized(",
         );
     }
 }
 
 #[test]
-fn each_mainnet_pipeline_reconciles_after_its_probe_and_before_its_policy() {
+fn each_protected_pipeline_reconciles_after_its_probe_and_before_its_policy() {
     assert_calls_in_order(
         "commands/pay.rs",
         include_str!("../../src/commands/pay.rs"),
         "async fn run_checked<",
         &[
             ".checked(",
-            "load_mainnet_policy_engine(",
-            "reload_mainnet_policy_engine(",
+            "load_protected_policy_engine(",
+            "reload_protected_policy_engine(",
             "authorize_and_submit(",
         ],
     );
@@ -446,7 +446,7 @@ fn each_mainnet_pipeline_reconciles_after_its_probe_and_before_its_policy() {
 }
 
 #[test]
-fn each_mainnet_pipeline_verifies_its_enablement_before_any_client() {
+fn each_protected_pipeline_verifies_its_enablement_before_any_client() {
     let checked = item("payment.rs", PAYMENT, "pub struct CheckedPayment");
     let workflow = function_body("payment.rs", PAYMENT, PIPELINE);
     for local in ["profiles_dir", "timeout"] {
@@ -468,7 +468,7 @@ fn each_mainnet_pipeline_verifies_its_enablement_before_any_client() {
 }
 
 #[test]
-fn each_mainnet_pipeline_checks_the_audit_writer_between_the_fee_cap_and_the_witness() {
+fn each_protected_pipeline_checks_the_audit_writer_between_the_fee_cap_and_the_witness() {
     assert_called_between(
         "payment.rs",
         PAYMENT,
@@ -480,27 +480,27 @@ fn each_mainnet_pipeline_checks_the_audit_writer_between_the_fee_cap_and_the_wit
 }
 
 #[test]
-fn no_mainnet_step_builds_a_context_from_the_profile() {
+fn no_protected_step_builds_a_context_from_the_profile() {
     assert!(
         !item("payment.rs", PAYMENT, PIPELINE).contains("NetworkContext::from_profile("),
         "payment.rs: the mainnet pipeline takes its context from the write context"
     );
     assert!(
-        !production_half(MAINNET_WRITE).contains("NetworkContext::from_profile("),
-        "common/mainnet_write.rs: the shared steps take their context from the write context"
+        !production_half(PROTECTED_WRITE).contains("NetworkContext::from_profile("),
+        "common/protected_write.rs: the shared steps take their context from the write context"
     );
 }
 
 #[test]
-fn no_mainnet_step_records_a_confirmed_window_entry_itself() {
+fn no_protected_step_records_a_confirmed_window_entry_itself() {
     assert!(
-        !production_half(MAINNET_WRITE).contains("record_confirmed("),
-        "common/mainnet_write.rs: the window entries settle through the recorder"
+        !production_half(PROTECTED_WRITE).contains("record_confirmed("),
+        "common/protected_write.rs: the window entries settle through the recorder"
     );
     let recorder = item(
         "commands/submission_record.rs",
         include_str!("../../src/commands/submission_record.rs"),
-        "pub(crate) fn prepare_mainnet_recorder<",
+        "pub(crate) fn prepare_checked_recorder<",
     );
     assert!(
         !recorder.contains("record_confirmed("),

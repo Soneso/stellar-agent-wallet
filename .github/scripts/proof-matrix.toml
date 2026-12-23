@@ -53,8 +53,8 @@
 # stellar-agent-cli / bin:stellar-agent /
 # commands::pay::tests::protected_testnet_pays_once_after_a_separate_consent
 # The CLI mainnet-write tests use loopback for consent expiry and witness refusal.
-# common::mainnet_authority_tests::pay_with_expired_consent_withholds_the_signature
-# commands::pay::tests::mainnet_full::pay_requires_an_independent_answer_before_signing
+# common::protected_authority_tests::pay_with_expired_consent_withholds_the_signature
+# commands::pay::tests::protected_full::pay_requires_an_independent_answer_before_signing
 # stellar-agent-approval-remote / lib /
 # test_helpers::tests::peer_tls_observation_checks_the_served_leaf
 # test_helpers::tests::controlled_tls_pages_stop_with_the_attempt
@@ -129,23 +129,23 @@
 # stellar-agent-network / lib / submit::tests::authorized::a_failed_confirmation_through_a_refused_oracle_provider_asks_no_oracle (on)
 # stellar-agent-network / test:oracle_outcome_testnet_acceptance / production_verifier_classifies_live_testnet_answers (both; maintainer-run live gate, delegated)
 # Existing Mainnet public entries through the shared verifier, feature-on only:
-# stellar-agent-cli / bin stellar-agent / commands::pay::tests::mainnet_full::an_oracle_failure_for_another_hash_times_out_and_stands (on)
-# stellar-agent-cli / bin stellar-agent / commands::pay::tests::mainnet_full::an_oracle_failure_without_a_usable_result_times_out_and_stands (on)
-# stellar-agent-cli / bin stellar-agent / commands::pay::tests::mainnet_full::an_oracle_failure_hash_in_any_case_confirms_the_failure (on)
-# stellar-agent-cli / bin stellar-agent / commands::claim::tests::mainnet_full::mainnet_claim_failure_the_oracle_confirms_exits_with_its_code (on)
-# stellar-agent-cli / bin stellar-agent / commands::trustline::tests::mainnet_full::mainnet_trustline_failure_the_oracle_confirms_exits_with_its_code (on)
-# stellar-agent-cli / bin stellar-agent / commands::accounts::create::tests::mainnet_full::mainnet_create_account_failure_the_oracle_confirms_exits_with_its_code (on)
+# stellar-agent-cli / bin stellar-agent / commands::pay::tests::protected_full::an_oracle_failure_for_another_hash_times_out_and_stands (on)
+# stellar-agent-cli / bin stellar-agent / commands::pay::tests::protected_full::an_oracle_failure_without_a_usable_result_times_out_and_stands (on)
+# stellar-agent-cli / bin stellar-agent / commands::pay::tests::protected_full::an_oracle_failure_hash_in_any_case_confirms_the_failure (on)
+# stellar-agent-cli / bin stellar-agent / commands::claim::tests::protected_full::mainnet_claim_failure_the_oracle_confirms_exits_with_its_code (on)
+# stellar-agent-cli / bin stellar-agent / commands::trustline::tests::protected_full::mainnet_trustline_failure_the_oracle_confirms_exits_with_its_code (on)
+# stellar-agent-cli / bin stellar-agent / commands::accounts::create::tests::protected_full::mainnet_create_account_failure_the_oracle_confirms_exits_with_its_code (on)
 # stellar-agent-mcp / lib / tools::common::tests::mainnet::mainnet_classic_failure_the_oracle_confirms_keeps_the_converted_rows (on; all four commit tools)
 # stellar-agent-network / lib / submit::tests::authorized_deadline_milliseconds_do_not_saturate (both)
 # stellar-agent-network / submit_capability / checked_submit_rejects_cross_chain_grants (both; compile diagnostics and positive control)
 # stellar-agent-network / submit_capability / mainnet_off_authority_has_no_constructor (off; compile diagnostics)
 # Ordinary public compatibility evidence, without protected-Testnet activation:
 # stellar-agent-cli / cli / proof_row_claims::legacy_adapters_preserve_surface_contracts (both; loopback)
-# stellar-agent-cli / bin stellar-agent / commands::pay::tests::mainnet_full::mainnet_pay_success_echoes_business_id (on; existing Mainnet public runner)
+# stellar-agent-cli / bin stellar-agent / commands::pay::tests::protected_full::mainnet_pay_success_echoes_business_id (on; existing Mainnet public runner)
 # stellar-agent-mcp / mcp / commit_record_integration::a_reported_sep43_success_keeps_its_pending_row_owed (both; loopback)
 # stellar-agent-mcp / mcp / approval_cap_integration::routed_payment_submission_preserves_bytes_hash_and_recording (both; ordinary routed submission)
 # stellar-agent-mcp / mcp / toolset_sign_payment_gated_integration::permissive_policy_submits_without_payment_consent (both; ordinary caller lease)
-# stellar-agent-mcp / mcp / mainnet_oracle_required_integration::public_mainnet_payment_uses_shared_submission_and_preserves_receipt_identity (on; existing Mainnet public entry)
+# stellar-agent-mcp / mcp / protected_oracle_required_integration::public_mainnet_payment_uses_shared_submission_and_preserves_receipt_identity (on; existing Mainnet public entry)
 # stellar-agent-mcp / lib / server::tests::every_mcp_write_has_a_protected_profile_path
 # stellar-agent-cli / cli / profile_halt::every_cli_write_has_a_protected_profile_path
 # Toolset restriction lease supporting evidence, separate from the public revocation cell below.
@@ -344,13 +344,13 @@
 # Provisioning/consent references, both builds; no transaction execution claim:
 # stellar-agent-cli / test:cli / profile_protections::protected_v1_init_authors_actual_chain_draft
 # stellar-agent-cli / bin:stellar-agent /
-# commands::profile::enable_mainnet::tests::protected_enablement_modes_admit_before_backend_effects
-# commands::profile::enable_mainnet::tests::protected_enablement_keeps_actual_chain_and_write_order
-# commands::profile::enable_mainnet::tests::protected_enablement_inspection_is_compare_only
+# commands::profile::enable_protections::tests::protected_enablement_modes_admit_before_backend_effects
+# commands::profile::enable_protections::tests::protected_enablement_keeps_actual_chain_and_write_order
+# commands::profile::enable_protections::tests::protected_enablement_inspection_is_compare_only
 # commands::profile::policy_check::tests::bootstrap_policy_checks_actual_chain_without_runtime_authority
 # commands::approve::credential::signed_tests::protected_credential_enrollment_exports_only_confirmed_public_key
-# commands::profile::enable_mainnet::tests::protected_provisioning_cycle_preserves_consent_and_signer_checks
-# stellar-agent-cli / test:cli / mainnet_presence::signed::protected_cli_remote_consent_delegates_to_signed_admission
+# commands::profile::enable_protections::tests::protected_provisioning_cycle_preserves_consent_and_signer_checks
+# stellar-agent-cli / test:cli / presence::signed::protected_cli_remote_consent_delegates_to_signed_admission
 # These compose existing strict publication and durable completion. Operator status,
 # feature-off mainnet and read-only startup retain their
 # existing applicability and references; provisioning grants no execution authority.
@@ -474,7 +474,7 @@
 # commands::pay::tests::mainnet_rejected_at_run_boundary and commands::claim::tests::mainnet_rejected_at_run_boundary.
 # Feature-on preservation: stellar-agent-mcp / lib / tools::common::tests::mainnet::mainnet_time_bounds_prepare_and_commit_preserve_the_deadline.
 # Feature-on preservation: stellar-agent-mcp / lib / tools::common::tests::mainnet::pay_preparation_caps_the_deadline_to_its_governing_interval.
-# Feature-on preservation: stellar-agent-cli / bin:stellar-agent / commands::pay::tests::mainnet_full::a_confirmation_slower_than_the_deadline_signs_a_rebuilt_envelope.
+# Feature-on preservation: stellar-agent-cli / bin:stellar-agent / commands::pay::tests::protected_full::a_confirmation_slower_than_the_deadline_signs_a_rebuilt_envelope.
 
 [[claim]]
 id = "approval.claim_witnessed_facts"
@@ -487,13 +487,13 @@ builds = "feature-on"
 claim = "approval.claim_witnessed_facts"
 rows = ["cli.claim"]
 tests = [
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::mainnet_full::cli_resumed_claim_equivocating_primary_never_signs", builds = "feature-on" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::mainnet_full::resumed_claim_requires_witnessed_intent_equality", builds = "feature-on" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::mainnet_full::claim_payload_is_created_only_from_witnessed_record", builds = "feature-on" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::mainnet_full::standalone_approve_claim_checks_stored_facts_before_signing", builds = "feature-on" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::mainnet_full::standalone_inbox_claim_checks_stored_facts_before_signing", builds = "feature-on" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::mainnet_full::claim_witness_binding_preserves_policy_and_consent", builds = "feature-on" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::mainnet_full::resumed_cli_envelope_caps_stored_fee_before_witness_or_binding", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::protected_full::cli_resumed_claim_equivocating_primary_never_signs", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::protected_full::resumed_claim_requires_witnessed_intent_equality", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::protected_full::claim_payload_is_created_only_from_witnessed_record", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::protected_full::standalone_approve_claim_checks_stored_facts_before_signing", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::protected_full::standalone_inbox_claim_checks_stored_facts_before_signing", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::protected_full::claim_witness_binding_preserves_policy_and_consent", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::protected_full::resumed_cli_envelope_caps_stored_fee_before_witness_or_binding", builds = "feature-on" },
 ]
 
 [[cell]]
@@ -1119,7 +1119,7 @@ claim = "approval.required_blocks_commit"
 rows = ["cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
 tests = [
   { package = "stellar-agent-cli", target = "test:cli", name = "proof_rows::every_cli_row_refuses_a_required_approval_before_key_access" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_authority_tests::every_value_verb_refuses_without_a_valid_attestation_before_the_signer", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_authority_tests::every_value_verb_refuses_without_a_valid_attestation_before_the_signer", builds = "feature-on" },
 ]
 
 # Cells: approval.single_use.
@@ -1143,7 +1143,7 @@ tests = [
 claim = "approval.single_use_mainnet"
 rows = ["cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
 tests = [
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_authority_tests::every_value_verb_commits_under_its_approval_once", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_authority_tests::every_value_verb_commits_under_its_approval_once", builds = "feature-on" },
 ]
 
 # Cells: approval.mainnet_presence.
@@ -1152,15 +1152,15 @@ tests = [
 claim = "approval.mainnet_presence"
 rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit", "mcp.x402_create_payment", "mcp.x402_authenticated_payment"]
 tests = [
-  { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_presence_tests::mainnet_commit_requires_the_pinned_assertion_for_every_kind", builds = "feature-on" },
-  { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_presence_tests::mainnet_commit_rechecks_consent_after_policy_change", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::presence_tests::mainnet_commit_requires_the_pinned_assertion_for_every_kind", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::presence_tests::mainnet_commit_rechecks_consent_after_policy_change", builds = "feature-on" },
 ]
 
 [[cell]]
 claim = "approval.mainnet_presence"
 rows = ["cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
 tests = [
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_authority_tests::every_value_verb_needs_presence_verified_against_the_signed_policy", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_authority_tests::every_value_verb_needs_presence_verified_against_the_signed_policy", builds = "feature-on" },
 ]
 
 # Cells: approval.follows_decision, approval.durable and
@@ -1170,8 +1170,8 @@ tests = [
 claim = "approval.follows_decision"
 rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit"]
 tests = [
-  { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_presence_tests::allow_commit_signs_without_an_approval_for_every_kind", builds = "feature-on" },
-  { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_presence_tests::require_approval_commit_without_proof_refuses_for_every_kind", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::presence_tests::allow_commit_signs_without_an_approval_for_every_kind", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::presence_tests::require_approval_commit_without_proof_refuses_for_every_kind", builds = "feature-on" },
 ]
 
 [[cell]]
@@ -1188,7 +1188,7 @@ tests = [
 claim = "approval.follows_decision"
 rows = ["cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
 tests = [
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_authority_tests::every_value_verb_follows_the_decision", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_authority_tests::every_value_verb_follows_the_decision", builds = "feature-on" },
 ]
 
 [[cell]]
@@ -1202,14 +1202,14 @@ tests = [
 claim = "approval.durable_mainnet"
 rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit", "mcp.x402_create_payment", "mcp.x402_authenticated_payment"]
 tests = [
-  { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_presence_tests::durable_approval_keeps_state_and_windows_across_restart_for_every_kind", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::presence_tests::durable_approval_keeps_state_and_windows_across_restart_for_every_kind", builds = "feature-on" },
 ]
 
 [[cell]]
 claim = "approval.durable_mainnet"
 rows = ["cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
 tests = [
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_authority_tests::every_value_verb_keeps_its_approval_across_a_restart", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_authority_tests::every_value_verb_keeps_its_approval_across_a_restart", builds = "feature-on" },
 ]
 
 # Cells: approval.binds_intent and approval.rebuild_from_intent. A
@@ -1222,14 +1222,14 @@ claim = "approval.binds_intent"
 rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit"]
 tests = [
   { package = "stellar-agent-mcp", target = "lib", name = "tools::canonical_commit_tests::mcp_four_classics_prepare_canonical_records", builds = "feature-on" },
-  { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_presence_tests::producers::a_published_canonical_payment_binds_the_intent_digest", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::presence_tests::producers::a_published_canonical_payment_binds_the_intent_digest", builds = "feature-on" },
 ]
 
 [[cell]]
 claim = "approval.binds_intent"
 rows = ["cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
 tests = [
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_authority_tests::canonical_activation::cli_four_classics_rebuild_after_consent", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_authority_tests::canonical_activation::cli_four_classics_rebuild_after_consent", builds = "feature-on" },
 ]
 
 [[cell]]
@@ -1246,7 +1246,7 @@ tests = [
 claim = "approval.rebuild_from_intent"
 rows = ["cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
 tests = [
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_authority_tests::canonical_activation::cli_four_classics_rebuild_after_consent", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_authority_tests::canonical_activation::cli_four_classics_rebuild_after_consent", builds = "feature-on" },
 ]
 
 [[claim]]
@@ -1378,9 +1378,9 @@ claim = "audit.payment_destination"
 rows = ["cli.pay"]
 tests = [
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::submission_record::tests::payment_recorder_hashes_the_complete_destination_and_debit" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::mainnet_full::every_payment_recorder_hashes_the_complete_destination", builds = "feature-on" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::mainnet_full::pay_results_carry_the_complete_destination_on_mainnet", builds = "feature-on" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::submission_record::tests::the_mainnet_recorder_hashes_the_complete_destination", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::protected_full::every_payment_recorder_hashes_the_complete_destination", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::protected_full::pay_results_carry_the_complete_destination_on_mainnet", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::submission_record::tests::the_checked_recorder_hashes_the_complete_destination", builds = "feature-on" },
 ]
 
 [[cell]]
@@ -1500,28 +1500,28 @@ tests = [
 claim = "sizing.reserve_refuses_mainnet"
 rows = ["cli.pay"]
 tests = [
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::mainnet_full::the_fee_counts_toward_the_reserve_on_mainnet", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::protected_full::the_fee_counts_toward_the_reserve_on_mainnet", builds = "feature-on" },
 ]
 
 [[cell]]
 claim = "sizing.reserve_refuses_mainnet"
 rows = ["cli.claim"]
 tests = [
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::mainnet_full::the_fee_counts_toward_the_reserve_on_mainnet", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::protected_full::the_fee_counts_toward_the_reserve_on_mainnet", builds = "feature-on" },
 ]
 
 [[cell]]
 claim = "sizing.reserve_refuses_mainnet"
 rows = ["cli.accounts_create"]
 tests = [
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::accounts::create::tests::mainnet_full::the_fee_counts_toward_the_reserve_on_mainnet", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::accounts::create::tests::protected_full::the_fee_counts_toward_the_reserve_on_mainnet", builds = "feature-on" },
 ]
 
 [[cell]]
 claim = "sizing.reserve_refuses_mainnet"
 rows = ["cli.trustline"]
 tests = [
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::trustline::tests::mainnet_full::the_opened_trustline_counts_toward_the_reserve_on_mainnet", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::trustline::tests::protected_full::the_opened_trustline_counts_toward_the_reserve_on_mainnet", builds = "feature-on" },
 ]
 
 # Classified hold composition has API and atomic-mint proofs in
@@ -1605,14 +1605,14 @@ tests = [
 claim = "audit.writer_before_signer_mainnet"
 rows = ["cli.pay"]
 tests = [
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::mainnet_full::the_writer_preflight_refuses_a_held_audit_writer_before_the_summary", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::protected_full::the_writer_preflight_refuses_a_held_audit_writer_before_the_summary", builds = "feature-on" },
 ]
 
 [[cell]]
 claim = "audit.writer_before_signer_mainnet"
 rows = ["cli.claim"]
 tests = [
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::mainnet_full::the_audit_preflight_refuses_a_held_writer_before_the_signer", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::protected_full::the_audit_preflight_refuses_a_held_writer_before_the_signer", builds = "feature-on" },
 ]
 
 [[cell]]
@@ -1633,16 +1633,16 @@ tests = [
 claim = "audit.writer_before_signer_mainnet"
 rows = ["cli.trustline"]
 tests = [
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::trustline::tests::mainnet_full::a_writer_held_from_the_start_refuses_at_the_lookup_before_the_signer", builds = "feature-on" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::trustline::tests::mainnet_full::the_trustline_preflight_refuses_a_writer_taken_after_the_lookup", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::trustline::tests::protected_full::a_writer_held_from_the_start_refuses_at_the_lookup_before_the_signer", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::trustline::tests::protected_full::the_trustline_preflight_refuses_a_writer_taken_after_the_lookup", builds = "feature-on" },
 ]
 
 [[cell]]
 claim = "audit.writer_before_signer_mainnet"
 rows = ["cli.accounts_create"]
 tests = [
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::accounts::create::tests::mainnet_full::a_writer_held_from_the_start_refuses_at_the_lookup_before_the_signer", builds = "feature-on" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::accounts::create::tests::mainnet_full::the_create_preflight_refuses_a_writer_taken_after_the_lookup", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::accounts::create::tests::protected_full::a_writer_held_from_the_start_refuses_at_the_lookup_before_the_signer", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::accounts::create::tests::protected_full::the_create_preflight_refuses_a_writer_taken_after_the_lookup", builds = "feature-on" },
 ]
 
 # Cells: audit.outcome_row and audit.outbox_at_shutdown.
@@ -1835,22 +1835,22 @@ claim = "feature.on_build_needs_signed_policy"
 rows = ["cli.pay"]
 tests = [
   { package = "stellar-agent-cli", target = "test:cli", name = "profile_env_var_resolution::every_guarded_path_refuses_a_mainnet_profile_before_endpoint_contact", builds = "feature-on" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::mainnet_full::a_policy_without_the_mainnet_table_refuses", builds = "feature-on" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::mainnet_full::a_removed_enablement_nonce_refuses", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::protected_full::a_policy_without_the_mainnet_table_refuses", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::protected_full::a_removed_enablement_nonce_refuses", builds = "feature-on" },
 ]
 
 [[cell]]
 claim = "feature.on_build_needs_signed_policy"
 rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit", "mcp.x402_create_payment", "mcp.x402_authenticated_payment"]
 tests = [
-  { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_presence_tests::missing_signed_policy_or_enablement_refuses_every_kind", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::presence_tests::missing_signed_policy_or_enablement_refuses_every_kind", builds = "feature-on" },
 ]
 
 [[cell]]
 claim = "feature.on_build_needs_signed_policy"
 rows = ["cli.claim", "cli.trustline", "cli.accounts_create"]
 tests = [
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_authority_tests::every_value_verb_refuses_without_the_signed_policy_or_enablement", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_authority_tests::every_value_verb_refuses_without_the_signed_policy_or_enablement", builds = "feature-on" },
 ]
 
 # Cells: status.transaction_reconciles. Each row sends and checks its own
@@ -1985,14 +1985,14 @@ not_applicable = "the CLI reports state through its status verb"
 claim = "revocation.refuses_commit"
 rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit", "mcp.x402_create_payment", "mcp.x402_authenticated_payment"]
 tests = [
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_authority_tests::every_mcp_commit_refuses_a_revoked_approval", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_authority_tests::every_mcp_commit_refuses_a_revoked_approval", builds = "feature-on" },
 ]
 
 [[cell]]
 claim = "revocation.refuses_commit"
 rows = ["cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
 tests = [
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_authority_tests::every_value_verb_refuses_a_revoked_approval", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_authority_tests::every_value_verb_refuses_a_revoked_approval", builds = "feature-on" },
 ]
 
 # Cells: remote approval. Without a signed approval origin, the listener
@@ -2013,15 +2013,15 @@ tests = [
 claim = "remote.consent_at_signed_origin"
 rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit", "mcp.x402_create_payment", "mcp.x402_authenticated_payment"]
 tests = [
-  { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_presence_tests::signed_origin_consent_commits_every_kind", builds = "feature-on" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_authority_tests::every_mcp_row_commits_on_consent_at_the_signed_origin", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::presence_tests::signed_origin_consent_commits_every_kind", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_authority_tests::every_mcp_row_commits_on_consent_at_the_signed_origin", builds = "feature-on" },
 ]
 
 [[cell]]
 claim = "remote.consent_at_signed_origin"
 rows = ["cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
 tests = [
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_authority_tests::every_value_verb_commits_on_consent_at_the_signed_origin", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_authority_tests::every_value_verb_commits_on_consent_at_the_signed_origin", builds = "feature-on" },
 ]
 
 # Verified toolset payment adapters.
@@ -2302,7 +2302,7 @@ claim = "revocation.refuses_commit"
 rows = ["mcp.toolset_pay_commit"]
 tests = [
   { package = "stellar-agent-mcp", target = "lib", name = "tools::toolsets_mainnet_tests::proof_rows::a_revoked_approval_refuses_the_toolset_commit", builds = "feature-on" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_authority_tests::every_mcp_commit_refuses_a_revoked_approval", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_authority_tests::every_mcp_commit_refuses_a_revoked_approval", builds = "feature-on" },
 ]
 
 [[cell]]
@@ -2837,7 +2837,7 @@ claim = "approval.contract_recipient_refused"
 rows = ["cli.pay"]
 tests = [
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::contract_recipients_refuse_on_every_cli_stage" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::mainnet_full::mainnet_contract_recipient_refuses_before_the_keyring", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::protected_full::mainnet_contract_recipient_refuses_before_the_keyring", builds = "feature-on" },
 ]
 
 [[cell]]
@@ -2904,7 +2904,7 @@ tests = [
   { package = "stellar-agent-network", target = "test:network", name = "endpoint_identity::standard_probe_on_testnet_warns_outside_supported_protocol_range" },
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::network::flag_rules_tests::check_endpoint_identity_preserves_protection_requirements" },
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::accounts::create::tests::protected_accounts_create_rejects_unsupported_endpoint_protocol" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::accounts::create::tests::mainnet_full::mainnet_sponsored_create_rejects_unsupported_endpoint_protocol", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::accounts::create::tests::protected_full::mainnet_sponsored_create_rejects_unsupported_endpoint_protocol", builds = "feature-on" },
 ]
 
 [[cell]]
@@ -2914,7 +2914,7 @@ tests = [
   { package = "stellar-agent-network", target = "test:network", name = "endpoint_identity::standard_probe_on_testnet_warns_outside_supported_protocol_range" },
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::network::flag_rules_tests::check_endpoint_identity_preserves_protection_requirements" },
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::trustline::tests::protected_trustline_rejects_unsupported_endpoint_protocol" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::trustline::tests::mainnet_full::mainnet_trustline_rejects_unsupported_endpoint_protocol", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::trustline::tests::protected_full::mainnet_trustline_rejects_unsupported_endpoint_protocol", builds = "feature-on" },
 ]
 
 [[claim]]
@@ -2964,8 +2964,8 @@ tests = [
 claim = "sizing.protected_classic_fee_caps"
 rows = ["cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
 tests = [
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_authority_tests::canonical_activation::a_fee_above_the_cap_names_the_verbs_fee_source", builds = "feature-on" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_authority_tests::canonical_activation::a_rebuilt_profile_fee_above_the_cap_names_the_profile", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_authority_tests::canonical_activation::a_fee_above_the_cap_names_the_verbs_fee_source", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_authority_tests::canonical_activation::a_rebuilt_profile_fee_above_the_cap_names_the_profile", builds = "feature-on" },
   { package = "stellar-agent-core", target = "lib", name = "error::tests::fee_cap_texts_name_the_fee_source", builds = "both" },
   { package = "stellar-agent-network", target = "lib", name = "fees::tests::protected_classic_cap_matrix", builds = "both" },
   { package = "stellar-agent-network", target = "lib", name = "fees::tests::protected_signed_cap_fallback_contract", builds = "both" },
@@ -3218,9 +3218,9 @@ tests = [
   { package = "stellar-agent-network", target = "lib", name = "operational::tests::readiness_answer_at_deadline_refuses", builds = "both" },
   { package = "stellar-agent-network", target = "lib", name = "operational::tests::readiness_health_answer_at_deadline_refuses", builds = "both" },
   { package = "stellar-agent-network", target = "lib", name = "policy_state::recovery::tests::submission_observation_oracle_at_deadline_omits_bound", builds = "both" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_write::tests::feature_off_mainnet_readiness_deadline_refusal_matrix", builds = "both" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_write::tests::protected_testnet_requires_write_evidence", builds = "both" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_write::tests::public_entries_share_readiness_and_deadline_contract", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_write::tests::feature_off_mainnet_readiness_deadline_refusal_matrix", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_write::tests::protected_testnet_requires_write_evidence", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_write::tests::public_entries_share_readiness_and_deadline_contract", builds = "both" },
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::operation_replay_tests::cli_value_readiness_before_account_matrix", builds = "feature-on" },
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::operation_replay_tests::cli_value_later_readiness_failure_blocks_signing", builds = "feature-on" },
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::operation_replay_tests::public_readiness_clock_failure_matrix", builds = "feature-on" },
@@ -3288,7 +3288,7 @@ tests = [
   { package = "stellar-agent-network", target = "lib", name = "submit::tests::pre_send_budget_keeps_the_callers_timeout_for_the_poll", builds = "both" },
   { package = "stellar-agent-network", target = "lib", name = "submit::tests::pre_send_budget_refuses_each_read_with_one_code", builds = "both" },
   { package = "stellar-agent-network", target = "lib", name = "submit::tests::pre_send_budget_ends_at_an_earlier_send_by", builds = "both" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_write::tests::public_entries_share_readiness_and_deadline_contract", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_write::tests::public_entries_share_readiness_and_deadline_contract", builds = "both" },
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::operation_replay_tests::cli_value_budget_is_independent_of_submit_timeout", builds = "feature-on" },
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::operation_replay_tests::classic_public_send_margin_matrix", builds = "feature-on" },
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::operation_replay_tests::classic_public_attempt_send_by_matrix", builds = "feature-on" },
@@ -3336,33 +3336,33 @@ tests = [
 claim = "status.mainnet_checked_receipt_finality"
 rows = ["cli.pay"]
 tests = [
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_write::tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::mainnet_full::cli_primary_success_keeps_receipt_unresolved", builds = "feature-on" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::mainnet_full::cli_primary_success_sequence_counterexample", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_write::tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::protected_full::cli_primary_success_keeps_receipt_unresolved", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::protected_full::cli_primary_success_sequence_counterexample", builds = "feature-on" },
 ]
 
 [[cell]]
 claim = "status.mainnet_checked_receipt_finality"
 rows = ["cli.claim"]
 tests = [
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_write::tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::mainnet_full::cli_primary_success_keeps_receipt_unresolved", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_write::tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::protected_full::cli_primary_success_keeps_receipt_unresolved", builds = "feature-on" },
 ]
 
 [[cell]]
 claim = "status.mainnet_checked_receipt_finality"
 rows = ["cli.trustline"]
 tests = [
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_write::tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::trustline::tests::mainnet_full::cli_primary_success_keeps_receipt_unresolved", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_write::tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::trustline::tests::protected_full::cli_primary_success_keeps_receipt_unresolved", builds = "feature-on" },
 ]
 
 [[cell]]
 claim = "status.mainnet_checked_receipt_finality"
 rows = ["cli.accounts_create"]
 tests = [
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_write::tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::accounts::create::tests::mainnet_full::cli_primary_success_keeps_receipt_unresolved", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_write::tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::accounts::create::tests::protected_full::cli_primary_success_keeps_receipt_unresolved", builds = "feature-on" },
 ]
 
 [[claim]]
@@ -3394,7 +3394,7 @@ tests = [
   { package = "stellar-agent-network", target = "lib", name = "policy_state::operations::tests::cleared_unknown_receipt_remains_recoverable", builds = "both" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::common::restricted_nonce_tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::canonical_commit_tests::mcp_unresolved_pair_refuses_before_signing", builds = "feature-on" },
-  { package = "stellar-agent-mcp", target = "lib", name = "tools::canonical_commit_tests::mainnet_pair_admission_is_atomic_before_signing", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::canonical_commit_tests::checked_pair_admission_is_atomic_before_signing", builds = "feature-on" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::canonical_commit_tests::mcp_primary_success_sequence_counterexample", builds = "feature-on" },
 ]
 
@@ -3416,11 +3416,11 @@ rows = ["cli.pay"]
 tests = [
   { package = "stellar-agent-core", target = "lib", name = "profile::receipt::tests::checked_pair_gate_covers_every_unresolved_receipt", builds = "both" },
   { package = "stellar-agent-network", target = "lib", name = "policy_state::operations::tests::checked_pair_release_survives_compaction", builds = "both" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_write::tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::mainnet_full::cli_unresolved_pair_refuses_before_signing", builds = "feature-on" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::mainnet_full::cli_primary_success_sequence_counterexample", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_write::tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::protected_full::cli_unresolved_pair_refuses_before_signing", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::protected_full::cli_primary_success_sequence_counterexample", builds = "feature-on" },
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::tx::receipt::tests::mainnet_clear::cleared_unknown_receipt_remains_recoverable", builds = "feature-on" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::tx::status::tests::settle_path::mainnet_pair_admission_survives_restart_and_handoff", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::tx::status::tests::settle_path::checked_pair_admission_survives_restart_and_handoff", builds = "feature-on" },
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::tx::status::tests::settle_path::legacy_orphan_receipt_checked_recovery_releases_pair", builds = "feature-on" },
 ]
 
@@ -3429,8 +3429,8 @@ claim = "status.mainnet_presign_pair_exclusion"
 rows = ["cli.claim"]
 tests = [
   { package = "stellar-agent-core", target = "lib", name = "profile::receipt::tests::checked_pair_gate_covers_every_unresolved_receipt", builds = "both" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_write::tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::mainnet_full::cli_unresolved_pair_refuses_before_signing", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_write::tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::protected_full::cli_unresolved_pair_refuses_before_signing", builds = "feature-on" },
 ]
 
 [[cell]]
@@ -3438,8 +3438,8 @@ claim = "status.mainnet_presign_pair_exclusion"
 rows = ["cli.trustline"]
 tests = [
   { package = "stellar-agent-core", target = "lib", name = "profile::receipt::tests::checked_pair_gate_covers_every_unresolved_receipt", builds = "both" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_write::tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::trustline::tests::mainnet_full::cli_unresolved_pair_refuses_before_signing", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_write::tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::trustline::tests::protected_full::cli_unresolved_pair_refuses_before_signing", builds = "feature-on" },
 ]
 
 [[cell]]
@@ -3447,6 +3447,6 @@ claim = "status.mainnet_presign_pair_exclusion"
 rows = ["cli.accounts_create"]
 tests = [
   { package = "stellar-agent-core", target = "lib", name = "profile::receipt::tests::checked_pair_gate_covers_every_unresolved_receipt", builds = "both" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_write::tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
-  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::accounts::create::tests::mainnet_full::cli_unresolved_pair_refuses_before_signing", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_write::tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::accounts::create::tests::protected_full::cli_unresolved_pair_refuses_before_signing", builds = "feature-on" },
 ]

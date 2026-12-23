@@ -1648,7 +1648,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_payment_facts_are_provisional_only_off_mainnet() {
+    fn raw_payment_facts_are_provisional_only_on_standard_testnet() {
         let args = serde_json::json!({
             "source": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
             "destination": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",

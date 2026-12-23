@@ -1750,7 +1750,7 @@ impl Boundary {
             outcome,
             crate::tools::common::DispatchOutcome::Allow(_)
         ));
-        outcome.mainnet_decision().unwrap().clone()
+        outcome.protected_decision().unwrap().clone()
     }
 
     async fn with(policy: impl FnOnce(String) -> String) -> Self {
@@ -1779,7 +1779,7 @@ impl Boundary {
         Self {
             _unenforced: super::common::tests::mainnet::unenforced(&f),
             f,
-            decision: outcome.mainnet_decision().unwrap().clone(),
+            decision: outcome.protected_decision().unwrap().clone(),
             double,
             requirements,
             root,

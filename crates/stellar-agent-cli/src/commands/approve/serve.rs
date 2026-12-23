@@ -61,7 +61,7 @@ use stellar_agent_network::keyring::init_platform_keyring_store;
 
 use crate::commands::profile::policy_check::guard_consent_operator_open;
 use crate::commands::smart_account::common::open_audit_writer;
-use crate::common::mainnet_presence::OpenMode;
+use crate::common::presence::OpenMode;
 use crate::common::private_open;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::render::render_json;
@@ -315,7 +315,7 @@ pub(super) fn install_durable_access(
 ) -> DecisionContext {
     let access =
         super::revoke::DurableRevocations::new(name, profile, context.audit_writer.clone());
-    let intents = crate::common::mainnet_presence::StoredIntents::new(&context.store_path, name);
+    let intents = crate::common::presence::StoredIntents::new(&context.store_path, name);
     context
         .with_intent_lookup(std::sync::Arc::new(intents))
         .with_revocation_access(std::sync::Arc::new(access))
@@ -448,7 +448,7 @@ async fn run_remote(
     context: DecisionContext,
     page_identity: PageIdentity,
 ) -> i32 {
-    let interrupt = crate::common::mainnet_presence::register_interrupt().await;
+    let interrupt = crate::common::presence::register_interrupt().await;
     let Some(remote_config) = remote_config.filter(|c| c.enabled) else {
         let err = WalletError::Internal(InternalError::UnexpectedState {
             detail: "approve.remote_not_configured: profile has no enabled [remote_approval] \
@@ -525,7 +525,7 @@ async fn run_remote(
     };
 
     #[cfg(any(test, feature = "test-helpers"))]
-    crate::common::mainnet_presence::remote_test_ready(&handle).await;
+    crate::common::presence::remote_test_ready(&handle).await;
 
     if signed {
         print_signed_remote_startup(handle.public_origin());
@@ -1238,7 +1238,7 @@ pub(crate) mod tests {
         let entry = fixture.payment(60_000);
         let context =
             stellar_agent_core::approval::ApprovalContext::from_profile("main", fixture.profile());
-        let error = crate::common::mainnet_presence::acquire_mainnet_presence(
+        let error = crate::common::presence::acquire_presence(
             &entry,
             &context,
             &fixture.authority(),
@@ -1253,8 +1253,8 @@ pub(crate) mod tests {
         );
         #[cfg(feature = "mainnet-write")]
         {
-            use crate::common::mainnet_confirm::{
-                ClassicCliConsumer, MainnetWriteSummary, confirm_mainnet_write,
+            use crate::common::protected_confirm::{
+                ClassicCliConsumer, ProtectedWriteSummary, confirm_protected_write,
             };
             let key = &fixture.profile().audit_log_hash_chain_key_id;
             stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account)
@@ -1271,20 +1271,20 @@ pub(crate) mod tests {
                 .sequence(2)
                 .amount_stroops(17)
                 .build();
-            let summary = MainnetWriteSummary::from_envelope(
+            let summary = ProtectedWriteSummary::from_envelope(
                 envelope.envelope_xdr(),
                 ClassicCliConsumer::Pay,
                 100,
             )
             .unwrap();
-            let handle = crate::common::mainnet_confirm::tests::prepared_operation(
+            let handle = crate::common::protected_confirm::tests::prepared_operation(
                 &context,
                 "serve-browser-refusal",
                 envelope.envelope_xdr(),
             );
             let error = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
-                confirm_mainnet_write(
+                confirm_protected_write(
                     &summary,
                     600_000,
                     &context,
@@ -1292,7 +1292,7 @@ pub(crate) mod tests {
                     &fixture.store_path(),
                     &handle,
                     stellar_agent_core::audit_log::PolicyDecision::Allow,
-                    &crate::common::mainnet_confirm::tests::governing(
+                    &crate::common::protected_confirm::tests::governing(
                         &context,
                         &fixture.current_policy(),
                         600_000,

@@ -112,7 +112,7 @@ const DELEGATED_FILES: &[(&str, &str, usize)] = &[
         1,
     ),
     (
-        "crates/stellar-agent-cli/src/common/mainnet_write.rs",
+        "crates/stellar-agent-cli/src/common/protected_write.rs",
         "sign_and_submit_authorized",
         1,
     ),

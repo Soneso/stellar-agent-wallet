@@ -137,7 +137,7 @@ impl DispatchOutcome {
     }
 
     /// The decision of a protected evaluation, absent on ordinary evaluations.
-    pub(super) fn mainnet_decision(&self) -> Option<&ProtectedDecision> {
+    pub(super) fn protected_decision(&self) -> Option<&ProtectedDecision> {
         match self {
             Self::Allow(allowed) => allowed.decision.as_ref(),
             Self::RequireApproval(approval) => approval.decision.as_ref(),
@@ -239,7 +239,7 @@ pub(super) struct GateEvaluation {
     pub(super) decision: Decision,
     pub(super) value_effects: Option<stellar_agent_core::policy::v1::ValueEffects>,
     pub(super) governing_ttl_ms: u64,
-    mainnet: Option<ProtectedDecision>,
+    protected: Option<ProtectedDecision>,
 }
 
 impl GateEvaluation {
@@ -249,18 +249,18 @@ impl GateEvaluation {
             governing_ttl_ms: stellar_agent_core::approval::governing_ttl_ms(&evaluation),
             decision: evaluation.decision,
             value_effects: evaluation.value_effects,
-            mainnet: None,
+            protected: None,
         }
     }
 
     /// The gate evaluation of a mainnet decision; the effects move out of
     /// the decision into the evaluation.
-    fn mainnet(mut decision: ProtectedDecision) -> Self {
+    fn protected(mut decision: ProtectedDecision) -> Self {
         Self {
             decision: decision.decision().clone(),
             value_effects: decision.take_value_effects(),
             governing_ttl_ms: decision.governing_ttl_ms(),
-            mainnet: Some(decision),
+            protected: Some(decision),
         }
     }
 
@@ -270,7 +270,7 @@ impl GateEvaluation {
             decision: Decision::Deny(reason),
             value_effects: None,
             governing_ttl_ms: 0,
-            mainnet: None,
+            protected: None,
         }
     }
 }
@@ -3112,7 +3112,7 @@ impl WalletServer {
     }
 
     /// Reads without admission can still use the ordinary engine.
-    fn mainnet_evaluation_policy(
+    fn protected_evaluation_policy(
         &self,
     ) -> Option<&stellar_agent_core::protected::verified_policy::VerifiedPolicy> {
         if !self.protected() {
@@ -3159,7 +3159,7 @@ impl WalletServer {
         // Engine error → fail closed as `policy.engine_required` (fires for
         // `Noop` and for `V1` engine errors such as a missing policy document).
         // An accounting error keeps its own code.
-        if let Some(policy) = self.mainnet_evaluation_policy() {
+        if let Some(policy) = self.protected_evaluation_policy() {
             return match evaluate_protected_in_snapshot(
                 policy,
                 scope,
@@ -3184,7 +3184,7 @@ impl WalletServer {
                     account_view,
                 )
             }) {
-                Ok(decision) => Ok(GateEvaluation::mainnet(decision)),
+                Ok(decision) => Ok(GateEvaluation::protected(decision)),
                 Err(ProtectedRefusal::Denied { reason, .. }) => Ok(GateEvaluation::denied(reason)),
                 Err(ProtectedRefusal::Engine(err)) => Err(engine_required(&err)),
                 Err(ProtectedRefusal::Clock(error)) => Err(policy_clock_refusal(&error)),
@@ -3432,7 +3432,7 @@ impl WalletServer {
         if !self.protected() {
             return Ok(outcome);
         }
-        if let Some(policy) = self.mainnet_evaluation_policy() {
+        if let Some(policy) = self.protected_evaluation_policy() {
             let engine = policy.engine();
             let floor = |tool: &str| {
                 self.policy_descriptor(tool).and_then(|descriptor| {
@@ -3568,7 +3568,7 @@ impl WalletServer {
         };
         let refusal = |error: &WalletError| ToolError::Business(ledger_err_result(error));
         let (Some(policy), Some(descriptor)) = (
-            self.mainnet_evaluation_policy(),
+            self.protected_evaluation_policy(),
             self.policy_descriptor(tool),
         ) else {
             return Ok(None);
@@ -3726,14 +3726,14 @@ impl WalletServer {
             decision,
             value_effects,
             governing_ttl_ms,
-            mainnet,
+            protected,
         } = evaluation;
         let outcome = match decision {
             Decision::Allow => DispatchOutcome::Allow(AllowOutcome {
                 value_effects,
                 governing_ttl_ms,
                 now_ms: Some(now_ms),
-                decision: mainnet,
+                decision: protected,
                 snapshot: Some(snapshot),
             }),
 
@@ -3759,7 +3759,7 @@ impl WalletServer {
                     governing_ttl_ms,
                     value_effects,
                     now_ms: Some(now_ms),
-                    decision: mainnet,
+                    decision: protected,
                     snapshot: Some(snapshot),
                 })
             }
@@ -3909,7 +3909,7 @@ fn stricter_outcome(
                 value_effects,
                 governing_ttl_ms: evaluated_ttl_ms,
                 now_ms: Some(now_ms),
-                decision: evaluation.mainnet,
+                decision: evaluation.protected,
                 snapshot: outcome.snapshot().ok().cloned(),
             })
         }
@@ -3958,7 +3958,7 @@ fn carried_outer_evaluation(
         decision,
         value_effects: None,
         governing_ttl_ms,
-        mainnet: None,
+        protected: None,
     })
 }
 
@@ -4290,7 +4290,7 @@ impl SuppliedProof {
     clippy::too_many_arguments,
     reason = "the refusal carries the gate's tool result; each input is one fact of the proof"
 )]
-pub(super) async fn mainnet_authority<'w>(
+pub(super) async fn protected_authority<'w>(
     server: &WalletServer,
     outcome: &DispatchOutcome,
     expected: stellar_agent_core::approval::witness::ApprovalExpectation,
@@ -4306,7 +4306,7 @@ pub(super) async fn mainnet_authority<'w>(
     use stellar_agent_network::checked::authority::{
         AuthorityError, AuthorityRefusal, ProtectedAuthority,
     };
-    let Some(decision) = outcome.mainnet_decision() else {
+    let Some(decision) = outcome.protected_decision() else {
         return Err(AuthorityRefusal::Internal(AuthorityError::Internal {
             detail: "an admitted mainnet call carries no mainnet decision".to_owned(),
         }));
@@ -4406,7 +4406,7 @@ pub(super) fn authority_refusal_result(
 ///
 /// This wrapper names no operation. Protected proof requires an operation
 /// and refuses here after the receipt check.
-/// Mainnet commits obtain their authority through [`mainnet_authority`].
+/// Protected commits obtain their authority through [`protected_authority`].
 ///
 /// # Errors
 ///
@@ -4452,7 +4452,7 @@ pub(super) async fn verify_attestation_gate(
 
 /// The gate of [`verify_attestation_gate`] for the subject of `expected`.
 ///
-/// On a protected server, after the receipt check, [`mainnet_proof_gate`]
+/// On a protected server, after the receipt check, [`protected_proof_gate`]
 /// decides the proof for the call's admitted `operation`, and the approval
 /// inbox grants nothing. An operation always requires durable proof. `intent` names
 /// the canonical intent and the decision a protected proof must consent to,
@@ -4554,7 +4554,7 @@ pub(super) async fn verify_attestation_subject_gate(
     if protected {
         // An unreadable receipt store refuses before durable verification.
         receipt_hold.map_err(|_| approval_required_indistinguishable(&profile_name))?;
-        return mainnet_proof_gate(
+        return protected_proof_gate(
             server,
             &expected,
             intent,
@@ -4819,7 +4819,7 @@ pub(super) async fn verify_attestation_subject_gate(
 /// failed proof; that read never admits. An undelivered queued consent
 /// renders `approval.consent_undelivered`. Every other refusal is
 /// [`approval_required_indistinguishable`].
-async fn mainnet_proof_gate(
+async fn protected_proof_gate(
     server: &WalletServer,
     expected: &stellar_agent_core::approval::witness::ApprovalExpectation,
     intent: Option<(
@@ -4837,7 +4837,7 @@ async fn mainnet_proof_gate(
     // The key load may wait on a keyring prompt: the startup policy must
     // still verify as the current one before the witness, which loads the
     // current policy again and requires it to be this one.
-    let Some(policy) = server.current_mainnet_policy() else {
+    let Some(policy) = server.current_protected_policy() else {
         tracing::debug!(
             tool = tool_name,
             code = if server.write_context.is_some() {
@@ -5022,7 +5022,7 @@ impl WalletServer {
 
     /// The cross-check thresholds of the profile and the verified
     /// mainnet policy.
-    pub(super) fn mainnet_thresholds<'a>(
+    pub(super) fn protected_thresholds<'a>(
         &'a self,
         profile: &'a stellar_agent_core::profile::Profile,
     ) -> stellar_agent_core::cross_check::ThresholdSet<'a> {
@@ -5046,7 +5046,7 @@ impl WalletServer {
         stellar_agent_core::WalletError,
     > {
         if let Some(context) = self.protected_write_context()? {
-            let thresholds = self.mainnet_thresholds(context.profile());
+            let thresholds = self.protected_thresholds(context.profile());
             stellar_agent_network::cross_check::obtain_classic_witness_bound(
                 context.profile(),
                 &context.network_context(),
@@ -5109,7 +5109,7 @@ mod payment_interval_tests {
     fn evaluation(required: bool, start: u64, ttl: u64, index: u32) -> GateEvaluation {
         let mut request = ApprovalRequest::new(String::new(), 123);
         request.reason = Some(format!("rule {index}"));
-        GateEvaluation::mainnet(ProtectedDecision::for_test(
+        GateEvaluation::protected(ProtectedDecision::for_test(
             if required {
                 Decision::RequireApproval(request)
             } else {
@@ -5148,7 +5148,7 @@ mod payment_interval_tests {
                     governing_ttl_ms: ttl,
                     now_ms: Some(start),
                     value_effects: evaluated.value_effects,
-                    decision: evaluated.mainnet,
+                    decision: evaluated.protected,
                     snapshot,
                 })
             }
@@ -5156,7 +5156,7 @@ mod payment_interval_tests {
                 governing_ttl_ms: ttl,
                 now_ms: Some(start),
                 value_effects: evaluated.value_effects,
-                decision: evaluated.mainnet,
+                decision: evaluated.protected,
                 snapshot,
             }),
         }
@@ -5175,7 +5175,7 @@ mod payment_interval_tests {
             let second = evaluation(right, 1_500, 800, 1);
             let paired = stricter_outcome(first, second, 1_500, true, side, true).unwrap();
             assert_eq!(paired.captured_interval().unwrap().1, 2_000);
-            let decision = paired.mainnet_decision().unwrap();
+            let decision = paired.protected_decision().unwrap();
             assert_eq!(decision.rule_index(), selected);
             assert_eq!(decision.policy_digest(), [selected as u8; 32]);
             assert_eq!(decision.policy_sequence(), i64::from(selected) + 9);
@@ -5206,7 +5206,10 @@ mod payment_interval_tests {
             )
             .unwrap();
             assert_eq!(repeated.captured_interval().unwrap().1, 2_000);
-            assert_eq!(repeated.mainnet_decision().unwrap().rule_index(), selected);
+            assert_eq!(
+                repeated.protected_decision().unwrap().rule_index(),
+                selected
+            );
         }
     }
 
@@ -5271,7 +5274,7 @@ mod payment_interval_tests {
                         (1_000, 1_800),
                         "{case}"
                     );
-                    let decision = composed.mainnet_decision().unwrap();
+                    let decision = composed.protected_decision().unwrap();
                     assert_eq!(
                         (
                             decision.rule_index(),
@@ -5351,7 +5354,7 @@ mod payment_interval_tests {
                     if request.reason.as_deref() == Some("rule 0")),
                 required
             );
-            assert!(carried.mainnet.is_none() && carried.value_effects.is_none());
+            assert!(carried.protected.is_none() && carried.value_effects.is_none());
             for now in [1_500, 1_501] {
                 let Err(ToolError::Business(result)) =
                     carried_outer_evaluation(outcome(required, 1_000, 500), now)
@@ -7539,7 +7542,7 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
-    async fn off_mainnet_clock_failure_renders_wallet_clock_error() {
+    async fn standard_testnet_clock_failure_renders_wallet_clock_error() {
         use stellar_agent_core::policy::v1::value::derive_value_class;
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("isolated home");
         assert!(
@@ -11373,7 +11376,7 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(guard.context().profile_name(), "operator");
             assert_eq!(guard.context().authority(), "https://rpc.example.invalid");
-            assert!(f.server.verify_mainnet_freshness(&guard).is_ok());
+            assert!(f.server.verify_protected_freshness(&guard).is_ok());
             assert!(
                 f.server
                     .mainnet_write_admission(
@@ -11420,7 +11423,7 @@ pub(crate) mod tests {
                 .server
                 .mainnet_write_admission(stellar_agent_network::checked::CheckedConsumer::McpPay)
                 .unwrap();
-            assert!(f.server.verify_mainnet_freshness(&guard).is_ok());
+            assert!(f.server.verify_protected_freshness(&guard).is_ok());
             assert!(f.freshness_reads.load(Ordering::SeqCst) > 0);
             halt::write_halt(
                 f._dir.path(),
@@ -11431,14 +11434,14 @@ pub(crate) mod tests {
             f.freshness_reads.store(0, Ordering::SeqCst);
             let (capture, _capture_guard) =
                 stellar_agent_test_support::log_capture::WarningCapture::capture(None);
-            let result = f.server.verify_mainnet_freshness(&guard).unwrap_err();
+            let result = f.server.verify_protected_freshness(&guard).unwrap_err();
             assert_eq!(assert_business_envelope(&result).0, "profile.halted");
             let events = capture.seen();
             assert_eq!(events.len(), 1);
             assert_eq!(events[0]["tool"], "verify_mainnet_freshness");
             let result = f.server.settlement_allowed().unwrap_err();
             assert_eq!(assert_business_envelope(&result).0, "profile.halted");
-            assert!(f.server.current_mainnet_policy().is_none());
+            assert!(f.server.current_protected_policy().is_none());
             let clients = stellar_agent_network::client::constructions_on_this_thread();
             let result = f
                 .server
@@ -11494,7 +11497,7 @@ pub(crate) mod tests {
                             stellar_agent_network::checked::CheckedConsumer::McpPay,
                         )
                         .unwrap();
-                    assert!(f.server.verify_mainnet_freshness(&guard).is_ok());
+                    assert!(f.server.verify_protected_freshness(&guard).is_ok());
                     match change {
                         "policy" => {
                             Fixture::write_policy(&f.raw.replace("sequence = 7", "sequence = 8"))
@@ -11646,7 +11649,7 @@ pub(crate) mod tests {
         #[test]
         #[serial_test::serial(keyring)]
         #[serial_test::serial]
-        fn mainnet_oracle_required_admission_refuses_each_write_consumer() {
+        fn protected_oracle_required_admission_refuses_each_write_consumer() {
             use stellar_agent_network::checked::CheckedConsumer;
             let mut f = Fixture::new(|raw| raw);
             let mut stored = (*f.server.profile).clone();
@@ -11713,7 +11716,7 @@ pub(crate) mod tests {
                 "rotated-installation",
             );
             let before = stellar_agent_network::client::constructions_on_this_thread();
-            let result = f.server.verify_mainnet_freshness(&guard).unwrap_err();
+            let result = f.server.verify_protected_freshness(&guard).unwrap_err();
             let (_, code, message) = error_envelope_parts(&result);
             assert_eq!(code, "network.mainnet_write_forbidden");
             assert!(message.contains("enablement or policy changed, restart the server"));
@@ -11740,7 +11743,7 @@ pub(crate) mod tests {
             let pin = keyring_core::Entry::new(&pin_ref.service, &pin_ref.account).unwrap();
             let before = pin.get_password().unwrap();
             Fixture::write_policy(&f.raw.replace("sequence = 7", "sequence = 8"));
-            let refusal = f.server.verify_mainnet_freshness(&guard).unwrap_err();
+            let refusal = f.server.verify_protected_freshness(&guard).unwrap_err();
             assert_eq!(
                 error_envelope_parts(&refusal).1,
                 "network.mainnet_write_forbidden"
@@ -11764,7 +11767,7 @@ pub(crate) mod tests {
             if lock.exists() {
                 std::fs::remove_file(&lock).unwrap();
             }
-            let result = f.server.verify_mainnet_freshness(&guard).unwrap_err();
+            let result = f.server.verify_protected_freshness(&guard).unwrap_err();
             let (_, code, message) = error_envelope_parts(&result);
             assert_eq!(code, "network.mainnet_write_forbidden");
             assert!(message.contains("restart the server"), "{message}");
@@ -11803,7 +11806,7 @@ pub(crate) mod tests {
             /// under an allowing rule, and otherwise the rule's approval
             /// requirement of 300 seconds; both carry the mainnet decision.
             fn assert_carried(tool: &str, require: bool, outcome: &DispatchOutcome) {
-                assert!(outcome.mainnet_decision().is_some(), "{tool}");
+                assert!(outcome.protected_decision().is_some(), "{tool}");
                 match outcome {
                     DispatchOutcome::Allow(allowed) if !require => {
                         assert_eq!(allowed.governing_ttl_ms, 600_000, "{tool}");
@@ -12039,7 +12042,9 @@ pub(crate) mod tests {
                         panic!("an allowed pair stays allowed: {paired:?}")
                     };
                     assert_eq!(allowed.governing_ttl_ms, 600_000);
-                    let decision = paired.mainnet_decision().expect("the decision is carried");
+                    let decision = paired
+                        .protected_decision()
+                        .expect("the decision is carried");
                     assert_eq!(decision.governing_ttl_ms(), 600_000);
                     assert_eq!(decision.evaluated_at_ms(), initial_now);
                     continue;
@@ -12107,7 +12112,9 @@ pub(crate) mod tests {
                 panic!("an allowed pair stays allowed: {paired:?}")
             };
             assert_eq!(allowed.governing_ttl_ms, 600_000);
-            let decision = paired.mainnet_decision().expect("the decision is carried");
+            let decision = paired
+                .protected_decision()
+                .expect("the decision is carried");
             assert_eq!(decision.decision(), &Decision::Allow);
             assert_eq!(decision.governing_ttl_ms(), 600_000);
         }
@@ -12215,7 +12222,7 @@ pub(crate) mod tests {
                     (Ok(composed), Ok((reason, rule, ttl))) => {
                         assert!(Arc::ptr_eq(composed.snapshot().unwrap(), &frame));
                         assert_eq!(composed.captured_interval().unwrap(), (now, now + ttl));
-                        let decision = composed.mainnet_decision().unwrap();
+                        let decision = composed.protected_decision().unwrap();
                         assert_eq!(
                             (decision.rule_index(), decision.evaluated_at_ms()),
                             (rule, now)
@@ -12444,7 +12451,7 @@ pub(crate) mod tests {
                     let before = approval_store_bytes(f);
                     let window = std::fs::read(f.server.window_store.path()).unwrap();
                     let mut witness = None;
-                    let result = mainnet_authority(
+                    let result = protected_authority(
                         &f.server,
                         &outcome,
                         GatedApprovalKind::Payment.expectation(approval_subject_classic(xdr)),
@@ -12494,7 +12501,7 @@ pub(crate) mod tests {
                     });
                     let before = approval_store_bytes(f);
                     let mut witness = None;
-                    let result = mainnet_authority(
+                    let result = protected_authority(
                         &f.server,
                         &outcome,
                         GatedApprovalKind::Payment.expectation(approval_subject_classic(xdr)),
@@ -12523,7 +12530,7 @@ pub(crate) mod tests {
         #[serial_test::serial(keyring)]
         #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
-        async fn mainnet_authority_maps_every_case() {
+        async fn protected_authority_maps_every_case() {
             let cases = authority_cases().await;
             let expected = [
                 ("Allow none", "Policy"),
@@ -12558,7 +12565,7 @@ pub(crate) mod tests {
         #[serial_test::serial(keyring)]
         #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
-        async fn mainnet_authority_never_writes_the_approval_store() {
+        async fn protected_authority_never_writes_the_approval_store() {
             // Each case compares the store bytes before and after its call.
             assert_eq!(authority_cases().await.len(), 10);
         }
@@ -14278,7 +14285,7 @@ pub(crate) mod tests {
                     &entry.approval_nonce,
                     &attestation,
                     &ApprovalExpectation { kind, subject },
-                    server.current_mainnet_policy().unwrap(),
+                    server.current_protected_policy().unwrap(),
                     stellar_agent_core::timefmt::now_unix_ms().unwrap(),
                 )
                 .unwrap();
@@ -14906,7 +14913,7 @@ pub(crate) mod tests {
                 if view.slot_kind != SlotKind::Canonical {
                     return view.intent_digest;
                 }
-                let policy = server.current_mainnet_policy().unwrap();
+                let policy = server.current_protected_policy().unwrap();
                 let Some(LookupOutcome::Resumable(handle)) = server
                     .operation_step(|recorder| {
                         recorder
@@ -15746,7 +15753,7 @@ pub(crate) mod tests {
             );
             let mut witness = None;
             assert!(matches!(
-                mainnet_authority(
+                protected_authority(
                     &run.f.server,
                     &outcome,
                     GatedApprovalKind::Payment.expectation(
@@ -15910,7 +15917,7 @@ pub(crate) mod tests {
                 &GatedApprovalKind::Payment.expectation(
                     stellar_agent_core::approval::subject::approval_subject_classic(xdr),
                 ),
-                f.server.current_mainnet_policy().unwrap(),
+                f.server.current_protected_policy().unwrap(),
                 stellar_agent_core::timefmt::now_unix_ms().unwrap(),
             )
             .unwrap()
@@ -20508,7 +20515,7 @@ pub(crate) mod tests {
                 .server
                 .mainnet_write_admission(stellar_agent_network::checked::CheckedConsumer::McpPay)
                 .unwrap();
-            assert!(f.server.verify_mainnet_freshness(&guard).is_ok());
+            assert!(f.server.verify_protected_freshness(&guard).is_ok());
         }
 
         /// Resumes an unfinished approval operation. A spent-proof probe uses
@@ -21572,7 +21579,7 @@ pub(crate) mod tests {
         /// the operator attests the pending approval of the payment's root
         /// invocation, and the tool's gate verifies it.
         struct X402Approval<'a> {
-            guard: crate::server::MainnetWriteGuard<'a>,
+            guard: crate::server::ProtectedWriteGuard<'a>,
             decision: ProtectedDecision,
             approval: stellar_agent_core::approval::witness::ApprovalWitness,
             signer: stellar_agent_network::keyring::EnrolledSigner,
@@ -21660,7 +21667,7 @@ pub(crate) mod tests {
                         stellar_agent_network::checked::CheckedConsumer::X402Create,
                     )
                     .unwrap();
-                let signer = f.server.mainnet_enrolled_signer(&guard).unwrap();
+                let signer = f.server.protected_enrolled_signer(&guard).unwrap();
                 let handle = stellar_agent_network::keyring::lazy_signer_from_keyring(
                     signer.seed_entry(),
                     f.envelope.source(),
@@ -21669,7 +21676,7 @@ pub(crate) mod tests {
                 let store = f.server.window_store.clone();
                 Self {
                     guard,
-                    decision: outcome.mainnet_decision().unwrap().clone(),
+                    decision: outcome.protected_decision().unwrap().clone(),
                     approval,
                     signer,
                     handle,
@@ -22537,7 +22544,7 @@ pub(crate) mod tests {
             let guard = server
                 .mainnet_write_admission(CheckedConsumer::McpPay)
                 .unwrap();
-            let signer = server.mainnet_enrolled_signer(&guard).unwrap();
+            let signer = server.protected_enrolled_signer(&guard).unwrap();
             let client = guard.context().primary_client().unwrap();
             let audit = stellar_agent_network::checked::audit_readiness::audit_readiness(
                 guard.context().profile(),
@@ -22546,7 +22553,7 @@ pub(crate) mod tests {
             .unwrap();
             let witness = bound_payment_witness(&f, &client, f.envelope.envelope_xdr()).await;
             let authority =
-                ProtectedAuthority::from_decision(outcome.mainnet_decision().unwrap(), None)
+                ProtectedAuthority::from_decision(outcome.protected_decision().unwrap(), None)
                     .unwrap();
             let resolved = resolve_tx_sign(TxSignRequest {
                 context: guard.context(),
@@ -22617,7 +22624,7 @@ pub(crate) mod tests {
                 .server
                 .mainnet_write_admission(CheckedConsumer::McpPay)
                 .unwrap();
-            let signer = f.server.mainnet_enrolled_signer(&guard).unwrap();
+            let signer = f.server.protected_enrolled_signer(&guard).unwrap();
             let client = guard.context().primary_client().unwrap();
             let store = f.server.window_store.clone();
             let audit = stellar_agent_network::checked::audit_readiness::audit_readiness(
@@ -22638,7 +22645,7 @@ pub(crate) mod tests {
                 enablement: guard.enablement,
                 authority:
                     &stellar_agent_network::checked::authority::ProtectedAuthority::from_decision(
-                        outcome.mainnet_decision().unwrap(),
+                        outcome.protected_decision().unwrap(),
                         Some(&approval),
                     )
                     .unwrap(),

@@ -2415,7 +2415,7 @@ pub(super) mod tests {
         let browser = async {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let address = loop {
-                if let Some(address) = crate::common::mainnet_presence::bound_listener::take() {
+                if let Some(address) = crate::common::presence::bound_listener::take() {
                     break address;
                 }
                 assert!(std::time::Instant::now() < deadline, "serve binds");
@@ -2886,8 +2886,7 @@ pub(super) mod tests {
         use stellar_agent_core::approval::protected_fixtures::SIGNED_ORIGIN;
         let nonce = &f.entry.approval_nonce;
         // The line the ceremony prints, from the listener's public origin.
-        let link =
-            crate::common::mainnet_presence::signed_approval_link(handle.public_origin(), nonce);
+        let link = crate::common::presence::signed_approval_link(handle.public_origin(), nonce);
         assert_eq!(link, format!("{SIGNED_ORIGIN}/approvals/{nonce}"));
         assert!(!link.contains(&handle.local_addr().to_string()));
         assert!(!link.contains('?'));

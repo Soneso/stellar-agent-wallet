@@ -410,7 +410,7 @@ fn approve(
 #[cfg(feature = "test-helpers")]
 #[test]
 #[serial]
-fn mainnet_presence_stdin_cannot_supply_signed_authority() {
+fn presence_stdin_cannot_supply_signed_authority() {
     let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let home = dir.path();
     let (profile, nonce) = mainnet_home(home);
@@ -517,7 +517,7 @@ fn mainnet_approve_names_the_unusable_evidence_cause() {
 /// Mainnet startup refusals precede TLS, keyring, and listener setup.
 #[test]
 #[serial]
-fn mainnet_presence_inbox_refuses_remote_and_no_open() {
+fn presence_inbox_refuses_remote_and_no_open() {
     let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     mainnet_home(dir.path());
     for (flag, code) in [

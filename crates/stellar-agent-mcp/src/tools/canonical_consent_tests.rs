@@ -15,7 +15,7 @@ async fn mcp_claim_concurrent_different_digest_keeps_business_id_conflict() {
     let start = || server.canonical_prepare_entry(id.clone(), CheckedConsumer::McpClaim, source, ClassicFeeChoice::Explicit(100), &stellar_xdr::Memo::None, IdentityFacts::Intent(payload(10))).unwrap();
     let mut first = start(); let mut stale = start();
     for (operation, amount) in [(&mut first, 10), (&mut stale, 20)] {
-        let intent = operation_entry::classic_intent(IntentBaseFacts::new(server.security_profile(), source, server.current_mainnet_policy().unwrap(), ClassicFeeChoice::Explicit(100), MemoFact::None), payload(amount)).unwrap();
+        let intent = operation_entry::classic_intent(IntentBaseFacts::new(server.security_profile(), source, server.current_protected_policy().unwrap(), ClassicFeeChoice::Explicit(100), MemoFact::None), payload(amount)).unwrap();
         operation.preparation = ClassicPreparation::Staged(Preparation::Canonical { intent: Box::new(intent), decision: stellar_agent_core::audit_log::PolicyDecision::Allow, rule_ttl_ms: None });
     }
     let xdr = run.args["envelope_xdr"].as_str().unwrap().to_owned();
@@ -91,7 +91,7 @@ async fn unstaged_canonical_resume_refuses_unexpected_state() {
         IntentBaseFacts::new(
             server.security_profile(),
             source,
-            server.current_mainnet_policy().unwrap(),
+            server.current_protected_policy().unwrap(),
             ClassicFeeChoice::ProfileDefault,
             stellar_agent_core::approval::MemoFact::None,
         ),
@@ -330,7 +330,7 @@ fn published_direct_selects_canonical_payment() {
         )));
     let server = &f.server;
     let name = server.profile_name_for_approval();
-    let policy = server.current_mainnet_policy().unwrap();
+    let policy = server.current_protected_policy().unwrap();
     let intent = operation_entry::classic_intent(
         IntentBaseFacts::new(
             server.security_profile(),
@@ -751,7 +751,7 @@ fn canonical_shared_producer_consent_uses_full_subject() {
             IntentBaseFacts::new(
                 server.security_profile(),
                 source,
-                server.current_mainnet_policy().unwrap(),
+                server.current_protected_policy().unwrap(),
                 ClassicFeeChoice::Explicit(500),
                 MemoFact::None,
             ),
@@ -972,7 +972,7 @@ fn failed_open_without_record_cleans_only_disposable_candidate() {
                                     requirements: server
                                         .security_profile()
                                         .protection_requirements(),
-                                    policy: server.current_mainnet_policy().unwrap(),
+                                    policy: server.current_protected_policy().unwrap(),
                                     operation: Some((*handle.id().as_bytes(), now + 301_000)),
                                 },
                                 entry.clone(),
@@ -1063,7 +1063,7 @@ fn replace_preserves_bound_work_before_insert() {
                     profile: "operator",
                     chain: server.context.chain_id,
                     requirements: server.security_profile().protection_requirements(),
-                    policy: server.current_mainnet_policy().unwrap(),
+                    policy: server.current_protected_policy().unwrap(),
                     operation: Some((*handle.id().as_bytes(), now + 301_000)),
                 },
                 bound.clone(),

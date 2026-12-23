@@ -65,7 +65,7 @@
 //! input is never consent. The summary is rendered for orientation, the
 //! pending store is released, and the command awaits a verified WebAuthn
 //! assertion from an approval credential in the owner-signed policy through
-//! [`acquire_mainnet_presence_with_mode`]. It then reopens the store, reads the
+//! [`acquire_presence_with_mode`]. It then reopens the store, reads the
 //! current policy again, and records version 5 or 6 consent. The success envelope names
 //! the ceremony in `presence` and carries its consent request ID.
 
@@ -102,7 +102,7 @@ use stellar_agent_network::policy_state::{
 
 use super::common::approval_store_path;
 use crate::common::consent::{OperatorRowSink, acquire_operator_row_sink};
-use crate::common::mainnet_presence::{OpenMode, acquire_mainnet_presence_with_mode};
+use crate::common::presence::{OpenMode, acquire_presence_with_mode};
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::{render, resolve_profile_name};
 
@@ -254,7 +254,7 @@ pub(crate) async fn run(args: RunArgs) -> i32 {
 
     // Protected consent requires a passkey assertion.
     // Before the store opens, so a refused approval leaves it untouched.
-    if let Err(envelope) = mainnet_approve_rule(&profile, args.yes) {
+    if let Err(envelope) = protected_approve_rule(&profile, args.yes) {
         render::render_json(&envelope);
         return 1;
     }
@@ -321,7 +321,7 @@ pub(crate) async fn run(args: RunArgs) -> i32 {
 
     // ── Protected consent: presence, no prompt ──────────────────────────────
     if profile.protection_requirements().is_protected() {
-        return match approve_mainnet(
+        return match approve_with_presence(
             store,
             &store_path,
             &entry,
@@ -426,7 +426,7 @@ pub(crate) async fn run(args: RunArgs) -> i32 {
 }
 
 /// A recorded protected consent.
-struct MainnetApproved {
+struct PresenceApproved {
     attestation: Option<String>,
     audit: ConsentRowOutcome,
     presence: PresenceData,
@@ -453,18 +453,18 @@ struct MainnetApproved {
 /// `approval.wrong_kind` for a kind without a protected consent path,
 /// `approval.not_found` for a value entry that no durable record names, the
 /// refusals of [`validate_durable_approval`] for that entry's record, the
-/// presence refusals of [`acquire_mainnet_presence_with_mode`], and the policy, key,
+/// presence refusals of [`acquire_presence_with_mode`], and the policy, key,
 /// sink, attester and durable store refusals. An integrated kind also refuses
 /// with `audit.outbox_evidence_unusable` for an unready scope or unusable
 /// evidence and `approval.evidence_capacity` for a full scope.
-async fn approve_mainnet(
+async fn approve_with_presence(
     store: PendingApprovalStore,
     store_path: &Path,
     entry: &PendingApproval,
     context: &ApprovalContext,
     profile: &Profile,
     mode: OpenMode,
-) -> Result<MainnetApproved, WalletError> {
+) -> Result<PresenceApproved, WalletError> {
     check_entry_terms(entry)?;
     presence_consent_subject(entry, &context.binding())?;
     drop(store);
@@ -472,12 +472,11 @@ async fn approve_mainnet(
     let authority = PresenceApprovalAuthority::for_profile(&context.profile_name)?;
     let current = authority.load_current()?;
     context.check_policy(&current)?;
-    let intent =
-        crate::common::mainnet_presence::stored_intent(entry, &context.profile_name, &current)?;
+    let intent = crate::common::presence::stored_intent(entry, &context.profile_name, &current)?;
     if let Some(intent) = intent.as_ref() {
         let mut rendered = Vec::new();
         if crate::common::intent_summary::write(intent, &mut rendered).is_ok() {
-            let _ = crate::common::mainnet_confirm::show_summary(&rendered);
+            let _ = crate::common::protected_confirm::show_summary(&rendered);
         }
     } else {
         render_summary(entry, context);
@@ -513,14 +512,13 @@ async fn approve_mainnet(
         eprintln!(
             "{}",
             if signed {
-                crate::common::mainnet_confirm::SIGNED_CONSENT_LINE
+                crate::common::protected_confirm::SIGNED_CONSENT_LINE
             } else {
-                crate::common::mainnet_confirm::CONSENT_LINE
+                crate::common::protected_confirm::CONSENT_LINE
             }
         );
     }
-    let presence =
-        acquire_mainnet_presence_with_mode(entry, context, &authority, store_path, mode).await?;
+    let presence = acquire_presence_with_mode(entry, context, &authority, store_path, mode).await?;
     let data = PresenceData {
         method: "webauthn_uv",
         credential_fingerprint: presence.credential_fingerprint().to_owned(),
@@ -585,7 +583,7 @@ async fn approve_mainnet(
     if let Some(completion) = completion {
         commit_consent(&window, profile, &completion)?;
     }
-    Ok(MainnetApproved {
+    Ok(PresenceApproved {
         attestation,
         audit,
         presence: data,
@@ -746,8 +744,7 @@ fn recover_durable_consent(
     let admission = authority.admit()?;
     let current = authority.load_admitted(&admission)?;
     context.check_policy(&current)?;
-    let intent =
-        crate::common::mainnet_presence::stored_intent(&entry, &context.profile_name, &current)?;
+    let intent = crate::common::presence::stored_intent(&entry, &context.profile_name, &current)?;
     let store = open_with_retry(store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF)
         .map_err(|error| super::common::approval_store_open_error(&error))?;
     let durable = durable_approval(&window, profile, context, &entry, intent.as_ref())?;
@@ -965,7 +962,7 @@ fn record_consent(
 ///
 /// `approve.yes_refused_on_mainnet` on mainnet, or `approval.presence_required`
 /// on protected testnet.
-fn mainnet_approve_rule(profile: &Profile, yes: bool) -> Result<(), Envelope<()>> {
+fn protected_approve_rule(profile: &Profile, yes: bool) -> Result<(), Envelope<()>> {
     if profile.chain_id.is_mainnet() && yes {
         return Err(Envelope::<()>::err_raw(
             "approve.yes_refused_on_mainnet",
@@ -1723,7 +1720,7 @@ mod tests {
                 .unwrap();
             let entry = fixture.payment(DEFAULT_TTL_MS);
             park(&fixture, &entry);
-            let _driver = crate::common::mainnet_presence::listener_driver::install(5);
+            let _driver = crate::common::presence::listener_driver::install(5);
             crate::common::render::take_rendered_for_test();
             let result = run(RunArgs {
                 id: Some(entry.approval_nonce.clone()),
@@ -1763,7 +1760,7 @@ mod tests {
         mod publication;
 
         use super::*;
-        use crate::common::mainnet_presence::driver;
+        use crate::common::presence::driver;
         use sha2::Digest as _;
         use std::path::PathBuf;
         use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
@@ -3060,12 +3057,12 @@ mod tests {
                 .unwrap();
         }
         let context = ApprovalContext::from_profile(fixture.name(), fixture.profile());
-        let _driver = crate::common::mainnet_presence::driver::install(Box::new(|_| {
+        let _driver = crate::common::presence::driver::install(Box::new(|_| {
             Err(WalletError::Approval(
                 ApprovalFailure::PresenceBrowserRequired,
             ))
         }));
-        let result = approve_mainnet(
+        let result = approve_with_presence(
             store,
             &fixture.store_path(),
             &entry,
@@ -3128,13 +3125,13 @@ mod tests {
         let context = ApprovalContext::from_profile(fixture.name(), fixture.profile());
         let started = std::sync::Arc::new(AtomicBool::new(false));
         let seen = started.clone();
-        let _driver = crate::common::mainnet_presence::driver::install(Box::new(move |_| {
+        let _driver = crate::common::presence::driver::install(Box::new(move |_| {
             seen.store(true, Ordering::SeqCst);
             Err(WalletError::Approval(
                 ApprovalFailure::PresenceBrowserRequired,
             ))
         }));
-        let error = approve_mainnet(
+        let error = approve_with_presence(
             store,
             &fixture.store_path(),
             &entry,
@@ -3200,7 +3197,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn mainnet_success_reports_the_sink_code() {
-        use crate::common::mainnet_write_fixture::{
+        use crate::common::protected_write_fixture::{
             DESTINATION, ORACLE_HOST, PRIMARY_HOST, Spec, pay_rule,
         };
         use stellar_agent_mcp::server::WalletServer;
@@ -3273,7 +3270,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn mcp_approve_browser_round_trip_records_before_signing() {
-        use crate::common::mainnet_write_fixture::{
+        use crate::common::protected_write_fixture::{
             DESTINATION, ORACLE_HOST, PRIMARY_HOST, Spec, pay_rule,
         };
         use stellar_agent_mcp::server::WalletServer;
@@ -3321,7 +3318,7 @@ mod tests {
                 std::fs::remove_file(&profile.audit_log_path).unwrap();
                 std::fs::create_dir(&profile.audit_log_path).unwrap();
             }
-            let approved = approve_mainnet(
+            let approved = approve_with_presence(
                 store,
                 &fixture.approval_store_path(),
                 &entry,
@@ -5191,7 +5188,7 @@ mod tests {
         };
         let previous = crate::common::tty::tests::TEST_TTY.replace(Some(terminal));
         let checks = crate::common::tty::tests::TEST_TTY_CHECKS.get();
-        let outcome = mainnet_approve_rule(&profile, yes);
+        let outcome = protected_approve_rule(&profile, yes);
         assert_eq!(crate::common::tty::tests::TEST_TTY_CHECKS.get(), checks);
         crate::common::tty::tests::TEST_TTY.set(previous);
         outcome.map_err(|envelope| {
@@ -5236,7 +5233,7 @@ mod tests {
         for terminal in [(true, true), (false, false)] {
             let previous = crate::common::tty::tests::TEST_TTY.replace(Some(terminal));
             let checks = crate::common::tty::tests::TEST_TTY_CHECKS.get();
-            let envelope = mainnet_approve_rule(&profile, true).unwrap_err();
+            let envelope = protected_approve_rule(&profile, true).unwrap_err();
             let error = envelope.error.unwrap();
             assert_eq!(error.code, "approval.presence_required");
             assert_eq!(
@@ -5244,7 +5241,7 @@ mod tests {
                 "approve --yes is refused on a protected testnet profile; approval requires a verified assertion from a passkey in the owner-signed policy."
             );
             assert_eq!(crate::common::tty::tests::TEST_TTY_CHECKS.get(), checks);
-            assert!(mainnet_approve_rule(&profile, false).is_ok());
+            assert!(protected_approve_rule(&profile, false).is_ok());
             crate::common::tty::tests::TEST_TTY.set(previous);
         }
     }
@@ -5331,7 +5328,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn protected_testnet_dispatch_records_software_passkey_consent() {
-        use crate::common::mainnet_presence::driver;
+        use crate::common::presence::driver;
         use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::approval::witness::ApprovedKind;
         for kind in [
@@ -5429,11 +5426,11 @@ mod tests {
         ) {
             assert_eq!(
                 stderr
-                    .matches(crate::common::mainnet_confirm::SIGNED_CONSENT_LINE)
+                    .matches(crate::common::protected_confirm::SIGNED_CONSENT_LINE)
                     .count(),
                 1
             );
-            assert!(!stderr.contains(crate::common::mainnet_confirm::CONSENT_LINE));
+            assert!(!stderr.contains(crate::common::protected_confirm::CONSENT_LINE));
             return;
         }
         use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;

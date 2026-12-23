@@ -162,16 +162,11 @@ use stellar_agent_network::{
 };
 
 use crate::commands::policy_engine::{
-    evaluate_mainnet_policy, evaluate_opaque_signing_policy, evaluate_value_moving_policy,
-    floor_error_envelope, load_mainnet_policy_engine, load_policy_engine,
-    reload_mainnet_policy_engine,
+    evaluate_opaque_signing_policy, evaluate_protected_policy, evaluate_value_moving_policy,
+    floor_error_envelope, load_policy_engine, load_protected_policy_engine,
+    reload_protected_policy_engine,
 };
 use crate::common::business_entry::print_replay;
-use crate::common::mainnet_confirm::ClassicCliConsumer;
-use crate::common::mainnet_write::{
-    MainnetWriteRequest, SelectContext, authorize_and_submit, checked_context,
-    mainnet_profiles_dir, mainnet_write_build_refusal, require_v1_engine,
-};
 use crate::common::network::{
     EndpointFlags, EndpointUrlFlag, TargetNetwork, network_context_for_command, submit_timeout,
 };
@@ -179,9 +174,14 @@ use crate::common::profile_access::{
     ProfileOrigin, init_keyring_for_origin, injected_profile_load,
     load_profile_or_synthesize_testnet_with,
 };
+use crate::common::protected_confirm::ClassicCliConsumer;
+use crate::common::protected_write::{
+    ProtectedWriteRequest, SelectContext, authorize_and_submit, checked_context,
+    mainnet_write_build_refusal, protected_profiles_dir, require_v1_engine,
+};
 use crate::common::render::{print_error, render_json, sanitize_for_table};
 use crate::common::signer_ceremony::{
-    MainnetSignerChoice, SignerCeremonyOutcome, ledger_signer_after_preflight,
+    ProtectedSignerChoice, SignerCeremonyOutcome, ledger_signer_after_preflight,
     require_enrolled_signer, runtime_env_signer_preflight, runtime_signer_preflight,
     software_signer_after_preflight,
 };
@@ -959,7 +959,7 @@ async fn run_checked<C: CheckedChain>(
 where
     RecorderSubmitGrant: From<SubmitGrant<C>>,
 {
-    let signer = MainnetSignerChoice::from_flags(
+    let signer = ProtectedSignerChoice::from_flags(
         args.sign_with_ledger,
         args.account_index,
         args.secret_env,
@@ -995,7 +995,7 @@ where
     if !late_keyring {
         init_keyring()?;
     }
-    let profiles_dir = mainnet_profiles_dir()?;
+    let profiles_dir = protected_profiles_dir()?;
     Box::pin(
         // Keep the shared checked workflow out of each command future.
         payment.checked(
@@ -1007,7 +1007,7 @@ where
                 if late_keyring {
                     init_keyring()?;
                 }
-                Ok(load_mainnet_policy_engine(
+                Ok(load_protected_policy_engine(
                     verb,
                     engine_code,
                     &context,
@@ -1015,9 +1015,9 @@ where
                     &profiles_dir,
                 )?)
             },
-            |enabled| reload_mainnet_policy_engine(verb, engine_code, &context, enabled),
+            |enabled| reload_protected_policy_engine(verb, engine_code, &context, enabled),
             |verified, facts, reserves, identity| {
-                evaluate_mainnet_policy(
+                evaluate_protected_policy(
                     verified,
                     profile,
                     tool,
@@ -1028,11 +1028,11 @@ where
                     identity,
                 )
                 .map_err(|refusal| {
-                    crate::common::mainnet_confirm::render_authority_refusal(verb, refusal)
+                    crate::common::protected_confirm::render_authority_refusal(verb, refusal)
                 })
             },
             async |prepared| {
-                let submitted = authorize_and_submit(MainnetWriteRequest {
+                let submitted = authorize_and_submit(ProtectedWriteRequest {
                     context: &context,
                     profiles_dir: &profiles_dir,
                     verb,
@@ -1189,12 +1189,12 @@ pub(crate) mod tests {
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn protected_testnet_pays_once_after_a_separate_consent() {
-        use crate::common::mainnet_presence::driver;
-        use crate::common::mainnet_write::set_test_routes;
         use crate::common::payment_proof::{
             Accounts, ExpectedPayment, failed_field, funded_accounts, parked_payment,
             prove_payment, read_accounts,
         };
+        use crate::common::presence::driver;
+        use crate::common::protected_write::set_test_routes;
         use crate::test_rpc::{
             ACCOUNT_BALANCE_STROOPS, ACCOUNT_SEQUENCE, ClassicRpc, last_rendered, methods,
         };
@@ -1848,7 +1848,7 @@ pub(crate) mod tests {
             let routes = [(ENDPOINT_HOST, uri.as_str()), (ORACLE_HOST, uri.as_str())];
             let context = NetworkContext::from_profile(profile);
             if version == 31 {
-                let _routes = crate::common::mainnet_write::set_test_routes(&routes);
+                let _routes = crate::common::protected_write::set_test_routes(&routes);
                 let code = run_admitted(
                     &args,
                     &resolved,
@@ -2605,13 +2605,13 @@ pub(crate) mod tests {
     /// the process because the audit writer registry is process-wide.
     #[cfg(feature = "mainnet-write")]
     async fn assert_mode_refused(name: &'static str, stage: impl FnOnce(&mut PayArgs)) {
-        let fixture = crate::common::mainnet_write_fixture::Spec::new(name)
+        let fixture = crate::common::protected_write_fixture::Spec::new(name)
             .build()
             .await;
         let resolutions = crate::common::signer_ceremony::signer_resolutions_on_this_thread();
-        let mut args = mainnet_full::mainnet_args(&fixture);
+        let mut args = protected_full::protected_args(&fixture);
         stage(&mut args);
-        let run = mainnet_full::run(&fixture, &args).await;
+        let run = protected_full::run(&fixture, &args).await;
         assert_eq!(run.code, 1, "{}", run.envelope);
         assert_eq!(
             run.envelope["error"]["code"], "network.mainnet_write_forbidden",
@@ -6778,7 +6778,7 @@ pub(crate) mod tests {
     /// The mainnet pipeline over the fixture's stored profile, ceremony and
     /// routed endpoints.
     #[cfg(feature = "mainnet-write")]
-    pub(crate) mod mainnet_full {
+    pub(crate) mod protected_full {
         use super::*;
         use std::rc::Rc;
         use std::sync::Arc;
@@ -6794,14 +6794,15 @@ pub(crate) mod tests {
             account_entry_xdr_with_seq, account_ledger_key_xdr,
         };
 
-        use crate::common::mainnet_presence::driver;
-        use crate::common::mainnet_write::{
+        use crate::common::presence::driver;
+        use crate::common::protected_write::{
             bound_recorders_on_this_thread, submission_kinds_on_this_thread,
         };
-        use crate::common::mainnet_write_fixture::{
-            AGENT_SEED, AGENT_VAR, DESTINATION, ISSUER, MainnetFixture, OWNER_VAR, PinnedClock,
-            Spec, assert_no_invalidation, balance_floor, install_ledger_double, minimum_reserve,
-            open_authorizations_of, pay_rule, pay_rule_capped, refusal_warnings,
+        use crate::common::protected_write_fixture::{
+            AGENT_SEED, AGENT_VAR, DESTINATION, ISSUER, OWNER_VAR, PinnedClock,
+            ProtectedWriteFixture, Spec, assert_no_invalidation, balance_floor,
+            install_ledger_double, minimum_reserve, open_authorizations_of, pay_rule,
+            pay_rule_capped, refusal_warnings,
         };
         use crate::common::signer_ceremony::signer_resolutions_on_this_thread;
         use crate::test_rpc::{ACCOUNT_SEQUENCE, ClassicRpc, last_rendered};
@@ -6810,13 +6811,13 @@ pub(crate) mod tests {
         const BALANCE: i64 = 100_000_000_000;
         /// The protocol reserve of an account without subentries.
         const RESERVE: i64 = 10_000_000;
-        /// The amount of [`mainnet_args`]: 1 XLM.
+        /// The amount of [`protected_args`]: 1 XLM.
         const AMOUNT: i64 = 10_000_000;
 
         /// A 1 XLM payment from the agent to the allowlisted destination on
         /// the fixture's profile, with no signer flag: a mainnet profile
         /// signs with the enrolled seed in the keyring.
-        pub(crate) fn mainnet_args(fixture: &MainnetFixture) -> PayArgs {
+        pub(crate) fn protected_args(fixture: &ProtectedWriteFixture) -> PayArgs {
             let mut args = minimal_args();
             args.profile = Some(fixture.name.to_owned());
             args.network = None;
@@ -6828,17 +6829,17 @@ pub(crate) mod tests {
             args
         }
 
-        /// [`mainnet_args`] with a memo, so no witness is in play below the
+        /// [`protected_args`] with a memo, so no witness is in play below the
         /// threshold.
-        fn memo_args(fixture: &MainnetFixture) -> PayArgs {
-            let mut args = mainnet_args(fixture);
+        fn memo_args(fixture: &ProtectedWriteFixture) -> PayArgs {
+            let mut args = protected_args(fixture);
             args.memo_text = Some("invoice 7".to_owned());
             args
         }
 
         /// Takes and returns the primary-observation guidance lines emitted on this thread.
         fn take_observation_guidance_on_this_thread() -> Vec<String> {
-            crate::common::mainnet_write::OBSERVATION_GUIDANCE
+            crate::common::protected_write::OBSERVATION_GUIDANCE
                 .with(|recorded| std::mem::take(&mut *recorded.borrow_mut()))
         }
 
@@ -7417,7 +7418,7 @@ pub(crate) mod tests {
                     "{{kind = \"memo_binding\", bindings = [{{destination = \"{DESTINATION}\", kind = \"id\", value = \"0\"}}]}},"
                 ))])
                 .build().await;
-            let mut args = mainnet_args(&fixture);
+            let mut args = protected_args(&fixture);
             args.memo_text = Some("0".into());
             let refused = run(&fixture, &args).await;
             assert_refused_before_confirmation(
@@ -7459,7 +7460,7 @@ pub(crate) mod tests {
                 ("hash", MEMO),
                 ("return", MEMO),
             ] {
-                let mut args = mainnet_args(&fixture);
+                let mut args = protected_args(&fixture);
                 args.destination = format!("{}", stellar_strkey::Contract([2; 32]));
                 match form {
                     "text" => args.memo_text = Some("note".to_owned()),
@@ -7489,7 +7490,7 @@ pub(crate) mod tests {
             }
         }
 
-        pub(crate) async fn run(fixture: &MainnetFixture, args: &PayArgs) -> Run {
+        pub(crate) async fn run(fixture: &ProtectedWriteFixture, args: &PayArgs) -> Run {
             crate::common::render::take_rendered_for_test();
             let code = run_with_dependencies(args, fixture.loader(), fixture.initializer()).await;
             Run {
@@ -7500,7 +7501,7 @@ pub(crate) mod tests {
 
         /// Runs `args` on the fixture and returns the exit code alone, for a
         /// run whose output is not one JSON envelope.
-        pub(crate) async fn run_code(fixture: &MainnetFixture, args: &PayArgs) -> i32 {
+        pub(crate) async fn run_code(fixture: &ProtectedWriteFixture, args: &PayArgs) -> i32 {
             run_with_dependencies(args, fixture.loader(), fixture.initializer()).await
         }
 
@@ -7509,14 +7510,14 @@ pub(crate) mod tests {
         }
 
         /// The authorization clock, which a test may hold fixed.
-        fn mainnet_now() -> u64 {
+        fn authorization_now() -> u64 {
             stellar_agent_network::clock::now_ms().unwrap()
         }
 
         /// Asserts a refusal with `code` that left no authorization record,
         /// no pending entry and nothing sent.
         async fn assert_refused_before_confirmation(
-            fixture: &MainnetFixture,
+            fixture: &ProtectedWriteFixture,
             run: &Run,
             code: &str,
         ) {
@@ -7537,7 +7538,7 @@ pub(crate) mod tests {
         /// the mint: the withheld sentence, no record, the confirmation entry
         /// pending and not tombstoned, nothing sent.
         async fn assert_withheld_before_the_mint(
-            fixture: &MainnetFixture,
+            fixture: &ProtectedWriteFixture,
             run: &Run,
             code: &str,
             capture: &WarningCapture,
@@ -7555,7 +7556,7 @@ pub(crate) mod tests {
             assert_no_invalidation(fixture, capture);
         }
 
-        fn assert_claim_keeps_spend(fixture: &MainnetFixture, state: &str) {
+        fn assert_claim_keeps_spend(fixture: &ProtectedWriteFixture, state: &str) {
             let body = fixture.window_body();
             let auths = fixture.authorization_records();
             let amount = AMOUNT.to_string();
@@ -7646,7 +7647,7 @@ pub(crate) mod tests {
             let sent = fixture.sent_envelopes().await;
             assert_eq!(sent.len(), 1);
             fixture.assert_signed_by_agent(&sent[0]);
-            crate::common::mainnet_write_fixture::assert_deadline_bound(&sent[0], built_at_ms);
+            crate::common::protected_write_fixture::assert_deadline_bound(&sent[0], built_at_ms);
             let data = &run.envelope["data"];
             assert_eq!(data["envelope_xdr"], sent[0]);
             assert_eq!(data["stage"], "build+sign+submit");
@@ -7656,7 +7657,7 @@ pub(crate) mod tests {
             assert_eq!(data["cross_check"]["status"], "not_required");
             assert!(fixture.open_authorizations(now()).is_empty());
             assert_no_invalidation(&fixture, &capture);
-            crate::common::mainnet_authority_tests::assert_consumption_owed(&fixture);
+            crate::common::protected_authority_tests::assert_consumption_owed(&fixture);
             assert_eq!(
                 fixture.oracle_methods().await,
                 ["getLatestLedger", "getLedgers"]
@@ -7769,7 +7770,7 @@ pub(crate) mod tests {
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
         async fn a_keychain_wait_between_checks_gets_a_fresh_readiness_budget() {
-            use crate::common::mainnet_write_fixture::SlowKeychain;
+            use crate::common::protected_write_fixture::SlowKeychain;
 
             let delay = SlowKeychain::default();
             let budget = std::time::Duration::from_millis(500);
@@ -7937,7 +7938,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 lines.last(),
-                Some(&crate::common::mainnet_confirm::CONSENT_LINE),
+                Some(&crate::common::protected_confirm::CONSENT_LINE),
                 "{lines:?}"
             );
         }
@@ -8002,7 +8003,7 @@ pub(crate) mod tests {
         /// resolves no signer and sends nothing.
         async fn the_preflight_refuses_a_writer_taken_after_the_lookup() {
             use stellar_agent_core::error::{ApprovalFailure, WalletError};
-            let late = crate::common::mainnet_write_fixture::LateWriter::default();
+            let late = crate::common::protected_write_fixture::LateWriter::default();
             let agent =
                 stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
             let mut fixture = Spec::new("mainnet-pay-late-writer")
@@ -8075,7 +8076,7 @@ pub(crate) mod tests {
             let fixture = Spec::new("mainnet-pay-accept-memoless").build().await;
             let (capture, _guard) = WarningCapture::capture(None);
 
-            let run = run(&fixture, &mainnet_args(&fixture)).await;
+            let run = run(&fixture, &protected_args(&fixture)).await;
 
             assert_eq!(run.code, 0, "{}", run.envelope);
             let sent = fixture.sent_envelopes().await;
@@ -8085,17 +8086,17 @@ pub(crate) mod tests {
             assert!(!fixture.oracle_methods().await.is_empty());
             assert!(fixture.open_authorizations(now()).is_empty());
             assert_no_invalidation(&fixture, &capture);
-            crate::common::mainnet_authority_tests::assert_consumption_owed(&fixture);
+            crate::common::protected_authority_tests::assert_consumption_owed(&fixture);
         }
 
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
         async fn pay_requires_an_independent_answer_before_signing() {
-            use crate::common::mainnet_write_fixture::{ORACLE_HOST, PRIMARY_HOST};
+            use crate::common::protected_write_fixture::{ORACLE_HOST, PRIMARY_HOST};
             let fixture = Spec::new("pay-offline-oracle").build().await;
             let socket = tokio::net::TcpSocket::new_v4().unwrap();
             socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-            let _routes = crate::common::mainnet_write::set_test_routes(&[
+            let _routes = crate::common::protected_write::set_test_routes(&[
                 (PRIMARY_HOST, &fixture.primary.uri()),
                 (
                     ORACLE_HOST,
@@ -8103,7 +8104,7 @@ pub(crate) mod tests {
                 ),
             ]);
             let before = signer_resolutions_on_this_thread();
-            let result = run(&fixture, &mainnet_args(&fixture)).await;
+            let result = run(&fixture, &protected_args(&fixture)).await;
             assert_eq!(result.code, 1, "{}", result.envelope);
             assert_eq!(
                 result.code(),
@@ -8122,7 +8123,7 @@ pub(crate) mod tests {
         /// initialization, no endpoint read, no signer, nothing sent.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
-        async fn mainnet_oracle_required_refuses_an_enabled_profile_without_its_oracle() {
+        async fn protected_oracle_required_refuses_an_enabled_profile_without_its_oracle() {
             let fixture = Spec::new("mainnet-pay-oracle-removed")
                 .without_oracle()
                 .build()
@@ -8331,7 +8332,7 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn signer_key_mismatch_names_source() {
             let fixture = Spec::new("mainnet-pay-signer-mismatch").build().await;
-            let _ledger = crate::common::mainnet_write_fixture::install_mismatched_ledger();
+            let _ledger = crate::common::protected_write_fixture::install_mismatched_ledger();
             let args = ledger_args(&fixture);
 
             let run = run(&fixture, &args).await;
@@ -8442,7 +8443,11 @@ pub(crate) mod tests {
         /// Asserts a confirmation refusal with `code`: one ceremony started,
         /// no consent row, the live entry the durable approval record names
         /// kept for a retry, no authorization record, nothing sent.
-        async fn assert_confirmation_refused(fixture: &MainnetFixture, run: &Run, code: &str) {
+        async fn assert_confirmation_refused(
+            fixture: &ProtectedWriteFixture,
+            run: &Run,
+            code: &str,
+        ) {
             assert_eq!(run.code, 1, "{}", run.envelope);
             assert_eq!(run.code(), code, "{}", run.envelope);
             assert_eq!(fixture.ceremonies().len(), 1, "the ceremony started");
@@ -8618,7 +8623,7 @@ pub(crate) mod tests {
                     assert_eq!(result.code, 0, "{}", result.envelope);
                     assert_eq!(fixture.sent_envelopes().await.len(), 1);
                     assert_eq!(signer_resolutions_on_this_thread(), before + 1);
-                    crate::common::mainnet_authority_tests::assert_authorized(
+                    crate::common::protected_authority_tests::assert_authorized(
                         &fixture,
                         verdict == "require_approval",
                         0,
@@ -8683,7 +8688,7 @@ pub(crate) mod tests {
             let run = run(&fixture, &memo_args(&fixture)).await;
 
             assert_eq!(run.code, 0, "{}", run.envelope);
-            crate::common::mainnet_authority_tests::assert_consumption_owed(&fixture);
+            crate::common::protected_authority_tests::assert_consumption_owed(&fixture);
             assert!(
                 !capture.seen().iter().any(|event| event
                     .get("message")
@@ -8785,13 +8790,16 @@ pub(crate) mod tests {
             let (capture, _guard) = WarningCapture::capture(None);
             let run = run(&fixture, &ledger_args(&fixture)).await;
 
-            let confirmed_at_ms = mainnet_now();
+            let confirmed_at_ms = authorization_now();
             drop(clock);
             assert_eq!(run.code, 0, "{}", run.envelope);
             assert!(refusal_warnings(&capture, "resolve_canonical_tx_sign").is_empty());
             let sent = fixture.sent_envelopes().await;
             assert_eq!(sent.len(), 1, "signed once");
-            crate::common::mainnet_write_fixture::assert_deadline_bound(&sent[0], confirmed_at_ms);
+            crate::common::protected_write_fixture::assert_deadline_bound(
+                &sent[0],
+                confirmed_at_ms,
+            );
             assert!(calls.lock().unwrap().contains(&"sign_tx_payload"));
             assert_no_invalidation(&fixture, &capture);
         }
@@ -8852,7 +8860,7 @@ pub(crate) mod tests {
                 .build()
                 .await;
 
-            let run = run(&fixture, &mainnet_args(&fixture)).await;
+            let run = run(&fixture, &protected_args(&fixture)).await;
 
             assert_eq!(run.code, 1, "{}", run.envelope);
             assert_eq!(
@@ -9056,7 +9064,7 @@ pub(crate) mod tests {
         }
 
         /// [`memo_args`] signing with the Ledger at index 0.
-        fn ledger_args(fixture: &MainnetFixture) -> PayArgs {
+        fn ledger_args(fixture: &ProtectedWriteFixture) -> PayArgs {
             let mut args = memo_args(fixture);
             args.sign_with_ledger = true;
             args
@@ -9163,7 +9171,7 @@ pub(crate) mod tests {
                         && let Some(clock) = advance.upgrade()
                     {
                         clock.update(|| {
-                            let open = open_authorizations_of(name, mainnet_now());
+                            let open = open_authorizations_of(name, authorization_now());
                             minted_at
                                 .store(open[0].minted_at_ms, std::sync::atomic::Ordering::SeqCst);
                             open[0].expires_at_ms + 1
@@ -9282,7 +9290,7 @@ pub(crate) mod tests {
             let (_ledger, _calls) = install_ledger_double(
                 || Ok(()),
                 move || {
-                    let expiry = open_authorizations_of(name, mainnet_now())[0].expires_at_ms;
+                    let expiry = open_authorizations_of(name, authorization_now())[0].expires_at_ms;
                     advance.set(expiry + 1);
                     Ok(())
                 },
@@ -9506,9 +9514,10 @@ pub(crate) mod tests {
                         && !triggered_hook.load(Ordering::SeqCst)
                         && let Some(path) = path_hook.lock().unwrap().clone()
                         && let Ok(bytes) = std::fs::read(&path)
-                        && bytes.len() > crate::common::mainnet_write_fixture::WINDOW_HMAC_TAG_BYTES
+                        && bytes.len()
+                            > crate::common::protected_write_fixture::WINDOW_HMAC_TAG_BYTES
                         && let Ok(body) = serde_json::from_slice::<Value>(
-                            &bytes[crate::common::mainnet_write_fixture::WINDOW_HMAC_TAG_BYTES..],
+                            &bytes[crate::common::protected_write_fixture::WINDOW_HMAC_TAG_BYTES..],
                         )
                         && body["operations"]["records"].as_array().is_some_and(|ops| {
                             ops.len() == 2 && ops.iter().any(|op| op["state"] == "prepared")
@@ -10443,7 +10452,7 @@ pub(crate) mod tests {
 
         /// A testnet payment from the fixture's agent through its primary,
         /// naming no business id.
-        fn testnet_args(fixture: &MainnetFixture) -> PayArgs {
+        fn testnet_args(fixture: &ProtectedWriteFixture) -> PayArgs {
             let mut args = memo_args(fixture);
             args.network = None;
             args.secret_env = Some(AGENT_VAR.to_owned());
@@ -10552,7 +10561,7 @@ pub(crate) mod tests {
                 let mut args = if testnet {
                     testnet_args(&fixture)
                 } else {
-                    mainnet_args(&fixture)
+                    protected_args(&fixture)
                 };
                 args.destination = destination.clone();
 
@@ -10586,7 +10595,7 @@ pub(crate) mod tests {
             }
         }
 
-        use crate::common::mainnet_write_fixture::TRUSTLINE_ASSET;
+        use crate::common::protected_write_fixture::TRUSTLINE_ASSET;
 
         /// The fixture destination's G base, M0, and maximum-ID M address.
         fn destination_forms() -> [String; 3] {
@@ -10642,7 +10651,7 @@ pub(crate) mod tests {
 
         /// A testnet fixture whose primary reports the agent, the
         /// destination, and the agent's trustline to the pinned asset.
-        async fn testnet_fixture(name: &'static str, rules: Vec<String>) -> MainnetFixture {
+        async fn testnet_fixture(name: &'static str, rules: Vec<String>) -> ProtectedWriteFixture {
             let agent =
                 stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
             let (code, issuer) = TRUSTLINE_ASSET.split_once(':').unwrap();
@@ -10661,7 +10670,7 @@ pub(crate) mod tests {
         /// gate-sized `amount` and `asset`, and that no row holds the
         /// complete text.
         pub(crate) fn assert_hashed_leg(
-            fixture: &MainnetFixture,
+            fixture: &ProtectedWriteFixture,
             label: &str,
             destination: &str,
             amount: &str,
@@ -10691,7 +10700,7 @@ pub(crate) mod tests {
         }
 
         async fn assert_sent_payment_terms(
-            fixture: &MainnetFixture,
+            fixture: &ProtectedWriteFixture,
             result: &Value,
             destination: &str,
             asset: &str,
@@ -10780,7 +10789,7 @@ pub(crate) mod tests {
                 } else {
                     (with_commit_rule(pay_rule("allow", "")), "native", "1 XLM")
                 };
-                let with_destination = |fixture: &MainnetFixture| {
+                let with_destination = |fixture: &ProtectedWriteFixture| {
                     let mut args = testnet_args(fixture);
                     args.destination = destination.clone();
                     args.asset = if issued { TRUSTLINE_ASSET } else { "native" }.to_owned();
@@ -10867,7 +10876,7 @@ pub(crate) mod tests {
                     spec = spec.primary(rpc.clone()).oracle(rpc);
                 }
                 let fixture = spec.build().await;
-                let mut args = mainnet_args(&fixture);
+                let mut args = protected_args(&fixture);
                 args.destination = destination.to_owned();
                 args.asset = asset.to_owned();
                 args.amount = if issued { "1 USDC" } else { "1 XLM" }.to_owned();
@@ -11127,7 +11136,7 @@ pub(crate) mod tests {
                     "validation.contract_payment_memo_unsupported",
                 ),
             ] {
-                let mut args = mainnet_args(&fixture);
+                let mut args = protected_args(&fixture);
                 args.destination = destination.clone();
                 if with_memo {
                     args.memo_text = Some("memo".to_owned());
@@ -11179,7 +11188,7 @@ pub(crate) mod tests {
                 .rules(vec![pay_rule("allow", "")])
                 .build()
                 .await;
-            let mut args = mainnet_args(&fixture);
+            let mut args = protected_args(&fixture);
             args.business_id = Some("pay-mainnet-bid-1".to_owned());
 
             let run = run(&fixture, &args).await;

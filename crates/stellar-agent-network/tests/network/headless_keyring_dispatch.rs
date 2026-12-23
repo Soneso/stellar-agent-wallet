@@ -255,8 +255,8 @@ mod keyring_policy_discipline {
     use syn::{Attribute, Expr, ImplItemFn, Item, ItemFn, Meta, Path, Stmt, UnOp};
 
     const AUDIT_READINESS_SOURCE: &str = include_str!("../../src/checked/audit_readiness.rs");
-    const ENABLE_MAINNET_SOURCE: &str =
-        include_str!("../../../stellar-agent-cli/src/commands/profile/enable_mainnet.rs");
+    const ENABLE_PROTECTIONS_SOURCE: &str =
+        include_str!("../../../stellar-agent-cli/src/commands/profile/enable_protections.rs");
 
     fn is_test_only_meta(meta: &Meta) -> bool {
         match meta {
@@ -618,7 +618,7 @@ mod keyring_policy_discipline {
         enable_mainnet_source: &str,
     ) -> Result<(), String> {
         let audit_fns = collect_prod_fns(audit_readiness_source, "audit_readiness")?;
-        let enable_fns = collect_prod_fns(enable_mainnet_source, "enable_mainnet")?;
+        let enable_fns = collect_prod_fns(enable_mainnet_source, "enable_protections")?;
 
         let audit_owner_defs = audit_fns
             .iter()
@@ -636,7 +636,7 @@ mod keyring_policy_discipline {
             .count();
         if enable_owner_defs != 0 {
             return Err(format!(
-                "enable_mainnet must not define require_platform_keyring, found {enable_owner_defs}"
+                "enable_protections must not define require_platform_keyring, found {enable_owner_defs}"
             ));
         }
 
@@ -658,7 +658,7 @@ mod keyring_policy_discipline {
             .collect();
         if !enable_backend_deciders.is_empty() {
             return Err(format!(
-                "enable_mainnet must delegate keyring policy instead of deciding directly in {enable_backend_deciders:?}"
+                "enable_protections must delegate keyring policy instead of deciding directly in {enable_backend_deciders:?}"
             ));
         }
 
@@ -667,7 +667,7 @@ mod keyring_policy_discipline {
             .any(|f| f.facts.calls_require_platform_keyring)
         {
             return Err(
-                "enable_mainnet must call require_platform_keyring in a production function"
+                "enable_protections must call require_platform_keyring in a production function"
                     .to_owned(),
             );
         }
@@ -723,7 +723,7 @@ mod keyring_policy_discipline {
 
     #[test]
     fn keyring_policy_owner_and_audit_readiness_order_hold_in_production_sources() {
-        verify_keyring_policy_discipline(AUDIT_READINESS_SOURCE, ENABLE_MAINNET_SOURCE)
+        verify_keyring_policy_discipline(AUDIT_READINESS_SOURCE, ENABLE_PROTECTIONS_SOURCE)
             .expect("production sources must obey keyring-policy ownership and refusal ordering");
     }
 
@@ -755,7 +755,7 @@ mod keyring_policy_discipline {
             }
         "#;
         let valid_enable = r#"
-            fn check_mainnet_and_keyring_backend(profile: &Profile) -> Result<(), Failure> {
+            fn check_protected_and_keyring_backend(profile: &Profile) -> Result<(), Failure> {
                 stellar_agent_network::checked::audit_readiness::require_platform_keyring(
                     profile.protection_requirements(),
                 )?;
@@ -776,7 +776,7 @@ mod keyring_policy_discipline {
         assert!(verify_keyring_policy_discipline(valid_audit, &second_owner_def).is_err());
 
         let second_owner_direct_read = r#"
-            fn check_mainnet_and_keyring_backend(profile: &Profile) -> Result<(), Failure> {
+            fn check_protected_and_keyring_backend(profile: &Profile) -> Result<(), Failure> {
                 let _ = active_keyring_backend();
                 require_platform_keyring(profile.protection_requirements())?;
                 Ok(())
@@ -785,7 +785,7 @@ mod keyring_policy_discipline {
         assert!(verify_keyring_policy_discipline(valid_audit, second_owner_direct_read).is_err());
 
         let comment_and_string_only_enable = r#"
-            fn check_mainnet_and_keyring_backend(_profile: &Profile) -> Result<(), Failure> {
+            fn check_protected_and_keyring_backend(_profile: &Profile) -> Result<(), Failure> {
                 // require_platform_keyring(profile.protection_requirements())?;
                 let _s = "require_platform_keyring(profile.protection_requirements())";
                 Ok(())

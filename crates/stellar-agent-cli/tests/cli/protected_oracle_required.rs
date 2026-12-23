@@ -170,7 +170,7 @@ fn run(home: &Path, args: &[&str]) -> (i32, Value) {
 /// with its oracle passes the oracle step and refuses at the enablement
 /// check, also before any endpoint contact.
 #[test]
-fn mainnet_oracle_required_refuses_every_write_verb_of_a_fresh_profile_without_an_oracle() {
+fn protected_oracle_required_refuses_every_write_verb_of_a_fresh_profile_without_an_oracle() {
     for (verb, args) in WRITE_VERBS {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let endpoint = ConnectionCounter::start().expect("loopback connection counter");
@@ -278,7 +278,7 @@ fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 /// endpoint.
 #[test]
 #[serial]
-fn mainnet_oracle_required_refuses_a_payment_of_an_enabled_installation_without_its_oracle() {
+fn protected_oracle_required_refuses_a_payment_of_an_enabled_installation_without_its_oracle() {
     let home = IsolatedHome::new();
     let _home = StellarAgentHomeGuard::new(home.path());
     keyring_core::set_default_store(Arc::new(

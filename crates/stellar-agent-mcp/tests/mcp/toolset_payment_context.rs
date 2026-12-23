@@ -1226,7 +1226,7 @@ async fn direct_commit_after_a_context_commit_equals_a_fresh_server() {
 /// facts and the same raw names in the routed snapshot.
 #[tokio::test]
 #[serial]
-async fn carried_outer_outcome_governs_off_mainnet() {
+async fn carried_outer_outcome_governs_on_standard_testnet() {
     fn distinct_instants(h: &mut Harness) -> (u64, stellar_agent_core::timefmt::test_clock::Guard) {
         let early = now_unix_ms().unwrap();
         let clock = Arc::new(std::sync::atomic::AtomicU64::new(early));

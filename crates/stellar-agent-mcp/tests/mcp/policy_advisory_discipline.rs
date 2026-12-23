@@ -30,7 +30,7 @@ use stellar_agent_mcp::server::WalletServer;
 use stellar_agent_test_support::{CaptureWriter, StellarAgentHomeGuard, keyring_mock};
 
 #[test]
-fn mainnet_read_only_tools_match_registry_both_directions() {
+fn protected_read_only_tools_match_registry_both_directions() {
     use std::collections::BTreeSet;
     let mut registry: BTreeSet<&str> = inventory::iter::<McpToolRegistration>
         .into_iter()

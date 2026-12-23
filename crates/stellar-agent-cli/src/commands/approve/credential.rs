@@ -341,7 +341,7 @@ where
     signed_tests::record_listener_tasks(handle.listener_tasks(), handle.local_addr());
     let end = enroll_until_done(
         handle,
-        crate::common::mainnet_presence::OpenMode::Operator,
+        crate::common::presence::OpenMode::Operator,
         refuse_opener,
         timeout,
         interrupt,
@@ -436,7 +436,7 @@ enum EnrollmentEnd {
 /// in its policy form.
 async fn enroll_until_done<Handle, Code>(
     handle: Handle,
-    mode: crate::common::mainnet_presence::OpenMode,
+    mode: crate::common::presence::OpenMode,
     opener: impl FnOnce(&str) -> io::Result<()>,
     timeout: Duration,
     interrupt: impl Future<Output = io::Result<()>>,
@@ -790,7 +790,7 @@ pub(crate) mod tests {
                     .block_on(case_with_mode(
                         typing,
                         timeout,
-                        crate::common::mainnet_presence::OpenMode::Private,
+                        crate::common::presence::OpenMode::Private,
                     ))
             })
             .join()
@@ -799,18 +799,13 @@ pub(crate) mod tests {
                 Err(panic) => std::panic::resume_unwind(panic),
             };
         }
-        case_with_mode(
-            typing,
-            timeout,
-            crate::common::mainnet_presence::OpenMode::Private,
-        )
-        .await
+        case_with_mode(typing, timeout, crate::common::presence::OpenMode::Private).await
     }
 
     async fn case_with_mode(
         typing: Typing,
         timeout: Duration,
-        mode: crate::common::mainnet_presence::OpenMode,
+        mode: crate::common::presence::OpenMode,
     ) -> (EnrollmentEnd, SoftwareRegistrar, String) {
         let (handle, url, token) = start().await;
         let addr = handle.local_addr();
@@ -866,7 +861,7 @@ pub(crate) mod tests {
             |url| {
                 assert_eq!(
                     mode,
-                    crate::common::mainnet_presence::OpenMode::Private,
+                    crate::common::presence::OpenMode::Private,
                     "operator-open launches no browser"
                 );
                 probe.opener(Ok(()))(url)
@@ -886,7 +881,7 @@ pub(crate) mod tests {
             end
         };
         crate::common::test_support::assert_listeners_stopped(&listener_tasks, 2);
-        if mode == crate::common::mainnet_presence::OpenMode::Private {
+        if mode == crate::common::presence::OpenMode::Private {
             let file = probe.redirect_file();
             assert!(!probe.launched()[0].contains(&token));
             assert!(!file.exists() && !file.parent().unwrap().exists());
@@ -901,7 +896,7 @@ pub(crate) mod tests {
         let (end, registrar, _) = case_with_mode(
             Typing::PageCode,
             Duration::from_secs(5),
-            crate::common::mainnet_presence::OpenMode::Operator,
+            crate::common::presence::OpenMode::Operator,
         )
         .await;
         let (exit, envelope) = rendered(end);
@@ -1152,7 +1147,7 @@ pub(crate) mod tests {
                     .build()
                     .unwrap()
                     .block_on(async {
-                        use crate::common::mainnet_presence::OpenMode;
+                        use crate::common::presence::OpenMode;
                         if registration {
                             let (end, _, _) = case_with_mode(
                                 Typing::Nothing,
@@ -1194,7 +1189,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn operator_mismatch_and_cancellation() {
-        use crate::common::mainnet_presence::OpenMode;
+        use crate::common::presence::OpenMode;
         let (end, _, _) = case_with_mode(
             Typing::OtherCode,
             Duration::from_secs(600),
@@ -1435,7 +1430,7 @@ pub(crate) mod tests {
             Duration::from_secs(30),
             enroll_until_done(
                 handle,
-                crate::common::mainnet_presence::OpenMode::Private,
+                crate::common::presence::OpenMode::Private,
                 probe.opener(Ok(())),
                 Duration::from_secs(3600),
                 probe.interrupt(),
@@ -1458,7 +1453,7 @@ pub(crate) mod tests {
             Duration::from_secs(30),
             enroll_until_done(
                 handle,
-                crate::common::mainnet_presence::OpenMode::Private,
+                crate::common::presence::OpenMode::Private,
                 probe.opener(Err(io::Error::other("no browser"))),
                 Duration::from_secs(3600),
                 std::future::pending(),
@@ -1488,7 +1483,7 @@ pub(crate) mod tests {
         let redirect = std::cell::RefCell::new(None);
         let (end, _, logs) = signed_tests::capture_enroll_output(enroll_until_done(
             FailingShutdown,
-            crate::common::mainnet_presence::OpenMode::Private,
+            crate::common::presence::OpenMode::Private,
             |file_url: &str| {
                 let file = url::Url::parse(file_url).unwrap().to_file_path().unwrap();
                 std::fs::write(file.with_file_name("stray"), b"").unwrap();
@@ -1515,7 +1510,7 @@ pub(crate) mod tests {
         std::fs::remove_dir(&directory).unwrap();
         let (end, _, logs) = signed_tests::capture_enroll_output(enroll_until_done(
             FailingShutdown,
-            crate::common::mainnet_presence::OpenMode::Private,
+            crate::common::presence::OpenMode::Private,
             |_: &str| Err(io::Error::other("no browser")),
             Duration::from_secs(3600),
             std::future::pending(),

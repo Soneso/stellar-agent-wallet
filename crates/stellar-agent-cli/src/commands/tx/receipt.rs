@@ -5160,8 +5160,10 @@ mod tests {
         let mut unavailable = TestnetFixture::new("ld4-resume-unavailable", true).await;
         unavailable.seed_exposed("resume-evidence-1", 0x68, 0);
         unavailable.set_protected(false);
-        let _dead_route =
-            crate::common::mainnet_write::set_test_routes(&[(PRIMARY_HOST, "https://127.0.0.1:9")]);
+        let _dead_route = crate::common::protected_write::set_test_routes(&[(
+            PRIMARY_HOST,
+            "https://127.0.0.1:9",
+        )]);
         let receipt_pending = Seeded {
             operation_id: None,
             tx_hash: stellar_agent_core::hex::encode(&[0x69; 32]),
@@ -6219,7 +6221,7 @@ mod tests {
         use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
 
         use super::*;
-        use crate::common::mainnet_write_fixture::{AGENT_SEED, MainnetFixture, Spec};
+        use crate::common::protected_write_fixture::{AGENT_SEED, ProtectedWriteFixture, Spec};
         use crate::test_rpc::{ClassicRpc, last_rendered};
 
         /// Seeds a mainnet exposed operation in `SentOutcomeUnknown` for unit tests of clear helpers.
@@ -6978,12 +6980,12 @@ mod tests {
 
         /// Records a sent submission with time bound `max_time`: its receipt
         /// and its reservation in the spending window.
-        fn seed_submission(fixture: &MainnetFixture, max_time: u64) {
+        fn seed_submission(fixture: &ProtectedWriteFixture, max_time: u64) {
             seed_submission_to(fixture, max_time, Default::default());
         }
 
         fn seed_submission_to(
-            fixture: &MainnetFixture,
+            fixture: &ProtectedWriteFixture,
             max_time: u64,
             destinations: stellar_agent_core::profile::receipt::PaymentDestinations,
         ) {
@@ -7030,7 +7032,10 @@ mod tests {
 
         /// Runs `tx receipt clear --acknowledge` on the seeded submission,
         /// with `--acknowledge-unbounded` when `acknowledge_unbounded` is set.
-        async fn clear(fixture: &MainnetFixture, acknowledge_unbounded: bool) -> (i32, Value) {
+        async fn clear(
+            fixture: &ProtectedWriteFixture,
+            acknowledge_unbounded: bool,
+        ) -> (i32, Value) {
             crate::common::render::take_rendered_for_test();
             let code = run_clear(&ClearArgs {
                 envelope_hash: ENVELOPE_HASH.to_owned(),
@@ -7080,7 +7085,7 @@ mod tests {
         }
 
         /// The profile's audit log as it stands, empty while it is absent.
-        fn audit_log(fixture: &MainnetFixture) -> String {
+        fn audit_log(fixture: &ProtectedWriteFixture) -> String {
             std::fs::read_to_string(&fixture.profile().audit_log_path).unwrap_or_default()
         }
 
@@ -7091,7 +7096,7 @@ mod tests {
         /// reservation is released, the receipt cleared and the clear row
         /// records the exposure and `evidence`.
         async fn assert_clear_needs_the_unbounded_acknowledgement(
-            fixture: &MainnetFixture,
+            fixture: &ProtectedWriteFixture,
             status: ReceiptStatus,
             evidence: Option<&str>,
         ) {
@@ -7132,7 +7137,7 @@ mod tests {
         }
 
         /// Records `status` on the seeded submission's receipt.
-        fn record_receipt_status(fixture: &MainnetFixture, status: ReceiptStatus) {
+        fn record_receipt_status(fixture: &ProtectedWriteFixture, status: ReceiptStatus) {
             ReceiptStore::open(fixture.name)
                 .expect("receipt store")
                 .finalize(ENVELOPE_HASH, status, Some(1_005))
@@ -7140,7 +7145,7 @@ mod tests {
         }
 
         /// Holds the receipt store's writer lock until the returned file drops.
-        fn hold_receipt_writer(fixture: &MainnetFixture) -> std::fs::File {
+        fn hold_receipt_writer(fixture: &ProtectedWriteFixture) -> std::fs::File {
             let held = std::fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)
@@ -7157,13 +7162,13 @@ mod tests {
         }
 
         /// The profile's spending-window file as it stands.
-        fn window_bytes(fixture: &MainnetFixture) -> Vec<u8> {
+        fn window_bytes(fixture: &ProtectedWriteFixture) -> Vec<u8> {
             std::fs::read(PersistedWindowStore::for_profile(fixture.name).path())
                 .expect("window file")
         }
 
         /// The profile's submission-receipt file as it stands.
-        fn receipt_bytes(fixture: &MainnetFixture) -> Vec<u8> {
+        fn receipt_bytes(fixture: &ProtectedWriteFixture) -> Vec<u8> {
             let file = ReceiptStore::open(fixture.name)
                 .expect("receipt store")
                 .file_path()
@@ -7172,7 +7177,7 @@ mod tests {
         }
 
         /// The seeded submission's receipt status.
-        fn receipt_status(fixture: &MainnetFixture) -> ReceiptStatus {
+        fn receipt_status(fixture: &ProtectedWriteFixture) -> ReceiptStatus {
             ReceiptStore::open(fixture.name)
                 .expect("receipt store")
                 .get(ENVELOPE_HASH)
@@ -7183,7 +7188,11 @@ mod tests {
 
         /// Asserts that the clear was refused with `code` and left the
         /// submission as it was.
-        fn assert_refused_untouched(fixture: &MainnetFixture, run: &(i32, Value), code: &str) {
+        fn assert_refused_untouched(
+            fixture: &ProtectedWriteFixture,
+            run: &(i32, Value),
+            code: &str,
+        ) {
             assert_eq!(run.0, 1, "{}", run.1);
             assert_eq!(run.1["error"]["code"], code, "{}", run.1);
             assert_eq!(fixture.pending_reservations(), 1, "the reservation stands");
@@ -7198,7 +7207,7 @@ mod tests {
         /// receives a request, the hold stays, and the receipt, the window
         /// file and the audit log stay as they were.
         async fn assert_enablement_refused(
-            fixture: &MainnetFixture,
+            fixture: &ProtectedWriteFixture,
             acknowledge_unbounded: bool,
             binding: &str,
         ) {
@@ -7217,7 +7226,7 @@ mod tests {
         /// the refusal `code` with the same untouched state, returning the
         /// rendered envelope.
         async fn assert_refused_before_any_request(
-            fixture: &MainnetFixture,
+            fixture: &ProtectedWriteFixture,
             acknowledge_unbounded: bool,
             refusal_code: &str,
             expected_holds: usize,
@@ -7996,7 +8005,10 @@ mod tests {
 
         /// Runs the legacy pass on the seeded submission with `receipts`, as
         /// the clear does. This mainnet pass sends no chain request.
-        async fn reconcile(fixture: &MainnetFixture, receipts: &ReceiptStore) -> ReconcileReport {
+        async fn reconcile(
+            fixture: &ProtectedWriteFixture,
+            receipts: &ReceiptStore,
+        ) -> ReconcileReport {
             let profile = fixture.profile();
             let client = crate::common::network::profile_network_context(&profile)
                 .primary_client()
@@ -8022,7 +8034,7 @@ mod tests {
         /// both acknowledgements, still refuses with
         /// `submission.record_unavailable` naming that error.
         fn assert_read_failure_refuses_the_clear(
-            fixture: &MainnetFixture,
+            fixture: &ProtectedWriteFixture,
             receipts: &ReceiptStore,
             report: &ReconcileReport,
             window: &[u8],
@@ -8665,7 +8677,7 @@ mod tests {
         }
 
         /// Keeps the operation readable at its commit limit, so cancellation preflight refuses.
-        fn fill_operation_commits(fixture: &MainnetFixture, seeded: &SeededOperation) {
+        fn fill_operation_commits(fixture: &ProtectedWriteFixture, seeded: &SeededOperation) {
             let profile = fixture.profile();
             let window = PersistedWindowStore::for_profile(fixture.name);
             let writer =
@@ -8679,7 +8691,7 @@ mod tests {
 
         /// Returns the `native_release` JSON field stored on authorization `auth_id`.
         fn auth_release_row(
-            fixture: &MainnetFixture,
+            fixture: &ProtectedWriteFixture,
             auth_id: stellar_agent_network::checked::AuthorizationId,
         ) -> Value {
             let id_hex = auth_id.to_hex();
@@ -8694,7 +8706,7 @@ mod tests {
 
         /// Reads the current authenticated `OperationState` for `business_id`.
         fn operation_state(
-            fixture: &MainnetFixture,
+            fixture: &ProtectedWriteFixture,
             business_id: &stellar_agent_network::policy_state::BusinessId,
         ) -> OperationState {
             let profile = fixture.profile();
@@ -8707,7 +8719,7 @@ mod tests {
         }
 
         /// Returns all `operation_transition` audit rows whose step is `"cancelled"`.
-        fn cancelled_transition_rows(fixture: &MainnetFixture) -> Vec<Value> {
+        fn cancelled_transition_rows(fixture: &ProtectedWriteFixture) -> Vec<Value> {
             fixture
                 .audit_rows("operation_transition")
                 .into_iter()
@@ -8717,7 +8729,7 @@ mod tests {
 
         /// Reads the verified audit settlement state for the fixture's pending value-action row.
         fn pending_audit_settlement(
-            fixture: &MainnetFixture,
+            fixture: &ProtectedWriteFixture,
         ) -> stellar_agent_core::audit_log::reader::ValueActionSettlement {
             let profile = fixture.profile();
             let writer =
@@ -8732,7 +8744,7 @@ mod tests {
         }
 
         /// Arms `BEFORE_OPERATION_TRANSITION` to hold the profile's window lock across the next transition call.
-        fn arm_window_lock_before_transition(fixture: &MainnetFixture) {
+        fn arm_window_lock_before_transition(fixture: &ProtectedWriteFixture) {
             let profile = fixture.profile();
             let path = PersistedWindowStore::for_profile(fixture.name)
                 .path()
@@ -8751,7 +8763,7 @@ mod tests {
         }
 
         /// Queues a `profile_halted` audit row into `fixture`'s outbox and returns the resulting outbox bytes.
-        fn queue_profile_halted_row(fixture: &MainnetFixture, request_id: &str) -> Vec<u8> {
+        fn queue_profile_halted_row(fixture: &ProtectedWriteFixture, request_id: &str) -> Vec<u8> {
             let profile = fixture.profile();
             let outbox =
                 crate::common::consent::consent_outbox(&profile, fixture.name).expect("outbox");
@@ -9116,7 +9128,7 @@ mod tests {
             const ENVELOPE_A: &str =
                 "e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3";
 
-            async fn clear_a(fixture: &MainnetFixture) -> (i32, Value) {
+            async fn clear_a(fixture: &ProtectedWriteFixture) -> (i32, Value) {
                 crate::common::render::take_rendered_for_test();
                 let code = run_clear(&ClearArgs {
                     envelope_hash: ENVELOPE_A.to_owned(),
@@ -9130,7 +9142,7 @@ mod tests {
             }
 
             fn assert_b_untouched(
-                fixture: &MainnetFixture,
+                fixture: &ProtectedWriteFixture,
                 seeded: &SeededOperation,
                 window_before: &[u8],
             ) {
@@ -9894,8 +9906,8 @@ mod tests {
         #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn cleared_unknown_receipt_remains_recoverable() {
-            use crate::commands::pay::tests::mainnet_full as pay;
-            use crate::common::mainnet_write_fixture::{
+            use crate::commands::pay::tests::protected_full as pay;
+            use crate::common::protected_write_fixture::{
                 DESTINATION, ISSUER, ORACLE_HOST, PRIMARY_HOST, pay_rule,
             };
             use crate::common::signer_ceremony::signer_resolutions_on_this_thread;
@@ -10294,7 +10306,7 @@ mod tests {
 
                 // 3. Clear alone MUST NOT unlock the pair: fresh B at S+1 refuses pre-sign!
                 let signers_before = signer_resolutions_on_this_thread();
-                let mut b_refused_args = pay::mainnet_args(&fixture);
+                let mut b_refused_args = pay::protected_args(&fixture);
                 b_refused_args.memo_text = Some("clear-b-blocked".to_owned());
                 let b_refused = pay::run(&fixture, &b_refused_args).await;
                 assert_eq!(b_refused.code, 1, "{label}: {}", b_refused.envelope);
@@ -10444,7 +10456,7 @@ mod tests {
                     "{label}: no duplicate clear audit row"
                 );
                 // Re-running A's cancelled business_id sends nothing (still non-resumable).
-                let mut retry_a_args = pay::mainnet_args(&fixture);
+                let mut retry_a_args = pay::protected_args(&fixture);
                 retry_a_args.business_id = Some(a_bid.as_str().to_owned());
                 let retry_a = pay::run(&fixture, &retry_a_args).await;
                 assert_eq!(retry_a.code, 1, "{label}: {}", retry_a.envelope);
@@ -10456,7 +10468,7 @@ mod tests {
 
                 // 5. After checked release, a fresh independent operation B at S+1 succeeds!
                 *answers.lock().expect("answers") = [None, None];
-                let mut b_ok_args = pay::mainnet_args(&fixture);
+                let mut b_ok_args = pay::protected_args(&fixture);
                 b_ok_args.memo_text = Some("clear-b-admitted".to_owned());
                 let b_ok = pay::run(&fixture, &b_ok_args).await;
                 assert_eq!(b_ok.code, 0, "{label}: {}", b_ok.envelope);

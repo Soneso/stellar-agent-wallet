@@ -77,7 +77,7 @@ pub(crate) struct TestnetFixture {
     /// The server answering as a testnet [`ClassicRpc`] funding [`SOURCE`].
     pub(crate) server: wiremock::MockServer,
     seed_writer: Arc<Mutex<AuditWriter>>,
-    _routes: Option<crate::common::mainnet_write::TestRoutesGuard>,
+    _routes: Option<crate::common::protected_write::TestRoutesGuard>,
     _home: stellar_agent_test_support::StellarAgentHomeGuard,
     sandbox: stellar_agent_test_support::sandbox::StateSandbox,
 }
@@ -91,7 +91,7 @@ impl TestnetFixture {
         stellar_agent_test_support::keyring_mock::install().expect("mock keyring");
         let server = ClassicRpc::testnet(&[SOURCE]).serve().await;
         let routes =
-            crate::common::mainnet_write::set_test_routes(&[(PRIMARY_HOST, &server.uri())]);
+            crate::common::protected_write::set_test_routes(&[(PRIMARY_HOST, &server.uri())]);
         let profile = build_profile(name, protected, sandbox.path());
         stellar_agent_network::keyring::rotate_keyring_secret_32(
             &profile.audit_log_hash_chain_key_id.service,
@@ -137,7 +137,7 @@ impl TestnetFixture {
     /// Re-routes the stored primary and oracle hosts on this thread.
     pub(crate) fn route_oracle(&mut self, oracle_uri: &str) {
         self._routes = None;
-        self._routes = Some(crate::common::mainnet_write::set_test_routes(&[
+        self._routes = Some(crate::common::protected_write::set_test_routes(&[
             (PRIMARY_HOST, &self.server.uri()),
             (ORACLE_HOST, oracle_uri),
         ]));

@@ -1010,7 +1010,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features test-helpers --bin stellar-agent -- commands::approve::serve::tests::protected_serve_refusals_precede_presence_state commands::approve::serve::tests::run_remote_without_profile_block_exits_1_without_panic commands::approve::serve::tests::protected_testnet_serve_refuses_remote_before_effects commands::profile::enable_mainnet::tests::protected_provisioning_cycle_preserves_consent_and_signer_checks commands::profile::policy_authoring::tests::guard_open_does_not_truncate commands::tx::receipt::tests::a_clear_row_that_cannot_be_appended_keeps_the_disposition_clearable commands::tx::receipt::tests::an_unrepresentable_oracle_deadline_refuses_before_any_request 2>&1 | tee windows-cli-bin-off.log
+          timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features test-helpers --bin stellar-agent -- commands::approve::serve::tests::protected_serve_refusals_precede_presence_state commands::approve::serve::tests::run_remote_without_profile_block_exits_1_without_panic commands::approve::serve::tests::protected_testnet_serve_refuses_remote_before_effects commands::profile::enable_protections::tests::protected_provisioning_cycle_preserves_consent_and_signer_checks commands::profile::policy_authoring::tests::guard_open_does_not_truncate commands::tx::receipt::tests::a_clear_row_that_cannot_be_appended_keeps_the_disposition_clearable commands::tx::receipt::tests::an_unrepresentable_oracle_deadline_refuses_before_any_request 2>&1 | tee windows-cli-bin-off.log
           grep -q 'test result: ok. 7 passed' windows-cli-bin-off.log
       - name: Profile delete regressions, feature off
         shell: bash
@@ -1042,7 +1042,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --features test-helpers --bin stellar-agent -- common::mainnet_confirm::tests::canonical_consent_tests::cli_insertion_failures_release_store_and_preserve_atomic_image common::mainnet_confirm::tests::canonical_consent_tests::failed_open_cleanup_preserves_protected_work_and_scope common::proof_row_status_tests::every_cli_row_reports_its_approval_without_consuming_it 2>&1 | tee windows-cli-bin-on.log
+          timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --features test-helpers --bin stellar-agent -- common::protected_confirm::tests::canonical_consent_tests::cli_insertion_failures_release_store_and_preserve_atomic_image common::protected_confirm::tests::canonical_consent_tests::failed_open_cleanup_preserves_protected_work_and_scope common::proof_row_status_tests::every_cli_row_reports_its_approval_without_consuming_it 2>&1 | tee windows-cli-bin-on.log
           grep -q 'test result: ok. 3 passed' windows-cli-bin-on.log
           timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --features test-helpers --lib -- tools::business_entry::tests::canonical_prepare_crashes_and_races_converge 2>&1 | tee windows-mcp-lib-on.log
           grep -q 'test result: ok. 1 passed' windows-mcp-lib-on.log

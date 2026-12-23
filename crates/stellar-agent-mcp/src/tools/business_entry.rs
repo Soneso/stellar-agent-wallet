@@ -668,9 +668,11 @@ impl WalletServer {
             let intent = if handle.intent().kind()
                 == stellar_agent_network::policy_state::SlotKind::Canonical
             {
-                let policy = self.current_mainnet_policy().ok_or(WalletError::Approval(
-                    ApprovalFailure::PresencePolicyUnavailable,
-                ))?;
+                let policy = self
+                    .current_protected_policy()
+                    .ok_or(WalletError::Approval(
+                        ApprovalFailure::PresencePolicyUnavailable,
+                    ))?;
                 operation_entry::preparation_intent(handle, self.security_profile(), policy)?
             } else {
                 None
@@ -2650,7 +2652,7 @@ mod tests {
             IntentBaseFacts::new(
                 server.security_profile(),
                 f.envelope.source(),
-                server.current_mainnet_policy().unwrap(),
+                server.current_protected_policy().unwrap(),
                 ClassicFeeChoice::Explicit(500),
                 MemoFact::None,
             ),
@@ -2746,7 +2748,7 @@ mod tests {
             IntentBaseFacts::new(
                 server.security_profile(),
                 f.envelope.source(),
-                server.current_mainnet_policy().unwrap(),
+                server.current_protected_policy().unwrap(),
                 ClassicFeeChoice::Explicit(500),
                 MemoFact::None,
             ),
@@ -2792,7 +2794,7 @@ mod tests {
                 IntentBaseFacts::new(
                     server.security_profile(),
                     f.envelope.source(),
-                    server.current_mainnet_policy().unwrap(),
+                    server.current_protected_policy().unwrap(),
                     ClassicFeeChoice::Explicit(500),
                     MemoFact::None,
                 ),
@@ -2821,7 +2823,7 @@ mod tests {
             IntentBaseFacts::new(
                 server.security_profile(),
                 f.envelope.source(),
-                server.current_mainnet_policy().unwrap(),
+                server.current_protected_policy().unwrap(),
                 ClassicFeeChoice::Explicit(500),
                 MemoFact::None,
             ),
@@ -3107,7 +3109,7 @@ mod tests {
                                                 requirements: server
                                                     .security_profile()
                                                     .protection_requirements(),
-                                                policy: server.current_mainnet_policy().unwrap(),
+                                                policy: server.current_protected_policy().unwrap(),
                                                 operation: Some((
                                                     *handle.id().as_bytes(),
                                                     now + 301_000,

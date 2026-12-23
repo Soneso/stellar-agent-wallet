@@ -66,7 +66,7 @@ pub(crate) fn profile_network_context(
 ) -> NetworkContext {
     let context = NetworkContext::from_profile(profile);
     #[cfg(test)]
-    if let Some(routes) = crate::common::mainnet_write::test_routes_on_this_thread() {
+    if let Some(routes) = crate::common::protected_write::test_routes_on_this_thread() {
         let routes: Vec<(&str, &str)> = routes
             .iter()
             .map(|(host, url)| (host.as_str(), url.as_str()))

@@ -428,7 +428,7 @@ async fn call(server: &WalletServer, tool: &str) -> (String, String) {
 /// `on_disk_oracle_host` before any endpoint contact.
 #[tokio::test]
 #[serial]
-async fn mainnet_oracle_required_refuses_write_tools_after_the_oracle_is_removed() {
+async fn protected_oracle_required_refuses_write_tools_after_the_oracle_is_removed() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     assert!(
         home.path()

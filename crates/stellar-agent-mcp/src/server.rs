@@ -1843,7 +1843,7 @@ impl WriteContext {
 }
 
 /// The checked context and startup evidence of an admitted protected write.
-pub(crate) struct MainnetWriteGuard<'a, T = stellar_agent_network::MainnetWriteContext> {
+pub(crate) struct ProtectedWriteGuard<'a, T = stellar_agent_network::MainnetWriteContext> {
     context: &'a T,
     profile: &'a Profile,
     pub(crate) policy: &'a stellar_agent_core::protected::verified_policy::VerifiedPolicy,
@@ -1851,14 +1851,14 @@ pub(crate) struct MainnetWriteGuard<'a, T = stellar_agent_network::MainnetWriteC
     profiles_dir: &'a Path,
 }
 
-impl<'a, T> MainnetWriteGuard<'a, T> {
+impl<'a, T> ProtectedWriteGuard<'a, T> {
     /// Read-only outside this module, so the context stays with its evidence.
     pub(crate) fn context(&self) -> &'a T {
         self.context
     }
 }
 
-pub(crate) type ClassicWriteGuard<'a> = MainnetWriteGuard<'a, WriteContext>;
+pub(crate) type ClassicWriteGuard<'a> = ProtectedWriteGuard<'a, WriteContext>;
 
 impl<'a> ClassicWriteGuard<'a> {
     /// The same evidence with the mainnet context, for a write that runs only
@@ -1866,7 +1866,7 @@ impl<'a> ClassicWriteGuard<'a> {
     ///
     /// # Errors
     /// Refuses a testnet context with `network.mainnet_write_forbidden`.
-    pub(crate) fn execution(&self) -> Result<MainnetWriteGuard<'a>, rmcp::model::CallToolResult> {
+    pub(crate) fn execution(&self) -> Result<ProtectedWriteGuard<'a>, rmcp::model::CallToolResult> {
         self.for_chain(|context| match context {
             WriteContext::Mainnet(context) => Some(context),
             WriteContext::Testnet(_) => None,
@@ -1879,8 +1879,8 @@ impl<'a> ClassicWriteGuard<'a> {
     pub(crate) fn for_chain<T>(
         &self,
         select: impl for<'b> FnOnce(&'b WriteContext) -> Option<&'b T>,
-    ) -> Option<MainnetWriteGuard<'a, T>> {
-        Some(MainnetWriteGuard {
+    ) -> Option<ProtectedWriteGuard<'a, T>> {
+        Some(ProtectedWriteGuard {
             context: select(self.context)?,
             profile: self.profile,
             policy: self.policy,
@@ -1933,7 +1933,7 @@ impl WalletServer {
         let Ok(guard) = self.write_evidence() else {
             return Ok(false);
         };
-        self.verify_mainnet_freshness(&guard)?;
+        self.verify_protected_freshness(&guard)?;
         Ok(true)
     }
 
@@ -1959,7 +1959,7 @@ impl WalletServer {
     pub(crate) fn mainnet_write_admission(
         &self,
         surface: stellar_agent_network::checked::CheckedConsumer,
-    ) -> Result<MainnetWriteGuard<'_>, rmcp::model::CallToolResult> {
+    ) -> Result<ProtectedWriteGuard<'_>, rmcp::model::CallToolResult> {
         self.write_admission(surface)?.execution()
     }
 
@@ -2030,7 +2030,7 @@ impl WalletServer {
             .profiles_dir
             .as_deref()
             .ok_or_else(|| refuse("protected writes require the selected profiles directory"))?;
-        Ok(MainnetWriteGuard {
+        Ok(ProtectedWriteGuard {
             profile,
             context,
             policy,
@@ -2039,9 +2039,9 @@ impl WalletServer {
         })
     }
 
-    pub(crate) fn verify_mainnet_freshness(
+    pub(crate) fn verify_protected_freshness(
         &self,
-        guard: &MainnetWriteGuard<'_, impl Sized>,
+        guard: &ProtectedWriteGuard<'_, impl Sized>,
     ) -> Result<(), rmcp::model::CallToolResult> {
         if let Some(refusal) = self.write_entry_refusal("verify_mainnet_freshness", None) {
             return Err(refusal);
@@ -2051,7 +2051,7 @@ impl WalletServer {
 
     fn compare_startup(
         &self,
-        guard: &MainnetWriteGuard<'_, impl Sized>,
+        guard: &ProtectedWriteGuard<'_, impl Sized>,
     ) -> Result<(), rmcp::model::CallToolResult> {
         use stellar_agent_core::policy::v1::{
             PolicyStateStore,
@@ -2102,11 +2102,11 @@ impl WalletServer {
     /// The startup protected policy, when the signed policy and enablement on
     /// disk still verify to the startup facts; `None` on a server without
     /// protected admission state or after any change.
-    pub(crate) fn current_mainnet_policy(
+    pub(crate) fn current_protected_policy(
         &self,
     ) -> Option<&stellar_agent_core::protected::verified_policy::VerifiedPolicy> {
         let guard = self.write_evidence().ok()?;
-        self.verify_mainnet_freshness(&guard).ok()?;
+        self.verify_protected_freshness(&guard).ok()?;
         Some(guard.policy)
     }
 
@@ -2117,9 +2117,9 @@ impl WalletServer {
         self.verified_policy.as_ref().map(|policy| policy.owner())
     }
 
-    pub(crate) fn mainnet_enrolled_signer(
+    pub(crate) fn protected_enrolled_signer(
         &self,
-        guard: &MainnetWriteGuard<'_, impl Sized>,
+        guard: &ProtectedWriteGuard<'_, impl Sized>,
     ) -> Result<stellar_agent_network::keyring::EnrolledSigner, stellar_agent_core::WalletError>
     {
         let pin = stellar_strkey::ed25519::PublicKey::from_string(
@@ -2867,7 +2867,7 @@ pub(crate) mod tests {
                 }
                 assert_eq!(server.settlement_allowed().unwrap(), !protected);
                 assert_target_settlement(&server, protected);
-                assert!(server.current_mainnet_policy().is_none());
+                assert!(server.current_protected_policy().is_none());
                 assert_eq!(reads.load(Ordering::SeqCst), 0);
             }
         }
@@ -3929,7 +3929,7 @@ reason = "operator review"
                     .clear();
                 let guard = server.write_evidence().unwrap();
                 server.compare_startup(&guard).unwrap();
-                server.mainnet_enrolled_signer(&guard).unwrap();
+                server.protected_enrolled_signer(&guard).unwrap();
                 assert!(server.secondary_override(Some(&profile.rpc_url)).is_err());
                 keyring_core::Entry::new(&nonce.service, &nonce.account)
                     .unwrap()
@@ -4757,7 +4757,7 @@ reason = "operator review"
                 reads.store(0, std::sync::atomic::Ordering::SeqCst);
                 assert!(!server.settlement_allowed().unwrap());
                 assert_target_settlement(&server, true);
-                assert!(server.current_mainnet_policy().is_none());
+                assert!(server.current_protected_policy().is_none());
                 assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
             }
             use rmcp::ServiceExt as _;

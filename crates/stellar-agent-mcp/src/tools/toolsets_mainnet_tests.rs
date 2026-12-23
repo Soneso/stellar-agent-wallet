@@ -3750,7 +3750,7 @@ async fn public_commit_queue_opens_the_durable_record_proof_delivery_reads() {
         // A direct preparation opens a canonical record, so the approval is
         // the consent to its stored intent, which the commit verifies with the
         // intent and its decision.
-        let policy = run.f.server.current_mainnet_policy().unwrap();
+        let policy = run.f.server.current_protected_policy().unwrap();
         let id = stellar_agent_network::policy_state::BusinessId::parse(
             args["business_id"].as_str().unwrap(),
         )
@@ -6861,7 +6861,7 @@ async fn public_toolset_tombstone_replay_is_status_only() {
         assert!(status.view(&id).unwrap().unwrap().compacted);
         // Tombstones retain no operation kind. The route supplies the conflict wording.
         let Err(conflict) = run.f.server.canonical_commit_target(
-            run.f.server.current_mainnet_policy().unwrap(),
+            run.f.server.current_protected_policy().unwrap(),
             id.clone(),
             args["source"].as_str().unwrap(),
             stellar_agent_network::policy_state::OperationKind::Claim,

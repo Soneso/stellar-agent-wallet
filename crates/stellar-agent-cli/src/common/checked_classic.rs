@@ -3,7 +3,7 @@
 use super::classic_rows::{
     self, commit_args, commit_prepared, prepare, rpc_requests, sent_envelopes,
 };
-use super::mainnet_presence::driver;
+use super::presence::driver;
 use crate::commands::claim::tests::CLAIM_RPC_BALANCE_HEX64 as BALANCE_ID;
 use std::rc::Rc;
 use stellar_agent_test_support::webauthn::{
@@ -507,7 +507,7 @@ async fn checked_case(
     .await;
     let routes = [(ENDPOINT_HOST, primary.uri()), (ORACLE_HOST, oracle.uri())];
     let routes = routes.each_ref().map(|(h, u)| (*h, u.as_str()));
-    let _route = super::mainnet_write::set_test_routes(&routes);
+    let _route = super::protected_write::set_test_routes(&routes);
     let _driver = driver::install(driver::credential(
         Rc::clone(shared.credential),
         FLAG_UP | FLAG_UV,
@@ -525,7 +525,7 @@ async fn checked_case(
     use stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread;
     let signs = sign_requests_on_this_thread();
     let mut commit = None;
-    super::mainnet_confirm::clear_shown_summaries();
+    super::protected_confirm::clear_shown_summaries();
     let warnings =
         (case == Stop).then(|| stellar_agent_test_support::WarningCapture::capture(None));
     use clap::Parser as _;
@@ -664,7 +664,7 @@ async fn checked_case(
     };
     let body = window();
     if !mcp {
-        let summaries = super::mainnet_confirm::shown_summaries();
+        let summaries = super::protected_confirm::shown_summaries();
         assert_eq!(summaries.len(), usize::from(approved), "{name} summaries");
         if approved {
             let terms = match op {

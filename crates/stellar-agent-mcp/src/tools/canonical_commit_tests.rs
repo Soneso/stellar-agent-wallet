@@ -46,7 +46,7 @@ fn stored_intent(run: &ClassicRun) -> stellar_agent_core::approval::ClassicInten
     stellar_agent_network::operation_entry::preparation_intent(
         &handle,
         server.security_profile(),
-        server.current_mainnet_policy().unwrap(),
+        server.current_protected_policy().unwrap(),
     )
     .unwrap()
     .expect("a canonical slot validates")
@@ -545,7 +545,7 @@ async fn mcp_unresolved_pair_refuses_before_signing() {
 #[serial_test::serial(keyring)]
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
-async fn mainnet_pair_admission_is_atomic_before_signing() {
+async fn checked_pair_admission_is_atomic_before_signing() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use stellar_agent_core::profile::receipt::ReceiptStore;
 
@@ -1285,7 +1285,7 @@ async fn a_canonical_claim_commit_pays_the_prepared_fee() {
         IntentBaseFacts::new(
             server.security_profile(),
             prepared.base().source(),
-            server.current_mainnet_policy().unwrap(),
+            server.current_protected_policy().unwrap(),
             ClassicFeeChoice::Explicit(200),
             prepared.base().memo().clone(),
         ),
@@ -1350,7 +1350,7 @@ fn seeded_creation(run: &ClassicRun, id: &BusinessId, bound: u32, starting_balan
         IntentBaseFacts::new(
             server.security_profile(),
             prepared.base().source(),
-            server.current_mainnet_policy().unwrap(),
+            server.current_protected_policy().unwrap(),
             ClassicFeeChoice::Explicit(bound),
             prepared.base().memo().clone(),
         ),
@@ -1841,7 +1841,7 @@ async fn a_commit_before_the_first_deadline_sends_nothing() {
             // Two seconds before the deadline the pass does not select the
             // attempt.
             let before_ms = (max_time - 2) * 1_000;
-            let clock = move_mainnet_clock(&run, before_ms);
+            let clock = move_authorization_clock(&run, before_ms);
             let other = super::common::tests::mainnet::wire(
                 &tool
                     .prepare(&run.f.server, &tool.prepare_args(&run.f))
@@ -1876,7 +1876,7 @@ async fn a_commit_before_the_first_deadline_sends_nothing() {
             // Past the due time the pass runs, but both endpoints answer the
             // ledger as closed at the deadline, not past it.
             let due_secs = max_time + 7;
-            let clock = move_mainnet_clock(&run, due_secs * 1_000);
+            let clock = move_authorization_clock(&run, due_secs * 1_000);
             for control in [&run.control, &run.oracle_control] {
                 control
                     .stale_close_age_secs
@@ -1947,7 +1947,7 @@ fn sent_deadline(xdr: &str) -> u64 {
 /// Moves the mainnet authorization clock to `now_ms` and sets both doubles'
 /// `health_lead_secs` to the forward offset from the active wall clock. The
 /// wall and policy clocks keep their current sources.
-fn move_mainnet_clock(
+fn move_authorization_clock(
     run: &ClassicRun,
     now_ms: u64,
 ) -> stellar_agent_network::clock::TestClockGuard {
@@ -2009,7 +2009,7 @@ async fn the_rebuilt_deadline_never_passes_the_approval_authority() {
                 .expect("the fixture consents")
                 .execution_expires_at_ms;
         assert_eq!(end_ms % 1_000, 500, "{tool:?}: a fractional end");
-        let _clock = move_mainnet_clock(&run, end_ms - 60_000);
+        let _clock = move_authorization_clock(&run, end_ms - 60_000);
         let result = run.commit_with(nonce_free(&run)).await;
         assert_eq!(result["ok"], true, "{tool:?}: {result}");
         let sent = run.control.sent();
@@ -2037,7 +2037,7 @@ async fn the_rebuilt_deadline_never_passes_the_policy_authority() {
     for tool in Tool::ALL {
         let run = ClassicRun::allowed(tool).await;
         let rebuild_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap() + 540_000;
-        let _clock = move_mainnet_clock(&run, rebuild_ms);
+        let _clock = move_authorization_clock(&run, rebuild_ms);
         let result = run.commit_with(nonce_free(&run)).await;
         assert_eq!(result["ok"], true, "{tool:?}: {result}");
         let records = authorizations(&run.f);
@@ -2077,7 +2077,7 @@ async fn a_first_rebuild_at_the_authority_end_rebuilds_under_it() {
         let evaluated_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000 * 1_000;
         let end_ms = evaluated_ms + 600_000;
         let _wallet_clock = frozen_wallet_clock(evaluated_ms);
-        let _clock = move_mainnet_clock(&run, end_ms - 120_000);
+        let _clock = move_authorization_clock(&run, end_ms - 120_000);
         run.oracle_control.clear();
         let result = run.commit_with(nonce_free(&run)).await;
         assert_eq!(result["ok"], true, "{tool:?}: {result}");
@@ -2150,7 +2150,7 @@ async fn a_successor_stays_inside_the_record_execution_window() {
             .as_u64()
             .unwrap();
 
-    let recovery_clock = move_mainnet_clock(&run, (max_time + 7) * 1_000);
+    let recovery_clock = move_authorization_clock(&run, (max_time + 7) * 1_000);
     for control in [&run.control, &run.oracle_control] {
         control.transaction_unknown.store(true, Ordering::SeqCst);
         control.ledger_history.store(true, Ordering::SeqCst);
@@ -2170,7 +2170,7 @@ async fn a_successor_stays_inside_the_record_execution_window() {
     drop(wallet_clock);
 
     let _wallet_clock = frozen_wallet_clock(first_ms + 10_000);
-    let _clock = move_mainnet_clock(&run, record_end_ms - 60_000);
+    let _clock = move_authorization_clock(&run, record_end_ms - 60_000);
     let successor = run.commit_with(nonce_free(&run)).await;
     assert_eq!(successor["ok"], true, "{successor}");
     let records = authorizations(&run.f);
@@ -2217,7 +2217,7 @@ async fn the_rebuilt_deadline_is_the_last_whole_second_before_the_authority_end(
                 stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(
                     policy_ms,
                 );
-            let _clock = move_mainnet_clock(&run, end_ms - 60_000);
+            let _clock = move_authorization_clock(&run, end_ms - 60_000);
             let result = run.commit_with(nonce_free(&run)).await;
             assert_eq!(result["ok"], true, "{context}: {result}");
             let sent = run.control.sent();
@@ -3851,7 +3851,7 @@ async fn canonical_mint_fault_barriers_precede_signing() {
                 "future_audit" => clocks.push(frozen_wallet_clock(now - 3_600_000)),
                 "past_end" => {
                     clocks.push(frozen_wallet_clock(now + 700_000));
-                    mainnet_clocks.push(move_mainnet_clock(&run, now + 700_000));
+                    mainnet_clocks.push(move_authorization_clock(&run, now + 700_000));
                 }
                 "ready_before_source" => {
                     run.control

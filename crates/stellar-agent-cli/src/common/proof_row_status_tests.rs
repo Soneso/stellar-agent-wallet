@@ -18,12 +18,14 @@
 use serde_json::{Value, json};
 use stellar_agent_core::audit_log::{AuditWriterRegistry, inspect_outbox};
 
-use crate::commands::accounts::create::tests::mainnet_full as create;
-use crate::commands::claim::tests::mainnet_full as claim;
-use crate::commands::pay::tests::mainnet_full as pay;
-use crate::commands::trustline::tests::mainnet_full as trustline;
-use crate::common::mainnet_presence::driver;
-use crate::common::mainnet_write_fixture::{AGENT_SEED, DESTINATION, ISSUER, MainnetFixture, Spec};
+use crate::commands::accounts::create::tests::protected_full as create;
+use crate::commands::claim::tests::protected_full as claim;
+use crate::commands::pay::tests::protected_full as pay;
+use crate::commands::trustline::tests::protected_full as trustline;
+use crate::common::presence::driver;
+use crate::common::protected_write_fixture::{
+    AGENT_SEED, DESTINATION, ISSUER, ProtectedWriteFixture, Spec,
+};
 use crate::test_rpc::ClassicRpc;
 
 /// One classic CLI value verb.
@@ -110,29 +112,29 @@ impl Verb {
     }
 
     /// Runs the verb through its command entry under `business_id`.
-    async fn run(self, fixture: &MainnetFixture, business_id: &str) -> (i32, Value) {
+    async fn run(self, fixture: &ProtectedWriteFixture, business_id: &str) -> (i32, Value) {
         let id = Some(business_id.to_owned());
         match self {
             Self::Pay => {
-                let mut args = pay::mainnet_args(fixture);
+                let mut args = pay::protected_args(fixture);
                 args.business_id = id;
                 let r = pay::run(fixture, &args).await;
                 (r.code, r.envelope)
             }
             Self::Claim => {
-                let mut args = claim::mainnet_args(fixture);
+                let mut args = claim::protected_args(fixture);
                 args.business_id = id;
                 let r = claim::run(fixture, &args).await;
                 (r.code, r.envelope)
             }
             Self::Create => {
-                let mut args = create::mainnet_args(fixture);
+                let mut args = create::protected_args(fixture);
                 args.business_id = id;
                 let r = create::run(fixture, &args).await;
                 (r.code, r.envelope)
             }
             Self::Trustline => {
-                let mut args = trustline::mainnet_args(fixture);
+                let mut args = trustline::protected_args(fixture);
                 args.business_id = id;
                 let r = trustline::run(fixture, &args).await;
                 (r.code, r.envelope)
@@ -143,7 +145,7 @@ impl Verb {
 
 /// Answers every later presence ceremony with the fixture credential under
 /// `flags`: 5 is a verified assertion, 1 lacks user verification.
-fn present(fixture: &mut MainnetFixture, flags: u8) {
+fn present(fixture: &mut ProtectedWriteFixture, flags: u8) {
     fixture.present_with(driver::credential(
         stellar_agent_test_support::webauthn::fixture_authenticator(),
         flags,
@@ -216,7 +218,7 @@ impl Checks {
 /// holder's registry name in `held`, and then answers with a verified
 /// assertion.
 fn present_while_another_process_holds_the_writer(
-    fixture: &mut MainnetFixture,
+    fixture: &mut ProtectedWriteFixture,
     name: &'static str,
     held: &std::rc::Rc<std::cell::RefCell<Option<HeldWriter>>>,
 ) {
@@ -622,7 +624,7 @@ impl Verb {
     /// fee stay retained: the balance less one and a half calls at a fee of
     /// 100 stroops.
     fn accounting_rule(self, input: Input) -> String {
-        use crate::common::mainnet_write_fixture::{
+        use crate::common::protected_write_fixture::{
             NEW_ACCOUNT, balance_floor, claim_rule, create_rule, pay_rule, trustline_rule,
         };
         let debit = self.debit();
@@ -677,7 +679,7 @@ impl Verb {
 }
 
 /// The number of records of each bucket of `fixture`'s window.
-fn bucket_rows(fixture: &MainnetFixture) -> std::collections::BTreeMap<String, usize> {
+fn bucket_rows(fixture: &ProtectedWriteFixture) -> std::collections::BTreeMap<String, usize> {
     fixture.window_body()["entries"]
         .as_array()
         .unwrap()

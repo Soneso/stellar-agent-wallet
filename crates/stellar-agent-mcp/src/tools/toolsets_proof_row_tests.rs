@@ -81,7 +81,7 @@ fn effects(run: &Run) -> (u32, usize, usize) {
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn the_toolset_commit_needs_a_presence_verified_approval_of_the_signed_policy() {
-    use crate::tools::mainnet_presence_tests::{
+    use crate::tools::presence_tests::{
         Diagnostics, FORGED, FORGED_PROOF_REFUSAL, assert_uniform, forge,
     };
     let mut run = outer_consent_run().await;
@@ -457,7 +457,7 @@ async fn a_refused_toolset_preparation_preserves_the_prior_settlement() {
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn a_consent_at_the_signed_origin_commits_the_toolset_payment() {
-    use crate::tools::mainnet_presence_tests::{signed_origin_consent, signed_origin_policy};
+    use crate::tools::presence_tests::{signed_origin_consent, signed_origin_policy};
     let mut run = outer_consent_run().await;
     super::super::common::tests::mainnet::Fixture::write_policy(&signed_origin_policy(&run.f.raw));
     run.restart();

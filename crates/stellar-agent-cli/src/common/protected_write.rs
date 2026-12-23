@@ -26,7 +26,7 @@
 //! leaves a record. A refusal between the mint and signing invalidates the
 //! open authorization at the stage [`refusal_stage`] selects; signing and
 //! submission refusals clean up inside [`sign_and_submit_authorized`]; and
-//! every refusal renders through [`render_mainnet_refusal`].
+//! every refusal renders through [`render_protected_refusal`].
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -67,14 +67,14 @@ use stellar_agent_network::{
 use crate::commands::approve::approval_store_dir;
 use crate::commands::policy_engine::{ProtectedEvaluation, ProtectedPolicy};
 use crate::commands::submission_record::{
-    RECONCILE_VERB, error_envelope, policy_denial_envelope, prepare_mainnet_recorder,
+    RECONCILE_VERB, error_envelope, policy_denial_envelope, prepare_checked_recorder,
 };
 use crate::commands::value_audit::drain_consent_rows_before_signing;
-use crate::common::mainnet_confirm::{
-    ClassicCliConsumer, MainnetWriteSummary, cli_mainnet_authority, render_authority_refusal,
-};
 use crate::common::network::mainnet_write_refusal;
-use crate::common::signer_ceremony::{MainnetSignerChoice, mainnet_signer};
+use crate::common::protected_confirm::{
+    ClassicCliConsumer, ProtectedWriteSummary, cli_protected_authority, render_authority_refusal,
+};
+use crate::common::signer_ceremony::{ProtectedSignerChoice, protected_signer};
 
 /// The message of `network.mainnet_authorization_refused` when the signature
 /// was withheld.
@@ -88,7 +88,7 @@ const AFTER_SIGNING_TEXT: &str = "the protected write was refused; the submissio
 /// The sentence a refusal under [`RenderStage::SignatureWithheld`] gains.
 const WITHHELD_SENTENCE: &str = "The signature was withheld and nothing was sent.";
 
-/// The wire code whose message [`render_mainnet_refusal`] replaces.
+/// The wire code whose message [`render_protected_refusal`] replaces.
 const AUTHORIZATION_REFUSED: &str = "network.mainnet_authorization_refused";
 
 /// The sentence the enrolled-signer refusal gains for the Ledger choice.
@@ -123,7 +123,7 @@ fn consent_delivered(
 /// # Errors
 ///
 /// `internal.unexpected_state` when the directory cannot be determined.
-pub(crate) fn mainnet_profiles_dir() -> Result<PathBuf, WalletError> {
+pub(crate) fn protected_profiles_dir() -> Result<PathBuf, WalletError> {
     stellar_agent_core::profile::schema::default_profile_dir().map_err(|err| {
         WalletError::Internal(InternalError::UnexpectedState {
             detail: format!("could not determine profile directory: {err}"),
@@ -168,7 +168,7 @@ pub(crate) fn checked_context<C: CheckedChain>(
     resolved: &ResolvedProfileName,
     flags: CheckedEndpointFlags,
 ) -> Result<CheckedWriteContext<C>, WalletError> {
-    let profiles_dir = mainnet_profiles_dir()?;
+    let profiles_dir = protected_profiles_dir()?;
     let context = select(profile, resolved, &profiles_dir, flags)?;
     require_protected_oracle(context.profile())?;
     Ok(apply_test_routes(context))
@@ -201,7 +201,7 @@ pub(crate) fn require_v1_engine<C: CheckedChain>(
 }
 
 /// Everything [`authorize_and_submit`] takes from the verb.
-pub(crate) struct MainnetWriteRequest<'a, C: CheckedChain> {
+pub(crate) struct ProtectedWriteRequest<'a, C: CheckedChain> {
     /// The validated stored profile and endpoint.
     pub(crate) context: &'a CheckedWriteContext<C>,
     /// The directory holding the stored profile files.
@@ -225,7 +225,7 @@ pub(crate) struct MainnetWriteRequest<'a, C: CheckedChain> {
     /// The flag that supplies the source account.
     pub(crate) source_flag: &'static str,
     /// The signer the flags chose.
-    pub(crate) signer: MainnetSignerChoice,
+    pub(crate) signer: ProtectedSignerChoice,
     /// The verified policy and its enablement.
     pub(crate) policy: &'a ProtectedPolicy,
     /// The policy's verdict and the effects it sized.
@@ -256,7 +256,7 @@ pub(crate) struct MainnetWriteRequest<'a, C: CheckedChain> {
 /// A checked submission whose primary endpoint reported success.
 /// The receipt remains unresolved until checked status recovery establishes the outcome.
 #[derive(Debug)]
-pub(crate) struct MainnetSubmitted {
+pub(crate) struct ProtectedSubmitted {
     /// The signed envelope that was sent.
     pub(crate) signed_xdr: String,
     /// What the network answered.
@@ -265,7 +265,7 @@ pub(crate) struct MainnetSubmitted {
     rebuilt: Option<CanonicalRebuild>,
 }
 
-impl MainnetSubmitted {
+impl ProtectedSubmitted {
     /// The fee per operation of the signed envelope: the rebuild's, else
     /// `stored`, the fee of the record's envelope.
     pub(crate) fn fee_per_op_stroops(&self, stored: u32) -> u32 {
@@ -346,7 +346,7 @@ fn refusal_stage(step: PipelineStep) -> Option<InvalidationStage> {
 /// already end in one; after signing a submit error may concern a
 /// transaction that left, so its message stays.
 #[must_use]
-fn render_mainnet_refusal(mut envelope: Envelope<()>, stage: RenderStage) -> Envelope<()> {
+fn render_protected_refusal(mut envelope: Envelope<()>, stage: RenderStage) -> Envelope<()> {
     if let Some(error) = envelope.error.as_mut() {
         if error.code == AUTHORIZATION_REFUSED {
             error.message = match stage {
@@ -377,9 +377,9 @@ fn name_source_flag(mut err: WalletError, flag: &'static str) -> WalletError {
 
 /// The enrolled-signer refusal, with the Ledger sentence for the Ledger
 /// choice.
-fn enrollment_refusal(err: &WalletError, choice: &MainnetSignerChoice) -> Envelope<()> {
+fn enrollment_refusal(err: &WalletError, choice: &ProtectedSignerChoice) -> Envelope<()> {
     let mut envelope = Envelope::<()>::err(err);
-    if matches!(choice, MainnetSignerChoice::Ledger { .. })
+    if matches!(choice, ProtectedSignerChoice::Ledger { .. })
         && let Some(error) = envelope.error.as_mut()
     {
         error.message.push(' ');
@@ -405,7 +405,7 @@ fn refused(
         let store = PersistedWindowStore::for_profile(context.profile_name());
         let _ = invalidate_unconsumed(&store, context, id, stage);
     }
-    render_mainnet_refusal(
+    render_protected_refusal(
         error_envelope(err, "", verb),
         RenderStage::SignatureWithheld,
     )
@@ -420,17 +420,17 @@ fn refused(
 /// record's stored envelope; for a canonical record it shows and covers the
 /// stored intent. A canonical record signs the rebuilt envelope, with the
 /// oracle outcome bound to it, and returns the rebuild in
-/// [`MainnetSubmitted::rebuilt`].
+/// [`ProtectedSubmitted::rebuilt`].
 ///
 /// # Errors
 ///
 /// A refusal before the rebuild renders with its own code. From the rebuild
-/// on, every refusal renders through [`render_mainnet_refusal`]: with the
+/// on, every refusal renders through [`render_protected_refusal`]: with the
 /// signature withheld before signing succeeds, and after signing once
 /// [`sign_and_submit_authorized`] reports a signed transaction.
 pub(crate) async fn authorize_and_submit<C: CheckedChain>(
-    req: MainnetWriteRequest<'_, C>,
-) -> Result<MainnetSubmitted, Envelope<()>>
+    req: ProtectedWriteRequest<'_, C>,
+) -> Result<ProtectedSubmitted, Envelope<()>>
 where
     RecorderSubmitGrant: From<SubmitGrant<C>>,
 {
@@ -438,12 +438,12 @@ where
 }
 
 async fn authorize_and_submit_inner<C: CheckedChain>(
-    req: MainnetWriteRequest<'_, C>,
-) -> Result<MainnetSubmitted, Envelope<()>>
+    req: ProtectedWriteRequest<'_, C>,
+) -> Result<ProtectedSubmitted, Envelope<()>>
 where
     RecorderSubmitGrant: From<SubmitGrant<C>>,
 {
-    let MainnetWriteRequest {
+    let ProtectedWriteRequest {
         context,
         profiles_dir,
         verb,
@@ -500,14 +500,14 @@ where
 
     // Both decisions require a valid summary. Approval rules present it
     // during the passkey ceremony, whose store closes before recorder use.
-    let summary = MainnetWriteSummary::from_envelope(unsigned_xdr, consumer, effective_cap)
+    let summary = ProtectedWriteSummary::from_envelope(unsigned_xdr, consumer, effective_cap)
         .map_err(|e| Envelope::<()>::err(&e))?
         .with_ledger(ledger);
     let store_path = approval_store_dir()
         .map_err(|e| Envelope::<()>::err(&e))?
         .join(format!("{name}.toml"));
     let mut witness: Option<ApprovalWitness> = None;
-    let authority = cli_mainnet_authority(
+    let authority = cli_protected_authority(
         &evaluation.decision,
         &summary,
         context,
@@ -583,8 +583,9 @@ where
     };
 
     if let Some(recheck) = recheck {
-        recheck(profile, &policy.verified)
-            .map_err(|envelope| render_mainnet_refusal(envelope, RenderStage::SignatureWithheld))?;
+        recheck(profile, &policy.verified).map_err(|envelope| {
+            render_protected_refusal(envelope, RenderStage::SignatureWithheld)
+        })?;
     }
     drain_consent_rows_before_signing(profile, name)
         .map_err(|e| refused(context, PipelineStep::ConsentDrain, &e, verb, None))?;
@@ -601,7 +602,7 @@ where
     .map_err(|e| refused(context, PipelineStep::ConsentDrain, &e, verb, None))?;
     let readiness = audit_readiness(profile, name)
         .map_err(|e| refused(context, PipelineStep::Readiness, &e, verb, None))?;
-    let prepared = prepare_mainnet_recorder(
+    let prepared = prepare_checked_recorder(
         context,
         tool,
         evaluation.verdict.audit_decision(),
@@ -613,11 +614,11 @@ where
     )
     .map_err(|e| refused(context, PipelineStep::RecorderPreparation, &e, verb, None))?;
 
-    let mainnet_consumer = consumer.mainnet_consumer();
+    let checked_consumer = consumer.checked_consumer();
     let window_store = PersistedWindowStore::for_profile(name);
     let request = TxSignRequest {
         context,
-        consumer: mainnet_consumer,
+        consumer: checked_consumer,
         unsigned_envelope_xdr: unsigned_xdr,
         client,
         probe_deadline,
@@ -675,7 +676,7 @@ where
             auth
         }
     };
-    let signer = match mainnet_signer(name, &choice, &enrolled, source, source_flag).await {
+    let signer = match protected_signer(name, &choice, &enrolled, source, source_flag).await {
         Ok(signer) => signer,
         Err(e) => {
             let envelope = refused(
@@ -712,7 +713,7 @@ where
             context,
             client,
             oracle: oracle.as_ref(),
-            consumer: mainnet_consumer,
+            consumer: checked_consumer,
             timeout: submit_timeout,
             unsigned_xdr,
             signer: signer.signer(),
@@ -737,10 +738,10 @@ where
             RenderStage::SignatureWithheld
         };
         let envelope = policy_denial_envelope(&failure.error, verb).unwrap_or(failure.envelope);
-        render_mainnet_refusal(envelope, stage)
+        render_protected_refusal(envelope, stage)
     })?;
     emit_observation_guidance(&result.tx_hash);
-    Ok(MainnetSubmitted {
+    Ok(ProtectedSubmitted {
         signed_xdr,
         result,
         rebuilt,
@@ -1004,8 +1005,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]
     async fn summary_validation_refuses_before_authority_for_both_decisions() {
-        use crate::commands::policy_engine::load_mainnet_policy_engine;
-        use crate::common::mainnet_write_fixture::{AGENT_SEED, Spec};
+        use crate::commands::policy_engine::load_protected_policy_engine;
+        use crate::common::protected_write_fixture::{AGENT_SEED, Spec};
         use crate::common::signer_ceremony::signer_resolutions_on_this_thread;
         use stellar_agent_core::policy::{ApprovalRequest, Decision};
         use stellar_agent_core::profile::name::ProfileNameSource;
@@ -1020,8 +1021,8 @@ mod tests {
                 CheckedEndpointFlags::default(),
             )
             .unwrap();
-            let profiles = mainnet_profiles_dir().unwrap();
-            let policy = load_mainnet_policy_engine(
+            let profiles = protected_profiles_dir().unwrap();
+            let policy = load_protected_policy_engine(
                 "trustline",
                 "policy.engine_unavailable",
                 &context,
@@ -1081,12 +1082,12 @@ mod tests {
             };
             let before = signer_resolutions_on_this_thread();
             let client = context.primary_client().unwrap();
-            let handle = crate::common::mainnet_confirm::tests::prepared_operation(
+            let handle = crate::common::protected_confirm::tests::prepared_operation(
                 &context,
                 &format!("{name}-op"),
                 envelope.envelope_xdr(),
             );
-            let result = authorize_and_submit(MainnetWriteRequest {
+            let result = authorize_and_submit(ProtectedWriteRequest {
                 context: &context,
                 profiles_dir: &profiles,
                 verb: "trustline",
@@ -1098,7 +1099,7 @@ mod tests {
                 submit_timeout: std::time::Duration::from_secs(2),
                 source: &fixture.agent.g,
                 source_flag: "--from",
-                signer: MainnetSignerChoice::Keyring,
+                signer: ProtectedSignerChoice::Keyring,
                 policy: &policy,
                 evaluation: &evaluation,
                 effective_cap: 500,
@@ -1136,15 +1137,15 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]
     async fn a_stored_oracle_off_the_signed_host_refuses_the_write() {
-        use crate::commands::policy_engine::load_mainnet_policy_engine;
-        use crate::common::mainnet_write_fixture::{AGENT_SEED, Spec};
+        use crate::commands::policy_engine::load_protected_policy_engine;
+        use crate::common::protected_write_fixture::{AGENT_SEED, Spec};
         use crate::common::signer_ceremony::signer_resolutions_on_this_thread;
         use stellar_agent_core::policy::Decision;
         use stellar_agent_core::profile::name::ProfileNameSource;
         use stellar_agent_core::protected::decision::{AuthorityScope, ProtectedDecision};
         let name = "oracle-moved";
         let fixture = Spec::new(name).build().await;
-        let profiles = mainnet_profiles_dir().unwrap();
+        let profiles = protected_profiles_dir().unwrap();
         let signed = checked_context(
             NetworkContext::mainnet_write,
             &fixture.profile(),
@@ -1152,7 +1153,7 @@ mod tests {
             CheckedEndpointFlags::default(),
         )
         .unwrap();
-        let policy = load_mainnet_policy_engine(
+        let policy = load_protected_policy_engine(
             "pay",
             "policy.engine_unavailable",
             &signed,
@@ -1197,13 +1198,13 @@ mod tests {
         };
         let before = signer_resolutions_on_this_thread();
         let client = context.primary_client().unwrap();
-        let handle = crate::common::mainnet_confirm::tests::prepared_operation(
+        let handle = crate::common::protected_confirm::tests::prepared_operation(
             &context,
             "oracle-moved-op",
             envelope.envelope_xdr(),
         );
         let (capture, _guard) = WarningCapture::capture(Some("stellar_agent"));
-        let result = authorize_and_submit(MainnetWriteRequest {
+        let result = authorize_and_submit(ProtectedWriteRequest {
             context: &context,
             profiles_dir: &profiles,
             verb: "pay",
@@ -1215,7 +1216,7 @@ mod tests {
             submit_timeout: std::time::Duration::from_secs(2),
             source: &fixture.agent.g,
             source_flag: "--source",
-            signer: MainnetSignerChoice::Keyring,
+            signer: ProtectedSignerChoice::Keyring,
             policy: &policy,
             evaluation: &evaluation,
             effective_cap: 500,
@@ -1238,7 +1239,7 @@ mod tests {
             "network.mainnet_authorization_refused"
         );
         assert_eq!(
-            crate::common::mainnet_write_fixture::refusal_warnings(
+            crate::common::protected_write_fixture::refusal_warnings(
                 &capture,
                 "mainnet_oracle_client"
             ),
@@ -1278,7 +1279,7 @@ mod tests {
     }
 
     fn rendered(err: &WalletError, stage: RenderStage, signed_xdr: &str) -> (String, String) {
-        let envelope = render_mainnet_refusal(error_envelope(err, signed_xdr, "pay"), stage);
+        let envelope = render_protected_refusal(error_envelope(err, signed_xdr, "pay"), stage);
         let error = envelope.error.unwrap();
         (error.code, error.message)
     }
@@ -1375,7 +1376,7 @@ mod tests {
             seconds: 60,
         });
         let envelope =
-            render_mainnet_refusal(error_envelope(&err, "", "pay"), RenderStage::AfterSigning);
+            render_protected_refusal(error_envelope(&err, "", "pay"), RenderStage::AfterSigning);
         let error = envelope.error.unwrap();
         assert_eq!(error.code, "submission.tx_timeout");
         assert_eq!(error.message, err.message());
@@ -1731,14 +1732,14 @@ mod tests {
 
     fn protected_testnet_admission() {
         use crate::commands::policy_engine::{
-            load_mainnet_policy_engine, reload_mainnet_policy_engine,
+            load_protected_policy_engine, reload_protected_policy_engine,
         };
         use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::name::ProfileNameSource;
         const CODE: &str = "policy.engine_unavailable";
         let mut fixture = ProtectedConsentFixture::on_chain("cli-checked", Caip2::Testnet);
         let selected = ResolvedProfileName::from_flag(fixture.name());
-        let profiles = mainnet_profiles_dir().unwrap();
+        let profiles = protected_profiles_dir().unwrap();
         let admit = |profile: &Profile| {
             stellar_agent_core::profile::loader::save_to_dir(&selected.name, profile, &profiles)
                 .unwrap();
@@ -1771,7 +1772,7 @@ mod tests {
 
         let context = admit(fixture.profile()).unwrap();
         require_v1_engine("pay", &context).unwrap();
-        let load = |source| load_mainnet_policy_engine("pay", CODE, &context, source, &profiles);
+        let load = |source| load_protected_policy_engine("pay", CODE, &context, source, &profiles);
         assert_eq!(
             refusal(load(ProfileNameSource::Env).err().unwrap()),
             "profile.mainnet_enablement_invalid"
@@ -1781,11 +1782,11 @@ mod tests {
             enabled.verified.checked_requirements(),
             Some(context.profile().protection_requirements())
         );
-        let enabled = reload_mainnet_policy_engine("pay", CODE, &context, enabled).unwrap();
+        let enabled = reload_protected_policy_engine("pay", CODE, &context, enabled).unwrap();
         fixture.sign_policy(&[&stellar_agent_test_support::webauthn::fixture_authenticator()]);
         assert_eq!(
             refusal(
-                reload_mainnet_policy_engine("pay", CODE, &context, enabled)
+                reload_protected_policy_engine("pay", CODE, &context, enabled)
                     .err()
                     .unwrap()
             ),
@@ -1817,7 +1818,7 @@ mod tests {
     #[serial_test::serial]
     async fn protected_testnet_signs_and_submits_through_the_checked_body() {
         use crate::commands::{accounts::create, pay};
-        use crate::common::mainnet_presence::driver;
+        use crate::common::presence::driver;
         use crate::common::profile_access::ProfileOrigin;
         use stellar_agent_core::approval::protected_fixtures::{
             ALLOWED_DESTINATION, ENDPOINT_HOST, ORACLE_HOST, ProtectedConsentFixture,
@@ -2047,7 +2048,7 @@ mod tests {
             )
             .unwrap();
             let id = "foreign-payment";
-            crate::common::mainnet_confirm::tests::prepared_operation(
+            crate::common::protected_confirm::tests::prepared_operation(
                 &context,
                 id,
                 envelope.envelope_xdr(),

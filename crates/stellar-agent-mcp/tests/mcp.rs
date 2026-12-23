@@ -46,10 +46,6 @@ mod friendbot_integration;
 mod halt_integration;
 #[path = "mcp/integration.rs"]
 mod integration;
-#[path = "mcp/mainnet_oracle_required_integration.rs"]
-mod mainnet_oracle_required_integration;
-#[path = "mcp/mainnet_presence_integration.rs"]
-mod mainnet_presence_integration;
 #[path = "mcp/mpp_audit_anchor_integration.rs"]
 mod mpp_audit_anchor_integration;
 #[path = "mcp/muxed_destination_integration.rs"]
@@ -64,8 +60,12 @@ mod policy_advisory_discipline;
 mod policy_v1_integration;
 #[path = "mcp/preflight_integration.rs"]
 mod preflight_integration;
+#[path = "mcp/presence_integration.rs"]
+mod presence_integration;
 #[path = "mcp/profile_selection_integration.rs"]
 mod profile_selection_integration;
+#[path = "mcp/protected_oracle_required_integration.rs"]
+mod protected_oracle_required_integration;
 #[path = "mcp/protections_integration.rs"]
 mod protections_integration;
 #[path = "mcp/registry_walk.rs"]

@@ -821,10 +821,10 @@ impl WalletServer {
         args: X402CreatePaymentArgs,
         home_domain: Option<String>,
         consumer: CheckedConsumer,
-        guard: crate::server::MainnetWriteGuard<'_, CheckedWriteContext<C>>,
+        guard: crate::server::ProtectedWriteGuard<'_, CheckedWriteContext<C>>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         // Initial calls can open an operation before the later authority checkpoint.
-        if let Err(result) = self.verify_mainnet_freshness(&guard) {
+        if let Err(result) = self.verify_protected_freshness(&guard) {
             return Ok(result);
         }
         use crate::tools::common::{DispatchOutcome, approval_required_indistinguishable};
@@ -878,10 +878,10 @@ impl WalletServer {
         {
             return Ok(authenticated::identity_error_to_tool_result(&error));
         }
-        if call_two && let Err(result) = self.verify_mainnet_freshness(&guard) {
+        if call_two && let Err(result) = self.verify_protected_freshness(&guard) {
             return Ok(result);
         }
-        let signer = match self.mainnet_enrolled_signer(&guard) {
+        let signer = match self.protected_enrolled_signer(&guard) {
             Ok(signer) => signer,
             Err(error) => return Ok(crate::tools::common::wallet_error_result(&error)),
         };
@@ -975,7 +975,7 @@ impl WalletServer {
         // authority. An approval requirement without a proof writes the
         // pending approval and returns it. A proof verifies through the gate.
         let mut witness: Option<stellar_agent_core::approval::witness::ApprovalWitness> = None;
-        let authority = match crate::tools::common::mainnet_authority(
+        let authority = match crate::tools::common::protected_authority(
             self,
             &dispatch,
             crate::tools::common::GatedApprovalKind::X402.expectation(subject),
@@ -1036,7 +1036,7 @@ impl WalletServer {
         // Policy authority pays in this call, so the startup proofs are
         // checked here, before any preparation.
         if matches!(authority, ProtectedAuthority::Policy(_))
-            && let Err(result) = self.verify_mainnet_freshness(&guard)
+            && let Err(result) = self.verify_protected_freshness(&guard)
         {
             return Ok(result);
         }
@@ -1096,7 +1096,7 @@ impl WalletServer {
                 };
                 // The sign-in waits for a foreign server, so the startup
                 // proofs are checked again before the payment is authorized.
-                if let Err(result) = self.verify_mainnet_freshness(&guard) {
+                if let Err(result) = self.verify_protected_freshness(&guard) {
                     return Ok(signed_result(result, &SignedRequest::default()));
                 }
                 Some((verified.into_parts(), report.latest_ledger))
@@ -2201,7 +2201,7 @@ impl<'a> X402AuthorizationAudit<'a> {
     fn with_dispatch(mut self, dispatch: &crate::tools::common::DispatchOutcome) -> Self {
         self.decision = dispatch.audit_decision();
         self.provenance = dispatch
-            .mainnet_decision()
+            .protected_decision()
             .map(stellar_agent_core::protected::decision::ProtectedDecision::provenance);
         self
     }
@@ -3230,7 +3230,7 @@ pub(crate) mod approval_tests {
     /// publication enabled. Each call queues its approval through the direct
     /// write, and no approval facade runs.
     #[cfg(feature = "mainnet-write")]
-    pub(crate) async fn off_mainnet_published_case() {
+    pub(crate) async fn standard_testnet_published_case() {
         use stellar_agent_network::policy_state::approvals::{
             ConsentEvidenceEnforcementGuard, facade_calls,
         };
@@ -4619,7 +4619,7 @@ mod tests {
     /// at the payload release stage; after it is consumed nothing is
     /// invalidated. Every failure withholds the payload under its own stage.
     #[test]
-    fn mainnet_release_failures_select_cleanup_and_withheld_stage() {
+    fn checked_release_failures_select_cleanup_and_withheld_stage() {
         use stellar_agent_network::checked::resolve::InvalidationStage;
         for (failure, cleanup, stage, withheld_at) in [
             (
@@ -5279,7 +5279,7 @@ mod tests {
         );
     }
     #[test]
-    fn mainnet_terminal_consumption_requires_a_present_record() {
+    fn checked_terminal_consumption_requires_a_present_record() {
         assert!(require_terminal_consumption(Ok(true)).is_ok());
         assert_eq!(
             require_terminal_consumption(Ok(false)).unwrap_err().code(),
@@ -5290,7 +5290,7 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_approval_schema_keeps_fields_optional() {
+    fn approval_schema_keeps_fields_optional() {
         let schema = serde_json::to_value(schemars::schema_for!(X402CreatePaymentArgs)).unwrap();
         let properties = schema["properties"].as_object().unwrap();
         assert!(properties.contains_key("approval_nonce"));

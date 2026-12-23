@@ -101,7 +101,7 @@ fn without_credentials(raw: &str) -> String {
 /// named requirement; the same body with its credential starts.
 #[test]
 #[serial]
-fn mainnet_presence_requires_approval_credentials_at_startup() {
+fn presence_requires_approval_credentials_at_startup() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     assert!(
         home.path()

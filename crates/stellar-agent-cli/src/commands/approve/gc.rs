@@ -254,7 +254,7 @@ mod tests {
     use stellar_agent_mpp::AuthorizationStatus;
     use stellar_agent_network::policy_state::approvals::ApprovalState;
 
-    async fn mainnet_join_case(state: ApprovalState, collect: bool) {
+    async fn protected_join_case(state: ApprovalState, collect: bool) {
         use stellar_agent_core::profile::caip2::Caip2;
         for (chain, disabled) in [
             (Caip2::Mainnet, false),
@@ -343,19 +343,19 @@ mod tests {
         );
     }
 
-    macro_rules! mainnet_join {
+    macro_rules! protected_join {
         ($name:ident, $state:ident, $collect:expr) => {
             #[tokio::test]
             #[serial_test::serial(mainnet_clock)]
             #[serial]
             async fn $name() {
-                mainnet_join_case(ApprovalState::$state, $collect).await;
+                protected_join_case(ApprovalState::$state, $collect).await;
             }
         };
     }
-    mainnet_join!(join_mainnet_pending, Pending, false);
-    mainnet_join!(join_mainnet_consumed, Consumed, true);
-    mainnet_join!(join_mainnet_revoked, Revoked, false);
+    protected_join!(join_protected_pending, Pending, false);
+    protected_join!(join_protected_consumed, Consumed, true);
+    protected_join!(join_protected_revoked, Revoked, false);
 
     async fn mpp_join_case(status: AuthorizationStatus, collect: bool) {
         let entry = make_entry(DEFAULT_TTL_MS);

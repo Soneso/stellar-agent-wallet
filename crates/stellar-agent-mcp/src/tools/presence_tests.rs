@@ -789,7 +789,7 @@ mod producers {
         let path = store_path(&run.f).with_file_name("operator.producer.lock");
         let observer = observe_commit(move |_| {
             let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "tools::mainnet_presence_tests::producers::concurrent_preparations_converge_on_the_winner", "--nocapture"])
+                .args(["--exact", "tools::presence_tests::producers::concurrent_preparations_converge_on_the_winner", "--nocapture"])
                 .env(CHILD, &path).output().unwrap();
             assert!(
                 child.status.success(),
@@ -2058,8 +2058,8 @@ mod producers {
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
-    async fn x402_tools_off_mainnet_call_no_facade() {
-        crate::tools::x402_create_payment::approval_tests::off_mainnet_published_case().await;
+    async fn x402_tools_on_standard_testnet_call_no_facade() {
+        crate::tools::x402_create_payment::approval_tests::standard_testnet_published_case().await;
     }
 
     mod payment {
@@ -3614,7 +3614,7 @@ async fn refused_commit(run: &ClassicRun, args: serde_json::Value) -> serde_json
 #[serial_test::serial(keyring)]
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
-async fn mainnet_presence_failures_are_indistinguishable() {
+async fn presence_failures_are_indistinguishable() {
     let run = ClassicRun::new(Tool::Pay).await;
     let xdr = run.args["envelope_xdr"].as_str().unwrap().to_owned();
     let genuine = run.args["approval_attestation"]
@@ -4314,7 +4314,7 @@ async fn mcp_approve_browser_round_trip_records_before_signing() {
 /// run it decides commits an envelope record.
 mod durable_gate {
     use super::*;
-    use crate::tools::common::{SuppliedProof, approval_consumed_error, mainnet_authority};
+    use crate::tools::common::{SuppliedProof, approval_consumed_error, protected_authority};
     use stellar_agent_core::approval::subject::approval_subject_classic;
     use stellar_agent_network::checked::authority::{AuthorityRefusal, ProtectedAuthority};
     use stellar_agent_network::policy_state::approvals::facade_calls;
@@ -4355,7 +4355,7 @@ mod durable_gate {
     ) -> Gate {
         let xdr = run.args["envelope_xdr"].as_str().unwrap();
         let mut witness = None;
-        let result = mainnet_authority(
+        let result = protected_authority(
             &run.f.server,
             outcome,
             GatedApprovalKind::Payment.expectation(approval_subject_classic(xdr)),
@@ -4665,7 +4665,7 @@ mod durable_gate {
             let run = ClassicRun::new(Tool::Pay).await;
             let run = if envelope { run.envelope_route() } else { run };
             let server = &run.f.server;
-            let policy = server.current_mainnet_policy().unwrap();
+            let policy = server.current_protected_policy().unwrap();
             let decision = pay_decision(&run).await;
             let business = BusinessId::parse(run.args["business_id"].as_str().unwrap()).unwrap();
             let Some(LookupOutcome::Resumable(handle)) = server
@@ -4704,7 +4704,7 @@ mod durable_gate {
                     &expected,
                     intent
                         .as_ref()
-                        .map(|intent| (intent, decision.mainnet_decision().unwrap())),
+                        .map(|intent| (intent, decision.protected_decision().unwrap())),
                     policy,
                     operation,
                 );
@@ -4761,7 +4761,7 @@ mod durable_gate {
         let audit = std::fs::read(&profile.audit_log_path).ok();
         for _ in 0..2 {
             let found = server.classic_commit_lookup(
-                server.current_mainnet_policy(),
+                server.current_protected_policy(),
                 OperationKind::Pay,
                 Some(&BusinessId::parse(run.args["business_id"].as_str().unwrap()).unwrap()),
                 xdr,
@@ -4885,7 +4885,7 @@ mod durable_gate {
                 &presented,
                 &expected,
                 None,
-                server.current_mainnet_policy().unwrap(),
+                server.current_protected_policy().unwrap(),
                 Some(run.operation_id()),
             )
         };

@@ -166,7 +166,7 @@ pub(crate) struct PinnedClock {
 pub(crate) struct ClockHand {
     /// The mainnet override, `None` after the drop. Its lock orders each move
     /// against the drop.
-    mainnet: Mutex<Option<TestClockGuard>>,
+    authorization: Mutex<Option<TestClockGuard>>,
 }
 
 impl ClockHand {
@@ -179,7 +179,7 @@ impl ClockHand {
     /// drop waits for `next_ms`, so it can read the state of the test. It must
     /// not move the clocks itself, because the lock is held.
     pub(crate) fn update(&self, next_ms: impl FnOnce() -> u64) {
-        if let Some(mainnet) = &*self.mainnet.lock().unwrap() {
+        if let Some(mainnet) = &*self.authorization.lock().unwrap() {
             let now_ms = next_ms();
             mainnet.set(now_ms);
             PINNED_WALL_MS.store(now_ms, Ordering::SeqCst);
@@ -188,8 +188,8 @@ impl ClockHand {
 
     /// Moves the mainnet clock alone to `now_ms`.
     #[cfg(feature = "mainnet-write")]
-    pub(crate) fn set_mainnet(&self, now_ms: u64) {
-        if let Some(mainnet) = &*self.mainnet.lock().unwrap() {
+    pub(crate) fn set_authorization(&self, now_ms: u64) {
+        if let Some(mainnet) = &*self.authorization.lock().unwrap() {
             mainnet.set(now_ms);
         }
     }
@@ -206,7 +206,7 @@ impl PinnedClock {
                 }),
             )),
             hand: Arc::new(ClockHand {
-                mainnet: Mutex::new(Some(mainnet)),
+                authorization: Mutex::new(Some(mainnet)),
             }),
         }
     }
@@ -217,7 +217,7 @@ impl Drop for PinnedClock {
         // A panic inside `update` poisons the lock; the clocks still end here.
         let mut mainnet = self
             .hand
-            .mainnet
+            .authorization
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         PINNED_WALL_MS.store(0, Ordering::SeqCst);

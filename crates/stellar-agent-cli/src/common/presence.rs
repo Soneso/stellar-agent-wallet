@@ -1,6 +1,6 @@
 //! The presence adapter of the CLI protected consent paths.
 //!
-//! [`acquire_mainnet_presence`] obtains the verified WebAuthn presence that a
+//! [`acquire_presence`] obtains the verified WebAuthn presence that a
 //! protected consent records: a fresh assertion with user presence and user
 //! verification from an approval credential in the owner-signed policy,
 //! over a challenge the core issues for one pending entry. Bare `approve`
@@ -123,18 +123,17 @@ impl OpenMode {
 /// # Errors
 ///
 /// Returns browser-required, canceled, expired, or a sealed-verifier refusal.
-pub(crate) async fn acquire_mainnet_presence(
+pub(crate) async fn acquire_presence(
     entry: &PendingApproval,
     context: &ApprovalContext,
     authority: &PresenceApprovalAuthority,
     store_path: &Path,
 ) -> Result<VerifiedPresence, WalletError> {
-    acquire_mainnet_presence_with_mode(entry, context, authority, store_path, OpenMode::Private)
-        .await
+    acquire_presence_with_mode(entry, context, authority, store_path, OpenMode::Private).await
 }
 
 /// Obtains verified presence with the selected URL delivery mode.
-pub(crate) async fn acquire_mainnet_presence_with_mode(
+pub(crate) async fn acquire_presence_with_mode(
     entry: &PendingApproval,
     context: &ApprovalContext,
     authority: &PresenceApprovalAuthority,
@@ -1210,7 +1209,7 @@ mod tests {
     #[serial]
     async fn mainnet_browser_open_and_no_browser_refusal() {
         if crate::common::test_support::capture(
-            "common::mainnet_presence::tests::mainnet_browser_open_and_no_browser_refusal",
+            "common::presence::tests::mainnet_browser_open_and_no_browser_refusal",
         )
         .is_some()
         {
@@ -1218,7 +1217,7 @@ mod tests {
         }
         let fixture = ProtectedConsentFixture::new("main");
         let entry = fixture.payment(600_000);
-        let error = acquire_mainnet_presence(
+        let error = acquire_presence(
             &entry,
             &context(&fixture),
             &fixture.authority(),
@@ -1374,7 +1373,7 @@ mod tests {
         let context = context(&fixture);
         let authority = fixture.authority();
         let store_path = fixture.store_path();
-        let acquire = || acquire_mainnet_presence(&entry, &context, &authority, &store_path);
+        let acquire = || acquire_presence(&entry, &context, &authority, &store_path);
 
         let guard = driver::install(driver::fixture_credential());
         acquire().await.unwrap();

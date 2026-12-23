@@ -20,7 +20,7 @@ const INPUT_UNAVAILABLE: (&str, &str) = (
     "profile.policy_input_unavailable",
     "The policy body cannot be read.",
 );
-const MAINNET_REQUIRED: (&str, &str) = (
+const PROTECTED_REQUIRED: (&str, &str) = (
     "approve.operator_open_mainnet_required",
     "Operator-open requires a protected profile.",
 );
@@ -176,7 +176,10 @@ pub(in crate::commands) fn guard_consent_operator_open(
     profile: &Profile,
 ) -> Result<(), Envelope<()>> {
     if !profile.protection_requirements().is_protected() {
-        return Err(Envelope::err_raw(MAINNET_REQUIRED.0, MAINNET_REQUIRED.1));
+        return Err(Envelope::err_raw(
+            PROTECTED_REQUIRED.0,
+            PROTECTED_REQUIRED.1,
+        ));
     }
     let path = default_policy_dir()
         .map_err(|_| Envelope::err_raw(INPUT_UNAVAILABLE.0, INPUT_UNAVAILABLE.1))?
@@ -598,7 +601,7 @@ pub(crate) mod tests {
                 .error
                 .unwrap()
                 .code,
-            MAINNET_REQUIRED.0
+            PROTECTED_REQUIRED.0
         );
     }
 
@@ -693,7 +696,7 @@ pub(crate) mod tests {
     /// with `policy.mainnet_table_on_testnet`, matching signing.
     #[test]
     #[serial_test::serial]
-    fn policy_check_refuses_mainnet_table_on_testnet() {
+    fn policy_check_refuses_protections_table_on_standard() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
         let testnet = Profile::builder_testnet_named("main", "s", "a", "n", "b").build();

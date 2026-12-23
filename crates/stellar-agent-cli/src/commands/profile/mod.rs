@@ -34,7 +34,7 @@ mod apply_fragment;
 pub(super) mod audit_emit;
 pub(crate) mod bind_signer;
 mod delete;
-pub(crate) mod enable_mainnet;
+pub(crate) mod enable_protections;
 pub(crate) mod enroll_owner_key;
 mod enroll_rpc_credential;
 pub(crate) mod enroll_signer;
@@ -107,7 +107,7 @@ pub(crate) enum ProfileSubcommand {
     BindSigner(bind_signer::BindSignerArgs),
     /// Bind a named protected profile to this installation and signed policy.
     #[command(visible_alias = "enable-mainnet")]
-    EnableProtections(enable_mainnet::EnableMainnetArgs),
+    EnableProtections(enable_protections::EnableProtectionsArgs),
     /// Create and persist a new profile TOML.
     ///
     /// Mints a profile with per-profile-derived keyring entry
@@ -272,7 +272,7 @@ pub(crate) async fn run(args: &ProfileArgs) -> i32 {
         },
         ProfileSubcommand::ApplyFragment(a) => apply_fragment::run(a),
         ProfileSubcommand::BindSigner(a) => bind_signer::run(a).await,
-        ProfileSubcommand::EnableProtections(a) => enable_mainnet::run(a),
+        ProfileSubcommand::EnableProtections(a) => enable_protections::run(a),
         ProfileSubcommand::Init(a) => init::run(a).await,
         ProfileSubcommand::Delete(a) => delete::run(&a.name, a.protected).await,
         ProfileSubcommand::List(a) => list::run(a),

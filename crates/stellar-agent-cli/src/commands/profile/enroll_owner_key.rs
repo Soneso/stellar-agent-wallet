@@ -1739,7 +1739,7 @@ mod tests {
         #[derive(clap::Parser)]
         struct Command {
             #[command(flatten)]
-            args: super::super::enable_mainnet::EnableMainnetArgs,
+            args: super::super::enable_protections::EnableProtectionsArgs,
         }
         let policy = std::fs::read_to_string(&f.path).unwrap();
         let pinned = f.pin();
@@ -1751,7 +1751,7 @@ mod tests {
             )
             .unwrap();
             let mut audited = false;
-            let (refused, detail) = super::super::enable_mainnet::execute(
+            let (refused, detail) = super::super::enable_protections::execute(
                 &command.args,
                 "operator",
                 &loaded,

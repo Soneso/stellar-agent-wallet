@@ -6,13 +6,13 @@ use serde_json::{Value, json};
 use stellar_agent_core::policy::v1::{canonical::canonical_bytes, signature::digest};
 use stellar_agent_core::protocol_consts::MAX_TRANSACTION_OPERATIONS;
 
-use crate::commands::accounts::create::tests::mainnet_full as create;
-use crate::commands::claim::tests::mainnet_full as claim;
-use crate::commands::pay::tests::mainnet_full as pay;
-use crate::commands::trustline::tests::mainnet_full as trustline;
-use crate::common::mainnet_write_fixture::{
-    AGENT_SEED, DESTINATION, ISSUER, MainnetFixture, Spec, claim_rule, create_rule, pay_rule,
-    trustline_rule,
+use crate::commands::accounts::create::tests::protected_full as create;
+use crate::commands::claim::tests::protected_full as claim;
+use crate::commands::pay::tests::protected_full as pay;
+use crate::commands::trustline::tests::protected_full as trustline;
+use crate::common::protected_write_fixture::{
+    AGENT_SEED, DESTINATION, ISSUER, ProtectedWriteFixture, Spec, claim_rule, create_rule,
+    pay_rule, trustline_rule,
 };
 use crate::common::signer_ceremony::signer_resolutions_on_this_thread;
 use crate::test_rpc::ClassicRpc;
@@ -63,12 +63,16 @@ impl Verb {
         Spec::new(name).primary(self.ledger()).oracle(self.ledger())
     }
 
-    async fn run(self, fixture: &MainnetFixture) -> (i32, Value) {
+    async fn run(self, fixture: &ProtectedWriteFixture) -> (i32, Value) {
         self.run_as(fixture, None).await
     }
 
     /// Runs the verb on `fixture` under `business_id`, or under a fresh id.
-    async fn run_as(self, fixture: &MainnetFixture, business_id: Option<&str>) -> (i32, Value) {
+    async fn run_as(
+        self,
+        fixture: &ProtectedWriteFixture,
+        business_id: Option<&str>,
+    ) -> (i32, Value) {
         let id = |args_id: &mut Option<String>| {
             if let Some(business_id) = business_id {
                 *args_id = Some(business_id.to_owned());
@@ -76,7 +80,7 @@ impl Verb {
         };
         match self {
             Self::Pay => {
-                let mut args = pay::mainnet_args(fixture);
+                let mut args = pay::protected_args(fixture);
                 id(&mut args.business_id);
                 crate::common::render::take_rendered_for_test();
                 let code = pay::run_code(fixture, &args).await;
@@ -85,13 +89,13 @@ impl Verb {
                 (code, documents.into_iter().next().unwrap())
             }
             Self::Claim => {
-                let mut args = claim::mainnet_args(fixture);
+                let mut args = claim::protected_args(fixture);
                 id(&mut args.business_id);
                 let r = claim::run(fixture, &args).await;
                 (r.code, r.envelope)
             }
             Self::Create => {
-                let mut args = create::mainnet_args(fixture);
+                let mut args = create::protected_args(fixture);
                 id(&mut args.business_id);
                 crate::common::render::take_rendered_for_test();
                 let code = create::run_code(fixture, &args).await;
@@ -100,7 +104,7 @@ impl Verb {
                 (code, documents.into_iter().next().unwrap())
             }
             Self::Trustline => {
-                let mut args = trustline::mainnet_args(fixture);
+                let mut args = trustline::protected_args(fixture);
                 id(&mut args.business_id);
                 let r = trustline::run(fixture, &args).await;
                 (r.code, r.envelope)
@@ -200,7 +204,7 @@ async fn all_value_verbs_reach_shared_delivery_refusal() {
             Verb::Claim => ApprovedKind::Claim,
             Verb::Trustline => ApprovedKind::Trustline,
         };
-        let _hook = crate::common::mainnet_write::consent_test::on_witness(
+        let _hook = crate::common::protected_write::consent_test::on_witness(
             name,
             move |profile, witness| {
                 record_dropped_delivery_fixture(profile, witness);
@@ -251,7 +255,7 @@ async fn all_value_verbs_require_delivered_consent() {
         let fixture = verb.spec(names[0]).build().await;
         let enabled = std::rc::Rc::new(std::cell::RefCell::new(None));
         let at_consumer = enabled.clone();
-        let hook = crate::common::mainnet_write::consent_test::on_witness(
+        let hook = crate::common::protected_write::consent_test::on_witness(
             fixture.name,
             move |profile, witness| {
                 record_dropped_delivery_fixture(profile, witness);
@@ -347,8 +351,8 @@ async fn all_value_verbs_require_delivered_consent() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn cli_durable_state_envelopes() {
-    use crate::common::mainnet_confirm::commit_test;
-    use crate::common::mainnet_confirm::tests::committed::{hold_receipt, revoke};
+    use crate::common::protected_confirm::commit_test;
+    use crate::common::protected_confirm::tests::committed::{hold_receipt, revoke};
     use stellar_agent_core::approval::witness::ApprovedKind;
     use stellar_agent_network::policy_state::approvals::ConsentEvidenceEnforcementGuard;
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -452,9 +456,9 @@ mod delivered {
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]
     async fn cli_delivered_consent_before_signing() {
-        use crate::common::mainnet_confirm::commit_test;
-        use crate::common::mainnet_confirm::tests::committed::revoke;
-        use crate::common::mainnet_presence::driver;
+        use crate::common::presence::driver;
+        use crate::common::protected_confirm::commit_test;
+        use crate::common::protected_confirm::tests::committed::revoke;
         use stellar_agent_core::audit_log::writer::AuditWriterRegistry;
         use stellar_agent_network::policy_state::approvals::ConsentEvidenceEnforcementGuard;
         use stellar_agent_network::policy_state::{ApprovalStatus, PersistedWindowStore};
@@ -549,7 +553,7 @@ mod delivered {
             let _enabled = ConsentEvidenceEnforcementGuard::new(fixture.name, kind);
             let profile = fixture.profile();
             let owner = fixture.name.to_owned();
-            let _revoke = crate::common::mainnet_write::consent_test::on_witness(
+            let _revoke = crate::common::protected_write::consent_test::on_witness(
                 fixture.name,
                 move |_, witness| revoke(&profile, &owner, witness.nonce()),
             );
@@ -619,7 +623,7 @@ async fn activation_matrix_consumer_rows() {
                 "{kind:?} {name}: the compiled kind list enforces"
             );
             let _hook = unusable.then(|| {
-                crate::common::mainnet_write::consent_test::on_witness(
+                crate::common::protected_write::consent_test::on_witness(
                     fixture.name,
                     |profile, _| {
                         for suffix in [".outbox.evidence.0", ".outbox.evidence.1"] {
@@ -676,7 +680,7 @@ async fn activation_matrix_consumer_rows() {
 }
 
 /// Asserts the governing policy facts on the pending value row.
-pub(crate) fn assert_provenance(fixture: &MainnetFixture, approval: bool, index: u32) {
+pub(crate) fn assert_provenance(fixture: &ProtectedWriteFixture, approval: bool, index: u32) {
     let raw = std::fs::read_to_string(fixture.policy_path()).unwrap();
     let expected = stellar_agent_core::hex::encode(&digest(&canonical_bytes(&raw).unwrap()));
     assert_eq!(expected.len(), 64);
@@ -697,7 +701,7 @@ pub(crate) fn assert_provenance(fixture: &MainnetFixture, approval: bool, index:
 /// Asserts that the one inbox approval stays attested and unconsumed after a
 /// canonical send: its tombstone waits until the operation ends or its
 /// execution window passes, so a successor attempt keeps the consent.
-pub(crate) fn assert_consumption_owed(fixture: &MainnetFixture) {
+pub(crate) fn assert_consumption_owed(fixture: &ProtectedWriteFixture) {
     let entries = fixture.pending_entries();
     assert_eq!(entries.len(), 1, "{entries:?}");
     assert!(entries[0].attested, "{entries:?}");
@@ -708,7 +712,7 @@ pub(crate) fn assert_consumption_owed(fixture: &MainnetFixture) {
 }
 
 /// Asserts signature, authority, consent, and audit properties after submission.
-pub(crate) async fn assert_authorized(fixture: &MainnetFixture, approval: bool, index: u32) {
+pub(crate) async fn assert_authorized(fixture: &ProtectedWriteFixture, approval: bool, index: u32) {
     let sent = fixture.sent_envelopes().await;
     assert_eq!(sent.len(), 1);
     fixture.assert_signed_by_agent(&sent[0]);
@@ -771,7 +775,7 @@ fn every_value_verb_follows_the_decision() {
                     spec.rules(vec![verb.rule("allow", "")])
                 };
                 let mut fixture = spec.build().await;
-                fixture.present_with(crate::common::mainnet_presence::driver::credential(
+                fixture.present_with(crate::common::presence::driver::credential(
                     stellar_agent_test_support::webauthn::fixture_authenticator(),
                     if row == 1 { 5 } else { 1 },
                 ));
@@ -833,7 +837,7 @@ fn every_value_verb_follows_the_decision() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn every_value_verb_needs_presence_verified_against_the_signed_policy() {
-    use crate::common::mainnet_presence::driver::{
+    use crate::common::presence::driver::{
         Driver, credential, fixture_credential, over_another_challenge,
     };
     use stellar_agent_core::error::{ApprovalFailure, WalletError};
@@ -951,12 +955,12 @@ async fn require_approval_pending_row_carries_provenance() {
 #[serial_test::serial]
 async fn cli_policy_refusals_render_once_at_the_boundary() {
     use crate::commands::policy_engine::{
-        claim_policy_args, create_policy_args, evaluate_mainnet_policy, load_mainnet_policy_engine,
-        pay_policy_args, trustline_policy_args,
+        claim_policy_args, create_policy_args, evaluate_protected_policy,
+        load_protected_policy_engine, pay_policy_args, trustline_policy_args,
     };
-    use crate::common::mainnet_confirm::{CliAuthorityRefusal, render_authority_refusal};
-    use crate::common::mainnet_write::{checked_context, mainnet_profiles_dir};
-    use crate::common::mainnet_write_fixture::{NEW_ACCOUNT, TRUSTLINE_ASSET};
+    use crate::common::protected_confirm::{CliAuthorityRefusal, render_authority_refusal};
+    use crate::common::protected_write::{checked_context, protected_profiles_dir};
+    use crate::common::protected_write_fixture::{NEW_ACCOUNT, TRUSTLINE_ASSET};
     use stellar_agent_core::policy::ToolValueKind;
     use stellar_agent_core::profile::name::{ProfileNameSource, resolve_profile_name};
     use stellar_agent_core::protected::decision::ProtectedRefusal;
@@ -1003,12 +1007,12 @@ async fn cli_policy_refusals_render_once_at_the_boundary() {
                 Default::default(),
             )
             .unwrap();
-            let policy = load_mainnet_policy_engine(
+            let policy = load_protected_policy_engine(
                 verb.name(),
                 "policy.engine_unavailable",
                 &context,
                 ProfileNameSource::Flag,
-                &mainnet_profiles_dir().unwrap(),
+                &protected_profiles_dir().unwrap(),
             )
             .unwrap();
             let args = Value::Object(match verb {
@@ -1018,7 +1022,7 @@ async fn cli_policy_refusals_render_once_at_the_boundary() {
                 Verb::Trustline => trustline_policy_args(&fixture.agent.g, TRUSTLINE_ASSET),
             });
             let _clock = (case == 2).then(stellar_agent_core::policy::v1::criteria::state_store::set_policy_clock_error_for_test);
-            let Err(refusal) = evaluate_mainnet_policy(
+            let Err(refusal) = evaluate_protected_policy(
                 &policy.verified,
                 context.profile(),
                 verb.tool(),
@@ -1080,7 +1084,7 @@ async fn cli_policy_refusals_render_once_at_the_boundary() {
     }
     let source = include_str!("../commands/policy_engine.rs");
     let start = source
-        .find("pub(crate) fn evaluate_mainnet_policy(")
+        .find("pub(crate) fn evaluate_protected_policy(")
         .unwrap();
     let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
     assert!(!body.contains("Envelope"));
@@ -1089,7 +1093,7 @@ async fn cli_policy_refusals_render_once_at_the_boundary() {
     assert!(body.contains("ProtectedAuthority::from_decision(&decision, None)"));
     assert!(body.contains("AuthorityRefusal::Internal(error)"));
     let source = include_str!("../commands/pay.rs");
-    let start = source.find("evaluate_mainnet_policy(").unwrap();
+    let start = source.find("evaluate_protected_policy(").unwrap();
     let boundary = &source[start..start + source[start..].find("\n}").unwrap()];
     assert_eq!(boundary.matches("render_authority_refusal(").count(), 1);
 }
@@ -1114,19 +1118,16 @@ async fn every_value_verb_refuses_without_a_valid_attestation_before_the_signer(
     ];
     for (verb, name) in Verb::ALL.into_iter().zip(names) {
         let mut fixture = verb.spec(name).build().await;
-        let cases: [(&str, &str, crate::common::mainnet_presence::driver::Driver); 3] = [
+        let cases: [(&str, &str, crate::common::presence::driver::Driver); 3] = [
             (
                 "presence only",
                 "approval.presence_invalid",
-                crate::common::mainnet_presence::driver::credential(
-                    fixture_authenticator(),
-                    FLAG_UP,
-                ),
+                crate::common::presence::driver::credential(fixture_authenticator(), FLAG_UP),
             ),
             (
                 "unpinned credential",
                 "approval.presence_invalid",
-                crate::common::mainnet_presence::driver::credential(
+                crate::common::presence::driver::credential(
                     TestAuthenticator::from_seed([0x33; 32], vec![0x44; 16]),
                     FLAG_UP | FLAG_UV,
                 ),
@@ -1155,7 +1156,7 @@ async fn every_value_verb_refuses_without_a_valid_attestation_before_the_signer(
                 "{context}: no consent"
             );
         }
-        fixture.present_with(crate::common::mainnet_presence::driver::fixture_credential());
+        fixture.present_with(crate::common::presence::driver::fixture_credential());
         let before = signer_resolutions_on_this_thread();
         let (exit, envelope) = verb.run(&fixture).await;
         assert_eq!(exit, 0, "{} attested: {envelope}", verb.name());
@@ -1168,7 +1169,7 @@ async fn every_value_verb_refuses_without_a_valid_attestation_before_the_signer(
 /// resolution, no ceremony, no pending entry and nothing sent.
 async fn assert_refused_before_confirmation(
     context: &str,
-    fixture: &MainnetFixture,
+    fixture: &ProtectedWriteFixture,
     exit: i32,
     envelope: &Value,
     code: &str,
@@ -1255,7 +1256,7 @@ fn every_value_verb_refuses_without_the_signed_policy_or_enablement() {
             )
             .await;
             std::fs::write(fixture.policy_path(), policy).unwrap();
-            fixture.present_with(crate::common::mainnet_presence::driver::fixture_credential());
+            fixture.present_with(crate::common::presence::driver::fixture_credential());
             let (exit, envelope) = verb.run(&fixture).await;
             assert_eq!(exit, 0, "{context} restored: {envelope}");
             assert_eq!(fixture.sent_envelopes().await.len(), 1, "{context}");
@@ -1286,7 +1287,7 @@ fn every_value_verb_refuses_without_the_signed_policy_or_enablement() {
                 .unwrap()
                 .set_password(&value)
                 .unwrap();
-            fixture.present_with(crate::common::mainnet_presence::driver::fixture_credential());
+            fixture.present_with(crate::common::presence::driver::fixture_credential());
             let (exit, envelope) = verb.run(&fixture).await;
             assert_eq!(exit, 0, "{context} restored: {envelope}");
             assert_eq!(fixture.sent_envelopes().await.len(), 1, "{context}");
@@ -1295,7 +1296,7 @@ fn every_value_verb_refuses_without_the_signed_policy_or_enablement() {
 }
 
 /// Whether the stored window still holds the reservation `id`.
-fn holds(fixture: &MainnetFixture, id: &str) -> bool {
+fn holds(fixture: &ProtectedWriteFixture, id: &str) -> bool {
     stellar_agent_network::policy_state::PersistedWindowStore::for_profile(fixture.name)
         .pending_reservations(&fixture.profile())
         .unwrap()
@@ -1312,7 +1313,7 @@ fn holds(fixture: &MainnetFixture, id: &str) -> bool {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn every_value_verb_verifies_the_enablement_before_its_reconcile_pass() {
-    use crate::common::mainnet_write_fixture::{ORACLE_HOST, PRIMARY_HOST};
+    use crate::common::protected_write_fixture::{ORACLE_HOST, PRIMARY_HOST};
     const HOLD: &str = "e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3";
     const TX: &str = "f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4";
     let names = [
@@ -1329,7 +1330,7 @@ async fn every_value_verb_verifies_the_enablement_before_its_reconcile_pass() {
             let context = format!("{} with a moved {binding}", verb.name());
             let mut fixture = verb.spec(name).build().await;
             fixture.seed_expired_hold(HOLD, TX);
-            let restore = |fixture: &MainnetFixture| {
+            let restore = |fixture: &ProtectedWriteFixture| {
                 if binding == "on_disk_host" {
                     fixture.set_stored_rpc_url(&format!("https://{PRIMARY_HOST}"));
                 } else {
@@ -1377,7 +1378,7 @@ async fn every_value_verb_verifies_the_enablement_before_its_reconcile_pass() {
             );
 
             restore(&fixture);
-            fixture.present_with(crate::common::mainnet_presence::driver::fixture_credential());
+            fixture.present_with(crate::common::presence::driver::fixture_credential());
             let (exit, envelope) = verb.run(&fixture).await;
             assert_eq!(exit, 0, "{context} restored: {envelope}");
             assert!(
@@ -1402,7 +1403,7 @@ impl SignedBrowser {
     async fn login() -> Self {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let address = loop {
-            if let Some(address) = crate::common::mainnet_presence::bound_listener::take() {
+            if let Some(address) = crate::common::presence::bound_listener::take() {
                 break address;
             }
             assert!(std::time::Instant::now() < deadline, "the listener binds");
@@ -1554,7 +1555,7 @@ async fn every_value_verb_commits_on_consent_at_the_signed_origin() {
         let context = verb.name();
         let mut fixture = verb.spec(name).signed_origin().build().await;
         fixture.present_at_signed_origin();
-        crate::common::mainnet_presence::bound_listener::take();
+        crate::common::presence::bound_listener::take();
         let before = signer_resolutions_on_this_thread();
         let id = crate::common::business_entry::fresh_business_id();
         let run = verb.run_as(&fixture, Some(&id));
@@ -1688,7 +1689,7 @@ async fn every_value_verb_commits_on_consent_at_the_signed_origin() {
 
 /// The durable approval record of `nonce` on `fixture`.
 fn durable_record(
-    fixture: &MainnetFixture,
+    fixture: &ProtectedWriteFixture,
     nonce: &str,
 ) -> stellar_agent_network::policy_state::WireApproval {
     use stellar_agent_network::policy_state::{ApprovalStatus, PersistedWindowStore};
@@ -1704,7 +1705,7 @@ fn durable_record(
 
 /// Ends the process-wide state of `fixture`'s profile, as a new CLI process
 /// starts without it: the cached audit writer of the profile name goes.
-fn restart(fixture: &MainnetFixture) {
+fn restart(fixture: &ProtectedWriteFixture) {
     stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(fixture.name);
 }
 
@@ -1734,7 +1735,7 @@ async fn every_value_verb_keeps_its_approval_across_a_restart() {
         let id = "durable-approval";
         let mut fixture = verb.spec(name).build().await;
 
-        fixture.present_with(|_: &crate::common::mainnet_presence::driver::Ceremony| {
+        fixture.present_with(|_: &crate::common::presence::driver::Ceremony| {
             Err(WalletError::Approval(ApprovalFailure::PresenceCanceled))
         });
         let (exit, envelope) = verb.run_as(&fixture, Some(id)).await;
@@ -1916,7 +1917,7 @@ async fn single_use_row(verb: Verb, name: &'static str) {
         );
 
         restart(&fixture);
-        fixture.present_with(|_: &crate::common::mainnet_presence::driver::Ceremony| {
+        fixture.present_with(|_: &crate::common::presence::driver::Ceremony| {
             Err(WalletError::Approval(ApprovalFailure::PresenceCanceled))
         });
         let before = signer_resolutions_on_this_thread();
@@ -1965,7 +1966,7 @@ async fn single_use_row(verb: Verb, name: &'static str) {
 /// consented and before its authorization mint. Returns the approval nonce.
 async fn consent_without_commit(
     verb: Verb,
-    fixture: &mut MainnetFixture,
+    fixture: &mut ProtectedWriteFixture,
     business_id: &str,
 ) -> String {
     let held = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -1973,13 +1974,13 @@ async fn consent_without_commit(
     let window = fixture.window_path();
     let key = fixture.profile().policy_window_state_key_id.clone();
     let _hook =
-        crate::common::mainnet_write::consent_test::on_witness(fixture.name, move |_, _| {
+        crate::common::protected_write::consent_test::on_witness(fixture.name, move |_, _| {
             holder.replace(Some(
                 stellar_agent_core::policy::state_lock::WindowStoreLock::acquire_for(&window, &key)
                     .unwrap(),
             ));
         });
-    fixture.present_with(crate::common::mainnet_presence::driver::fixture_credential());
+    fixture.present_with(crate::common::presence::driver::fixture_credential());
     let (exit, envelope) = verb.run_as(fixture, Some(business_id)).await;
     held.replace(None);
     assert_eq!(
@@ -1996,7 +1997,7 @@ async fn consent_without_commit(
 
 /// The slot kind of `fixture`'s operation record under `business_id`.
 fn slot_kind(
-    fixture: &MainnetFixture,
+    fixture: &ProtectedWriteFixture,
     business_id: &str,
 ) -> stellar_agent_network::policy_state::SlotKind {
     use stellar_agent_network::policy_state::{BusinessId, OperationStatus, PersistedWindowStore};
@@ -2039,7 +2040,7 @@ async fn canonical_mint_preserves_delivery_readiness_and_entry_order_on_cli_verb
         let fixture = verb.spec(names[0]).build().await;
         let enabled = std::rc::Rc::new(std::cell::RefCell::new(None));
         let at_consumer = enabled.clone();
-        let hook = crate::common::mainnet_write::consent_test::on_witness(
+        let hook = crate::common::protected_write::consent_test::on_witness(
             fixture.name,
             move |profile, witness| {
                 record_dropped_delivery_fixture(profile, witness);
@@ -2091,7 +2092,7 @@ async fn canonical_mint_preserves_delivery_readiness_and_entry_order_on_cli_verb
 
 /// Revokes the approval `nonce` of `fixture` through `approve revoke` and
 /// asserts that it exits 0 with the revoked view.
-async fn revoke_through_the_cli(fixture: &MainnetFixture, nonce: &str) {
+async fn revoke_through_the_cli(fixture: &ProtectedWriteFixture, nonce: &str) {
     crate::common::render::take_rendered_for_test();
     let exit =
         crate::commands::approve::revoke::run(&crate::commands::approve::revoke::RevokeArgs {
@@ -2106,7 +2107,7 @@ async fn revoke_through_the_cli(fixture: &MainnetFixture, nonce: &str) {
 }
 
 /// The rows of `fixture`'s audit log whose kind starts with `value_action`.
-fn value_rows(fixture: &MainnetFixture) -> Vec<Value> {
+fn value_rows(fixture: &ProtectedWriteFixture) -> Vec<Value> {
     std::fs::read_to_string(&fixture.profile().audit_log_path)
         .unwrap_or_default()
         .lines()
@@ -2120,7 +2121,7 @@ fn value_rows(fixture: &MainnetFixture) -> Vec<Value> {
 }
 
 /// Asserts the one `approval_revoked` row of `fixture`, for `nonce`.
-fn assert_one_revocation_row(context: &str, fixture: &MainnetFixture, nonce: &str) {
+fn assert_one_revocation_row(context: &str, fixture: &ProtectedWriteFixture, nonce: &str) {
     let rows = fixture.audit_rows("approval_revoked");
     assert_eq!(rows.len(), 1, "{context}: {rows:?}");
     assert!(
@@ -2412,7 +2413,7 @@ async fn sep10_double() -> wiremock::MockServer {
 }
 
 impl Verb {
-    fn prepare_args(self, fixture: &MainnetFixture) -> Value {
+    fn prepare_args(self, fixture: &ProtectedWriteFixture) -> Value {
         let mut args = self.arguments(
             &fixture.agent.g,
             "2 XLM",
@@ -2439,8 +2440,8 @@ impl Verb {
 }
 
 /// The MCP server of `fixture`'s profile, routed to its endpoints.
-fn mcp_server(fixture: &MainnetFixture) -> stellar_agent_mcp::server::WalletServer {
-    use crate::common::mainnet_write_fixture::{ORACLE_HOST, PRIMARY_HOST};
+fn mcp_server(fixture: &ProtectedWriteFixture) -> stellar_agent_mcp::server::WalletServer {
+    use crate::common::protected_write_fixture::{ORACLE_HOST, PRIMARY_HOST};
     stellar_agent_mcp::server::WalletServer::new_with_selection_and_routes_for_test(
         fixture.profile(),
         stellar_agent_core::profile::name::ProfileNameSource::Flag,
@@ -2481,7 +2482,7 @@ async fn every_mcp_commit_refuses_a_revoked_approval() {
             .as_str()
             .unwrap_or_else(|| panic!("{context}: {prepared}"))
             .to_owned();
-        fixture.present_with(crate::common::mainnet_presence::driver::fixture_credential());
+        fixture.present_with(crate::common::presence::driver::fixture_credential());
         let attestation =
             approve_through_the_cli(fixture.name, fixture.approval_store_path(), &nonce).await;
         revoke_through_the_cli(&fixture, &nonce).await;
@@ -2522,7 +2523,7 @@ async fn every_mcp_commit_refuses_a_revoked_approval() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn every_mcp_gate_pass_needs_a_fresh_enablement() {
-    use crate::common::mainnet_write_fixture::{ORACLE_HOST, PRIMARY_HOST};
+    use crate::common::protected_write_fixture::{ORACLE_HOST, PRIMARY_HOST};
     const HOLD: &str = "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5";
     const TX: &str = "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6";
     let names = [
@@ -2683,7 +2684,7 @@ async fn an_mcp_gate_without_an_enablement_record_runs_no_settlement_step() {
 /// rule that requires approval for the tool, with one business id.
 struct X402Row {
     authenticated: bool,
-    fixture: MainnetFixture,
+    fixture: ProtectedWriteFixture,
     server: stellar_agent_mcp::server::WalletServer,
     _sep10: wiremock::MockServer,
     requirements: String,
@@ -2811,7 +2812,7 @@ async fn x402_refuses_a_revoked_approval(authenticated: bool) {
     let context = row.context();
     let nonce = row.prepare().await;
     row.fixture
-        .present_with(crate::common::mainnet_presence::driver::fixture_credential());
+        .present_with(crate::common::presence::driver::fixture_credential());
     let attestation =
         approve_through_the_cli(row.fixture.name, row.fixture.approval_store_path(), &nonce).await;
     let fixture = &row.fixture;
@@ -2848,7 +2849,7 @@ async fn x402_refuses_a_revoked_approval(authenticated: bool) {
 /// consents on the approval's page. Returns the attestation, or the
 /// command's refusal.
 async fn approve_at_the_signed_origin(
-    fixture: &mut MainnetFixture,
+    fixture: &mut ProtectedWriteFixture,
     nonce: &str,
 ) -> Result<String, String> {
     use clap::Parser as _;
@@ -2858,7 +2859,7 @@ async fn approve_at_the_signed_origin(
         args: crate::commands::approve::ApproveArgs,
     }
     fixture.present_at_signed_origin();
-    crate::common::mainnet_presence::bound_listener::take();
+    crate::common::presence::bound_listener::take();
     crate::common::render::take_rendered_for_test();
     let parsed =
         Approve::try_parse_from(["approve", "--id", nonce, "--profile", fixture.name]).unwrap();
@@ -2899,7 +2900,7 @@ async fn approve_at_the_signed_origin(
 /// relying party.
 fn signed_origin_consent_failures(
     context: &str,
-    fixture: &MainnetFixture,
+    fixture: &ProtectedWriteFixture,
     nonce: &str,
 ) -> Vec<String> {
     use stellar_agent_core::approval::protected_fixtures::{SIGNED_ORIGIN, SIGNED_RP_ID};
@@ -3019,7 +3020,7 @@ mod publication {
         ApprovalStatus, ConsentEvidenceEnforcementGuard, UnreadableSiblingProfile,
     };
 
-    fn fill_scope(fixture: &MainnetFixture) {
+    fn fill_scope(fixture: &ProtectedWriteFixture) {
         let profile = fixture.profile();
         let writer =
             crate::commands::value_audit::require_value_audit_writer(&profile, fixture.name)

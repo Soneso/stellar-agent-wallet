@@ -1,5 +1,5 @@
 use super::*;
-use crate::common::mainnet_confirm::tests::{
+use crate::common::protected_confirm::tests::{
     canonical_consent_tests::{park_staged, staged},
     confirmation_fixture,
 };
@@ -30,7 +30,7 @@ fn canonical_installed_provider_and_completion_use_authenticated_records() {
             let (intent, summary, handle) = staged(&fixture, &context, kind, MemoFact::None, 0);
             let entry = park_staged(&fixture, &context, &intent, &summary, &handle);
             let current = fixture.authority().load_current().unwrap();
-            let lookup = crate::common::mainnet_presence::StoredIntents::new(
+            let lookup = crate::common::presence::StoredIntents::new(
                 &fixture.store_path(),
                 fixture.name(),
             );

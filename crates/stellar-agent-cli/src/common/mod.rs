@@ -52,23 +52,23 @@ pub(crate) mod identity_fixture;
 #[cfg(test)]
 pub(crate) mod installation_key_fixture;
 pub(crate) mod intent_summary;
-#[cfg(all(test, feature = "mainnet-write"))]
-pub(crate) mod mainnet_authority_tests;
-pub(crate) mod mainnet_confirm;
-pub(crate) mod mainnet_presence;
-pub(crate) mod mainnet_write;
-#[cfg(all(test, feature = "mainnet-write"))]
-pub(crate) mod mainnet_write_fixture;
 pub(super) mod network;
 #[cfg(all(test, feature = "mainnet-write"))]
 mod operation_replay_tests;
 #[cfg(test)]
 #[allow(dead_code, reason = "shared across acceptance and process tests")]
 pub(crate) mod payment_proof;
+pub(crate) mod presence;
 pub(crate) mod private_open;
 pub(super) mod profile_access;
 #[cfg(all(test, feature = "mainnet-write"))]
 mod proof_row_status_tests;
+#[cfg(all(test, feature = "mainnet-write"))]
+pub(crate) mod protected_authority_tests;
+pub(crate) mod protected_confirm;
+pub(crate) mod protected_write;
+#[cfg(all(test, feature = "mainnet-write"))]
+pub(crate) mod protected_write_fixture;
 #[cfg(test)]
 pub(crate) mod refusal_fixture;
 #[cfg(test)]

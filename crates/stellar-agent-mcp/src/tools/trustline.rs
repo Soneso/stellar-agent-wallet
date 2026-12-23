@@ -286,7 +286,7 @@ impl WalletServer {
             &key,
             &stellar_agent_core::approval::AttestationBinding::new(&profile_name, network),
             self.security_profile().protection_requirements(),
-            self.current_mainnet_policy(),
+            self.current_protected_policy(),
             code,
             issuer,
             now_ms,

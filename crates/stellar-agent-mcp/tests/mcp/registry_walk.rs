@@ -1450,7 +1450,7 @@ fn write_audit_routes_both_branches_through_the_keyed_preflight() {
 /// route dispatches to the gated tool router with the payment context, and
 /// the router's payment arm calls `stellar_pay_commit_impl` with it. That
 /// handler runs every way of a payment through `commit_payment`, which reads the
-/// approval through `mainnet_authority` or the testnet gate, acquires the
+/// approval through `protected_authority` or the testnet gate, acquires the
 /// writer through `write_audit`, takes the grant lease, and only then signs
 /// through `sign_and_submit_classic`, which consumes the nonce after its own
 /// checks and before it resolves or signs.
@@ -1563,9 +1563,9 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
         "pub(super) async fn sign_and_submit_classic<",
         &[
             "audit.ok_or_else(",
-            "let signer = server.mainnet_enrolled_signer(",
+            "let signer = server.protected_enrolled_signer(",
             "consume(request.restriction",
-            "  server.mainnet_enrolled_signer(",
+            "  server.protected_enrolled_signer(",
             "resolve_canonical_tx_sign(",
             "begin_canonical_attempt(",
             "resolve_tx_sign(",
@@ -1732,7 +1732,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
     let pay = include_str!("../../src/tools/pay.rs");
     // The mainnet wrapper, then the testnet gate, read the approval
     // before the writer is acquired.
-    for read in ["mainnet_authority(", "verify_attestation_gate("] {
+    for read in ["protected_authority(", "verify_attestation_gate("] {
         assert_called_between(
             "pay.rs",
             pay,
@@ -1768,7 +1768,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
             &[
                 "enrolled_keyring_signer(",
                 "lazy_signer_from_keyring(",
-                "mainnet_enrolled_signer(",
+                "protected_enrolled_signer(",
             ],
         );
     }
@@ -1778,7 +1778,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
         "pub(super) async fn sign_and_submit_classic<",
         &[
             "audit.ok_or_else(",
-            "mainnet_enrolled_signer(",
+            "protected_enrolled_signer(",
             "lazy_signer_from_keyring(",
             "enrolled_keyring_signer(",
         ],
@@ -1790,7 +1790,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
         x402,
         payment,
         &[
-            "mainnet_authority(",
+            "protected_authority(",
             "let audit = match audit_readiness(",
             ".x402_sign_in(",
             "let readiness = match audit_readiness(",
@@ -1809,16 +1809,16 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
 /// The mainnet authority wrapper verifies a presented proof through the
 /// subject gate and derives every authority through `from_decision`.
 #[test]
-fn every_mainnet_authority_wrapper_calls_its_subject_gate() {
+fn every_protected_authority_wrapper_calls_its_subject_gate() {
     let body = stellar_agent_test_support::source_order::function_body(
         "common.rs",
         include_str!("../../src/tools/common.rs"),
-        "pub(super) async fn mainnet_authority<",
+        "pub(super) async fn protected_authority<",
     );
     for call in ["verify_attestation_subject_gate(", "from_decision("] {
         assert!(
             body.contains(call),
-            "common.rs: `mainnet_authority` must call `{call}`"
+            "common.rs: `protected_authority` must call `{call}`"
         );
     }
 }

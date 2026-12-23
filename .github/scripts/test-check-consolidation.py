@@ -1417,7 +1417,7 @@ def case_scanner_rows(m, tmp):
     fixture.change({SCAN: scan_source('abc')})
     expect(fixture.pair_errors(parent), f'pair: {SCAN} allowlist ALLOWED rose to 3', 'scanner-rows rose')
     reads = ['../../src/checked/audit_readiness.rs',
-             '../../../stellar-agent-cli/src/commands/profile/enable_mainnet.rs']
+             '../../../stellar-agent-cli/src/commands/profile/enable_protections.rs']
     row = {'suite': SCAN, 'reads': reads, 'allowlists': {}}
     fixture.tables['scanner'] = [row]
     fixture.change({SCAN: '\n'.join(f'const SOURCE_{i}: &str = include_str!({q(p)});'

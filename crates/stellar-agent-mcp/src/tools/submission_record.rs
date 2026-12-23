@@ -402,7 +402,7 @@ fn sign_failure_stage(
 )]
 pub(super) async fn sign_and_submit_classic<C: CheckedChain, E: From<CallToolResult>>(
     server: &crate::server::WalletServer,
-    guard: Option<&crate::server::MainnetWriteGuard<'_, CheckedWriteContext<C>>>,
+    guard: Option<&crate::server::ProtectedWriteGuard<'_, CheckedWriteContext<C>>>,
     authority: Option<&stellar_agent_network::checked::authority::ProtectedAuthority<'_>>,
     audit: Option<stellar_agent_network::checked::audit_readiness::AuditReadiness>,
     consumer: stellar_agent_network::checked::CheckedConsumer,
@@ -457,7 +457,7 @@ where
         )
         .await
         .map_err(render)?;
-        let signer = server.mainnet_enrolled_signer(guard).map_err(render)?;
+        let signer = server.protected_enrolled_signer(guard).map_err(render)?;
         let handle = stellar_agent_network::keyring::lazy_signer_from_keyring(
             signer.seed_entry(),
             &stellar_strkey::ed25519::PublicKey(signer.public_key()).to_string(),
@@ -536,7 +536,7 @@ where
         if let Some(consume) = consume {
             consume(request.restriction.as_ref()).await?;
             // An enrollment revoked during that wait still blocks the signature.
-            server.mainnet_enrolled_signer(guard).map_err(render)?;
+            server.protected_enrolled_signer(guard).map_err(render)?;
         }
         // A canonical operation's authorization is minted inside its attempt's
         // begin, so no mint, approval consumption or attempt commits alone; a
@@ -1539,7 +1539,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
-    async fn mainnet_recorder_preparation_refuses_before_authorization() {
+    async fn checked_recorder_preparation_refuses_before_authorization() {
         use crate::tools::common::tests::mainnet::{mount_rpc, payment_witness, routed_fixture};
         use stellar_agent_network::checked::{CheckedConsumer, authority::ProtectedAuthority};
         for defect in [
@@ -1566,7 +1566,7 @@ mod tests {
                 .dispatch_gate("stellar_pay", &f.args(), "stellar:mainnet")
                 .await
                 .unwrap();
-            let decision = outcome.mainnet_decision().unwrap();
+            let decision = outcome.protected_decision().unwrap();
             let authority = ProtectedAuthority::from_decision(
                 decision,
                 (defect != "policy").then_some(&witness),
@@ -1735,7 +1735,7 @@ mod tests {
             .dispatch_gate("stellar_pay", &f.args(), "stellar:mainnet")
             .await
             .unwrap();
-        let decision = outcome.mainnet_decision().unwrap().clone();
+        let decision = outcome.protected_decision().unwrap().clone();
         let mut moved = f.server.security_profile().clone();
         moved.oracle_provider_url =
             Some(url::Url::parse("https://moved-oracle.example.invalid").unwrap());
@@ -2740,7 +2740,7 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_classic_cleanup_tracks_signing_stage() {
+    fn checked_classic_cleanup_tracks_signing_stage() {
         use stellar_agent_network::checked::resolve::InvalidationStage as S;
         let unavailable =
             WalletError::Auth(stellar_agent_core::error::AuthError::SignerKeyMismatch {

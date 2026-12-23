@@ -1,11 +1,11 @@
-//! The mainnet write fixture of the CLI verb tests.
+//! The protected write fixture of the CLI verb tests.
 //!
-//! A [`MainnetFixture`] isolates the data root, the profile selection and the
-//! keyring in a temporary home. It saves a stored mainnet profile whose
+//! A [`ProtectedWriteFixture`] isolates the data root, the profile selection and the
+//! keyring in a temporary home. It saves a stored protected profile whose
 //! primary and oracle records name two hosts of their own, carries the
 //! profile through the enrollment ceremony with the public `profile`
 //! runners, and routes the two hosts to two mocked endpoints through the
-//! test route map of [`crate::common::mainnet_write`]. The keyring is a fresh
+//! test route map of [`crate::common::protected_write`]. The keyring is a fresh
 //! in-memory mock store that every keyring initialization keeps, so the
 //! runners' own initialization and the verbs' initializer reach the same
 //! entries. It is not a headless store, so the mainnet keyring-backend check
@@ -53,12 +53,12 @@ use stellar_agent_test_support::{ProfileEnvVarGuard, StellarAgentHomeGuard, Warn
 use wiremock::MockServer;
 
 use crate::commands::profile::{
-    bind_signer, enable_mainnet, enroll_owner_key, enroll_signer, rotate_attestation_key,
+    bind_signer, enable_protections, enroll_owner_key, enroll_signer, rotate_attestation_key,
     rotate_audit_key, rotate_nonce_key, sign_policy,
 };
-use crate::common::mainnet_confirm::{clear_shown_summaries, shown_summaries};
-use crate::common::mainnet_presence::driver::{self, Ceremony, Driver, DriverGuard};
-use crate::common::mainnet_write::{TestRoutesGuard, set_test_routes};
+use crate::common::presence::driver::{self, Ceremony, Driver, DriverGuard};
+use crate::common::protected_confirm::{clear_shown_summaries, shown_summaries};
+use crate::common::protected_write::{TestRoutesGuard, set_test_routes};
 use crate::common::signer_ceremony::{LedgerSignerFactoryGuard, set_ledger_signer_factory};
 use crate::common::tty::tests::{TestTty, test_tty, tty_checks_on_this_thread};
 use crate::test_rpc::{ClassicRpc, EnvSigner, methods};
@@ -82,7 +82,7 @@ pub(crate) fn assert_deadline_bound(envelope: &str, built_at_ms: u64) {
 
 /// Asserts that `capture` saw no cleanup warning and `fixture` holds no
 /// invalidated authorization record.
-pub(crate) fn assert_no_invalidation(fixture: &MainnetFixture, capture: &WarningCapture) {
+pub(crate) fn assert_no_invalidation(fixture: &ProtectedWriteFixture, capture: &WarningCapture) {
     let warnings = capture.cleanup_warnings();
     assert!(
         warnings.is_empty(),
@@ -174,13 +174,13 @@ impl LateWriter {
     }
 
     /// Names the profile whose writer the next take holds.
-    pub(crate) fn arm(&self, fixture: &MainnetFixture) {
+    pub(crate) fn arm(&self, fixture: &ProtectedWriteFixture) {
         self.arm_after(fixture, 0);
     }
 
     /// [`Self::arm`] whose take runs at the `skipped + 1`th request of the
     /// method after the arm.
-    pub(crate) fn arm_after(&self, fixture: &MainnetFixture, skipped: usize) {
+    pub(crate) fn arm_after(&self, fixture: &ProtectedWriteFixture, skipped: usize) {
         *self.skip.lock().unwrap() = skipped;
         *self.target.lock().unwrap() = Some((fixture.profile(), fixture.name));
     }
@@ -441,8 +441,8 @@ impl Spec {
     }
 
     /// Sets up the fixture.
-    pub(crate) async fn build(self) -> MainnetFixture {
-        MainnetFixture::new(self).await
+    pub(crate) async fn build(self) -> ProtectedWriteFixture {
+        ProtectedWriteFixture::new(self).await
     }
 
     /// Installs read hooks before the ceremony seeds the mock keyring.
@@ -482,7 +482,7 @@ impl Drop for MockKeyringScope {
 
 /// A stored mainnet profile after the enrollment ceremony, with its primary
 /// and oracle hosts routed to mocked endpoints.
-pub(crate) struct MainnetFixture {
+pub(crate) struct ProtectedWriteFixture {
     /// The profile name.
     pub(crate) name: &'static str,
     /// The enrolled agent signer; its seed is in [`AGENT_VAR`].
@@ -495,7 +495,7 @@ pub(crate) struct MainnetFixture {
     /// The certificate files of the signed-origin listener.
     _signed_files: Option<tempfile::TempDir>,
     presence: Option<DriverGuard>,
-    listener_presence: Option<crate::common::mainnet_presence::listener_driver::Guard>,
+    listener_presence: Option<crate::common::presence::listener_driver::Guard>,
     tty: Option<TestTty>,
     tty_checks_at_start: u64,
     _routes: TestRoutesGuard,
@@ -516,7 +516,7 @@ fn require_runner(step: &str, code: i32) {
     assert_eq!(code, 0, "{step} failed: {rendered:?}");
 }
 
-impl MainnetFixture {
+impl ProtectedWriteFixture {
     /// Drops the opt-outs, so the compiled kind capabilities decide.
     pub(crate) fn enforce_listed(&mut self) {
         self._unenforced.clear();
@@ -814,12 +814,13 @@ impl MainnetFixture {
         }
 
         #[derive(clap::Parser)]
-        struct EnableMainnet {
+        struct EnableProtections {
             #[command(flatten)]
-            args: enable_mainnet::EnableMainnetArgs,
+            args: enable_protections::EnableProtectionsArgs,
         }
-        let enable = EnableMainnet::try_parse_from(["enable-mainnet", "--profile", name]).unwrap();
-        require_runner("enable-mainnet", enable_mainnet::run(&enable.args));
+        let enable =
+            EnableProtections::try_parse_from(["enable-mainnet", "--profile", name]).unwrap();
+        require_runner("enable-mainnet", enable_protections::run(&enable.args));
 
         let raw = std::fs::read_to_string(&policy_path).unwrap();
         let mut doc = raw.parse::<toml_edit::DocumentMut>().unwrap();
@@ -912,7 +913,7 @@ impl MainnetFixture {
         let mut answer = driver::fixture_credential();
         self.present_with(move |ceremony| {
             let prompted_at = stellar_agent_network::clock::now_ms().unwrap();
-            clock.set_mainnet(prompted_at + (PROTECTED_CLASSIC_DEADLINE_SECONDS + 1) * 1000);
+            clock.set_authorization(prompted_at + (PROTECTED_CLASSIC_DEADLINE_SECONDS + 1) * 1000);
             answer(ceremony)
         });
     }
@@ -920,9 +921,7 @@ impl MainnetFixture {
     /// Drives the real loopback listener with signed assertion flags.
     pub(crate) fn present_in_browser(&mut self, flags: u8) {
         self.presence = None;
-        self.listener_presence = Some(crate::common::mainnet_presence::listener_driver::install(
-            flags,
-        ));
+        self.listener_presence = Some(crate::common::presence::listener_driver::install(flags));
     }
 
     /// Reports `stdin` and `stderr` as the terminal state.
@@ -1065,7 +1064,7 @@ impl MainnetFixture {
     pub(crate) fn set_stored_rpc_url(&self, url: &str) {
         let mut profile = self.profile();
         let host = url::Url::parse(url).unwrap().host_str().unwrap().to_owned();
-        crate::common::mainnet_write::add_test_route(&host, &self.primary.uri());
+        crate::common::protected_write::add_test_route(&host, &self.primary.uri());
         profile.rpc_url = url.to_owned();
         if let Some(primary) = profile.providers.as_mut().and_then(|p| p.primary.as_mut()) {
             primary.host = host;
@@ -1081,7 +1080,7 @@ impl MainnetFixture {
         let mut profile = self.profile();
         let parsed = url::Url::parse(url).unwrap();
         let host = parsed.host_str().unwrap().to_owned();
-        crate::common::mainnet_write::add_test_route(&host, &self.oracle.uri());
+        crate::common::protected_write::add_test_route(&host, &self.oracle.uri());
         if let Some(oracle) = profile.providers.as_mut().and_then(|p| p.oracle.as_mut()) {
             oracle.host = host;
         }
@@ -1227,7 +1226,7 @@ impl MainnetFixture {
     }
 }
 
-impl Drop for MainnetFixture {
+impl Drop for ProtectedWriteFixture {
     fn drop(&mut self) {
         stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(self.name);
     }

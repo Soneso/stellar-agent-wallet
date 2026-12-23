@@ -52,7 +52,7 @@ async fn consumed_preparation_binding_cases(cases: &[&'static str]) {
         IntentBaseFacts {
             chain_id: "stellar:mainnet",
             source: f.envelope.source(),
-            policy_digest: server.current_mainnet_policy().unwrap().digest(),
+            policy_digest: server.current_protected_policy().unwrap().digest(),
             signed_fee_cap: Some(500),
             profile_fee_cap: None,
             fee_choice: stellar_agent_network::fees::ClassicFeeChoice::ProfileDefault,
