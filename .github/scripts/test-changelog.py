@@ -74,7 +74,8 @@ class History:
         scratch.mkdir(parents=True, exist_ok=True)
         self.root = Path(HISTORY_CLEANUP.enter_context(
             tempfile.TemporaryDirectory(prefix="changelog-guard-", dir=scratch)))
-        self.git("init", "--bare", "--initial-branch=main")
+        # Git 2.53.0 aborts on "merge-file --object-id" in a bare repository.
+        self.git("init", "--initial-branch=main")
         self.initial = self.commit(body)
         self.git("update-ref", "refs/remotes/origin/main", self.initial)
 
@@ -546,7 +547,8 @@ def cases(mod):
 
     def g10():
         h = History()
-        h.assert_guard(mod, h.initial, h.initial, 2, main_ref="refs/remotes/origin/missing")
+        err = h.assert_guard(mod, h.initial, h.initial, 2, main_ref="refs/remotes/origin/missing")
+        require("git rev-parse fails: fatal: " in err, "a failing Git command must report Git's own error")
 
     def g11():
         h = History()
@@ -1012,6 +1014,17 @@ def cases(mod):
             err = h.assert_guard(mod, right, merge, 1)
             require("ambiguous merge bases" in err, "base updates need a unique merge base")
 
+    def g48():
+        # Git refuses to merge content with a NUL byte.
+        h = History(b"- Initial.\0\n")
+        base = h.commit(b"- Integration.\0\n", h.initial)
+        main = h.commit(b"- Main.\0\n", h.initial)
+        h.main(main)
+        merge = h.commit(b"- Main.\0\n", base, main)
+        err = h.assert_guard(mod, base, merge, 2)
+        require("git merge-file fails: error: Cannot merge binary files" in err and len(err.splitlines()) == 1,
+                "a failing merge must name merge-file and Git's error on one line")
+
     def d01():
         for path in scenarios("CONTRIBUTING.md", "changelog.d/README.md"):
             text = (SCRIPT.resolve().parents[2] / path).read_text(encoding="utf-8")
@@ -1162,7 +1175,7 @@ CONSTANT_SUBJECTS = {
     "fold_section": ["C13", "C14", "R13"],
     "section_bounds": ["C14", "R13"],
     "main": ["A01", "A02"],
-    "guard": [f"G{i:02}" for i in range(1, 23)] + [f"G{i:02}" for i in range(24, 48)],
+    "guard": [f"G{i:02}" for i in range(1, 23)] + [f"G{i:02}" for i in range(24, 49)],
 }
 
 
@@ -1203,7 +1216,7 @@ def check_mutation(task):
                 "R02": {"R02", "R16"}, "R08": {"R07", "R08"},
                 "R12": {"C14", "R12"},
                 "A01": {"A01", "G13", *(f"G{i:02}" for i in range(1, 10)),
-                        *(f"G{i:02}" for i in range(14, 23)), *(f"G{i:02}" for i in range(24, 48))}}.get(name, {name})
+                        *(f"G{i:02}" for i in range(14, 23)), *(f"G{i:02}" for i in range(24, 49))}}.get(name, {name})
     require(set(actual) == expected, f"{name}: actual failing IDs {actual}")
     require(not run(module(source)), f"{name}: restored control fails")
     count = len(cases(module(source)))
