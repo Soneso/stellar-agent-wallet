@@ -229,6 +229,7 @@ use serde_json::{Value, json};
 use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
 use stellar_agent_core::profile::loader::ProfileLoadError;
 use stellar_agent_core::profile::schema::Profile;
+use stellar_agent_network::policy_state::RecoveryInclusion;
 use stellar_agent_test_support::signed_envelope::{get_network_result, send_transaction_hash_hex};
 use stellar_agent_test_support::xdr_fixtures::{
     account_entry_xdr_with_seq, account_ledger_key_xdr,
@@ -280,6 +281,10 @@ pub(crate) struct ClassicRpc {
     health_status: Arc<Mutex<String>>,
     /// The latest ledger `getLedgerEntries` reports.
     entries_ledger: Arc<std::sync::atomic::AtomicU32>,
+    /// The `[oldest, latest]` ledgers whose history a test makes readable:
+    /// `getHealth` reports the range, and `getLedgers` answers a page with the
+    /// requested ledger. `None` reports [`LEDGER_RANGE`] and empty pages.
+    pub(crate) history: Arc<Mutex<Option<[u32; 2]>>>,
 }
 
 impl ClassicRpc {
@@ -311,6 +316,7 @@ impl ClassicRpc {
             health_lead_secs: Arc::default(),
             health_status: Arc::new(Mutex::new("healthy".to_owned())),
             entries_ledger: Arc::new(std::sync::atomic::AtomicU32::new(1001)),
+            history: Arc::default(),
             accounts: Arc::new(accounts.iter().map(|a| (*a).to_owned()).collect()),
             accepted_sends: Arc::default(),
             entries: Arc::new(crate::common::classic_rows::funded_entries(accounts)),
@@ -524,6 +530,8 @@ impl Respond for ClassicRpc {
                 .set_body_json(json!({ "jsonrpc": "2.0", "id": body["id"], "result": result }))
                 .set_delay(delay);
         }
+        let history = *self.history.lock().unwrap();
+        let range = history.unwrap_or(LEDGER_RANGE);
         let result = match method_name {
             "getNetwork" => get_network_result(&self.network.lock().unwrap()),
             "getLedgerEntries" => self.ledger_entries(&body),
@@ -555,8 +563,13 @@ impl Respond for ClassicRpc {
             "getHealth" => health_result(
                 &self.health_status.lock().unwrap(),
                 self.close_secs() + *self.health_lead_secs.lock().unwrap(),
+                range,
             ),
-            "getLedgers" => ledgers_result(self.close_secs()),
+            "getLedgers" => ledgers_result(
+                self.close_secs(),
+                range,
+                history.map(|_| &body["params"]["startLedger"]),
+            ),
             "getLatestLedger" => json!({
                 "id": "00".repeat(32),
                 "protocolVersion": 23,
@@ -576,33 +589,49 @@ impl Respond for ClassicRpc {
 /// mocks answer those two methods with it.
 pub(crate) fn operational_result(rpc_method: &str) -> Option<Value> {
     match rpc_method {
-        "getHealth" => Some(health_result("healthy", now_secs())),
-        "getLedgers" => Some(ledgers_result(now_secs())),
+        "getHealth" => Some(health_result("healthy", now_secs(), LEDGER_RANGE)),
+        "getLedgers" => Some(ledgers_result(now_secs(), LEDGER_RANGE, None)),
         _ => None,
     }
 }
 
-/// A `getHealth` answer reporting `status` with latest ledger 2000.
-fn health_result(status: &str, close_secs: u64) -> Value {
+/// The `[oldest, latest]` ledgers an endpoint reports by default.
+const LEDGER_RANGE: [u32; 2] = [1, 2000];
+
+/// A `getHealth` answer reporting `status` with the ledger range given.
+fn health_result(status: &str, close_secs: u64, [oldest, latest]: [u32; 2]) -> Value {
     json!({
         "status": status,
-        "latestLedger": 2000,
-        "oldestLedger": 1,
-        "ledgerRetentionWindow": 1999,
+        "latestLedger": latest,
+        "oldestLedger": oldest,
+        "ledgerRetentionWindow": latest - oldest,
         "oldestLedgerCloseTime": 1,
         "latestLedgerCloseTime": close_secs
     })
 }
 
-/// A `getLedgers` answer whose latest ledger 2000 closed at `close_secs`.
-fn ledgers_result(close_secs: u64) -> Value {
+/// A `getLedgers` answer whose latest ledger closed at `close_secs`. With
+/// `ledger`, the page holds that one ledger, closed at the same time.
+fn ledgers_result(close_secs: u64, [oldest, latest]: [u32; 2], ledger: Option<&Value>) -> Value {
+    let page: Vec<Value> = ledger
+        .map(|sequence| {
+            json!({
+                "hash": "00".repeat(32),
+                "sequence": sequence,
+                "ledgerCloseTime": close_secs.to_string(),
+                "headerXdr": "",
+                "metadataXdr": ""
+            })
+        })
+        .into_iter()
+        .collect();
     json!({
-        "latestLedger": 2000,
-        "oldestLedger": 1,
+        "latestLedger": latest,
+        "oldestLedger": oldest,
         "latestLedgerCloseTime": close_secs.to_string(),
         "oldestLedgerCloseTime": 1,
-        "cursor": "2000",
-        "ledgers": []
+        "cursor": latest.to_string(),
+        "ledgers": page
     })
 }
 
@@ -682,27 +711,61 @@ pub(crate) fn scripted(base: ClassicRpc, answers: &Answers, role: usize) -> Clas
 
 /// The including ledger both endpoints report.
 pub(crate) const INCLUDED_LEDGER: u32 = 1005;
-/// The fee the result charges, equal to the envelope's cap.
+/// The fee a successful result charges, equal to the envelope's cap.
 const FEE_CHARGED: i64 = 100;
-pub(crate) fn success(hash: &str, envelope: &str, close: u64, latest: u32) -> Value {
+/// The fee a failed result charges, below the envelope's cap.
+pub(crate) const FAILED_FEE_CHARGED: i64 = 60;
+/// The answer that reports the inclusion with `outcome` in
+/// [`INCLUDED_LEDGER`].
+pub(crate) fn included(
+    outcome: RecoveryInclusion,
+    hash: &str,
+    envelope: &str,
+    close: u64,
+    latest: u32,
+) -> Value {
+    let status = match outcome {
+        RecoveryInclusion::Success => "SUCCESS",
+        RecoveryInclusion::Failed => "FAILED",
+    };
     json!({
-        "status": "SUCCESS",
+        "status": status,
         "txHash": hash,
         "ledger": INCLUDED_LEDGER,
         "createdAt": close.to_string(),
         "envelopeXdr": envelope,
-        "resultXdr": success_result(),
+        "resultXdr": included_result(outcome),
         "latestLedger": latest,
         "oldestLedger": 1,
     })
 }
 
-/// A successful transaction result charging [`FEE_CHARGED`].
-pub(crate) fn success_result() -> String {
-    use stellar_xdr::WriteXdr as _;
+/// The transaction result of an inclusion with `outcome`: a success charging
+/// [`FEE_CHARGED`], or a failure of the one underfunded payment charging
+/// [`FAILED_FEE_CHARGED`].
+pub(crate) fn included_result(outcome: RecoveryInclusion) -> String {
+    use stellar_xdr::{
+        OperationResult, OperationResultTr, PaymentResult, TransactionResultResult, WriteXdr as _,
+    };
+    let (fee_charged, result) = match outcome {
+        RecoveryInclusion::Success => (
+            FEE_CHARGED,
+            TransactionResultResult::TxSuccess(stellar_xdr::VecM::default()),
+        ),
+        RecoveryInclusion::Failed => {
+            let payment =
+                OperationResult::OpInner(OperationResultTr::Payment(PaymentResult::Underfunded));
+            (
+                FAILED_FEE_CHARGED,
+                TransactionResultResult::TxFailed(
+                    vec![payment].try_into().expect("one operation result"),
+                ),
+            )
+        }
+    };
     stellar_xdr::TransactionResult {
-        fee_charged: FEE_CHARGED,
-        result: stellar_xdr::TransactionResultResult::TxSuccess(stellar_xdr::VecM::default()),
+        fee_charged,
+        result,
         ext: stellar_xdr::TransactionResultExt::V0,
     }
     .to_xdr_base64(stellar_xdr::Limits::none())
@@ -1336,7 +1399,9 @@ pub(crate) mod classic_floor_fixture {
     };
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers::method};
 
-    use super::{ACCOUNT_SEQUENCE, health_result, ledger_close_now, ledgers_result, now_secs};
+    use super::{
+        ACCOUNT_SEQUENCE, LEDGER_RANGE, health_result, ledger_close_now, ledgers_result, now_secs,
+    };
 
     /// Which classic floor refusal a CLI verb test exercises.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1401,9 +1466,9 @@ pub(crate) mod classic_floor_fixture {
                     } else {
                         "healthy"
                     };
-                    health_result(status, now_secs())
+                    health_result(status, now_secs(), LEDGER_RANGE)
                 }
-                "getLedgers" => ledgers_result(now_secs()),
+                "getLedgers" => ledgers_result(now_secs(), LEDGER_RANGE, None),
                 "getFeeStats" => json!({
                     "sorobanInclusionFee": fees,
                     "inclusionFee": fees,

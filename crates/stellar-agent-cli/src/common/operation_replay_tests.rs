@@ -108,9 +108,10 @@ fn assert_receipt_and_hold(
 async fn payment_process_lost_response_replays_without_effects() {
     use crate::commands::tx::status::tests::{STATUS_RULE, cli_status_of};
     use crate::common::protected_write_fixture::{NEW_ACCOUNT, ORACLE_HOST, PRIMARY_HOST};
-    use crate::test_rpc::{scripted, success};
+    use crate::test_rpc::{included, scripted};
     use stellar_agent_core::approval::fixtures::{restore_process_keyring, save_process_keyring};
     use stellar_agent_core::profile::receipt::ReceiptStatus;
+    use stellar_agent_network::policy_state::RecoveryInclusion;
     const ID: &str = "lost-response";
     const DEST: &str = "MBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMX77777777777752TU";
     let source = stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
@@ -337,8 +338,15 @@ async fn payment_process_lost_response_replays_without_effects() {
         clock.hand.set(
             (max_time + stellar_agent_network::policy_state::RECOVERY_EXPIRY_MARGIN_SECS) * 1000,
         );
-        *answers.lock().unwrap() =
-            [2001, 2002].map(|latest| Some(success(&hash, &sent[0], max_time - 5, latest)));
+        *answers.lock().unwrap() = [2001, 2002].map(|latest| {
+            Some(included(
+                RecoveryInclusion::Success,
+                &hash,
+                &sent[0],
+                max_time - 5,
+                latest,
+            ))
+        });
         let resolutions = signer_resolutions_on_this_thread();
         let (code, status) = cli_status_of(fixture.name, &hash).await;
         assert_eq!(code, 0, "{verb:?}: {status}");

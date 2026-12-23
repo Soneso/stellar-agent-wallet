@@ -2479,6 +2479,8 @@ pub(crate) mod tests {
 
         use serde_json::{Value, json};
         use sha2::{Digest as _, Sha256};
+        use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
+        use stellar_agent_network::policy_state::RecoveryInclusion;
 
         use crate::commands::pay::tests::protected_full as pay;
         use crate::common::protected_write_fixture::{
@@ -2490,8 +2492,14 @@ pub(crate) mod tests {
         const PRIMARY_LATEST: u32 = 2001;
         /// The latest ledger the oracle reports in its transaction answer.
         const ORACLE_LATEST: u32 = 2002;
-        use crate::test_rpc::{INCLUDED_LEDGER, success_result};
-        use crate::test_rpc::{scripted, success};
+        use crate::test_rpc::{FAILED_FEE_CHARGED, INCLUDED_LEDGER};
+        use crate::test_rpc::{included, included_result, scripted};
+        /// The code of the underfunded payment a failed inclusion reports.
+        const FAILURE_CODE: &str = "ledger.insufficient_balance";
+        /// The ledger the payment records before its exposure.
+        const PRE_EXPOSURE_LEDGER: u32 = 2000;
+        /// The latest ledgers of `[primary, oracle]` once history is lost.
+        const PRUNED_TIPS: [u32; 2] = [2010, 2011];
         /// How many seconds before maxTime the including ledger closes.
         const INCLUSION_LEAD_SECS: u64 = 5;
         /// Seconds from the wallet clock to the fixture transaction's maxTime.
@@ -2517,11 +2525,27 @@ pub(crate) mod tests {
             oldest_ledger: u32,
         }
 
+        /// One spending row: its bucket, status, amount and time.
+        type Spent = (String, String, String, u64);
+
+        /// The day's spending of one payment: `native` stroops and the call
+        /// row's amount `calls`, both with `status` and dated `at_ms`.
+        fn day(status: &str, native: i64, calls: i64, at_ms: u64) -> Vec<Spent> {
+            [("native", native), ("rate_limit", calls)]
+                .map(|(bucket, amount)| {
+                    let status = status.to_owned();
+                    (bucket.to_owned(), status, amount.to_string(), at_ms)
+                })
+                .to_vec()
+        }
+
         /// A committed mainnet payment whose outcome is unknown, with its
         /// hold open and both endpoint scripts unarmed.
         struct Paid {
             fixture: ProtectedWriteFixture,
             answers: Answers,
+            /// The primary and the oracle, which the test moves after the payment.
+            endpoints: [ClassicRpc; 2],
             tx_hash: String,
             hold: String,
             envelope: String,
@@ -2567,14 +2591,23 @@ pub(crate) mod tests {
                     "the payment holds one reservation: {holds:?}"
                 );
                 let hold = held[0].id.clone();
-                Self {
+                let paid = Self {
                     fixture,
                     answers,
+                    endpoints,
                     tx_hash,
                     hold,
                     envelope: sent[0].clone(),
                     max_time,
-                }
+                };
+                let spent = paid.spending();
+                let spent_at_ms = spent.first().expect("the payment spends").3;
+                assert_eq!(
+                    spent,
+                    day("exposure", pay::AMOUNT, 1, spent_at_ms),
+                    "the payment spends its amount and one call"
+                );
+                paid
             }
 
             /// The first time recovery may decide, maxTime + 6 s, in ms.
@@ -2605,9 +2638,10 @@ pub(crate) mod tests {
                 )
             }
 
-            /// The SUCCESS answer an endpoint reporting `latest` gives.
-            fn success(&self, latest: u32) -> Value {
-                success(
+            /// The inclusion with `outcome` an endpoint reporting `latest` answers.
+            fn included(&self, outcome: RecoveryInclusion, latest: u32) -> Value {
+                included(
+                    outcome,
                     &self.tx_hash,
                     &self.envelope,
                     self.included_close_secs(),
@@ -2615,16 +2649,30 @@ pub(crate) mod tests {
                 )
             }
 
-            /// Arms both endpoints with the same inclusion, differing only in
-            /// the latest ledger, and returns the expected evidence digest.
-            fn arm_agreeing_success(&self) -> String {
-                *self.answers.lock().expect("answers") = [
-                    Some(self.success(PRIMARY_LATEST)),
-                    Some(self.success(ORACLE_LATEST)),
-                ];
-                let result = success_result();
+            /// The well-formed NOT_FOUND an endpoint retaining the ledgers from
+            /// `oldest` to `latest` answers at the due time.
+            fn absent(&self, [oldest, latest]: [u32; 2]) -> Value {
+                json!({
+                    "status": "NOT_FOUND",
+                    "txHash": self.tx_hash,
+                    "latestLedger": latest,
+                    "oldestLedger": oldest,
+                    "latestLedgerCloseTime": (self.due_ms() / 1_000).to_string(),
+                    "oldestLedgerCloseTime": "1",
+                })
+            }
+
+            /// Arms both endpoints with the same inclusion with `outcome`,
+            /// differing only in the latest ledger, and returns the expected
+            /// evidence digest.
+            fn arm_agreeing(&self, outcome: RecoveryInclusion) -> String {
+                let answers =
+                    [PRIMARY_LATEST, ORACLE_LATEST].map(|latest| self.included(outcome, latest));
+                *self.answers.lock().expect("answers") = answers.clone().map(Some);
+                let status = answers[0]["status"].as_str().expect("answer status");
+                let result = included_result(outcome);
                 let canonical = |latest_ledger| Canonical {
-                    status: "SUCCESS",
+                    status,
                     ledger: Some(INCLUDED_LEDGER),
                     created_at: Some(self.included_close_secs()),
                     tx_hash: &self.tx_hash,
@@ -2643,16 +2691,24 @@ pub(crate) mod tests {
             /// NOT_FOUND whose retained range covers the including ledger.
             fn arm_oracle_not_found(&self) {
                 *self.answers.lock().expect("answers") = [
-                    Some(self.success(PRIMARY_LATEST)),
-                    Some(json!({
-                        "status": "NOT_FOUND",
-                        "txHash": self.tx_hash,
-                        "latestLedger": ORACLE_LATEST,
-                        "oldestLedger": 1,
-                        "latestLedgerCloseTime": (self.due_ms() / 1_000).to_string(),
-                        "oldestLedgerCloseTime": "1",
-                    })),
+                    Some(self.included(RecoveryInclusion::Success, PRIMARY_LATEST)),
+                    Some(self.absent([1, ORACLE_LATEST])),
                 ];
+            }
+
+            /// Moves both endpoints past the pre-exposure ledger, drops that
+            /// ledger from their history and answers the transaction as absent.
+            /// The primary consumed the source sequence when it accepted the
+            /// payment; the oracle follows.
+            fn arm_lost_history(&self) {
+                let ranges = PRUNED_TIPS.map(|latest| [PRE_EXPOSURE_LEDGER + 1, latest]);
+                for (endpoint, range) in self.endpoints.iter().zip(ranges) {
+                    *endpoint.history.lock().expect("history") = Some(range);
+                    endpoint.report_entries_ledger(range[1]);
+                }
+                self.endpoints[1].advance_sequence(&self.fixture.agent.g, 1);
+                *self.answers.lock().expect("answers") =
+                    ranges.map(|range| Some(self.absent(range)));
             }
 
             /// Whether the pending list still holds the payment's hold.
@@ -2660,13 +2716,32 @@ pub(crate) mod tests {
                 super::holds(&self.fixture, &self.hold)
             }
 
-            /// The `operation_transition` rows into `succeeded`.
-            fn succeeded_rows(&self) -> Vec<Value> {
+            /// The `operation_transition` rows into `step`.
+            fn transition_rows(&self, step: &str) -> Vec<Value> {
                 self.fixture
                     .audit_rows("operation_transition")
                     .into_iter()
-                    .filter(|row| row["step"] == "succeeded")
+                    .filter(|row| row["step"] == step)
                     .collect()
+            }
+
+            /// The rows of the day's spending.
+            fn spending(&self) -> Vec<Spent> {
+                let body = self.fixture.window_body();
+                let text = |value: &Value| value.as_str().expect("text").to_owned();
+                let mut rows = Vec::new();
+                for bucket in body["entries"].as_array().expect("buckets") {
+                    assert_eq!(bucket["window_secs"], 86_400, "{bucket}");
+                    for record in bucket["records"].as_array().expect("records") {
+                        rows.push((
+                            text(&bucket["bucket"]),
+                            text(&record["status"]),
+                            text(&record["amount"]),
+                            record["ts_ms"].as_u64().expect("time"),
+                        ));
+                    }
+                }
+                rows
             }
 
             /// Runs `tx status` on the payment's hash.
@@ -2674,11 +2749,22 @@ pub(crate) mod tests {
                 super::cli_status_of(self.fixture.name, &self.tx_hash).await
             }
 
-            /// Asserts the settled answer, the one `succeeded` row with the
-            /// digest and both ledgers, and the hold's removal.
-            fn assert_settled(&self, view: &Value, digest: &str, surface: &str) {
+            /// Asserts the settled answer with the chain's `outcome`, the one
+            /// transition row with the digest and both ledgers, and the hold's
+            /// removal.
+            fn assert_settled(
+                &self,
+                view: &Value,
+                outcome: RecoveryInclusion,
+                digest: &str,
+                surface: &str,
+            ) {
+                let (chain_status, inclusion, state) = match outcome {
+                    RecoveryInclusion::Success => ("SUCCESS", "Success", "succeeded"),
+                    RecoveryInclusion::Failed => ("FAILED", "Failed", "failed"),
+                };
                 assert_eq!(view["tx_hash"], self.tx_hash.as_str(), "{surface}: {view}");
-                assert_eq!(view["chain_status"], "SUCCESS", "{surface}: {view}");
+                assert_eq!(view["chain_status"], chain_status, "{surface}: {view}");
                 assert_eq!(view["ledger"], INCLUDED_LEDGER, "{surface}: {view}");
                 assert_eq!(
                     view["record"]["reservation_open"], false,
@@ -2692,17 +2778,70 @@ pub(crate) mod tests {
                 assert_eq!(view["reservation"], Value::Null, "{surface}: {view}");
                 let attempt = &view["recovery"]["attempts"][0];
                 assert_eq!(attempt["result"], "Included", "{surface}: {view}");
-                assert_eq!(attempt["status"], "Success", "{surface}: {view}");
-                let rows = self.succeeded_rows();
-                assert_eq!(rows.len(), 1, "{surface}: one succeeded row: {rows:?}");
+                assert_eq!(attempt["status"], inclusion, "{surface}: {view}");
+                let rows = self.transition_rows(state);
+                assert_eq!(rows.len(), 1, "{surface}: one {state} row: {rows:?}");
                 let row = &rows[0];
                 assert_eq!(row["from_state"], "sent_outcome_unknown", "{row}");
                 assert_eq!(row["evidence_digest"], digest, "{row}");
                 assert_eq!(row["primary_ledger"], PRIMARY_LATEST, "{row}");
                 assert_eq!(row["witness_ledger"], ORACLE_LATEST, "{row}");
                 let record = self.fixture.window_body()["operations"]["records"][0].clone();
-                assert_eq!(record["state"], "succeeded", "{surface}: {record}");
+                assert_eq!(record["state"], state, "{surface}: {record}");
                 assert!(!self.holds(), "{surface}: the hold leaves the pending list");
+            }
+
+            /// [`Self::assert_settled`] for a failure, with the failed receipt
+            /// and the spending that stays.
+            fn assert_failed(&self, view: &Value, digest: &str, surface: &str) {
+                self.assert_settled(view, RecoveryInclusion::Failed, digest, surface);
+                assert_eq!(
+                    view["record"]["failure_code"], FAILURE_CODE,
+                    "{surface}: {view}"
+                );
+                let receipts = ReceiptStore::open(self.fixture.name)
+                    .and_then(|store| store.all())
+                    .expect("receipts");
+                assert_eq!(receipts.len(), 1, "{surface}: {receipts:?}");
+                assert_eq!(
+                    receipts[0].status,
+                    ReceiptStatus::Failed {
+                        code: FAILURE_CODE.to_owned()
+                    },
+                    "{surface}"
+                );
+                assert_eq!(receipts[0].ledger, Some(INCLUDED_LEDGER), "{surface}");
+                assert_eq!(
+                    self.spending(),
+                    day(
+                        "confirmed",
+                        FAILED_FEE_CHARGED,
+                        0,
+                        self.included_close_secs() * 1_000
+                    ),
+                    "{surface}: the charged fee and the call stay, dated at the close"
+                );
+            }
+
+            /// Asserts that the scan met the missing pre-exposure ledger, that
+            /// the loss is stored, and that `spending` did not change.
+            fn assert_history_lost(&self, view: &Value, surface: &str, spending: &[Spent]) {
+                self.assert_open(view, surface, "HistoryLost");
+                let record = self.fixture.window_body()["operations"]["records"][0].clone();
+                let attempt = &record["attempts"][0];
+                assert_eq!(
+                    attempt["pre_exposure_ledger"], PRE_EXPOSURE_LEDGER,
+                    "{surface}: {record}"
+                );
+                assert_eq!(
+                    attempt["recovery"]["history_incomplete"], true,
+                    "{surface}: {record}"
+                );
+                assert_eq!(
+                    attempt["recovery_run"]["stop"]["ledger"], PRE_EXPOSURE_LEDGER,
+                    "{surface}: the scan starts at the lost ledger: {record}"
+                );
+                assert_eq!(self.spending(), spending, "{surface}: spending unchanged");
             }
 
             /// Asserts an open hold, no `succeeded` row and an answer that
@@ -2727,7 +2866,7 @@ pub(crate) mod tests {
                     "{surface}: {view}"
                 );
                 assert!(
-                    self.succeeded_rows().is_empty(),
+                    self.transition_rows("succeeded").is_empty(),
                     "{surface}: no succeeded row"
                 );
                 let record = self.fixture.window_body()["operations"]["records"][0].clone();
@@ -2750,7 +2889,7 @@ pub(crate) mod tests {
         async fn mcp_status_settles_an_agreed_success_at_the_due_time() {
             let paid = Paid::new("settle-mcp").await;
             let server = super::status_server(&paid.fixture);
-            let digest = paid.arm_agreeing_success();
+            let digest = paid.arm_agreeing(RecoveryInclusion::Success);
             let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms());
 
             let (failed, mcp) = super::mcp_status(&server, &paid.tx_hash).await;
@@ -2758,7 +2897,7 @@ pub(crate) mod tests {
             assert!(!failed, "{mcp}");
             assert_eq!(mcp["ok"], true, "{mcp}");
             assert_eq!(mcp["data"].get("reservation"), Some(&Value::Null), "{mcp}");
-            paid.assert_settled(&mcp["data"], &digest, "mcp");
+            paid.assert_settled(&mcp["data"], RecoveryInclusion::Success, &digest, "mcp");
         }
 
         /// The same settlement through `tx status` with no server.
@@ -2767,7 +2906,7 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn cli_status_settles_an_agreed_success_at_the_due_time() {
             let paid = Paid::new("settle-cli").await;
-            let digest = paid.arm_agreeing_success();
+            let digest = paid.arm_agreeing(RecoveryInclusion::Success);
             let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms());
 
             let (code, cli) = paid.cli().await;
@@ -2775,7 +2914,82 @@ pub(crate) mod tests {
             assert_eq!(code, 0, "{cli}");
             assert_eq!(cli["ok"], true, "{cli}");
             assert!(cli["data"].get("reservation").is_none(), "{cli}");
-            paid.assert_settled(&cli["data"], &digest, "cli");
+            paid.assert_settled(&cli["data"], RecoveryInclusion::Success, &digest, "cli");
+        }
+
+        /// Both endpoints answer the same FAILED inclusion of the original
+        /// envelope and `tx status` at maxTime + 6 s closes the operation: the
+        /// receipt is `Failed` with the payment's code, the hold leaves the
+        /// pending list, and the day keeps the charged fee and one call, dated
+        /// at the close of the including ledger.
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(clock)]
+        #[serial_test::serial]
+        async fn cli_status_closes_an_agreed_failure_at_the_due_time() {
+            let paid = Paid::new("settle-failed-cli").await;
+            let digest = paid.arm_agreeing(RecoveryInclusion::Failed);
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms());
+
+            let (code, cli) = paid.cli().await;
+
+            assert_eq!(code, 0, "{cli}");
+            assert_eq!(cli["ok"], true, "{cli}");
+            paid.assert_failed(&cli["data"], &digest, "cli");
+        }
+
+        /// The same failure through `stellar_transaction_status` on its own
+        /// payment.
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(clock)]
+        #[serial_test::serial]
+        async fn mcp_status_closes_an_agreed_failure_at_the_due_time() {
+            let paid = Paid::new("settle-failed-mcp").await;
+            let server = super::status_server(&paid.fixture);
+            let digest = paid.arm_agreeing(RecoveryInclusion::Failed);
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms());
+
+            let (failed, mcp) = super::mcp_status(&server, &paid.tx_hash).await;
+
+            assert!(!failed, "{mcp}");
+            assert_eq!(mcp["ok"], true, "{mcp}");
+            paid.assert_failed(&mcp["data"], &digest, "mcp");
+        }
+
+        /// Both endpoints prove the expiry and a consumed sequence, but their
+        /// history starts one ledger after the pre-exposure ledger: the scan
+        /// that `tx status` runs stops on `HistoryLost`, stores the loss, and
+        /// keeps the unknown outcome, the hold and the spending.
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(clock)]
+        #[serial_test::serial]
+        async fn cli_status_with_lost_history_keeps_the_hold() {
+            let paid = Paid::new("settle-history-cli").await;
+            let spending = paid.spending();
+            paid.arm_lost_history();
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms());
+
+            let (code, cli) = paid.cli().await;
+
+            assert_eq!(code, 0, "{cli}");
+            paid.assert_history_lost(&cli["data"], "cli", &spending);
+        }
+
+        /// The same loss through `stellar_transaction_status` on its own
+        /// payment.
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(clock)]
+        #[serial_test::serial]
+        async fn mcp_status_with_lost_history_keeps_the_hold() {
+            let paid = Paid::new("settle-history-mcp").await;
+            let server = super::status_server(&paid.fixture);
+            let spending = paid.spending();
+            paid.arm_lost_history();
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms());
+
+            let (failed, mcp) = super::mcp_status(&server, &paid.tx_hash).await;
+
+            assert!(!failed, "{mcp}");
+            paid.assert_history_lost(&mcp["data"], "mcp", &spending);
         }
 
         /// While another writer holds the profile's audit log, `tx status`
@@ -2788,7 +3002,7 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn cli_status_with_a_held_audit_writer_refuses_then_settles() {
             let paid = Paid::new("settle-cli-locked").await;
-            let digest = paid.arm_agreeing_success();
+            let digest = paid.arm_agreeing(RecoveryInclusion::Success);
             let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms());
             stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(paid.fixture.name);
             let holder = stellar_agent_network::audit_acquisition::open_unregistered(
@@ -2821,7 +3035,12 @@ pub(crate) mod tests {
             assert_eq!(code, 0, "{cli}");
             assert_eq!(cli["data"]["recovery"]["refusal"], Value::Null, "{cli}");
             assert!(cli["data"].get("reservation").is_none(), "{cli}");
-            paid.assert_settled(&cli["data"], &digest, "released");
+            paid.assert_settled(
+                &cli["data"],
+                RecoveryInclusion::Success,
+                &digest,
+                "released",
+            );
         }
 
         /// One second before maxTime + 6 s neither surface sends a request:
@@ -2834,7 +3053,7 @@ pub(crate) mod tests {
         async fn status_before_the_due_time_keeps_the_hold() {
             let paid = Paid::new("settle-early").await;
             let server = super::status_server(&paid.fixture);
-            paid.arm_agreeing_success();
+            paid.arm_agreeing(RecoveryInclusion::Success);
             let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms() - 1_000);
             let requests = paid.requests().await;
 
@@ -3138,16 +3357,13 @@ pub(crate) mod tests {
 
                 // At due time with agreeing inclusion, CLI or MCP status recovers the claimed owner!
                 clock.hand.set((max_time + 6) * 1_000);
-                let agreed = json!({
-                    "status": "SUCCESS",
-                    "txHash": tx_hex,
-                    "ledger": INCLUDED_LEDGER,
-                    "createdAt": (max_time - INCLUSION_LEAD_SECS).to_string(),
-                    "envelopeXdr": signed_xdr,
-                    "resultXdr": success_result(),
-                    "latestLedger": PRIMARY_LATEST,
-                    "oldestLedger": 1,
-                });
+                let agreed = included(
+                    RecoveryInclusion::Success,
+                    &tx_hex,
+                    &signed_xdr,
+                    max_time - INCLUSION_LEAD_SECS,
+                    PRIMARY_LATEST,
+                );
                 *answers.lock().expect("answers") = [Some(agreed.clone()), Some(agreed)];
                 let view = if !use_mcp {
                     let (rc, env) = super::cli_status_of(fixture.name, &tx_hex).await;
@@ -3195,12 +3411,12 @@ pub(crate) mod tests {
                 .as_str()
                 .expect("business id")
                 .to_owned();
-            let digest = paid.arm_agreeing_success();
+            let digest = paid.arm_agreeing(RecoveryInclusion::Success);
             {
                 let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms());
                 let (code, cli) = paid.cli().await;
                 assert_eq!(code, 0, "{cli}");
-                paid.assert_settled(&cli["data"], &digest, "cli");
+                paid.assert_settled(&cli["data"], RecoveryInclusion::Success, &digest, "cli");
             }
             *paid.answers.lock().expect("answers") = [None, None];
             {
@@ -3339,16 +3555,13 @@ pub(crate) mod tests {
                     )
                     .expect("seed orphan");
                 receipts.mark_submitted(&signed_hex).expect("submitted");
-                let primary_success = json!({
-                    "status": "SUCCESS",
-                    "txHash": tx_hex,
-                    "ledger": INCLUDED_LEDGER,
-                    "createdAt": (max_time - INCLUSION_LEAD_SECS).to_string(),
-                    "envelopeXdr": signed_xdr,
-                    "resultXdr": success_result(),
-                    "latestLedger": PRIMARY_LATEST,
-                    "oldestLedger": 1,
-                });
+                let primary_success = included(
+                    RecoveryInclusion::Success,
+                    &tx_hex,
+                    &signed_xdr,
+                    max_time - INCLUSION_LEAD_SECS,
+                    PRIMARY_LATEST,
+                );
                 let oracle_nf = json!({
                     "status": "NOT_FOUND",
                     "txHash": tx_hex,
