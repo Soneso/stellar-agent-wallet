@@ -252,15 +252,11 @@ the full transaction hash the message redacts. No other code carries `details`.
 See "Unresolved submissions" below.
 
 The four classic MCP commits obtain a witness after their policy and fee checks
-and before the audit pre-flight. The nonce follows, in one of these orders:
-
-- Payments, claims and trustline changes find the submission record and check
-  the signer, then consume the nonce, read the enrollment again and sign. On a
-  protected profile the endpoint's readiness, the enrollment, the receipts and
-  the spending window come before the nonce, and the key loads at the signature.
-  On standard testnet the key loads before the nonce.
-- Account creation checks the enrollment on a protected profile, consumes the
-  nonce, then finds the record and loads the signer.
+and before the audit pre-flight. They then find the submission record, check the
+signer, consume the nonce, read the enrollment again and sign. On a protected
+profile the endpoint's readiness, the enrollment, the receipts and the spending
+window come before the nonce, and the key loads at the signature. On standard
+testnet the key loads before the nonce.
 
 Canonical direct and toolset commits obtain one witness over the final rebuilt
 envelope after policy, fee and deadline selection, before the audit pre-flight. A toolset continuation authenticates its original
@@ -273,9 +269,9 @@ Disagreements refuse `simulation.divergence`. Credential failures keep
 read (`auth.keyring_*`). A refusal before nonce consumption leaves the nonce
 usable. A later refusal, such as one of the resolver or of the second enrollment
 read, leaves it spent.
-The nonce expiry is checked against a clock read after the audit pre-flight. Payments, claims
-and trustline changes read that clock after the signer check, before they wait for the replay
-window. A nonce that expires while the oracle answers refuses `nonce.expired`.
+The nonce expiry is checked against a clock read after the audit pre-flight and the
+signer check, before the wait for the replay window. A nonce that expires while the
+oracle answers refuses `nonce.expired`.
 
 ### Cross-check status and reason
 
@@ -696,9 +692,9 @@ A missing id returns `validation.business_id_required` and a malformed one
 stored operation and does no new work. Its `data` holds `status: "replayed"`,
 `business_id`, `operation` (`id`, `state`, `tx_hash`, `ledger`, `error_code`)
 and `next` (`none`, `wait`, `approve` or `retry`). An eligible waiting record
-returns its stored envelope. On a retry, `stellar_pay`, `stellar_claim` and `stellar_trustline` check the stored fee against
+returns its stored envelope. On a retry, the four classic preparation tools check the stored fee against
 the current cap and use that fee for policy and balance checks. A fresh bid
-still supplies the payment selection label and can fail during selection.
+still supplies the selection label of every tool but `stellar_claim` and can fail during selection.
 If the stored fee exceeds the cap, let the record's window end, then prepare
 under a new `business_id` with a fee within the cap.
 A preparation retried before its retained approval interval starts leaves the inbox unchanged.
@@ -794,13 +790,19 @@ destination read with that read's own code.
 
 Simulate: `chain_id`, `source` (G-strkey funding account), `destination`
 (G-strkey new account, must not yet exist), `starting_balance` (decimal + unit,
-e.g. `"1 XLM"`), optional `fee`, and `business_id` on mainnet.
+at least two base reserves, `"1 XLM"`), optional `fee`, and `business_id` on mainnet.
+A smaller starting balance refuses with `validation.starting_balance_below_reserve` before any request.
 
 Commit: repeats `chain_id`, `source`, `destination`, `starting_balance`, plus the
 same binding triple (`nonce`, `expires_at_unix_ms`, `envelope_xdr`), the
 optional `approval_nonce` / `approval_attestation` pair, and `business_id` as
 `stellar_pay_commit`. A mainnet commit of an intent stored under `business_id`
-omits the binding triple.
+omits the binding triple. A `source` that differs from the presented envelope
+returns `simulation.divergence` before any request. A compacted stored intent
+replays only for a call with its envelope and terms, without a nonce; any other
+call refuses with `operation.business_id_conflict`. An operation that stores an
+envelope needs the whole triple: changed terms refuse with
+`simulation.divergence`, another envelope with `operation.business_id_conflict`. Check `stellar_transaction_status` before using a new ID.
 
 ### stellar_balances arguments
 

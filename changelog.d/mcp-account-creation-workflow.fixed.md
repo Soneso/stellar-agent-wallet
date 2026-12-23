@@ -1,0 +1,1 @@
+- `stellar_create_account_commit` refuses a `source` that differs from the presented envelope with `simulation.divergence` before any request. A compacted stored intent of a creation replays only for its envelope and terms, and otherwise refuses with `operation.business_id_conflict`, asks for the original envelope, and directs the caller to `stellar_transaction_status`.

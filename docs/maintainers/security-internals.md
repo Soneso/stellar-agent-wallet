@@ -3032,7 +3032,8 @@ intent the supplied envelope decodes to. That identity is computed under the
 current policy, with the envelope's fee or the cap bound as the fee bound. Any
 other tombstone refuses with that conflict. A claim checks any supplied source
 and balance ID against the decoded envelope before lookup. A mismatch returns
-`simulation.divergence`. Before returning a replay, MCP rebuilds
+`simulation.divergence`. An account creation checks its source the same way, before
+the endpoint probe. Before returning a replay, MCP rebuilds
 payments, account creations and trustlines from caller terms using the envelope's
 sequence, fee and original bounds. An expired deadline is valid for comparison.
 A difference returns `simulation.divergence`. This read takes no lock and writes
@@ -3068,6 +3069,8 @@ A compacted canonical trustline change also checks the holder and compares the i
 A missing or mismatched envelope returns `operation.business_id_conflict`.
 A compacted canonical claim lacks the asset and amount needed to compare its intent.
 It refuses with `operation.business_id_conflict` and directs the caller to `stellar_transaction_status`.
+A compacted canonical account creation compares the supplied envelope's identity with the retained digest, and the caller's terms with that envelope.
+Without an envelope, or on a difference, it refuses with the same code and direction.
 A payment also reads the destination's base account for the policy's identity
 criteria and the oracle witness, with the memo requirement and the source
 trustline. The route builds through `build_canonical_provisional` using its

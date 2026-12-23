@@ -446,8 +446,8 @@ sign a fresh candidate from the stored intent under the exact grant.
 
 A retried mainnet preparation, and a commit of an operation recorded with its
 exact envelope, use the retained envelope, including the original sequence.
-On resume, `stellar_pay`, `stellar_claim` and `stellar_trustline` use the stored fee for the cap, policy and balance checks.
-Fee selection still runs and supplies the payment percentile label. A selection error
+On resume, the four classic preparation tools use the stored fee for the cap, policy and balance checks.
+Fee selection still runs and supplies the percentile label of every tool but `stellar_claim`. A selection error
 still refuses the call. A high automatic bid alone cannot block a lower stored fee.
 After `auto`, an explicit fee equal to the effective cap resumes at the stored
 fee with the label `explicit`. Any other explicit fee conflicts with that ID.
@@ -703,7 +703,8 @@ table needs no approval credentials to start, and serves no mainnet write; see
 Freshness compares current policy and enablement facts without advancing the pin.
 Admission and each freshness check apply build and halt refusal before verification
 reads. Settlement and current-policy queries preserve their missing-evidence fallbacks.
-On protected profiles, direct payments, toolset payments, claims and trustline changes check freshness before parsing transaction arguments, including during preparation.
+On protected profiles, the classic tools and toolset payments check freshness before validating transaction arguments, including during preparation.
+An account creation parses its starting balance with the call. Freshness comes next, before the addresses, the minimum and the business id.
 Mainnet classic commits check the chain before lookup or endpoint requests, even if the business id is missing or invalid.
 Mainnet classic commits verify signer enrollment before spending a protocol nonce.
 Empty memo text counts as absent for the destination memo check.
@@ -716,7 +717,9 @@ The original envelope can supply an explicit fee. A changed policy or fee cap ca
 A compacted payment that cannot be matched returns `operation.business_id_conflict` and may already have paid.
 A compacted canonical claim has lost the asset and amount needed for comparison.
 It returns `operation.business_id_conflict` and says the operation is already closed.
-For a conflict, check `stellar_transaction_status` with that `business_id` before using a new one.
+A compacted canonical account creation needs its original envelope and terms.
+Otherwise it returns the same code and asks for the original envelope.
+In each case, check `stellar_transaction_status` with that `business_id` before using a new one.
 Both x402 mainnet entries check freshness before opening an operation; their
 later approval and authority checkpoints remain in place.
 A changed binding reports `network.mainnet_write_forbidden` with
@@ -1174,15 +1177,11 @@ supplied. `stellar_dex_quote` requires a `chain_id` but never matches it
 against the profile; it selects the router from it.
 
 The four classic MCP commits obtain a witness after their policy and fee checks
-and before the audit pre-flight. The nonce follows, in one of these orders:
-
-- Payments, claims and trustline changes find the submission record and check
-  the signer, then consume the nonce, read the enrollment again and sign. On a
-  protected profile the endpoint's readiness, the enrollment, the receipts and
-  the spending window come before the nonce, and the key loads at the signature.
-  On standard testnet the key loads before the nonce.
-- Account creation checks the enrollment on a protected profile, consumes the
-  nonce, then finds the record and loads the signer.
+and before the audit pre-flight. They then find the submission record, check the
+signer, consume the nonce, read the enrollment again and sign. On a protected
+profile the endpoint's readiness, the enrollment, the receipts and the spending
+window come before the nonce, and the key loads at the signature. On standard
+testnet the key loads before the nonce.
 
 Canonical direct and toolset commits obtain one witness over the final rebuilt
 envelope after policy, fee and deadline selection, before the audit pre-flight. A toolset continuation authenticates its original
@@ -1195,9 +1194,9 @@ Disagreements refuse `simulation.divergence`. Credential failures keep
 read (`auth.keyring_*`). A refusal before nonce consumption leaves the nonce
 usable. A later refusal, such as one of the resolver or of the second enrollment
 read, leaves it spent.
-The nonce expiry is checked against a clock read after the audit pre-flight. Payments, claims
-and trustline changes read that clock after the signer check, before they wait for the replay
-window. A nonce that expires while the oracle answers refuses `nonce.expired`.
+The nonce expiry is checked against a clock read after the audit pre-flight and the
+signer check, before the wait for the replay window. A nonce that expires while the
+oracle answers refuses `nonce.expired`.
 
 ### Cross-check status and reason
 
@@ -1252,6 +1251,11 @@ At most 100 raw asset entries are accepted, including duplicates.
 After admission, invalid accounts, excess entries, and invalid assets return protocol `invalid_params` in that order; fetch failures return tool-error envelopes. Account reads accept each requested ledger key at most once. Native trustline entries, substituted accounts or assets, and unrequested, duplicate, or conflicting entries return `network.rpc_response_malformed`.
 Policy Deny can refuse a read. RequireApproval proceeds without publishing an approval.
 Toolset balances uses the same handler on admitted testnet routes; mainnet toolset balances retains its read-route refusal.
+
+`stellar_create_account` refuses a starting balance below two base reserves (1 XLM), with
+`validation.starting_balance_below_reserve` before any request. The source must hold the
+starting balance and the fee above its own reserve, or the call refuses with
+`ledger.insufficient_balance`.
 
 `stellar_claim` accepts the same optional `fee` as `stellar_pay` and defaults to the profile bid.
 An envelope commit may omit `balance_id` and `source_account`. A supplied value
@@ -1382,6 +1386,8 @@ with the envelope before replay. A difference returns `simulation.divergence`.
 A retained claim names its balance ID and claimant. A matching retry can replay
 even after the balance leaves the ledger or its predicate expires. A compacted
 canonical claim lacks the asset and amount needed to match its digest.
+An envelope commit of an account creation compares `source` with the envelope before any request, a retry included.
+A difference returns `simulation.divergence`.
 
 A replay is a success result:
 

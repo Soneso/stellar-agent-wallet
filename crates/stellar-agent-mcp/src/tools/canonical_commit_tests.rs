@@ -1336,36 +1336,30 @@ async fn a_canonical_claim_commit_pays_the_prepared_fee() {
     );
 }
 
-/// The rebuild's fee refusal on the commit route names the prepared envelope
-/// as the fee's source. The record is seeded: its intent bounds the fee at 99
-/// stroops and its envelope pays 100, within the current caps, so the
-/// commit's own fee check passes and the rebuild refuses. Nothing is minted
-/// or sent and no attempt begins.
-#[tokio::test]
-#[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
-#[serial_test::serial]
-async fn the_rebuilt_fee_refusal_names_the_prepared_envelope() {
+/// Stores a creation of `starting_balance` stroops under `id`, whose intent
+/// bounds the fee at `bound` stroops and whose envelope pays 100. Returns the
+/// nonce-free commit arguments with that id.
+fn seeded_creation(run: &ClassicRun, id: &BusinessId, bound: u32, starting_balance: i64) -> Value {
     use stellar_agent_core::audit_log::PolicyDecision;
-    use stellar_agent_core::error::{DerivedFee, FeeSource, ValidationError};
     use stellar_agent_network::fees::ClassicFeeChoice;
     use stellar_agent_network::operation_entry::{IntentBaseFacts, Preparation};
     use stellar_agent_network::policy_state::{OperationKind, OperationTool};
-    let run = ClassicRun::allowed(Tool::CreateAccount).await;
     let server = &run.f.server;
-    let prepared = stored_intent(&run);
+    let prepared = stored_intent(run);
     let intent = stellar_agent_network::operation_entry::classic_intent(
         IntentBaseFacts::new(
             server.security_profile(),
             prepared.base().source(),
             server.current_mainnet_policy().unwrap(),
-            ClassicFeeChoice::Explicit(99),
+            ClassicFeeChoice::Explicit(bound),
             prepared.base().memo().clone(),
         ),
-        prepared.payload().clone(),
+        stellar_agent_network::payment::creation_payload(
+            run.f.envelope.destination(),
+            stellar_agent_core::StellarAmount::from_stroops(starting_balance),
+        ),
     )
     .unwrap();
-    let id = BusinessId::parse("rebuilt-fee-source").unwrap();
     let operation = server
         .prepare_entry(
             id.clone(),
@@ -1392,8 +1386,60 @@ async fn the_rebuilt_fee_refusal_names_the_prepared_envelope() {
             envelope,
         )
         .unwrap();
-    let mut args = nonce_free(&run);
+    let mut args = nonce_free(run);
     args["business_id"] = json!(id.as_str());
+    args
+}
+
+/// A stored creation below two base reserves still commits: the commit
+/// rebuilds the stored terms and leaves the minimum to the ledger. A
+/// preparation under its id refuses.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn a_stored_creation_below_the_minimum_commits_and_is_not_prepared_again() {
+    let run = ClassicRun::allowed(Tool::CreateAccount).await;
+    let id = BusinessId::parse("below-the-minimum").unwrap();
+    let mut args = seeded_creation(&run, &id, 100, 5_000_000);
+    args["starting_balance"] = json!("0.5 XLM");
+
+    let mut prepare = run.tool.prepare_args(&run.f);
+    for field in ["business_id", "starting_balance"] {
+        prepare[field] = args[field].clone();
+    }
+    let refused = wire(&run.tool.prepare(&run.f.server, &prepare).await);
+    assert_eq!(
+        refused["error"]["code"], "validation.starting_balance_below_reserve",
+        "{refused}"
+    );
+
+    let result = run.commit_with(args).await;
+    assert_eq!(result["ok"], true, "{result}");
+    let sent = run.control.sent();
+    assert_eq!(sent.len(), 1);
+    let stellar_xdr::OperationBody::CreateAccount(creation) =
+        &sent_transaction(&sent[0]).operations[0].body
+    else {
+        panic!("an account creation")
+    };
+    assert_eq!(creation.starting_balance, 5_000_000);
+}
+
+/// The rebuild's fee refusal on the commit route names the prepared envelope
+/// as the fee's source. The record is seeded: its intent bounds the fee at 99
+/// stroops and its envelope pays 100, within the current caps, so the
+/// commit's own fee check passes and the rebuild refuses. Nothing is minted
+/// or sent and no attempt begins.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn the_rebuilt_fee_refusal_names_the_prepared_envelope() {
+    use stellar_agent_core::error::{DerivedFee, FeeSource, ValidationError};
+    let run = ClassicRun::allowed(Tool::CreateAccount).await;
+    let id = BusinessId::parse("rebuilt-fee-source").unwrap();
+    let args = seeded_creation(&run, &id, 99, 10_000_000);
     let refused = run.commit_with(args).await;
     assert_eq!(
         refused["error"]["code"], "fees.percentile_exceeds_cap",
@@ -1415,6 +1461,7 @@ async fn the_rebuilt_fee_refusal_names_the_prepared_envelope() {
     );
     assert_eq!(run.control.count("sendTransaction"), 0);
     assert!(authorizations(&run.f).is_empty(), "nothing is minted");
+    let server = &run.f.server;
     let view = OperationStatus::new(&server.window_store, server.security_profile())
         .view(&id)
         .unwrap()

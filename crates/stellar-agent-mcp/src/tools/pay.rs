@@ -701,7 +701,7 @@ pub(super) struct ToolsetPaymentContext {
     pub(super) outer: Option<DispatchOutcome>,
 }
 
-/// A payment, claim or trustline change admitted by its stored intent or presented proof.
+/// A classic operation admitted by its stored intent or presented proof.
 pub(super) struct PaymentCommit<'a> {
     client: stellar_agent_network::StellarRpcClient,
     deadline: tokio::time::Instant,
@@ -732,6 +732,10 @@ pub(super) enum CommitAction<'a> {
         &'a super::claim::StellarClaimCommitArgs,
         &'a str,
         &'a stellar_agent_claimable::id::BalanceId,
+    ),
+    Create(
+        &'a super::create_account::StellarCreateAccountCommitArgs,
+        StellarAmount,
     ),
 }
 
@@ -1412,6 +1416,14 @@ impl WalletServer {
                 "stellar_claim_commit",
                 OperationTool::StellarClaim,
                 OperationKind::Claim,
+                &Memo::None,
+            ),
+            Operation::Create(..) => (
+                MainnetConsumer::McpCreateAccount,
+                "stellar_create_account",
+                "stellar_create_account_commit",
+                OperationTool::StellarCreateAccount,
+                OperationKind::CreateAccount,
                 &Memo::None,
             ),
         };
@@ -2124,6 +2136,17 @@ impl WalletServer {
                     GatedApprovalKind::Claim,
                     MainnetConsumer::McpClaim,
                 ),
+                CommitAction::Create(args, _) => (
+                    args.source.as_str(),
+                    args.chain_id.as_str(),
+                    &args.approval_nonce,
+                    &args.approval_attestation,
+                    "stellar_create_account_commit",
+                    "stellar_create_account",
+                    OperationKind::CreateAccount,
+                    GatedApprovalKind::Payment,
+                    MainnetConsumer::McpCreateAccount,
+                ),
             };
         let mut floor_tools = vec![tool];
         if guard.is_some() {
@@ -2149,7 +2172,7 @@ impl WalletServer {
             (Some(guard), Some(target)) => {
                 let (context, policy, handle) = (guard.context(), guard.policy, &target.handle);
                 match action {
-                    CommitAction::Pay(..) => CommitTerms::Stored {
+                    CommitAction::Pay(..) | CommitAction::Create(..) => CommitTerms::Stored {
                         context,
                         policy,
                         handle,
@@ -2189,6 +2212,9 @@ impl WalletServer {
                     }
                     CommitAction::Claim(_, _, id) => {
                         Operation::Claim(id.hash(), super::claim::claim_preview(None))
+                    }
+                    CommitAction::Create(args, balance) => {
+                        Operation::Create(args.destination.clone(), balance)
                     }
                 };
                 CommitTerms::Presented {
@@ -2335,6 +2361,14 @@ impl WalletServer {
                         )?,
                         CommitAction::Claim(_, _, id) => {
                             super::claim::rebuild_commit(live, commit.envelope, id)?
+                        }
+                        CommitAction::Create(args, balance) => {
+                            super::create_account::rebuild_commit(
+                                live,
+                                commit.envelope,
+                                &args.destination,
+                                balance,
+                            )?
                         }
                     };
                     Ok(())

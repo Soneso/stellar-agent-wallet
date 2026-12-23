@@ -5955,8 +5955,9 @@ pub(crate) mod tests {
     }
 
     /// A commit of a stored operation takes every term from its intent and
-    /// context. A record of another chain, source or policy, or one that is no
-    /// payment, refuses before the first request and before any callback.
+    /// context. A record of another chain, source or policy, or a claim without
+    /// its preview, refuses before the first request and before any callback.
+    /// So does a creation whose stored fee exceeds the signed cap.
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial(mainnet_clock)]
@@ -5980,10 +5981,16 @@ pub(crate) mod tests {
             asset: IntentAsset::Native,
             amount_stroops: 10,
         };
-        let creation = IntentPayload::CreateAccount {
-            destination: DESTINATION.into(),
-            starting_balance_stroops: 10,
+        let claim = IntentPayload::Claim {
+            balance_id: format!("00000000{}", "cd".repeat(32)),
+            claimant: SOURCE.into(),
+            asset: IntentAsset::Native,
+            amount_stroops: 10,
         };
+        let creation = crate::payment::creation_payload(
+            DESTINATION,
+            stellar_agent_core::StellarAmount::from_stroops(10_000_000),
+        );
         for (part, facts, payload) in [
             ("chain", base(policy.digest(), MemoFact::None), &payment),
             (
@@ -6002,7 +6009,8 @@ pub(crate) mod tests {
                 },
                 &payment,
             ),
-            ("payload", testnet.clone(), &creation),
+            ("payload", testnet.clone(), &claim),
+            ("cap", testnet.clone(), &creation),
         ] {
             let intent = classic_intent(facts, payload.clone()).unwrap();
             let handle = fx.open_new(&OpenRequest {
@@ -6026,7 +6034,7 @@ pub(crate) mod tests {
                 &client,
                 crate::operational::readiness_deadline(),
                 &crate::sequence_floor::tests::FakeHook::new(),
-                Some(1_000),
+                Some(99),
                 &thresholds,
                 "stellar_pay_commit",
                 async { panic!("{part}: the floor is read") },
@@ -6038,10 +6046,15 @@ pub(crate) mod tests {
             )
             .await
             .unwrap_err();
-            let PreparationError::Endpoint(error) = refusal else {
+            let (PreparationError::Endpoint(error) | PreparationError::Ledger(error)) = refusal
+            else {
                 panic!("{part}: {refusal:?}")
             };
-            assert_eq!(error.code(), "simulation.divergence", "{part}");
+            let code = match part {
+                "cap" => "fees.percentile_exceeds_cap",
+                _ => "simulation.divergence",
+            };
+            assert_eq!(error.code(), code, "{part}");
             assert!(
                 rpc.received_requests().await.unwrap().is_empty(),
                 "{part}: the refusal precedes the first read"

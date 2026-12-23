@@ -13,44 +13,28 @@ use stellar_agent_mcp_macros::mcp_tool_router;
 
 use crate::server::WalletServer;
 use crate::tools::common::{
-    APPROVAL_TTL_MS, CLASSIC_SINGLE_OPERATION_COUNT, DEFAULT_NONCE_TTL_MS, DispatchOutcome,
-    commit_envelope_and_verify_nonce, commit_path_error_result, ledger_err_result, nonce_id_prefix,
-    total_classic_fee_stroops, validate_g_strkey, validate_plain_account, verify_attestation_gate,
+    APPROVAL_TTL_MS, ClassicCommit, DEFAULT_NONCE_TTL_MS, DispatchOutcome, ToolError,
+    business_error_result, commit_path_error_result, ledger_err_result, nonce_id_prefix,
+    validate_g_strkey, validate_plain_account,
 };
+use crate::tools::pay::{CommitAction, PaymentCommit};
+use stellar_agent_core::StellarAmount;
 use stellar_agent_core::amount::McpAmountArgument;
 use stellar_agent_core::approval::store::PendingApproval;
 use stellar_agent_core::approval::user_id::process_uid_for_attestation;
 use stellar_agent_core::envelope_decode::decode_authoritative_args;
+use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
 use stellar_agent_core::timefmt::now_unix_ms;
 use stellar_agent_network::{
-    BASE_RESERVE_STROOPS, ClassicOpBuilder, policy_state::FloorSource, submit::SubmissionResult,
+    mainnet::MainnetConsumer,
+    operation_entry::{EnvelopeFacts, commit_identities},
+    payment::{Operation, PayPreparation, check_starting_balance, creation_payload},
+    policy_state::{BusinessId, OperationKind},
+    policy_view::{create_policy_args, with_total_fee},
 };
+use stellar_xdr::Memo;
 
-/// Computes the create-account pre-flight required balance in stroops:
-/// `starting_balance + BASE_RESERVE + fee`.
-///
-/// `fee_stroops` denotes the classic transaction fee specifically.
-/// Soroban resource fees use a different fee shape; do not pass them here.
-///
-/// # Errors
-///
-/// Returns [`rmcp::ErrorData::internal_error`] on `i64` overflow.  This masks
-/// arithmetically impossible required-balance requests as hard rejections,
-/// matching the `tools/pay.rs` overflow-handling pattern.
-fn required_create_account_balance_stroops(
-    starting_balance_stroops: i64,
-    fee_stroops: i64,
-) -> Result<i64, rmcp::ErrorData> {
-    starting_balance_stroops
-        .checked_add(BASE_RESERVE_STROOPS)
-        .and_then(|x| x.checked_add(fee_stroops))
-        .ok_or_else(|| {
-            rmcp::ErrorData::internal_error(
-                "internal_error: amount + reserve + fee overflow i64",
-                None,
-            )
-        })
-}
+const COMMIT_TOOL: &str = "stellar_create_account_commit";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Argument types
@@ -101,9 +85,9 @@ pub struct StellarCreateAccountArgs {
 
     /// Starting balance for the new account, with explicit unit suffix.
     ///
-    /// Example: `"1 XLM"`.  Must be sufficient to cover the Stellar base
-    /// reserve.  The `McpAmountArgument` wrapper enforces the unit label at
-    /// the deserialization boundary.
+    /// Example: `"1 XLM"`, the least amount: two base reserves.  The
+    /// `McpAmountArgument` wrapper enforces the unit label at the
+    /// deserialization boundary.
     pub starting_balance: McpAmountArgument,
 
     /// Classic fee per operation: `<stroops>`, `auto`, or `auto:pNN`.
@@ -119,17 +103,19 @@ pub struct StellarCreateAccountArgs {
 
 /// Arguments for the `stellar_create_account_commit` (commit) MCP tool.
 ///
-/// The agent calls this with the triple `(nonce, expires_at_unix_ms,
+/// A commit by envelope passes the triple `(nonce, expires_at_unix_ms,
 /// envelope_xdr)` returned by the simulate step, plus the original call
-/// arguments, to sign and submit the transaction.
+/// arguments, to sign and submit the transaction. A commit of a stored mainnet
+/// operation leaves the triple out.
 ///
 /// # Security invariants
 ///
-/// - The nonce is HMAC-verified against the envelope XDR and expiry before
-///   signing (`NonceMint::verify`).
 /// - The envelope is re-built from `source` / `destination` /
 ///   `starting_balance` / current sequence; a divergence between the re-built
 ///   and the presented `envelope_xdr` returns `simulation.divergence`.
+/// - Before the signature, the nonce is HMAC-verified against the envelope XDR
+///   and expiry (`NonceMint::verify`). A stored mainnet intent needs no nonce,
+///   and a retained operation answers before this check.
 /// - A mainnet commit needs the V1 engine, a verified mainnet policy, and
 ///   verified enablement. A missing requirement refuses with
 ///   `network.mainnet_write_forbidden`.
@@ -156,6 +142,9 @@ pub struct StellarCreateAccountCommitArgs {
     pub chain_id: String,
 
     /// G-strkey of the source (funding) account (same as simulate step).
+    ///
+    /// A source other than the one of `envelope_xdr` returns
+    /// `simulation.divergence` before any request.
     pub source: String,
 
     /// G-strkey of the destination (new) account (same as simulate step).
@@ -340,59 +329,97 @@ impl WalletServer {
         Ok(entry)
     }
 
-    /// The commit of the canonical account creation under `business_id`: the
-    /// arguments and the endpoint are checked as on the envelope route, the
-    /// record is looked up, then the envelope is rebuilt from the stored
-    /// intent and signed.
-    async fn create_account_canonical(
+    /// The entry of a commit under `business_id`, whose record holds the
+    /// intent. A compacted record keeps no intent, so its status needs the
+    /// envelope: the record names its identity and the arguments its terms.
+    async fn stored_creation<'a>(
         &self,
         guard: &crate::server::ClassicWriteGuard<'_>,
-        args: &StellarCreateAccountCommitArgs,
-        business_id: stellar_agent_network::policy_state::BusinessId,
-    ) -> Result<CallToolResult, rmcp::ErrorData> {
-        validate_g_strkey(&args.source, "source")?;
-        validate_plain_account(&args.destination, "destination")?;
-        let entry = self.canonical_entry(
-            guard,
-            business_id,
-            &args.source,
-            stellar_agent_network::policy_state::OperationKind::CreateAccount,
-            |_| true,
-            |intent| {
-                intent.base().source() == args.source
-                    && *intent.payload()
-                        == stellar_agent_core::approval::IntentPayload::CreateAccount {
-                            destination: args.destination.clone(),
-                            starting_balance_stroops: args.starting_balance.as_stroops(),
-                        }
-            },
-        );
-        let (client, target, readiness_deadline) = match entry.await {
-            Ok(entry) => entry,
-            Err(answer) => return answer,
+        args: &'a StellarCreateAccountCommitArgs,
+        balance: StellarAmount,
+        business_id: BusinessId,
+    ) -> Result<PaymentCommit<'a>, ToolError> {
+        validate_creation(&args.source, &args.destination)?;
+        let payload = creation_payload(&args.destination, balance);
+        let kind = OperationKind::CreateAccount;
+        let compacted = |digest| {
+            args.envelope_xdr.as_deref().is_some_and(|xdr| {
+                commit_identities(self.security_profile(), guard.policy, kind, xdr)
+                    .contains(&digest)
+                    && self.check_creation_replay(args, balance, xdr).is_ok()
+            })
         };
-        let witness_inputs = stellar_agent_network::cross_check::CreateAccountWitnessInputs {
-            source: crate::tools::canonical_commit::placeholder_source(&target.intent),
-        };
-        self.canonical_commit(
-            guard,
-            &client,
-            &target,
-            readiness_deadline,
-            crate::tools::canonical_commit::CanonicalCommit {
-                consumer: stellar_agent_network::mainnet::MainnetConsumer::McpCreateAccount,
-                prepare_tool: "stellar_create_account",
-                commit_tool: "stellar_create_account_commit",
-                chain_id: &args.chain_id,
-                proof: crate::tools::common::SuppliedProof {
-                    nonce: args.approval_nonce.clone(),
-                    attestation: args.approval_attestation.clone(),
-                },
-                witness_inputs: witness_inputs.into(),
-            },
+        let (client, target, deadline) = self
+            .canonical_entry(
+                guard,
+                business_id,
+                &args.source,
+                kind,
+                compacted,
+                |intent| intent.base().source() == args.source && *intent.payload() == payload,
+            )
+            .await?;
+        Ok(PaymentCommit::stored(
+            client,
+            target,
+            deadline,
+            None,
+            Memo::None,
+        ))
+    }
+
+    /// The entry of a commit that presents the `envelope` its nonce binds. A
+    /// retained operation answers here, without an account read or nonce use.
+    async fn presented_creation<'a>(
+        &self,
+        policy: Option<&VerifiedPolicy>,
+        args: &'a StellarCreateAccountCommitArgs,
+        balance: StellarAmount,
+        (envelope, nonce, expires_at_ms): (&'a str, &'a str, u64),
+    ) -> Result<PaymentCommit<'a>, ToolError> {
+        let decoded = decode_authoritative_args(envelope, COMMIT_TOOL).map_err(|error| {
+            tracing::debug!(%error, tool = COMMIT_TOOL, "envelope_xdr re-derivation failed");
+            business_error_result(
+                "simulation.divergence",
+                format!("envelope_xdr re-derivation failed: {error}"),
+            )
+        })?;
+        validate_creation(&args.source, &args.destination)?;
+        if decoded["source"] != args.source.as_str() {
+            return Err(business_error_result(
+                "simulation.divergence",
+                "source differs from envelope_xdr",
+            )
+            .into());
+        }
+        self.presented_entry(
+            policy,
+            OperationKind::CreateAccount,
+            &args.chain_id,
+            args.business_id.as_deref(),
+            (envelope, nonce, expires_at_ms),
+            || Ok(Memo::None),
+            |_| self.check_creation_replay(args, balance, envelope),
         )
         .await
     }
+
+    /// Compares the call with the envelope a finished operation answers for.
+    fn check_creation_replay(
+        &self,
+        args: &StellarCreateAccountCommitArgs,
+        balance: StellarAmount,
+        envelope: &str,
+    ) -> Result<(), CallToolResult> {
+        let facts = ClassicCommit::replay(self, &args.source, envelope)?;
+        rebuild_commit(facts, envelope, &args.destination, balance).map(drop)
+    }
+}
+
+/// Checks the G addresses of both accounts.
+fn validate_creation(source: &str, destination: &str) -> Result<(), ToolError> {
+    validate_g_strkey(source, "source").map_err(ToolError::Protocol)?;
+    validate_plain_account(destination, "destination").map_err(ToolError::Protocol)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -406,9 +433,9 @@ impl WalletServer {
     ///
     /// This is the **simulate step** of the simulate-then-commit pattern.  It
     /// returns an unsigned envelope plus a nonce bound to
-    /// `stellar_create_account_commit`.  The agent MUST pass all three returned
-    /// fields (`envelope_xdr`, `nonce`, `expires_at_unix_ms`) unmodified to the
-    /// commit step.
+    /// `stellar_create_account_commit`.  A commit by envelope MUST pass all
+    /// three returned fields (`envelope_xdr`, `nonce`, `expires_at_unix_ms`)
+    /// unmodified. A commit of a stored mainnet operation leaves them out.
     ///
     /// # Simulate vs Soroban preflight
     ///
@@ -434,9 +461,10 @@ impl WalletServer {
     /// - The policy engine denies the call.
     /// - `chain_id` does not match the profile's configured chain.
     /// - `source` or `destination` are not valid G-strkeys.
+    /// - `starting_balance` is below two base reserves.
     /// - The source account cannot be fetched (not found or RPC error).
     /// - The source balance after selling liabilities and the reserve adjusted
-    ///   for sponsorship falls below `starting_balance + recipient_base_reserve + fee`.
+    ///   for sponsorship falls below `starting_balance + fee`.
     /// - `NonceMint::mint` fails (keyring unavailable, TTL out of range, etc.).
     ///
     /// # Examples
@@ -467,7 +495,8 @@ impl WalletServer {
                        On mainnet, a matching balance_floor rule adds an endpoint readiness \
                        check and an operating account read. \
                        Pass all three to stellar_create_account_commit to sign \
-                       and submit. destructive_hint=false; read_only_hint=false.",
+                       and submit; a commit of a stored mainnet operation leaves them out. \
+                       destructive_hint=false; read_only_hint=false.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn stellar_create_account(
@@ -477,20 +506,18 @@ impl WalletServer {
         if let Some(result) = self.write_entry_refusal("stellar_create_account", None) {
             return Ok(result);
         }
-        // ── dispatch gate ────────────────────────────────────────────────────
-        let mut args_value = json!({
-            "chain_id": &args.chain_id,
-            "source": &args.source,
-            "destination": &args.destination,
-            "starting_balance_stroops": args.starting_balance.as_stroops().to_string(),
-            "memo_kind": "none",
-            "memo": null,
-        });
-        // ── Validate G-strkeys ────────────────────────────────────────────────
+        if let Err(result) = self.payment_admission(MainnetConsumer::McpCreateAccount) {
+            return Ok(result);
+        }
+        // ── Validate the terms ────────────────────────────────────────────────
         validate_g_strkey(&args.source, "source")?;
         validate_plain_account(&args.destination, "destination")?;
+        let starting_balance = *args.starting_balance.as_stellar_amount();
+        if let Err(error) = check_starting_balance(starting_balance) {
+            return Ok(ledger_err_result(&error));
+        }
 
-        // ── Fetch source account state ────────────────────────────────────────
+        // ── RPC client ────────────────────────────────────────────────────────
         let client = match self.write_primary_client() {
             Ok(c) => c,
             Err(err) => return crate::tools::common::rpc_client_failure(&err),
@@ -509,215 +536,46 @@ impl WalletServer {
         }
 
         // ── Business id ───────────────────────────────────────────────────────
-        // A mainnet call names its operation; the id is checked after the
+        // A protected call names its operation; the id is checked after the
         // argument and endpoint refusals above, so their codes stay.
         let business_id = match self.entry_business_id(&args.chain_id, args.business_id.as_deref())
         {
             Ok(id) => id,
             Err(result) => return Ok(result),
         };
-
-        // A retained operation answers here with its stored state, once
-        // the endpoint is known to serve the profile's network and before
-        // any account read.
-        let mut operation = match business_id
-            .clone()
-            .filter(|_| self.context.chain_id.is_mainnet())
-        {
-            Some(id) => {
-                let fee_choice =
-                    stellar_agent_network::parse_classic_fee_choice(args.classic_base.as_deref())
-                        .map_err(|err| {
-                        rmcp::ErrorData::invalid_params(
-                            format!("invalid fee: {}", err.code()),
-                            None,
-                        )
-                    })?;
-                match self.canonical_prepare_entry(
-                    id,
-                    stellar_agent_network::mainnet::MainnetConsumer::McpCreateAccount,
-                    &args.source,
-                    fee_choice,
-                    &stellar_xdr::Memo::None,
-                    stellar_agent_network::operation_entry::IdentityFacts::Intent(
-                        stellar_agent_core::approval::IntentPayload::CreateAccount {
-                            destination: args.destination.clone(),
-                            starting_balance_stroops: args.starting_balance.as_stroops(),
-                        },
-                    ),
-                ) {
-                    Ok(operation) => Some(operation),
-                    Err(result) => return Ok(result),
-                }
-            }
-            None => None,
-        };
-
-        // The endpoint must be healthy and current before the first account
-        // read: the account state read below comes through the same client
-        // after this check and under its deadline, so the sequence the
-        // envelope is built against is at least as fresh as the ledger the
-        // check observed.
-        let operational =
-            match stellar_agent_network::operational::operational_check(&client, deadline).await {
-                Ok(report) => report,
-                Err(e) => return Ok(crate::tools::common::endpoint_refusal_result(&e)),
-            };
-
-        let account_view = match crate::sequence_floor::fetch_account_with_sequence_catchup_within(
-            &self.sequence_floor,
-            &client,
-            &args.source,
-            &[],
-            deadline,
-        )
-        .await
-        {
-            Ok(v) => v,
-            Err(err) => return Ok(ledger_err_result(&err)),
-        };
-
-        // ── Dispatch gate (with policy views) ─────────────────────────────────
-        // Policy uses the source AccountView unless a matched floor supplies
-        // another observed source read with retained reservations. The
-        // destination is being created, so it has no on-chain `home_domain`;
-        // `identity_view` is therefore `None` (a `home_domain_resolved` criterion
-        // configured for this tool fails closed, which is correct, because a
-        // not-yet-existent account has no home_domain to resolve).
-        let fee_selection = match self
-            .resolve_classic_policy_fee(&client, args.classic_base.as_deref())
-            .await
-        {
-            Ok(selection) => selection,
-            Err(error) => return error.into_result(),
-        };
-        let fee_per_op_stroops = fee_selection.per_op_stroops;
-        let total_fee_stroops =
-            total_classic_fee_stroops(fee_per_op_stroops, CLASSIC_SINGLE_OPERATION_COUNT)?;
-        args_value["total_fee_stroops"] = json!(total_fee_stroops);
-        let floor = match self
-            .classic_floor_source(
+        let starting_balance_stroops = starting_balance.as_stroops();
+        let result = self
+            .prepare_payment(
+                &PayPreparation {
+                    profile: self.security_profile(),
+                    context: &self.context,
+                    source: &args.source,
+                    operation: Operation::Create(args.destination.clone(), starting_balance),
+                },
                 &client,
-                &account_view.account_id,
-                &["stellar_create_account", "stellar_create_account_commit"],
+                deadline,
+                &args.chain_id,
+                business_id.as_ref(),
+                args.classic_base.as_deref(),
+                None,
+                |fee| {
+                    with_total_fee(
+                        create_policy_args(starting_balance_stroops, &args.destination),
+                        fee,
+                    )
+                },
             )
-            .await
-        {
-            Ok(floor) => floor,
+            .await;
+        let (prepared, dispatch_outcome, simulation) = match result {
+            Ok(result) => result,
             Err(error) => return error.into_result(),
         };
-        let source_adapter = crate::policy_adapter::AccountViewAdapter::new(&account_view);
-        let source_view = FloorSource::view_or(floor.as_ref(), &source_adapter);
-        let dispatch_outcome = match self
-            .dispatch_gate_with_views(
-                "stellar_create_account",
-                &args_value,
-                &args.chain_id,
-                Some(source_view),
-                None,
-            )
-            .await
-        {
-            Ok(o) => o,
-            Err(e) => return e.into_result(),
-        };
-
-        let source_sequence = account_view.sequence_number;
-        // `balance_stroops` parses the decimal balance exactly into stroops.
-        let native_balance_stroops = account_view
-            .balances
-            .first()
-            .filter(|b| b.asset.asset_type == stellar_agent_network::AssetType::Native)
-            .map(|b| b.balance_stroops())
-            .transpose()
-            .map_err(|e| {
-                rmcp::ErrorData::internal_error(format!("balance_parse_error: {e}"), None)
-            })?
-            .unwrap_or(0_i64);
-
-        // Required = starting_balance (transferred) + recipient's first
-        // base_reserve (new account creation) + fee.
-        let starting_balance_stroops = args.starting_balance.as_stroops();
-
-        let fee_stroops = i64::from(total_fee_stroops);
-
-        // BASE_RESERVE_STROOPS here is the recipient's first reserve unit (single
-        // subentry equivalent for new account creation), distinct from the
-        // source account's own reserve, which the check below subtracts.
-        let required =
-            required_create_account_balance_stroops(starting_balance_stroops, fee_stroops)?;
-
-        if let Err(err) = account_view.check_native_spendable(required) {
-            return Ok(ledger_err_result(&err));
-        }
-
-        // ── Build unsigned envelope ───────────────────────────────────────────
-        // Pass `source_sequence` (the current on-chain value) directly.
-        // `stellar_baselib::TransactionBuilder::build` calls
-        // `Account::increment_sequence_number` internally, matching the
-        // js-stellar-base convention: caller passes CURRENT seq, builder produces
-        // CURRENT+1 in the envelope. An explicit +1 here would produce
-        // CURRENT+2 → TxBadSeq on submit.
-        // `starting_balance_stroops` is already captured in the pre-flight block above.
-        let preparation = CreatePreparation {
-            server: self,
-            args: &args,
-            sequence: source_sequence,
-            fee: fee_per_op_stroops,
-        };
-        let envelope_xdr = preparation.assemble(
-            operation
-                .as_ref()
-                .and_then(crate::tools::business_entry::ClassicOperation::stored_envelope),
-        )?;
-
-        // The governing decision of this preparation and its commit is the
-        // one the record keeps, so it is evaluated before the record opens.
-        let dispatch_outcome = match self
-            .paired_commit_outcome(
-                dispatch_outcome,
-                &envelope_xdr,
-                "stellar_create_account_commit",
-                &args.chain_id,
-                Some(source_view),
-                None,
-            )
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(error) => return error.into_result(),
-        };
-        if let Err(result) = self.stage_canonical(
-            operation.as_mut(),
-            stellar_agent_core::approval::IntentPayload::CreateAccount {
-                destination: args.destination.clone(),
-                starting_balance_stroops,
-            },
-            &dispatch_outcome,
-        ) {
-            return Ok(result);
-        }
-
-        let prepared = match self.prepared_envelope(
-            operation.as_ref(),
-            stellar_agent_network::policy_state::OperationTool::StellarCreateAccount,
-            stellar_agent_network::policy_state::OperationKind::CreateAccount,
-            envelope_xdr,
-        ) {
-            Ok(prepared) => prepared,
-            Err(result) => return Ok(result),
-        };
+        let EnvelopeFacts {
+            source_sequence,
+            fee_per_op_stroops,
+            total_fee_stroops,
+        } = simulation.facts;
         let envelope_xdr = prepared.xdr;
-        let (source_sequence, fee_per_op_stroops, total_fee_stroops) = prepared.stored.map_or(
-            (source_sequence, fee_per_op_stroops, total_fee_stroops),
-            |facts| {
-                (
-                    facts.source_sequence,
-                    facts.fee_per_op_stroops,
-                    facts.total_fee_stroops,
-                )
-            },
-        );
 
         // ── Mint nonce ────────────────────────────────────────────────────────
         // An unreadable clock returns `internal_error` with `clock_error`.
@@ -795,13 +653,13 @@ impl WalletServer {
         };
 
         // ── Build response ────────────────────────────────────────────────────
-        let simulation = json!({
+        let details = json!({
             "source_account_id": &args.source,
             "source_sequence": source_sequence.to_string(),
-            "source_native_balance_stroops": native_balance_stroops.to_string(),
+            "source_native_balance_stroops": simulation.native_balance.to_string(),
             "fee_stroops": total_fee_stroops.to_string(),
             "selected_fee_per_op_stroops": fee_per_op_stroops.to_string(),
-            "selected_fee_percentile": &fee_selection.selected_fee_percentile,
+            "selected_fee_percentile": simulation.fee_label,
             "operation": {
                 "type": "create_account",
                 "destination": &args.destination,
@@ -812,8 +670,8 @@ impl WalletServer {
             "envelope_xdr": &envelope_xdr,
             "nonce": &nonce_b64,
             "expires_at_unix_ms": expiry_unix_ms,
-            "simulation": simulation,
-            "operational": operational,
+            "simulation": details,
+            "operational": simulation.operational,
         });
         if let Some(approval) = approval_block {
             view["approval"] = approval;
@@ -840,17 +698,20 @@ impl WalletServer {
     ///
     /// # Security invariants
     ///
-    /// 1. **Nonce verification:** the nonce is HMAC-verified against the
-    ///    presented `envelope_xdr` and `expires_at_unix_ms` before any signing
-    ///    or network call.
-    /// 2. **Envelope divergence check:** the envelope is re-built from the
+    /// 1. **Envelope divergence check:** the envelope is re-built from the
     ///    presented args + current source account state.  If the re-built
     ///    envelope differs from `envelope_xdr`, the call returns
     ///    `simulation.divergence` without signing.
+    /// 2. **Nonce verification:** the nonce is HMAC-verified against the
+    ///    presented `envelope_xdr` and `expires_at_unix_ms`, after policy, fee
+    ///    cap, rebuild, witness, audit, submission record and the first signer
+    ///    checks. The second enrollment read, the mainnet authorization and the
+    ///    signature follow it, so a refusal there leaves the nonce spent.
     /// 3. **Replay prevention:** the full 48-byte nonce (salt and tag) is
     ///    recorded in the in-memory `ReplayWindow` after successful
-    ///    verification; a second call with the same nonce returns
-    ///    `nonce.replayed`.
+    ///    verification; a second call that reaches the check with the same
+    ///    nonce returns `nonce.replayed`. A retained operation under the
+    ///    `business_id` answers before it.
     /// 4. **Mainnet admission:** a mainnet commit needs the V1 engine, a
     ///    verified mainnet policy, and verified enablement. A missing
     ///    requirement refuses with `network.mainnet_write_forbidden`.
@@ -859,14 +720,15 @@ impl WalletServer {
     ///
     /// **Rebuild is UX freshness; HMAC is the integrity gate.**
     ///
-    /// The envelope divergence check (invariant 2 above) re-builds the
+    /// The envelope divergence check (invariant 1 above) re-builds the
     /// `CreateAccount` envelope from the agent-supplied args + current on-chain
     /// source-account state.  This rebuild is a **freshness UX check**: if the
-    /// sequence number or balance changed between simulate and commit, the agent
-    /// learns before signing, not after a failed submission.
+    /// sequence number changed between simulate and commit, the agent learns
+    /// before signing, not after a failed submission.  It does not compare the
+    /// free balance.
     ///
     /// The **load-bearing integrity defence** is the HMAC over `args.envelope_xdr`
-    /// (verified in invariant 1).  The HMAC binds the exact envelope the wallet
+    /// (verified in invariant 2).  The HMAC binds the exact envelope the wallet
     /// produced at simulate time to the nonce; an attacker who replaces
     /// `envelope_xdr` with a different transaction will fail HMAC verification.
     ///
@@ -885,8 +747,9 @@ impl WalletServer {
     /// The commit handler MUST re-derive args from the HMAC-bound
     /// `envelope_xdr` before presenting them to the policy engine.  Caller-supplied
     /// args (`source`, `destination`, `starting_balance`) are NOT trusted at the
-    /// policy evaluation step; they are only used for the G-strkey validation and
-    /// the envelope-rebuild divergence check (defence-in-depth).
+    /// policy evaluation step; they are only used for the G-strkey validation, the
+    /// comparison of `source` and the envelope-rebuild divergence check
+    /// (defence-in-depth).
     ///
     /// `decode_authoritative_args` extracts the operation fields from the
     /// decoded XDR and these are passed to `dispatch_gate`.  Mismatch between
@@ -954,7 +817,7 @@ impl WalletServer {
                        by stellar_create_account. A mainnet commit of an intent stored \
                        under business_id needs none of the three and rebuilds the envelope \
                        from that intent at the fee per operation of the prepared envelope; \
-                       every other commit requires them and verifies the nonce. Also pass \
+                       every other commit requires them and verifies the nonce before signing. Also pass \
                        approval_nonce and approval_attestation when the simulate step \
                        returned an approval block. Pass business_id on mainnet. Re-builds \
                        the envelope, obtains the cross-check witness, signs via keyring, \
@@ -974,19 +837,9 @@ impl WalletServer {
         if let Some(result) = self.write_entry_refusal("stellar_create_account_commit", None) {
             return Ok(result);
         }
-        let mainnet = if self.context.chain_id.is_mainnet() {
-            let guard = match self
-                .write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpCreateAccount)
-            {
-                Ok(guard) => guard,
-                Err(result) => return Ok(result),
-            };
-            if let Err(result) = self.verify_mainnet_freshness(&guard) {
-                return Ok(result);
-            }
-            Some(guard)
-        } else {
-            None
+        let guard = match self.payment_admission(MainnetConsumer::McpCreateAccount) {
+            Ok(guard) => guard,
+            Err(result) => return Ok(result),
         };
         use crate::tools::business_entry::{CommitRoute, EnvelopeFields};
         let fields = EnvelopeFields {
@@ -994,440 +847,39 @@ impl WalletServer {
             nonce: args.nonce.as_deref(),
             expires_at_unix_ms: args.expires_at_unix_ms,
         };
-        let (envelope_xdr, nonce_b64, expires_at_unix_ms) = match self.commit_route(
-            "stellar_create_account_commit",
-            mainnet.as_ref(),
+        let balance = *args.starting_balance.as_stellar_amount();
+        let entry = match self.commit_route(
+            COMMIT_TOOL,
+            guard.as_ref(),
             &args.chain_id,
             args.business_id.as_deref(),
             fields,
         ) {
-            CommitRoute::Canonical(guard, business_id) => {
-                return self
-                    .create_account_canonical(guard, &args, business_id)
-                    .await;
+            CommitRoute::Canonical(guard, id) => {
+                self.stored_creation(guard, &args, balance, id).await
             }
-            CommitRoute::Answer(error) => return error.into_result(),
+            CommitRoute::Answer(error) => Err(error),
             CommitRoute::Envelope {
                 envelope_xdr,
                 nonce,
                 expires_at_unix_ms,
-            } => (envelope_xdr, nonce, expires_at_unix_ms),
+            } => {
+                let policy = guard.as_ref().map(|guard| guard.policy);
+                let proof = (envelope_xdr, nonce, expires_at_unix_ms);
+                self.presented_creation(policy, &args, balance, proof).await
+            }
         };
-
-        // ── Re-derive authoritative args from HMAC-bound envelope_xdr ────────
-        //
-        // The policy engine MUST evaluate nonce-bound fields. Caller-supplied
-        // `source`, `destination`, `starting_balance` args are NOT forwarded to
-        // the policy engine. The authoritative values are extracted from the
-        // HMAC-bound `envelope_xdr` instead.
-        //
-        // Failure modes:
-        // - XDR decode failure → `simulation.divergence`.
-        // - Operation kind mismatch (non-CreateAccount op) → `simulation.divergence`.
-        let mut authoritative_args =
-            match decode_authoritative_args(envelope_xdr, "stellar_create_account_commit") {
-                Ok(a) => a,
-                Err(e) => {
-                    tracing::debug!(
-                        error = %e,
-                        tool = "stellar_create_account_commit",
-                        "envelope_xdr re-derivation failed; returning simulation.divergence"
-                    );
-                    return Ok(crate::tools::common::business_error_result(
-                        "simulation.divergence",
-                        format!("envelope_xdr re-derivation failed: {e}"),
-                    ));
-                }
-            };
-        // The gate performs registry lookup, chain validation, and policy evaluation.
-        // The call supplies chain_id because XDR contains no chain identifier.
-        authoritative_args["chain_id"] = serde_json::Value::String(args.chain_id.clone());
-
-        // ── Validate G-strkeys ────────────────────────────────────────────────
-        // Runs BEFORE the account fetch below: `fetch_account` itself parses
-        // `args.source` via the same strkey check and would otherwise surface a
-        // malformed value as a redacted RPC-error business envelope instead of
-        // this dedicated `invalid_params` protocol error.
-        validate_g_strkey(&args.source, "source")?;
-        validate_plain_account(&args.destination, "destination")?;
-
-        // Policy evaluates the account state that also supplies the rebuild's
-        // sequence number. No nonce consumption, approval write or signing
-        // occurs before the gate.
-        let client = match self.write_primary_client() {
-            Ok(c) => c,
-            Err(err) => return crate::tools::common::rpc_client_failure(&err),
-        };
-
-        // Establish which network the endpoint serves before the first read
-        // on this client, which also sends. The sequence read below feeds the
-        // rebuilt envelope that is signed, and the account views feed the
-        // policy gate. A refusal here consumes no nonce, so the caller can
-        // correct the endpoint and retry with the same approval.
-        let readiness_deadline = stellar_agent_network::operational::readiness_deadline();
-        if let Err(e) = self.probe_write_endpoint(&client, readiness_deadline).await {
-            return Ok(crate::tools::common::endpoint_refusal_result(&e));
-        }
-
-        // ── Business id ───────────────────────────────────────────────────────
-        // A mainnet call names its operation; the id is checked after the
-        // argument and endpoint refusals above, so their codes stay. A
-        // replay compares caller terms with the retained envelope before
-        // returning status, without an account read or nonce consumption.
-        let business_id = match self.entry_business_id(&args.chain_id, args.business_id.as_deref())
-        {
-            Ok(id) => id,
-            Err(result) => return Ok(result),
-        };
-        let starting_balance = args.starting_balance.into_stellar_amount();
-        let rebuild =
-            |facts| rebuild_commit(facts, envelope_xdr, &args.destination, starting_balance);
-        let admitted_operation = match self.classic_commit_lookup(
-            mainnet.as_ref().map(|guard| guard.policy),
-            stellar_agent_network::policy_state::OperationKind::CreateAccount,
-            business_id.as_ref(),
-            envelope_xdr,
-            || {
-                rebuild(super::common::ClassicCommit::replay(
-                    self,
-                    &args.source,
-                    envelope_xdr,
-                )?)
-                .map(drop)
-            },
-        ) {
-            Ok(operation) => operation,
-            Err(result) => return Ok(result),
-        };
-
-        // Enforce primary operational readiness after replay lookup and before
-        // any execution account reads, on both mainnet and standard testnet.
-        if let Err(e) = self
-            .check_write_endpoint_ready(&client, readiness_deadline)
-            .await
-        {
-            return Ok(crate::tools::common::endpoint_refusal_result(&e));
-        }
-
-        let account_view = match crate::sequence_floor::fetch_account_with_sequence_catchup_within(
-            &self.sequence_floor,
-            &client,
-            &args.source,
-            &[],
-            readiness_deadline,
-        )
-        .await
-        {
-            Ok(v) => v,
-            Err(err) => return Ok(ledger_err_result(&err)),
-        };
-
-        let source_sequence = account_view.sequence_number;
-        // Pass `source_sequence` (current on-chain value) directly.
-        // `stellar_baselib::TransactionBuilder::build` auto-increments via
-        // `Account::increment_sequence_number`; an explicit +1 here produces
-        // CURRENT+2 → TxBadSeq.
-
-        // ── dispatch gate (uses authoritative args + source account_view) ────
-        // destructive_hint = true → engine evaluates per profile.policy.engine;
-        // Noop refuses on mainnet, V1 evaluates typed criteria. `identity_view`
-        // stays `None`, matching `stellar_create_account`'s simulate phase: the
-        // destination has no on-chain state yet (that is the point of this
-        // operation), so there is no counterparty identity to feed
-        // `home_domain_resolved`.
-        let floor = match self
-            .classic_commit_floor_source(
-                &client,
-                &account_view.account_id,
-                "stellar_create_account_commit",
-                "stellar_create_account",
-            )
-            .await
-        {
-            Ok(floor) => floor,
+        let entry = match entry {
+            Ok(entry) => entry,
             Err(error) => return error.into_result(),
         };
-        let source_adapter = crate::policy_adapter::AccountViewAdapter::new(&account_view);
-        let source_view = FloorSource::view_or(floor.as_ref(), &source_adapter);
-        let dispatch_outcome = match self
-            .dispatch_gate_with_views(
-                "stellar_create_account_commit",
-                &authoritative_args,
-                &args.chain_id,
-                Some(source_view),
-                None,
-            )
-            .await
-        {
-            Ok(o) => o,
-            Err(e) => return e.into_result(),
-        };
-        // On mainnet the stricter decision of this commit and its
-        // preparation governs.
-        let dispatch_outcome = match self
-            .commit_governing_outcome(
-                dispatch_outcome,
-                "stellar_create_account",
-                &authoritative_args,
-                &args.chain_id,
-                Some(source_view),
-                None,
-            )
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(error) => return error.into_result(),
-        };
-
-        // On mainnet the authority wrapper runs in place of the gate: an
-        // `Allow` without a proof signs under policy authority.
-        let mut witness: Option<stellar_agent_core::approval::witness::ApprovalWitness> = None;
-        let authority = if mainnet.is_some() {
-            match super::common::mainnet_authority(
-                self,
-                &dispatch_outcome,
-                super::common::GatedApprovalKind::Payment.expectation(
-                    stellar_agent_core::approval::subject::approval_subject_classic(envelope_xdr),
-                ),
-                None,
-                &super::common::SuppliedProof {
-                    nonce: args.approval_nonce.clone(),
-                    attestation: args.approval_attestation.clone(),
-                },
-                admitted_operation,
-                "stellar_create_account_commit",
-                &mut witness,
-            )
-            .await
-            {
-                Ok(authority) => Some(authority),
-                Err(refusal) => {
-                    return Ok(super::common::authority_refusal_result(self, refusal));
-                }
-            }
-        } else {
-            match verify_attestation_gate(
-                self,
-                &dispatch_outcome,
-                super::common::GatedApprovalKind::Payment,
-                envelope_xdr,
-                args.approval_nonce.as_deref(),
-                args.approval_attestation.as_deref(),
-                "stellar_create_account_commit",
-            )
-            .await
-            {
-                Ok(_) => None,
-                Err(result) => return Ok(result),
-            }
-        };
-        let provenance = dispatch_outcome
-            .mainnet_decision()
-            .map(stellar_agent_core::mainnet::decision::MainnetDecision::provenance);
-
-        // Syntax parsing follows the policy gate; it consumes no nonce.
-        let nonce = match stellar_agent_nonce::Nonce::from_base64(nonce_b64) {
-            Ok(n) => n,
-            Err(_) => return Ok(commit_path_error_result("nonce parse failed")),
-        };
-
-        let fee_per_op_stroops =
-            match crate::tools::common::single_op_fee_per_op_stroops(&authoritative_args) {
-                Ok(fee) => fee,
-                Err(result) => return Ok(result),
-            };
-        if let Err(err) = self.check_write_fee(
-            fee_per_op_stroops,
-            stellar_agent_core::error::FeeSource::Envelope,
-        ) {
-            return Ok(ledger_err_result(&err));
-        }
-        // Protected rebuilds validate and copy presented bounds; standard rebuilds
-        // remain unbounded. Equality precedes the nonce binding to original bytes.
-        // Canonical commits separately rebuild stored intent with fresh bounds.
-        if let Err(result) = rebuild(super::common::ClassicCommit::live(
-            self,
-            &args.source,
-            source_sequence,
-            fee_per_op_stroops,
-        )) {
-            return Ok(result);
-        }
-
-        let source_observation =
-            match stellar_agent_network::cross_check::AccountObservation::from_view(&account_view) {
-                Ok(observation) => observation,
-                Err(error) => return Ok(crate::tools::common::endpoint_refusal_result(&error)),
-            };
-        let starting_balance_stroops = match authoritative_args
-            .get("starting_balance_stroops")
-            .and_then(crate::tools::amount_wire::value_as_stroops_i64)
-        {
-            Some(value) => value,
-            None => {
-                return Ok(crate::tools::common::business_error_result(
-                    "simulation.divergence",
-                    "envelope contains an invalid starting balance",
-                ));
-            }
-        };
-        let witness_inputs = stellar_agent_network::cross_check::CreateAccountWitnessInputs {
-            source: source_observation,
-        };
-        let cross_check = match self
-            .classic_witness(
-                stellar_agent_core::cross_check::CrossCheckValue::Amount {
-                    asset: &stellar_agent_core::asset_id::CanonicalAsset::Native,
-                    base_units: i128::from(starting_balance_stroops),
-                },
-                witness_inputs,
-                envelope_xdr,
-                "stellar_create_account_commit",
-            )
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(error) => return Ok(crate::tools::common::endpoint_refusal_result(&error)),
-        };
-
-        // Extract the gate-sized legs for the post-submit audit row: the SAME
-        // ValueEffects the policy gate evaluated (single-derivation invariant).
-        // Empty on any non-value allow path.
-        // Resolved once and reused for BOTH the audit row's legs and the
-        // pre-send window reservation, on which confirmation records its
-        // success report.
-        let gate_value_effects: Option<stellar_agent_core::policy::v1::ValueEffects> =
-            match &dispatch_outcome {
-                DispatchOutcome::Allow(allowed) => allowed.value_effects.clone(),
-                DispatchOutcome::RequireApproval(approval) => approval.value_effects.clone(),
-            };
-        let audit_legs: Vec<stellar_agent_core::audit_log::ValueLegRecord> = gate_value_effects
-            .as_ref()
-            .map(|effects| effects.legs().iter().map(Into::into).collect())
-            .unwrap_or_default();
-
-        // ── Nonce verification + replay window ────────────────────────────────
-        //
-        // Runs AFTER the attestation gate so the nonce is only consumed when the
-        // approval has been verified.
-        //
-        // An unreadable clock returns `internal_error` with `clock_error`.
-        let now_ms = now_unix_ms()
-            .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?;
-
-        // ── Audit pre-flight (fail-closed) ────────────────────────────────────
-        // Proves the profile's audit chain-root key is acquirable BEFORE the
-        // nonce below is consumed, the signer is loaded, or the transaction is
-        // submitted, so a refusal here burns no nonce/replay-window attestation.
-        // The submission recorder reuses it (not re-acquired) for the
-        // `value_action_pending` row it writes before the send.
-        let (audit_writer, audit_readiness) = match self.write_audit() {
-            Ok(w) => w,
-            Err(err) => return Ok(crate::tools::common::wallet_error_result(&err)),
-        };
-
-        // Delegates to `commit_envelope_and_verify_nonce` in `tools/common.rs`.
-        // That helper encapsulates the HMAC + spawn_blocking + replay-window
-        // pattern shared by every *_commit tool.
-        let execution = match self.nonce_execution(mainnet.as_ref()) {
-            Ok(guard) => guard,
-            Err(result) => return Ok(result),
-        };
-        if let Err(e) = commit_envelope_and_verify_nonce(
-            &self.nonce_mint,
-            &self.replay_window,
-            &nonce,
-            envelope_xdr,
-            expires_at_unix_ms,
-            &args.chain_id,
-            "stellar_create_account_commit",
-            now_ms,
+        self.commit_on_chain(
+            guard.as_ref(),
+            CommitAction::Create(&args, balance),
+            entry,
             None,
         )
         .await
-        {
-            return e.into_result();
-        }
-
-        // The record the preparation opened; a retained operation answers
-        // here with its stored state.
-        let operation = match self.classic_commit_entry(
-            mainnet.as_ref().map(|guard| guard.policy),
-            stellar_agent_network::policy_state::OperationKind::CreateAccount,
-            business_id.as_ref(),
-            envelope_xdr,
-        ) {
-            Ok(operation) => operation,
-            Err(result) => return Ok(result),
-        };
-
-        let nonce_id_prefix = nonce_id_prefix(&nonce);
-        let value_class = gate_value_effects
-            .clone()
-            .map(stellar_agent_core::policy::v1::ValueClass::Value)
-            .unwrap_or(stellar_agent_core::policy::v1::ValueClass::ReadOnly);
-        let floor_hook = crate::sequence_floor::hook(&self.sequence_floor);
-        match crate::tools::submission_record::sign_and_submit_classic(
-            self,
-            execution.as_ref(),
-            authority.as_ref(),
-            audit_readiness,
-            stellar_agent_network::mainnet::MainnetConsumer::McpCreateAccount,
-            &client,
-            envelope_xdr,
-            &args.source,
-            crate::tools::submission_record::CommitRecord {
-                policy_decision: dispatch_outcome.audit_decision(),
-                profile: self.security_profile(),
-                profile_name: self.profile_name_for_approval(),
-                tool: "stellar_create_account_commit",
-                chain_id: args.chain_id.to_string(),
-                legs: audit_legs,
-                engine: self.policy_engine.as_ref(),
-                registry: &self.tool_registry,
-                value_class,
-                audit: std::sync::Arc::clone(&audit_writer),
-                nonce_id: Some(nonce_id_prefix.to_string()),
-                approval_nonce: args.approval_nonce.clone(),
-                approval_dir: self.resolve_approval_dir().ok(),
-                now_ms,
-                provenance,
-            },
-            cross_check.witness(),
-            Some(&floor_hook),
-            operation.as_ref(),
-            None,
-            None::<crate::tools::submission_record::NoConsume>,
-        )
-        .await
-        {
-            Ok(SubmissionResult {
-                tx_hash, ledger, ..
-            }) => {
-                // decision = "committed" fires on confirmed ledger inclusion,
-                // so a submission failure does not record a committed decision.
-                tracing::info!(
-                    tool = "stellar_create_account_commit",
-                    chain = %args.chain_id,
-                    nonce_id = %nonce_id_prefix,
-                    decision = "committed",
-                    "stellar_create_account_commit: tx submitted"
-                );
-
-                let mut view = json!({
-                    "tx_hash": tx_hash,
-                    "cross_check": cross_check.view(),
-                    "ledger": ledger,
-                });
-                crate::tools::business_entry::echo_business_id(&mut view, business_id.as_ref());
-                let envelope = stellar_agent_core::envelope::Envelope::ok(view);
-                let json_out = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                Ok(CallToolResult::success(vec![Content::text(json_out)]))
-            }
-            Err(result) => Ok(result),
-        }
     }
 }
 
@@ -1446,48 +898,7 @@ pub(super) fn rebuild_commit(
     crate::tools::common::ClassicCommit::finish(builder, envelope_xdr)
 }
 
-// Fresh bounds follow the security profile while stored envelopes keep their bytes.
-// The context supplies the actual network for both unsigned and signed payloads.
-struct CreatePreparation<'a> {
-    server: &'a WalletServer,
-    args: &'a StellarCreateAccountArgs,
-    sequence: i64,
-    fee: u32,
-}
-
-impl CreatePreparation<'_> {
-    fn common(&self) -> crate::tools::common::ClassicPreparationBuilder<'_> {
-        crate::tools::common::ClassicPreparationBuilder {
-            server: self.server,
-            source: &self.args.source,
-            sequence: self.sequence,
-            fee: self.fee,
-        }
-    }
-
-    fn add_op(&self, builder: &mut ClassicOpBuilder) -> Result<(), rmcp::ErrorData> {
-        builder
-            .create_account(
-                &self.args.destination,
-                *self.args.starting_balance.as_stellar_amount(),
-            )
-            .map(drop)
-            .map_err(|err| {
-                rmcp::ErrorData::internal_error(format!("envelope_build_error: {err}"), None)
-            })
-    }
-
-    #[cfg(test)]
-    fn builder(&self) -> Result<ClassicOpBuilder, rmcp::ErrorData> {
-        self.common().builder(|builder| self.add_op(builder))
-    }
-
-    fn assemble(&self, stored: Option<&str>) -> Result<String, rmcp::ErrorData> {
-        self.common()
-            .assemble(stored, |builder| self.add_op(builder))
-    }
-}
-
+// ─────────────────────────────────────────────────────────────────────────────
 // Test helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -1533,20 +944,26 @@ impl WalletServer {
 #[cfg(test)]
 pub(crate) mod tests {
     #![allow(clippy::expect_used, reason = "test-only")]
+    use crate::tools::pay::tests::protection_bounds::protocol;
+    fn preparation<'a>(
+        server: &'a WalletServer,
+        source: &'a str,
+        destination: &str,
+    ) -> PayPreparation<'a, ToolError> {
+        let balance = StellarAmount::from_stroops(10_000_000);
+        PayPreparation {
+            profile: server.security_profile(),
+            context: &server.context,
+            source,
+            operation: Operation::Create(destination.to_owned(), balance),
+        }
+    }
     #[allow(clippy::unwrap_used, reason = "test fixture")]
     pub(crate) fn prepare_commit_test(server: &WalletServer) -> String {
-        let args: StellarCreateAccountArgs = serde_json::from_value(serde_json::json!({
-            "chain_id": "stellar:testnet", "source": crate::tools::common::bounds_test_support::source(),
-            "destination": crate::tools::common::bounds_test_support::destination(), "starting_balance": "1 XLM"
-        })).unwrap();
-        CreatePreparation {
-            server,
-            args: &args,
-            sequence: 91,
-            fee: 137,
-        }
-        .assemble(None)
-        .unwrap()
+        use crate::tools::common::bounds_test_support::{destination, source};
+        preparation(server, &source(), &destination())
+            .assemble(91, 137, None, None)
+            .unwrap()
     }
     #[allow(
         clippy::unwrap_used,
@@ -1556,6 +973,7 @@ pub(crate) mod tests {
     )]
     mod protection_bounds {
         use super::*;
+        use stellar_agent_network::ClassicOpBuilder;
 
         #[test]
         #[serial_test::serial(mainnet_clock)]
@@ -1565,21 +983,10 @@ pub(crate) mod tests {
             let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
             let _clock = stellar_agent_network::clock::set_now_ms_for_test(support::NOW);
-            let args: StellarCreateAccountArgs = serde_json::from_value(serde_json::json!({"chain_id":"stellar:testnet","source":support::source(),"destination":support::destination(),"starting_balance":"2 XLM"})).unwrap();
+            let source = support::source();
             let server = support::server(true);
-            let preparation = CreatePreparation {
-                server: &server,
-                args: &args,
-                sequence: 91,
-                fee: 137,
-            };
-            let mut bad_args = args.clone();
-            bad_args.destination = "invalid".into();
-            let bad = CreatePreparation {
-                args: &bad_args,
-                ..preparation
-            };
-            let result = bad.assemble(None);
+            let bad = preparation(&server, &source, "invalid");
+            let result = bad.assemble(91, 137, None, None).map_err(protocol);
             assert_eq!(
                 result.as_ref().unwrap_err().code,
                 rmcp::model::ErrorCode::INTERNAL_ERROR
@@ -1601,21 +1008,10 @@ pub(crate) mod tests {
             let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
             let _clock = stellar_agent_network::clock::set_now_ms_for_test(support::NOW);
-            let args: StellarCreateAccountArgs = serde_json::from_value(serde_json::json!({"chain_id":"stellar:testnet","source":support::source(),"destination":support::destination(),"starting_balance":"2 XLM"})).unwrap();
+            let destination = support::destination();
             let server = support::server(true);
-            let preparation = CreatePreparation {
-                server: &server,
-                args: &args,
-                sequence: 91,
-                fee: 137,
-            };
-            let mut bad_args = args.clone();
-            bad_args.source = "invalid".into();
-            let bad = CreatePreparation {
-                args: &bad_args,
-                ..preparation
-            };
-            let result = bad.assemble(None);
+            let bad = preparation(&server, "invalid", &destination);
+            let result = bad.assemble(91, 137, None, None).map_err(protocol);
             assert_eq!(
                 result.as_ref().unwrap_err().code,
                 rmcp::model::ErrorCode::INTERNAL_ERROR
@@ -1640,46 +1036,40 @@ pub(crate) mod tests {
             let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
             let clock = stellar_agent_network::clock::set_now_ms_for_test(support::NOW);
-            let args: StellarCreateAccountArgs = serde_json::from_value(serde_json::json!({"chain_id":"stellar:testnet","source":support::source(),"destination":support::destination(),"starting_balance":"2 XLM"})).unwrap();
+            let (source, destination) = (support::source(), support::destination());
             let server = support::server(false);
-            let standard = (CreatePreparation {
-                server: &server,
-                args: &args,
-                sequence: 91,
-                fee: 137,
-            })
-            .assemble(None)
-            .unwrap();
+            let standard = prepare_commit_test(&server);
             let server = support::server(true);
-            let preparation = CreatePreparation {
-                server: &server,
-                args: &args,
-                sequence: 91,
-                fee: 137,
-            };
-            let protected = preparation.assemble(None).unwrap();
-            support::terms(&standard, &protected);
-            let mut expected = ClassicOpBuilder::new(
-                &args.source,
-                91,
-                stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
-                137,
-            );
-            expected
-                .create_account(
-                    &args.destination,
-                    *args.starting_balance.as_stellar_amount(),
-                )
+            let preparation = preparation(&server, &source, &destination);
+            let protected = preparation
+                .assemble(91, 137, None, None)
+                .map_err(protocol)
                 .unwrap();
-            expected.with_time_bounds(0, support::NOW / 1000 + 120);
+            support::terms(&standard, &protected);
+            let expected = || {
+                let mut expected = ClassicOpBuilder::new(
+                    &source,
+                    91,
+                    stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                    137,
+                );
+                expected
+                    .create_account(&destination, StellarAmount::from_stroops(10_000_000))
+                    .unwrap();
+                expected.with_time_bounds(0, support::NOW / 1000 + 120);
+                expected
+            };
             assert_eq!(
                 support::decode(&protected),
-                support::decode(&expected.build().unwrap())
+                support::decode(&expected().build().unwrap())
             );
-            support::signature(preparation.builder().unwrap(), &protected).await;
+            support::signature(expected(), &protected).await;
             drop(clock);
             let _failure = stellar_agent_network::clock::set_clock_error_for_test();
-            let error = preparation.assemble(None).unwrap_err();
+            let error = preparation
+                .assemble(91, 137, None, None)
+                .map_err(protocol)
+                .unwrap_err();
             assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
             assert!(
                 error.message.starts_with("envelope_build_error:"),
@@ -1696,26 +1086,24 @@ pub(crate) mod tests {
             let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
             let clock = stellar_agent_network::clock::set_now_ms_for_test(support::NOW);
-            let args: StellarCreateAccountArgs = serde_json::from_value(serde_json::json!({"chain_id":"stellar:testnet","source":support::source(),"destination":support::destination(),"starting_balance":"2 XLM"})).unwrap();
+            let (source, destination) = (support::source(), support::destination());
             let server = support::server(true);
-            let preparation = CreatePreparation {
-                server: &server,
-                args: &args,
-                sequence: 91,
-                fee: 137,
-            };
-            let stored = preparation.assemble(None).unwrap();
+            let preparation = preparation(&server, &source, &destination);
+            let stored = preparation
+                .assemble(91, 137, None, None)
+                .map_err(protocol)
+                .unwrap();
             support::bounds(&stored, support::NOW / 1000 + 120);
             clock.set(support::NOW + 90_000);
             assert_eq!(
-                preparation.assemble(Some(&stored)).unwrap(),
+                preparation.assemble(91, 137, Some(&stored), None).unwrap(),
                 stored,
                 "stored bytes must survive clock advance"
             );
             drop(clock);
             let _failure = stellar_agent_network::clock::set_clock_error_for_test();
             assert_eq!(
-                preparation.assemble(Some(&stored)).unwrap(),
+                preparation.assemble(91, 137, Some(&stored), None).unwrap(),
                 stored,
                 "stored bytes must not read the bounds clock"
             );
@@ -1727,7 +1115,7 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
-    async fn muxed_contract_create_stages_refuse_before_state() {
+    async fn invalid_create_terms_refuse_before_state() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("home");
         assert!(
             home.path()
@@ -1771,6 +1159,24 @@ pub(crate) mod tests {
             "nonce": "nonce", "expires_at_unix_ms": 1, "envelope_xdr": envelope
         });
         let before = std::fs::read_dir(home.path()).expect("state").count();
+        let mut low = args.clone();
+        low["destination"] = source.as_str().into();
+        for balance in ["0.9999999 XLM", "0 XLM", "-1 XLM"] {
+            low["starting_balance"] = balance.into();
+            let refused = server
+                .call_stellar_create_account(serde_json::from_value(low.clone()).expect("prepare"))
+                .await
+                .expect("a business refusal");
+            let (code, message, _) = crate::tools::common::assert_business_envelope(&refused);
+            assert_eq!(
+                code, "validation.starting_balance_below_reserve",
+                "{balance}"
+            );
+            assert_eq!(
+                message,
+                "the starting balance of a new account must be at least 1.0000000 XLM, two base reserves"
+            );
+        }
         for result in [
             server
                 .call_stellar_create_account(serde_json::from_value(args.clone()).expect("prepare"))
@@ -1791,21 +1197,6 @@ pub(crate) mod tests {
             std::fs::read_dir(home.path()).expect("state").count(),
             before
         );
-    }
-
-    #[test]
-    fn required_create_account_balance_overflow_errors() {
-        let result = required_create_account_balance_stroops(i64::MAX, 1);
-
-        assert!(result.is_err(), "overflow must hard-reject");
-    }
-
-    #[test]
-    fn required_create_account_balance_adds_starting_balance_reserve_and_fee() {
-        let result = required_create_account_balance_stroops(10, 20)
-            .expect("small deterministic values must not overflow");
-
-        assert_eq!(result, 10 + BASE_RESERVE_STROOPS + 20);
     }
 
     /// `Debug` shows whether the attestation is set and never its value; every

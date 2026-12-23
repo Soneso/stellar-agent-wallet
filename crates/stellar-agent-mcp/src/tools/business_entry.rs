@@ -157,8 +157,11 @@ fn closed_operation(error: &WalletError, kind: OperationKind) -> CallToolResult 
     } else {
         ""
     };
-    let comparison = if kind == OperationKind::Trustline {
-        "Supply the original envelope to compare the trustline terms with the retained digest."
+    let comparison = if matches!(
+        kind,
+        OperationKind::Trustline | OperationKind::CreateAccount
+    ) {
+        "Supply the original envelope to compare its terms with the retained digest."
     } else {
         "Its terms can no longer be compared with this call."
     };
@@ -1398,12 +1401,7 @@ impl WalletServer {
             if matches_compacted(view.intent_digest) {
                 replay_result(view)
             } else {
-                let error = ValidationError::CompactedOperationConflict.into();
-                if matches!(kind, OperationKind::Claim | OperationKind::Trustline) {
-                    closed_operation(&error, kind)
-                } else {
-                    classic_refusal(&error, kind == OperationKind::Pay)
-                }
+                closed_operation(&ValidationError::CompactedOperationConflict.into(), kind)
             }
         };
         if let Some(view) = tombstone {

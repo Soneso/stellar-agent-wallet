@@ -1052,12 +1052,7 @@ impl Creation<'_> {
     fn terms(&self) -> Result<(String, StellarAmount), PaymentError> {
         let balance = (self.balance)()?;
         require_account_id(self.source, "--sponsor").map_err(WalletError::from)?;
-        let minimum = StellarAmount::from_stroops(2 * BASE_RESERVE_STROOPS);
-        if balance < minimum {
-            return Err(
-                WalletError::from(ValidationError::StartingBalanceBelowReserve { minimum }).into(),
-            );
-        }
+        check_starting_balance(balance)?;
         let account = (self.account)()?;
         require_account_id(&account, "new_account").map_err(WalletError::from)?;
         Ok((account, balance))
@@ -1946,10 +1941,7 @@ impl<'a> Request<'a> {
                 let choice = parse_classic_fee_choice(creation.fee)?;
                 policy = reload(enabled)?;
                 source = creation.source;
-                let payload = IntentPayload::CreateAccount {
-                    destination: terms.0.clone(),
-                    starting_balance_stroops: terms.1.as_stroops(),
-                };
+                let payload = creation_payload(&terms.0, terms.1);
                 let identity = IdentityFacts::Intent(payload.clone());
                 (operation, ledger, deadline) =
                     match start(&client, &policy, source, choice, Memo::None, identity, None)
@@ -2103,6 +2095,27 @@ pub fn payment_payload(destination: &str, asset: &Asset, amount: StellarAmount) 
     }
 }
 
+/// Lasting terms of an account creation.
+#[must_use]
+pub fn creation_payload(destination: &str, starting_balance: StellarAmount) -> IntentPayload {
+    IntentPayload::CreateAccount {
+        destination: destination.to_owned(),
+        starting_balance_stroops: starting_balance.as_stroops(),
+    }
+}
+
+/// Refuses an ordinary creation that cannot hold two base reserves.
+///
+/// # Errors
+/// Returns `validation.starting_balance_below_reserve` with the minimum.
+pub fn check_starting_balance(balance: StellarAmount) -> Result<(), WalletError> {
+    let minimum = StellarAmount::from_stroops(2 * BASE_RESERVE_STROOPS);
+    if balance < minimum {
+        return Err(ValidationError::StartingBalanceBelowReserve { minimum }.into());
+    }
+    Ok(())
+}
+
 /// Validated terms on the admitted profile and endpoint.
 pub struct PayPreparation<'a, E = PreparationError> {
     /// Profile supplying protection bounds.
@@ -2187,6 +2200,8 @@ pub enum Operation<'a, E, T = Transfer<'a>> {
     Claim([u8; 32], Box<ServerPreview<'a, E>>),
     /// Set or remove a credit line.
     Trustline(ChangeTrust<'a, E>),
+    /// Fund a new G account with a starting balance.
+    Create(String, StellarAmount),
 }
 
 /// Terms of the payment operation.
@@ -2201,7 +2216,7 @@ pub struct Transfer<'a> {
     pub memo: &'a Memo,
 }
 
-/// Payments and trustlines supply their intent directly. Claims need an independent witness first.
+/// Every other operation supplies its intent directly. A claim needs an independent witness first.
 pub enum Binding {
     /// Terms known before reading the ledger.
     Intent(IntentPayload),
@@ -2312,27 +2327,6 @@ impl From<WalletError> for PreparationError {
     }
 }
 
-/// Selects and caps a fresh bid for an account creation.
-///
-/// # Errors
-/// Returns selection, endpoint or cap failures with the supplied argument name.
-pub async fn resolve_preparation_fee(
-    client: &StellarRpcClient,
-    profile: &Profile,
-    signed: Option<u32>,
-    choice: ClassicFeeChoice,
-    argument: &'static str,
-) -> Result<ClassicFeeSelection, PreparationError> {
-    let (selection, source) = preparation_bid(client, profile, choice, argument, None).await?;
-    let fee = selection.per_op_stroops;
-    match signed {
-        Some(_) => check_classic_fee_cap_signed(fee, source, profile, signed),
-        None => check_classic_fee_cap(fee, source, profile),
-    }
-    .map_err(PreparationError::Ledger)?;
-    Ok(selection)
-}
-
 async fn preparation_bid(
     client: &StellarRpcClient,
     profile: &Profile,
@@ -2362,6 +2356,7 @@ enum Observed<'c, T, E> {
     Ready(T),
     Claim(Box<stellar_xdr::ClaimableBalanceEntry>, ServerGuard<'c, E>),
     Trustline(&'c ChangeTrust<'c, E>, Option<AccountFlagsView>),
+    Create(&'c str, StellarAmount),
 }
 
 enum ReadStage {
@@ -2434,6 +2429,10 @@ impl<E: From<PreparationError>, U> Operation<'_, E, U> {
                 let guard = preview(&source.account_id, client, &record)?;
                 Ok((report, source, Observed::Claim(Box::new(record), guard)))
             }
+            Operation::Create(destination, balance) => {
+                let source = read.await.map_err(failure)?;
+                Ok((report, source, Observed::Create(destination, *balance)))
+            }
         }
     }
 }
@@ -2477,6 +2476,9 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
                 Operation::Claim(hash, _) => b
                     .claim_claimable_balance(&stellar_agent_core::hex::encode(hash))
                     .map_err(PreparationError::Build),
+                Operation::Create(destination, balance) => b
+                    .create_account(destination, *balance)
+                    .map_err(PreparationError::Build),
             },
         )
         .map_err(|error| match error {
@@ -2489,6 +2491,8 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
 
     /// The caller must enforce build refusal, the halt marker, the runtime write
     /// latch and freshness, then verify endpoint identity before calling.
+    /// The caller also validates the addresses, and an account creation's minimum
+    /// with [`check_starting_balance`].
     /// On protected profiles pass both the signed cap and the business ID.
     /// A protected profile without a signed cap refuses. A standard profile
     /// checks only the profile limit. If another opener wins, its fee is checked too.
@@ -2537,6 +2541,9 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
                 balance_id: claimable_balance_ids(&V0(Hash(*hash))).0,
                 claimant: self.source.to_owned(),
             },
+            Operation::Create(destination, balance) => {
+                IdentityFacts::Intent(creation_payload(destination, *balance))
+            }
         };
         let parse = || parse_classic_fee_choice(raw_fee).map_err(PreparationError::Fee);
         let protected = self.profile.protection_requirements().is_protected();
@@ -2570,7 +2577,7 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
             Observed::Ready(pay) => read_destination(client, pay.destination)
                 .await
                 .map_err(Ledger)?,
-            Observed::Claim(..) | Observed::Trustline(..) => None,
+            Observed::Claim(..) | Observed::Trustline(..) | Observed::Create(..) => None,
         };
         let choice = choice.map_or_else(parse, Ok)?;
         let (selection, fee_source) =
@@ -2606,11 +2613,23 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
                 .map(Option::unwrap_or_default)
                 .map_err(Balance)
         };
+        let native_debit = |amount: StellarAmount| {
+            let need = amount.as_stroops().checked_add(debit_fee).ok_or(Overflow)?;
+            source.check_native_spendable(need).map_err(Ledger)
+        };
         let (balance, binding) = match observed {
             Observed::Trustline(line, flags) => {
                 (line.consent)(&line.code, &line.issuer, flags.as_ref())?;
                 source.check_native_spendable(debit_fee).map_err(Ledger)?;
                 (native_balance()?, Binding::Intent(line.payload()))
+            }
+            Observed::Create(destination, amount) => {
+                let balance = native_balance()?;
+                native_debit(amount)?;
+                (
+                    balance,
+                    Binding::Intent(creation_payload(destination, amount)),
+                )
             }
             Observed::Claim(record, guard) => {
                 let line = guard.await?;
@@ -2626,11 +2645,8 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
             }
             Observed::Ready(pay) => {
                 let balance = native_balance()?;
-                let amount = pay.amount.as_stroops();
                 match pay.asset {
-                    Asset::Native => source
-                        .check_native_spendable(amount.checked_add(debit_fee).ok_or(Overflow)?)
-                        .map_err(Ledger)?,
+                    Asset::Native => native_debit(pay.amount)?,
                     Asset::Credit { code, .. } => {
                         source.check_native_spendable(debit_fee).map_err(Ledger)?;
                         let Some(line) = source.balances.get(1) else {
@@ -2643,7 +2659,8 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
                             )
                             .into());
                         };
-                        line.check_spendable(0, amount).map_err(Ledger)?;
+                        line.check_spendable(0, pay.amount.as_stroops())
+                            .map_err(Ledger)?;
                     }
                 }
                 let present = !matches!(pay.memo, Memo::None);
@@ -2693,7 +2710,7 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
 }
 
 impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
-    /// Commits the admitted payment, claim or trustline.
+    /// Commits the admitted payment, claim, trustline or account creation.
     /// The caller must compare the stored intent with the requested terms first.
     ///
     /// The caller must first enforce the halt marker, the runtime write latch and
@@ -2741,23 +2758,23 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
             ),
         }
         enum Checks<'a, E> {
-            Pay,
+            None,
             Claim(Box<ServerPreview<'a, E>>),
             Trustline(Box<ServerConsent<'a, E>>),
         }
         let stored = |context: &'a CheckedWriteContext<C>,
                       policy: &'a VerifiedPolicy,
                       handle: &'a OperationHandle,
-                      preview| {
+                      checks| {
             let intent =
                 checked_rebuild_intent(context, policy, handle.intent()).map_err(Endpoint)?;
             let invalid = || Endpoint(NetworkError::IntentDivergence.into());
-            let operation = match (intent.payload(), preview) {
+            let operation = match (intent.payload(), checks) {
                 (
                     IntentPayload::Pay {
                         destination, asset, ..
                     },
-                    Checks::Pay,
+                    Checks::None,
                 ) => {
                     let memo = builder_memo(intent.base().memo()).map_err(Endpoint)?;
                     Operation::Pay((
@@ -2786,6 +2803,16 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
                         .ok_or_else(invalid)?;
                     Operation::Claim(id, preview)
                 }
+                (
+                    IntentPayload::CreateAccount {
+                        destination,
+                        starting_balance_stroops,
+                    },
+                    Checks::None,
+                ) => Operation::Create(
+                    destination.clone(),
+                    StellarAmount::from_stroops(*starting_balance_stroops),
+                ),
                 _ => return Err(invalid()),
             };
             Ok((
@@ -2801,7 +2828,7 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
                 context,
                 policy,
                 handle,
-            } => stored(context, policy, handle, Checks::Pay)?,
+            } => stored(context, policy, handle, Checks::None)?,
             Self::StoredTrustline {
                 context,
                 policy,
@@ -2826,6 +2853,10 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
                     ),
                     Operation::Claim(id, preview) => (Operation::Claim(id, preview), None),
                     Operation::Trustline(line) => (Operation::Trustline(line), None),
+                    Operation::Create(destination, balance) => (
+                        Operation::Create(destination, balance),
+                        Some((&Asset::Native, balance)),
+                    ),
                 };
                 (
                     payment.profile,
@@ -2876,7 +2907,8 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
                 .map_err(Ledger)?;
             Ok::<_, PreparationError>((fee, cap))
         };
-        // Stored transfers and trustlines check their counterparty before the bid.
+        // A stored payment or trustline checks its counterparty before the bid.
+        // A creation has none.
         let mut destination = None;
         let mut issuer = None;
         let bid = match (&route, &operation) {
@@ -2888,6 +2920,7 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
                 issuer = Some(line.commit_issuer(client, deadline).await?);
                 Some(stored_fee()?)
             }
+            (Route::Stored(..), Operation::Create(..)) => Some(stored_fee()?),
             _ => None,
         };
         let stage = match route {
@@ -2930,12 +2963,20 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
             }
             .into())
         };
+        let creation_inputs = || -> Result<ClassicInputs, PreparationError> {
+            let source = AccountObservation::from_view(&source).map_err(Endpoint)?;
+            Ok(CreateAccountWitnessInputs { source }.into())
+        };
         let mut envelope = supplied.to_owned();
         let (destination, pending) = match observed {
             Observed::Claim(record, guard) => (None, Observed::Claim(record, guard)),
             Observed::Trustline(line, flags) => match issuer {
                 Some(issuer) => (None, Observed::Ready(line_inputs(issuer)?)),
                 None => (None, Observed::Trustline(line, flags)),
+            },
+            Observed::Create(to, balance) => match bid {
+                Some(_) => (None, Observed::Ready(creation_inputs()?)),
+                None => (None, Observed::Create(to, balance)),
             },
             Observed::Ready((address, asset, memo)) => {
                 let (dest, memo, line) = match destination {
@@ -2985,6 +3026,10 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
             Observed::Trustline(line, _) => {
                 compare()?;
                 line_inputs(line.commit_issuer(client, deadline).await?)?
+            }
+            Observed::Create(..) => {
+                compare()?;
+                creation_inputs()?
             }
             Observed::Ready(inputs) => {
                 compare()?;
