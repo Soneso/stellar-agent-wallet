@@ -922,6 +922,18 @@ applies = ["commit", "verb"]
 builds = "feature-on"
 
 [[claim]]
+id = "approval.binds_intent_testnet"
+family = "approval"
+statement = "on a protected testnet profile, the consent of a direct commit binds the canonical intent digest"
+applies = ["commit"]
+
+[[claim]]
+id = "approval.rebuild_from_intent_testnet"
+family = "approval"
+statement = "on a protected testnet profile, a direct commit rebuilds from the intent; only sequence, time bounds and a fee within the bound differ"
+applies = ["commit"]
+
+[[claim]]
 id = "sizing.caps_refuse"
 family = "sizing"
 statement = "a per-transaction or per-period cap of the policy refuses a call whose amount, alone or with the spend of its window, exceeds the cap, before signing"
@@ -1212,10 +1224,12 @@ tests = [
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_authority_tests::every_value_verb_keeps_its_approval_across_a_restart", builds = "feature-on" },
 ]
 
-# Cells: approval.binds_intent and approval.rebuild_from_intent. A
-# canonical intent exists only on mainnet, and the build without mainnet
-# writes refuses mainnet at every row, so both claims hold in the feature-on
-# build only.
+# Cells: approval.binds_intent and approval.rebuild_from_intent. A protected
+# profile stores a canonical intent on either chain. These two claims cover
+# mainnet only, and the build without mainnet writes refuses mainnet at every
+# row, so both hold in the feature-on build only. The claims
+# approval.binds_intent_testnet and approval.rebuild_from_intent_testnet cover
+# a direct commit on protected testnet in both builds.
 
 [[cell]]
 claim = "approval.binds_intent"
@@ -1247,6 +1261,20 @@ claim = "approval.rebuild_from_intent"
 rows = ["cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
 tests = [
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_authority_tests::canonical_activation::cli_four_classics_rebuild_after_consent", builds = "feature-on" },
+]
+
+[[cell]]
+claim = "approval.binds_intent_testnet"
+rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit"]
+tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::submission_record::tests::protected_testnet_classic_commits_consume_consent_once" },
+]
+
+[[cell]]
+claim = "approval.rebuild_from_intent_testnet"
+rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit"]
+tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::submission_record::tests::protected_testnet_classic_commits_consume_consent_once" },
 ]
 
 [[claim]]
@@ -2119,6 +2147,16 @@ rows = ["mcp.toolset_pay_commit"]
 tests = [
   { package = "stellar-agent-mcp", target = "lib", name = "tools::toolsets_mainnet_tests::public_toolset_preparation_retains_approved_intent_across_routes", builds = "feature-on" },
 ]
+
+[[cell]]
+claim = "approval.binds_intent_testnet"
+rows = ["mcp.toolset_pay_commit"]
+not_applicable = "This claim is about direct commits; protected_testnet_commits_a_payment_once_on_either_way shows that the toolset uses the same stored operation."
+
+[[cell]]
+claim = "approval.rebuild_from_intent_testnet"
+rows = ["mcp.toolset_pay_commit"]
+not_applicable = "This claim is about direct commits; protected_testnet_commits_a_payment_once_on_either_way shows that the toolset uses the same stored operation."
 
 [[cell]]
 claim = "sizing.caps_refuse"
