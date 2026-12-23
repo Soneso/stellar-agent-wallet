@@ -694,6 +694,9 @@ impl std::fmt::Debug for SignersManager {
 impl SignersManager {
     /// Constructs a new `SignersManager`.
     ///
+    /// The caller passes two independent endpoints, which this constructor does
+    /// not verify.
+    ///
     /// # Errors
     ///
     /// Returns [`SaError::AuthEntryConstructionFailed`] (stage `"auth_payload"`)
@@ -803,9 +806,9 @@ impl SignersManager {
     /// each signing rule.
     ///
     /// The returned proof is bound to this manager's network, the account and
-    /// the complete rule set. Rule `0` and a rule without a pin record pass
-    /// unchecked: neither has a pin to compare the live verifier with, so
-    /// neither is status-checked.
+    /// the complete rule set. Rule `0` passes unread, and a rule without a pin
+    /// record passes once both endpoints agree on it: neither has a pin to
+    /// compare the live verifier with, so neither is status-checked.
     ///
     /// # Errors
     ///
@@ -1545,8 +1548,9 @@ impl SignersManager {
     /// to obtain the live contract addresses for drift-detection re-fetch without
     /// requiring the caller to know the verifier addresses up front.
     ///
-    /// Performs a single read-only `get_context_rule` simulation against the
-    /// primary RPC.  Returns:
+    /// Reads the rule with one read-only `get_context_rule` simulation per RPC
+    /// endpoint, both at the same time, and requires the endpoints to agree on
+    /// it ([`Self::read_rule_from_both`]).  Returns:
     ///
     /// - First element: unique verifier `ScAddress`es from `External` signers.
     /// - Second element: `ScAddress`es from the rule's policies list.
@@ -1556,9 +1560,11 @@ impl SignersManager {
     ///
     /// # Errors
     ///
-    /// - [`SaError::DeploymentFailed`]: simulation or decode error.
+    /// - [`SaError::DeploymentFailed`]: simulation or decode error on either
+    ///   endpoint.
     /// - [`SaError::AuthEntryConstructionFailed`]: RPC or XDR construction
-    ///   failure.
+    ///   failure on either endpoint.
+    /// - [`SaError::NetworkRpcDivergence`]: the endpoints disagree on the rule.
     ///
     /// # Implements
     ///
@@ -1566,12 +1572,21 @@ impl SignersManager {
     /// so callers can detect drift without knowing the addresses up front.
     pub(crate) async fn fetch_verifier_and_policy_addresses(
         &self,
-        smart_account: ScAddress,
+        smart_account: &ScAddress,
         rule_id: u32,
         source_account_strkey: Option<&str>,
+        smart_account_redacted: &str,
+        request_id: &str,
     ) -> Result<(Vec<ScAddress>, Vec<ScAddress>), SaError> {
-        let rule = self
-            .fetch_context_rule_primary(smart_account, rule_id, source_account_strkey)
+        let (EndpointRead { rule, .. }, _) = self
+            .read_rule_from_both(
+                smart_account,
+                rule_id,
+                source_account_strkey,
+                None,
+                smart_account_redacted,
+                request_id,
+            )
             .await?;
 
         let verifier_addrs = external_verifiers(rule.signers.iter().map(|(_, signer)| signer));
@@ -3185,30 +3200,16 @@ impl SignersManager {
             }
         };
 
-        let (primary, secondary) = tokio::join!(
-            self.read_rule(
-                RpcEndpointRole::Primary,
+        let (primary, _) = self
+            .read_rule_from_both(
                 smart_account,
                 rule_id,
                 source_account_strkey,
                 None,
-            ),
-            self.read_rule(
-                RpcEndpointRole::Secondary,
-                smart_account,
-                rule_id,
-                source_account_strkey,
-                None,
-            ),
-        );
-        let (primary, secondary) = (primary?, secondary?);
-        Self::require_same_rule(
-            &primary.rule,
-            &secondary.rule,
-            rule_id,
-            smart_account_redacted,
-            request_id,
-        )?;
+                smart_account_redacted,
+                request_id,
+            )
+            .await?;
         let RulePolicy {
             address: policy,
             rule_policy_count,
@@ -5812,30 +5813,16 @@ impl SignersManager {
         let smart_account_redacted =
             redact_strkey_first5_last5(&scaddress_to_strkey(smart_account)?);
 
-        let (primary, secondary) = tokio::join!(
-            self.read_rule(
-                RpcEndpointRole::Primary,
+        let (primary, secondary) = self
+            .read_rule_from_both(
                 smart_account,
                 rule_id,
                 source_account_strkey,
                 catch_up,
-            ),
-            self.read_rule(
-                RpcEndpointRole::Secondary,
-                smart_account,
-                rule_id,
-                source_account_strkey,
-                catch_up,
-            ),
-        );
-        let (primary, secondary) = (primary?, secondary?);
-        Self::require_same_rule(
-            &primary.rule,
-            &secondary.rule,
-            rule_id,
-            &smart_account_redacted,
-            request_id,
-        )?;
+                &smart_account_redacted,
+                request_id,
+            )
+            .await?;
 
         let policies = primary.rule.policies.clone();
         let (threshold_policy, policy_count) = self
@@ -5935,6 +5922,51 @@ impl SignersManager {
         })
     }
 
+    /// Reads rule `rule_id` from both endpoints at the same time and requires
+    /// them to agree on it; returns the primary's read, then the secondary's.
+    ///
+    /// `catch_up` applies to each read; see [`Self::read_rule`].
+    ///
+    /// # Errors
+    ///
+    /// - The errors of [`Self::read_rule`], the primary's first.
+    /// - [`SaError::NetworkRpcDivergence`] of [`Self::require_same_rule`].
+    async fn read_rule_from_both(
+        &self,
+        smart_account: &ScAddress,
+        rule_id: u32,
+        source_account_strkey: Option<&str>,
+        catch_up: Option<CatchUp<'_>>,
+        smart_account_redacted: &str,
+        request_id: &str,
+    ) -> Result<(EndpointRead, EndpointRead), SaError> {
+        let (primary, secondary) = tokio::join!(
+            self.read_rule(
+                RpcEndpointRole::Primary,
+                smart_account,
+                rule_id,
+                source_account_strkey,
+                catch_up,
+            ),
+            self.read_rule(
+                RpcEndpointRole::Secondary,
+                smart_account,
+                rule_id,
+                source_account_strkey,
+                catch_up,
+            ),
+        );
+        let (primary, secondary) = (primary?, secondary?);
+        Self::require_same_rule(
+            &primary.rule,
+            &secondary.rule,
+            rule_id,
+            smart_account_redacted,
+            request_id,
+        )?;
+        Ok((primary, secondary))
+    }
+
     /// Reads rule `rule_id` from one endpoint with the read's `latestLedger`.
     ///
     /// With `catch_up`, a read reporting a ledger below the floor is repeated
@@ -5942,6 +5974,13 @@ impl SignersManager {
     /// budget ends, whether its simulation succeeded or failed: an endpoint
     /// behind the confirmation does not hold a rule the confirmed transaction
     /// created yet.
+    ///
+    /// # Errors
+    ///
+    /// - [`SaError::AuthEntryConstructionFailed`]: RPC or XDR construction
+    ///   failure, or a catch-up budget that ends.
+    /// - [`SaError::DeploymentFailed`]: simulation or decode failure, or an
+    ///   answer that holds another rule id.
     async fn read_rule(
         &self,
         role: RpcEndpointRole,
@@ -5969,8 +6008,16 @@ impl SignersManager {
                     .await?;
                 continue;
             }
+            let rule = decode_context_rule_scval(outcome.map_err(SimulationFailure::into_shown)?)?;
+            if rule.id != rule_id {
+                return Err(SaError::DeploymentFailed {
+                    phase: "simulate",
+                    redacted_reason: "get_context_rule: 'id' is not the requested rule id"
+                        .to_owned(),
+                });
+            }
             return Ok(EndpointRead {
-                rule: decode_context_rule_scval(outcome.map_err(SimulationFailure::into_shown)?)?,
+                rule,
                 ledger,
                 threshold: None,
             });

@@ -2885,7 +2885,7 @@ impl ContextRuleManager {
     ///
     /// 1. Calls `SignersManager::fetch_verifier_and_policy_addresses` to
     ///    obtain the verifier and policy contract addresses currently registered
-    ///    in the on-chain rule.
+    ///    in the on-chain rule, on which both endpoints must agree.
     /// 2. For each verifier address calls
     ///    `verify_pinned_verifier_against_chain`.
     /// 3. For each policy address calls
@@ -2922,11 +2922,11 @@ impl ContextRuleManager {
     /// # Source account
     ///
     /// `source_account_strkey` is the source of the `get_context_rule`
-    /// simulation that reads the rule's addresses. `None` simulates from
-    /// [`SIMULATE_SENTINEL_G`] with no account lookup. `Some(G)` fetches the
-    /// account `G`, which must exist, and simulates from it. The Wasm-hash
-    /// reads use `getLedgerEntries` and take no source account. No path signs
-    /// or submits a transaction.
+    /// simulation that reads the rule's addresses from each endpoint. `None`
+    /// simulates from [`SIMULATE_SENTINEL_G`] with no account lookup.
+    /// `Some(G)` fetches the account `G`, which must exist on both endpoints,
+    /// and simulates from it. The Wasm-hash reads use `getLedgerEntries` and
+    /// take no source account. No path signs or submits a transaction.
     ///
     /// [`SIMULATE_SENTINEL_G`]: stellar_agent_core::constants::SIMULATE_SENTINEL_G
     ///
@@ -2940,6 +2940,8 @@ impl ContextRuleManager {
     ///
     /// - [`SaError::DeploymentFailed`]: on-chain fetch of rule addresses
     ///   failed (rule may not exist).
+    /// - [`SaError::NetworkRpcDivergence`]: the endpoints disagree on the
+    ///   rule.
     /// - [`SaError::AuditLog`]: audit-log integrity error reading pinned
     ///   hashes.
     pub async fn verify_rule_wasm_pins(
@@ -2958,9 +2960,11 @@ impl ContextRuleManager {
         // Fetch on-chain verifier and policy addresses.
         let (verifier_addrs, policy_addrs) = sm
             .fetch_verifier_and_policy_addresses(
-                smart_account.clone(),
+                &smart_account,
                 rule_id,
                 source_account_strkey,
+                &smart_account_redacted,
+                request_id,
             )
             .await?;
 

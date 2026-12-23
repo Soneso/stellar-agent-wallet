@@ -274,9 +274,9 @@ async fn a_changed_signer_set_refuses_at_the_comparison() {
     );
 
     // The rule holds two signers and the simple-threshold policy at
-    // threshold 2. One endpoint serves both roles: the drift check's rule
-    // read, then each comparison endpoint's rule read, then each one's
-    // threshold read.
+    // threshold 2. One endpoint serves both roles: the drift check's two rule
+    // reads, then the comparison's two rule reads, then its two threshold
+    // reads.
     let policy = policy_sc_address();
     let rule_xdr = build_context_rule_scval_xdr(
         RULE_ID,
@@ -290,6 +290,7 @@ async fn a_changed_signer_set_refuses_at_the_comparison() {
         .respond_with(SorobanRpcDispatcher::new_multi_simulate(
             build_ledger_entries_contract_instance(&policy, KNOWN_WASM_HASH),
             vec![
+                rule_response.clone(),
                 rule_response.clone(),
                 rule_response.clone(),
                 rule_response,

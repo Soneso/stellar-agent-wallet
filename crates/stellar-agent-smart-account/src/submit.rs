@@ -214,8 +214,9 @@ pub struct Ed25519RuleSigner<'a> {
 /// 2. reads the rule's newest signer-set state row from the audit log of
 ///    `signers_manager`, with no RPC;
 /// 3. runs the pinned-hash drift check: it fetches the rule's verifier and
-///    policy addresses from chain through [`SignersManager`], then compares
-///    each live executable against the rule's pin record, the newest
+///    policy addresses from chain through both endpoints of
+///    `signers_manager`, which must agree on the rule, then compares each
+///    live executable against the rule's pin record, the newest
 ///    `SaContextRuleCreated` or `SaContextRulePinsUpdated` row. One per-call
 ///    cache of observed executables is shared across the rules, so a
 ///    contract referenced by several rules is fetched once;
@@ -252,13 +253,13 @@ pub struct Ed25519RuleSigner<'a> {
 ///   verifier or policy pin, an unpinnable instance, the pre-submit budget
 ///   elapsing) refuses with [`SaError::PinCheckUnavailable`] carrying the
 ///   inner error's wire code;
-/// - a rule without a pin record passes the check; a rule with no
-///   `External` signer passes its verifier half, and a rule with no policy
-///   and no policy pin passes its policy half;
+/// - a rule without a pin record passes the check once both endpoints agree
+///   on the rule; a rule with no `External` signer passes its verifier half,
+///   and a rule with no policy and no policy pin passes its policy half;
 /// - a signer set that differs from the state row refuses with
 ///   [`SaError::SignerSetDiverged`] and writes a `SaSignerSetDiverged` row
-///   carrying `request_id`; endpoints that disagree refuse with
-///   [`SaError::NetworkRpcDivergence`]; a version-1 row the observation
+///   carrying `request_id`; endpoints that disagree in this comparison refuse
+///   with [`SaError::NetworkRpcDivergence`]; a version-1 row the observation
 ///   cannot be projected onto refuses with the projection's error.
 ///
 /// The signer-set refusals propagate as themselves and are never folded
@@ -2779,7 +2780,13 @@ async fn check_rule_pins(
 ) -> Result<(), SaError> {
     let manager = pin_check.signers_manager;
     let (verifier_addrs, policy_addrs) = manager
-        .fetch_verifier_and_policy_addresses(smart_account.clone(), rule_id, None)
+        .fetch_verifier_and_policy_addresses(
+            smart_account,
+            rule_id,
+            None,
+            smart_account_redacted,
+            pin_check.request_id,
+        )
         .await?;
     if pin_check.migrating_rule.map(|rule| rule.rule_id()) == Some(rule_id) {
         tracing::debug!(

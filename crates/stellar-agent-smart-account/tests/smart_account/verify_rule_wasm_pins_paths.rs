@@ -15,6 +15,7 @@ use stellar_agent_core::audit_log::schema::WasmHashPin;
 use stellar_agent_core::constants::SIMULATE_SENTINEL_G;
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 
+use stellar_agent_smart_account::error::SaError;
 use stellar_agent_smart_account::managers::rules::{
     ContextRuleManager, ContextRuleManagerConfig, PinStatus, parse_c_strkey_to_smart_account,
 };
@@ -29,12 +30,11 @@ use wiremock::{
     matchers::{method, path},
 };
 
-use crate::combined_rpc_responder;
 use crate::rpc_mock_helpers;
 
-use combined_rpc_responder::{CombinedRpcResponder, SequencedSimulate};
 use rpc_mock_helpers::{
-    IsolatedAuditDir, SOURCE_G, build_context_rule_scval_xdr, build_simulate_response,
+    IsolatedAuditDir, SorobanRpcDispatcher, account_entry_xdr, build_context_rule_scval_xdr,
+    build_ledger_entries_account, build_ledger_entries_empty, build_simulate_response,
     isolated_audit_writer, manager_one_url, manager_two_url, policy_sc_address, signer_set_n_of_n,
     zero_sc_address,
 };
@@ -46,9 +46,11 @@ const CHAIN_ID: &str = "stellar:testnet";
 /// An account distinct from the sentinel, named as an explicit source.
 const EXPLICIT_SOURCE_G: &str = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
 
-/// A manager whose endpoint answers `get_context_rule` with rule `rule_id`
-/// attached to `policies`, and an account lookup with an entry for
-/// `account_g`. The returned server records every request it receives.
+/// A manager over a primary and a secondary server that each answer
+/// `get_context_rule` with rule `rule_id` attached to `policies`. Each server
+/// holds the account [`EXPLICIT_SOURCE_G`] at its sequence number in
+/// `sequences`, or no account for `None`. The returned servers, the primary
+/// first, record every request they receive.
 #[allow(
     clippy::expect_used,
     reason = "test helper asserts fixture construction invariants"
@@ -56,30 +58,39 @@ const EXPLICIT_SOURCE_G: &str = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQ
 async fn manager_with_rule(
     rule_id: u32,
     policies: Vec<stellar_xdr::ScAddress>,
-    account_g: &str,
-) -> (ContextRuleManager, MockServer, IsolatedAuditDir) {
+    sequences: [Option<i64>; 2],
+) -> (ContextRuleManager, [MockServer; 2], IsolatedAuditDir) {
     let (audit_writer, audit_log_path, tmp_dir) = isolated_audit_writer();
     let signers = signer_set_n_of_n(0);
     let rule_xdr = build_context_rule_scval_xdr(rule_id, &signers, &policies);
-    let simulate = SequencedSimulate::new(vec![build_simulate_response(&rule_xdr)]);
 
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .respond_with(CombinedRpcResponder::new_no_policies(account_g, simulate))
-        .mount(&server)
-        .await;
+    let servers = [MockServer::start().await, MockServer::start().await];
+    for (server, sequence) in servers.iter().zip(sequences) {
+        let mut accounts = build_ledger_entries_empty();
+        if let Some(sequence) = sequence {
+            accounts = build_ledger_entries_account(EXPLICIT_SOURCE_G);
+            accounts["entries"][0]["xdr"] = account_entry_xdr(EXPLICIT_SOURCE_G, sequence).into();
+        }
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(SorobanRpcDispatcher::new(
+                accounts,
+                build_simulate_response(&rule_xdr),
+            ))
+            .mount(server)
+            .await;
+    }
 
     let signers_manager = Arc::new(manager_two_url(
-        &server.uri(),
-        &server.uri(),
+        &servers[0].uri(),
+        &servers[1].uri(),
         Arc::clone(&audit_writer),
         audit_log_path,
     ));
 
     let manager = ContextRuleManager::new(
         ContextRuleManagerConfig::new(
-            server.uri(),
+            servers[0].uri(),
             NETWORK_PASSPHRASE.to_owned(),
             Duration::from_secs(5),
             CHAIN_ID.to_owned(),
@@ -93,7 +104,7 @@ async fn manager_with_rule(
     .expect("ContextRuleManager::new must succeed");
     // The caller keeps `tmp_dir` in scope for the test's lifetime, and its
     // drop restores `STELLAR_AGENT_HOME` and removes both directories.
-    (manager, server, tmp_dir)
+    (manager, servers, tmp_dir)
 }
 
 /// The account keys a recorded RPC exchange looked up and the simulations it
@@ -165,10 +176,12 @@ fn account_bytes(g: &str) -> [u8; 32] {
         .0
 }
 
-/// With no source, the rule read simulates from the sentinel with sequence
-/// number 1 (the sentinel's sequence `0` plus one) and looks up no account.
-/// An explicit source is looked up once and simulates from that account. The
-/// rule holds no contract and has no pin record, which reports `no_pin`.
+/// Each endpoint reads the rule once. With no source, each read simulates from
+/// the sentinel with sequence number 1 (the sentinel's sequence `0` plus one)
+/// and looks up no account. An explicit source is looked up once on each
+/// endpoint, and each read simulates from that account at the sequence number
+/// its own endpoint reports plus one. The rule holds no contract and has no pin
+/// record, which reports `no_pin`.
 #[tokio::test]
 #[serial]
 #[allow(clippy::expect_used, reason = "test asserts successful fixture path")]
@@ -176,8 +189,8 @@ async fn verify_rule_wasm_pins_returns_no_pin_without_contracts_and_without_audi
     assert!(stellar_agent_test_support::keyring_mock::install().is_ok());
     let rule_id = 31;
     for source in [None, Some(EXPLICIT_SOURCE_G)] {
-        let (manager, server, _tmp_dir) =
-            manager_with_rule(rule_id, vec![], EXPLICIT_SOURCE_G).await;
+        let (manager, servers, _tmp_dir) =
+            manager_with_rule(rule_id, vec![], [Some(100), Some(200)]).await;
 
         let result = manager
             .verify_rule_wasm_pins(zero_sc_address(), rule_id, source, "req-no-record")
@@ -189,32 +202,59 @@ async fn verify_rule_wasm_pins_returns_no_pin_without_contracts_and_without_audi
         assert!(result.pinned_verifier_hashes.is_empty());
         assert!(result.pinned_policy_hashes.is_empty());
 
-        let recorded = recorded_rpc(&server).await;
-        assert_eq!(
-            recorded.simulations.len(),
-            1,
-            "one rule read; source={source:?}"
-        );
-        let (simulated_source, sequence) = recorded.simulations[0];
-        match source {
-            None => {
-                assert!(
-                    recorded.account_lookups.is_empty(),
-                    "no source looks up no account"
-                );
-                assert_eq!(simulated_source, account_bytes(SIMULATE_SENTINEL_G));
-                assert_eq!(sequence, 1);
-            }
-            Some(g) => {
-                assert_eq!(
-                    recorded.account_lookups,
-                    vec![account_bytes(g)],
-                    "an explicit source is looked up once"
-                );
-                assert_eq!(simulated_source, account_bytes(g));
-            }
+        for (server, next_sequence) in servers.iter().zip([101, 201]) {
+            let recorded = recorded_rpc(server).await;
+            let (lookups, simulation) = match source {
+                None => (vec![], (account_bytes(SIMULATE_SENTINEL_G), 1)),
+                Some(g) => (vec![account_bytes(g)], (account_bytes(g), next_sequence)),
+            };
+            assert_eq!(recorded.account_lookups, lookups, "source={source:?}");
+            assert_eq!(recorded.simulations, vec![simulation], "source={source:?}");
         }
     }
+}
+
+/// An explicit source the secondary does not hold refuses with the failed
+/// account lookup, and the secondary simulates nothing.
+#[tokio::test]
+#[serial]
+#[allow(clippy::panic, reason = "test asserts the refusal")]
+async fn verify_rule_wasm_pins_refuses_a_source_missing_on_the_secondary() {
+    assert!(stellar_agent_test_support::keyring_mock::install().is_ok());
+    let rule_id = 31;
+    let (manager, [primary, secondary], _tmp_dir) =
+        manager_with_rule(rule_id, vec![], [Some(100), None]).await;
+
+    let result = manager
+        .verify_rule_wasm_pins(
+            zero_sc_address(),
+            rule_id,
+            Some(EXPLICIT_SOURCE_G),
+            "req-secondary-account",
+        )
+        .await;
+
+    let Err(SaError::AuthEntryConstructionFailed {
+        stage,
+        redacted_reason,
+    }) = &result
+    else {
+        panic!("expected AuthEntryConstructionFailed; got {result:?}");
+    };
+    assert_eq!(*stage, "auth_payload");
+    assert_eq!(
+        redacted_reason,
+        &format!(
+            "source-account fetch failed: account '{EXPLICIT_SOURCE_G}' was not found on the network"
+        )
+    );
+    let source = account_bytes(EXPLICIT_SOURCE_G);
+    let primary = recorded_rpc(&primary).await;
+    assert_eq!(primary.account_lookups, vec![source]);
+    assert_eq!(primary.simulations, vec![(source, 101)]);
+    let secondary = recorded_rpc(&secondary).await;
+    assert_eq!(secondary.account_lookups, vec![source]);
+    assert!(secondary.simulations.is_empty());
 }
 
 #[tokio::test]
@@ -223,8 +263,8 @@ async fn verify_rule_wasm_pins_returns_no_pin_without_contracts_and_without_audi
 async fn verify_rule_wasm_pins_returns_no_pin_when_contracts_exist_without_audit_pin() {
     assert!(stellar_agent_test_support::keyring_mock::install().is_ok());
     let rule_id = 32;
-    let (manager, _server, _tmp_dir) =
-        manager_with_rule(rule_id, vec![policy_sc_address()], SOURCE_G).await;
+    let (manager, _servers, _tmp_dir) =
+        manager_with_rule(rule_id, vec![policy_sc_address()], [None, None]).await;
 
     let result = manager
         .verify_rule_wasm_pins(zero_sc_address(), rule_id, None, "req-no-pin")

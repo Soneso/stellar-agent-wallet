@@ -58,6 +58,13 @@ use stellar_agent_network::SoftwareSigningKey;
 use stellar_agent_network::SubmissionRecorder;
 use stellar_agent_smart_account::PendingAddStep;
 use stellar_agent_smart_account::error::{PIN_RECORD_REPAIR, SaError};
+use stellar_agent_smart_account::managers::auth_entry::test_helpers::partial_authorization_entry;
+use stellar_agent_smart_account::managers::credentials::test_helpers::{
+    credential_metadata, passkey_gate, test_manager, write_metadata,
+};
+use stellar_agent_smart_account::managers::credentials::{
+    CredentialsError, SignWithPasskeyOutcome,
+};
 use stellar_agent_smart_account::managers::migration::{
     MigrationPlan, RuleMigration, SignerMigrationStep,
 };
@@ -75,6 +82,7 @@ use stellar_agent_smart_account::submit::{
 };
 use stellar_agent_smart_account::verifier_allowlist::{VERIFIER_ALLOWLIST, VerifierAuditStatus};
 use stellar_agent_test_support::echo_id_responder::{rpc_requests, sent_envelopes};
+use stellar_agent_test_support::rule_install_fixture as fx;
 use stellar_agent_test_support::second_loopback_host;
 use stellar_agent_test_support::signed_envelope::{
     account_id_for_seed, get_network_result, send_transaction_hash_hex, transaction_hash_hex,
@@ -1009,6 +1017,13 @@ struct Harness {
     secondary: MockServer,
 }
 
+/// One of the two endpoints of a [`Harness`].
+#[derive(Clone, Copy, Debug)]
+enum Endpoint {
+    Primary,
+    Secondary,
+}
+
 /// The two timeouts of a [`Harness`].
 #[derive(Clone, Copy)]
 struct Timeouts {
@@ -1254,17 +1269,25 @@ impl Harness {
             .push_back(effect);
     }
 
-    /// Replaces rule `rule_id` with `value` on the primary's chain once `n`
-    /// `get_context_rule` reads of the rule have been answered. Read `n + 1`
-    /// and every later read serve `value`, a change made outside the wallet
-    /// between two reads. Both endpoints of a [`Harness::new`]
-    /// harness share the count.
-    fn replace_rule_after_reads(&self, rule_id: u32, n: usize, value: ScVal) {
-        self.chain
+    /// Replaces rule `rule_id` with `value` on the chain of `endpoint` once
+    /// `n` `get_context_rule` reads of the rule have been answered. Read
+    /// `n + 1` and every later read serve `value`, a change made outside the
+    /// wallet between two reads. Both endpoints of a [`Harness::new`]
+    /// harness share the chain and its count.
+    fn replace_rule_after_reads(&self, endpoint: Endpoint, rule_id: u32, n: usize, value: ScVal) {
+        self.chain_of(endpoint)
             .lock()
             .unwrap()
             .rules_after_reads
             .insert(rule_id, (n, value));
+    }
+
+    /// The chain `endpoint` serves.
+    fn chain_of(&self, endpoint: Endpoint) -> &Mutex<Chain> {
+        match endpoint {
+            Endpoint::Primary => &self.chain,
+            Endpoint::Secondary => &self.secondary_chain,
+        }
     }
 
     /// Delays the primary's answer to its `nth` `getLedgerEntries` request
@@ -1977,7 +2000,7 @@ fn assert_the_drift_row_alone_keeps_the_observed_hash(
 /// before its invocation is simulated, and the drift row carries the
 /// caller's request id. The rule's baseline is present, so the refusal is
 /// the pin check's, and the signer-set comparison after it never runs: the
-/// only simulation is the pin check's primary rule read.
+/// only simulation on each endpoint is the pin check's rule read.
 #[tokio::test]
 #[serial_test::serial]
 async fn verifier_drift_refuses_before_simulation_with_the_callers_request_id() {
@@ -2032,8 +2055,9 @@ async fn verifier_drift_refuses_before_simulation_with_the_callers_request_id() 
     assert_eq!(drift_rows[0].request_id, "req-verifier-drift");
     assert!(!h.simulated("noop"), "nothing may be simulated after drift");
     assert_eq!(h.primary_log.simulated(), vec!["get_context_rule"]);
-    assert!(
-        h.secondary_log.simulated().is_empty(),
+    assert_eq!(
+        h.secondary_log.simulated(),
+        vec!["get_context_rule"],
         "the comparison's two-endpoint reads never ran"
     );
     assert!(!h.simulated("get_threshold"));
@@ -2093,8 +2117,9 @@ async fn policy_drift_refuses_before_simulation_with_the_callers_request_id() {
     assert_eq!(drift_rows[0].request_id, "req-policy-drift");
     assert!(!h.simulated("noop"));
     assert_eq!(h.primary_log.simulated(), vec!["get_context_rule"]);
-    assert!(
-        h.secondary_log.simulated().is_empty(),
+    assert_eq!(
+        h.secondary_log.simulated(),
+        vec!["get_context_rule"],
         "the comparison's two-endpoint reads never ran"
     );
     assert!(!h.simulated("get_threshold"));
@@ -2689,10 +2714,7 @@ fn passkey_verifier() -> ScAddress {
 /// A passkey signer: an External signer on [`passkey_verifier`] whose key
 /// data is a 65-byte uncompressed P-256 point and a 16-byte credential id.
 fn passkey_signer() -> ScVal {
-    let mut key_data = vec![0x04];
-    key_data.extend_from_slice(&[0x5a; 64]);
-    key_data.extend_from_slice(&[0xc1; 16]);
-    external_signer(&passkey_verifier(), &key_data)
+    external_signer(&passkey_verifier(), &fx::webauthn_pubkey_data())
 }
 
 /// Adds an External signer on `verifier` with 32 bytes of key data to rule
@@ -2991,14 +3013,14 @@ async fn a_signer_add_over_a_version_2_baseline_records_the_confirmed_set() {
         }
         other => panic!("expected SaSignerAddedV2; got {other:?}"),
     }
-    // The secondary serves only the signer-set observations: one before
-    // the send and one after it. The primary also serves the drift check's
-    // rule read.
+    // The secondary serves the signer-set observation before the send, the
+    // drift check's rule read, and the observation after the send.
     assert_eq!(
         h.secondary_log.simulated(),
         vec![
             "get_context_rule",
             "get_threshold",
+            "get_context_rule",
             "get_context_rule",
             "get_threshold"
         ]
@@ -3960,9 +3982,9 @@ async fn a_removal_whose_confirmed_state_is_wrong_stops_with_the_record_repointe
 /// sent, the divergence row follows the removal's row, and the pair returns
 /// its pending add.
 ///
-/// Five reads of rule 1 precede the add's comparison: the removal's
-/// comparison on both endpoints, the drift check's read on the primary and
-/// the removal's observation on both endpoints.
+/// Six reads of rule 1 precede the add's comparison: the removal's
+/// comparison, the drift check's read and the removal's observation, each on
+/// both endpoints.
 #[tokio::test]
 #[serial_test::serial]
 async fn a_change_after_the_removal_refuses_the_add_before_it_is_sent() {
@@ -3973,8 +3995,9 @@ async fn a_change_after_the_removal_refuses_the_add_before_it_is_sent() {
     let h = signer_add_harness(false).await;
     on_send_one_pair(&h);
     h.replace_rule_after_reads(
+        Endpoint::Primary,
         1,
-        5,
+        6,
         rule_with_ids(
             1,
             vec![(0, delegated_signer()), (3, delegated_account(0x13))],
@@ -4008,7 +4031,7 @@ async fn a_change_after_the_removal_refuses_the_add_before_it_is_sent() {
         vec!["sa_signer_removed_v2", "sa_signer_set_diverged"]
     );
     assert_eq!(h.primary_log.rule_reads(), vec![1, 1, 1, 1]);
-    assert_eq!(h.secondary_log.rule_reads(), vec![1, 1, 1]);
+    assert_eq!(h.secondary_log.rule_reads(), vec![1, 1, 1, 1]);
 }
 
 /// An add whose confirmed state is not the restored identity refuses with
@@ -4313,13 +4336,18 @@ async fn a_secondary_behind_the_removal_is_read_again_and_the_pair_completes() {
     assert_eq!(
         h.secondary_log.simulated(),
         vec![
+            // The removal: the comparison and the drift check before the
+            // send, and the observation after it.
             "get_context_rule",
             "get_threshold",
             "get_context_rule",
             "get_context_rule",
-            "get_threshold",
             "get_context_rule",
             "get_threshold",
+            // The add.
+            "get_context_rule",
+            "get_threshold",
+            "get_context_rule",
             "get_context_rule",
             "get_threshold",
         ],
@@ -5921,8 +5949,11 @@ async fn a_secondary_behind_for_one_read_is_read_again_and_the_row_is_written() 
     assert_eq!(
         h.secondary_log.simulated(),
         vec![
+            // The comparison and the drift check before the send.
             "get_context_rule",
             "get_threshold",
+            "get_context_rule",
+            // The observation after it.
             "get_context_rule",
             "get_context_rule",
             "get_threshold"
@@ -6043,9 +6074,10 @@ async fn a_secondary_threshold_read_behind_repeats_its_observation() {
     assert_eq!(
         h.secondary_log.simulated(),
         vec![
-            // The comparison before the send.
+            // The comparison and the drift check before the send.
             "get_context_rule",
             "get_threshold",
+            "get_context_rule",
             // After the send: the behind threshold read repeats both reads.
             "get_context_rule",
             "get_threshold",
@@ -8636,11 +8668,10 @@ fn diverged_rows(h: &Harness, request_id: &str) -> Vec<u32> {
 }
 
 /// Every auth rule of a submission is read and compared, each step in
-/// ascending rule order whatever the submission's order: the primary reads
-/// each rule for its pin check, then each rule for its comparison; the
-/// secondary reads each rule only for its comparison. A divergence on the
-/// second rule alone refuses with that rule's diverged row and sends
-/// nothing.
+/// ascending rule order whatever the submission's order: each endpoint reads
+/// each rule for its pin check, then each rule for its comparison. A
+/// divergence on the second rule alone refuses with that rule's diverged row
+/// and sends nothing.
 #[tokio::test]
 #[serial_test::serial]
 async fn every_distinct_auth_rule_is_read_and_compared() {
@@ -8657,7 +8688,7 @@ async fn every_distinct_auth_rule_is_read_and_compared() {
         .unwrap();
     assert_eq!(h.sends(), 1);
     assert_eq!(h.primary_log.rule_reads(), vec![1, 2, 1, 2]);
-    assert_eq!(h.secondary_log.rule_reads(), vec![1, 2]);
+    assert_eq!(h.secondary_log.rule_reads(), vec![1, 2, 1, 2]);
 
     let h = Harness::new(two_rule_chain()).await;
     h.baseline_v2(1);
@@ -8730,7 +8761,7 @@ async fn a_version_1_row_on_an_auth_rule_compares_and_signs() {
     h.baseline_v1(1);
     h.submit(&[1], Some("req-v1-auth-rule")).await.unwrap();
     assert_eq!(h.sends(), 1);
-    assert_eq!(h.secondary_log.rule_reads(), vec![1]);
+    assert_eq!(h.secondary_log.rule_reads(), vec![1, 1]);
     assert!(
         h.secondary_log
             .simulated()
@@ -8774,10 +8805,10 @@ async fn an_identity_change_on_an_auth_rule_refuses_with_the_diverged_row() {
     assert_eq!(h.sends(), 0);
 }
 
-/// Endpoints that disagree on an auth rule refuse with
-/// `network.rpc_divergence`, and an audit writer poisoned before the
-/// submission refuses with `sa.audit_log`; each sends nothing, and the two
-/// identities differ.
+/// Endpoints that agree on an auth rule in the pin check and disagree in the
+/// comparison after it refuse with `network.rpc_divergence`, and an audit
+/// writer poisoned before the submission refuses with `sa.audit_log`; each
+/// sends nothing, and the two identities differ.
 #[tokio::test]
 #[serial_test::serial]
 async fn rpc_disagreement_and_a_poisoned_writer_refuse_distinctly() {
@@ -8785,10 +8816,9 @@ async fn rpc_disagreement_and_a_poisoned_writer_refuse_distinctly() {
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     stellar_agent_test_support::keyring_mock::install().unwrap();
-    let mut secondary = two_rule_chain();
-    secondary.rules.insert(2, rule_two_with_another_key());
-    let h = Harness::with_secondary(two_rule_chain(), secondary).await;
+    let h = Harness::with_secondary(two_rule_chain(), two_rule_chain()).await;
     h.baseline_v2(2);
+    h.replace_rule_after_reads(Endpoint::Secondary, 2, 1, rule_two_with_another_key());
     let divergence = h.submit(&[2], Some("req-endpoints")).await.unwrap_err();
     assert!(
         matches!(
@@ -9035,7 +9065,7 @@ async fn rule_zero_beside_rule_one_checks_rule_one_only() {
         .unwrap();
     assert_eq!(h.sends(), 1);
     assert_eq!(h.primary_log.rule_reads(), vec![1, 1]);
-    assert_eq!(h.secondary_log.rule_reads(), vec![1]);
+    assert_eq!(h.secondary_log.rule_reads(), vec![1, 1]);
     drop(rule_zero);
 }
 
@@ -9374,10 +9404,11 @@ async fn an_attach_under_a_baselined_auth_rule_compares_it_and_signs() {
         .await
         .unwrap();
     assert_eq!(h.sends(), 1);
-    let secondary = h.secondary_log.rule_reads();
-    assert!(
-        secondary.contains(&1) && secondary.contains(&2),
-        "both rules were compared through the secondary: {secondary:?}"
+    assert_eq!(
+        h.secondary_log.rule_reads(),
+        vec![1, 2, 2, 1],
+        "the entry's comparison, the pin check, the submission's comparison \
+         and the read after the confirmation"
     );
     assert!(
         row_kinds(&h.rows(), "req-attach-auth-signs")
@@ -9385,6 +9416,40 @@ async fn an_attach_under_a_baselined_auth_rule_compares_it_and_signs() {
         "{:?}",
         row_kinds(&h.rows(), "req-attach-auth-signs")
     );
+}
+
+/// Endpoints that agree on rule 2 in the pin check and disagree on it in the
+/// comparison after it refuse the attach with `network.rpc_divergence` naming
+/// rule 2, and nothing is sent.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_attach_refuses_endpoints_that_differ_only_in_the_comparison() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    stellar_agent_test_support::keyring_mock::install().unwrap();
+    let h = Harness::with_secondary(attach_chain(), attach_chain()).await;
+    h.baseline_v2(1);
+    h.baseline_v2(2);
+    h.after_send_state(&after_attach_on_rule_one());
+    h.replace_rule_after_reads(Endpoint::Secondary, 2, 1, rule_two_with_another_key());
+
+    let err = attach_threshold_under(&h, &[2], "req-attach-auth-differs")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            SaError::NetworkRpcDivergence { rule_id: Some(2), request_id, .. }
+                if request_id == "req-attach-auth-differs"
+        ),
+        "{err:?}"
+    );
+    for log in [&h.primary_log, &h.secondary_log] {
+        assert_eq!(log.rule_reads(), vec![1, 2, 2]);
+    }
+    assert!(!h.simulated("add_policy"));
+    assert_eq!(h.sends(), 0);
 }
 
 /// The spending-limit policy's stored data, as `get_spending_limit_data`
@@ -11035,6 +11100,352 @@ async fn removing_a_policy_drops_only_the_full_hash_match_of_two_equal_prefix_pi
     h.submit(&[1], Some("req-after-twin-policy-removal"))
         .await
         .unwrap();
+}
+
+// ── The pin check's rule read ─────────────────────────────────────────────────
+
+/// Rule 1 with a Delegated signer, the passkey signer and policy R, and the
+/// contracts the pin check's tests use, each running its pinned code.
+fn passkey_chain() -> Chain {
+    Chain::default()
+        .with_rule(
+            1,
+            rule(
+                1,
+                vec![delegated_signer(), passkey_signer()],
+                vec![policy_r()],
+            ),
+        )
+        .with_wasm(&passkey_verifier(), webauthn_hash())
+        .with_wasm(&policy_r(), PINNED)
+        .with_wasm(&policy_q(), PINNED)
+}
+
+/// A harness whose endpoints each serve their own copy of `chain`, a
+/// [`passkey_chain`], with rule 1's baseline and pin record written.
+async fn passkey_harness(chain: Chain) -> Harness {
+    let h = Harness::with_secondary(chain.clone(), chain).await;
+    h.baseline_v2(1);
+    h.pin_created(
+        1,
+        vec![full(&webauthn_hash())],
+        vec![full(&PINNED)],
+        vec![],
+        vec![],
+    );
+    h
+}
+
+/// A contract of rule 1 whose code changed since it was pinned, and an answer
+/// to a `get_context_rule` read that hides that contract from the pin check.
+#[derive(Clone, Copy, Debug)]
+enum HiddenChange {
+    /// The passkey's verifier changed; the answer leaves out the passkey.
+    VerifierLeftOut,
+    /// Policy R changed; the answer names policy Q in its place.
+    PolicyReplaced,
+}
+
+/// Every [`HiddenChange`] with each endpoint as the one that lies.
+const HIDDEN_CHANGES: [(HiddenChange, Endpoint); 4] = [
+    (HiddenChange::VerifierLeftOut, Endpoint::Primary),
+    (HiddenChange::VerifierLeftOut, Endpoint::Secondary),
+    (HiddenChange::PolicyReplaced, Endpoint::Primary),
+    (HiddenChange::PolicyReplaced, Endpoint::Secondary),
+];
+
+impl HiddenChange {
+    /// A [`passkey_harness`] with the changed contract, whose `endpoint` lies
+    /// in its first read of the rule and serves the rule in every later one.
+    async fn harness(self, endpoint: Endpoint) -> Harness {
+        let (contract, pinned, lie) = match self {
+            Self::VerifierLeftOut => (
+                passkey_verifier(),
+                webauthn_hash(),
+                rule(1, vec![delegated_signer()], vec![policy_r()]),
+            ),
+            Self::PolicyReplaced => (
+                policy_r(),
+                PINNED,
+                rule(
+                    1,
+                    vec![delegated_signer(), passkey_signer()],
+                    vec![policy_q()],
+                ),
+            ),
+        };
+        let h = passkey_harness(passkey_chain().with_wasm(&contract, twin_of(pinned, 0x43))).await;
+        let served = h
+            .chain_of(endpoint)
+            .lock()
+            .unwrap()
+            .rules
+            .insert(1, lie)
+            .unwrap();
+        h.replace_rule_after_reads(endpoint, 1, 1, served);
+        h
+    }
+}
+
+/// Asserts that each endpoint read rule 1 once, for the pin check, simulated
+/// nothing else, was asked for no ledger entry and received no transaction.
+fn assert_only_the_pin_check_read(h: &Harness, case: &str) {
+    for log in [&h.primary_log, &h.secondary_log] {
+        assert_eq!(log.rule_reads(), vec![1], "{case}");
+        assert_eq!(log.simulated(), vec!["get_context_rule"], "{case}");
+        assert!(log.ledger_keys.lock().unwrap().is_empty(), "{case}");
+        assert_eq!(log.sends.load(Ordering::SeqCst), 0, "{case}");
+    }
+}
+
+/// One endpoint that hides a changed verifier or policy in the pin check's
+/// read of the rule, and answers honestly in the comparison after it, refuses
+/// the submission with `sa.pin_check_unavailable` leading with
+/// `network.rpc_divergence`. Nothing is signed or sent.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_endpoint_hiding_a_changed_contract_from_the_pin_check_refuses_the_submission() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    stellar_agent_test_support::keyring_mock::install().unwrap();
+    for (change, endpoint) in HIDDEN_CHANGES {
+        let case = format!("{change:?} on the {endpoint:?}");
+        let h = change.harness(endpoint).await;
+        let signer = stellar_agent_network::signing::test_doubles::CountingSigner::new(SEED);
+        let err = h
+            .submit_invocation_with_signing("noop", &[1], Some("req-hidden"), None, &signer, 0)
+            .await
+            .expect_err(&case);
+
+        match &err {
+            SaError::PinCheckUnavailable {
+                rule_id: 1,
+                reason,
+                request_id,
+                ..
+            } => {
+                assert!(
+                    reason.starts_with("network.rpc_divergence: "),
+                    "{case}: {reason}"
+                );
+                assert_eq!(request_id, "req-hidden", "{case}");
+            }
+            other => panic!("{case}: expected PinCheckUnavailable; got {other:?}"),
+        }
+        assert_eq!(err.wire_code(), "sa.pin_check_unavailable", "{case}");
+        assert_eq!(signer.sign_calls(), 0, "{case}: the signer signs nothing");
+        assert_only_the_pin_check_read(&h, &case);
+        assert!(row_kinds(&h.rows(), "req-hidden").is_empty(), "{case}");
+    }
+}
+
+/// An endpoint that answers the pin check's read of rule 1 with rule 2 refuses
+/// the submission as a malformed answer does, whichever endpoint it is and
+/// also when both do. Nothing is signed or sent.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_answer_for_another_rule_refuses_the_pin_check() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    stellar_agent_test_support::keyring_mock::install().unwrap();
+    for endpoints in [
+        &[Endpoint::Primary][..],
+        &[Endpoint::Secondary],
+        &[Endpoint::Primary, Endpoint::Secondary],
+    ] {
+        let case = format!("{endpoints:?}");
+        let h = passkey_harness(passkey_chain()).await;
+        for endpoint in endpoints {
+            h.chain_of(*endpoint).lock().unwrap().rules.insert(
+                1,
+                rule(
+                    2,
+                    vec![delegated_signer(), passkey_signer()],
+                    vec![policy_r()],
+                ),
+            );
+        }
+        let signer = stellar_agent_network::signing::test_doubles::CountingSigner::new(SEED);
+        let err = h
+            .submit_invocation_with_signing("noop", &[1], Some("req-other-rule"), None, &signer, 0)
+            .await
+            .expect_err(&case);
+
+        let SaError::PinCheckUnavailable {
+            rule_id: 1, reason, ..
+        } = &err
+        else {
+            panic!("{case}: expected PinCheckUnavailable; got {err:?}");
+        };
+        assert!(
+            reason.starts_with("sa.deployment_failed: ")
+                && reason.ends_with("get_context_rule: 'id' is not the requested rule id"),
+            "{case}: {reason}"
+        );
+        assert_eq!(signer.sign_calls(), 0, "{case}: the signer signs nothing");
+        assert_only_the_pin_check_read(&h, &case);
+    }
+}
+
+/// Signs an entry under rule 1 with the registered passkey, which the signing
+/// gate admits. Returns the result and whether the ceremony started, and
+/// asserts that the approval store holds an entry exactly when it did.
+async fn sign_with_the_passkey(
+    h: &Harness,
+) -> (Result<SignWithPasskeyOutcome, CredentialsError>, bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let credentials = test_manager(&dir);
+    let credential = credential_metadata(
+        fx::WEBAUTHN_CREDENTIAL_NAME,
+        &fx::WEBAUTHN_CREDENTIAL_ID,
+        &fx::webauthn_public_key_sec1(),
+    );
+    write_metadata(&credentials, &credential);
+    let entry =
+        partial_authorization_entry(smart_account(), PASSPHRASE, vec![ContextRuleId::new(1)])
+            .unwrap();
+    let ceremony_started = AtomicBool::new(false);
+    let result = credentials
+        .sign_with_passkey_rule(
+            &passkey_gate(&entry, &credential, contract_id(&passkey_verifier())),
+            fx::WEBAUTHN_CREDENTIAL_NAME,
+            &entry,
+            Arc::clone(&h.manager),
+            "127.0.0.1:1".parse().unwrap(),
+            Duration::from_millis(10),
+            |_| ceremony_started.store(true, Ordering::SeqCst),
+            true,
+        )
+        .await;
+    drop(credentials);
+    let approvals = stellar_agent_core::approval::store::PendingApprovalStore::open(
+        dir.path().join("approvals").join("default.toml"),
+    )
+    .unwrap();
+    let ceremony_started = ceremony_started.into_inner();
+    assert_eq!(!approvals.is_empty(), ceremony_started);
+    (result, ceremony_started)
+}
+
+/// The result and the request id of each `PasskeyAssertion` row.
+fn passkey_assertions(h: &Harness) -> Vec<(String, String)> {
+    h.rows()
+        .into_iter()
+        .filter_map(|row| match row.event_kind {
+            EventKind::PasskeyAssertion { result, .. } => Some((result, row.request_id)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Honest endpoints and unchanged contracts let the passkey reach its
+/// ceremony, which ends without a browser.
+#[tokio::test]
+#[serial_test::serial]
+async fn honest_endpoints_let_the_passkey_reach_its_ceremony() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    stellar_agent_test_support::keyring_mock::install().unwrap();
+    let h = passkey_harness(passkey_chain()).await;
+
+    let (result, ceremony_started) = sign_with_the_passkey(&h).await;
+
+    assert!(
+        matches!(result, Ok(SignWithPasskeyOutcome::Timeout)),
+        "{result:?}"
+    );
+    assert!(ceremony_started);
+    let assertions = passkey_assertions(&h);
+    assert_eq!(assertions.len(), 1, "{assertions:?}");
+    assert_eq!(assertions[0].0, "failure:timeout");
+}
+
+/// The same lies refuse a passkey signature with `DriftCheckUnavailable`
+/// around `network.rpc_divergence` and the result
+/// `failure:drift_check_unavailable`. No ceremony starts. The refusal and the
+/// row share a request id, a UUID that no other call uses.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_endpoint_hiding_a_changed_contract_from_the_pin_check_refuses_the_passkey() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    stellar_agent_test_support::keyring_mock::install().unwrap();
+    let mut request_ids = HashSet::new();
+    for (change, endpoint) in HIDDEN_CHANGES {
+        let case = format!("{change:?} on the {endpoint:?}");
+        let h = change.harness(endpoint).await;
+
+        let (result, ceremony_started) = sign_with_the_passkey(&h).await;
+
+        assert!(!ceremony_started, "{case}: no ceremony starts");
+        let request_id = match &result {
+            Err(CredentialsError::DriftCheckUnavailable { source }) => match source.as_ref() {
+                SaError::NetworkRpcDivergence {
+                    rule_id: Some(1),
+                    request_id,
+                    ..
+                } => request_id.clone(),
+                other => panic!("{case}: expected NetworkRpcDivergence; got {other:?}"),
+            },
+            other => panic!("{case}: expected DriftCheckUnavailable; got {other:?}"),
+        };
+        assert_only_the_pin_check_read(&h, &case);
+        assert_eq!(
+            passkey_assertions(&h),
+            [(
+                "failure:drift_check_unavailable".to_owned(),
+                request_id.clone()
+            )],
+            "{case}"
+        );
+        assert!(
+            uuid::Uuid::parse_str(&request_id).is_ok(),
+            "{case}: {request_id}"
+        );
+        assert!(
+            request_ids.insert(request_id),
+            "{case}: the request id is new"
+        );
+    }
+}
+
+/// `verify-pins` refuses with `network.rpc_divergence` when the endpoints
+/// answer its rule read differently, whichever of them hides the changed
+/// contract, and writes no row.
+#[tokio::test]
+#[serial_test::serial]
+async fn verify_pins_refuses_endpoints_that_differ_on_the_rule() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    stellar_agent_test_support::keyring_mock::install().unwrap();
+    for (change, endpoint) in HIDDEN_CHANGES {
+        let case = format!("{change:?} on the {endpoint:?}");
+        let h = change.harness(endpoint).await;
+        let err = h
+            .rule_manager()
+            .verify_rule_wasm_pins(smart_account(), 1, None, "req-verify-differ")
+            .await
+            .expect_err(&case);
+        assert!(
+            matches!(
+                &err,
+                SaError::NetworkRpcDivergence { rule_id: Some(1), request_id, .. }
+                    if request_id == "req-verify-differ"
+            ),
+            "{case}: {err:?}"
+        );
+        assert_eq!(err.wire_code(), "network.rpc_divergence", "{case}");
+        assert_only_the_pin_check_read(&h, &case);
+        assert!(
+            row_kinds(&h.rows(), "req-verify-differ").is_empty(),
+            "{case}"
+        );
+    }
 }
 
 // ── Incomplete pin records ───────────────────────────────────────────────────

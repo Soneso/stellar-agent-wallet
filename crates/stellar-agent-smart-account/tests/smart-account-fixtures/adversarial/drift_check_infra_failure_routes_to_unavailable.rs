@@ -177,8 +177,8 @@ async fn sign_with_live_policy(
         build_context_rule_scval_xdr(RULE_ID, &signer_set, std::slice::from_ref(&policy));
     let context_rule_response = build_simulate_response(&context_rule_xdr);
 
-    // The drift check reads the rule from the primary, then the policy's
-    // instance from each endpoint. The comparison's reads would follow; a
+    // The drift check reads the rule, then the policy's instance, from each
+    // endpoint. The comparison's reads would follow; a
     // refusal ends the check first. A ledger read past the first per endpoint
     // fails the responder's range assertion.
     let primary = MockServer::start().await;
