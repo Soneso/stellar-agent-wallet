@@ -17,7 +17,8 @@
 use toml_edit::{InlineTable, Item, Value};
 
 use crate::approval::presence::{
-    MAINNET_APPROVAL_CREDENTIALS_MAX, MAINNET_APPROVAL_CREDENTIALS_MIN, MainnetApprovalCredential,
+    PRESENCE_APPROVAL_CREDENTIALS_MAX, PRESENCE_APPROVAL_CREDENTIALS_MIN,
+    PresenceApprovalCredential,
 };
 use crate::policy::PolicyError;
 
@@ -102,15 +103,15 @@ pub(super) fn reject_unknown_fields(item: Option<&Item>) -> Result<(), PolicyErr
 ///   missing or invalid ID, a missing or invalid key, or a duplicate ID.
 pub fn parse_approval_credentials(
     item: Option<&Item>,
-) -> Result<Vec<MainnetApprovalCredential>, PolicyError> {
+) -> Result<Vec<PresenceApprovalCredential>, PolicyError> {
     let entries = entries(item)?.unwrap_or_default();
-    if entries.len() < MAINNET_APPROVAL_CREDENTIALS_MIN {
+    if entries.len() < PRESENCE_APPROVAL_CREDENTIALS_MIN {
         return Err(PolicyError::MainnetMinimumUnmet {
             requirement: REQUIREMENT,
             rule: None,
         });
     }
-    if entries.len() > MAINNET_APPROVAL_CREDENTIALS_MAX {
+    if entries.len() > PRESENCE_APPROVAL_CREDENTIALS_MAX {
         return Err(parse_error(DETAIL_SHAPE));
     }
     let mut credentials = Vec::with_capacity(entries.len());
@@ -124,7 +125,7 @@ pub fn parse_approval_credentials(
             .get("public_key_sec1_b64url")
             .and_then(Value::as_str)
             .ok_or_else(|| parse_error(DETAIL_INVALID_KEY))?;
-        let credential = MainnetApprovalCredential::from_encoded(id, key).map_err(|error| {
+        let credential = PresenceApprovalCredential::from_encoded(id, key).map_err(|error| {
             parse_error(match error {
                 crate::approval::presence::ApprovalCredentialError::CredentialId => {
                     DETAIL_INVALID_ID
@@ -193,14 +194,14 @@ mod tests {
         format!("{{ credential_id_b64url = \"{id}\", public_key_sec1_b64url = \"{key}\" }}")
     }
 
-    fn parse(array: &str) -> Result<Vec<MainnetApprovalCredential>, PolicyError> {
+    fn parse(array: &str) -> Result<Vec<PresenceApprovalCredential>, PolicyError> {
         let doc: DocumentMut = format!("approval_credentials = {array}\n")
             .parse()
             .expect("test TOML parses");
         parse_approval_credentials(doc.get("approval_credentials"))
     }
 
-    fn detail(result: Result<Vec<MainnetApprovalCredential>, PolicyError>) -> String {
+    fn detail(result: Result<Vec<PresenceApprovalCredential>, PolicyError>) -> String {
         match result {
             Err(PolicyError::PolicyFileParseFailed { detail }) => detail,
             other => panic!("expected a parse failure, got {other:?}"),

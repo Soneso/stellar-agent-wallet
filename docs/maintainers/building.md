@@ -1631,8 +1631,8 @@ legacy shares. Separate provider, platform and browser builds transfer their
 current-run artifacts to the corresponding credentialed execution jobs.
 
 The browser suites need a Chromium binary on `PATH` (or the `CHROME` env var).
-Among them, the mainnet consent browser suite
-`stellar-agent-approval-remote` / `mainnet_presence_browser_acceptance`
+Among them, the presence browser suite
+`stellar-agent-approval-remote` / `presence_browser_acceptance`
 (feature `operator-enroll-browser-acceptance`) enrolls an approval credential
 and drives the mainnet consent pages over loopback HTTP; like the
 operator-enroll suite, it needs no testnet. The driver reports each self-skip
@@ -1776,7 +1776,7 @@ producing a foreign-origin assertion, kept distinct from a foreign-RP
 
 The harness drives three distinct public surfaces without CLI TTY automation:
 
-- **Library enrollment**: `start_mainnet_approval_enroll` (local control) and
+- **Library enrollment**: `start_presence_approval_enroll` (local control) and
   `start_signed_enrollment` (signed remote origin) enroll fresh passkeys before
   initial owner signing; local or preexisting credential substitution refuses.
   Enrollment failure controls exercise cancellation, code exhaustion, expired

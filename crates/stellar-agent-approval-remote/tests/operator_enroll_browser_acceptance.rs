@@ -1384,7 +1384,7 @@ async fn signed_origin_enrollment_browser_exports_policy_credential() {
     let credential = pending
         .confirm(&shown, Instant::now())
         .expect("the displayed code confirms the staged credential")
-        .into_mainnet_policy_credential()
+        .into_presence_policy_credential()
         .expect("a mainnet approval credential");
 
     let created = page

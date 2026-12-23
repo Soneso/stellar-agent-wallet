@@ -3,27 +3,27 @@
 //! A protected approval takes effect only with a fresh WebAuthn assertion, with
 //! user presence (UP) and user verification (UV), from a credential the
 //! owner-signed policy lists in `mainnet.approval_credentials`
-//! ([`MainnetApprovalCredential`]). Terminal input, a process identity, and
+//! ([`PresenceApprovalCredential`]). Terminal input, a process identity, and
 //! the attestation HMAC key alone produce no protected consent.
 //! The policy loader's checked requirements bind the actual mainnet or testnet
 //! chain. Both builds verify presence. Listeners retain their own admission rules.
 //!
 //! # Ceremony
 //!
-//! 1. [`issue_mainnet_presence`] or [`issue_mainnet_intent_presence`]
+//! 1. [`issue_presence`] or [`issue_intent_presence`]
 //!    snapshots a live, unattested pending entry with the verified policy, an
 //!    expected origin and an optional intent, draws 32 random bytes and a
 //!    consent request ID, and computes the challenge. The returned
-//!    [`PendingMainnetPresence`] is single use: it has no `Clone`, and
-//!    [`verify_mainnet_presence`] consumes it.
-//! 2. The authenticator signs the challenge. [`MainnetPresenceOptions`] tells
+//!    [`PendingPresence`] is single use: it has no `Clone`, and
+//!    [`verify_presence`] consumes it.
+//! 2. The authenticator signs the challenge. [`PresenceOptions`] tells
 //!    the page what to ask for; the verifier never reads it back.
-//! 3. [`verify_mainnet_presence`] checks the assertion against the
+//! 3. [`verify_presence`] checks the assertion against the
 //!    snapshot's challenge, origin and signed credential key, and returns a
-//!    [`VerifiedMainnetPresence`]. That type has no other producer.
+//!    [`VerifiedPresence`]. That type has no other producer.
 //! 4. The attester consumes the verified presence, rechecks the locked entry
 //!    and the current policy, and records a version 5 or 6 attestation with
-//!    the [`MainnetPresenceReceipt`]. The record's subject kind selects the
+//!    the [`PresenceReceipt`]. The record's subject kind selects the
 //!    version: version 5 for an envelope-text record, version 6 for an
 //!    intent-digest record.
 //!
@@ -76,12 +76,12 @@
 //!
 //! The verified policy selects the relying party and the origin, and every
 //! check reads that one selection. Without `approval_origin`, the RP ID is
-//! [`MAINNET_APPROVAL_RP_ID`] and the expected origin is exactly
+//! [`PRESENCE_RP_ID`] and the expected origin is exactly
 //! `http://localhost:<port>` with a canonical decimal port in `1..=65535`,
 //! chosen by the caller from its bound listener; no request header selects
 //! it. With `approval_origin`, the RP ID is the origin's host and the
 //! expected origin is the signed origin itself, and only
-//! [`issue_mainnet_intent_presence`] with a [`ListenerIdentity`] issues a
+//! [`issue_intent_presence`] with a [`ListenerIdentity`] issues a
 //! challenge. `clientDataJSON.origin` must equal the expected origin,
 //! `crossOrigin` must be absent or `false`, and `topOrigin` must be absent.
 //!
@@ -103,57 +103,57 @@
 //! # Sealing
 //!
 //! ```compile_fail,E0451
-//! use stellar_agent_core::approval::presence::VerifiedMainnetPresence;
-//! fn forge(p: VerifiedMainnetPresence) -> VerifiedMainnetPresence {
-//!     VerifiedMainnetPresence { ..p }
+//! use stellar_agent_core::approval::presence::VerifiedPresence;
+//! fn forge(p: VerifiedPresence) -> VerifiedPresence {
+//!     VerifiedPresence { ..p }
 //! }
 //! ```
 //!
 //! The import alone resolves:
 //!
 //! ```
-//! use stellar_agent_core::approval::presence::VerifiedMainnetPresence;
-//! fn need(_: Option<VerifiedMainnetPresence>) {}
+//! use stellar_agent_core::approval::presence::VerifiedPresence;
+//! fn need(_: Option<VerifiedPresence>) {}
 //! need(None);
 //! ```
 //!
 //! ```compile_fail,E0277
-//! use stellar_agent_core::approval::presence::VerifiedMainnetPresence;
+//! use stellar_agent_core::approval::presence::VerifiedPresence;
 //! fn need<T: Clone>() {}
-//! need::<VerifiedMainnetPresence>();
+//! need::<VerifiedPresence>();
 //! ```
 //!
 //! ```compile_fail,E0277
-//! use stellar_agent_core::approval::presence::VerifiedMainnetPresence;
+//! use stellar_agent_core::approval::presence::VerifiedPresence;
 //! fn need<T: serde::Serialize>() {}
-//! need::<VerifiedMainnetPresence>();
+//! need::<VerifiedPresence>();
 //! ```
 //!
 //! ```compile_fail,E0277
-//! use stellar_agent_core::approval::presence::VerifiedMainnetPresence;
+//! use stellar_agent_core::approval::presence::VerifiedPresence;
 //! fn need<T: serde::de::DeserializeOwned>() {}
-//! need::<VerifiedMainnetPresence>();
+//! need::<VerifiedPresence>();
 //! ```
 //!
 //! ```compile_fail,E0277
-//! use stellar_agent_core::approval::presence::VerifiedMainnetPresence;
+//! use stellar_agent_core::approval::presence::VerifiedPresence;
 //! fn need<T: Default>() {}
-//! need::<VerifiedMainnetPresence>();
+//! need::<VerifiedPresence>();
 //! ```
 //!
 //! A pending challenge cannot be duplicated, so one challenge verifies at
 //! most once:
 //!
 //! ```compile_fail,E0277
-//! use stellar_agent_core::approval::presence::PendingMainnetPresence;
+//! use stellar_agent_core::approval::presence::PendingPresence;
 //! fn need<T: Clone>() {}
-//! need::<PendingMainnetPresence>();
+//! need::<PendingPresence>();
 //! ```
 //!
 //! ```compile_fail,E0451
-//! use stellar_agent_core::approval::presence::PendingMainnetPresence;
-//! fn forge(p: PendingMainnetPresence) -> PendingMainnetPresence {
-//!     PendingMainnetPresence { ..p }
+//! use stellar_agent_core::approval::presence::PendingPresence;
+//! fn forge(p: PendingPresence) -> PendingPresence {
+//!     PendingPresence { ..p }
 //! }
 //! ```
 
@@ -170,7 +170,7 @@ use super::attestation::AttestationBinding;
 use super::intent::ClassicIntent;
 use super::store::{ApprovalKind, PendingApproval};
 use super::witness::ApprovedKind;
-use crate::audit_log::schema::MainnetPresenceAudit;
+use crate::audit_log::schema::PresenceAudit;
 use crate::error::{ApprovalFailure, WalletError};
 use crate::policy::v1::approval_origin::ApprovalOrigin;
 use crate::profile::caip2::Caip2;
@@ -178,36 +178,36 @@ use crate::protected::verified_policy::{ProtectionsBody, VerifiedPolicy};
 
 /// The relying-party ID of loopback protected approval ceremonies (policies
 /// without `approval_origin`).
-pub const MAINNET_APPROVAL_RP_ID: &str = "localhost";
+pub const PRESENCE_RP_ID: &str = "localhost";
 
 /// The CAIP-2 chain of every mainnet consent.
 pub const MAINNET_CHAIN_ID: &str = "stellar:mainnet";
 
 /// The longest life of one presence challenge, in milliseconds.
-pub const MAINNET_PRESENCE_CHALLENGE_TTL_MS: u64 = 120_000;
+pub const PRESENCE_CHALLENGE_TTL_MS: u64 = 120_000;
 
 /// The fewest approval credentials a mainnet policy lists.
-pub const MAINNET_APPROVAL_CREDENTIALS_MIN: usize = 1;
+pub const PRESENCE_APPROVAL_CREDENTIALS_MIN: usize = 1;
 
 /// The most approval credentials a mainnet policy lists.
-pub const MAINNET_APPROVAL_CREDENTIALS_MAX: usize = 16;
+pub const PRESENCE_APPROVAL_CREDENTIALS_MAX: usize = 16;
 
 pub use super::registration_input::{CREDENTIAL_ID_MAX_BYTES, CREDENTIAL_ID_MIN_BYTES};
 
 /// The only authenticator-data length a protected consent accepts: the RP-ID
 /// hash, the flags byte and the counter, with no attested credential data and
 /// no extensions.
-pub const MAINNET_AUTHENTICATOR_DATA_BYTES: usize = super::webauthn::AUTH_DATA_MIN_BYTES;
+pub const PRESENCE_AUTHENTICATOR_DATA_BYTES: usize = super::webauthn::AUTH_DATA_MIN_BYTES;
 
 /// The longest `clientDataJSON`, in bytes.
-pub const MAINNET_CLIENT_DATA_JSON_MAX_BYTES: usize = 1024;
+pub const PRESENCE_CLIENT_DATA_JSON_MAX_BYTES: usize = 1024;
 
 /// The shortest DER ECDSA signature is a 2-byte SEQUENCE header and two
 /// INTEGERs of 2 header bytes plus 1 value byte each.
-const MAINNET_SIGNATURE_DER_MIN_BYTES: usize = 8;
+const PRESENCE_SIGNATURE_DER_MIN_BYTES: usize = 8;
 
 /// The longest DER signature, in bytes.
-pub const MAINNET_SIGNATURE_DER_MAX_BYTES: usize = 80;
+pub const PRESENCE_SIGNATURE_DER_MAX_BYTES: usize = 80;
 
 /// The largest serialized receipt the pending-store reader accepts, in bytes.
 /// Sixteen KiB covers the bounded fields as TOML byte arrays and leaves room
@@ -227,11 +227,11 @@ const RECEIPT_SIGNATURE_BYTES: usize = 64;
 const SEC1_UNCOMPRESSED_BYTES: usize = super::registration_input::PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN;
 
 /// The receipt version of a ceremony under the legacy challenge layout.
-pub const MAINNET_PRESENCE_RECEIPT_VERSION: u32 = 1;
+pub const PRESENCE_RECEIPT_VERSION: u32 = 1;
 
 /// The receipt version of a ceremony under the intent challenge layout: one
 /// that binds an intent or runs at a signed origin.
-pub const MAINNET_PRESENCE_RECEIPT_VERSION_2: u32 = 2;
+pub const PRESENCE_RECEIPT_VERSION_2: u32 = 2;
 
 const CHALLENGE_DOMAIN: &[u8] = b"stellar-agent-mainnet-presence:v1";
 
@@ -352,7 +352,7 @@ impl Preimage {
 /// Whether `origin` is exactly `http://localhost:<port>` with a canonical
 /// decimal port in `1..=65535`.
 #[must_use]
-pub fn is_mainnet_presence_origin(origin: &str) -> bool {
+pub fn is_presence_origin(origin: &str) -> bool {
     let Some(port) = origin.strip_prefix("http://localhost:") else {
         return false;
     };
@@ -365,8 +365,8 @@ pub fn is_mainnet_presence_origin(origin: &str) -> bool {
 
 /// The expected origin of a listener bound to `port`.
 #[must_use]
-pub fn mainnet_presence_origin(port: u16) -> String {
-    format!("http://{MAINNET_APPROVAL_RP_ID}:{port}")
+pub fn presence_origin(port: u16) -> String {
+    format!("http://{PRESENCE_RP_ID}:{port}")
 }
 
 /// Whether `origin` has the shape of a signed HTTPS origin: `https://`
@@ -386,8 +386,8 @@ fn is_https_origin_shape(origin: &str) -> bool {
 /// The relying party and origin rule a verified policy selects for its
 /// mainnet consent.
 ///
-/// A policy without `approval_origin` selects [`MAINNET_APPROVAL_RP_ID`] and
-/// the loopback origins of [`is_mainnet_presence_origin`]. A policy with it
+/// A policy without `approval_origin` selects [`PRESENCE_RP_ID`] and
+/// the loopback origins of [`is_presence_origin`]. A policy with it
 /// selects the origin's host as the RP ID, exactly that origin, and the
 /// signed certificate pin. No origin maps to another RP ID, and no policy
 /// admits both forms.
@@ -417,14 +417,14 @@ impl<'a> PresenceSite<'a> {
 
     fn rp_id(self) -> &'a str {
         match self {
-            Self::Loopback => MAINNET_APPROVAL_RP_ID,
+            Self::Loopback => PRESENCE_RP_ID,
             Self::Signed { origin, .. } => origin.rp_id(),
         }
     }
 
     fn admits(self, expected_origin: &str) -> bool {
         match self {
-            Self::Loopback => is_mainnet_presence_origin(expected_origin),
+            Self::Loopback => is_presence_origin(expected_origin),
             Self::Signed { origin, .. } => expected_origin == origin.as_str(),
         }
     }
@@ -440,16 +440,16 @@ impl<'a> PresenceSite<'a> {
     /// intent.
     fn version(self, intent_bound: bool) -> u32 {
         if intent_bound || matches!(self, Self::Signed { .. }) {
-            MAINNET_PRESENCE_RECEIPT_VERSION_2
+            PRESENCE_RECEIPT_VERSION_2
         } else {
-            MAINNET_PRESENCE_RECEIPT_VERSION
+            PRESENCE_RECEIPT_VERSION
         }
     }
 
     /// The challenge layout of a ceremony at this site, with or without an
     /// intent.
     fn layout(self, intent: Option<&'a [u8; 32]>) -> ChallengeLayout<'a> {
-        if self.version(intent.is_some()) == MAINNET_PRESENCE_RECEIPT_VERSION {
+        if self.version(intent.is_some()) == PRESENCE_RECEIPT_VERSION {
             ChallengeLayout::Legacy
         } else {
             ChallengeLayout::Intent {
@@ -533,12 +533,12 @@ impl std::error::Error for ApprovalCredentialError {}
 /// registry add none. Every constructor validates both fields, so a value
 /// always holds a 16 to 64 byte ID and a valid uncompressed point.
 #[derive(Clone, PartialEq, Eq)]
-pub struct MainnetApprovalCredential {
+pub struct PresenceApprovalCredential {
     credential_id: Vec<u8>,
     public_key_sec1: [u8; SEC1_UNCOMPRESSED_BYTES],
 }
 
-impl std::fmt::Debug for MainnetApprovalCredential {
+impl std::fmt::Debug for PresenceApprovalCredential {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MainnetApprovalCredential")
             .field("credential_id_len", &self.credential_id.len())
@@ -547,7 +547,7 @@ impl std::fmt::Debug for MainnetApprovalCredential {
     }
 }
 
-impl MainnetApprovalCredential {
+impl PresenceApprovalCredential {
     /// Decodes the policy form: canonical unpadded base64url of the
     /// credential ID and of the SEC1 uncompressed public key.
     ///
@@ -815,7 +815,7 @@ pub fn approval_view_subject(
 /// `approval.wrong_kind` for an unsupported kind,
 /// `approval.binding_mismatch` for an opt-in for another network, and the
 /// errors of [`approval_view_subject`].
-pub fn mainnet_consent_subject(
+pub fn presence_consent_subject(
     entry: &PendingApproval,
     binding: &AttestationBinding<'_>,
 ) -> Result<[u8; 32], WalletError> {
@@ -881,7 +881,7 @@ impl ReceiptEntry for PendingApproval {
     }
 
     fn consent_subject(&self, binding: &AttestationBinding<'_>) -> Result<[u8; 32], WalletError> {
-        mainnet_consent_subject(self, binding)
+        presence_consent_subject(self, binding)
     }
 }
 
@@ -983,7 +983,7 @@ pub fn approval_view_digest(
 
 /// The digest of the consent details a page renders, for a stale-view check.
 ///
-/// [`mainnet_intent_consent_view_digest`] with no intent: under a policy
+/// [`presence_intent_consent_view_digest`] with no intent: under a policy
 /// without `approval_origin` it is the legacy layout
 ///
 /// ```text
@@ -1002,20 +1002,20 @@ pub fn approval_view_digest(
 ///
 /// # Errors
 ///
-/// The errors of [`mainnet_intent_consent_view_digest`].
-pub fn mainnet_consent_view_digest(
+/// The errors of [`presence_intent_consent_view_digest`].
+pub fn presence_consent_view_digest(
     entry: &PendingApproval,
     binding: &AttestationBinding<'_>,
     policy: &VerifiedPolicy,
 ) -> Result<[u8; 32], WalletError> {
-    mainnet_intent_consent_view_digest(entry, binding, policy, None)
+    presence_intent_consent_view_digest(entry, binding, policy, None)
 }
 
 /// The digest of the consent details a page renders for `entry` with an
 /// optional `intent`, for a stale-view check.
 ///
 /// A view without an intent under a policy without `approval_origin` uses
-/// the legacy layout of [`mainnet_consent_view_digest`]. Every other view
+/// the legacy layout of [`presence_consent_view_digest`]. Every other view
 /// appends the tagged intent digest under its own domain:
 ///
 /// ```text
@@ -1034,22 +1034,22 @@ pub fn mainnet_consent_view_digest(
 ///
 /// # Errors
 ///
-/// The errors of [`mainnet_consent_subject`],
+/// The errors of [`presence_consent_subject`],
 /// `approval.binding_mismatch` for an unsupported binding chain, and
 /// `approval.presence_policy_unavailable` for an unchecked, unprotected or
 /// mismatched policy scope, or a policy whose origin and pin are not paired.
 /// `approval.presence_invalid` applies to a field longer than `u32::MAX` bytes.
-pub fn mainnet_intent_consent_view_digest(
+pub fn presence_intent_consent_view_digest(
     entry: &PendingApproval,
     binding: &AttestationBinding<'_>,
     policy: &VerifiedPolicy,
     intent: Option<&ClassicIntent>,
 ) -> Result<[u8; 32], WalletError> {
     let body = super::presence_policy::require_policy_scope(policy, binding)?;
-    let subject = mainnet_consent_subject(entry, binding)?;
+    let subject = presence_consent_subject(entry, binding)?;
     let site = PresenceSite::of(body)?;
     let intent_digest = intent.map(|intent| *intent.digest().as_bytes());
-    let legacy = site.version(intent_digest.is_some()) == MAINNET_PRESENCE_RECEIPT_VERSION;
+    let legacy = site.version(intent_digest.is_some()) == PRESENCE_RECEIPT_VERSION;
     let mut preimage = Preimage::new(if legacy {
         VIEW_DOMAIN
     } else {
@@ -1145,7 +1145,7 @@ struct ClientDataSecurity {
 /// What a verified assertion's authenticator data says.
 #[derive(Debug, Clone)]
 struct AssertionFacts {
-    credential: MainnetApprovalCredential,
+    credential: PresenceApprovalCredential,
     sign_count: u32,
 }
 
@@ -1153,9 +1153,9 @@ struct AssertionFacts {
 /// compact low-S signature shape.
 fn is_valid_assertion_shape(assertion: &AssertionInput) -> bool {
     (CREDENTIAL_ID_MIN_BYTES..=CREDENTIAL_ID_MAX_BYTES).contains(&assertion.credential_id.len())
-        && assertion.authenticator_data.len() == MAINNET_AUTHENTICATOR_DATA_BYTES
+        && assertion.authenticator_data.len() == PRESENCE_AUTHENTICATOR_DATA_BYTES
         && !assertion.client_data_json.is_empty()
-        && assertion.client_data_json.len() <= MAINNET_CLIENT_DATA_JSON_MAX_BYTES
+        && assertion.client_data_json.len() <= PRESENCE_CLIENT_DATA_JSON_MAX_BYTES
         && super::assertion_input::validate_signature_compact(&assertion.signature_compact).is_ok()
 }
 
@@ -1226,7 +1226,7 @@ fn check_assertion(
 /// signature.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct MainnetAssertionWire {
+pub struct PresenceAssertionWire {
     /// The credential's raw ID.
     pub credential_id_b64url: String,
     /// The authenticator data.
@@ -1237,14 +1237,14 @@ pub struct MainnetAssertionWire {
     pub signature_der_b64url: String,
 }
 
-impl std::fmt::Debug for MainnetAssertionWire {
+impl std::fmt::Debug for PresenceAssertionWire {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MainnetAssertionWire")
             .finish_non_exhaustive()
     }
 }
 
-impl MainnetAssertionWire {
+impl PresenceAssertionWire {
     /// Decodes the fields within their bounds and normalizes the signature to
     /// its compact low-S form.
     ///
@@ -1266,18 +1266,18 @@ impl MainnetAssertionWire {
         )?;
         let authenticator_data = field(
             &self.authenticator_data_b64url,
-            MAINNET_AUTHENTICATOR_DATA_BYTES,
-            MAINNET_AUTHENTICATOR_DATA_BYTES,
+            PRESENCE_AUTHENTICATOR_DATA_BYTES,
+            PRESENCE_AUTHENTICATOR_DATA_BYTES,
         )?;
         let client_data_json = field(
             &self.client_data_json_b64url,
             1,
-            MAINNET_CLIENT_DATA_JSON_MAX_BYTES,
+            PRESENCE_CLIENT_DATA_JSON_MAX_BYTES,
         )?;
         let der = field(
             &self.signature_der_b64url,
-            MAINNET_SIGNATURE_DER_MIN_BYTES,
-            MAINNET_SIGNATURE_DER_MAX_BYTES,
+            PRESENCE_SIGNATURE_DER_MIN_BYTES,
+            PRESENCE_SIGNATURE_DER_MAX_BYTES,
         )?;
         let (signature, _) = super::webauthn::normalize_der_to_compact_low_s(&der)
             .map_err(|_| presence_invalid())?;
@@ -1301,12 +1301,12 @@ impl MainnetAssertionWire {
 /// challenge it holds and never reads these values back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
-pub struct MainnetPresenceOptions {
+pub struct PresenceOptions {
     /// The challenge, canonical base64url.
     pub challenge: String,
     /// The consent request ID the assertion POST names.
     pub request_id: String,
-    /// The relying-party ID the policy selects: [`MAINNET_APPROVAL_RP_ID`],
+    /// The relying-party ID the policy selects: [`PRESENCE_RP_ID`],
     /// or the host of the signed origin.
     pub rp_id: String,
     /// The signed policy's credential IDs, canonical base64url.
@@ -1321,11 +1321,11 @@ pub struct MainnetPresenceOptions {
 /// random value, the request ID, the RP ID, the expected origin, the intent
 /// and listener it binds, and both deadlines.
 ///
-/// Only [`issue_mainnet_intent_presence`] constructs one, also on behalf of
-/// [`issue_mainnet_presence`], and only [`verify_mainnet_presence`] consumes
+/// Only [`issue_intent_presence`] constructs one, also on behalf of
+/// [`issue_presence`], and only [`verify_presence`] consumes
 /// it. It cannot be cloned or serialized, so a challenge verifies at most
 /// once and cannot be recovered from a browser, a disk file, or its inputs.
-pub struct PendingMainnetPresence {
+pub struct PendingPresence {
     entry: PendingApproval,
     profile_name: String,
     chain_id: String,
@@ -1343,7 +1343,7 @@ pub struct PendingMainnetPresence {
     challenge: [u8; 32],
 }
 
-impl std::fmt::Debug for PendingMainnetPresence {
+impl std::fmt::Debug for PendingPresence {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PendingMainnetPresence")
             .field("profile_name", &self.profile_name)
@@ -1353,22 +1353,22 @@ impl std::fmt::Debug for PendingMainnetPresence {
     }
 }
 
-impl PendingMainnetPresence {
+impl PendingPresence {
     /// The options a page passes to the authenticator.
     #[must_use]
-    pub fn options(&self) -> MainnetPresenceOptions {
+    pub fn options(&self) -> PresenceOptions {
         let credentials = self
             .policy
             .protections()
             .map(|body| body.approval_credentials.as_slice())
             .unwrap_or_default();
-        MainnetPresenceOptions {
+        PresenceOptions {
             challenge: URL_SAFE_NO_PAD.encode(self.challenge),
             request_id: self.request_id.clone(),
             rp_id: self.rp_id.clone(),
             allow_credentials: credentials
                 .iter()
-                .map(MainnetApprovalCredential::credential_id_b64url)
+                .map(PresenceApprovalCredential::credential_id_b64url)
                 .collect(),
             timeout_ms: u32::try_from(self.expires_at_unix_ms - self.issued_at_unix_ms)
                 .unwrap_or(u32::MAX),
@@ -1467,7 +1467,7 @@ pub enum PresenceListener<'a> {
 /// Issues a presence challenge for `entry` under `policy` at the loopback
 /// `expected_origin`.
 ///
-/// [`issue_mainnet_intent_presence`] with a [`PresenceListener::Loopback`]
+/// [`issue_intent_presence`] with a [`PresenceListener::Loopback`]
 /// listener and no intent: under a policy without `approval_origin` the
 /// challenge has the legacy layout and the receipt version 1. Under a policy
 /// with `approval_origin` the ceremony runs only at the signed origin, so
@@ -1475,16 +1475,16 @@ pub enum PresenceListener<'a> {
 ///
 /// # Errors
 ///
-/// The errors of [`issue_mainnet_intent_presence`].
-pub fn issue_mainnet_presence(
+/// The errors of [`issue_intent_presence`].
+pub fn issue_presence(
     entry: &PendingApproval,
     binding: &AttestationBinding<'_>,
     policy: &VerifiedPolicy,
     expected_origin: &str,
     now_ms: u64,
     now: Instant,
-) -> Result<PendingMainnetPresence, WalletError> {
-    issue_mainnet_intent_presence(
+) -> Result<PendingPresence, WalletError> {
+    issue_intent_presence(
         entry,
         binding,
         policy,
@@ -1523,8 +1523,8 @@ pub fn issue_mainnet_presence(
 ///   under a signed origin, and for an intent of another chain or record
 ///   kind.
 /// - `approval.expired`, `approval.already_attested` for the entry's state.
-/// - The errors of [`mainnet_consent_subject`].
-pub fn issue_mainnet_intent_presence(
+/// - The errors of [`presence_consent_subject`].
+pub fn issue_intent_presence(
     entry: &PendingApproval,
     binding: &AttestationBinding<'_>,
     policy: &VerifiedPolicy,
@@ -1532,7 +1532,7 @@ pub fn issue_mainnet_intent_presence(
     intent: Option<&ClassicIntent>,
     now_ms: u64,
     now: Instant,
-) -> Result<PendingMainnetPresence, WalletError> {
+) -> Result<PendingPresence, WalletError> {
     let body = super::presence_policy::require_policy_scope(policy, binding)?;
     let site = PresenceSite::of(body)?;
     let fields = pending_signed_fields(entry);
@@ -1541,7 +1541,7 @@ pub fn issue_mainnet_intent_presence(
     }
     let (expected_origin, listener) = match (listener, site) {
         (PresenceListener::Loopback(origin), PresenceSite::Loopback)
-            if is_mainnet_presence_origin(origin) =>
+            if is_presence_origin(origin) =>
         {
             (origin, None)
         }
@@ -1565,10 +1565,10 @@ pub fn issue_mainnet_intent_presence(
             detail: "this pending approval has already been attested".to_owned(),
         }));
     }
-    let subject = mainnet_consent_subject(entry, binding)?;
+    let subject = presence_consent_subject(entry, binding)?;
     // `now_ms < entry.expires_at_unix_ms` was checked above, so the remaining
     // lifetime is strictly positive and `now_ms + ttl <= entry.expires_at_unix_ms`.
-    let ttl = MAINNET_PRESENCE_CHALLENGE_TTL_MS.min(entry.expires_at_unix_ms - now_ms);
+    let ttl = PRESENCE_CHALLENGE_TTL_MS.min(entry.expires_at_unix_ms - now_ms);
     let expires_at_unix_ms = now_ms + ttl;
     let deadline = now
         .checked_add(Duration::from_millis(ttl))
@@ -1593,7 +1593,7 @@ pub fn issue_mainnet_intent_presence(
         expires_at_unix_ms,
     })
     .ok_or_else(presence_invalid)?;
-    Ok(PendingMainnetPresence {
+    Ok(PendingPresence {
         entry: entry.clone(),
         profile_name: binding.profile_name.to_owned(),
         chain_id: binding.chain_id.to_owned(),
@@ -1619,22 +1619,22 @@ pub fn issue_mainnet_intent_presence(
 /// A verified protected presence: an assertion with UP and UV from a signed
 /// credential, over the challenge of one consent snapshot.
 ///
-/// [`verify_mainnet_presence`] is its only producer. Surfaces read the
+/// [`verify_presence`] is its only producer. Surfaces read the
 /// request ID and the credential fingerprint; the attester consumes it,
 /// with the canonical intent the challenge bound, when it bound one.
-pub struct VerifiedMainnetPresence {
+pub struct VerifiedPresence {
     entry: PendingApproval,
     profile_name: String,
     chain_id: String,
     policy: VerifiedPolicy,
-    receipt: MainnetPresenceReceipt,
+    receipt: PresenceReceipt,
     intent: Option<ClassicIntent>,
     deadline: Instant,
     credential_fingerprint: String,
     facts: AssertionFacts,
 }
 
-impl std::fmt::Debug for VerifiedMainnetPresence {
+impl std::fmt::Debug for VerifiedPresence {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VerifiedMainnetPresence")
             .field("profile_name", &self.profile_name)
@@ -1650,15 +1650,15 @@ pub(super) struct VerifiedPresenceParts {
     pub(super) profile_name: String,
     pub(super) chain_id: String,
     pub(super) policy: VerifiedPolicy,
-    pub(super) receipt: MainnetPresenceReceipt,
+    pub(super) receipt: PresenceReceipt,
     pub(super) intent: Option<ClassicIntent>,
     pub(super) deadline: Instant,
 }
 
-impl VerifiedMainnetPresence {
+impl VerifiedPresence {
     /// The policy credential whose key verifies this assertion.
     #[must_use]
-    pub fn credential(&self) -> &MainnetApprovalCredential {
+    pub fn credential(&self) -> &PresenceApprovalCredential {
         &self.facts.credential
     }
 
@@ -1675,7 +1675,7 @@ impl VerifiedMainnetPresence {
     }
 
     /// The fingerprint of the credential that signed, as
-    /// [`MainnetApprovalCredential::fingerprint`] renders it.
+    /// [`PresenceApprovalCredential::fingerprint`] renders it.
     #[must_use]
     pub fn credential_fingerprint(&self) -> &str {
         &self.credential_fingerprint
@@ -1767,7 +1767,7 @@ pub(super) fn verify_listener_policy_current(
 /// Verifies that a presence ceremony is still within both its monotonic and
 /// wall-clock bounds.
 pub(super) fn check_presence_deadline(
-    receipt: &MainnetPresenceReceipt,
+    receipt: &PresenceReceipt,
     deadline: Instant,
     now: Instant,
     now_ms: u64,
@@ -1792,12 +1792,12 @@ pub(super) fn check_presence_deadline(
 ///
 /// `approval.presence_expired` outside the challenge's life, and
 /// `approval.presence_invalid` for every assertion defect.
-pub fn verify_mainnet_presence(
-    pending: PendingMainnetPresence,
+pub fn verify_presence(
+    pending: PendingPresence,
     assertion: AssertionInput,
     now_ms: u64,
     now: Instant,
-) -> Result<VerifiedMainnetPresence, WalletError> {
+) -> Result<VerifiedPresence, WalletError> {
     if !pending.is_live(now_ms, now) {
         return Err(presence_expired());
     }
@@ -1807,7 +1807,7 @@ pub fn verify_mainnet_presence(
         &pending.expected_origin,
         &assertion,
     )?;
-    let receipt = MainnetPresenceReceipt {
+    let receipt = PresenceReceipt {
         version: pending.version,
         request_id: pending.request_id,
         random_b64url: URL_SAFE_NO_PAD.encode(pending.random),
@@ -1828,7 +1828,7 @@ pub fn verify_mainnet_presence(
         verified_at_unix_ms: now_ms,
         assertion,
     };
-    Ok(VerifiedMainnetPresence {
+    Ok(VerifiedPresence {
         entry: pending.entry,
         profile_name: pending.profile_name,
         chain_id: pending.chain_id,
@@ -1856,7 +1856,7 @@ pub fn verify_mainnet_presence(
 /// separate field. Decoding checks every field's shape and bounds; `Debug`
 /// shows no assertion bytes.
 #[derive(Clone)]
-pub struct MainnetPresenceReceipt {
+pub struct PresenceReceipt {
     version: u32,
     request_id: String,
     random_b64url: String,
@@ -1872,7 +1872,7 @@ pub struct MainnetPresenceReceipt {
     assertion: AssertionInput,
 }
 
-impl PartialEq for MainnetPresenceReceipt {
+impl PartialEq for PresenceReceipt {
     fn eq(&self, other: &Self) -> bool {
         self.version == other.version
             && self.request_id == other.request_id
@@ -1893,9 +1893,9 @@ impl PartialEq for MainnetPresenceReceipt {
     }
 }
 
-impl Eq for MainnetPresenceReceipt {}
+impl Eq for PresenceReceipt {}
 
-impl std::fmt::Debug for MainnetPresenceReceipt {
+impl std::fmt::Debug for PresenceReceipt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MainnetPresenceReceipt")
             .field("version", &self.version)
@@ -1909,9 +1909,9 @@ impl std::fmt::Debug for MainnetPresenceReceipt {
     }
 }
 
-impl MainnetPresenceReceipt {
-    /// The receipt version: [`MAINNET_PRESENCE_RECEIPT_VERSION`] or
-    /// [`MAINNET_PRESENCE_RECEIPT_VERSION_2`].
+impl PresenceReceipt {
+    /// The receipt version: [`PRESENCE_RECEIPT_VERSION`] or
+    /// [`PRESENCE_RECEIPT_VERSION_2`].
     #[must_use]
     pub fn version(&self) -> u32 {
         self.version
@@ -2008,13 +2008,9 @@ impl MainnetPresenceReceipt {
             _ => return false,
         };
         let origin = match self.version {
-            MAINNET_PRESENCE_RECEIPT_VERSION => {
-                !identity && is_mainnet_presence_origin(&self.expected_origin)
-            }
-            MAINNET_PRESENCE_RECEIPT_VERSION_2 if identity => {
-                is_https_origin_shape(&self.expected_origin)
-            }
-            MAINNET_PRESENCE_RECEIPT_VERSION_2 => is_mainnet_presence_origin(&self.expected_origin),
+            PRESENCE_RECEIPT_VERSION => !identity && is_presence_origin(&self.expected_origin),
+            PRESENCE_RECEIPT_VERSION_2 if identity => is_https_origin_shape(&self.expected_origin),
+            PRESENCE_RECEIPT_VERSION_2 => is_presence_origin(&self.expected_origin),
             _ => false,
         };
         origin
@@ -2092,7 +2088,7 @@ impl MainnetPresenceReceipt {
             .fixed(&self.policy_digest()?)
             .fixed(&self.policy_owner()?)
             .lp(self.expected_origin.as_bytes());
-        if self.version == MAINNET_PRESENCE_RECEIPT_VERSION_2 {
+        if self.version == PRESENCE_RECEIPT_VERSION_2 {
             match self.identity() {
                 Some((pin, listener)) => preimage.fixed(&[1]).fixed(&pin).fixed(&listener),
                 None => preimage.fixed(&[0]),
@@ -2168,9 +2164,9 @@ fn bounded_string<'de, D: serde::Deserializer<'de>, const MAX: usize>(
 /// Decodes an optional string bounded by [`RECEIPT_HEX_MAX_BYTES`] without
 /// copying an overlong value.
 ///
-/// Accepts any string within the byte bound; [`MainnetPresenceReceipt`]'s
+/// Accepts any string within the byte bound; [`PresenceReceipt`]'s
 /// `Deserialize` implementation enforces lowercase hex through
-/// [`MainnetPresenceReceipt::is_well_formed`].
+/// [`PresenceReceipt::is_well_formed`].
 fn bounded_optional_hex<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
@@ -2254,15 +2250,15 @@ struct ReceiptWire {
 struct AssertionWireDisk {
     #[serde(deserialize_with = "bounded_bytes::<_, CREDENTIAL_ID_MAX_BYTES>")]
     credential_id: Vec<u8>,
-    #[serde(deserialize_with = "bounded_bytes::<_, MAINNET_AUTHENTICATOR_DATA_BYTES>")]
+    #[serde(deserialize_with = "bounded_bytes::<_, PRESENCE_AUTHENTICATOR_DATA_BYTES>")]
     authenticator_data: Vec<u8>,
-    #[serde(deserialize_with = "bounded_bytes::<_, MAINNET_CLIENT_DATA_JSON_MAX_BYTES>")]
+    #[serde(deserialize_with = "bounded_bytes::<_, PRESENCE_CLIENT_DATA_JSON_MAX_BYTES>")]
     client_data_json: Vec<u8>,
     #[serde(deserialize_with = "bounded_bytes::<_, RECEIPT_SIGNATURE_BYTES>")]
     signature_compact: Vec<u8>,
 }
 
-impl Serialize for MainnetPresenceReceipt {
+impl Serialize for PresenceReceipt {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         ReceiptWire {
             version: self.version,
@@ -2288,7 +2284,7 @@ impl Serialize for MainnetPresenceReceipt {
     }
 }
 
-impl<'de> Deserialize<'de> for MainnetPresenceReceipt {
+impl<'de> Deserialize<'de> for PresenceReceipt {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = ReceiptWire::deserialize(deserializer)?;
         let assertion = AssertionInput::new(
@@ -2344,7 +2340,7 @@ pub(super) struct StoredPresence {
 /// The errors of [`verify_receipt_for_intent`].
 pub(super) fn verify_receipt(
     entry: &PendingApproval,
-    receipt: &MainnetPresenceReceipt,
+    receipt: &PresenceReceipt,
     binding: &AttestationBinding<'_>,
     policy: &VerifiedPolicy,
     now_ms: u64,
@@ -2364,7 +2360,7 @@ pub(super) fn verify_receipt(
 /// selects. The receipt must name `policy`, its times must satisfy
 /// `issued <= verified < challenge_expires`, `challenge_expires <=
 /// entry_expires`, `challenge_expires - issued <= 120000` and
-/// `verified <= now_ms`. Never returns a live [`VerifiedMainnetPresence`].
+/// `verified <= now_ms`. Never returns a live [`VerifiedPresence`].
 ///
 /// # Errors
 ///
@@ -2372,10 +2368,10 @@ pub(super) fn verify_receipt(
 /// `approval.presence_policy_unavailable` for absent or mismatched protected scope or a receipt bound to another
 /// policy, `approval.presence_invalid` for every other defect, including a
 /// policy whose origin and pin are not paired and an intent for another
-/// chain or record kind, and the subject errors of [`mainnet_consent_subject`].
+/// chain or record kind, and the subject errors of [`presence_consent_subject`].
 pub(super) fn verify_receipt_for_intent(
     entry: &PendingApproval,
-    receipt: &MainnetPresenceReceipt,
+    receipt: &PresenceReceipt,
     binding: &AttestationBinding<'_>,
     policy: &VerifiedPolicy,
     intent: Option<&ClassicIntent>,
@@ -2398,7 +2394,7 @@ pub(super) fn verify_receipt_for_facts(
 
 fn verify_receipt_entry(
     entry: &impl ReceiptEntry,
-    receipt: &MainnetPresenceReceipt,
+    receipt: &PresenceReceipt,
     binding: &AttestationBinding<'_>,
     policy: &VerifiedPolicy,
     intent: Option<&ClassicIntent>,
@@ -2420,7 +2416,7 @@ fn verify_receipt_entry(
 /// receipt facts only; commit callers also compare their independent intent.
 pub(super) fn verify_receipt_for_inspection(
     entry: &impl ReceiptEntry,
-    receipt: &MainnetPresenceReceipt,
+    receipt: &PresenceReceipt,
     binding: &AttestationBinding<'_>,
     policy: &VerifiedPolicy,
     intent_digest: Option<&[u8; 32]>,
@@ -2431,7 +2427,7 @@ pub(super) fn verify_receipt_for_inspection(
 
 fn verify_receipt_bound(
     entry: &impl ReceiptEntry,
-    receipt: &MainnetPresenceReceipt,
+    receipt: &PresenceReceipt,
     binding: &AttestationBinding<'_>,
     policy: &VerifiedPolicy,
     intent_digest: Option<&[u8; 32]>,
@@ -2453,7 +2449,7 @@ fn verify_receipt_bound(
     if receipt.issued_at_unix_ms > receipt.verified_at_unix_ms
         || receipt.verified_at_unix_ms >= receipt.expires_at_unix_ms
         || receipt.expires_at_unix_ms > fields.expires
-        || window > MAINNET_PRESENCE_CHALLENGE_TTL_MS
+        || window > PRESENCE_CHALLENGE_TTL_MS
         || receipt.verified_at_unix_ms > now_ms
     {
         return Err(presence_invalid());
@@ -2507,11 +2503,8 @@ fn intent_describes(
 
 /// The audit object of a verified ceremony: the RP ID the verifying policy
 /// selected and the origin the receipt bound.
-pub(super) fn presence_audit(
-    stored: &StoredPresence,
-    receipt: &MainnetPresenceReceipt,
-) -> MainnetPresenceAudit {
-    MainnetPresenceAudit {
+pub(super) fn presence_audit(stored: &StoredPresence, receipt: &PresenceReceipt) -> PresenceAudit {
+    PresenceAudit {
         credential_fingerprint: stored.facts.credential.fingerprint(),
         challenge_sha256_hex: crate::hex::encode(&stored.challenge),
         receipt_sha256_hex: crate::hex::encode(&stored.receipt_digest),

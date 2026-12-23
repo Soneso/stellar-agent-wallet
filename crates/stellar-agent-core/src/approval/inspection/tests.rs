@@ -241,7 +241,7 @@ fn resign(entry: &mut PendingApproval, binding: &AttestationBinding<'_>) {
 
 fn unsupported() -> Vec<PendingApproval> {
     let uid = "123".to_owned();
-    let rp = crate::approval::presence::MAINNET_APPROVAL_RP_ID.to_owned();
+    let rp = crate::approval::presence::PRESENCE_RP_ID.to_owned();
     vec![
         PendingApproval::new_passkey_pending(
             [0; 32],

@@ -644,7 +644,7 @@ spans = ["crates/stellar-agent-core/src/approval/attest.rs:652-1065", "crates/st
 symbols = ["attest_and_persist", "attest_and_persist_with_row", "attest_and_persist_impl", "attest_mainnet_confirmation", "attest_mainnet_presence", "attest_envelope_and_persist", "record_attestation_on_store", "emit_attested_audit"]
 scope = ["crates/stellar-agent-core/src/approval/attest.rs"]
 single = "persist_consent"
-retain = ["fn persist_standard_consent", "fn attest_mainnet_presence"]
+retain = ["fn persist_standard_consent", "fn attest_presence"]
 delegates_to = "persist_consent"
 sequences = [["compute_attestation_v4", "emit_attested_audit"], ["compute_attestation_v5", "record_protected_attestation_at"], ["compute_attestation_v6", "record_protected_attestation_at"]]
 reason = "Validated standard and protected adapters reach one HMAC, row acceptance and persistence transaction. Protected verification binds the actual chain to the loader-checked policy requirements in both builds."
@@ -672,7 +672,7 @@ spans = []
 symbols = []
 scope = ["crates/stellar-agent-core/src/approval/presence_policy.rs", "crates/stellar-agent-core/src/approval/presence.rs"]
 single = "require_policy_scope"
-retain = ["fn issue_mainnet_intent_presence", "fn mainnet_intent_consent_view_digest", "fn verify_receipt_bound"]
+retain = ["fn issue_intent_presence", "fn presence_intent_consent_view_digest", "fn verify_receipt_bound"]
 delegates_to = "require_policy_scope"
 reason = "Each distinct consent contract checks the loader-retained protected chain and profile before interpreting its payload."
 
@@ -699,7 +699,7 @@ spans = []
 symbols = []
 scope = ["crates/stellar-agent-core/src/approval/attest.rs"]
 retain = ["fn attest_and_persist_impl", "fn attest_protected_confirmation_impl"]
-delegates_to = "attest_mainnet_presence"
+delegates_to = "attest_presence"
 reason = "Both protected entry paths preserve the selected receipt and policy verifier."
 
 [[donor]]

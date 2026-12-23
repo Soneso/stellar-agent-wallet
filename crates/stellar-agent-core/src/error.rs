@@ -7261,7 +7261,7 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_presence_failure_wire_codes_and_messages() {
+    fn presence_failure_wire_codes_and_messages() {
         let cases = [
             (
                 ApprovalFailure::PresenceRequired,

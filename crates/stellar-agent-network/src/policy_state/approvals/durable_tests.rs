@@ -1593,7 +1593,7 @@ fn assert_independent_challenge(fx: &IntentFx) {
 // Independent fixture preimages for receipts without a certificate pin.
 fn independent_challenge(facts: &ApprovalFacts, policy: &VerifiedPolicy) -> [u8; 32] {
     use sha2::Digest as _;
-    use stellar_agent_core::approval::presence::MAINNET_APPROVAL_RP_ID;
+    use stellar_agent_core::approval::presence::PRESENCE_RP_ID;
     let record = facts.record();
     let payload = record.consent.as_ref().unwrap().payload.as_ref().unwrap();
     let receipt = &payload.receipt;
@@ -1634,7 +1634,7 @@ fn independent_challenge(facts: &ApprovalFacts, policy: &VerifiedPolicy) -> [u8;
         preimage.push(1);
         preimage.extend(record.subject);
     }
-    lp(&mut preimage, MAINNET_APPROVAL_RP_ID.as_bytes());
+    lp(&mut preimage, PRESENCE_RP_ID.as_bytes());
     lp(&mut preimage, receipt.expected_origin().as_bytes());
     if intent {
         preimage.push(0);
@@ -1651,7 +1651,7 @@ fn scope_proof(
     chain: Caip2,
 ) -> (ApprovalFacts, [u8; 32]) {
     use stellar_agent_core::approval::{
-        presence::MAINNET_APPROVAL_RP_ID, protected_fixtures::ATTESTATION_KEY,
+        presence::PRESENCE_RP_ID, protected_fixtures::ATTESTATION_KEY,
     };
     use stellar_agent_test_support::webauthn::{FLAG_UP, FLAG_UV, fixture_authenticator};
     // The producer refuses foreign scope. Sign both proofs independently so
@@ -1664,7 +1664,7 @@ fn scope_proof(
     let assertion = fixture_authenticator().assert(
         challenge,
         payload.receipt.expected_origin(),
-        MAINNET_APPROVAL_RP_ID,
+        PRESENCE_RP_ID,
         FLAG_UP | FLAG_UV,
         1,
     );

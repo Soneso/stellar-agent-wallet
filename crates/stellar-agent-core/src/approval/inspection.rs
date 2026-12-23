@@ -8,7 +8,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use zeroize::Zeroizing;
 
 use super::attestation::{AttestationScope, AttestedApprover, AttestedLifetime};
-use super::presence::{MainnetPresenceReceipt, approval_view_subject};
+use super::presence::{PresenceReceipt, approval_view_subject};
 use super::subject::SubjectKind;
 use super::witness::{ApprovalDisposition, ApprovalFacts, ApprovedKind, intent_clocks};
 use super::{ApprovalError, ApprovalKind, AttestationBinding, PendingApproval};
@@ -146,7 +146,7 @@ impl<'a> InspectionContext<'a> {
 }
 
 fn load_policy(name: &str, profile: &Profile) -> Option<VerifiedPolicy> {
-    let inputs = super::presence_policy::MainnetApprovalAuthority::for_profile(name)
+    let inputs = super::presence_policy::PresenceApprovalAuthority::for_profile(name)
         .ok()?
         .load_inputs()
         .ok()?;
@@ -213,7 +213,7 @@ struct Proof<'a> {
     expires: u64,
     version: u32,
     approver: AttestedApprover,
-    receipt: Option<&'a MainnetPresenceReceipt>,
+    receipt: Option<&'a PresenceReceipt>,
     attestation: [u8; 32],
 }
 
@@ -344,9 +344,7 @@ fn inspect_proof(
 ) -> InspectionReason {
     use InspectionReason as R;
     let canonical = proof.subject_kind == SubjectKind::IntentDigest;
-    let consent = proof
-        .receipt
-        .map(MainnetPresenceReceipt::verified_at_unix_ms);
+    let consent = proof.receipt.map(PresenceReceipt::verified_at_unix_ms);
     let expiry = match entry {
         InspectionEntry::Durable(facts) => facts
             .record()
@@ -437,8 +435,7 @@ fn inspect_proof(
             || record.expires_at_ms.checked_sub(record.created_at_ms) != Some(record.rule_ttl_ms)
             || record.consent.as_ref().is_none_or(|c| {
                 Some(c.consent_at_ms) != consent
-                    || proof.receipt.and_then(MainnetPresenceReceipt::digest)
-                        != Some(c.receipt_sha256)
+                    || proof.receipt.and_then(PresenceReceipt::digest) != Some(c.receipt_sha256)
             })
         {
             return R::AttestationInvalid;

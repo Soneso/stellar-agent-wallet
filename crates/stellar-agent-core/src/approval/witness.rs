@@ -100,7 +100,7 @@ use super::attestation::{AttestationBinding, AttestationScope, verify_attestatio
 use super::intent::ClassicIntent;
 #[cfg(test)]
 use super::presence::MAINNET_CHAIN_ID;
-use super::presence_policy::{CurrentMainnetApprovalPolicy, MainnetApprovalAuthority};
+use super::presence_policy::{CurrentPresencePolicy, PresenceApprovalAuthority};
 use super::store::{ApprovalKind, PendingApproval, PendingApprovalStore};
 use super::subject::{SubjectKind, approval_subject_classic};
 use crate::error::{ApprovalFailure, WalletError};
@@ -475,7 +475,7 @@ pub fn verify_approval(
         expected,
         policy,
         now_ms,
-        |name| MainnetApprovalAuthority::for_profile(name)?.load_current_compare_only(),
+        |name| PresenceApprovalAuthority::for_profile(name)?.load_current_compare_only(),
     )
 }
 
@@ -509,7 +509,7 @@ pub fn verify_approval_admitted(
         expected,
         policy,
         now_ms,
-        |name| MainnetApprovalAuthority::for_profile(name)?.load_admitted(admission),
+        |name| PresenceApprovalAuthority::for_profile(name)?.load_admitted(admission),
     )
 }
 
@@ -529,7 +529,7 @@ fn verify_approval_with(
     expected: &ApprovalExpectation,
     policy: &VerifiedPolicy,
     now_ms: u64,
-    current: impl FnOnce(&str) -> Result<CurrentMainnetApprovalPolicy, WalletError>,
+    current: impl FnOnce(&str) -> Result<CurrentPresencePolicy, WalletError>,
 ) -> Result<ApprovalWitness, WalletError> {
     let RecordFacts {
         binding,
@@ -656,7 +656,7 @@ pub fn verify_intent_approval(
         Some(decision),
         policy,
         now_ms,
-        |name| MainnetApprovalAuthority::for_profile(name)?.load_current_compare_only(),
+        |name| PresenceApprovalAuthority::for_profile(name)?.load_current_compare_only(),
     )
 }
 
@@ -690,7 +690,7 @@ pub fn verify_intent_consent_admitted(
         None,
         policy,
         now_ms,
-        |name| MainnetApprovalAuthority::for_profile(name)?.load_admitted(admission),
+        |name| PresenceApprovalAuthority::for_profile(name)?.load_admitted(admission),
     )
 }
 
@@ -710,7 +710,7 @@ fn verify_intent_approval_with(
     decision: Option<&ProtectedDecision>,
     policy: &VerifiedPolicy,
     now_ms: u64,
-    current: impl FnOnce(&str) -> Result<CurrentMainnetApprovalPolicy, WalletError>,
+    current: impl FnOnce(&str) -> Result<CurrentPresencePolicy, WalletError>,
 ) -> Result<ApprovalWitness, WalletError> {
     let RecordFacts {
         binding,
@@ -792,7 +792,7 @@ fn verify_intent_approval_with(
         subject_kind: SubjectKind::IntentDigest,
         consent_at_ms,
         execution_expires_at_ms,
-        challenge_subject: Some(super::presence::mainnet_consent_subject(record, &binding)?),
+        challenge_subject: Some(super::presence::presence_consent_subject(record, &binding)?),
     })
 }
 
@@ -943,7 +943,7 @@ fn read_protected_record<'a>(
 }
 
 fn verify_current_policy_identity(
-    current: &CurrentMainnetApprovalPolicy,
+    current: &CurrentPresencePolicy,
     expected_chain: crate::profile::caip2::Caip2,
     policy: &VerifiedPolicy,
 ) -> Result<(), WalletError> {
@@ -983,8 +983,8 @@ fn tamper_client_data_wire(wire: &mut serde_json::Value) {
 #[cfg(test)]
 #[allow(clippy::expect_used, reason = "test helper for tampering receipt JSON")]
 fn tamper_receipt_client_data(
-    receipt: &crate::approval::presence::MainnetPresenceReceipt,
-) -> crate::approval::presence::MainnetPresenceReceipt {
+    receipt: &crate::approval::presence::PresenceReceipt,
+) -> crate::approval::presence::PresenceReceipt {
     let mut wire = serde_json::to_value(receipt).expect("serialize receipt");
     tamper_client_data_wire(&mut wire);
     serde_json::from_value(wire).expect("deserialize altered receipt")
@@ -1003,7 +1003,7 @@ mod tests {
     use crate::approval::attestation::{
         AttestedApprover, compute_attestation_v4, compute_attestation_v5,
     };
-    use crate::approval::presence::MainnetPresenceReceipt;
+    use crate::approval::presence::PresenceReceipt;
     use crate::approval::protected_fixtures::{ATTESTATION_KEY, ProtectedConsentFixture};
     use crate::approval::store::{ConsumedOutcome, DEFAULT_TTL_MS, PendingApproval};
     use crate::approval::subject::approval_subject_x402;
@@ -1115,7 +1115,7 @@ mod tests {
                 let consented = consent(&fixture, &entry);
                 let expected = ApprovalExpectation {
                     kind,
-                    subject: super::super::presence::mainnet_consent_subject(
+                    subject: super::super::presence::presence_consent_subject(
                         &entry,
                         &fixture.binding(),
                     )
@@ -1203,7 +1203,7 @@ mod tests {
         }
     }
 
-    fn receipt_of(store: &PendingApprovalStore, nonce: &str) -> MainnetPresenceReceipt {
+    fn receipt_of(store: &PendingApprovalStore, nonce: &str) -> PresenceReceipt {
         store
             .get(nonce)
             .unwrap()
@@ -1265,7 +1265,7 @@ mod tests {
     /// digests included.
     #[test]
     #[serial]
-    fn a_mainnet_presence_approval_yields_its_witness() {
+    fn a_presence_approval_yields_its_witness() {
         let fixture = ProtectedConsentFixture::new(NAME);
         let entry = fixture.payment(DEFAULT_TTL_MS);
         let consented = consent(&fixture, &entry);

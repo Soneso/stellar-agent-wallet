@@ -122,7 +122,7 @@ fn approve_yes_refuses_protected_testnet_before_effects() {
                 &fixture.binding(),
                 stellar_agent_core::approval::attest::Surface::Cli,
                 stellar_agent_core::approval::attest::ConsentAudit::Writer(&mut writer),
-                stellar_agent_core::approval::attest::ConsentAuthorization::Mainnet {
+                stellar_agent_core::approval::attest::ConsentAuthorization::Presence {
                     presence,
                     policy: &policy,
                 },
@@ -1322,7 +1322,7 @@ mod signed {
     async fn signed_origin_consent_persists_v5_receipt_and_commits() {
         use stellar_agent_core::{
             approval::{
-                MainnetApprovalAuthority, mainnet_consent_subject,
+                PresenceApprovalAuthority, presence_consent_subject,
                 witness::{ApprovalExpectation, ApprovedKind, verify_approval},
             },
             audit_log::PolicyDecision,
@@ -1497,7 +1497,7 @@ mod signed {
                 .set_secret(&secret)
                 .unwrap();
         }
-        let current = MainnetApprovalAuthority::for_profile(NAME)
+        let current = PresenceApprovalAuthority::for_profile(NAME)
             .unwrap()
             .load_current()
             .unwrap();
@@ -1516,7 +1516,7 @@ mod signed {
             &blob,
             &ApprovalExpectation {
                 kind: ApprovedKind::Payment,
-                subject: mainnet_consent_subject(&entry, &binding.binding()).unwrap(),
+                subject: presence_consent_subject(&entry, &binding.binding()).unwrap(),
             },
             current.policy(),
             stellar_agent_core::timefmt::now_unix_ms().unwrap(),

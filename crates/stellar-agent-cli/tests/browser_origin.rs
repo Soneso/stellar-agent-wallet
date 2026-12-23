@@ -57,7 +57,7 @@ use stellar_agent_core::{
         ApprovalContext, ConsentAudit, ConsentAuthorization, PendingApprovalStore,
         RemoteApprovalAuthority, Surface,
         attest::attest_and_persist_with_row,
-        presence::{MAINNET_APPROVAL_RP_ID, MainnetApprovalCredential},
+        presence::{PRESENCE_RP_ID, PresenceApprovalCredential},
         protected_fixtures::{
             ATTESTATION_KEY, ENABLEMENT_NONCE, ProtectedConsentFixture, signed_policy_text,
         },
@@ -819,7 +819,7 @@ fn attest_and_commit_offline(
         None => stellar_agent_core::approval::PresenceListener::Loopback(consent_origin),
     };
     let now_instant = std::time::Instant::now();
-    let issued = stellar_agent_core::approval::issue_mainnet_intent_presence(
+    let issued = stellar_agent_core::approval::issue_intent_presence(
         &entry,
         &binding,
         policy,
@@ -841,7 +841,7 @@ fn attest_and_commit_offline(
         0x05,
         sign_count,
     );
-    let presence = stellar_agent_core::approval::verify_mainnet_presence(
+    let presence = stellar_agent_core::approval::verify_presence(
         issued,
         ProtectedConsentFixture::input(&raw),
         now_ms,
@@ -877,7 +877,7 @@ fn attest_and_commit_offline(
             &binding,
             Surface::Cli,
             ConsentAudit::Outbox(&reserved_outbox),
-            ConsentAuthorization::Mainnet { presence, policy },
+            ConsentAuthorization::Presence { presence, policy },
             |_, _| unreachable!(),
         )
         .unwrap();
@@ -892,7 +892,7 @@ fn attest_and_commit_offline(
             &binding,
             Surface::Serve,
             ConsentAudit::Writer(&mut writer),
-            ConsentAuthorization::Mainnet { presence, policy },
+            ConsentAuthorization::Presence { presence, policy },
             |_, _| unreachable!(),
         )
         .unwrap();
@@ -900,7 +900,7 @@ fn attest_and_commit_offline(
     }
 
     let authority =
-        stellar_agent_core::approval::MainnetApprovalAuthority::for_profile(profile_name).unwrap();
+        stellar_agent_core::approval::PresenceApprovalAuthority::for_profile(profile_name).unwrap();
     let admission = authority.admit().unwrap();
     let completion = publication_completion_admitted(
         &pending,
@@ -960,8 +960,8 @@ impl OfflineDriver {
         count
     }
 
-    fn credential_of(auth: &TestAuthenticator) -> MainnetApprovalCredential {
-        MainnetApprovalCredential::from_raw(auth.credential_id(), &auth.public_key_sec1()).unwrap()
+    fn credential_of(auth: &TestAuthenticator) -> PresenceApprovalCredential {
+        PresenceApprovalCredential::from_raw(auth.credential_id(), &auth.public_key_sec1()).unwrap()
     }
 }
 
@@ -976,7 +976,7 @@ impl BrowserSessionDriver for OfflineDriver {
                 credential: Self::credential_of(&self.local_auth),
                 mode: EnrollmentMode::LocalControl,
                 origin: "http://localhost:4100".into(),
-                rp_id: MAINNET_APPROVAL_RP_ID.into(),
+                rp_id: PRESENCE_RP_ID.into(),
                 entry_surface: ENROLLMENT_SURFACE,
                 authenticator_mode: AUTHENTICATOR_MODE,
             })
@@ -1798,7 +1798,7 @@ fn browser_seeded_payment_verifies_canonical_intent_and_releases_writer() {
         &fixture.binding(),
         Surface::Cli,
         ConsentAudit::Writer(&mut writer),
-        ConsentAuthorization::Mainnet {
+        ConsentAuthorization::Presence {
             presence,
             policy: &policy,
         },
@@ -2366,7 +2366,7 @@ async fn browser_origin_requires_both_trust_and_signed_admission() {
         Arc::new(Mutex::new(fixture.audit_writer())),
         None,
     )
-    .with_mainnet_authority(fixture.authority());
+    .with_presence_authority(fixture.authority());
     let config = RemoteServeConfig::from_profile(
         "127.0.0.1:0".parse().unwrap(),
         remote,
@@ -2597,7 +2597,7 @@ async fn browser_enrollment_supplies_the_signed_credential() {
     );
 
     let mut localhost_rp = valid_enrolled.clone();
-    localhost_rp.rp_id = MAINNET_APPROVAL_RP_ID.into();
+    localhost_rp.rp_id = PRESENCE_RP_ID.into();
     assert_eq!(
         browser::validate_signed_enrollment_result(&localhost_rp, &route, None, None).refusal(),
         browser::refused("enrollment", "origin_or_rp_mismatch")
@@ -2951,7 +2951,7 @@ async fn browser_consent_requires_verified_delivery() {
         &fixture.store_path(),
         &target,
         None,
-        MAINNET_APPROVAL_RP_ID,
+        PRESENCE_RP_ID,
         &env_with_tls,
         &context,
         &adapter,
@@ -6064,7 +6064,7 @@ fn browser_isolated_control_preserves_worker_native_keyring_and_storage_path() {
 
     // Enroll a distinct control credential and verify policy readback on protected Testnet.
     let control_auth = TestAuthenticator::from_seed([0x99; 32], vec![0x88; 16]);
-    let control_cred = MainnetApprovalCredential::from_raw(
+    let control_cred = PresenceApprovalCredential::from_raw(
         control_auth.credential_id(),
         &control_auth.public_key_sec1(),
     )
@@ -6153,9 +6153,9 @@ fn strip_html_tags(html: &str) -> String {
 async fn browser_oneshot_uv_off_cancel_closes_ceremony_and_requires_fresh_ceremony() {
     use stellar_agent_approval_ui::{
         PageIdentity,
-        presence::{MainnetPresenceConfig, MainnetPresenceHandle, start_mainnet_presence},
+        presence::{PresenceConfig, PresenceHandle, start_presence},
     };
-    use stellar_agent_core::approval::MainnetApprovalAuthority;
+    use stellar_agent_core::approval::PresenceApprovalAuthority;
 
     let fixture = ProtectedConsentFixture::on_chain("browser-oneshot-cancel", Caip2::Testnet);
     let mut profile = fixture.profile().clone();
@@ -6239,7 +6239,7 @@ async fn browser_oneshot_uv_off_cancel_closes_ceremony_and_requires_fresh_ceremo
     }
 
     impl<'a> browser::OneShotCeremonyHost for LoopbackOneShotHost<'a> {
-        type Ceremony = MainnetPresenceHandle;
+        type Ceremony = PresenceHandle;
 
         fn start_ceremony<'b>(
             &'b self,
@@ -6247,15 +6247,15 @@ async fn browser_oneshot_uv_off_cancel_closes_ceremony_and_requires_fresh_ceremo
         ) -> Pin<Box<dyn Future<Output = Result<(Self::Ceremony, String), Refusal>> + 'b>> {
             Box::pin(async move {
                 let _ = permit;
-                let config = MainnetPresenceConfig {
+                let config = PresenceConfig {
                     entry: self.subject.entry.clone(),
                     intent: self.subject.intent.clone(),
                     context: ApprovalContext::from_profile(self.profile_name, self.profile),
-                    authority: MainnetApprovalAuthority::for_profile(self.profile_name).unwrap(),
+                    authority: PresenceApprovalAuthority::for_profile(self.profile_name).unwrap(),
                     store_path: self.store_path.clone(),
                     page_identity: PageIdentity::neutral(),
                 };
-                let handle = start_mainnet_presence(config).await.unwrap();
+                let handle = start_presence(config).await.unwrap();
                 let url = handle.bootstrap_url().to_owned();
                 let port = url::Url::parse(&url).unwrap().port().unwrap();
                 self.ports_seen.lock().unwrap().push(port);
@@ -6337,7 +6337,7 @@ async fn browser_oneshot_uv_off_cancel_closes_ceremony_and_requires_fresh_ceremo
                     let raw = fixture_authenticator().assert(
                         chal_bytes,
                         &origin,
-                        MAINNET_APPROVAL_RP_ID,
+                        PRESENCE_RP_ID,
                         0x05,
                         1,
                     );
@@ -6423,13 +6423,8 @@ async fn browser_oneshot_uv_off_cancel_closes_ceremony_and_requires_fresh_ceremo
                     .unwrap()
                     .try_into()
                     .unwrap();
-                let raw = fixture_authenticator().assert(
-                    chal_bytes,
-                    &origin,
-                    MAINNET_APPROVAL_RP_ID,
-                    0x05,
-                    2,
-                );
+                let raw =
+                    fixture_authenticator().assert(chal_bytes, &origin, PRESENCE_RP_ID, 0x05, 2);
                 let assert_resp = self
                     .client
                     .post(format!("{origin}/approval/{nonce}/assertion"))
@@ -6454,7 +6449,7 @@ async fn browser_oneshot_uv_off_cancel_closes_ceremony_and_requires_fresh_ceremo
                     .unwrap();
                 ceremony.shutdown().await.unwrap();
 
-                // Persist the real VerifiedMainnetPresence through the durable consent pipeline.
+                // Persist the real VerifiedPresence through the durable consent pipeline.
                 let mut pending = PendingApprovalStore::open(self.store_path.clone()).unwrap();
                 let entry = pending.get(nonce).unwrap().clone();
                 let binding = stellar_agent_core::approval::AttestationBinding::new(
@@ -6470,7 +6465,7 @@ async fn browser_oneshot_uv_off_cancel_closes_ceremony_and_requires_fresh_ceremo
                     &binding,
                     Surface::Cli,
                     ConsentAudit::Writer(&mut writer),
-                    ConsentAuthorization::Mainnet {
+                    ConsentAuthorization::Presence {
                         presence,
                         policy: self.policy,
                     },
@@ -6479,7 +6474,7 @@ async fn browser_oneshot_uv_off_cancel_closes_ceremony_and_requires_fresh_ceremo
                 .unwrap();
                 drop(writer);
                 let window = PersistedWindowStore::for_profile(self.profile_name);
-                let authority = MainnetApprovalAuthority::for_profile(self.profile_name).unwrap();
+                let authority = PresenceApprovalAuthority::for_profile(self.profile_name).unwrap();
                 let admission = authority.admit().unwrap();
                 let completion = publication_completion_admitted(
                     &pending,
@@ -6500,7 +6495,7 @@ async fn browser_oneshot_uv_off_cancel_closes_ceremony_and_requires_fresh_ceremo
                     subject_and_amount_matched,
                     uv_required_get_invoked: true,
                     origin_observed: origin,
-                    rp_id_observed: MAINNET_APPROVAL_RP_ID.into(),
+                    rp_id_observed: PRESENCE_RP_ID.into(),
                     exit_success: true,
                     ok: true,
                     attested: true,
@@ -6574,7 +6569,7 @@ async fn browser_oneshot_uv_off_cancel_closes_ceremony_and_requires_fresh_ceremo
     );
     let expected_fresh_origin = format!("http://localhost:{}", ports[1]);
     assert_eq!(observed.handoff_origin, expected_fresh_origin);
-    observed.validate(None, MAINNET_APPROVAL_RP_ID).unwrap();
+    observed.validate(None, PRESENCE_RP_ID).unwrap();
     let bound_target = ConsentTarget {
         expected_origin: &observed.handoff_origin,
         ..target
@@ -6729,15 +6724,13 @@ async fn browser_consent_origin_binds_to_handoff_not_enrollment_port() {
         uv_off_refused_without_consent: true,
         handoff_origin: "http://localhost:54321".into(),
         origin_observed: "http://localhost:54321".into(),
-        rp_id_observed: MAINNET_APPROVAL_RP_ID.into(),
+        rp_id_observed: PRESENCE_RP_ID.into(),
     };
-    valid_local.validate(None, MAINNET_APPROVAL_RP_ID).unwrap();
+    valid_local.validate(None, PRESENCE_RP_ID).unwrap();
     let mut wrong_origin = valid_local.clone();
     wrong_origin.origin_observed = "http://localhost:4100".into();
     assert_eq!(
-        wrong_origin
-            .validate(None, MAINNET_APPROVAL_RP_ID)
-            .refusal(),
+        wrong_origin.validate(None, PRESENCE_RP_ID).refusal(),
         browser::refused("page_consent", "observation_invalid")
     );
 
@@ -6798,7 +6791,7 @@ async fn browser_consent_origin_binds_to_handoff_not_enrollment_port() {
         &fixture.store_path(),
         &inbox_target,
         None,
-        MAINNET_APPROVAL_RP_ID,
+        PRESENCE_RP_ID,
         &env,
         &context,
         &adapter,
@@ -6831,7 +6824,7 @@ async fn browser_consent_origin_binds_to_handoff_not_enrollment_port() {
         &fixture.store_path(),
         &oneshot_target,
         None,
-        MAINNET_APPROVAL_RP_ID,
+        PRESENCE_RP_ID,
         &env,
         &context,
         &adapter,
@@ -7172,9 +7165,9 @@ async fn browser_rendered_page_matches_authoritative_pending_state_and_readiness
  {
     use stellar_agent_approval_ui::{
         PageIdentity,
-        presence::{MainnetPresenceConfig, start_mainnet_presence},
+        presence::{PresenceConfig, start_presence},
     };
-    use stellar_agent_core::approval::MainnetApprovalAuthority;
+    use stellar_agent_core::approval::PresenceApprovalAuthority;
 
     // Part A: rendered_page_matches_pending compares rendered subject & amount against the
     // authoritative pending store (and optional canonical intent) for custom non-demo values.
@@ -7207,11 +7200,11 @@ async fn browser_rendered_page_matches_authoritative_pending_state_and_readiness
         )
         .unwrap();
         let target = subject.target("", None, &cred_id);
-        let mut handle = start_mainnet_presence(MainnetPresenceConfig {
+        let mut handle = start_presence(PresenceConfig {
             entry: subject.entry.clone(),
             intent: subject.intent.clone(),
             context: ApprovalContext::from_profile(fixture.name(), &profile),
-            authority: MainnetApprovalAuthority::for_profile(fixture.name()).unwrap(),
+            authority: PresenceApprovalAuthority::for_profile(fixture.name()).unwrap(),
             store_path: fixture.store_path(),
             page_identity: PageIdentity::neutral(),
         })

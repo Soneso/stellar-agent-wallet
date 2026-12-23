@@ -4639,7 +4639,7 @@ decision = "allow"
             use stellar_agent_approval_ui::{
                 DecisionContext, ServeConfig, presence::test_support::PresenceClient,
             };
-            use stellar_agent_core::approval::{ApprovalContext, MainnetApprovalAuthority};
+            use stellar_agent_core::approval::{ApprovalContext, PresenceApprovalAuthority};
             let profile = fixture.profile();
             let audit = crate::commands::submission_record::accounting_audit_writer(
                 &profile,
@@ -4658,7 +4658,7 @@ decision = "allow"
                 audit,
                 None,
             )
-            .with_mainnet_authority(MainnetApprovalAuthority::for_profile(fixture.name).unwrap());
+            .with_presence_authority(PresenceApprovalAuthority::for_profile(fixture.name).unwrap());
             let context =
                 crate::commands::approve::serve::tests::canonical_tests::durable_claim_context(
                     context,
@@ -4701,7 +4701,7 @@ decision = "allow"
             let assertion = stellar_agent_test_support::webauthn::fixture_authenticator().assert(
                 challenge,
                 &browser.origin(),
-                stellar_agent_core::approval::presence::MAINNET_APPROVAL_RP_ID,
+                stellar_agent_core::approval::presence::PRESENCE_RP_ID,
                 5,
                 7,
             );

@@ -82,8 +82,8 @@ fn wrong_asset_sac_context() -> crate::sac_payment::SacPaymentContext {
 }
 
 fn presence_approver_and_receipt(
-    presence: crate::approval::VerifiedMainnetPresence,
-) -> (AttestedApprover, crate::approval::MainnetPresenceReceipt) {
+    presence: crate::approval::VerifiedPresence,
+) -> (AttestedApprover, crate::approval::PresenceReceipt) {
     let approver = AttestedApprover::MainnetPasskey {
         credential_id_b64url: presence.credential_id_b64url(),
     };
@@ -2617,7 +2617,7 @@ fn broken_recovery_links_refuse_every_consumer() {
         &verify_fixture.binding(),
         Surface::Cli,
         ConsentAudit::Writer(&mut writer),
-        ConsentAuthorization::Mainnet {
+        ConsentAuthorization::Presence {
             presence,
             policy: &verify_policy,
         },

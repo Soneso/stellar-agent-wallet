@@ -846,7 +846,7 @@ pub(crate) mod consent_test {
             &blob,
             &ApprovalExpectation {
                 kind: ApprovedKind::Payment,
-                subject: stellar_agent_core::approval::mainnet_consent_subject(
+                subject: stellar_agent_core::approval::presence_consent_subject(
                     &entry,
                     &fixture.binding(),
                 )

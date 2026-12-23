@@ -70,12 +70,12 @@ use stellar_agent_approval_remote::{
 };
 use stellar_agent_approval_ui::{
     DecisionContext, PageIdentity,
-    operator_enroll::{OperatorEnrollAwaitError, start_mainnet_approval_enroll},
+    operator_enroll::{OperatorEnrollAwaitError, start_presence_approval_enroll},
 };
 use stellar_agent_core::{
     approval::{
-        ApprovalContext, PendingApprovalStore, RemoteApprovalAuthority,
-        presence::MAINNET_APPROVAL_RP_ID, subject::SubjectKind,
+        ApprovalContext, PendingApprovalStore, RemoteApprovalAuthority, presence::PRESENCE_RP_ID,
+        subject::SubjectKind,
     },
     profile::{Profile, loader, owner_key::OwnerKeyContext, schema::ProviderRole},
     protected::verified_policy::VerifiedPolicy,
@@ -691,7 +691,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
     ) -> Pin<Box<dyn Future<Output = Result<EnrolledCredential, Refusal>> + 'a>> {
         Box::pin(async move {
             self.ensure_local_browser().await?;
-            let mut enrollment = start_mainnet_approval_enroll(
+            let mut enrollment = start_presence_approval_enroll(
                 profile_name.to_owned(),
                 Some("local-control".to_owned()),
                 PageIdentity::neutral(),
@@ -726,7 +726,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 staged
                     .confirm(&shown, Instant::now())
                     .map_err(|_| refused("local_enrollment", "confirm_failed"))?
-                    .into_mainnet_policy_credential()
+                    .into_presence_policy_credential()
                     .map_err(|_| refused("local_enrollment", "export_failed"))
             }
             .await;
@@ -739,7 +739,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 credential,
                 mode: EnrollmentMode::LocalControl,
                 origin,
-                rp_id: MAINNET_APPROVAL_RP_ID.to_owned(),
+                rp_id: PRESENCE_RP_ID.to_owned(),
                 entry_surface: ENROLLMENT_SURFACE,
                 authenticator_mode: AUTHENTICATOR_MODE,
             })
@@ -819,7 +819,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 staged
                     .confirm(&shown, Instant::now())
                     .map_err(|_| refused("signed_enrollment", "confirm_failed"))?
-                    .into_mainnet_policy_credential()
+                    .into_presence_policy_credential()
                     .map_err(|_| refused("signed_enrollment", "export_failed"))
             }
             .await;
@@ -1507,7 +1507,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     staged
                         .confirm(&shown, Instant::now())
                         .map_err(|_| refused("isolated_controls", "control_confirm_failed"))?
-                        .into_mainnet_policy_credential()
+                        .into_presence_policy_credential()
                         .map_err(|_| refused("isolated_controls", "control_export_failed"))
                 }
                 .await;
@@ -1566,7 +1566,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     Arc::new(StdMutex::new(control_profile.audit_writer()?)),
                     None,
                 )
-                .with_mainnet_authority(control_profile.authority()?)
+                .with_presence_authority(control_profile.authority()?)
                 .with_consent_recording(Arc::new(NoDurableControl));
                 let serve_config = RemoteServeConfig::from_profile(
                     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), control_port),

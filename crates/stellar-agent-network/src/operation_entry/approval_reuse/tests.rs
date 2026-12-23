@@ -1831,7 +1831,7 @@ fn binding() -> AttestationBinding<'static> {
 fn expectation(entry: &PendingApproval, kind: ApprovedKind) -> ApprovalExpectation {
     ApprovalExpectation {
         kind,
-        subject: mainnet_consent_subject(entry, &binding()).unwrap(),
+        subject: presence_consent_subject(entry, &binding()).unwrap(),
     }
 }
 

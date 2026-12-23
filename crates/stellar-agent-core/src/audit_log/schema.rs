@@ -975,7 +975,7 @@ impl std::fmt::Display for KeyPurpose {
     }
 }
 
-// ── MainnetPresenceAudit ─────────────────────────────────────────────────────
+// ── PresenceAudit ─────────────────────────────────────────────────────
 
 /// What a mainnet consent's WebAuthn ceremony proved, as an audit row
 /// records it.
@@ -985,7 +985,7 @@ impl std::fmt::Display for KeyPurpose {
 /// assertion byte, session bearer or proof.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct MainnetPresenceAudit {
+pub struct PresenceAudit {
     /// `sha256:` and the lowercase hex SHA-256 of
     /// `b"stellar-agent-mainnet-approval-credential:v1" || lp(id) || key`.
     pub credential_fingerprint: String,
@@ -3166,7 +3166,7 @@ pub enum EventKind {
         /// The verified WebAuthn ceremony of a mainnet consent; absent for
         /// every other approval.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        mainnet_presence: Option<MainnetPresenceAudit>,
+        mainnet_presence: Option<PresenceAudit>,
     },
 
     /// A pending approval was rejected by the operator.
@@ -6370,7 +6370,7 @@ mod tests {
     /// a row without one omits the member rather than writing `null`.
     #[test]
     fn event_kind_approval_attested_carries_mainnet_presence() {
-        let presence = MainnetPresenceAudit {
+        let presence = PresenceAudit {
             credential_fingerprint: format!("sha256:{}", "c".repeat(64)),
             challenge_sha256_hex: "d".repeat(64),
             receipt_sha256_hex: "e".repeat(64),

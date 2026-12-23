@@ -20,7 +20,7 @@
 //!
 //! The security-header, body-limit and trace layers are applied at the
 //! router level by [`super::start_operator_enroll_server`] and
-//! [`super::signed_mainnet_approval_enroll`], with the loopback Host and
+//! [`super::signed_presence_approval_enroll`], with the loopback Host and
 //! Origin layers on loopback only. Session-cookie, CSRF and session-proof checks happen at the top
 //! of each handler (the auth boundary), mirroring `crate::routes`. The
 //! successful bootstrap response is the only response that carries the

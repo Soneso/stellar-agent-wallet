@@ -48,7 +48,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::fact::{FACT_LABEL_POLICY, FactDigest};
-use crate::approval::presence::MainnetApprovalCredential;
+use crate::approval::presence::PresenceApprovalCredential;
 use crate::policy::v1::PolicyEngineV1;
 use crate::policy::v1::approval_origin::ApprovalOrigin;
 
@@ -78,7 +78,7 @@ pub struct ProtectionsBody {
     pub cross_check_thresholds: Option<BTreeMap<String, i128>>,
     /// The approval credentials the owner admits for protected consent, 1 to
     /// 16 entries with unique IDs, in ascending order of their raw IDs.
-    pub approval_credentials: Vec<MainnetApprovalCredential>,
+    pub approval_credentials: Vec<PresenceApprovalCredential>,
     /// The canonical HTTPS approval origin, when the document sets one.
     pub approval_origin: Option<ApprovalOrigin>,
     /// The SHA-256 of the served leaf certificate's SPKI DER, when the
@@ -322,12 +322,12 @@ mod tests {
         ))
     }
 
-    fn credential() -> MainnetApprovalCredential {
+    fn credential() -> PresenceApprovalCredential {
         let authenticator = stellar_agent_test_support::webauthn::TestAuthenticator::from_seed(
             [0x21; 32],
             vec![0x5a; 16],
         );
-        MainnetApprovalCredential::from_raw(
+        PresenceApprovalCredential::from_raw(
             authenticator.credential_id(),
             &authenticator.public_key_sec1(),
         )
@@ -416,10 +416,10 @@ mod tests {
         .public_key_sec1();
         for credentials in [
             vec![
-                MainnetApprovalCredential::from_raw(&[0x5b; 16], credential().public_key_sec1())
+                PresenceApprovalCredential::from_raw(&[0x5b; 16], credential().public_key_sec1())
                     .expect("fixture"),
             ],
-            vec![MainnetApprovalCredential::from_raw(&[0x5a; 16], &other_key).expect("fixture")],
+            vec![PresenceApprovalCredential::from_raw(&[0x5a; 16], &other_key).expect("fixture")],
             Vec::new(),
         ] {
             let mut changed = body();

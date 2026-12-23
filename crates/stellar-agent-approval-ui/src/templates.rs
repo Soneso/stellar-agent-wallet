@@ -571,7 +571,7 @@ pub(crate) enum ConsentPageMode {
 /// `/static/mainnet-presence.js`, which starts a WebAuthn ceremony only on a
 /// trusted click of the passkey button; nothing runs on page load.
 #[must_use]
-pub(crate) fn render_mainnet_consent_page(
+pub(crate) fn render_presence_consent_page(
     view: &PendingApprovalView,
     context: &stellar_agent_core::approval::ApprovalContext,
     data: &serde_json::Value,
@@ -1708,9 +1708,9 @@ mod tests {
             ("operator_enroll", SessionPurpose::OperatorEnroll),
             (
                 "mainnet_approval_enroll",
-                SessionPurpose::MainnetApprovalEnroll,
+                SessionPurpose::PresenceApprovalEnroll,
             ),
-            ("mainnet_presence", SessionPurpose::MainnetPresence),
+            ("mainnet_presence", SessionPurpose::Presence),
         ];
         assert_eq!(listed.len(), purposes.len());
         for (entry, (name, purpose)) in listed.iter().zip(purposes) {
@@ -1737,7 +1737,7 @@ mod tests {
             assert_eq!(island["proof"], proof, "{name}");
         }
         assert_eq!(
-            render_session_bootstrap_page(&proof, SessionPurpose::MainnetPresence),
+            render_session_bootstrap_page(&proof, SessionPurpose::Presence),
             None
         );
     }
@@ -1748,7 +1748,7 @@ mod tests {
     /// its listener beside the passkey button.
     #[test]
     #[serial_test::serial]
-    fn mainnet_consent_page_shares_the_detail_card() {
+    fn presence_consent_page_shares_the_detail_card() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -1764,7 +1764,7 @@ mod tests {
                 "presence-reject",
             ),
         ] {
-            let html = render_mainnet_consent_page(
+            let html = render_presence_consent_page(
                 &view,
                 &context,
                 &data,
@@ -1791,8 +1791,8 @@ mod tests {
             assert!(html.contains("Approve with passkey"));
             assert!(html.contains("Protected consent"));
             assert!(!html.contains("Mainnet consent"));
-            assert!(include_str!("web/mainnet-presence.js").contains("Protected consent"));
-            assert!(!include_str!("web/mainnet-presence.js").contains("Mainnet consent"));
+            assert!(include_str!("web/presence.js").contains("Protected consent"));
+            assert!(!include_str!("web/presence.js").contains("Mainnet consent"));
             assert!(html.contains(&format!(r#"id="{present}""#)), "{mode:?}");
             assert!(!html.contains(&format!(r#"id="{absent}""#)), "{mode:?}");
             assert!(html.contains(
@@ -1807,7 +1807,7 @@ mod tests {
                 "{mode:?}"
             );
         }
-        let html = render_mainnet_consent_page(
+        let html = render_presence_consent_page(
             &view,
             &context,
             &data,
@@ -1896,7 +1896,7 @@ mod tests {
                 "destination": "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ", "asset": "native", "amount_stroops": "1", "explicit_inclusion_bid_stroops": "100"
             }}}),
         );
-        let html = render_mainnet_consent_page(
+        let html = render_presence_consent_page(
             &view,
             &context,
             &serde_json::json!({"nonce": view.approval_nonce}),
@@ -1949,7 +1949,7 @@ mod tests {
             }}),
         ] {
             let intent = intent_of(serde_json::json!({"base": base, "payload": payload}));
-            let html = render_mainnet_consent_page(
+            let html = render_presence_consent_page(
                 &view,
                 &test_context(),
                 &serde_json::json!({"nonce": view.approval_nonce}),
@@ -1982,7 +1982,7 @@ mod tests {
     /// base row.
     #[test]
     #[serial_test::serial]
-    fn mainnet_consent_page_shows_the_muxed_base_account() {
+    fn presence_consent_page_shows_the_muxed_base_account() {
         let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         assert!(
             guard_home
@@ -2026,7 +2026,7 @@ mod tests {
                     "amount_stroops": "25000000",
                 }},
             }));
-            let html = render_mainnet_consent_page(
+            let html = render_presence_consent_page(
                 &view,
                 &context,
                 &data,
@@ -2051,7 +2051,7 @@ mod tests {
     /// stays.
     #[test]
     #[serial_test::serial]
-    fn mainnet_consent_page_renders_the_intent() {
+    fn presence_consent_page_renders_the_intent() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -2061,7 +2061,7 @@ mod tests {
         let context = test_context();
         let data = serde_json::json!({"nonce": view.approval_nonce});
         let render = |intent: &stellar_agent_core::approval::ClassicIntent| {
-            render_mainnet_consent_page(
+            render_presence_consent_page(
                 &view,
                 &context,
                 &data,
@@ -2186,7 +2186,7 @@ mod tests {
                 serde_json::json!({"base": intent_base(&serde_json::json!("none")), "payload": {"claim": {"balance_id": format!("00000000{}", "0b".repeat(32)), "asset": asset, "amount_stroops": "71", "claimant": claimant}}}),
             );
             for mode in [ConsentPageMode::Inbox, ConsentPageMode::OneShot] {
-                let html = render_mainnet_consent_page(
+                let html = render_presence_consent_page(
                     &view,
                     &test_context(),
                     &serde_json::json!({"nonce": view.approval_nonce}),
@@ -3391,7 +3391,7 @@ mod tests {
                 "asset": "native", "amount_stroops": "25000000",
             }},
         }));
-        render_mainnet_consent_page(
+        render_presence_consent_page(
             view,
             &test_context(),
             &serde_json::json!({"nonce": view.approval_nonce}),
@@ -3521,7 +3521,7 @@ mod tests {
                 None,
                 &neutral(),
             ),
-            render_mainnet_consent_page(
+            render_presence_consent_page(
                 &view,
                 &test_context(),
                 &serde_json::json!({}),

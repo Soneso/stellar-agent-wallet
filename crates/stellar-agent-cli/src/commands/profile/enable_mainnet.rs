@@ -5733,7 +5733,7 @@ mod tests {
     #[serial]
     async fn protected_provisioning_cycle_preserves_consent_and_signer_checks() {
         use clap::Parser;
-        use stellar_agent_core::approval::{MainnetApprovalAuthority, PendingApprovalStore};
+        use stellar_agent_core::approval::{PendingApprovalStore, PresenceApprovalAuthority};
         use stellar_agent_test_support::env_guard::ScopedEnvVar;
         async fn public_routes(profile: &Profile, name: &str, nonce: &str) {
             let sends = stellar_agent_network::client::send_attempts_on_this_thread();
@@ -5976,7 +5976,7 @@ mod tests {
                 "PROVISION_OWNER_SEED",
             ])
             .await;
-            let authority = MainnetApprovalAuthority::for_profile(name).unwrap();
+            let authority = PresenceApprovalAuthority::for_profile(name).unwrap();
             let current = authority.load_current().unwrap();
             assert_eq!(
                 current.policy().checked_requirements(),

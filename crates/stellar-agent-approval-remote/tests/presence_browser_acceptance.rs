@@ -34,8 +34,8 @@ use std::{
     time::{Duration, Instant},
 };
 use stellar_agent_approval_ui::{
-    DecisionContext, MainnetPresenceConfig, PageIdentity, ServeConfig,
-    operator_enroll::start_mainnet_approval_enroll, start_mainnet_presence, start_serve,
+    DecisionContext, PageIdentity, PresenceConfig, ServeConfig,
+    operator_enroll::start_presence_approval_enroll, start_presence, start_serve,
 };
 use stellar_agent_core::approval::{
     ApprovalContext, PendingApprovalStore, protected_fixtures::ProtectedConsentFixture,
@@ -172,7 +172,7 @@ async fn wait_text(page: &chromiumoxide::Page, id: &str, needle: &str) -> String
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial]
 #[ignore = "requires installed Chromium and loopback sockets"]
-async fn mainnet_presence_page_drives_real_webauthn() {
+async fn presence_page_drives_real_webauthn() {
     let fixture = ProtectedConsentFixture::new("browser");
     let profile = tempfile::tempdir().unwrap();
     let mut builder = BrowserConfig::builder()
@@ -207,7 +207,7 @@ async fn mainnet_presence_page_drives_real_webauthn() {
         .unwrap()
         .result
         .authenticator_id;
-    let mut enrollment = start_mainnet_approval_enroll(
+    let mut enrollment = start_presence_approval_enroll(
         fixture.name().to_owned(),
         Some("browser".to_owned()),
         PageIdentity::neutral(),
@@ -234,7 +234,7 @@ async fn mainnet_presence_page_drives_real_webauthn() {
     let credential = staged
         .confirm(&code, Instant::now())
         .unwrap()
-        .into_mainnet_policy_credential()
+        .into_presence_policy_credential()
         .unwrap();
     enrollment.shutdown().await.unwrap();
     let raw = fixture.policy_body(2, &[]).replace(
@@ -265,7 +265,7 @@ async fn mainnet_presence_page_drives_real_webauthn() {
         Arc::new(Mutex::new(fixture.audit_writer())),
         None,
     )
-    .with_mainnet_authority(fixture.authority())
+    .with_presence_authority(fixture.authority())
     .with_consent_recording(Arc::new(NoDurableRecords));
     let (count, _receiver) = tokio::sync::mpsc::unbounded_channel();
     let handle = start_serve(ServeConfig::new(
@@ -328,7 +328,7 @@ async fn mainnet_presence_page_drives_real_webauthn() {
         .unwrap();
     let expectation = stellar_agent_core::approval::witness::ApprovalExpectation {
         kind: stellar_agent_core::approval::witness::ApprovedKind::Payment,
-        subject: stellar_agent_core::approval::mainnet_consent_subject(&entry, &fixture.binding())
+        subject: stellar_agent_core::approval::presence_consent_subject(&entry, &fixture.binding())
             .unwrap(),
     };
     stellar_agent_core::approval::witness::verify_approval(
@@ -361,7 +361,7 @@ async fn mainnet_presence_page_drives_real_webauthn() {
         )
         .unwrap();
     drop(store);
-    let mut presence = start_mainnet_presence(MainnetPresenceConfig {
+    let mut presence = start_presence(PresenceConfig {
         intent: None,
         entry: ceremony.clone(),
         context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
@@ -492,7 +492,7 @@ async fn signed_listener(
         Arc::new(Mutex::new(fixture.audit_writer())),
         None,
     )
-    .with_mainnet_authority(fixture.authority())
+    .with_presence_authority(fixture.authority())
     .with_consent_recording(Arc::new(NoDurableRecords));
     let config = stellar_agent_approval_remote::RemoteServeConfig::from_profile(
         remote.bind.parse().unwrap(),
@@ -612,7 +612,7 @@ async fn signed_origin_browser_consent_and_foreign_origin_refusal() {
         Arc::new(Mutex::new(fixture.audit_writer())),
         None,
     )
-    .with_mainnet_authority(fixture.authority())
+    .with_presence_authority(fixture.authority())
     .with_consent_recording(Arc::new(NoDurableRecords));
     let local = start_serve(ServeConfig::new(
         "127.0.0.1:0".parse().unwrap(),
@@ -678,7 +678,7 @@ async fn signed_origin_browser_consent_and_foreign_origin_refusal() {
     let credential = staged
         .confirm(&shown, Instant::now())
         .unwrap()
-        .into_mainnet_policy_credential()
+        .into_presence_policy_credential()
         .unwrap();
     enrollment.shutdown().await.unwrap();
     trusted_browser::sign_origin_policy(
@@ -788,7 +788,7 @@ async fn signed_origin_browser_consent_and_foreign_origin_refusal() {
         .unwrap();
     let expectation = stellar_agent_core::approval::witness::ApprovalExpectation {
         kind: stellar_agent_core::approval::witness::ApprovedKind::Payment,
-        subject: stellar_agent_core::approval::mainnet_consent_subject(&entry, &fixture.binding())
+        subject: stellar_agent_core::approval::presence_consent_subject(&entry, &fixture.binding())
             .unwrap(),
     };
     stellar_agent_core::approval::witness::verify_approval(

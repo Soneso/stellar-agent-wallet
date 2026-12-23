@@ -13,7 +13,7 @@ impl IntentLookup for Lookup {
     fn lookup(
         &self,
         nonce: &str,
-        _: &CurrentMainnetApprovalPolicy,
+        _: &CurrentPresencePolicy,
     ) -> Result<Option<ClassicIntent>, WalletError> {
         if nonce != self.nonce {
             return Err(failure(Failure::PresenceChanged));
@@ -164,7 +164,7 @@ impl Routes {
                 .with_consent_recording(recording.clone()),
         );
         let (gate, session) = HttpsSessionGate::open();
-        let config = MainnetPresenceConfig {
+        let config = PresenceConfig {
             entry: entry.clone(),
             intent: Some(intent.clone()),
             context: context.context.clone(),
@@ -309,7 +309,7 @@ async fn canonical_routes_share_stored_intent_and_recover() {
                 &binding,
                 stellar_agent_core::approval::Surface::Serve,
                 stellar_agent_core::approval::ConsentAudit::Writer(&mut writer.lock().unwrap()),
-                stellar_agent_core::approval::ConsentAuthorization::Mainnet {
+                stellar_agent_core::approval::ConsentAuthorization::Presence {
                     presence,
                     policy: &policy,
                 },
@@ -333,7 +333,7 @@ async fn canonical_routes_share_stored_intent_and_recover() {
                         .unwrap(),
                     ),
                 },
-                crate::decision::RequestIdentity::Mainnet(presence),
+                crate::decision::RequestIdentity::Presence(presence),
             );
             assert!(
                 if refuse {
@@ -382,7 +382,7 @@ async fn canonical_routes_share_stored_intent_and_recover() {
                 let page =
                     crate::operator_enroll::test_support::island(&html, "presence-data").unwrap();
                 let digest = hex::encode(
-                    mainnet_intent_consent_view_digest(
+                    presence_intent_consent_view_digest(
                         &h.entry,
                         &h.fixture.binding(),
                         &h.fixture.current_policy(),
@@ -417,7 +417,7 @@ async fn canonical_routes_share_stored_intent_and_recover() {
                         stellar_agent_core::approval::ConsentAudit::Writer(
                             &mut h.context.audit_writer.lock().unwrap(),
                         ),
-                        stellar_agent_core::approval::ConsentAuthorization::Mainnet {
+                        stellar_agent_core::approval::ConsentAuthorization::Presence {
                             presence,
                             policy: &policy,
                         },
@@ -502,7 +502,7 @@ async fn protected_testnet_canonical_routes_complete_before_response() {
             stellar_agent_core::profile::caip2::Caip2::Testnet,
         );
         let digest = hex::encode(
-            mainnet_intent_consent_view_digest(
+            presence_intent_consent_view_digest(
                 &h.entry,
                 &h.fixture.binding(),
                 &h.fixture.current_policy(),

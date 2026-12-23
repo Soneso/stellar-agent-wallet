@@ -88,7 +88,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use stellar_agent_core::approval::error::ApprovalError;
-use stellar_agent_core::approval::presence::MainnetPresenceReceipt;
+use stellar_agent_core::approval::presence::PresenceReceipt;
 use stellar_agent_core::approval::presence_policy::PolicyAdmission;
 use stellar_agent_core::approval::witness::{
     ApprovalExpectation, ApprovalWitness, ApprovedKind, verify_approval_admitted,
@@ -131,13 +131,13 @@ const REJECT_TOMBSTONE_TTL_MS: u64 = 3_600_000;
 #[non_exhaustive]
 pub enum RequestIdentity {
     /// Verified consent from the owner-signed protected policy.
-    Mainnet(stellar_agent_core::approval::VerifiedMainnetPresence),
+    Presence(stellar_agent_core::approval::VerifiedPresence),
     /// Verified consent from the owner-signed protected policy, at the listener
     /// of its signed approval origin. The decision is attributed to
     /// [`Surface::ServeRemote`] with a mainnet passkey approver; the entry
     /// binding is `ApproverIdentity::OsUid(process_uid_for_attestation())`.
     /// A reject requires the presence to name the rejected entry.
-    SignedOrigin(stellar_agent_core::approval::VerifiedMainnetPresence),
+    SignedOrigin(stellar_agent_core::approval::VerifiedPresence),
     /// The loopback approval-inbox server: derive
     /// `ApproverIdentity::OsUid(process_uid_for_attestation())` internally.
     /// The remote-approval allowlist is never consulted, and the attestation
@@ -300,7 +300,7 @@ pub struct VerifiedConsent {
     /// The stored attestation bytes.
     pub attestation: [u8; 32],
     /// The stored presence receipt.
-    pub receipt: MainnetPresenceReceipt,
+    pub receipt: PresenceReceipt,
     /// The entry's signed process identifier.
     pub process_uid: String,
     /// The entry's verified publication handoff. It is present exactly when
@@ -372,7 +372,7 @@ pub trait IntentLookup: Send + Sync {
     fn lookup(
         &self,
         nonce: &str,
-        current: &stellar_agent_core::approval::CurrentMainnetApprovalPolicy,
+        current: &stellar_agent_core::approval::CurrentPresencePolicy,
     ) -> Result<Option<stellar_agent_core::approval::ClassicIntent>, WalletError>;
 }
 
@@ -517,7 +517,7 @@ fn check_consent_revocation(
 pub(crate) fn verified_consent(
     context: &stellar_agent_core::approval::ApprovalContext,
     store: &PendingApprovalStore,
-    current: &stellar_agent_core::approval::CurrentMainnetApprovalPolicy,
+    current: &stellar_agent_core::approval::CurrentPresencePolicy,
     nonce: &str,
     admission: &PolicyAdmission,
     intent: Option<&stellar_agent_core::approval::ClassicIntent>,
@@ -535,7 +535,7 @@ pub(crate) fn verified_consent(
     let kind = approved_kind(&entry.kind).ok_or_else(invalid)?;
     let expected = ApprovalExpectation {
         kind,
-        subject: stellar_agent_core::approval::mainnet_consent_subject(entry, &context.binding())?,
+        subject: stellar_agent_core::approval::presence_consent_subject(entry, &context.binding())?,
     };
     let now = timefmt::now_unix_ms().map_err(|_| {
         WalletError::Approval(stellar_agent_core::ApprovalFailure::PresenceUnavailable)
@@ -594,7 +594,7 @@ pub(crate) fn verified_consent(
 pub(crate) fn complete_consent(
     ctx: &DecisionContext,
     store: PendingApprovalStore,
-    current: &stellar_agent_core::approval::CurrentMainnetApprovalPolicy,
+    current: &stellar_agent_core::approval::CurrentPresencePolicy,
     nonce: &str,
     admission: PolicyAdmission,
     row: ConsentRowSource,
@@ -674,10 +674,13 @@ fn complete_admitted(
 fn current_policy(
     ctx: &DecisionContext,
     admission: Option<&PolicyAdmission>,
-) -> Result<stellar_agent_core::approval::CurrentMainnetApprovalPolicy, WalletError> {
-    let authority = ctx.mainnet_authority.as_ref().ok_or(WalletError::Approval(
-        stellar_agent_core::ApprovalFailure::PresencePolicyUnavailable,
-    ))?;
+) -> Result<stellar_agent_core::approval::CurrentPresencePolicy, WalletError> {
+    let authority = ctx
+        .presence_authority
+        .as_ref()
+        .ok_or(WalletError::Approval(
+            stellar_agent_core::ApprovalFailure::PresencePolicyUnavailable,
+        ))?;
     let current = match admission {
         Some(admission) => authority.load_admitted(admission),
         None => authority.load_current_compare_only(),
@@ -697,7 +700,7 @@ pub struct DecisionContext {
     consent: Option<Arc<dyn ConsentRecording>>,
     intent_lookup: Option<Arc<dyn IntentLookup>>,
     /// Current signed authority for protected consent.
-    pub mainnet_authority: Option<stellar_agent_core::approval::MainnetApprovalAuthority>,
+    pub presence_authority: Option<stellar_agent_core::approval::PresenceApprovalAuthority>,
     /// Serving profile context: the store name, the chain id, the endpoint host and
     /// the enrolled signer; its binding enters every attestation.
     pub context: stellar_agent_core::approval::ApprovalContext,
@@ -735,7 +738,7 @@ impl DecisionContext {
     pub(crate) fn lookup_intent(
         &self,
         nonce: &str,
-        current: &stellar_agent_core::approval::CurrentMainnetApprovalPolicy,
+        current: &stellar_agent_core::approval::CurrentPresencePolicy,
     ) -> Result<Option<stellar_agent_core::approval::ClassicIntent>, WalletError> {
         self.intent_lookup
             .as_ref()
@@ -769,11 +772,11 @@ impl DecisionContext {
 
     /// Supplies the authority that mainnet decisions reload before persistence.
     #[must_use]
-    pub fn with_mainnet_authority(
+    pub fn with_presence_authority(
         mut self,
-        authority: stellar_agent_core::approval::MainnetApprovalAuthority,
+        authority: stellar_agent_core::approval::PresenceApprovalAuthority,
     ) -> Self {
-        self.mainnet_authority = Some(authority);
+        self.presence_authority = Some(authority);
         self
     }
 
@@ -793,7 +796,7 @@ impl DecisionContext {
             revocation: None,
             consent: None,
             intent_lookup: None,
-            mainnet_authority: None,
+            presence_authority: None,
             context,
             store_path,
             attestation_key_entry_ref,
@@ -1012,9 +1015,9 @@ pub fn apply_decision(
 }
 
 /// [`apply_decision`] for a request that holds `admission`, from
-/// [`stellar_agent_core::approval::MainnetApprovalAuthority::admit`] or,
+/// [`stellar_agent_core::approval::PresenceApprovalAuthority::admit`] or,
 /// for a revocation,
-/// [`stellar_agent_core::approval::MainnetApprovalAuthority::admit_exclusive`].
+/// [`stellar_agent_core::approval::PresenceApprovalAuthority::admit_exclusive`].
 ///
 /// Every policy read of the decision runs through the guard, and a
 /// revocation writes its durable record under the exclusive guard. An
@@ -1062,7 +1065,7 @@ fn apply_revoke(
     #[cfg(any(test, feature = "test-helpers"))]
     revoke_hook::fire();
     let owned;
-    let admission = match (admission, &ctx.mainnet_authority) {
+    let admission = match (admission, &ctx.presence_authority) {
         (Some(admission), _) => Some(admission),
         (None, Some(authority)) => match authority.admit_exclusive() {
             Ok(admission) => {
@@ -1188,7 +1191,7 @@ impl Resolved {
 /// Resolves `requester` into the identity and allowlist to gate with, the
 /// surface to attribute the action to, and the approver to attest.
 ///
-/// For [`RequestIdentity::Local`] and [`RequestIdentity::Mainnet`] this
+/// For [`RequestIdentity::Local`] and [`RequestIdentity::Presence`] this
 /// derives `ApproverIdentity::OsUid(process_uid_for_attestation())`, on the
 /// loopback surface. [`RequestIdentity::SignedOrigin`] derives the same
 /// identity on [`Surface::ServeRemote`] with the presence's mainnet passkey
@@ -1215,7 +1218,7 @@ fn resolve_requester(requester: &RequestIdentity) -> Result<Resolved, Outcome> {
             })
     };
     match requester {
-        RequestIdentity::Local | RequestIdentity::Mainnet(_) => Ok(Resolved {
+        RequestIdentity::Local | RequestIdentity::Presence(_) => Ok(Resolved {
             identity: process_identity()?,
             allowed_credentials: Vec::new(),
             surface: Surface::Serve,
@@ -1361,7 +1364,7 @@ fn apply_approve(
     }
     let presence_bearing = matches!(
         requester,
-        RequestIdentity::Mainnet(_) | RequestIdentity::SignedOrigin(_)
+        RequestIdentity::Presence(_) | RequestIdentity::SignedOrigin(_)
     );
     if ctx.context.requirements().is_protected() && !presence_bearing {
         return presence_refusal(&WalletError::Approval(
@@ -1371,7 +1374,7 @@ fn apply_approve(
     }
     // A protected approve reads the policy and verifies consent under one
     // shared guard, taken before the pending store.
-    let admission = match (admission, &ctx.mainnet_authority) {
+    let admission = match (admission, &ctx.presence_authority) {
         (None, Some(authority)) if ctx.context.requirements().is_protected() => {
             match authority.admit() {
                 Ok(admission) => Some(admission),
@@ -1546,18 +1549,18 @@ fn apply_approve(
     let profile_name = ctx.context.profile_name.as_str();
     let current;
     let authorization = match requester {
-        RequestIdentity::Mainnet(presence) | RequestIdentity::SignedOrigin(presence) => {
+        RequestIdentity::Presence(presence) | RequestIdentity::SignedOrigin(presence) => {
             current = match current_policy(ctx, admission.as_ref()) {
                 Ok(current) => current,
                 Err(error) => return presence_refusal(&error).unwrap_or(Outcome::Unavailable),
             };
             match &admission {
-                Some(admission) => ConsentAuthorization::MainnetAdmitted {
+                Some(admission) => ConsentAuthorization::PresenceAdmitted {
                     presence,
                     policy: current.policy(),
                     admission,
                 },
-                None => ConsentAuthorization::Mainnet {
+                None => ConsentAuthorization::Presence {
                     presence,
                     policy: current.policy(),
                 },
@@ -4335,12 +4338,12 @@ mod tests {
             Arc::new(Mutex::new(fixture.audit_writer())),
             None,
         )
-        .with_mainnet_authority(fixture.authority())
+        .with_presence_authority(fixture.authority())
     }
 
     /// Approves `entry` under a fresh verified presence of the fixture
     /// credential, as the loopback inbox's assertion route does.
-    fn mainnet_approve(
+    fn presence_approve(
         ctx: &DecisionContext,
         fixture: &ProtectedConsentFixture,
         entry: &PendingApproval,
@@ -4353,7 +4356,7 @@ mod tests {
                     approval_view_digest(entry, &ctx.context.binding()).unwrap(),
                 ),
             },
-            RequestIdentity::Mainnet(fixture.presence(entry, &fixture.current_policy())),
+            RequestIdentity::Presence(fixture.presence(entry, &fixture.current_policy())),
         )
     }
 
@@ -4377,7 +4380,7 @@ mod tests {
         let store = std::fs::read(&ctx.store_path).unwrap();
         let audit = std::fs::read(fixture.audit_path()).unwrap_or_default();
         assert_eq!(
-            mainnet_approve(&ctx, &fixture, &entry),
+            presence_approve(&ctx, &fixture, &entry),
             Outcome::Unavailable
         );
         assert_eq!(std::fs::read(&ctx.store_path).unwrap(), store);
@@ -4398,7 +4401,10 @@ mod tests {
         drop(fixture.consent(&entry));
         let recording = Arc::new(crate::tests::RecordingConsent::default());
         let ctx = mainnet_context(&fixture).with_consent_recording(recording.clone());
-        assert_eq!(mainnet_approve(&ctx, &fixture, &entry), presence_consumed());
+        assert_eq!(
+            presence_approve(&ctx, &fixture, &entry),
+            presence_consumed()
+        );
         assert_eq!(
             recording.calls(),
             [(entry.approval_nonce.clone(), ConsentRowSource::Recovered)]
@@ -4407,7 +4413,7 @@ mod tests {
             .refuse
             .store(true, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(
-            mainnet_approve(&ctx, &fixture, &entry),
+            presence_approve(&ctx, &fixture, &entry),
             Outcome::Unavailable
         );
     }
@@ -4451,7 +4457,7 @@ mod tests {
                 );
                 let mut writer = writer.lock().unwrap();
                 let audit = ConsentAudit::Writer(&mut writer);
-                let authorization = ConsentAuthorization::Mainnet {
+                let authorization = ConsentAuthorization::Presence {
                     presence,
                     policy: &policy,
                 };
@@ -4485,7 +4491,7 @@ mod tests {
                     .unwrap();
                 }
             });
-            let outcome = mainnet_approve(&ctx, &fixture, &entry);
+            let outcome = presence_approve(&ctx, &fixture, &entry);
             let stored = PendingApprovalStore::open(ctx.store_path.clone())
                 .unwrap()
                 .get(&entry.approval_nonce)
@@ -4535,7 +4541,7 @@ mod tests {
                 changed.revoked.store(true, Ordering::SeqCst);
             });
             assert_eq!(
-                mainnet_approve(&ctx, &fixture, &entry),
+                presence_approve(&ctx, &fixture, &entry),
                 Outcome::Unavailable
             );
             assert_eq!(recording.revocation_calls.load(Ordering::SeqCst), 1);
@@ -4618,7 +4624,7 @@ mod tests {
                 ctx = ctx.with_consent_recording(recording.clone());
             }
             insert(&ctx, entry.clone());
-            let outcome = mainnet_approve(&ctx, &fixture, &entry);
+            let outcome = presence_approve(&ctx, &fixture, &entry);
             assert!(
                 matches!(
                     outcome,
@@ -4629,7 +4635,10 @@ mod tests {
                 ),
                 "{recorded}: {outcome:?}"
             );
-            assert_eq!(mainnet_approve(&ctx, &fixture, &entry), presence_consumed());
+            assert_eq!(
+                presence_approve(&ctx, &fixture, &entry),
+                presence_consumed()
+            );
             assert!(recording.calls().is_empty(), "{recorded}");
         }
     }

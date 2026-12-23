@@ -21,10 +21,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use stellar_agent_core::approval::attestation::AttestationScope;
 use stellar_agent_core::approval::{
-    AttestationBinding, AttestedApprover, MAINNET_APPROVAL_RP_ID, OperatorApprovalCredential,
-    OperatorApprovalCredentialStore, PendingApproval, PendingApprovalStore, compute_attestation_v4,
-    compute_attestation_v5, default_operator_approval_credentials_path, load_attestation_key,
-    mainnet_consent_subject, verify_attestation,
+    AttestationBinding, AttestedApprover, OperatorApprovalCredential,
+    OperatorApprovalCredentialStore, PRESENCE_RP_ID, PendingApproval, PendingApprovalStore,
+    compute_attestation_v4, compute_attestation_v5, default_operator_approval_credentials_path,
+    load_attestation_key, presence_consent_subject, verify_attestation,
 };
 use stellar_agent_core::profile::owner_key::OwnerKeyContext;
 use stellar_agent_test_support::webauthn::{
@@ -147,7 +147,7 @@ mod producers {
                 assert_eq!(record.kind, ApprovedKind::X402Payment);
                 assert_eq!(
                     record.subject,
-                    mainnet_consent_subject(&entry, &binding()).unwrap(),
+                    presence_consent_subject(&entry, &binding()).unwrap(),
                     "authenticated producer facts bind the home domain"
                 );
                 assert_eq!(record.subject_kind, entry.subject_kind);
@@ -895,7 +895,7 @@ mod producers {
                             &winner,
                             &handle,
                             ApprovedKind::Claim,
-                            mainnet_consent_subject(&winner, &binding()).unwrap(),
+                            presence_consent_subject(&winner, &binding()).unwrap(),
                             300_000,
                         );
                         server
@@ -1415,7 +1415,7 @@ mod producers {
                             &winner,
                             &handle,
                             ApprovedKind::Claim,
-                            mainnet_consent_subject(&winner, &binding()).unwrap(),
+                            presence_consent_subject(&winner, &binding()).unwrap(),
                             300_000,
                         );
                         server
@@ -1634,7 +1634,7 @@ mod producers {
                 let view = status.find_by_nonce(&nonce).unwrap().unwrap();
                 assert_eq!(
                     view.record.subject,
-                    mainnet_consent_subject(&entry, &binding()).unwrap(),
+                    presence_consent_subject(&entry, &binding()).unwrap(),
                     "{authenticated}: the published record keeps the authenticated subject"
                 );
                 if authenticated {
@@ -1649,7 +1649,7 @@ mod producers {
                     let other_view = status.find_by_nonce(other_nonce).unwrap().unwrap();
                     assert_eq!(
                         other_view.record.subject,
-                        mainnet_consent_subject(&other_entry, &binding()).unwrap(),
+                        presence_consent_subject(&other_entry, &binding()).unwrap(),
                         "the other home domain's record keeps its own subject"
                     );
                     assert_ne!(
@@ -2097,7 +2097,7 @@ mod producers {
                 entry,
                 handle,
                 ApprovedKind::Payment,
-                mainnet_consent_subject(entry, &binding()).unwrap(),
+                presence_consent_subject(entry, &binding()).unwrap(),
                 entry.expires_at_unix_ms - entry.created_at_unix_ms,
             );
             edit(&mut facts);
@@ -2172,7 +2172,7 @@ mod producers {
                 stellar_agent_core::approval::subject::approval_subject_classic(
                     run.args["envelope_xdr"].as_str().unwrap()
                 ),
-                mainnet_consent_subject(&run.entry, &binding()).unwrap(),
+                presence_consent_subject(&run.entry, &binding()).unwrap(),
                 "the consent challenge is the stored envelope's hash"
             );
             assert_eq!(
@@ -2795,7 +2795,7 @@ fn store_path(f: &Fixture) -> std::path::PathBuf {
 /// witness records it, and returns the blob.
 fn record_v4(f: &Fixture, entry: &PendingApproval, approver: &AttestedApprover) -> String {
     let key = attestation_key(f);
-    let subject = mainnet_consent_subject(entry, &binding()).unwrap();
+    let subject = presence_consent_subject(entry, &binding()).unwrap();
     let blob = compute_attestation_v4(
         &key,
         &binding(),
@@ -2857,28 +2857,21 @@ impl Forged {
         other[0] ^= 1;
         match self {
             Self::OtherChallenge => {
-                pinned.assert(other, origin, MAINNET_APPROVAL_RP_ID, FLAG_UP | FLAG_UV, 1)
+                pinned.assert(other, origin, PRESENCE_RP_ID, FLAG_UP | FLAG_UV, 1)
             }
             Self::BadSignature => {
-                let mut assertion = pinned.assert(
-                    challenge,
-                    origin,
-                    MAINNET_APPROVAL_RP_ID,
-                    FLAG_UP | FLAG_UV,
-                    1,
-                );
+                let mut assertion =
+                    pinned.assert(challenge, origin, PRESENCE_RP_ID, FLAG_UP | FLAG_UV, 1);
                 assertion.signature_compact = pinned
-                    .assert(other, origin, MAINNET_APPROVAL_RP_ID, FLAG_UP | FLAG_UV, 1)
+                    .assert(other, origin, PRESENCE_RP_ID, FLAG_UP | FLAG_UV, 1)
                     .signature_compact;
                 assertion
             }
-            Self::PresenceOnly => {
-                pinned.assert(challenge, origin, MAINNET_APPROVAL_RP_ID, FLAG_UP, 1)
-            }
+            Self::PresenceOnly => pinned.assert(challenge, origin, PRESENCE_RP_ID, FLAG_UP, 1),
             Self::Unpinned => TestAuthenticator::from_seed([0x33; 32], vec![0x44; 16]).assert(
                 challenge,
                 origin,
-                MAINNET_APPROVAL_RP_ID,
+                PRESENCE_RP_ID,
                 FLAG_UP | FLAG_UV,
                 1,
             ),
@@ -2954,7 +2947,7 @@ pub(super) fn forge(f: &Fixture, nonce: &str, forged: Forged) -> String {
             &attestation_key(f),
             &binding(),
             nonce,
-            &mainnet_consent_subject(stored, &binding()).unwrap(),
+            &presence_consent_subject(stored, &binding()).unwrap(),
             &stored.process_uid,
             &lifetime,
             approver,
@@ -3328,10 +3321,10 @@ async fn gate_of_running_server(run: &ClassicRun) -> serde_json::Value {
 #[serial_test::serial]
 async fn signed_origin_resign_between_issuance_and_persistence_refuses() {
     use stellar_agent_core::approval::{
-        ConsentAudit, ConsentAuthorization, ListenerIdentity, MainnetApprovalAuthority,
-        PresenceListener, Surface, attest_and_persist, issue_mainnet_intent_presence,
+        ConsentAudit, ConsentAuthorization, ListenerIdentity, PresenceApprovalAuthority,
+        PresenceListener, Surface, attest_and_persist, issue_intent_presence,
         protected_fixtures::{ProtectedConsentFixture, SIGNED_CERT_SPKI_SHA256, SIGNED_ORIGIN},
-        verify_mainnet_presence,
+        verify_presence,
     };
     for change in ["control", "same pin", "changed pin"] {
         let mut run = ClassicRun::new(Tool::Pay).await;
@@ -3341,7 +3334,7 @@ async fn signed_origin_resign_between_issuance_and_persistence_refuses() {
         );
         Fixture::write_policy(&signed);
         run.restart().unwrap();
-        let policy = MainnetApprovalAuthority::for_profile(PROFILE)
+        let policy = PresenceApprovalAuthority::for_profile(PROFILE)
             .unwrap()
             .load_current()
             .unwrap()
@@ -3350,7 +3343,7 @@ async fn signed_origin_resign_between_issuance_and_persistence_refuses() {
         let xdr = run.args["envelope_xdr"].as_str().unwrap().to_owned();
         // The ceremony's entry has its own operation and durable record.
         let (business_id, entry) = recorded_fresh_entry(&run);
-        let pending = issue_mainnet_intent_presence(
+        let pending = issue_intent_presence(
             &entry,
             &binding(),
             &policy,
@@ -3361,7 +3354,7 @@ async fn signed_origin_resign_between_issuance_and_persistence_refuses() {
         )
         .unwrap();
         let assertion = ProtectedConsentFixture::sign_issued(&fixture_authenticator(), &pending);
-        let presence = verify_mainnet_presence(
+        let presence = verify_presence(
             pending,
             ProtectedConsentFixture::input(&assertion),
             now_ms(),
@@ -3393,7 +3386,7 @@ async fn signed_origin_resign_between_issuance_and_persistence_refuses() {
             &binding(),
             Surface::ServeRemote,
             ConsentAudit::Writer(&mut audit.writer().lock().unwrap()),
-            ConsentAuthorization::Mainnet {
+            ConsentAuthorization::Presence {
                 presence,
                 policy: &policy,
             },
@@ -4217,11 +4210,10 @@ async fn partial_proof_refuses_under_both_decisions() {
 #[serial_test::serial]
 async fn mcp_approve_browser_round_trip_records_before_signing() {
     use stellar_agent_approval_ui::{
-        MainnetPresenceConfig, PageIdentity, presence::test_support::PresenceClient,
-        start_mainnet_presence,
+        PageIdentity, PresenceConfig, presence::test_support::PresenceClient, start_presence,
     };
     use stellar_agent_core::approval::{
-        ApprovalContext, ConsentAudit, ConsentAuthorization, MainnetApprovalAuthority, Surface,
+        ApprovalContext, ConsentAudit, ConsentAuthorization, PresenceApprovalAuthority, Surface,
         attest_and_persist,
     };
     let run = ClassicRun::new(Tool::Pay).await;
@@ -4230,8 +4222,8 @@ async fn mcp_approve_browser_round_trip_records_before_signing() {
     let (business_id, entry) = recorded_fresh_entry(&run);
     let profile = run.f.server.security_profile();
     let context = ApprovalContext::from_profile(PROFILE, profile);
-    let authority = MainnetApprovalAuthority::for_profile(PROFILE).unwrap();
-    let mut handle = start_mainnet_presence(MainnetPresenceConfig {
+    let authority = PresenceApprovalAuthority::for_profile(PROFILE).unwrap();
+    let mut handle = start_presence(PresenceConfig {
         intent: None,
         entry: entry.clone(),
         context: context.clone(),
@@ -4253,7 +4245,7 @@ async fn mcp_approve_browser_round_trip_records_before_signing() {
     let assertion = fixture_authenticator().assert(
         challenge,
         &browser.origin(),
-        MAINNET_APPROVAL_RP_ID,
+        PRESENCE_RP_ID,
         FLAG_UP | FLAG_UV,
         7,
     );
@@ -4283,7 +4275,7 @@ async fn mcp_approve_browser_round_trip_records_before_signing() {
         &context.binding(),
         Surface::Cli,
         ConsentAudit::Writer(&mut readiness.writer().lock().unwrap()),
-        ConsentAuthorization::Mainnet {
+        ConsentAuthorization::Presence {
             presence,
             policy: current.policy(),
         },
@@ -5287,13 +5279,13 @@ pub(super) fn signed_origin_policy(raw: &str) -> String {
 /// origin, and the consent persists on the remote surface.
 pub(super) fn signed_origin_consent(f: &Fixture, entry: &PendingApproval) -> String {
     use stellar_agent_core::approval::{
-        ConsentAudit, ConsentAuthorization, ListenerIdentity, MainnetApprovalAuthority,
-        PresenceListener, Surface, attest_and_persist, issue_mainnet_intent_presence,
-        protected_fixtures::ProtectedConsentFixture, verify_mainnet_presence,
+        ConsentAudit, ConsentAuthorization, ListenerIdentity, PresenceApprovalAuthority,
+        PresenceListener, Surface, attest_and_persist, issue_intent_presence,
+        protected_fixtures::ProtectedConsentFixture, verify_presence,
     };
     let server = &f.server;
     let profile = server.security_profile();
-    let policy = MainnetApprovalAuthority::for_profile(PROFILE)
+    let policy = PresenceApprovalAuthority::for_profile(PROFILE)
         .unwrap()
         .load_current()
         .unwrap()
@@ -5306,7 +5298,7 @@ pub(super) fn signed_origin_consent(f: &Fixture, entry: &PendingApproval) -> Str
         &policy,
     )
     .unwrap();
-    let pending = issue_mainnet_intent_presence(
+    let pending = issue_intent_presence(
         entry,
         &binding(),
         &policy,
@@ -5317,7 +5309,7 @@ pub(super) fn signed_origin_consent(f: &Fixture, entry: &PendingApproval) -> Str
     )
     .unwrap();
     let assertion = ProtectedConsentFixture::sign_issued(&fixture_authenticator(), &pending);
-    let presence = verify_mainnet_presence(
+    let presence = verify_presence(
         pending,
         ProtectedConsentFixture::input(&assertion),
         now_ms(),
@@ -5334,7 +5326,7 @@ pub(super) fn signed_origin_consent(f: &Fixture, entry: &PendingApproval) -> Str
         &binding(),
         Surface::ServeRemote,
         ConsentAudit::Writer(&mut readiness.writer().lock().unwrap()),
-        ConsentAuthorization::Mainnet {
+        ConsentAuthorization::Presence {
             presence,
             policy: &policy,
         },
@@ -5342,7 +5334,7 @@ pub(super) fn signed_origin_consent(f: &Fixture, entry: &PendingApproval) -> Str
     )
     .unwrap();
     drop(store);
-    let admission = MainnetApprovalAuthority::for_profile(PROFILE)
+    let admission = PresenceApprovalAuthority::for_profile(PROFILE)
         .unwrap()
         .admit()
         .unwrap();

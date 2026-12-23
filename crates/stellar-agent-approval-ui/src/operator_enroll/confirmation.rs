@@ -8,7 +8,7 @@
 //! the staged credential; only the [`ConfirmedOperatorEnrollment`] it returns
 //! can persist an operator credential (a [`RemoteOperatorEnrollment`]
 //! ceremony) or export a mainnet approval credential (a
-//! [`MainnetApprovalEnrollment`] ceremony). The ceremony's
+//! [`PresenceApprovalEnrollment`] ceremony). The ceremony's
 //! [`EnrollmentKind`] is part of the type, so each confirmed enrollment
 //! offers only the step of its own purpose.
 //!
@@ -32,7 +32,7 @@ use std::time::Instant;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
-use stellar_agent_core::approval::MainnetApprovalCredential;
+use stellar_agent_core::approval::PresenceApprovalCredential;
 use stellar_agent_core::approval::error::ApprovalError;
 use stellar_agent_core::approval::operator_credentials::{
     OperatorApprovalCredential, OperatorApprovalCredentialStore,
@@ -48,7 +48,7 @@ use super::registration::{CHALLENGE_BYTES, REGISTRATION_RP_ID, VerifiedOperatorR
 pub(super) const OPERATOR_CODE_DOMAIN: &[u8] = b"stellar-agent-operator-enrollment-confirmation:v1";
 
 /// Domain separator of a mainnet approval credential's confirmation code.
-pub(super) const MAINNET_APPROVAL_CODE_DOMAIN: &[u8] =
+pub(super) const PRESENCE_APPROVAL_CODE_DOMAIN: &[u8] =
     b"stellar-agent-mainnet-approval-enrollment-confirmation:v1";
 
 /// What a ceremony enrolls a credential for, as a type: the
@@ -67,20 +67,20 @@ mod sealed {
 #[derive(Debug)]
 pub enum RemoteOperatorEnrollment {}
 
-/// The kind of a mainnet approval credential ceremony
-/// ([`EnrollmentPurpose::MainnetApproval`]).
+/// The kind of a presence approval credential ceremony
+/// ([`EnrollmentPurpose::PresenceApproval`]).
 #[derive(Debug)]
-pub enum MainnetApprovalEnrollment {}
+pub enum PresenceApprovalEnrollment {}
 
 impl sealed::Sealed for RemoteOperatorEnrollment {}
-impl sealed::Sealed for MainnetApprovalEnrollment {}
+impl sealed::Sealed for PresenceApprovalEnrollment {}
 
 impl EnrollmentKind for RemoteOperatorEnrollment {
     const PURPOSE: EnrollmentPurpose = EnrollmentPurpose::RemoteOperator;
 }
 
-impl EnrollmentKind for MainnetApprovalEnrollment {
-    const PURPOSE: EnrollmentPurpose = EnrollmentPurpose::MainnetApproval;
+impl EnrollmentKind for PresenceApprovalEnrollment {
+    const PURPOSE: EnrollmentPurpose = EnrollmentPurpose::PresenceApproval;
 }
 
 /// The operator credential's confirmation code of a credential registered
@@ -247,7 +247,7 @@ impl<K: EnrollmentKind> std::fmt::Debug for PendingOperatorEnrollment<K> {
 /// };
 ///
 /// fn export(confirmed: ConfirmedOperatorEnrollment<RemoteOperatorEnrollment>) {
-///     let _ = confirmed.into_mainnet_policy_credential();
+///     let _ = confirmed.into_presence_policy_credential();
 /// }
 /// ```
 ///
@@ -255,12 +255,12 @@ impl<K: EnrollmentKind> std::fmt::Debug for PendingOperatorEnrollment<K> {
 ///
 /// ```compile_fail
 /// use stellar_agent_approval_ui::operator_enroll::{
-///     ConfirmedOperatorEnrollment, MainnetApprovalEnrollment,
+///     ConfirmedOperatorEnrollment, PresenceApprovalEnrollment,
 /// };
 /// use stellar_agent_core::approval::operator_credentials::OperatorApprovalCredentialStore;
 ///
 /// fn persist(
-///     confirmed: ConfirmedOperatorEnrollment<MainnetApprovalEnrollment>,
+///     confirmed: ConfirmedOperatorEnrollment<PresenceApprovalEnrollment>,
 ///     store: &OperatorApprovalCredentialStore,
 /// ) {
 ///     let _ = confirmed.persist(store);
@@ -271,22 +271,22 @@ pub struct ConfirmedOperatorEnrollment<K: EnrollmentKind> {
     kind: PhantomData<K>,
 }
 
-impl ConfirmedOperatorEnrollment<MainnetApprovalEnrollment> {
+impl ConfirmedOperatorEnrollment<PresenceApprovalEnrollment> {
     /// The mainnet approval credential of the ceremony, for the owner to add
     /// to `mainnet.approval_credentials` and sign. Nothing is written.
     ///
     /// # Errors
     ///
-    /// [`MainnetCredentialExportError::CredentialInvalid`] when the verified
+    /// [`PresenceCredentialExportError::CredentialInvalid`] when the verified
     /// registration has no policy form.
-    pub fn into_mainnet_policy_credential(
+    pub fn into_presence_policy_credential(
         self,
-    ) -> Result<MainnetApprovalCredential, MainnetCredentialExportError> {
-        MainnetApprovalCredential::from_encoded(
+    ) -> Result<PresenceApprovalCredential, PresenceCredentialExportError> {
+        PresenceApprovalCredential::from_encoded(
             self.registration.credential_id_b64url(),
             &URL_SAFE_NO_PAD.encode(self.registration.public_key_sec1()),
         )
-        .map_err(|_| MainnetCredentialExportError::CredentialInvalid)
+        .map_err(|_| PresenceCredentialExportError::CredentialInvalid)
     }
 }
 
@@ -343,10 +343,10 @@ pub enum OperatorEnrollmentConfirmationError {
     Expired,
 }
 
-/// Why [`ConfirmedOperatorEnrollment::into_mainnet_policy_credential`]
+/// Why [`ConfirmedOperatorEnrollment::into_presence_policy_credential`]
 /// refused.
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MainnetCredentialExportError {
+pub enum PresenceCredentialExportError {
     /// The verified registration has no mainnet policy form.
     #[error("The enrolled credential is not a valid mainnet approval credential.")]
     CredentialInvalid,
@@ -418,10 +418,10 @@ mod tests {
     /// `app_shared.test.mjs` shares: the same inputs under the mainnet
     /// domain give other codes than the operator domain.
     #[test]
-    fn mainnet_confirmation_code_vectors_match_browser() {
+    fn presence_confirmation_code_vectors_match_browser() {
         let (challenge, id, key) = vector();
         let code = |challenge: &[u8; 32], id: &[u8], key: &[u8; 65]| {
-            enrollment_confirmation_code(EnrollmentPurpose::MainnetApproval, challenge, id, key)
+            enrollment_confirmation_code(EnrollmentPurpose::PresenceApproval, challenge, id, key)
         };
         assert_eq!(code(&challenge, &id, &key), "415b-db8a-ac00-4222");
         assert_ne!(
@@ -547,7 +547,7 @@ mod tests {
         let deadline = now + Duration::from_secs(30);
 
         let (remote, remote_code, _) = pending_for::<RemoteOperatorEnrollment>(deadline);
-        let (mainnet, mainnet_code, _) = pending_for::<MainnetApprovalEnrollment>(deadline);
+        let (mainnet, mainnet_code, _) = pending_for::<PresenceApprovalEnrollment>(deadline);
         assert_ne!(remote_code, mainnet_code);
         assert_eq!(
             mainnet.confirm(&remote_code, now).unwrap_err(),
@@ -561,12 +561,12 @@ mod tests {
         let (remote, _, _) = pending_for::<RemoteOperatorEnrollment>(deadline);
         assert_eq!(remote.purpose(), EnrollmentPurpose::RemoteOperator);
 
-        let (mainnet, code, registrar) = pending_for::<MainnetApprovalEnrollment>(deadline);
-        assert_eq!(mainnet.purpose(), EnrollmentPurpose::MainnetApproval);
+        let (mainnet, code, registrar) = pending_for::<PresenceApprovalEnrollment>(deadline);
+        assert_eq!(mainnet.purpose(), EnrollmentPurpose::PresenceApproval);
         let exported = mainnet
             .confirm(&code, now)
             .unwrap()
-            .into_mainnet_policy_credential()
+            .into_presence_policy_credential()
             .unwrap();
         assert_eq!(exported.credential_id(), registrar.credential_id());
         assert_eq!(exported.public_key_sec1(), &registrar.public_key_sec1());

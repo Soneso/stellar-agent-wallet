@@ -10664,9 +10664,9 @@ pub(crate) mod tests {
         use base64::Engine as _;
         use stellar_agent_core::approval::{
             AttestationBinding, ConsentAudit, ConsentAuthorization, Surface, attest_and_persist,
-            attestation::AttestationScope, compute_attestation_v5, issue_mainnet_intent_presence,
-            load_attestation_key, mainnet_consent_subject,
-            protected_fixtures::ProtectedConsentFixture, verify_mainnet_presence,
+            attestation::AttestationScope, compute_attestation_v5, issue_intent_presence,
+            load_attestation_key, presence_consent_subject,
+            protected_fixtures::ProtectedConsentFixture, verify_presence,
         };
         let profile = server.security_profile();
         let mut store = stellar_agent_core::approval::PendingApprovalStore::open(
@@ -10710,7 +10710,7 @@ pub(crate) mod tests {
         }
         let binding = AttestationBinding::new("operator", chain);
         let policy =
-            stellar_agent_core::approval::MainnetApprovalAuthority::for_profile("operator")
+            stellar_agent_core::approval::PresenceApprovalAuthority::for_profile("operator")
                 .unwrap()
                 .load_current()
                 .unwrap()
@@ -10723,7 +10723,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let origin = ProtectedConsentFixture::origin();
-        let pending = issue_mainnet_intent_presence(
+        let pending = issue_intent_presence(
             entry,
             &binding,
             &policy,
@@ -10737,7 +10737,7 @@ pub(crate) mod tests {
             &stellar_agent_test_support::webauthn::fixture_authenticator(),
             &pending,
         );
-        let presence = verify_mainnet_presence(
+        let presence = verify_presence(
             pending,
             ProtectedConsentFixture::input(&assertion),
             stellar_agent_core::timefmt::now_unix_ms().unwrap(),
@@ -10749,7 +10749,7 @@ pub(crate) mod tests {
         let publish = !profile.chain_id.is_mainnet();
         {
             let audit = ConsentAudit::Writer(&mut readiness.writer().lock().unwrap());
-            let auth = ConsentAuthorization::Mainnet {
+            let auth = ConsentAuthorization::Presence {
                 presence,
                 policy: &policy,
             };
@@ -10781,7 +10781,7 @@ pub(crate) mod tests {
         }
         drop(store);
         let admission =
-            stellar_agent_core::approval::MainnetApprovalAuthority::for_profile("operator")
+            stellar_agent_core::approval::PresenceApprovalAuthority::for_profile("operator")
                 .unwrap()
                 .admit()
                 .unwrap();
@@ -10844,7 +10844,7 @@ pub(crate) mod tests {
             &<[u8; 32]>::try_from(key.as_slice()).unwrap(),
             &other,
             &stored.approval_nonce,
-            &mainnet_consent_subject(&stored, &other).unwrap(),
+            &presence_consent_subject(&stored, &other).unwrap(),
             &stored.process_uid,
             &lifetime,
             approver,
@@ -11189,17 +11189,20 @@ pub(crate) mod tests {
             /// `nonce`, as the consent step after an operator ceremony does.
             pub(crate) fn complete_consent(&self, nonce: &str) {
                 let profile = self.server.security_profile();
-                let policy =
-                    stellar_agent_core::approval::MainnetApprovalAuthority::for_profile("operator")
-                        .unwrap()
-                        .load_current()
-                        .unwrap()
-                        .into_policy();
+                let policy = stellar_agent_core::approval::PresenceApprovalAuthority::for_profile(
+                    "operator",
+                )
+                .unwrap()
+                .load_current()
+                .unwrap()
+                .into_policy();
                 let admission =
-                    stellar_agent_core::approval::MainnetApprovalAuthority::for_profile("operator")
-                        .unwrap()
-                        .admit()
-                        .unwrap();
+                    stellar_agent_core::approval::PresenceApprovalAuthority::for_profile(
+                        "operator",
+                    )
+                    .unwrap()
+                    .admit()
+                    .unwrap();
                 let store = stellar_agent_core::approval::PendingApprovalStore::open(
                     self.server
                         .resolve_approval_dir()
@@ -11254,7 +11257,7 @@ pub(crate) mod tests {
                 self.server
                     .x402_pending_approval(
                         Some(&handle),
-                        stellar_agent_core::approval::mainnet_consent_subject(
+                        stellar_agent_core::approval::presence_consent_subject(
                             entry,
                             &stellar_agent_core::approval::AttestationBinding::new(
                                 "operator",
@@ -14260,7 +14263,7 @@ pub(crate) mod tests {
                     .unwrap()
                     .try_into()
                     .unwrap();
-                let subject = stellar_agent_core::approval::mainnet_consent_subject(
+                let subject = stellar_agent_core::approval::presence_consent_subject(
                     &entry,
                     &stellar_agent_core::approval::AttestationBinding::new(
                         &name,
@@ -14447,7 +14450,7 @@ pub(crate) mod tests {
                 );
                 assert!(record.consent.is_none(), "the fixture records the consent");
                 let authority =
-                    stellar_agent_core::approval::MainnetApprovalAuthority::for_profile(&name)
+                    stellar_agent_core::approval::PresenceApprovalAuthority::for_profile(&name)
                         .unwrap();
                 let policy = authority.load_current().unwrap().into_policy();
                 let admission = authority.admit().unwrap();

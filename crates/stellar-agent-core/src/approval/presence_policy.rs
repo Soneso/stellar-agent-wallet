@@ -1,7 +1,7 @@
 //! The current owner-signed protected approval policy of a named profile.
 //!
-//! [`MainnetApprovalAuthority`] names a persisted protected profile;
-//! [`MainnetApprovalAuthority::load_current`] reads that profile's owner key,
+//! [`PresenceApprovalAuthority`] names a persisted protected profile;
+//! [`PresenceApprovalAuthority::load_current`] reads that profile's owner key,
 //! signed policy, pin and enablement from the wallet's own locations and
 //! returns the verified policy whose `mainnet.approval_credentials` decide
 //! which assertions are protected consent on its actual chain. No HTTP request, overlay, or caller
@@ -23,13 +23,13 @@
 //! `approval.presence_policy_busy`. The signature and body checks may have
 //! run, but the pin freshness check has not, so the answer invites a retry.
 //!
-//! [`MainnetApprovalAuthority::admit`] holds the lock shared across one
-//! request, and [`MainnetApprovalAuthority::admit_exclusive`] holds it
+//! [`PresenceApprovalAuthority::admit`] holds the lock shared across one
+//! request, and [`PresenceApprovalAuthority::admit_exclusive`] holds it
 //! exclusively for a request that also writes window state. The request
 //! takes it while it holds no other lock and before it consumes a challenge,
 //! so a busy answer leaves stored state unchanged. The policy-state lock
 //! comes before the pending approval store. Every later read of the request
-//! goes through [`MainnetApprovalAuthority::load_admitted`], and its write
+//! goes through [`PresenceApprovalAuthority::load_admitted`], and its write
 //! runs under [`PolicyAdmission::exclusive`], so the request takes the lock
 //! once.
 //!
@@ -54,11 +54,11 @@ use crate::protected::verified_policy::{ProtectionsBody, VerifiedPolicy};
 ///
 /// `Debug` shows the profile name only.
 #[derive(Clone)]
-pub struct MainnetApprovalAuthority {
+pub struct PresenceApprovalAuthority {
     profile_name: String,
 }
 
-impl std::fmt::Debug for MainnetApprovalAuthority {
+impl std::fmt::Debug for PresenceApprovalAuthority {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MainnetApprovalAuthority")
             .field("profile_name", &self.profile_name)
@@ -68,12 +68,12 @@ impl std::fmt::Debug for MainnetApprovalAuthority {
 
 /// A verified protected policy with the persisted profile it was loaded for.
 #[derive(Debug, Clone)]
-pub struct CurrentMainnetApprovalPolicy {
+pub struct CurrentPresencePolicy {
     profile: Profile,
     policy: VerifiedPolicy,
 }
 
-impl CurrentMainnetApprovalPolicy {
+impl CurrentPresencePolicy {
     /// The persisted profile, read without overlays.
     #[must_use]
     pub fn profile(&self) -> &Profile {
@@ -100,9 +100,9 @@ impl CurrentMainnetApprovalPolicy {
 }
 
 /// A guard on the policy-state lock of one profile, from
-/// [`MainnetApprovalAuthority::admit`] (shared) or
-/// [`MainnetApprovalAuthority::admit_exclusive`]. Dropping it releases the
-/// lock. [`MainnetApprovalAuthority::load_admitted`] reads the pin through it.
+/// [`PresenceApprovalAuthority::admit`] (shared) or
+/// [`PresenceApprovalAuthority::admit_exclusive`]. Dropping it releases the
+/// lock. [`PresenceApprovalAuthority::load_admitted`] reads the pin through it.
 #[derive(Debug)]
 pub struct PolicyAdmission {
     guard: AdmissionGuard,
@@ -205,7 +205,7 @@ fn lock_refusal(error: StateLockError) -> WalletError {
     }
 }
 
-impl MainnetApprovalAuthority {
+impl PresenceApprovalAuthority {
     /// The authority of the persisted profile `name`.
     ///
     /// # Errors
@@ -237,7 +237,7 @@ impl MainnetApprovalAuthority {
     /// by a writer through the final retry, and
     /// `approval.presence_policy_unavailable` when any other step the module
     /// documents fails.
-    pub fn load_current(&self) -> Result<CurrentMainnetApprovalPolicy, WalletError> {
+    pub fn load_current(&self) -> Result<CurrentPresencePolicy, WalletError> {
         self.load(PinRead::Mode(PinMode::Advance))
     }
 
@@ -247,7 +247,7 @@ impl MainnetApprovalAuthority {
     /// # Errors
     ///
     /// As [`Self::load_current`].
-    pub fn load_current_compare_only(&self) -> Result<CurrentMainnetApprovalPolicy, WalletError> {
+    pub fn load_current_compare_only(&self) -> Result<CurrentPresencePolicy, WalletError> {
         self.load(PinRead::Mode(PinMode::CompareOnly))
     }
 
@@ -319,7 +319,7 @@ impl MainnetApprovalAuthority {
     pub fn load_admitted(
         &self,
         admission: &PolicyAdmission,
-    ) -> Result<CurrentMainnetApprovalPolicy, WalletError> {
+    ) -> Result<CurrentPresencePolicy, WalletError> {
         self.load(PinRead::Held(admission))
     }
 
@@ -368,7 +368,7 @@ impl MainnetApprovalAuthority {
         })
     }
 
-    fn load(&self, pin: PinRead<'_>) -> Result<CurrentMainnetApprovalPolicy, WalletError> {
+    fn load(&self, pin: PinRead<'_>) -> Result<CurrentPresencePolicy, WalletError> {
         let name = self.profile_name.as_str();
         let inputs = self.load_inputs()?;
         let load = inputs.policy_load(name);
@@ -395,7 +395,7 @@ impl MainnetApprovalAuthority {
         .map_err(|error| unavailable(error.code()))?;
         // `protected::enablement::verify_enablement_bindings` already refuses a
         // policy without a mainnet body, and `parse_approval_credentials`
-        // refuses fewer than `MAINNET_APPROVAL_CREDENTIALS_MIN` credentials;
+        // refuses fewer than `PRESENCE_APPROVAL_CREDENTIALS_MIN` credentials;
         // this check restates that the returned policy lists a credential and
         // fails closed.
         if policy
@@ -404,7 +404,7 @@ impl MainnetApprovalAuthority {
         {
             return Err(unavailable("policy.approval_credentials"));
         }
-        Ok(CurrentMainnetApprovalPolicy {
+        Ok(CurrentPresencePolicy {
             profile: inputs.profile,
             policy,
         })
@@ -473,14 +473,14 @@ mod tests {
     fn authority_names_a_safe_non_default_profile() {
         for name in ["default", "../main", "", "a/b"] {
             assert_eq!(
-                MainnetApprovalAuthority::for_profile(name)
+                PresenceApprovalAuthority::for_profile(name)
                     .unwrap_err()
                     .code(),
                 "approval.presence_policy_unavailable",
                 "{name}"
             );
         }
-        let authority = MainnetApprovalAuthority::for_profile("main").unwrap();
+        let authority = PresenceApprovalAuthority::for_profile("main").unwrap();
         assert_eq!(authority.profile_name(), "main");
         assert_eq!(
             format!("{authority:?}"),
@@ -507,7 +507,7 @@ mod tests {
             1
         );
         assert!(
-            MainnetApprovalAuthority::for_profile("other")
+            PresenceApprovalAuthority::for_profile("other")
                 .unwrap()
                 .load_current()
                 .is_err()
@@ -554,8 +554,8 @@ mod tests {
         let key = &fixture.profile().policy_window_state_key_id;
         let writer = crate::policy::state_lock::WindowStoreLock::acquire_for(&window, key).unwrap();
         for load in [
-            MainnetApprovalAuthority::load_current_compare_only,
-            MainnetApprovalAuthority::load_current,
+            PresenceApprovalAuthority::load_current_compare_only,
+            PresenceApprovalAuthority::load_current,
         ] {
             assert_eq!(
                 refused(load(&fixture.authority())),
@@ -615,8 +615,8 @@ mod tests {
         );
         fixture.write_signed(&first);
         for load in [
-            MainnetApprovalAuthority::load_current_compare_only,
-            MainnetApprovalAuthority::load_current,
+            PresenceApprovalAuthority::load_current_compare_only,
+            PresenceApprovalAuthority::load_current,
         ] {
             assert_eq!(
                 refused(load(&fixture.authority())),

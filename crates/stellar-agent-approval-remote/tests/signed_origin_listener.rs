@@ -24,7 +24,7 @@ use stellar_agent_approval_remote::{
     test_helpers::{PinnedLeaf, pinned_leaf},
     tls,
 };
-use stellar_agent_approval_ui::{DecisionContext, MainnetPresenceConfig, PageIdentity};
+use stellar_agent_approval_ui::{DecisionContext, PageIdentity, PresenceConfig};
 use stellar_agent_core::approval::{
     ApprovalContext, PendingApproval, PendingApprovalStore, RemoteApprovalAuthority,
     protected_fixtures::{ProtectedConsentFixture, SIGNED_ORIGIN, SIGNED_RP_ID},
@@ -152,11 +152,11 @@ impl Fixture {
             remote.bind.parse().unwrap(),
             &remote,
             RemoteApprovalAuthority::for_profile(self.fixture.name()).unwrap(),
-            decision.with_mainnet_authority(self.fixture.authority()),
+            decision.with_presence_authority(self.fixture.authority()),
         )
         .await?;
         Ok(if one_shot {
-            config.with_one_shot(MainnetPresenceConfig {
+            config.with_one_shot(PresenceConfig {
                 intent: None,
                 entry: self.entry.clone(),
                 context,
@@ -438,8 +438,8 @@ fn edit_profile(
     profile
 }
 
-fn one_shot(f: &Fixture) -> MainnetPresenceConfig {
-    MainnetPresenceConfig {
+fn one_shot(f: &Fixture) -> PresenceConfig {
+    PresenceConfig {
         intent: None,
         entry: f.entry.clone(),
         context: ApprovalContext::from_profile(f.fixture.name(), f.fixture.profile()),
@@ -514,7 +514,7 @@ fn provision_foreign(f: &Fixture) {
         .unwrap()
         .load_current()
         .unwrap();
-    stellar_agent_core::approval::MainnetApprovalAuthority::for_profile("foreign")
+    stellar_agent_core::approval::PresenceApprovalAuthority::for_profile("foreign")
         .unwrap()
         .load_current()
         .unwrap();
@@ -622,14 +622,14 @@ async fn remote_start_checks_every_profile_before_bind() {
                             )
                             .unwrap()
                         }
-                        "authority" => config.decision_context.mainnet_authority = Some(
-                            stellar_agent_core::approval::MainnetApprovalAuthority::for_profile(
+                        "authority" => config.decision_context.presence_authority = Some(
+                            stellar_agent_core::approval::PresenceApprovalAuthority::for_profile(
                                 "foreign",
                             )
                             .unwrap(),
                         ),
                         "missing authority" => {
-                            config.decision_context.mainnet_authority = None;
+                            config.decision_context.presence_authority = None;
                             if chain.is_mainnet() {
                                 expected = "internal.unexpected_state";
                             }
@@ -702,7 +702,7 @@ async fn remote_start_checks_every_profile_before_bind() {
                         }
                         "inner context" => one.context.profile_name = "foreign".into(),
                         "inner authority" => {
-                            one.authority = stellar_agent_core::approval::MainnetApprovalAuthority::for_profile("foreign").unwrap();
+                            one.authority = stellar_agent_core::approval::PresenceApprovalAuthority::for_profile("foreign").unwrap();
                         }
                         "inner store" => one.store_path = f.files.path().join("foreign.json"),
                         "entry" => {
@@ -737,7 +737,7 @@ async fn remote_profile_directory_refuses_identical_copy() {
             })
         };
         let (_, _, mut decision) = f.unauthorized_parts_for_profile(&profile);
-        decision.mainnet_authority = protected.then(|| f.fixture.authority());
+        decision.presence_authority = protected.then(|| f.fixture.authority());
         let dir = f.files.path().join("foreign-profiles");
         stellar_agent_core::profile::loader::save_to_dir(f.fixture.name(), &profile, &dir).unwrap();
         let canonical = RemoteApprovalAuthority::for_profile(f.fixture.name()).unwrap();
@@ -778,12 +778,12 @@ async fn remote_standard_one_shot_reports_unsupported_before_inner_checks() {
         p["version"] = json!(2);
     });
     config.decision_context.context = ApprovalContext::from_profile(f.fixture.name(), &profile);
-    config.decision_context.mainnet_authority = None;
+    config.decision_context.presence_authority = None;
     let before = stellar_agent_approval_remote::consent_bind_attempts();
     let result = start_remote_serve(config.with_one_shot(one_shot(&f))).await;
     assert!(matches!(
         result,
-        Err(RemoteServeStartError::MainnetPresenceUnsupported)
+        Err(RemoteServeStartError::PresenceUnsupported)
     ));
     assert_eq!(
         stellar_agent_approval_remote::consent_bind_attempts(),
@@ -847,11 +847,11 @@ async fn remote_preparation_refuses_before_provisioning() {
             provision_foreign(&f);
             let (mut remote, _, mut decision) = f.unauthorized_parts();
             let mut authority = RemoteApprovalAuthority::for_profile(f.fixture.name()).unwrap();
-            decision.mainnet_authority = Some(f.fixture.authority());
+            decision.presence_authority = Some(f.fixture.authority());
             let mut expected = "approval.presence_policy_unavailable";
             match change {
                 "missing authority" => {
-                    decision.mainnet_authority = None;
+                    decision.presence_authority = None;
                     if chain.is_mainnet() {
                         expected = "internal.unexpected_state";
                     }
@@ -927,8 +927,8 @@ async fn remote_preparation_refuses_before_provisioning() {
                     expected = "internal.unexpected_state";
                 }
                 "foreign authority" => {
-                    decision.mainnet_authority = Some(
-                        stellar_agent_core::approval::MainnetApprovalAuthority::for_profile(
+                    decision.presence_authority = Some(
+                        stellar_agent_core::approval::PresenceApprovalAuthority::for_profile(
                             "foreign",
                         )
                         .unwrap(),
@@ -976,7 +976,7 @@ async fn remote_preparation_refuses_before_provisioning() {
         f.fixture.name(),
         authority.load_current().unwrap().profile(),
     );
-    decision.mainnet_authority = Some(f.fixture.authority());
+    decision.presence_authority = Some(f.fixture.authority());
     let before = stellar_agent_approval_remote::consent_bind_attempts();
     let error = RemoteServeConfig::from_profile(
         "127.0.0.1:0".parse().unwrap(),
@@ -1066,7 +1066,7 @@ async fn remote_prepared_start_rechecks_profile_policy_and_leaf() {
                         .key_pem
                         .into_bytes()
                 }
-                "authority" => config.decision_context.mainnet_authority = None,
+                "authority" => config.decision_context.presence_authority = None,
                 _ => unreachable!(),
             }
             let before = stellar_agent_approval_remote::consent_bind_attempts();
@@ -1118,7 +1118,7 @@ async fn remote_standard_prepared_tls_uses_current_bytes() {
             config.tls.key_pem.clear();
             refuses_without_bind(config, "internal.unexpected_state").await;
         } else if change == "stray authority" {
-            config.decision_context.mainnet_authority = Some(f.fixture.authority());
+            config.decision_context.presence_authority = Some(f.fixture.authority());
             refuses_without_bind(config, "approval.presence_policy_unavailable").await;
         } else {
             let handle = start_remote_serve(config).await.unwrap();
@@ -1231,7 +1231,7 @@ async fn remote_standalone_presence_refuses_before_bind() {
                 }
                 "authority" => {
                     one.authority =
-                        stellar_agent_core::approval::MainnetApprovalAuthority::for_profile(
+                        stellar_agent_core::approval::PresenceApprovalAuthority::for_profile(
                             "foreign",
                         )
                         .unwrap();
@@ -1384,7 +1384,7 @@ async fn protected_remote_transport_uses_signed_authority() {
                 decision.audit_writer,
                 None,
             )
-            .with_mainnet_authority(f.fixture.authority());
+            .with_presence_authority(f.fixture.authority());
         }
         let handle = start_remote_serve(config).await.unwrap();
         let mut browser = Browser::new(handle.local_addr(), SIGNED_ORIGIN);
@@ -1828,13 +1828,13 @@ async fn unprepared_or_late_config(f: &Fixture, construction: &str) -> RemoteSer
             bind,
             &remote.rp_id,
             authority,
-            decision.with_mainnet_authority(f.fixture.authority()),
+            decision.with_presence_authority(f.fixture.authority()),
             tls,
         );
     }
     assert!(matches!(
         RemoteServeConfig::from_profile(bind, &remote, authority, decision).await,
-        Err(RemoteServeStartError::MainnetPresenceUnsupported)
+        Err(RemoteServeStartError::PresenceUnsupported)
     ));
     let mut config = f.config(false).await.unwrap();
     config.tls = tls::ProvisionedTls {
@@ -1918,10 +1918,7 @@ async fn signed_policy_without_an_approval_origin_refuses_before_bind() {
     );
     let result = start_remote_serve(unprepared_or_late_config(&f, "unprepared").await).await;
     assert!(
-        matches!(
-            result,
-            Err(RemoteServeStartError::MainnetPresenceUnsupported)
-        ),
+        matches!(result, Err(RemoteServeStartError::PresenceUnsupported)),
         "{:?}",
         result.err()
     );
@@ -2236,7 +2233,7 @@ async fn sign_counter_create_check_update_matrix() {
             .unwrap();
         let expected = stellar_agent_core::approval::witness::ApprovalExpectation {
             kind: stellar_agent_core::approval::witness::ApprovedKind::Payment,
-            subject: stellar_agent_core::approval::mainnet_consent_subject(
+            subject: stellar_agent_core::approval::presence_consent_subject(
                 entry,
                 &f.fixture.binding(),
             )
@@ -2298,7 +2295,7 @@ async fn one_shot_listener_serves_only_the_selected_id() {
             &other.approval_nonce,
         )
     };
-    let digest = stellar_agent_core::approval::mainnet_consent_view_digest(
+    let digest = stellar_agent_core::approval::presence_consent_view_digest(
         &other,
         &f.fixture.binding(),
         &f.fixture.current_policy(),

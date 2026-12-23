@@ -234,7 +234,7 @@ fn verify(
         &blob,
         &ApprovalExpectation {
             kind: ApprovedKind::Payment,
-            subject: stellar_agent_core::approval::mainnet_consent_subject(
+            subject: stellar_agent_core::approval::presence_consent_subject(
                 entry,
                 &f.fixture.binding(),
             )
@@ -509,7 +509,7 @@ pub(super) async fn commit(f: &Fixture) {
             ApprovalRecorder, BusinessId, ConsentRow, IntentSlot, OpenOutcome, OpenRequest,
             OperationKind, OperationRecorder, OperationTool,
         };
-        let subject = stellar_agent_core::approval::mainnet_consent_subject(
+        let subject = stellar_agent_core::approval::presence_consent_subject(
             &entry,
             &stellar_agent_core::approval::AttestationBinding::new(
                 f.fixture.name(),

@@ -1288,7 +1288,7 @@ fn resolver_approval_kinds_follow_protected_testnet() {
             f.entry(kind, 600_000)
         };
         let subject =
-            stellar_agent_core::approval::presence::mainnet_consent_subject(&entry, &f.binding())
+            stellar_agent_core::approval::presence::presence_consent_subject(&entry, &f.binding())
                 .unwrap();
         let (inbox, blob) = f.consent(&entry);
         let blob = base64::engine::general_purpose::URL_SAFE_NO_PAD

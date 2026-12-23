@@ -768,7 +768,7 @@ fn strict_inbox(
         &fx.fixture.binding(),
         Surface::Cli,
         audit,
-        ConsentAuthorization::Mainnet {
+        ConsentAuthorization::Presence {
             presence: fx.fixture.presence(&fx.entry, &policy),
             policy: &policy,
         },

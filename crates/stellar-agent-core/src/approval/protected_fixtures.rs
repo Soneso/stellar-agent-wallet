@@ -6,9 +6,9 @@
 //! profile under `profiles/`, the owner public key, attestation key and
 //! enablement nonce in the mock keyring, and a policy signed by a fixed owner
 //! seed under `policies/`, pinned by a first load. Every consent it produces
-//! runs the production path: a challenge from [`super::issue_mainnet_presence`],
+//! runs the production path: a challenge from [`super::issue_presence`],
 //! an assertion from the test-support authenticator over that challenge, and
-//! [`super::verify_mainnet_presence`]. Nothing here builds a verified value
+//! [`super::verify_presence`]. Nothing here builds a verified value
 //! directly.
 //!
 //! The fixture sets a process-wide environment variable and installs a fresh
@@ -35,11 +35,10 @@ use super::attest::{ConsentAudit, ConsentAuthorization, Surface, attest_and_pers
 use super::attestation::{AttestationBinding, AttestedApprover};
 use super::intent::{ClassicIntent, IntentAsset, IntentBase, IntentPayload, MemoFact};
 use super::presence::{
-    PendingMainnetPresence, PresenceListener, VerifiedMainnetPresence,
-    issue_mainnet_intent_presence, issue_mainnet_presence, mainnet_presence_origin,
-    verify_mainnet_presence,
+    PendingPresence, PresenceListener, VerifiedPresence, issue_intent_presence, issue_presence,
+    presence_origin, verify_presence,
 };
-use super::presence_policy::MainnetApprovalAuthority;
+use super::presence_policy::PresenceApprovalAuthority;
 use super::store::{PendingApproval, PendingApprovalStore};
 use super::subject::SubjectKind;
 use crate::audit_log::writer::AuditWriter;
@@ -419,7 +418,7 @@ impl ProtectedConsentFixture {
     /// The expected origin of the fixture's ceremonies.
     #[must_use]
     pub fn origin() -> String {
-        mainnet_presence_origin(ORIGIN_PORT)
+        presence_origin(ORIGIN_PORT)
     }
 
     /// Stores `seed` and its owner-signed agent identity, as the enrollment
@@ -490,8 +489,8 @@ impl ProtectedConsentFixture {
     ///
     /// Panics when the name is refused, which no fixture name is.
     #[must_use]
-    pub fn authority(&self) -> MainnetApprovalAuthority {
-        MainnetApprovalAuthority::for_profile(&self.name).expect("fixture profile name")
+    pub fn authority(&self) -> PresenceApprovalAuthority {
+        PresenceApprovalAuthority::for_profile(&self.name).expect("fixture profile name")
     }
 
     /// The current verified policy, loaded as a challenge issuer loads it.
@@ -753,9 +752,9 @@ impl ProtectedConsentFixture {
         entry: &PendingApproval,
         policy: &VerifiedPolicy,
         intent: &ClassicIntent,
-    ) -> VerifiedMainnetPresence {
+    ) -> VerifiedPresence {
         let origin = Self::origin();
-        let pending = issue_mainnet_intent_presence(
+        let pending = issue_intent_presence(
             entry,
             &self.binding(),
             policy,
@@ -766,7 +765,7 @@ impl ProtectedConsentFixture {
         )
         .expect("issue an intent challenge");
         let assertion = Self::sign(&fixture_authenticator(), &pending);
-        verify_mainnet_presence(
+        verify_presence(
             pending,
             Self::input(&assertion),
             crate::timefmt::now_unix_ms().expect("clock"),
@@ -825,13 +824,9 @@ impl ProtectedConsentFixture {
     ///
     /// Panics when the issuer refuses.
     #[must_use]
-    pub fn challenge(
-        &self,
-        entry: &PendingApproval,
-        policy: &VerifiedPolicy,
-    ) -> PendingMainnetPresence {
+    pub fn challenge(&self, entry: &PendingApproval, policy: &VerifiedPolicy) -> PendingPresence {
         let now_ms = crate::timefmt::now_unix_ms().expect("clock");
-        issue_mainnet_presence(
+        issue_presence(
             entry,
             &self.binding(),
             policy,
@@ -848,7 +843,7 @@ impl ProtectedConsentFixture {
     ///
     /// Panics when the options carry no canonical challenge.
     #[must_use]
-    pub fn challenge_bytes(pending: &PendingMainnetPresence) -> [u8; 32] {
+    pub fn challenge_bytes(pending: &PendingPresence) -> [u8; 32] {
         URL_SAFE_NO_PAD
             .decode(pending.options().challenge)
             .expect("canonical challenge")
@@ -859,14 +854,11 @@ impl ProtectedConsentFixture {
     /// `authenticator`'s assertion with UP and UV over `pending`'s challenge
     /// at the fixture origin.
     #[must_use]
-    pub fn sign(
-        authenticator: &TestAuthenticator,
-        pending: &PendingMainnetPresence,
-    ) -> TestAssertion {
+    pub fn sign(authenticator: &TestAuthenticator, pending: &PendingPresence) -> TestAssertion {
         authenticator.assert(
             Self::challenge_bytes(pending),
             &Self::origin(),
-            super::presence::MAINNET_APPROVAL_RP_ID,
+            super::presence::PRESENCE_RP_ID,
             FLAG_UP | FLAG_UV,
             1,
         )
@@ -877,7 +869,7 @@ impl ProtectedConsentFixture {
     #[must_use]
     pub fn sign_issued(
         authenticator: &TestAuthenticator,
-        pending: &PendingMainnetPresence,
+        pending: &PendingPresence,
     ) -> TestAssertion {
         authenticator.assert(
             Self::challenge_bytes(pending),
@@ -917,10 +909,10 @@ impl ProtectedConsentFixture {
         entry: &PendingApproval,
         policy: &VerifiedPolicy,
         authenticator: &TestAuthenticator,
-    ) -> VerifiedMainnetPresence {
+    ) -> VerifiedPresence {
         let pending = self.challenge(entry, policy);
         let assertion = Self::sign(authenticator, &pending);
-        verify_mainnet_presence(
+        verify_presence(
             pending,
             Self::input(&assertion),
             crate::timefmt::now_unix_ms().expect("clock"),
@@ -931,11 +923,7 @@ impl ProtectedConsentFixture {
 
     /// [`Self::presence_by`] with the fixture credential.
     #[must_use]
-    pub fn presence(
-        &self,
-        entry: &PendingApproval,
-        policy: &VerifiedPolicy,
-    ) -> VerifiedMainnetPresence {
+    pub fn presence(&self, entry: &PendingApproval, policy: &VerifiedPolicy) -> VerifiedPresence {
         self.presence_by(entry, policy, &fixture_authenticator())
     }
 
@@ -974,11 +962,11 @@ impl ProtectedConsentFixture {
     fn consent_with(
         &self,
         entry: &PendingApproval,
-        presence_for: impl FnOnce(&VerifiedPolicy) -> VerifiedMainnetPresence,
+        presence_for: impl FnOnce(&VerifiedPolicy) -> VerifiedPresence,
     ) -> (PendingApprovalStore, Option<String>) {
         let policy = self.current_policy();
         let presence = presence_for(&policy);
-        let authorization = ConsentAuthorization::Mainnet {
+        let authorization = ConsentAuthorization::Presence {
             presence,
             policy: &policy,
         };

@@ -525,7 +525,7 @@ test("a page without a proof sends no activity", () => {
   assert.equal(page.fetches.length, 0);
 });
 
-const MAINNET_ENROLL_PROOF_KEY = "stellar-agent-mainnet-approval-enroll-session-proof";
+const PRESENCE_ENROLL_PROOF_KEY = "stellar-agent-mainnet-approval-enroll-session-proof";
 const CODE_SCRIPT = "../operator_enroll/web/operator-enroll-code.js";
 
 function proofPage(island) {
@@ -544,7 +544,7 @@ test("the code form posts the code, stores the proof of the reply and opens /enr
   const page = codePage(() => Promise.resolve({
     ok: true,
     status: 200,
-    text: () => Promise.resolve(proofPage({ proof: PROOF, storageKey: MAINNET_ENROLL_PROOF_KEY, next: "/enroll" })),
+    text: () => Promise.resolve(proofPage({ proof: PROOF, storageKey: PRESENCE_ENROLL_PROOF_KEY, next: "/enroll" })),
   }));
   page.byId["code-input"].value = " 1234 5678 ";
   page.byId["code-btn"].listeners.click[0]();
@@ -555,14 +555,14 @@ test("the code form posts the code, stores the proof of the reply and opens /enr
   assert.equal(post.init.method, "POST");
   assert.equal(post.init.headers["content-type"], "application/json");
   assert.deepEqual(JSON.parse(post.init.body), { code: "12345678" });
-  assert.equal(page.stored.get(MAINNET_ENROLL_PROOF_KEY), PROOF);
-  assert.deepEqual(page.log, [["setItem", MAINNET_ENROLL_PROOF_KEY], ["replace", "/enroll"]]);
+  assert.equal(page.stored.get(PRESENCE_ENROLL_PROOF_KEY), PROOF);
+  assert.deepEqual(page.log, [["setItem", PRESENCE_ENROLL_PROOF_KEY], ["replace", "/enroll"]]);
 });
 
 for (const [name, island] of [
   ["another storage key", { proof: PROOF, storageKey: ENROLL_PROOF_KEY, next: "/enroll" }],
-  ["another landing", { proof: PROOF, storageKey: MAINNET_ENROLL_PROOF_KEY, next: "/inbox" }],
-  ["no proof", { storageKey: MAINNET_ENROLL_PROOF_KEY, next: "/enroll" }],
+  ["another landing", { proof: PROOF, storageKey: PRESENCE_ENROLL_PROOF_KEY, next: "/inbox" }],
+  ["no proof", { storageKey: PRESENCE_ENROLL_PROOF_KEY, next: "/enroll" }],
 ]) {
   test(`the code form stores nothing and stays for ${name}`, async () => {
     const page = codePage(() => Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(proofPage(island)) }));

@@ -2,21 +2,21 @@
 // data-purpose="mainnet-approval"; the page then stores and reads its own
 // session proof key and derives the confirmation code under the mainnet
 // domain. The vectors are those of the Rust test
-// `mainnet_confirmation_code_vectors_match_browser`: challenge 0x00..0x1f,
+// `presence_confirmation_code_vectors_match_browser`: challenge 0x00..0x1f,
 // credential ID sixteen 0xa5 bytes, key 0x04 followed by 0x01..0x40.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { b64url, browser, jsonReply, until } from "./browser_harness.mjs";
 
-const MAINNET_PROOF_KEY = "stellar-agent-mainnet-approval-enroll-session-proof";
+const PRESENCE_ENROLL_PROOF_KEY = "stellar-agent-mainnet-approval-enroll-session-proof";
 const OPERATOR_PROOF_KEY = "stellar-agent-operator-enroll-session-proof";
 const PROOF = "cd".repeat(32);
 
 const VECTOR_CHALLENGE = Uint8Array.from({ length: 32 }, (_, i) => i);
 const VECTOR_ID = new Uint8Array(16).fill(0xa5);
 const VECTOR_KEY = Uint8Array.from({ length: 65 }, (_, i) => (i === 0 ? 4 : i));
-const MAINNET_CODE = "415b-db8a-ac00-4222";
+const PRESENCE_CODE = "415b-db8a-ac00-4222";
 const OPERATOR_CODE = "305b-4244-62ef-fd53";
 
 function credential({ id = VECTOR_ID, key = VECTOR_KEY } = {}) {
@@ -50,7 +50,7 @@ function server(challenge = VECTOR_CHALLENGE, rpId = "localhost") {
   };
 }
 
-function mainnetPage(storage, { challenge, id, key, rpId = "localhost", reply, credential: makeCred, attributes } = {}) {
+function presencePage(storage, { challenge, id, key, rpId = "localhost", reply, credential: makeCred, attributes } = {}) {
   const page = browser({
     islands: { "enroll-data": { csrfToken: "f".repeat(64), rpId } },
     attributes: attributes ?? { "enroll-data": { "data-purpose": "mainnet-approval" } },
@@ -65,11 +65,11 @@ function mainnetPage(storage, { challenge, id, key, rpId = "localhost", reply, c
 }
 
 test("the mainnet page shows the mainnet code and names the owner's signature", async () => {
-  const page = mainnetPage({ [MAINNET_PROOF_KEY]: PROOF });
+  const page = presencePage({ [PRESENCE_ENROLL_PROOF_KEY]: PROOF });
   page.byId["enroll-btn"].listeners.click[0]();
   await until(() => page.byId["confirmation-code"].textContent !== "", "the mainnet confirmation code");
-  assert.equal(page.byId["confirmation-code"].textContent, MAINNET_CODE);
-  assert.notEqual(MAINNET_CODE, OPERATOR_CODE);
+  assert.equal(page.byId["confirmation-code"].textContent, PRESENCE_CODE);
+  assert.notEqual(PRESENCE_CODE, OPERATOR_CODE);
   const [challenge, posted] = page.fetches;
   assert.equal(challenge.init.headers["x-session-proof"], PROOF);
   assert.equal(posted.init.headers["x-session-proof"], PROOF);
@@ -87,7 +87,7 @@ for (const [name, setup, code] of [
   ["credential ID length", { id: new Uint8Array(32).fill(0xa5) }, "1c3b-c8a8-faf5-58cb"],
 ]) {
   test(`the mainnet code changes with the ${name}, as the Rust vectors do`, async () => {
-    const page = mainnetPage({ [MAINNET_PROOF_KEY]: PROOF }, setup);
+    const page = presencePage({ [PRESENCE_ENROLL_PROOF_KEY]: PROOF }, setup);
     page.byId["enroll-btn"].listeners.click[0]();
     await until(() => page.byId["confirmation-code"].textContent !== "", `the mainnet code for ${name}`);
     assert.equal(page.byId["confirmation-code"].textContent, code);
@@ -95,7 +95,7 @@ for (const [name, setup, code] of [
 }
 
 test("the operator enrollment proof does not open a mainnet ceremony", async () => {
-  const page = mainnetPage({ [OPERATOR_PROOF_KEY]: PROOF });
+  const page = presencePage({ [OPERATOR_PROOF_KEY]: PROOF });
   page.byId["enroll-btn"].listeners.click[0]();
   await until(() => /no wallet session/.test(page.byId.status.textContent), "the missing mainnet proof status");
   assert.equal(page.credentialCalls.length, 0);
@@ -118,8 +118,8 @@ for (const [originName, rpId] of [
       }
       return jsonReply(200, { status: "awaiting_confirmation" });
     };
-    const page = mainnetPage(
-      { [MAINNET_PROOF_KEY]: PROOF },
+    const page = presencePage(
+      { [PRESENCE_ENROLL_PROOF_KEY]: PROOF },
       {
         rpId,
         reply,
@@ -157,7 +157,7 @@ for (const [originName, rpId] of [
     await until(() => page.byId["confirmation-code"].textContent !== "", `the ${originName} confirmation code`);
     assert.equal(btn.disabled, true);
     const statusAfterSuccess = page.byId.status.textContent;
-    assert.equal(page.byId["confirmation-code"].textContent, MAINNET_CODE);
+    assert.equal(page.byId["confirmation-code"].textContent, PRESENCE_CODE);
     assert.match(statusAfterSuccess, /Awaiting confirmation/);
     assert.match(statusAfterSuccess, /at the terminal/);
 
@@ -165,14 +165,14 @@ for (const [originName, rpId] of [
     assert.equal(page.fetches.length, 2);
     assert.equal(page.credentialCalls.length, 1);
     assert.equal(btn.disabled, true);
-    assert.equal(page.byId["confirmation-code"].textContent, MAINNET_CODE);
+    assert.equal(page.byId["confirmation-code"].textContent, PRESENCE_CODE);
     assert.equal(page.byId.status.textContent, statusAfterSuccess);
   });
 
   test(`mainnet ${originName} enrollment re-enables Create passkey on rejection and allows a retry`, async () => {
     let tries = 0;
-    const page = mainnetPage(
-      { [MAINNET_PROOF_KEY]: PROOF },
+    const page = presencePage(
+      { [PRESENCE_ENROLL_PROOF_KEY]: PROOF },
       {
         rpId,
         credential: () => {
@@ -196,25 +196,25 @@ for (const [originName, rpId] of [
     assert.equal(btn.disabled, true);
     await until(() => page.byId["confirmation-code"].textContent !== "", `the ${originName} retry confirmation code`);
     assert.equal(btn.disabled, true);
-    assert.equal(page.byId["confirmation-code"].textContent, MAINNET_CODE);
+    assert.equal(page.byId["confirmation-code"].textContent, PRESENCE_CODE);
     assert.equal(page.credentialCalls[1].publicKey.rp.id, rpId);
   });
 
   test(`mainnet ${originName} enrollment early returns leave Create passkey enabled`, () => {
-    const blank = mainnetPage({ [MAINNET_PROOF_KEY]: PROOF }, { rpId });
+    const blank = presencePage({ [PRESENCE_ENROLL_PROOF_KEY]: PROOF }, { rpId });
     blank.byId["label-input"].value = "   ";
     blank.byId["enroll-btn"].listeners.click[0]();
     assert.equal(blank.byId.status.textContent, "Enter a label first.");
     assert.notEqual(blank.byId["enroll-btn"].disabled, true);
     assert.equal(blank.fetches.length, 0);
 
-    const noProof = mainnetPage({}, { rpId });
+    const noProof = presencePage({}, { rpId });
     noProof.byId["enroll-btn"].listeners.click[0]();
     assert.match(noProof.byId.status.textContent, /no wallet session/);
     assert.notEqual(noProof.byId["enroll-btn"].disabled, true);
     assert.equal(noProof.fetches.length, 0);
 
-    const noPurpose = mainnetPage({ [MAINNET_PROOF_KEY]: PROOF }, { rpId, attributes: {} });
+    const noPurpose = presencePage({ [PRESENCE_ENROLL_PROOF_KEY]: PROOF }, { rpId, attributes: {} });
     noPurpose.byId["enroll-btn"].listeners.click[0]();
     assert.match(noPurpose.byId.status.textContent, /no enrollment purpose/);
     assert.notEqual(noPurpose.byId["enroll-btn"].disabled, true);
@@ -262,7 +262,7 @@ function consentPage({ webauthn = true, failure, mode = "one_shot", replies = {}
   return page;
 }
 test("the consent page requests pinned UV only on a trusted click and posts raw bytes", async () => {
-  const page = consentPage(); page.run("./mainnet-presence.js");
+  const page = consentPage(); page.run("./presence.js");
   assert.equal(page.fetches.length, 0);
   assert.deepEqual(page.intervals.map(({ callback, ms }) => [callback.name, ms]), [["refreshTimestamps", 1000]]);
   await page.byId["presence-approve"].listeners.click[0]({ isTrusted: false });
@@ -282,7 +282,7 @@ test("the consent page requests pinned UV only on a trusted click and posts raw 
 test("the consent page asks for the relying-party ID the challenge names", async () => {
   const signed = { ...CHALLENGE_REPLY, rp_id: "approve.example.invalid" };
   const page = consentPage({ replies: { challenge: () => jsonReply(200, signed) } });
-  page.run("./mainnet-presence.js");
+  page.run("./presence.js");
   await page.byId["presence-approve"].listeners.click[0]({ isTrusted: true });
   assert.equal(page.credentialCalls.length, 1);
   assert.equal(page.credentialCalls[0].publicKey.rpId, "approve.example.invalid");
@@ -291,14 +291,14 @@ test("a challenge reply without a relying-party ID opens no ceremony", async () 
   const unnamed = { ...CHALLENGE_REPLY };
   delete unnamed.rp_id;
   const page = consentPage({ replies: { challenge: () => jsonReply(200, unnamed) } });
-  page.run("./mainnet-presence.js");
+  page.run("./presence.js");
   await page.byId["presence-approve"].listeners.click[0]({ isTrusted: true });
   assert.equal(page.credentialCalls.length, 0);
   assert.ok(page.fetches.every(({url}) => !url.endsWith("assertion")));
 });
 for (const [setup, reason] of [[{ webauthn: false }, "browser_unavailable"], [{ failure: "NotAllowedError" }, "authenticator_canceled"], [{ failure: "SecurityError" }, "browser_unavailable"]]) {
   test(`the consent page cancels safely with ${reason} ${JSON.stringify(setup)}`, async () => {
-    const page = consentPage(setup); page.run("./mainnet-presence.js");
+    const page = consentPage(setup); page.run("./presence.js");
     await page.byId["presence-approve"].listeners.click[0]({ isTrusted: true });
     assert.equal(JSON.parse(page.fetches.at(-1).init.body).reason, reason);
     assert.ok(page.fetches.every(({url}) => !url.endsWith("assertion")));
@@ -306,14 +306,14 @@ for (const [setup, reason] of [[{ webauthn: false }, "browser_unavailable"], [{ 
   });
 }
 test("the explicit consent cancel button sends operator_cancel", async () => {
-  const page = consentPage(); page.run("./mainnet-presence.js");
+  const page = consentPage(); page.run("./presence.js");
   await page.byId["presence-cancel"].listeners.click[0]({ isTrusted: true });
   assert.equal(JSON.parse(page.fetches[0].init.body).reason, "operator_cancel");
   assert.equal(page.credentialCalls.length, 0);
 });
 test("an inbox approval renders the recorded attestation with the shared renderer", async () => {
   const page = consentPage({ mode: "inbox", replies: { assertion: () => jsonReply(200, { status: "attested", attestation: "BLOB", expires_at_unix_ms: 7 }) } });
-  page.run("./mainnet-presence.js");
+  page.run("./presence.js");
   assert.equal(page.byId["presence-reject"].listeners.click.length, 1);
   await page.byId["presence-approve"].listeners.click[0]({ isTrusted: true });
   const result = page.byId["presence-result"];
@@ -326,7 +326,7 @@ test("an inbox approval renders the recorded attestation with the shared rendere
 });
 test("a ceremony approval keeps its fixed text and names the command", async () => {
   const page = consentPage({ replies: { assertion: () => jsonReply(200, { status: "presence_verified", request_id: "request" }) } });
-  page.run("./mainnet-presence.js");
+  page.run("./presence.js");
   await page.byId["presence-approve"].listeners.click[0]({ isTrusted: true });
   assert.equal(page.byId["presence-result"].textContent, "Presence verified. Check the command result.");
   assert.equal(page.byId["presence-result"].children.length, 0);
@@ -334,7 +334,7 @@ test("a ceremony approval keeps its fixed text and names the command", async () 
 for (const action of ["challenge", "assertion"]) {
   test(`the ${action} reply without a JSON body shows the ended session, never the parser text`, async () => {
     const page = consentPage({ mode: "inbox", replies: { [action]: () => bareReply(404) } });
-    page.run("./mainnet-presence.js");
+    page.run("./presence.js");
     await page.byId["presence-approve"].listeners.click[0]({ isTrusted: true });
     assert.equal(page.byId["presence-result"].textContent, SESSION_ENDED);
     assert.doesNotMatch(page.byId["presence-result"].textContent, /JSON|Unexpected/);
@@ -344,13 +344,13 @@ for (const action of ["challenge", "assertion"]) {
 }
 test("a cancel reply without a JSON body shows the ended session", async () => {
   const page = consentPage({ replies: { cancel: () => bareReply(404) } });
-  page.run("./mainnet-presence.js");
+  page.run("./presence.js");
   await page.byId["presence-cancel"].listeners.click[0]({ isTrusted: true });
   assert.equal(page.byId["presence-result"].textContent, SESSION_ENDED);
 });
 test("the inbox Reject posts the guarded rejection and renders it as not recorded", async () => {
   const page = consentPage({ mode: "inbox", replies: { reject: () => jsonReply(200, { status: "rejected" }) } });
-  page.run("./mainnet-presence.js");
+  page.run("./presence.js");
   await page.byId["presence-reject"].listeners.click[0]({ isTrusted: false });
   assert.equal(page.fetches.length, 0);
   await page.byId["presence-reject"].listeners.click[0]({ isTrusted: true });
@@ -367,14 +367,14 @@ test("the inbox Reject posts the guarded rejection and renders it as not recorde
 });
 test("a refused inbox rejection renders the server code", async () => {
   const page = consentPage({ mode: "inbox", replies: { reject: () => jsonReply(409, { error: "approval.presence_changed", message: "changed" }) } });
-  page.run("./mainnet-presence.js");
+  page.run("./presence.js");
   await page.byId["presence-reject"].listeners.click[0]({ isTrusted: true });
   assert.equal(page.byId["presence-result"].children[0].textContent, "Not recorded: approval.presence_changed");
   assert.notEqual(page.byId["presence-approve"].disabled, true);
 });
 test("a challenge reply that carries an entry outcome is rendered as not recorded", async () => {
   const page = consentPage({ mode: "inbox", replies: { challenge: () => jsonReply(200, { status: "expired" }) } });
-  page.run("./mainnet-presence.js");
+  page.run("./presence.js");
   await page.byId["presence-approve"].listeners.click[0]({ isTrusted: true });
   assert.equal(page.credentialCalls.length, 0);
   assert.equal(page.byId["presence-result"].children[0].textContent, "Not recorded: expired");
@@ -382,7 +382,7 @@ test("a challenge reply that carries an entry outcome is rendered as not recorde
 test("a signed-origin Reject runs the ceremony and posts its assertion with the rejection", async () => {
   const signed = { ...CHALLENGE_REPLY, rp_id: "approve.example.invalid" };
   const page = consentPage({ mode: "inbox", signedOrigin: true, replies: { challenge: () => jsonReply(200, signed), reject: () => jsonReply(200, { status: "rejected" }) } });
-  page.run("./mainnet-presence.js");
+  page.run("./presence.js");
   await page.byId["presence-reject"].listeners.click[0]({ isTrusted: false });
   assert.equal(page.fetches.length, 0);
   await page.byId["presence-reject"].listeners.click[0]({ isTrusted: true });
@@ -402,7 +402,7 @@ test("a signed-origin Reject runs the ceremony and posts its assertion with the 
 });
 test("a signed-origin Reject whose ceremony is canceled posts no rejection", async () => {
   const page = consentPage({ mode: "inbox", signedOrigin: true, failure: "NotAllowedError" });
-  page.run("./mainnet-presence.js");
+  page.run("./presence.js");
   await page.byId["presence-reject"].listeners.click[0]({ isTrusted: true });
   assert.ok(page.fetches.every(({ url }) => !url.endsWith("/reject")));
   assert.equal(JSON.parse(page.fetches.at(-1).init.body).reason, "authenticator_canceled");
@@ -412,7 +412,7 @@ test("a signed-origin Reject whose ceremony is canceled posts no rejection", asy
 
 test("an inbox authenticator cancel leaves both decisions available for a new ceremony", async () => {
   const page = consentPage({ mode: "inbox", failure: "NotAllowedError" });
-  page.run("./mainnet-presence.js");
+  page.run("./presence.js");
   await page.byId["presence-approve"].listeners.click[0]({ isTrusted: true });
   assert.equal(page.byId["presence-result"].textContent, "Protected consent is canceled; no approval is recorded.");
   assert.equal(page.byId["presence-approve"].disabled, false);
@@ -425,7 +425,7 @@ test("an inbox authenticator cancel leaves both decisions available for a new ce
 test("a double click sends one cancel while Cancel is disabled", async () => {
   let complete;
   const page = consentPage({ replies: { cancel: () => new Promise((resolve) => { complete = resolve; }) } });
-  page.run("./mainnet-presence.js");
+  page.run("./presence.js");
   const click = page.byId["presence-cancel"].listeners.click[0];
   const first = click({ isTrusted: true });
   assert.equal(page.byId["presence-cancel"].disabled, true);
@@ -439,7 +439,7 @@ test("a double click sends one cancel while Cancel is disabled", async () => {
 
 test("a failed cancel re-enables Cancel and allows a retry", async () => {
   const page = consentPage({ replies: { cancel: () => jsonReply(503, { message: "Try again." }) } });
-  page.run("./mainnet-presence.js");
+  page.run("./presence.js");
   const click = page.byId["presence-cancel"].listeners.click[0];
   await click({ isTrusted: true });
   assert.equal(page.byId["presence-cancel"].disabled, false);
@@ -452,7 +452,7 @@ for (const action of ["challenge", "assertion"]) {
   for (const status of ["expired", "already_resolved", "not_found", "rejected"]) {
     test(`a final ${status} ${action} reply disables both inbox decisions`, async () => {
       const page = consentPage({ mode: "inbox", replies: { [action]: () => jsonReply(200, { status }) } });
-      page.run("./mainnet-presence.js");
+      page.run("./presence.js");
       await page.byId["presence-approve"].listeners.click[0]({ isTrusted: true });
       assert.equal(page.byId["presence-approve"].disabled, true);
       assert.equal(page.byId["presence-reject"].disabled, true);
@@ -469,7 +469,7 @@ for (const action of ["challenge", "assertion"]) {
   ]) {
     test(`an ${name} ${action} reply keeps both inbox decisions available`, async () => {
       const page = consentPage({ mode: "inbox", replies: { [action]: () => jsonReply(code, value) } });
-      page.run("./mainnet-presence.js");
+      page.run("./presence.js");
       await page.byId["presence-approve"].listeners.click[0]({ isTrusted: true });
       assert.equal(page.byId["presence-approve"].disabled, false);
       assert.notEqual(page.byId["presence-reject"].disabled, true);
@@ -490,7 +490,7 @@ for (const [outcome, setup, clicked] of [
 ]) {
   test(`all decision buttons are disabled after ${outcome}`, async () => {
     const page = consentPage({ ...setup, allButtons: true });
-    page.run("./mainnet-presence.js");
+    page.run("./presence.js");
     await page.byId[`presence-${clicked}`].listeners.click[0]({ isTrusted: true });
     for (const action of ["approve", "cancel", "reject"]) {
       assert.equal(page.byId[`presence-${action}`].disabled, true, action);
@@ -507,7 +507,7 @@ test("a retryable approval failure re-enables Approve", async () => {
   const page = consentPage({ allButtons: true, replies: {
     assertion: () => jsonReply(503, { message: "Try again." }),
   } });
-  page.run("./mainnet-presence.js");
+  page.run("./presence.js");
   await page.byId["presence-approve"].listeners.click[0]({ isTrusted: true });
   assert.equal(page.byId["presence-approve"].disabled, false);
   assert.notEqual(page.byId["presence-cancel"].disabled, true);
@@ -521,7 +521,7 @@ test("an unrecognized inbox assertion response leaves Approve available", async 
   const page = consentPage({ mode: "inbox", allButtons: true, replies: {
     assertion: () => jsonReply(200, {}),
   } });
-  page.run("./mainnet-presence.js");
+  page.run("./presence.js");
   await page.byId["presence-approve"].listeners.click[0]({ isTrusted: true });
   assert.equal(page.byId["presence-approve"].disabled, false);
   assert.notEqual(page.byId["presence-cancel"].disabled, true);

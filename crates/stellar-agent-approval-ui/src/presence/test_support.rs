@@ -148,7 +148,7 @@ impl PresenceClient {
     /// consent page path, or whose consent page is not that of `nonce`.
     pub async fn connect(url: &str, nonce: &str) -> io::Result<Self> {
         let session = bootstrap(url).await?;
-        if session.storage_key != SessionPurpose::MainnetPresence.proof_storage_key()
+        if session.storage_key != SessionPurpose::Presence.proof_storage_key()
             || !is_consent_path(&session.next)
             || session.next != super::one_shot_destination(nonce)
         {

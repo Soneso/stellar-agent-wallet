@@ -1437,7 +1437,7 @@ async fn cli_value_later_readiness_failure_blocks_signing() {
             // 2. Open a SlotKind::Envelope record with the exact same operation identity and envelope.
             let profile = fixture.profile();
             let verified =
-                stellar_agent_core::approval::MainnetApprovalAuthority::for_profile(name)
+                stellar_agent_core::approval::PresenceApprovalAuthority::for_profile(name)
                     .unwrap()
                     .load_current()
                     .unwrap()
@@ -1995,7 +1995,7 @@ async fn classic_public_send_margin_matrix() {
 
             let profile = fixture.profile();
             let verified =
-                stellar_agent_core::approval::MainnetApprovalAuthority::for_profile(name)
+                stellar_agent_core::approval::PresenceApprovalAuthority::for_profile(name)
                     .unwrap()
                     .load_current()
                     .unwrap()

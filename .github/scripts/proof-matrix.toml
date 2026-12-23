@@ -325,7 +325,7 @@
 # stellar-agent-approval-remote / lib /
 # routes::tests::ordinary_remote_switch_to_protected_refuses_without_effects
 # routes::tests::signed_live_scope_and_login_gate
-# mainnet_presence_tests::remote_security_identity_refuses_substitution
+# presence_tests::remote_security_identity_refuses_substitution
 # stellar-agent-approval-remote / test:signed_origin_listener /
 # remote_start_checks_every_profile_before_bind
 # remote_profile_directory_refuses_identical_copy
@@ -2004,7 +2004,7 @@ tests = [
 claim = "remote.refused_without_signed_origin"
 rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit", "mcp.x402_create_payment", "mcp.x402_authenticated_payment", "cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
 tests = [
-  { package = "stellar-agent-approval-remote", target = "lib", name = "mainnet_presence_tests::mainnet_remote_refuses_before_bind" },
+  { package = "stellar-agent-approval-remote", target = "lib", name = "presence_tests::mainnet_remote_refuses_before_bind" },
   { package = "stellar-agent-approval-remote", target = "test:signed_origin_listener", name = "remote_preparation_refuses_before_provisioning" },
   { package = "stellar-agent-approval-remote", target = "test:signed_origin_listener", name = "remote_start_checks_every_profile_before_bind" },
 ]
@@ -2309,7 +2309,7 @@ tests = [
 claim = "remote.refused_without_signed_origin"
 rows = ["mcp.toolset_pay_commit"]
 tests = [
-  { package = "stellar-agent-approval-remote", target = "lib", name = "mainnet_presence_tests::mainnet_remote_refuses_before_bind" },
+  { package = "stellar-agent-approval-remote", target = "lib", name = "presence_tests::mainnet_remote_refuses_before_bind" },
   { package = "stellar-agent-approval-remote", target = "test:signed_origin_listener", name = "remote_preparation_refuses_before_provisioning" },
   { package = "stellar-agent-approval-remote", target = "test:signed_origin_listener", name = "remote_start_checks_every_profile_before_bind" },
 ]

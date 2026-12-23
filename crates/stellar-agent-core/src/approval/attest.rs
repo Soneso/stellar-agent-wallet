@@ -27,8 +27,8 @@
 //!
 //! # Mainnet consent
 //!
-//! A mainnet binding admits only an authorization that carries a
-//! [`VerifiedMainnetPresence`] and the current owner-signed policy. A
+//! A protected binding admits only an authorization that carries a
+//! [`VerifiedPresence`] and the current owner-signed policy. A
 //! [`ConsentAuthorization::Standard`] approver refuses with
 //! `approval.presence_required` before the key is read, a row is written or
 //! anything is persisted, in every build. The mainnet path rechecks the
@@ -70,7 +70,7 @@ use super::attestation::{
     compute_trustline_clawback_opt_in_digest,
 };
 use super::error::ApprovalError;
-use super::presence::{MAINNET_CHAIN_ID, VerifiedMainnetPresence};
+use super::presence::{MAINNET_CHAIN_ID, VerifiedPresence};
 use super::publication::{ConsentPublicationV1, PublicationFacts};
 use super::store::{ApprovalKind, PendingApproval, PendingApprovalStore};
 use super::subject::{SubjectKind, approval_subject_classic};
@@ -611,7 +611,7 @@ enum AttestationPersistence<'a> {
     Entry,
     Clawback,
     Rule,
-    Protected(&'a super::presence::MainnetPresenceReceipt),
+    Protected(&'a super::presence::PresenceReceipt),
 }
 
 /// Computes the signed blob, accepts its row, and replaces the pending image.
@@ -796,17 +796,17 @@ pub enum ConsentAuthorization<'a> {
     Standard(&'a AttestedApprover),
     /// A verified WebAuthn presence and the current owner-signed policy the
     /// caller loaded after its waits, for the policy's actual protected chain.
-    Mainnet {
+    Presence {
         /// The verified ceremony, consumed by the attestation.
-        presence: VerifiedMainnetPresence,
+        presence: VerifiedPresence,
         /// The current verified policy.
         policy: &'a VerifiedPolicy,
     },
-    /// [`Self::Mainnet`] for a request that holds `admission`: the attester
+    /// [`Self::Presence`] for a request that holds `admission`: the attester
     /// reads the current policy through its guard and takes no lock.
-    MainnetAdmitted {
+    PresenceAdmitted {
         /// The verified ceremony, consumed by the attestation.
-        presence: VerifiedMainnetPresence,
+        presence: VerifiedPresence,
         /// The current verified policy.
         policy: &'a VerifiedPolicy,
         /// The policy-state guard the request holds.
@@ -971,20 +971,20 @@ fn attest_and_persist_impl<const STRICT: bool>(
             return Err(WalletError::Approval(ApprovalFailure::PresenceRequired));
         }
         ConsentAuthorization::Standard(approver) => approver,
-        ConsentAuthorization::Mainnet { presence, policy } => {
+        ConsentAuthorization::Presence { presence, policy } => {
             let gated_tool = protected_gated_tool(&entry.kind)?;
-            return attest_mainnet_presence::<STRICT>(
+            return attest_presence::<STRICT>(
                 store, entry, key_bytes, binding, surface, &mut audit, presence, policy,
                 gated_tool, None,
             );
         }
-        ConsentAuthorization::MainnetAdmitted {
+        ConsentAuthorization::PresenceAdmitted {
             presence,
             policy,
             admission,
         } => {
             let gated_tool = protected_gated_tool(&entry.kind)?;
-            return attest_mainnet_presence::<STRICT>(
+            return attest_presence::<STRICT>(
                 store,
                 entry,
                 key_bytes,
@@ -1401,7 +1401,7 @@ pub(super) fn refuse_unless_still_pending(
 /// verified presence, after rechecking the pending record.
 ///
 /// The consent is the attestation [`attest_and_persist`] records for
-/// [`ConsentAuthorization::Mainnet`], under [`Surface::CliMainnetConfirm`]
+/// [`ConsentAuthorization::Presence`], under [`Surface::CliMainnetConfirm`]
 /// and `gated_tool`. It is version 5 on an envelope-text record and version
 /// 6 on an intent-digest record. The row is durable before the attestation
 /// is persisted.
@@ -1423,7 +1423,7 @@ pub fn attest_protected_confirmation(
     audit: ConsentAudit<'_>,
     gated_tool: &str,
     policy: &VerifiedPolicy,
-    presence: VerifiedMainnetPresence,
+    presence: VerifiedPresence,
 ) -> Result<(), WalletError> {
     attest_protected_confirmation_impl::<false>(
         store, entry, key_bytes, binding, audit, gated_tool, policy, presence, None,
@@ -1451,7 +1451,7 @@ pub(crate) fn attest_protected_confirmation_with_row(
     audit: ConsentAudit<'_>,
     gated_tool: &str,
     policy: &VerifiedPolicy,
-    presence: VerifiedMainnetPresence,
+    presence: VerifiedPresence,
 ) -> Result<Option<OutboxRowRef>, WalletError> {
     attest_protected_confirmation_impl::<true>(
         store, entry, key_bytes, binding, audit, gated_tool, policy, presence, None,
@@ -1476,7 +1476,7 @@ pub fn attest_protected_confirmation_admitted_with_row(
     audit: ConsentAudit<'_>,
     gated_tool: &str,
     policy: &VerifiedPolicy,
-    presence: VerifiedMainnetPresence,
+    presence: VerifiedPresence,
     admission: &super::presence_policy::PolicyAdmission,
 ) -> Result<Option<OutboxRowRef>, WalletError> {
     attest_protected_confirmation_impl::<true>(
@@ -1504,7 +1504,7 @@ fn attest_protected_confirmation_impl<const STRICT: bool>(
     mut audit: ConsentAudit<'_>,
     gated_tool: &str,
     policy: &VerifiedPolicy,
-    presence: VerifiedMainnetPresence,
+    presence: VerifiedPresence,
     admission: Option<&super::presence_policy::PolicyAdmission>,
 ) -> Result<Option<OutboxRowRef>, WalletError> {
     if !matches!(
@@ -1518,7 +1518,7 @@ fn attest_protected_confirmation_impl<const STRICT: bool>(
         }));
     }
     super::verify_stored_destination(&entry.kind)?;
-    attest_mainnet_presence::<STRICT>(
+    attest_presence::<STRICT>(
         store,
         entry,
         key_bytes,
@@ -1580,14 +1580,14 @@ fn protected_gated_tool(kind: &ApprovalKind) -> Result<&'static str, WalletError
     clippy::too_many_arguments,
     reason = "the store, entry, key, binding, surface, sink, proof, policy, tool and admission are each explicit"
 )]
-fn attest_mainnet_presence<const STRICT: bool>(
+fn attest_presence<const STRICT: bool>(
     store: &mut PendingApprovalStore,
     entry: &PendingApproval,
     key_bytes: &[u8],
     binding: &super::AttestationBinding<'_>,
     surface: Surface,
     audit: &mut ConsentAudit<'_>,
-    presence: VerifiedMainnetPresence,
+    presence: VerifiedPresence,
     policy: &VerifiedPolicy,
     gated_tool: &str,
     admission: Option<&super::presence_policy::PolicyAdmission>,
@@ -1619,7 +1619,7 @@ fn attest_mainnet_presence<const STRICT: bool>(
     let current = checked_pending_entry(store, &parts.entry, now_ms)?.clone();
 
     let authority =
-        super::presence_policy::MainnetApprovalAuthority::for_profile(binding.profile_name)?;
+        super::presence_policy::PresenceApprovalAuthority::for_profile(binding.profile_name)?;
     let loaded = match admission {
         Some(admission) => authority.load_admitted(admission)?,
         None => authority.load_current_compare_only()?,
@@ -1639,7 +1639,7 @@ fn attest_mainnet_presence<const STRICT: bool>(
     };
     let (subject, stored) = match current.subject_kind {
         SubjectKind::EnvelopeText => {
-            let subject = super::presence::mainnet_consent_subject(&current, binding)?;
+            let subject = super::presence::presence_consent_subject(&current, binding)?;
             let stored =
                 super::presence::verify_receipt(&current, &parts.receipt, binding, policy, now_ms)?;
             (subject, stored)
@@ -1706,7 +1706,7 @@ fn attest_mainnet_presence<const STRICT: bool>(
                 row_instant,
                 row_ms,
             )?;
-            let row = AuditEntry::new_mainnet_approval_attested(
+            let row = AuditEntry::new_presence_approval_attested(
                 current.kind.kind_name(),
                 gated_tool,
                 envelope_sha256_hex,
@@ -3301,7 +3301,7 @@ mod tests {
                     } else {
                         ConsentAudit::Writer(&mut writer)
                     };
-                    let auth = ConsentAuthorization::Mainnet {
+                    let auth = ConsentAuthorization::Presence {
                         presence: fixture.presence(&entry, &policy),
                         policy: &policy,
                     };
@@ -3337,7 +3337,7 @@ mod tests {
                     let reopened = PendingApprovalStore::open(path).unwrap();
                     let stored = reopened.get(&entry.approval_nonce).unwrap();
                     let subject =
-                        super::super::mainnet_consent_subject(&entry, &fixture.binding()).unwrap();
+                        super::super::presence_consent_subject(&entry, &fixture.binding()).unwrap();
                     let expected = compute_attestation_v5(
                         &ATTESTATION_KEY,
                         &fixture.binding(),
@@ -3374,7 +3374,7 @@ mod tests {
     }
 
     fn protected_row_clock_case(case: &str) {
-        use crate::approval::presence::{issue_mainnet_presence, verify_mainnet_presence};
+        use crate::approval::presence::{issue_presence, verify_presence};
         use crate::approval::protected_fixtures::{ATTESTATION_KEY, ProtectedConsentFixture};
         use std::sync::{
             Arc,
@@ -3385,7 +3385,7 @@ mod tests {
         let entry = fixture.payment(DEFAULT_TTL_MS);
         let issued = entry.created_at_unix_ms + 1;
         let instant = std::time::Instant::now();
-        let pending = issue_mainnet_presence(
+        let pending = issue_presence(
             &entry,
             &fixture.binding(),
             &policy,
@@ -3398,14 +3398,14 @@ mod tests {
             &stellar_agent_test_support::webauthn::fixture_authenticator(),
             &pending,
         );
-        let presence = verify_mainnet_presence(
+        let presence = verify_presence(
             pending,
             ProtectedConsentFixture::input(&assertion),
             issued,
             instant,
         )
         .unwrap();
-        let expires = issued + crate::approval::presence::MAINNET_PRESENCE_CHALLENGE_TTL_MS;
+        let expires = issued + crate::approval::presence::PRESENCE_CHALLENGE_TTL_MS;
         let row_time = match case {
             "before" => issued - 1,
             "start" => issued,
@@ -3440,7 +3440,7 @@ mod tests {
             &fixture.binding(),
             Surface::Cli,
             ConsentAudit::Writer(&mut writer),
-            ConsentAuthorization::Mainnet {
+            ConsentAuthorization::Presence {
                 presence,
                 policy: &policy,
             },
@@ -4019,7 +4019,7 @@ mod tests {
                 &fixture.binding(),
                 Surface::Cli,
                 ConsentAudit::Writer(&mut audit),
-                ConsentAuthorization::Mainnet {
+                ConsentAuthorization::Presence {
                     presence: fixture.presence(&entry, &policy),
                     policy: &policy,
                 },
@@ -4640,12 +4640,12 @@ mod tests {
             }
             let result = if mode < 4 {
                 let authorization = match admission.as_ref() {
-                    Some(admission) => ConsentAuthorization::MainnetAdmitted {
+                    Some(admission) => ConsentAuthorization::PresenceAdmitted {
                         presence,
                         policy: &policy,
                         admission,
                     },
-                    None => ConsentAuthorization::Mainnet {
+                    None => ConsentAuthorization::Presence {
                         presence,
                         policy: &policy,
                     },
@@ -4777,7 +4777,7 @@ mod tests {
             &fixture.binding(),
             Surface::Cli,
             ConsentAudit::Writer(&mut writer),
-            ConsentAuthorization::Mainnet {
+            ConsentAuthorization::Presence {
                 presence,
                 policy: &policy,
             },
@@ -5019,7 +5019,7 @@ mod tests {
                     &fixture.binding(),
                     Surface::Cli,
                     ConsentAudit::Writer(&mut writer),
-                    ConsentAuthorization::Mainnet {
+                    ConsentAuthorization::Presence {
                         presence,
                         policy: &policy,
                     },
@@ -5504,7 +5504,7 @@ mod tests {
                     .contains("the stored envelope does not decode"),
                 "{err}"
             );
-            let err = crate::approval::mainnet_consent_subject(
+            let err = crate::approval::presence_consent_subject(
                 &entry,
                 &crate::approval::AttestationBinding::new(BINDING_PROFILE, "stellar:mainnet"),
             )

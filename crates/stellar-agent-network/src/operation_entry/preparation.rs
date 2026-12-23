@@ -317,7 +317,7 @@ pub(crate) fn intent_for_consent(
     scope: &CanonicalUse<'_>,
 ) -> Result<Option<ClassicIntent>, WalletError> {
     use stellar_agent_core::approval::{
-        AttestationBinding, mainnet_consent_subject, subject::SubjectKind,
+        AttestationBinding, presence_consent_subject, subject::SubjectKind,
     };
     let invalid = || {
         WalletError::Approval(ApprovalFailure::WrongKind {
@@ -349,7 +349,7 @@ pub(crate) fn intent_for_consent(
     let intent = canonical_slot_intent(operation.intent(), scope).map_err(|_| invalid())?;
     let name = stellar_agent_core::profile::name::profile_name_for_approval(profile);
     let challenge =
-        mainnet_consent_subject(entry, &AttestationBinding::new(&name, scope.chain_id))?;
+        presence_consent_subject(entry, &AttestationBinding::new(&name, scope.chain_id))?;
     if entry.subject_kind != SubjectKind::IntentDigest
         || record.subject_kind != SubjectKind::IntentDigest
         || record.kind != intent.approved_kind()

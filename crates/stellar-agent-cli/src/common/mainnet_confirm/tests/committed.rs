@@ -297,7 +297,7 @@ async fn consented_entry_without_a_record_refuses_not_found() {
     let nonce = entry.approval_nonce.clone();
     assert!(inbox(&fixture)[0].attestation_blob_b64.is_some());
     let handle = prepared_operation(&context, "committed-no-record", &envelope);
-    let admission = MainnetApprovalAuthority::for_profile(context.profile_name())
+    let admission = PresenceApprovalAuthority::for_profile(context.profile_name())
         .unwrap()
         .admit()
         .unwrap();

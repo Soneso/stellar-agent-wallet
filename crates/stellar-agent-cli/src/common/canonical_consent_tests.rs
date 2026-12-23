@@ -217,7 +217,7 @@ async fn canonical_recovery_keeps_signed_clocks() {
             };
             // A listed kind is attested as its integrated producer attests,
             // with the publication handoff its recovery requires.
-            let auth = stellar_agent_core::approval::ConsentAuthorization::Mainnet {
+            let auth = stellar_agent_core::approval::ConsentAuthorization::Presence {
                 presence,
                 policy: &policy,
             };
@@ -883,7 +883,7 @@ async fn revoke_after_waiting_expiry_stops_the_recovered_consent() {
         &fixture.binding(),
         stellar_agent_core::approval::Surface::Cli,
         ConsentAudit::Writer(&mut writer.lock().unwrap()),
-        stellar_agent_core::approval::ConsentAuthorization::Mainnet {
+        stellar_agent_core::approval::ConsentAuthorization::Presence {
             presence,
             policy: &policy,
         },

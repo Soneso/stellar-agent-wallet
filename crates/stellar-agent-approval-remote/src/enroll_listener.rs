@@ -40,8 +40,8 @@ use std::time::{Duration, Instant};
 
 use axum_server::tls_rustls::RustlsConfig;
 use stellar_agent_approval_ui::operator_enroll::{
-    MainnetApprovalEnrollment, OperatorEnrollAwaitError, PendingOperatorEnrollment,
-    SignedEnrollmentCeremony, signed_mainnet_approval_enroll,
+    OperatorEnrollAwaitError, PendingOperatorEnrollment, PresenceApprovalEnrollment,
+    SignedEnrollmentCeremony, signed_presence_approval_enroll,
 };
 use stellar_agent_core::policy::v1::approval_origin::ApprovalOrigin;
 use stellar_agent_core::profile::schema::Profile;
@@ -200,7 +200,7 @@ impl SignedEnrollmentHandle {
     pub async fn await_completion_until(
         &mut self,
         deadline: Instant,
-    ) -> Result<PendingOperatorEnrollment<MainnetApprovalEnrollment>, OperatorEnrollAwaitError>
+    ) -> Result<PendingOperatorEnrollment<PresenceApprovalEnrollment>, OperatorEnrollAwaitError>
     {
         self.ceremony.await_completion_until(deadline).await
     }
@@ -289,7 +289,7 @@ pub async fn start_signed_enrollment(
         .map_err(|error| RemoteServeStartError::Bind { kind: error.kind() })?;
 
     let origin = config.origin.as_str().to_owned();
-    let (router, ceremony) = signed_mainnet_approval_enroll(
+    let (router, ceremony) = signed_presence_approval_enroll(
         &config.origin,
         config.profile_name.clone(),
         config.label_prefill,
@@ -752,11 +752,11 @@ mod tests {
             .unwrap();
         let credential = pending
             .confirm(
-                &valid.confirmation_code_for(EnrollmentPurpose::MainnetApproval),
+                &valid.confirmation_code_for(EnrollmentPurpose::PresenceApproval),
                 std::time::Instant::now(),
             )
             .unwrap()
-            .into_mainnet_policy_credential()
+            .into_presence_policy_credential()
             .unwrap();
         assert_eq!(credential.credential_id(), signed.credential_id());
         handle.shutdown().await.unwrap();

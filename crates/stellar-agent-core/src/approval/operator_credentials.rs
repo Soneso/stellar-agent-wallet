@@ -66,7 +66,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 
 use super::error::{ApprovalError, toml_error_position};
-use super::presence::MainnetApprovalCredential;
+use super::presence::PresenceApprovalCredential;
 use super::registration_input::{
     CREDENTIAL_ID_MAX_BYTES, CREDENTIAL_ID_MIN_BYTES, PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN,
     Sec1FramingError, check_uncompressed_sec1_framing, is_valid_credential_id_len,
@@ -668,7 +668,7 @@ impl OperatorApprovalCredentialStore {
     ///   failure.
     pub fn check_policy_sign_count(
         &self,
-        credential: &MainnetApprovalCredential,
+        credential: &PresenceApprovalCredential,
         rp_id: &str,
         presented_counter: u32,
     ) -> Result<(), ApprovalError> {
@@ -1189,9 +1189,9 @@ mod tests {
 
     /// A policy credential: the test-support authenticator's key under a
     /// deterministic credential ID.
-    fn policy_credential(seed: u8) -> MainnetApprovalCredential {
+    fn policy_credential(seed: u8) -> PresenceApprovalCredential {
         let authenticator = stellar_agent_test_support::webauthn::fixture_authenticator();
-        MainnetApprovalCredential::from_raw(
+        PresenceApprovalCredential::from_raw(
             &[seed; CREDENTIAL_ID_MIN_BYTES],
             &authenticator.public_key_sec1(),
         )

@@ -9,7 +9,7 @@ use std::{
     process::Command,
 };
 use stellar_agent_core::{
-    approval::presence::{MAINNET_APPROVAL_RP_ID, MainnetApprovalCredential},
+    approval::presence::{PRESENCE_RP_ID, PresenceApprovalCredential},
     audit_log::{log_path_sha256, tip_anchor::AuditKeyringEntries},
     policy::v1::{presets, verified::OwnerKeySource},
     profile::{
@@ -139,7 +139,7 @@ struct Export {
 pub(crate) struct Inputs {
     pub(crate) providers: Manifest,
     config: Configuration,
-    credential: Option<MainnetApprovalCredential>,
+    credential: Option<PresenceApprovalCredential>,
     preexisting_export_id: Option<String>,
     pin: Option<[u8; 32]>,
     pub(crate) binary: PathBuf,
@@ -147,7 +147,7 @@ pub(crate) struct Inputs {
     profile: Profile,
 }
 
-fn parse_approval_export(raw: &str) -> Result<MainnetApprovalCredential, Refusal> {
+fn parse_approval_export(raw: &str) -> Result<PresenceApprovalCredential, Refusal> {
     let value: serde_json::Value =
         serde_json::from_str(raw).map_err(|_| refused("approval_credential", "invalid"))?;
     let data = if let Some(data) = value.get("data") {
@@ -165,7 +165,7 @@ fn parse_approval_export(raw: &str) -> Result<MainnetApprovalCredential, Refusal
     };
     let export: Export =
         serde_json::from_value(data).map_err(|_| refused("approval_credential", "invalid"))?;
-    MainnetApprovalCredential::from_encoded(
+    PresenceApprovalCredential::from_encoded(
         &export.credential_id_b64url,
         &export.public_key_sec1_b64url,
     )
@@ -265,7 +265,7 @@ impl Inputs {
             (_, false) => (None, None),
         };
         match (config.origin_mode.as_str(), &config.approval_origin) {
-            ("local", None) if config.rp_id == MAINNET_APPROVAL_RP_ID => {}
+            ("local", None) if config.rp_id == PRESENCE_RP_ID => {}
             ("signed", Some(_)) => {}
             ("signed", None) => return Err(refused("approval_origin", "missing")),
             _ => return Err(refused("rp_id", "mode_mismatch")),
@@ -319,7 +319,7 @@ impl Inputs {
             Some(credential) => credential.clone(),
             None => {
                 let sample = stellar_agent_test_support::webauthn::fixture_authenticator();
-                MainnetApprovalCredential::from_encoded(
+                PresenceApprovalCredential::from_encoded(
                     &sample.credential_id_b64url(),
                     &sample.public_key_sec1_b64url(),
                 )
@@ -366,13 +366,13 @@ impl Inputs {
         self.preexisting_export_id.as_deref()
     }
 
-    pub(crate) fn supplied_credential(&self) -> Option<&MainnetApprovalCredential> {
+    pub(crate) fn supplied_credential(&self) -> Option<&PresenceApprovalCredential> {
         self.credential.as_ref()
     }
 
     pub(crate) fn supply_credential(
         &mut self,
-        credential: MainnetApprovalCredential,
+        credential: PresenceApprovalCredential,
     ) -> Result<(), Refusal> {
         if self
             .preexisting_export_id
@@ -388,7 +388,7 @@ impl Inputs {
     /// Derives a separate local-control configuration with no signed remote origin.
     pub(crate) fn local_control_copy(
         &self,
-        credential: MainnetApprovalCredential,
+        credential: PresenceApprovalCredential,
     ) -> Result<Self, Refusal> {
         let config = Configuration {
             schema: self.config.schema,
@@ -398,7 +398,7 @@ impl Inputs {
             no_unlock_secret: self.config.no_unlock_secret,
             prefix: self.config.prefix.clone(),
             approval_export: None,
-            rp_id: MAINNET_APPROVAL_RP_ID.to_owned(),
+            rp_id: PRESENCE_RP_ID.to_owned(),
             origin_mode: "local".to_owned(),
             approval_origin: None,
             preset: self.config.preset.clone(),
@@ -555,7 +555,7 @@ impl Inputs {
     fn policy_body_with(
         &self,
         name: &str,
-        credential: &MainnetApprovalCredential,
+        credential: &PresenceApprovalCredential,
     ) -> Result<toml_edit::DocumentMut, Refusal> {
         let mut body: toml_edit::DocumentMut =
             presets::policy_body(name, Caip2::Testnet, &self.config.spending()?)
@@ -629,7 +629,7 @@ impl Inputs {
     fn configure_policy_with(
         &self,
         body: &mut toml_edit::DocumentMut,
-        credential: &MainnetApprovalCredential,
+        credential: &PresenceApprovalCredential,
     ) -> Result<(), Refusal> {
         body["protections"]["chain"] = toml_edit::value(Caip2::Testnet.caip2_str());
         let mut entries = toml_edit::Array::new();

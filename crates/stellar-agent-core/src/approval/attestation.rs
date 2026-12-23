@@ -102,7 +102,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use super::presence::MainnetPresenceReceipt;
+use super::presence::PresenceReceipt;
 use super::subject::SubjectKind;
 
 /// Profile and chain that mint or verify an approval.
@@ -315,7 +315,7 @@ pub enum AttestationScope<'a> {
     V5(
         AttestedLifetime<'a>,
         &'a AttestedApprover,
-        &'a MainnetPresenceReceipt,
+        &'a PresenceReceipt,
     ),
     /// Version 6: version 5's fields under the version 6 tag, over the
     /// canonical intent digest as the subject. Protected intent-digest
@@ -323,7 +323,7 @@ pub enum AttestationScope<'a> {
     V6(
         AttestedLifetime<'a>,
         &'a AttestedApprover,
-        &'a MainnetPresenceReceipt,
+        &'a PresenceReceipt,
     ),
 }
 
@@ -360,7 +360,7 @@ impl<'a> AttestationScope<'a> {
         version: u32,
         lifetime: AttestedLifetime<'a>,
         approver: Option<&'a AttestedApprover>,
-        receipt: Option<&'a MainnetPresenceReceipt>,
+        receipt: Option<&'a PresenceReceipt>,
     ) -> Option<Self> {
         Self::pending_for_subject(
             version,
@@ -383,7 +383,7 @@ impl<'a> AttestationScope<'a> {
         version: u32,
         lifetime: AttestedLifetime<'a>,
         approver: Option<&'a AttestedApprover>,
-        receipt: Option<&'a MainnetPresenceReceipt>,
+        receipt: Option<&'a PresenceReceipt>,
         subject_kind: SubjectKind,
     ) -> Option<Self> {
         let approver = approver.filter(|approver| approver.is_well_formed())?;
@@ -865,7 +865,7 @@ pub fn compute_attestation_v4(
 /// mac.update(receipt_digest)                          32 bytes
 /// ```
 ///
-/// [`MainnetPresenceReceipt::digest`] defines the receipt digest. Same key
+/// [`PresenceReceipt::digest`] defines the receipt digest. Same key
 /// discipline as [`compute_attestation`].
 #[must_use]
 #[allow(
@@ -880,7 +880,7 @@ pub fn compute_attestation_v5(
     process_uid: &str,
     lifetime: &AttestedLifetime<'_>,
     approver: &AttestedApprover,
-    receipt: &MainnetPresenceReceipt,
+    receipt: &PresenceReceipt,
 ) -> [u8; 32] {
     compute_with_scope(
         key,
@@ -920,7 +920,7 @@ pub fn compute_attestation_v6(
     process_uid: &str,
     lifetime: &AttestedLifetime<'_>,
     approver: &AttestedApprover,
-    receipt: &MainnetPresenceReceipt,
+    receipt: &PresenceReceipt,
 ) -> [u8; 32] {
     compute_with_scope(
         key,

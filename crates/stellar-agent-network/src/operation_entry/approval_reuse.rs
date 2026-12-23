@@ -8,7 +8,7 @@ use std::path::Path;
 use stellar_agent_core::approval::{
     ApprovalError, ApprovalKind, AttestationBinding, PendingApproval, PendingApprovalStore,
     attest::record_error,
-    mainnet_consent_subject,
+    presence_consent_subject,
     retry::{DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF},
     subject::SubjectKind,
     witness::{ApprovalExpectation, ApprovedKind},
@@ -106,7 +106,7 @@ pub fn validate_approval_winner(
     } else {
         SubjectKind::EnvelopeText
     };
-    let subject = mainnet_consent_subject(&entry, binding).map_err(Durable)?;
+    let subject = presence_consent_subject(&entry, binding).map_err(Durable)?;
     let retained = handle
         .envelope_xdr()
         .map(stellar_agent_core::approval::subject::approval_subject_classic);
@@ -198,7 +198,7 @@ impl ApprovalProducer {
     /// `approval_requires_prepared` when no record or original failure exists,
     /// inbox open or cleanup errors, and the caller's validation error.
     /// Filling a missing payload can also return `check_reuse` state, expiry,
-    /// origin or live-link errors, `mainnet_consent_subject` errors, or
+    /// origin or live-link errors, `presence_consent_subject` errors, or
     /// `ApprovalError::RecoveryInconsistent` through `inbox_error` when the
     /// original candidate's attestation, kind, subject or facts disagree.
     /// The caller's clock failure is returned before filling a missing payload.
@@ -290,7 +290,7 @@ impl ApprovalProducer {
                         .envelope_xdr()
                         .map(stellar_agent_core::approval::subject::approval_subject_classic)
                 });
-                let subject = mainnet_consent_subject(entry, binding)?;
+                let subject = presence_consent_subject(entry, binding)?;
                 if entry.attestation_blob_b64.is_some()
                     || entry.kind.kind_name() != facts.kind.kind_name()
                     || Some(subject) != expected
@@ -411,7 +411,7 @@ impl ApprovalProducer {
                 || store.has_recovery_binding(&entry.approval_nonce)
                 || kind != expected.kind
                 || entry.subject_kind != convention
-                || mainnet_consent_subject(entry, binding).ok() != Some(expected.subject)
+                || presence_consent_subject(entry, binding).ok() != Some(expected.subject)
                 || references.contains_key(&entry.approval_nonce)
             {
                 continue;

@@ -324,7 +324,7 @@ async fn signed_run(
                         client.register_response(registrar, "laptop").await.unwrap();
                     assert_eq!(reply.status, 200, "{reply:?}");
                     let page_code =
-                        builder.confirmation_code_for(EnrollmentPurpose::MainnetApproval);
+                        builder.confirmation_code_for(EnrollmentPurpose::PresenceApproval);
                     let typed = match browser {
                         Browser::Register(Typing::PageCode) | Browser::Substitute => {
                             Some(Ok(Some(page_code.clone())))
@@ -792,7 +792,7 @@ async fn origin_from_exports_only_after_matching_code() {
         data["credential_id_b64url"],
         run.registrar.credential_id_b64url()
     );
-    let credential = MainnetApprovalCredential::from_encoded(
+    let credential = PresenceApprovalCredential::from_encoded(
         data["credential_id_b64url"].as_str().unwrap(),
         data["public_key_sec1_b64url"].as_str().unwrap(),
     )
@@ -1385,7 +1385,7 @@ async fn protected_credential_enrollment_exports_only_confirmed_public_key() {
             data["credential_id_b64url"],
             run.registrar.credential_id_b64url()
         );
-        let credential = MainnetApprovalCredential::from_encoded(
+        let credential = PresenceApprovalCredential::from_encoded(
             data["credential_id_b64url"].as_str().unwrap(),
             data["public_key_sec1_b64url"].as_str().unwrap(),
         )

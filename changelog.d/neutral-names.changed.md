@@ -1,0 +1,97 @@
+- Breaking: the public items of the library crates listed here no longer say `mainnet`, because testnet profiles with mainnet protections use them too. Replace each old name with the new one. Names in stored data stay, such as the field `PendingApproval::mainnet_presence`. Derived `Debug` output and the default log targets show the new names; nothing else about these items changes.
+  - `stellar-agent-core`:
+    - module `mainnet`: `protected`
+    - module `mainnet_fixtures`: `protected_fixtures` (feature `test-helpers`)
+    - module `mainnet_minimum`: `protected_minimum`
+    - `CurrentMainnetApprovalPolicy`: `CurrentPresencePolicy`
+    - `MainnetApprovalAuthority`: `PresenceApprovalAuthority`
+    - `MainnetApprovalCredential`: `PresenceApprovalCredential`
+    - `MainnetAssertionWire`: `PresenceAssertionWire`
+    - `MainnetBody`: `ProtectionsBody`
+    - `MainnetConsentFixture`: `ProtectedConsentFixture` (feature `test-helpers`)
+    - `MainnetDecision`: `ProtectedDecision`
+    - `MainnetEvaluationRequest`: `ProtectedEvaluationRequest`
+    - `MainnetOracleGap`: `ProtectedOracleGap`
+    - `MainnetPresenceAudit`: `PresenceAudit`
+    - `MainnetPresenceOptions`: `PresenceOptions`
+    - `MainnetPresenceReceipt`: `PresenceReceipt`
+    - `MainnetProvenance`: `ProtectedProvenance`
+    - `MainnetRefusal`: `ProtectedRefusal`
+    - `OnDiskMainnetView`: `OnDiskEnablementView`
+    - `PendingMainnetPresence`: `PendingPresence`
+    - `VerifiedMainnetPresence`: `VerifiedPresence`
+    - `attest_mainnet_confirmation`: `attest_protected_confirmation`
+    - `attest_mainnet_confirmation_admitted_with_row`: `attest_protected_confirmation_admitted_with_row`
+    - `evaluate_mainnet`: `evaluate_protected`
+    - `evaluate_mainnet_in_snapshot`: `evaluate_protected_in_snapshot`
+    - `is_mainnet_presence_origin`: `is_presence_origin`
+    - `issue_mainnet_intent_presence`: `issue_intent_presence`
+    - `issue_mainnet_presence`: `issue_presence`
+    - `mainnet_attestation_version`: `protected_attestation_version`
+    - `mainnet_consent_subject`: `presence_consent_subject`
+    - `mainnet_consent_view_digest`: `presence_consent_view_digest`
+    - `mainnet_enablement_entry_ref`: `protections_enablement_entry_ref`
+    - `mainnet_intent_consent_view_digest`: `presence_intent_consent_view_digest`
+    - `mainnet_presence_origin`: `presence_origin`
+    - `read_mainnet_view_on_disk`: `read_enablement_view_on_disk`
+    - `require_mainnet_oracle`: `require_protected_oracle`
+    - `verify_mainnet_presence`: `verify_presence`
+    - `AuditEntry::new_mainnet_approval_attested`: `AuditEntry::new_presence_approval_attested`
+    - `PendingApprovalStore::verify_mainnet_trustline_clawback_opt_in_admitted`: `PendingApprovalStore::verify_protected_trustline_clawback_opt_in_admitted`
+    - `VerifiedPolicy::mainnet`: `VerifiedPolicy::protections`
+    - `MAINNET_APPROVAL_CREDENTIALS_MAX`: `PRESENCE_APPROVAL_CREDENTIALS_MAX`
+    - `MAINNET_APPROVAL_CREDENTIALS_MIN`: `PRESENCE_APPROVAL_CREDENTIALS_MIN`
+    - `MAINNET_APPROVAL_RP_ID`: `PRESENCE_RP_ID`
+    - `MAINNET_ATTESTATION_VERSION`: `PROTECTED_ATTESTATION_VERSION`
+    - `MAINNET_AUTHENTICATOR_DATA_BYTES`: `PRESENCE_AUTHENTICATOR_DATA_BYTES`
+    - `MAINNET_CLAIM_TOOLS`: `PROTECTED_CLAIM_TOOLS`
+    - `MAINNET_CLIENT_DATA_JSON_MAX_BYTES`: `PRESENCE_CLIENT_DATA_JSON_MAX_BYTES`
+    - `MAINNET_INTENT_ATTESTATION_VERSION`: `PROTECTED_INTENT_ATTESTATION_VERSION`
+    - `MAINNET_POLICY_AUTHORITY_TTL_SECONDS`: `PROTECTED_POLICY_AUTHORITY_TTL_SECONDS`
+    - `MAINNET_PRESENCE_CHALLENGE_TTL_MS`: `PRESENCE_CHALLENGE_TTL_MS`
+    - `MAINNET_PRESENCE_RECEIPT_VERSION`: `PRESENCE_RECEIPT_VERSION`
+    - `MAINNET_PRESENCE_RECEIPT_VERSION_2`: `PRESENCE_RECEIPT_VERSION_2`
+    - `MAINNET_READ_ONLY_TOOLS`: `PROTECTED_READ_ONLY_TOOLS`
+    - `MAINNET_SIGNATURE_DER_MAX_BYTES`: `PRESENCE_SIGNATURE_DER_MAX_BYTES`
+    - `MAINNET_TRUSTLINE_TOOLS`: `PROTECTED_TRUSTLINE_TOOLS`
+    - `MAINNET_VALUE_OUT_TOOLS`: `PROTECTED_VALUE_OUT_TOOLS`
+    - `ConsentAuthorization::Mainnet`: `ConsentAuthorization::Presence`
+    - `ConsentAuthorization::MainnetAdmitted`: `ConsentAuthorization::PresenceAdmitted`
+    - `EndpointUrlRejection::MainnetCredentialInUrl`: `EndpointUrlRejection::ProtectedCredentialInUrl`
+    - `EndpointUrlRejection::MainnetRequiresHttps`: `EndpointUrlRejection::ProtectedRequiresHttps`
+    - `ProfileLoadError::MainnetViewUnreadable`: `ProfileLoadError::EnablementViewUnreadable`
+  - `stellar-agent-network`:
+    - `mainnet::clock` is removed; use `stellar_agent_network::clock`
+    - module `mainnet`: `checked`
+    - `MainnetAuthority`: `ProtectedAuthority`
+    - `MainnetAuthorizationError`: `CheckedAuthorizationError`
+    - `MainnetConsumer`: `CheckedConsumer`
+    - `MainnetEndpointFlags`: `CheckedEndpointFlags`
+    - `MainnetEvaluation`: `ProtectedEvaluation`
+    - `MainnetPolicy`: `ProtectedPolicy`
+    - `MainnetPrecondition`: `CheckedPrecondition`
+    - `MainnetVerdict`: `ProtectedVerdict`
+    - `mainnet_business_id`: `protected_business_id`
+    - `MAINNET_CLASSIC_DEADLINE_SECONDS`: `PROTECTED_CLASSIC_DEADLINE_SECONDS`
+    - `MAINNET_SEND_MARGIN_SECONDS`: `PROTECTED_SEND_MARGIN_SECONDS`
+  - `stellar-agent-approval-ui`:
+    - `MainnetApprovalEnrollment`: `PresenceApprovalEnrollment`
+    - `MainnetCredentialExportError`: `PresenceCredentialExportError`
+    - `MainnetPresenceConfig`: `PresenceConfig`
+    - `MainnetPresenceHandle`: `PresenceHandle`
+    - `signed_mainnet_approval_enroll`: `signed_presence_approval_enroll`
+    - `start_mainnet_approval_enroll`: `start_presence_approval_enroll`
+    - `start_mainnet_presence`: `start_presence`
+    - `ConfirmedOperatorEnrollment::into_mainnet_policy_credential`: `ConfirmedOperatorEnrollment::into_presence_policy_credential`
+    - `DecisionContext::with_mainnet_authority`: `DecisionContext::with_presence_authority`
+    - `EnrollmentPurpose::MainnetApproval`: `EnrollmentPurpose::PresenceApproval`
+    - `RequestIdentity::Mainnet`: `RequestIdentity::Presence`
+    - `DecisionContext.mainnet_authority`: `DecisionContext.presence_authority`
+  - `stellar-agent-approval-remote`:
+    - `RemoteServeStartError::MainnetPresenceUnsupported`: `RemoteServeStartError::PresenceUnsupported`
+  - `stellar-agent-x402`:
+    - `X402MainnetProofs`: `X402CheckedProofs`
+    - `X402Error::MainnetAuthorization`: `X402Error::CheckedAuthorization`
+  - `stellar-agent-x402-identity`:
+    - `MainnetCounterpartySession`: `CheckedCounterpartySession`
+    - `MainnetIdentityInputs`: `CheckedIdentityInputs`

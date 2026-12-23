@@ -222,7 +222,7 @@ pub(super) async fn run(args: ServeArgs) -> i32 {
 
     if protected {
         let authority =
-            stellar_agent_core::approval::MainnetApprovalAuthority::for_profile(&profile_name)
+            stellar_agent_core::approval::PresenceApprovalAuthority::for_profile(&profile_name)
                 .and_then(|authority| {
                     if !args.remote {
                         context.context.check_policy(&authority.load_current()?)?;
@@ -230,7 +230,7 @@ pub(super) async fn run(args: ServeArgs) -> i32 {
                     Ok(authority)
                 });
         match authority {
-            Ok(authority) => context = context.with_mainnet_authority(authority),
+            Ok(authority) => context = context.with_presence_authority(authority),
             Err(error) => {
                 render_json(&Envelope::<()>::err(&error));
                 return 1;
@@ -837,7 +837,7 @@ pub(crate) mod tests {
             )),
             None,
         )
-        .with_mainnet_authority(fixture.authority())
+        .with_presence_authority(fixture.authority())
         .with_consent_recording(Arc::new(
             super::super::consent_record::DurableConsents::new(fixture.name(), fixture.profile()),
         ));

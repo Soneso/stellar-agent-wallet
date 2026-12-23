@@ -18,8 +18,8 @@ use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::{
     approval::{
         ApprovalContext, ApprovalKind, AttestationBinding, ClassicIntent, ConsentAudit,
-        DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, MainnetApprovalAuthority, PendingApproval,
-        PendingApprovalStore, VerifiedMainnetPresence,
+        DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, PendingApproval, PendingApprovalStore,
+        PresenceApprovalAuthority, VerifiedPresence,
         attest::{attest_protected_confirmation_admitted_with_row, record_error},
         error::ApprovalError,
         load_attestation_key, open_with_retry,
@@ -491,7 +491,7 @@ pub(crate) async fn confirm_mainnet_write(
 ) -> Result<ApprovalWitness, WalletError> {
     let profile = context.profile();
     let name = context.profile_name();
-    let authority = MainnetApprovalAuthority::for_profile(name)?;
+    let authority = PresenceApprovalAuthority::for_profile(name)?;
     let intent =
         stellar_agent_network::operation_entry::preparation_intent(operation, profile, policy)?;
     let check = CommitCheck {
@@ -1134,14 +1134,14 @@ fn persist_confirmation(
     policy: &VerifiedPolicy,
     store_path: &Path,
     entry: &PendingApproval,
-    presence: VerifiedMainnetPresence,
+    presence: VerifiedPresence,
     check: &CommitCheck<'_>,
     reservation: Option<EvidenceReservation>,
 ) -> Result<ApprovalWitness, WalletError> {
     let profile = context.profile();
     let name = context.profile_name();
     let published = reservation.is_some();
-    let admission = MainnetApprovalAuthority::for_profile(name)?.admit()?;
+    let admission = PresenceApprovalAuthority::for_profile(name)?.admit()?;
     let mut pending = open_store(store_path)?;
     let key = load_attestation_key(
         &profile.attestation_key_id,

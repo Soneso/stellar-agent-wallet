@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::approval::attestation::{AttestedApprover, AttestedLifetime};
-use crate::approval::presence::MainnetPresenceReceipt;
+use crate::approval::presence::PresenceReceipt;
 use crate::audit_log::OutboxRowRef;
 
 /// The durable disposition; expiry is determined from the retained clocks.
@@ -22,7 +22,7 @@ pub struct ApprovalPayloadFacts {
     /// The retained attestation bytes.
     pub attestation: [u8; 32],
     /// The original WebAuthn receipt.
-    pub receipt: MainnetPresenceReceipt,
+    pub receipt: PresenceReceipt,
     /// The signed process identifier.
     pub process_uid: String,
     /// The original envelope subject for an intent challenge.
@@ -342,7 +342,7 @@ fn verify(
         return Err(expired("the approval is outside its execution window"));
     }
     let current =
-        MainnetApprovalAuthority::for_profile(profile_name)?.load_current_compare_only()?;
+        PresenceApprovalAuthority::for_profile(profile_name)?.load_current_compare_only()?;
     super::verify_current_policy_identity(&current, profile.chain_id, policy)?;
     super::super::presence::verify_receipt_for_facts(
         facts,

@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test assertions")]
 
-use stellar_agent_core::approval::{ApprovalKind, PendingApproval, mainnet_consent_subject};
+use stellar_agent_core::approval::{ApprovalKind, PendingApproval, presence_consent_subject};
 use stellar_agent_network::policy_state::PersistedWindowStore;
 
 /// Opens a required keyed, anchored writer without retaining it in the registry.
@@ -117,7 +117,7 @@ pub(crate) fn seed_payment(
     preparation_intent(&handle, profile, policy)?;
     let subject = match intent {
         Some(intent) => *intent.digest().as_bytes(),
-        None => mainnet_consent_subject(
+        None => presence_consent_subject(
             entry,
             &stellar_agent_core::approval::AttestationBinding::new(
                 name,
@@ -258,7 +258,7 @@ pub(crate) fn open_record(
         entry,
         &handle,
         approved,
-        mainnet_consent_subject(
+        presence_consent_subject(
             entry,
             &stellar_agent_core::approval::AttestationBinding::new(
                 name,

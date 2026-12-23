@@ -116,7 +116,7 @@ pub(super) fn render_enroll_page(
          <code>[remote_approval] allowed_credentials</code> list. Enrolling here
          does not grant that by itself.",
         ),
-        EnrollmentPurpose::MainnetApproval => (
+        EnrollmentPurpose::PresenceApproval => (
             "Enroll mainnet approval passkey",
             "Nothing is exported until the terminal accepts the code.
          The terminal then prints this credential's policy entry. It approves
@@ -274,7 +274,7 @@ mod tests {
             &"c".repeat(64),
             None,
             &neutral(),
-            EnrollmentPurpose::MainnetApproval,
+            EnrollmentPurpose::PresenceApproval,
             "approve.example.invalid",
             Some(SIGNED),
         );
@@ -299,7 +299,7 @@ mod tests {
             &"c".repeat(64),
             None,
             &neutral(),
-            EnrollmentPurpose::MainnetApproval,
+            EnrollmentPurpose::PresenceApproval,
         );
         assert!(loopback.contains(TRUST_LINE_LOOPBACK));
     }
@@ -568,7 +568,7 @@ mod tests {
             &"m".repeat(64),
             None,
             &neutral(),
-            EnrollmentPurpose::MainnetApproval,
+            EnrollmentPurpose::PresenceApproval,
         );
         assert!(mainnet.contains(r#"id="enroll-data" data-purpose="mainnet-approval">"#));
         assert!(mainnet.contains("<h1>Enroll mainnet approval passkey</h1>"));

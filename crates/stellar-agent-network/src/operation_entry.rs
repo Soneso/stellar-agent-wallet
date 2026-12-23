@@ -2541,7 +2541,7 @@ pub(crate) mod tests {
                 } => Some(envelope_xdr_b64.clone()),
                 _ => None,
             };
-            let subject = stellar_agent_core::approval::presence::mainnet_consent_subject(
+            let subject = stellar_agent_core::approval::presence::presence_consent_subject(
                 &entry,
                 &fixture.binding(),
             )
@@ -2636,7 +2636,7 @@ pub(crate) mod tests {
                 } else {
                     ConsentAudit::Writer(&mut writer)
                 },
-                ConsentAuthorization::MainnetAdmitted {
+                ConsentAuthorization::PresenceAdmitted {
                     presence,
                     policy: &policy,
                     admission: &admission,
@@ -3142,7 +3142,7 @@ pub(crate) mod tests {
             &fx.fixture.binding(),
             Surface::Cli,
             ConsentAudit::Writer(&mut fx.writer.lock().unwrap()),
-            ConsentAuthorization::Mainnet {
+            ConsentAuthorization::Presence {
                 presence,
                 policy: &fx.policy,
             },
@@ -3200,7 +3200,7 @@ pub(crate) mod tests {
             &fx.binding(),
             Surface::Cli,
             ConsentAudit::Writer(&mut writer),
-            ConsentAuthorization::Mainnet {
+            ConsentAuthorization::Presence {
                 presence: fx.presence(&entry, &policy),
                 policy: &policy,
             },

@@ -90,7 +90,7 @@ mod tests {
         let body = std::str::from_utf8(OPERATOR_ENROLL_JS).unwrap();
         for purpose in [
             EnrollmentPurpose::RemoteOperator,
-            EnrollmentPurpose::MainnetApproval,
+            EnrollmentPurpose::PresenceApproval,
         ] {
             let domain = std::str::from_utf8(purpose.code_domain()).unwrap();
             let entry = body
@@ -114,7 +114,7 @@ mod tests {
         let body = std::str::from_utf8(OPERATOR_ENROLL_JS).unwrap();
         for purpose in [
             crate::auth::SessionPurpose::OperatorEnroll,
-            crate::auth::SessionPurpose::MainnetApprovalEnroll,
+            crate::auth::SessionPurpose::PresenceApprovalEnroll,
         ] {
             assert!(body.contains(&format!("proofKey: \"{}\"", purpose.proof_storage_key())));
         }

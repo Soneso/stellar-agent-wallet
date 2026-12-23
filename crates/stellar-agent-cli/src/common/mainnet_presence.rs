@@ -16,7 +16,7 @@
 use std::path::Path;
 
 use stellar_agent_core::approval::{
-    ApprovalContext, MainnetApprovalAuthority, PendingApproval, VerifiedMainnetPresence,
+    ApprovalContext, PendingApproval, PresenceApprovalAuthority, VerifiedPresence,
 };
 use stellar_agent_core::error::{ApprovalFailure, WalletError};
 
@@ -39,7 +39,7 @@ impl stellar_agent_approval_ui::decision::IntentLookup for StoredIntents {
     fn lookup(
         &self,
         nonce: &str,
-        current: &stellar_agent_core::approval::CurrentMainnetApprovalPolicy,
+        current: &stellar_agent_core::approval::CurrentPresencePolicy,
     ) -> Result<Option<stellar_agent_core::approval::ClassicIntent>, WalletError> {
         let pending = stellar_agent_core::approval::open_with_retry(
             &self.path,
@@ -58,7 +58,7 @@ impl stellar_agent_approval_ui::decision::IntentLookup for StoredIntents {
 pub(crate) fn stored_intent(
     entry: &PendingApproval,
     name: &str,
-    current: &stellar_agent_core::approval::CurrentMainnetApprovalPolicy,
+    current: &stellar_agent_core::approval::CurrentPresencePolicy,
 ) -> Result<Option<stellar_agent_core::approval::ClassicIntent>, WalletError> {
     if entry.subject_kind != stellar_agent_core::approval::subject::SubjectKind::IntentDigest {
         return Ok(None);
@@ -126,9 +126,9 @@ impl OpenMode {
 pub(crate) async fn acquire_mainnet_presence(
     entry: &PendingApproval,
     context: &ApprovalContext,
-    authority: &MainnetApprovalAuthority,
+    authority: &PresenceApprovalAuthority,
     store_path: &Path,
-) -> Result<VerifiedMainnetPresence, WalletError> {
+) -> Result<VerifiedPresence, WalletError> {
     acquire_mainnet_presence_with_mode(entry, context, authority, store_path, OpenMode::Private)
         .await
 }
@@ -137,13 +137,13 @@ pub(crate) async fn acquire_mainnet_presence(
 pub(crate) async fn acquire_mainnet_presence_with_mode(
     entry: &PendingApproval,
     context: &ApprovalContext,
-    authority: &MainnetApprovalAuthority,
+    authority: &PresenceApprovalAuthority,
     store_path: &Path,
     mode: OpenMode,
-) -> Result<VerifiedMainnetPresence, WalletError> {
+) -> Result<VerifiedPresence, WalletError> {
     let current = authority.load_current()?;
     context.check_policy(&current)?;
-    let config = stellar_agent_approval_ui::MainnetPresenceConfig {
+    let config = stellar_agent_approval_ui::PresenceConfig {
         entry: entry.clone(),
         intent: stored_intent(entry, &context.profile_name, &current)?,
         context: context.clone(),
@@ -171,7 +171,7 @@ pub(crate) async fn acquire_mainnet_presence_with_mode(
             ApprovalFailure::PresenceBrowserRequired,
         ));
     }
-    let handle = stellar_agent_approval_ui::start_mainnet_presence(config)
+    let handle = stellar_agent_approval_ui::start_presence(config)
         .await
         .map_err(|error| {
             if let Some(pair) = error.loopback_pair() {
@@ -205,8 +205,8 @@ pub(crate) async fn acquire_mainnet_presence_with_mode(
 }
 
 async fn acquire_signed_presence(
-    config: stellar_agent_approval_ui::MainnetPresenceConfig,
-) -> Result<VerifiedMainnetPresence, WalletError> {
+    config: stellar_agent_approval_ui::PresenceConfig,
+) -> Result<VerifiedPresence, WalletError> {
     let interrupt = register_interrupt().await;
     let entry = config.entry.clone();
     let handle = stellar_agent_approval_remote::start_remote_presence(config)
@@ -286,7 +286,7 @@ async fn signed_presence_until_done(
     nonce: &str,
     expires_at: u64,
     interrupt: impl std::future::Future<Output = std::io::Result<()>>,
-) -> Result<VerifiedMainnetPresence, WalletError> {
+) -> Result<VerifiedPresence, WalletError> {
     let result = async {
         let completion = handle
             .take_completion()
@@ -345,12 +345,12 @@ fn browser_available() -> bool {
 }
 
 async fn presence_until_done(
-    mut handle: stellar_agent_approval_ui::MainnetPresenceHandle,
+    mut handle: stellar_agent_approval_ui::PresenceHandle,
     mode: OpenMode,
     expires_at: u64,
     opener: impl FnOnce(&str) -> std::io::Result<()>,
     interrupt: impl std::future::Future<Output = std::io::Result<()>>,
-) -> Result<VerifiedMainnetPresence, WalletError> {
+) -> Result<VerifiedPresence, WalletError> {
     let handoff = match mode.open(handle.bootstrap_url(), opener) {
         Ok(handoff) => handoff,
         Err(_) => {
@@ -399,7 +399,7 @@ mod expiry_trace {
     pub(super) fn armed() -> Option<std::time::Instant> {
         ARMED.get()
     }
-    pub(super) fn decide(result: &Result<VerifiedMainnetPresence, WalletError>) {
+    pub(super) fn decide(result: &Result<VerifiedPresence, WalletError>) {
         DECIDED.set(Some((
             tokio::time::Instant::now(),
             result.as_ref().map_or_else(|e| e.code(), |_| "ok"),
@@ -432,12 +432,12 @@ pub(crate) mod listener_driver {
         FLAGS.take()
     }
     pub(super) async fn drive(
-        mut handle: stellar_agent_approval_ui::MainnetPresenceHandle,
+        mut handle: stellar_agent_approval_ui::PresenceHandle,
         nonce: &str,
         flags: u8,
         mode: OpenMode,
         expires_at: u64,
-    ) -> Result<VerifiedMainnetPresence, WalletError> {
+    ) -> Result<VerifiedPresence, WalletError> {
         if mode == OpenMode::Operator {
             let url = handle.bootstrap_url().to_owned();
             let unavailable = || WalletError::Approval(ApprovalFailure::PresenceUnavailable);
@@ -556,9 +556,9 @@ pub(crate) mod driver {
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use stellar_agent_core::approval::{
-        ApprovalContext, AssertionInput, MAINNET_APPROVAL_RP_ID, MainnetApprovalAuthority,
-        PendingApproval, VerifiedMainnetPresence, issue_mainnet_intent_presence,
-        mainnet_presence_origin, verify_mainnet_presence,
+        ApprovalContext, AssertionInput, PRESENCE_RP_ID, PendingApproval,
+        PresenceApprovalAuthority, VerifiedPresence, issue_intent_presence, presence_origin,
+        verify_presence,
     };
     use stellar_agent_core::error::{ApprovalFailure, WalletError};
 
@@ -615,9 +615,9 @@ pub(crate) mod driver {
     pub(super) fn drive(
         entry: &PendingApproval,
         context: &ApprovalContext,
-        authority: &MainnetApprovalAuthority,
+        authority: &PresenceApprovalAuthority,
         intent: Option<&stellar_agent_core::approval::ClassicIntent>,
-    ) -> Option<Result<VerifiedMainnetPresence, WalletError>> {
+    ) -> Option<Result<VerifiedPresence, WalletError>> {
         let mut driver = DRIVER.with(|slot| slot.borrow_mut().take())?;
         let result = ceremony(&mut driver, entry, context, authority, intent);
         DRIVER.with(|slot| {
@@ -633,9 +633,9 @@ pub(crate) mod driver {
         driver: &mut Driver,
         entry: &PendingApproval,
         context: &ApprovalContext,
-        authority: &MainnetApprovalAuthority,
+        authority: &PresenceApprovalAuthority,
         intent: Option<&stellar_agent_core::approval::ClassicIntent>,
-    ) -> Result<VerifiedMainnetPresence, WalletError> {
+    ) -> Result<VerifiedPresence, WalletError> {
         let clock = || {
             stellar_agent_core::timefmt::now_unix_ms().map_err(|error| {
                 WalletError::Approval(ApprovalFailure::ClockError {
@@ -644,8 +644,8 @@ pub(crate) mod driver {
             })
         };
         let policy = authority.load_current()?.into_policy();
-        let origin = mainnet_presence_origin(TEST_ORIGIN_PORT);
-        let pending = issue_mainnet_intent_presence(
+        let origin = presence_origin(TEST_ORIGIN_PORT);
+        let pending = issue_intent_presence(
             entry,
             &context.binding(),
             &policy,
@@ -662,12 +662,12 @@ pub(crate) mod driver {
         let ceremony = Ceremony {
             challenge,
             origin,
-            rp_id: MAINNET_APPROVAL_RP_ID,
+            rp_id: PRESENCE_RP_ID,
             nonce: entry.approval_nonce.clone(),
         };
         CEREMONIES.with(|seen| seen.borrow_mut().push(ceremony.clone()));
         let assertion = driver(&ceremony)?;
-        verify_mainnet_presence(pending, assertion, clock()?, Instant::now())
+        verify_presence(pending, assertion, clock()?, Instant::now())
     }
 
     /// A driver answering every ceremony with the test-support fixture
@@ -774,7 +774,7 @@ mod tests {
                 )
                 .unwrap();
             let handle = stellar_agent_approval_remote::start_remote_presence(
-                stellar_agent_approval_ui::MainnetPresenceConfig {
+                stellar_agent_approval_ui::PresenceConfig {
                     intent: None,
                     entry: entry.clone(),
                     context: context(&fixture),
@@ -968,7 +968,7 @@ mod tests {
     async fn presence_handle(
         fixture: &ProtectedConsentFixture,
         entry: &PendingApproval,
-    ) -> stellar_agent_approval_ui::MainnetPresenceHandle {
+    ) -> stellar_agent_approval_ui::PresenceHandle {
         let mut store =
             stellar_agent_core::approval::PendingApprovalStore::open(fixture.store_path()).unwrap();
         store
@@ -978,16 +978,14 @@ mod tests {
             )
             .unwrap();
         drop(store);
-        stellar_agent_approval_ui::start_mainnet_presence(
-            stellar_agent_approval_ui::MainnetPresenceConfig {
-                intent: None,
-                entry: entry.clone(),
-                context: context(fixture),
-                authority: fixture.authority(),
-                store_path: fixture.store_path(),
-                page_identity: stellar_agent_approval_ui::PageIdentity::neutral(),
-            },
-        )
+        stellar_agent_approval_ui::start_presence(stellar_agent_approval_ui::PresenceConfig {
+            intent: None,
+            entry: entry.clone(),
+            context: context(fixture),
+            authority: fixture.authority(),
+            store_path: fixture.store_path(),
+            page_identity: stellar_agent_approval_ui::PageIdentity::neutral(),
+        })
         .await
         .unwrap()
     }
@@ -1010,10 +1008,10 @@ mod tests {
     }
 
     async fn expire_at_armed_deadline(
-        ceremony: impl std::future::Future<Output = Result<VerifiedMainnetPresence, WalletError>>,
+        ceremony: impl std::future::Future<Output = Result<VerifiedPresence, WalletError>>,
         expires_at: u64,
         wall: &std::sync::atomic::AtomicU64,
-    ) -> Result<VerifiedMainnetPresence, WalletError> {
+    ) -> Result<VerifiedPresence, WalletError> {
         use std::{future::poll_fn, task::Poll, time::Duration};
         use stellar_agent_core::timefmt::now_unix_ms;
         use stellar_agent_test_support::timing::{let_io_run, wait_until};
@@ -1242,7 +1240,7 @@ mod tests {
             )
             .unwrap();
         drop(store);
-        let config = stellar_agent_approval_ui::MainnetPresenceConfig {
+        let config = stellar_agent_approval_ui::PresenceConfig {
             intent: None,
             entry: entry.clone(),
             context: context(&fixture),
@@ -1250,7 +1248,7 @@ mod tests {
             store_path: fixture.store_path(),
             page_identity: stellar_agent_approval_ui::PageIdentity::neutral(),
         };
-        let handle = stellar_agent_approval_ui::start_mainnet_presence(config)
+        let handle = stellar_agent_approval_ui::start_presence(config)
             .await
             .unwrap();
         let listener_tasks = handle.listener_tasks().unwrap();
@@ -1276,18 +1274,17 @@ mod tests {
         assert!(!fixture.audit_path().exists());
         crate::common::test_support::assert_listeners_stopped(&listener_tasks, 2);
         drop(store);
-        let handle = stellar_agent_approval_ui::start_mainnet_presence(
-            stellar_agent_approval_ui::MainnetPresenceConfig {
+        let handle =
+            stellar_agent_approval_ui::start_presence(stellar_agent_approval_ui::PresenceConfig {
                 intent: None,
                 entry: entry.clone(),
                 context: context(&fixture),
                 authority: fixture.authority(),
                 store_path: fixture.store_path(),
                 page_identity: stellar_agent_approval_ui::PageIdentity::neutral(),
-            },
-        )
-        .await
-        .unwrap();
+            })
+            .await
+            .unwrap();
         let destination = handle.bootstrap_url().to_owned();
         let nonce = entry.approval_nonce.clone();
         let mut launched = None;
@@ -1340,18 +1337,17 @@ mod tests {
             )
             .unwrap();
         drop(store);
-        let handle = stellar_agent_approval_ui::start_mainnet_presence(
-            stellar_agent_approval_ui::MainnetPresenceConfig {
+        let handle =
+            stellar_agent_approval_ui::start_presence(stellar_agent_approval_ui::PresenceConfig {
                 intent: None,
                 entry: entry.clone(),
                 context: context(&fixture),
                 authority: fixture.authority(),
                 store_path: fixture.store_path(),
                 page_identity: stellar_agent_approval_ui::PageIdentity::neutral(),
-            },
-        )
-        .await
-        .unwrap();
+            })
+            .await
+            .unwrap();
         let ended = expire_at_armed_deadline(
             presence_until_done(
                 handle,

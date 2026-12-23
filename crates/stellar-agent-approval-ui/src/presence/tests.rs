@@ -122,12 +122,12 @@ impl Harness {
             Arc::new(Mutex::new(fixture.audit_writer())),
             None,
         )
-        .with_mainnet_authority(fixture.authority())
+        .with_presence_authority(fixture.authority())
         .with_consent_recording(Arc::new(crate::tests::RecordingConsent::default()))
     }
     fn digest(&self) -> String {
         hex::encode(
-            mainnet_consent_view_digest(
+            presence_consent_view_digest(
                 &self.entry,
                 &self.fixture.binding(),
                 &self.fixture.current_policy(),
@@ -172,7 +172,7 @@ impl Harness {
         store.insert(entry.clone(), now_ms().unwrap()).unwrap();
         self.entry = entry;
     }
-    fn one_shot(&mut self) -> oneshot::Receiver<Result<VerifiedMainnetPresence, WalletError>> {
+    fn one_shot(&mut self) -> oneshot::Receiver<Result<VerifiedPresence, WalletError>> {
         self.one_shot_until(self.entry.expires_at_unix_ms)
     }
     /// Turns the listener into the ceremony of this entry, open until
@@ -180,7 +180,7 @@ impl Harness {
     fn one_shot_until(
         &mut self,
         expires_at: u64,
-    ) -> oneshot::Receiver<Result<VerifiedMainnetPresence, WalletError>> {
+    ) -> oneshot::Receiver<Result<VerifiedPresence, WalletError>> {
         let (sender, receiver) = oneshot::channel();
         Arc::get_mut(&mut self.state).unwrap().mode = Mode::OneShot {
             intent: None,
@@ -392,7 +392,7 @@ async fn outstanding_challenges_stop_at_128_keys() {
         let mut challenges = h.state.challenges.lock().unwrap();
         challenges.clear();
         for i in 0..count {
-            let pending = issue_mainnet_presence(
+            let pending = issue_presence(
                 &h.entry,
                 &h.fixture.binding(),
                 &h.fixture.current_policy(),
@@ -435,7 +435,7 @@ async fn mainnet_assertion_challenge_is_single_use() {
         "approval.presence_consumed"
     );
     h.no_consent();
-    let expired = issue_mainnet_presence(
+    let expired = issue_presence(
         &h.entry,
         &h.fixture.binding(),
         &h.fixture.current_policy(),
@@ -676,7 +676,7 @@ async fn mainnet_wait_releases_pending_lock() {
     let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
     store.insert(entry.clone(), now_ms().unwrap()).unwrap();
     drop(store);
-    let mut handle = start_mainnet_presence(MainnetPresenceConfig {
+    let mut handle = start_presence(PresenceConfig {
         intent: None,
         entry: entry.clone(),
         context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
@@ -750,7 +750,7 @@ async fn mainnet_policy_revocation_during_ceremony_refuses() {
     let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
     store.insert(entry.clone(), now_ms().unwrap()).unwrap();
     drop(store);
-    let mut handle = start_mainnet_presence(MainnetPresenceConfig {
+    let mut handle = start_presence(PresenceConfig {
         intent: None,
         entry: entry.clone(),
         context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
@@ -911,7 +911,7 @@ async fn mainnet_x402_presence_binds_the_authoritative_intent() {
         let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
         store.insert(entry.clone(), now_ms().unwrap()).unwrap();
         drop(store);
-        let mut handle = start_mainnet_presence(MainnetPresenceConfig {
+        let mut handle = start_presence(PresenceConfig {
             intent: None,
             entry: entry.clone(),
             context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
@@ -958,10 +958,8 @@ async fn one_shot_bootstrap_lands_on_the_consent_page() {
     let mut h = Harness::new();
     let token = OpaqueToken::generate();
     let token_hex = token.to_hex();
-    Arc::get_mut(&mut h.state).unwrap().auth = Arc::new(Mutex::new(AuthState::new(
-        token,
-        SessionPurpose::MainnetPresence,
-    )));
+    Arc::get_mut(&mut h.state).unwrap().auth =
+        Arc::new(Mutex::new(AuthState::new(token, SessionPurpose::Presence)));
     let _completion = h.one_shot();
     let destination = one_shot_destination(&h.entry.approval_nonce);
     let (status, html) =
@@ -1038,7 +1036,7 @@ async fn start_refusals_keep_their_codes() {
     let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
     store.insert(entry.clone(), now_ms().unwrap()).unwrap();
     drop(store);
-    let config = |entry: &PendingApproval, store_path: PathBuf| MainnetPresenceConfig {
+    let config = |entry: &PendingApproval, store_path: PathBuf| PresenceConfig {
         intent: None,
         entry: entry.clone(),
         context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
@@ -1046,28 +1044,28 @@ async fn start_refusals_keep_their_codes() {
         store_path,
         page_identity: PageIdentity::neutral(),
     };
-    let refusal = |result: Result<MainnetPresenceHandle, ServeStartError>| match result {
+    let refusal = |result: Result<PresenceHandle, ServeStartError>| match result {
         Err(ServeStartError::Presence(refusal)) => refusal,
         other => panic!("expected a presence refusal, got {other:?}"),
     };
     let mut presented = entry.clone();
     presented.expires_at_unix_ms -= 1;
     assert_eq!(
-        refusal(start_mainnet_presence(config(&presented, fixture.store_path())).await),
+        refusal(start_presence(config(&presented, fixture.store_path())).await),
         PresenceStartRefusal::Changed
     );
     let mut other = entry.clone();
     other.approval_nonce = "BBBBBBBBBBBBBBBBBBBBBB".to_owned();
     assert_eq!(
-        refusal(start_mainnet_presence(config(&other, fixture.store_path())).await),
+        refusal(start_presence(config(&other, fixture.store_path())).await),
         PresenceStartRefusal::Changed
     );
-    let error = refusal(start_mainnet_presence(config(&entry, fixture.home().to_path_buf())).await);
+    let error = refusal(start_presence(config(&entry, fixture.home().to_path_buf())).await);
     assert_eq!(error, PresenceStartRefusal::Unavailable);
     assert_eq!(error.failure().code(), "approval.presence_unavailable");
     let policy = std::fs::read(fixture.policy_path()).unwrap();
     std::fs::write(fixture.policy_path(), b"version = 2\n").unwrap();
-    let error = refusal(start_mainnet_presence(config(&entry, fixture.store_path())).await);
+    let error = refusal(start_presence(config(&entry, fixture.store_path())).await);
     assert_eq!(error, PresenceStartRefusal::PolicyUnavailable);
     assert_eq!(
         ServeStartError::Presence(error).to_string(),
@@ -1081,7 +1079,7 @@ async fn start_refusals_keep_their_codes() {
         "approval.presence_policy_unavailable"
     );
     std::fs::write(fixture.policy_path(), policy).unwrap();
-    let mut handle = start_mainnet_presence(config(&entry, fixture.store_path()))
+    let mut handle = start_presence(config(&entry, fixture.store_path()))
         .await
         .unwrap();
     handle.shutdown().await.unwrap();
@@ -1107,8 +1105,8 @@ async fn local_listener_admits_before_bind_on_both_chains() {
             }
             let calls = std::cell::Cell::new(0);
             let tokens = crate::auth::tokens_generated_on_this_thread();
-            let error = start_mainnet_presence_with(
-                MainnetPresenceConfig {
+            let error = start_presence_with(
+                PresenceConfig {
                     context,
                     entry,
                     intent: None,
@@ -1214,8 +1212,8 @@ async fn prebind_entry_case(defect: &str) {
         drop(store);
         let calls = std::cell::Cell::new(0);
         let tokens = crate::auth::tokens_generated_on_this_thread();
-        let result = start_mainnet_presence_with(
-            MainnetPresenceConfig {
+        let result = start_presence_with(
+            PresenceConfig {
                 context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
                 entry,
                 intent: (!matches!(defect, "missing-intent" | "rejected" | "consumed"))
@@ -1358,8 +1356,8 @@ async fn protected_prebind_scope_refusals_do_not_call_binder() {
                 );
                 assert_eq!(crate::auth::tokens_generated_on_this_thread(), tokens);
             }
-            let result = start_mainnet_presence_with(
-                MainnetPresenceConfig {
+            let result = start_presence_with(
+                PresenceConfig {
                     context,
                     entry,
                     intent: None,
@@ -1387,7 +1385,7 @@ async fn protected_prebind_scope_refusals_do_not_call_binder() {
         }
         let fixture = ProtectedConsentFixture::on_chain("prebind-authority", chain);
         let mut context = Harness::context_of(&fixture);
-        context.mainnet_authority = None;
+        context.presence_authority = None;
         let (sender, _) = tokio::sync::mpsc::unbounded_channel();
         let tokens = crate::auth::tokens_generated_on_this_thread();
         let result = crate::start_serve(crate::ServeConfig::new(
@@ -1709,8 +1707,8 @@ async fn presence_refuses_when_ipv6_is_held_and_mints_no_token() {
     let before = crate::auth::tokens_generated_on_this_thread();
     let at_bind = Arc::new(Mutex::new(None));
     let record = Arc::clone(&at_bind);
-    let result = start_mainnet_presence_with(
-        MainnetPresenceConfig {
+    let result = start_presence_with(
+        PresenceConfig {
             intent: None,
             entry: entry.clone(),
             context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
@@ -1763,7 +1761,7 @@ async fn presence_serves_one_session_on_both_families() {
     let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
     store.insert(entry.clone(), now_ms().unwrap()).unwrap();
     drop(store);
-    let mut handle = start_mainnet_presence(MainnetPresenceConfig {
+    let mut handle = start_presence(PresenceConfig {
         intent: None,
         entry: entry.clone(),
         context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
@@ -2211,7 +2209,7 @@ fn payment_intent(amount_stroops: &str) -> stellar_agent_core::approval::Classic
 #[serial_test::serial]
 async fn mainnet_page_binds_the_rendered_intent() {
     use stellar_agent_core::approval::{
-        PresenceListener, issue_mainnet_intent_presence, mainnet_intent_consent_view_digest,
+        PresenceListener, issue_intent_presence, presence_intent_consent_view_digest,
     };
     let h = Harness::new();
     let nonce = h.entry.approval_nonce.clone();
@@ -2219,7 +2217,7 @@ async fn mainnet_page_binds_the_rendered_intent() {
     let binding = h.fixture.binding();
     let intent = payment_intent("10");
     let digest = hex::encode(
-        mainnet_intent_consent_view_digest(&h.entry, &binding, &policy, Some(&intent)).unwrap(),
+        presence_intent_consent_view_digest(&h.entry, &binding, &policy, Some(&intent)).unwrap(),
     );
     assert_ne!(digest, h.digest());
     let (status, body) = h
@@ -2238,7 +2236,7 @@ async fn mainnet_page_binds_the_rendered_intent() {
     assert!(!legacy.contains("Fee cap per operation"));
     assert!(!legacy.contains("Total fee cap"));
 
-    let pending = issue_mainnet_intent_presence(
+    let pending = issue_intent_presence(
         &h.entry,
         &binding,
         &policy,
@@ -2249,7 +2247,7 @@ async fn mainnet_page_binds_the_rendered_intent() {
     )
     .unwrap();
     let assertion = ProtectedConsentFixture::sign_issued(&fixture_authenticator(), &pending);
-    let presence = verify_mainnet_presence(
+    let presence = verify_presence(
         pending,
         ProtectedConsentFixture::input(&assertion),
         now_ms().unwrap(),
@@ -2262,7 +2260,7 @@ async fn mainnet_page_binds_the_rendered_intent() {
             nonce,
             shown_view_digest: Some(approval_view_digest(&h.entry, &binding).unwrap()),
         },
-        RequestIdentity::Mainnet(presence),
+        RequestIdentity::Presence(presence),
     );
     assert!(
         matches!(
@@ -2617,7 +2615,7 @@ async fn signed_origin_one_shot_completes_without_persisting_consent() {
     let identity = ListenerIdentity::capture(&so.fixture.current_policy()).unwrap();
     let (gate, session) = HttpsSessionGate::open();
     let (router, completion) = signed_origin_consent(
-        SignedOriginMode::OneShot(Box::new(MainnetPresenceConfig {
+        SignedOriginMode::OneShot(Box::new(PresenceConfig {
             intent: None,
             entry: so.entry.clone(),
             context: ApprovalContext::from_profile(so.fixture.name(), so.fixture.profile()),
@@ -2731,7 +2729,7 @@ async fn local_inbox_refuses_consent_under_signed_origin() {
         );
         assert_eq!(error.to_string(), MESSAGE);
 
-        let start = start_mainnet_presence(MainnetPresenceConfig {
+        let start = start_presence(PresenceConfig {
             intent: None,
             entry: entry.clone(),
             context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
@@ -2787,7 +2785,7 @@ fn signed_origin_reject_nonce_mismatch_is_binding_mismatch() {
     drop(store);
     let policy = so.fixture.current_policy();
     let identity = ListenerIdentity::capture(&policy).unwrap();
-    let pending = issue_mainnet_intent_presence(
+    let pending = issue_intent_presence(
         &other,
         &so.fixture.binding(),
         &policy,
@@ -2798,7 +2796,7 @@ fn signed_origin_reject_nonce_mismatch_is_binding_mismatch() {
     )
     .unwrap();
     let assertion = ProtectedConsentFixture::sign_issued(&fixture_authenticator(), &pending);
-    let presence = verify_mainnet_presence(
+    let presence = verify_presence(
         pending,
         ProtectedConsentFixture::input(&assertion),
         now_ms().unwrap(),
@@ -2897,7 +2895,7 @@ async fn signed_origin_reject_refuses_a_revoked_credential() {
         let options = so.challenge().await;
         let policy = so.fixture.current_policy();
         let identity = ListenerIdentity::capture(&policy).unwrap();
-        let pending = issue_mainnet_intent_presence(
+        let pending = issue_intent_presence(
             &so.entry,
             &so.fixture.binding(),
             &policy,
@@ -2908,7 +2906,7 @@ async fn signed_origin_reject_refuses_a_revoked_credential() {
         )
         .unwrap();
         let assertion = ProtectedConsentFixture::sign_issued(&fixture_authenticator(), &pending);
-        let presence = verify_mainnet_presence(
+        let presence = verify_presence(
             pending,
             ProtectedConsentFixture::input(&assertion),
             now_ms().unwrap(),
@@ -3220,7 +3218,7 @@ impl ConsentSessionGate for WriterProbeGate {
         self.inner.csrf(session, nonce)
     }
 
-    fn verified(&self, _presence: &VerifiedMainnetPresence) -> Result<(), WalletError> {
+    fn verified(&self, _presence: &VerifiedPresence) -> Result<(), WalletError> {
         let writer = self.writer.clone();
         let took = std::thread::spawn(move || writer()).join().unwrap();
         self.took.lock().unwrap().push(took);
@@ -3283,7 +3281,7 @@ async fn decision_loads_answer_busy_and_unavailable_apart() {
     let presence = || {
         let policy = so.fixture.current_policy();
         let identity = ListenerIdentity::capture(&policy).unwrap();
-        let pending = issue_mainnet_intent_presence(
+        let pending = issue_intent_presence(
             &so.entry,
             &so.fixture.binding(),
             &policy,
@@ -3294,7 +3292,7 @@ async fn decision_loads_answer_busy_and_unavailable_apart() {
         )
         .unwrap();
         let assertion = ProtectedConsentFixture::sign_issued(&fixture_authenticator(), &pending);
-        verify_mainnet_presence(
+        verify_presence(
             pending,
             ProtectedConsentFixture::input(&assertion),
             now_ms().unwrap(),

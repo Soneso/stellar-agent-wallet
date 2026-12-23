@@ -164,7 +164,7 @@ Both stored and requested backend addresses are validated; a caller may override
 `start_remote_serve` rereads the policy and validates the actual public PEM fields after preparation.
 One-shot context, authority, store and presented-entry checks finish before binding.
 One-shot consent through `start_remote_presence` on standard Testnet refuses with `approval.presence_policy_unavailable`.
-A `start_remote_serve` one-shot without a protected authority returns `MainnetPresenceUnsupported`.
+A `start_remote_serve` one-shot without a protected authority returns `PresenceUnsupported`.
 With signed authority supplied, an absent or disabled remote section refuses consent startup with `approval.remote_authorization_unavailable`.
 The CLI `approve serve --remote` refuses an absent or disabled remote section with `internal.unexpected_state`, whose detail starts with `approve.remote_not_configured`.
 A protected profile without a usable signed origin refuses before that check with `approval.mainnet_remote_unsupported`.

@@ -112,7 +112,7 @@ use crate::file_lock::HeldFileLock;
 use super::assertion_input::{AssertionInput, validate_signature_compact};
 use super::attestation::AttestedApprover;
 use super::error::ApprovalError;
-use super::presence::MainnetPresenceReceipt;
+use super::presence::PresenceReceipt;
 use super::registration_input::{
     CREDENTIAL_ID_MAX_BYTES, CREDENTIAL_ID_MIN_BYTES, RegistrationInput,
     validate_registration_input_invariants,
@@ -1613,7 +1613,7 @@ struct PendingApprovalOnDisk {
     // The presence receipt a version 5 or 6 attestation binds; present only
     // with a mainnet passkey approver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    mainnet_presence: Option<MainnetPresenceReceipt>,
+    mainnet_presence: Option<PresenceReceipt>,
     // The strict sink handoff; present only beside a protected consent receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     consent_publication: Option<super::publication::ConsentPublicationV1>,
@@ -2036,7 +2036,7 @@ pub struct PendingApproval {
     /// envelope-text record, version 6 on an intent-digest record. Distinct from
     /// [`Self::passkey_assertion`], which belongs to `SignWithPasskey`. A
     /// consumed tombstone retains it with the blob it is bound into.
-    pub mainnet_presence: Option<MainnetPresenceReceipt>,
+    pub mainnet_presence: Option<PresenceReceipt>,
 
     /// The sink handoff of a strict protected consent, stored in the same
     /// replacement as the blob and receipt it binds.
@@ -6019,7 +6019,7 @@ impl PendingApprovalStore {
 
         super::presence_policy::require_policy_scope(policy, binding)?;
         let authority =
-            super::presence_policy::MainnetApprovalAuthority::for_profile(binding.profile_name)?;
+            super::presence_policy::PresenceApprovalAuthority::for_profile(binding.profile_name)?;
         let current = match admission {
             Some(admission) => authority.load_admitted(admission)?,
             None => authority.load_current_compare_only()?,
@@ -6079,7 +6079,7 @@ impl PendingApprovalStore {
         approval_nonce: &str,
         attestation_blob: [u8; 32],
         approver: AttestedApprover,
-        receipt: MainnetPresenceReceipt,
+        receipt: PresenceReceipt,
         publication: Option<super::publication::ConsentPublicationV1>,
         now_ms: u64,
     ) -> Result<(), ApprovalError> {
@@ -14079,11 +14079,7 @@ asset = "CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR"
         let source = stellar_strkey::ed25519::PublicKey([1; 32]).to_string();
         let destination = stellar_strkey::ed25519::PublicKey([2; 32]).to_string();
         let uid = "1000".to_owned();
-        let layouts: [(
-            u32,
-            Option<AttestedApprover>,
-            Option<MainnetPresenceReceipt>,
-        ); 5] = [
+        let layouts: [(u32, Option<AttestedApprover>, Option<PresenceReceipt>); 5] = [
             (2, None, None),
             (3, None, None),
             (4, Some(AttestedApprover::Local), None),
@@ -14094,7 +14090,7 @@ asset = "CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR"
                       (version, approver, receipt): &(
             u32,
             Option<AttestedApprover>,
-            Option<MainnetPresenceReceipt>,
+            Option<PresenceReceipt>,
         )| {
             let mut attested = entry.clone();
             attested.attestation_blob_b64 =

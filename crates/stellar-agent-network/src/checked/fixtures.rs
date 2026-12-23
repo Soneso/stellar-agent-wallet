@@ -1641,11 +1641,11 @@ impl ResolverFixture {
     ) -> stellar_agent_core::approval::witness::ApprovalWitness {
         use base64::Engine as _;
         use stellar_agent_core::approval::{
-            AttestationBinding, ConsentAudit, ConsentAuthorization, MainnetApprovalAuthority,
-            PendingApprovalStore, Surface, attest_and_persist, issue_mainnet_presence,
+            AttestationBinding, ConsentAudit, ConsentAuthorization, PendingApprovalStore,
+            PresenceApprovalAuthority, Surface, attest_and_persist, issue_presence,
             load_attestation_key,
             protected_fixtures::ProtectedConsentFixture,
-            verify_mainnet_presence,
+            verify_presence,
             witness::{ApprovalExpectation, verify_approval},
         };
         // The ceremony runs on the fixture clock, so the durable consent time
@@ -1676,14 +1676,14 @@ impl ResolverFixture {
         )
         .unwrap();
         let binding = AttestationBinding::new("operator", self.profile.chain_id.caip2_str());
-        let policy = MainnetApprovalAuthority::for_profile("operator")
+        let policy = PresenceApprovalAuthority::for_profile("operator")
             .unwrap()
             .load_current()
             .unwrap()
             .into_policy();
         let origin = ProtectedConsentFixture::origin();
         let challenge = if let Some((intent, _)) = intent {
-            stellar_agent_core::approval::issue_mainnet_intent_presence(
+            stellar_agent_core::approval::issue_intent_presence(
                 entry,
                 &binding,
                 &policy,
@@ -1693,7 +1693,7 @@ impl ResolverFixture {
                 std::time::Instant::now(),
             )
         } else {
-            issue_mainnet_presence(
+            issue_presence(
                 entry,
                 &binding,
                 &policy,
@@ -1707,7 +1707,7 @@ impl ResolverFixture {
             &stellar_agent_test_support::webauthn::fixture_authenticator(),
             &challenge,
         );
-        let presence = verify_mainnet_presence(
+        let presence = verify_presence(
             challenge,
             ProtectedConsentFixture::input(&assertion),
             presence_at,
@@ -1722,7 +1722,7 @@ impl ResolverFixture {
             &binding,
             Surface::Cli,
             ConsentAudit::Writer(&mut audit.writer().lock().unwrap()),
-            ConsentAuthorization::Mainnet {
+            ConsentAuthorization::Presence {
                 presence,
                 policy: &policy,
             },

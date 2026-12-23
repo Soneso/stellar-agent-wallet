@@ -8,8 +8,8 @@ use stellar_agent_approval_ui::decision::{
 };
 use stellar_agent_core::approval::{
     ApprovalContext, MemoFact, PendingApprovalStore, PresenceListener, approval_view_digest,
-    issue_mainnet_intent_presence, protected_fixtures::ProtectedConsentFixture,
-    verify_mainnet_presence,
+    issue_intent_presence, protected_fixtures::ProtectedConsentFixture,
+    verify_presence,
 };
 use stellar_agent_network::policy_state::{ApprovalStatus, PersistedWindowStore, RowProvenance};
 
@@ -56,7 +56,7 @@ fn canonical_installed_provider_and_completion_use_authenticated_records() {
             let listener =
                 stellar_agent_core::approval::ListenerIdentity::capture(current.policy()).ok();
             let origin = ProtectedConsentFixture::origin();
-            let pending = issue_mainnet_intent_presence(
+            let pending = issue_intent_presence(
                 &entry,
                 &approval_context.binding(),
                 current.policy(),
@@ -71,7 +71,7 @@ fn canonical_installed_provider_and_completion_use_authenticated_records() {
             )
             .unwrap();
             let assertion = ProtectedConsentFixture::sign_issued(&credential, &pending);
-            let presence = verify_mainnet_presence(
+            let presence = verify_presence(
                 pending,
                 ProtectedConsentFixture::input(&assertion),
                 stellar_agent_core::timefmt::now_unix_ms().unwrap(),
@@ -99,7 +99,7 @@ fn canonical_installed_provider_and_completion_use_authenticated_records() {
                     writer,
                     None,
                 )
-                .with_mainnet_authority(fixture.authority()),
+                .with_presence_authority(fixture.authority()),
                 fixture.name(),
                 fixture.profile(),
             );
@@ -127,7 +127,7 @@ fn canonical_installed_provider_and_completion_use_authenticated_records() {
                 if signed {
                     RequestIdentity::SignedOrigin(presence)
                 } else {
-                    RequestIdentity::Mainnet(presence)
+                    RequestIdentity::Presence(presence)
                 },
             );
             assert!(

@@ -81,10 +81,10 @@ use stellar_agent_core::approval::view::{PACKAGE_SHASUM_DISPLAY_LEN, format_trus
 use stellar_agent_core::approval::{
     ApprovalContext, ApprovalKind, ApproverIdentity, AttestedApprover, ConsentAudit,
     ConsentAuthorization, ContextRuleProposalSnapshot, DEFAULT_RETRY_ATTEMPTS,
-    DEFAULT_RETRY_BACKOFF, MainnetApprovalAuthority, PendingApproval, PendingApprovalStore,
+    DEFAULT_RETRY_BACKOFF, PendingApproval, PendingApprovalStore, PresenceApprovalAuthority,
     RuleProposalContextType, RuleProposalSignerKind, Surface, ToolsetGrantRequest,
     attest::attest_and_persist_with_row, classic_entry_summary, load_and_validate_entry,
-    load_attestation_key, mainnet_consent_subject, open_with_retry, process_uid_for_attestation,
+    load_attestation_key, open_with_retry, presence_consent_subject, process_uid_for_attestation,
     try_decode_spending_limit_params,
 };
 use stellar_agent_core::envelope::Envelope;
@@ -466,10 +466,10 @@ async fn approve_mainnet(
     mode: OpenMode,
 ) -> Result<MainnetApproved, WalletError> {
     check_entry_terms(entry)?;
-    mainnet_consent_subject(entry, &context.binding())?;
+    presence_consent_subject(entry, &context.binding())?;
     drop(store);
     init_platform_keyring_store()?;
-    let authority = MainnetApprovalAuthority::for_profile(&context.profile_name)?;
+    let authority = PresenceApprovalAuthority::for_profile(&context.profile_name)?;
     let current = authority.load_current()?;
     context.check_policy(&current)?;
     let intent =
@@ -547,7 +547,7 @@ async fn approve_mainnet(
         &key,
         context,
         profile,
-        ConsentAuthorization::MainnetAdmitted {
+        ConsentAuthorization::PresenceAdmitted {
             presence,
             policy: &policy,
             admission: &admission,
@@ -691,7 +691,7 @@ fn validate_durable_approval(
     }
     let subject = match intent {
         Some(intent) => *intent.digest().as_bytes(),
-        None => mainnet_consent_subject(entry, &context.binding())?,
+        None => presence_consent_subject(entry, &context.binding())?,
     };
     if subject != record.subject
         || entry.created_at_unix_ms != record.created_at_ms
@@ -742,7 +742,7 @@ fn recover_durable_consent(
     }
     drop(store);
     init_platform_keyring_store()?;
-    let authority = MainnetApprovalAuthority::for_profile(&context.profile_name)?;
+    let authority = PresenceApprovalAuthority::for_profile(&context.profile_name)?;
     let admission = authority.admit()?;
     let current = authority.load_admitted(&admission)?;
     context.check_policy(&current)?;
@@ -775,7 +775,7 @@ fn recover_durable_consent(
             &view.record.facts(),
             &outbox,
         )?;
-        let authority = MainnetApprovalAuthority::for_profile(&context.profile_name)?;
+        let authority = PresenceApprovalAuthority::for_profile(&context.profile_name)?;
         let admission = authority.admit()?;
         let current = authority.load_admitted(&admission)?;
         context.check_policy(&current)?;
@@ -2590,7 +2590,7 @@ mod tests {
                 "CAAAA...BBBBB".to_owned(),
                 vec![1],
                 [1; 32],
-                stellar_agent_core::approval::MAINNET_APPROVAL_RP_ID.to_owned(),
+                stellar_agent_core::approval::PRESENCE_RP_ID.to_owned(),
                 [2; 32],
                 process_uid_for_attestation().unwrap(),
                 300_000,
@@ -3362,7 +3362,7 @@ mod tests {
                 let row = rows[0].to_string();
                 assert!(row.contains(&presence.request_id));
                 assert!(row.contains(&presence.credential_fingerprint));
-                let current = MainnetApprovalAuthority::for_profile(fixture.name)
+                let current = PresenceApprovalAuthority::for_profile(fixture.name)
                     .unwrap()
                     .load_current_compare_only()
                     .unwrap();

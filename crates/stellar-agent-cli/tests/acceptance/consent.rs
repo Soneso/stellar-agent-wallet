@@ -24,7 +24,7 @@ use stellar_agent_core::{
     amount::StellarAmount,
     approval::{
         ApprovalKind, AttestationBinding, ClassicIntent, IntentAsset, IntentPayload, MemoFact,
-        PendingApproval, PendingApprovalStore, fixtures, mainnet_consent_subject,
+        PendingApproval, PendingApprovalStore, fixtures, presence_consent_subject,
         process_uid_for_attestation,
         subject::SubjectKind,
         witness::{
@@ -563,7 +563,7 @@ pub(crate) fn build_and_seed_payment(
         Some(intent) => (SubjectKind::IntentDigest, *intent.digest().as_bytes()),
         None => {
             let binding = AttestationBinding::new(profile_name, profile.chain_id.caip2_str());
-            let digest = mainnet_consent_subject(&entry, &binding)
+            let digest = presence_consent_subject(&entry, &binding)
                 .map_err(|_| refused("seed", "subject_failed"))?;
             (SubjectKind::EnvelopeText, digest)
         }

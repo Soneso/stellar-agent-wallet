@@ -274,7 +274,7 @@ mod tests {
             &f.core.binding(),
             Surface::Serve,
             ConsentAudit::Writer(&mut f.core.audit_writer()),
-            ConsentAuthorization::Mainnet {
+            ConsentAuthorization::Presence {
                 presence: f.core.presence(&f.entry, &policy),
                 policy: &policy,
             },
@@ -302,7 +302,7 @@ mod tests {
             &f.core.binding(),
             Surface::Cli,
             ConsentAudit::Writer(&mut writer),
-            ConsentAuthorization::Mainnet {
+            ConsentAuthorization::Presence {
                 presence: f.presence(),
                 policy: &policy,
             },
@@ -398,7 +398,7 @@ mod tests {
                     approval_view_digest(entry, &context.context.binding()).unwrap(),
                 ),
             },
-            RequestIdentity::Mainnet(f.core.presence(entry, &f.core.current_policy())),
+            RequestIdentity::Presence(f.core.presence(entry, &f.core.current_policy())),
         )
     }
 
@@ -632,7 +632,7 @@ mod tests {
                             approval_view_digest(&f.entry, &context.context.binding()).unwrap(),
                         ),
                     },
-                    RequestIdentity::Mainnet(presence),
+                    RequestIdentity::Presence(presence),
                 );
                 assert_eq!(outcome, Outcome::Unavailable);
                 assert_eq!(attested_rows(&f), 0);
@@ -1745,7 +1745,7 @@ mod tests {
                                 approval_view_digest(&f.entry, &context.context.binding()).unwrap(),
                             ),
                         },
-                        RequestIdentity::Mainnet(f.presence()),
+                        RequestIdentity::Presence(f.presence()),
                     );
                     assert!(
                         matches!(

@@ -68,7 +68,7 @@ fn state_for(fixture: &ProtectedConsentFixture) -> RemoteServeState {
         ctx: Arc::new(crate::RemoteContext {
             context: ApprovalContext::from_profile(fixture.name(), current.profile()),
             store_path: fixture.store_path(),
-            mainnet_authority: Some(fixture.authority()),
+            presence_authority: Some(fixture.authority()),
             decision: None,
         }),
         login_challenges: Arc::new(Mutex::new(

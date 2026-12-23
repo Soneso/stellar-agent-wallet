@@ -606,7 +606,7 @@ pub(crate) fn unaffected_outputs() -> Vec<(&'static str, String)> {
         (
             "consent",
             hash(
-                crate::templates::render_mainnet_consent_page(
+                crate::templates::render_presence_consent_page(
                     &view,
                     &context,
                     &data,
@@ -645,7 +645,7 @@ pub(crate) fn unaffected_outputs() -> Vec<(&'static str, String)> {
         (
             "consent_intent",
             hash(
-                crate::templates::render_mainnet_consent_page(
+                crate::templates::render_presence_consent_page(
                     &view,
                     &context,
                     &data,
@@ -661,7 +661,7 @@ pub(crate) fn unaffected_outputs() -> Vec<(&'static str, String)> {
         ("app_shared.js", hash(crate::web::APP_SHARED_JS)),
         (
             "mainnet-presence.js",
-            hash(include_bytes!("web/mainnet-presence.js")),
+            hash(include_bytes!("web/presence.js")),
         ),
     ]
 }
@@ -1510,7 +1510,7 @@ async fn the_mainnet_inbox_binds_both_families() {
         Arc::new(StdMutex::new(fixture.audit_writer())),
         None,
     )
-    .with_mainnet_authority(fixture.authority());
+    .with_presence_authority(fixture.authority());
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
     let handle = start_serve(ServeConfig::new(
         "127.0.0.1:0".parse().unwrap(),
@@ -2630,7 +2630,7 @@ async fn bootstrap_sets_max_age_and_distinct_cookie_names() {
 /// cookie keeps its exact bytes and carries no `Secure`.
 #[test]
 fn secure_session_cookie_adds_only_secure() {
-    for purpose in [SessionPurpose::Inbox, SessionPurpose::MainnetPresence] {
+    for purpose in [SessionPurpose::Inbox, SessionPurpose::Presence] {
         let token = OpaqueToken::generate();
         let hex = token.to_hex();
         let mut auth = AuthState::new(token, purpose);

@@ -12,7 +12,7 @@ use sha2::{Digest as _, Sha256};
 use stellar_agent_core::WalletError;
 use stellar_agent_core::approval::{
     AttestationBinding, AttestationScope, AttestedApprover, AttestedLifetime, load_attestation_key,
-    presence::MainnetPresenceReceipt,
+    presence::PresenceReceipt,
     protected_attestation_version,
     subject::{SubjectKind, length_prefixed},
     verify_attestation,
@@ -100,7 +100,7 @@ pub struct ConsentPayload {
     #[serde(with = "hex32")]
     pub attestation: [u8; 32],
     /// The receipt containing the approver credential and verified time.
-    pub receipt: MainnetPresenceReceipt,
+    pub receipt: PresenceReceipt,
     /// The signed inbox process identifier.
     pub process_uid: String,
     /// The retained queued consent reference for delivery enforcement.
@@ -148,7 +148,7 @@ impl ConsentPayload {
     #[must_use]
     pub fn new(
         attestation: [u8; 32],
-        receipt: MainnetPresenceReceipt,
+        receipt: PresenceReceipt,
         process_uid: String,
         row: ConsentRow,
     ) -> Self {
@@ -2366,7 +2366,7 @@ pub(in crate::policy_state) mod tests {
             &fixture.binding(),
             Surface::Cli,
             ConsentAudit::Writer(&mut audit),
-            ConsentAuthorization::Mainnet {
+            ConsentAuthorization::Presence {
                 presence,
                 policy: &policy,
             },
@@ -3886,7 +3886,7 @@ pub(in crate::policy_state) mod tests {
             consent.execution_expires_at_ms,
             witness.execution_expires_at_ms()
         );
-        let challenge = stellar_agent_core::approval::presence::mainnet_consent_subject(
+        let challenge = stellar_agent_core::approval::presence::presence_consent_subject(
             &entry,
             &fixture.binding(),
         )

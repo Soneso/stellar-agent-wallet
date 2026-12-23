@@ -59,7 +59,7 @@ impl ApprovalContext {
     /// Returns binding or policy-unavailable refusals before consent effects.
     pub fn check_policy(
         &self,
-        current: &super::CurrentMainnetApprovalPolicy,
+        current: &super::CurrentPresencePolicy,
     ) -> Result<(), crate::WalletError> {
         self.check_binding()?;
         if !self.requirements.is_protected()

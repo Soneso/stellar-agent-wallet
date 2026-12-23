@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::approval::protected_fixtures::{ATTESTATION_KEY, ProtectedConsentFixture};
-use crate::approval::{AttestedApprover, MainnetPresenceReceipt};
+use crate::approval::{AttestedApprover, PresenceReceipt};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::sync::{
     Arc,
@@ -96,7 +96,7 @@ fn canonical_first_consent_uses_signed_facts() {
         );
         assert_eq!(
             witness.challenge_subject(),
-            Some(super::super::mainnet_consent_subject(&entry, &fixture.binding()).unwrap())
+            Some(super::super::presence_consent_subject(&entry, &fixture.binding()).unwrap())
         );
     }
     for at in [consent - 1, consent + 120_000, consent + 120_001] {
@@ -159,7 +159,7 @@ fn canonical_first_consent_uses_signed_facts() {
             "subject-kind" => altered_entry.subject_kind = SubjectKind::EnvelopeText,
             _ => unreachable!(),
         }
-        let altered: MainnetPresenceReceipt = serde_json::from_value(wire).unwrap();
+        let altered: PresenceReceipt = serde_json::from_value(wire).unwrap();
         let approver = AttestedApprover::MainnetPasskey {
             credential_id_b64url: altered.credential_id_b64url(),
         };

@@ -1607,9 +1607,9 @@ reverify the receipt against the current policy and exact asset tuple.
 
 Protected consent uses a version 5 attestation, or version 6 for a canonical
 intent, with a mainnet passkey approver and a WebAuthn presence receipt. The
-attester takes a `ConsentAuthorization`. A mainnet binding admits only an
-authorization carrying a `VerifiedMainnetPresence` from
-`verify_mainnet_presence` and the current owner-signed policy. `Standard`
+attester takes a `ConsentAuthorization`. A protected binding admits only an
+authorization carrying a `VerifiedPresence` from
+`verify_presence` and the current owner-signed policy. `Standard`
 refuses on a mainnet binding with `approval.presence_required` before any key
 read, row, or store write.
 
@@ -1636,10 +1636,10 @@ script passes that `rp_id` to the browser. No origin maps to another
 relying-party ID, and no policy admits both forms.
 
 The ceremony issues one challenge per pending entry under the policy that
-`MainnetApprovalAuthority` loads from the persisted profile's owner key,
-signed policy, pin, and enablement. `issue_mainnet_presence` serves a
+`PresenceApprovalAuthority` loads from the persisted profile's owner key,
+signed policy, pin, and enablement. `issue_presence` serves a
 localhost listener and refuses under a signed origin with
-`approval.presence_invalid`. `issue_mainnet_intent_presence` takes the
+`approval.presence_invalid`. `issue_intent_presence` takes the
 listener and an optional classic intent. Issue and verification refuse an
 intent for another chain or another record kind with
 `approval.presence_invalid`. A localhost listener names its bound origin. A signed-origin listener names a `ListenerIdentity`, the policy

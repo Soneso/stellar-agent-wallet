@@ -850,14 +850,14 @@ pub fn rule_proposal_pending() -> PendingApproval {
 /// origin. It is issued 5 s after `base_ms`, verified at 6 s and expires at
 /// 65 s.
 #[cfg(test)]
-pub(crate) fn fixed_presence_receipt(base_ms: u64) -> super::presence::MainnetPresenceReceipt {
+pub(crate) fn fixed_presence_receipt(base_ms: u64) -> super::presence::PresenceReceipt {
     use base64::Engine as _;
     use stellar_agent_test_support::webauthn::{FLAG_UP, FLAG_UV, fixture_authenticator};
-    let origin = super::presence::mainnet_presence_origin(4100);
+    let origin = super::presence::presence_origin(4100);
     let assertion = fixture_authenticator().assert(
         [7; 32],
         &origin,
-        super::presence::MAINNET_APPROVAL_RP_ID,
+        super::presence::PRESENCE_RP_ID,
         FLAG_UP | FLAG_UV,
         1,
     );

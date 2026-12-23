@@ -658,7 +658,7 @@ impl Payment {
             &self.f.binding(),
             Surface::Cli,
             ConsentAudit::Writer(&mut readiness.writer().lock().unwrap()),
-            ConsentAuthorization::Mainnet {
+            ConsentAuthorization::Presence {
                 presence,
                 policy: &self.policy,
             },

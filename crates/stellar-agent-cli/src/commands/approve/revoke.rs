@@ -635,7 +635,7 @@ pub(super) mod tests {
                 })),
                 None,
             )
-            .with_mainnet_authority(self.core.authority())
+            .with_presence_authority(self.core.authority())
         }
         pub(in crate::commands::approve) fn context(
             &self,
@@ -675,7 +675,7 @@ pub(super) mod tests {
                 &self.core.binding(),
                 Surface::Cli,
                 ConsentAudit::Writer(&mut self.core.audit_writer()),
-                ConsentAuthorization::Mainnet {
+                ConsentAuthorization::Presence {
                     presence,
                     policy: &policy,
                 },
@@ -718,17 +718,16 @@ pub(super) mod tests {
         }
         pub(in crate::commands::approve) fn presence(
             &self,
-        ) -> stellar_agent_core::approval::VerifiedMainnetPresence {
+        ) -> stellar_agent_core::approval::VerifiedPresence {
             use stellar_agent_core::approval::presence::{
-                ListenerIdentity, PresenceListener, issue_mainnet_intent_presence,
-                verify_mainnet_presence,
+                ListenerIdentity, PresenceListener, issue_intent_presence, verify_presence,
             };
             let policy = self.core.current_policy();
             if policy.protections().unwrap().approval_origin.is_none() {
                 return self.core.presence(&self.entry, &policy);
             }
             let identity = ListenerIdentity::capture(&policy).unwrap();
-            let pending = issue_mainnet_intent_presence(
+            let pending = issue_intent_presence(
                 &self.entry,
                 &self.core.binding(),
                 &policy,
@@ -742,7 +741,7 @@ pub(super) mod tests {
                 &stellar_agent_test_support::webauthn::fixture_authenticator(),
                 &pending,
             );
-            verify_mainnet_presence(
+            verify_presence(
                 pending,
                 ProtectedConsentFixture::input(&assertion),
                 stellar_agent_core::timefmt::now_unix_ms().unwrap(),
@@ -2874,7 +2873,7 @@ pub(super) mod tests {
     /// and the served link redirects to that page alone.
     ///
     /// The ceremony prints through `eprintln!` with no capturable writer;
-    /// `cli/tests/cli/mainnet_presence.rs:753` guards the printed line.
+    /// `cli/tests/cli/presence.rs:872` guards the printed line.
     #[tokio::test]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]

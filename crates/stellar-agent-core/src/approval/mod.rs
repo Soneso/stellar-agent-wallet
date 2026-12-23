@@ -126,14 +126,14 @@ pub use operator_credentials::{
     default_operator_approval_credentials_path,
 };
 pub use presence::{
-    ApprovalCredentialError, INTENT_CHALLENGE_DOMAIN, ListenerIdentity, MAINNET_APPROVAL_RP_ID,
-    MainnetApprovalCredential, MainnetAssertionWire, MainnetPresenceOptions,
-    MainnetPresenceReceipt, PendingMainnetPresence, PresenceListener, VerifiedMainnetPresence,
-    approval_view_digest, approval_view_subject, issue_mainnet_intent_presence,
-    issue_mainnet_presence, mainnet_consent_subject, mainnet_consent_view_digest,
-    mainnet_intent_consent_view_digest, mainnet_presence_origin, verify_mainnet_presence,
+    ApprovalCredentialError, INTENT_CHALLENGE_DOMAIN, ListenerIdentity, PRESENCE_RP_ID,
+    PendingPresence, PresenceApprovalCredential, PresenceAssertionWire, PresenceListener,
+    PresenceOptions, PresenceReceipt, VerifiedPresence, approval_view_digest,
+    approval_view_subject, issue_intent_presence, issue_presence, presence_consent_subject,
+    presence_consent_view_digest, presence_intent_consent_view_digest, presence_origin,
+    verify_presence,
 };
-pub use presence_policy::{CurrentMainnetApprovalPolicy, MainnetApprovalAuthority};
+pub use presence_policy::{CurrentPresencePolicy, PresenceApprovalAuthority};
 pub use publication::{
     CONSENT_PUBLICATION_DOMAIN, ConsentPublicationV1, VerifiedConsentPublication,
     verify_consent_publication,

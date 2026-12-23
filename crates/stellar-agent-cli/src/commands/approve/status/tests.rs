@@ -122,7 +122,7 @@ async fn surfaces(name: &str, server: &WalletServer, nonce: &str) -> (i32, Value
 
 fn unsupported() -> Vec<PendingApproval> {
     let uid = "123".to_owned();
-    let rp = stellar_agent_core::approval::MAINNET_APPROVAL_RP_ID.to_owned();
+    let rp = stellar_agent_core::approval::PRESENCE_RP_ID.to_owned();
     vec![
         PendingApproval::new_passkey_pending(
             [0; 32],

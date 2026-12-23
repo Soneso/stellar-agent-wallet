@@ -143,9 +143,9 @@ pub(crate) enum SessionPurpose {
     OperatorEnroll,
     /// The mainnet approval credential enrollment
     /// (`approve credential enroll`).
-    MainnetApprovalEnroll,
+    PresenceApprovalEnroll,
     /// A single mainnet consent ceremony.
-    MainnetPresence,
+    Presence,
 }
 
 impl SessionPurpose {
@@ -153,9 +153,9 @@ impl SessionPurpose {
     fn cookie_name_prefix(self) -> &'static str {
         match self {
             Self::Inbox => "stellar_agent_approval_session_",
-            Self::MainnetPresence => "stellar_agent_mainnet_presence_session_",
+            Self::Presence => "stellar_agent_mainnet_presence_session_",
             Self::OperatorEnroll => "stellar_agent_operator_enroll_session_",
-            Self::MainnetApprovalEnroll => "stellar_agent_mainnet_approval_enroll_session_",
+            Self::PresenceApprovalEnroll => "stellar_agent_mainnet_approval_enroll_session_",
         }
     }
 
@@ -164,9 +164,9 @@ impl SessionPurpose {
     pub(crate) fn proof_storage_key(self) -> &'static str {
         match self {
             Self::Inbox => "stellar-agent-approval-session-proof",
-            Self::MainnetPresence => "stellar-agent-mainnet-presence-session-proof",
+            Self::Presence => "stellar-agent-mainnet-presence-session-proof",
             Self::OperatorEnroll => "stellar-agent-operator-enroll-session-proof",
-            Self::MainnetApprovalEnroll => "stellar-agent-mainnet-approval-enroll-session-proof",
+            Self::PresenceApprovalEnroll => "stellar-agent-mainnet-approval-enroll-session-proof",
         }
     }
 
@@ -176,8 +176,8 @@ impl SessionPurpose {
     pub(crate) fn landing_path(self) -> Option<&'static str> {
         match self {
             Self::Inbox => Some("/inbox"),
-            Self::OperatorEnroll | Self::MainnetApprovalEnroll => Some("/enroll"),
-            Self::MainnetPresence => None,
+            Self::OperatorEnroll | Self::PresenceApprovalEnroll => Some("/enroll"),
+            Self::Presence => None,
         }
     }
 }
@@ -564,7 +564,7 @@ mod tests {
         let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
         let (name, rest) = cookie.split_once('=').unwrap();
         let value = rest.split(';').next().unwrap();
-        assert!(name.starts_with(SessionPurpose::MainnetApprovalEnroll.cookie_name_prefix()));
+        assert!(name.starts_with(SessionPurpose::PresenceApprovalEnroll.cookie_name_prefix()));
         assert_eq!(
             cookie,
             format!(
@@ -814,25 +814,25 @@ mod tests {
         let e = AuthState::new(OpaqueToken::generate(), SessionPurpose::OperatorEnroll);
         let m = AuthState::new(
             OpaqueToken::generate(),
-            SessionPurpose::MainnetApprovalEnroll,
+            SessionPurpose::PresenceApprovalEnroll,
         );
         assert!(
             m.cookie_name()
                 .starts_with("stellar_agent_mainnet_approval_enroll_session_")
         );
         assert_eq!(
-            SessionPurpose::MainnetApprovalEnroll.proof_storage_key(),
+            SessionPurpose::PresenceApprovalEnroll.proof_storage_key(),
             "stellar-agent-mainnet-approval-enroll-session-proof"
         );
         assert_eq!(
-            SessionPurpose::MainnetApprovalEnroll.landing_path(),
+            SessionPurpose::PresenceApprovalEnroll.landing_path(),
             Some("/enroll")
         );
-        assert_eq!(SessionPurpose::MainnetPresence.landing_path(), None);
+        assert_eq!(SessionPurpose::Presence.landing_path(), None);
         let purposes = [
             SessionPurpose::Inbox,
             SessionPurpose::OperatorEnroll,
-            SessionPurpose::MainnetApprovalEnroll,
+            SessionPurpose::PresenceApprovalEnroll,
         ];
         for (index, first) in purposes.iter().enumerate() {
             for second in &purposes[index + 1..] {

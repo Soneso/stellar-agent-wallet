@@ -773,7 +773,7 @@ impl WalletServer {
                     detail: "the signed approval interval ends before it starts".to_owned(),
                 })
             })?;
-        let subject = stellar_agent_core::approval::mainnet_consent_subject(
+        let subject = stellar_agent_core::approval::presence_consent_subject(
             entry,
             &stellar_agent_core::approval::AttestationBinding::new(
                 &self.profile_name_for_approval(),
@@ -2133,7 +2133,7 @@ mod tests {
     #[allow(clippy::panic, reason = "test assertions")]
     fn retained_winner_adapter(kind: ApprovedKind, competing: bool) {
         use stellar_agent_core::approval::{
-            AttestationBinding, mainnet_consent_subject,
+            AttestationBinding, presence_consent_subject,
             protected_fixtures::ProtectedConsentFixture,
         };
         use stellar_agent_network::policy_state::{IntentSlot, OpenOutcome, OpenRequest};
@@ -2164,7 +2164,7 @@ mod tests {
             if let ApprovalKind::X402Payment { home_domain, .. } = &mut entry.kind {
                 *home_domain = Some("merchant.example".into());
             }
-            let subject = mainnet_consent_subject(
+            let subject = presence_consent_subject(
                 &entry,
                 &AttestationBinding::new(fixture.name(), "stellar:mainnet"),
             )
