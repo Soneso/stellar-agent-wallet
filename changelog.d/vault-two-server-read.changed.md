@@ -1,0 +1,3 @@
+- After a disagreement about a vault, the wallet waits one ledger and reads both endpoints once more, within the timeout of the phase. An inspection of a vault without strategies sends four requests instead of three, or six with this retry.
+- `stellar-agent-defindex` adds `VaultInspectionError::Divergent` and `inspection::DIVERGENCE_CODE`.
+- `storage::fetch_vault_instance_storage` returns `VaultStorageFetchError::Pin` for a contract that does not run the pinned vault code.

@@ -13,17 +13,22 @@
 //!   observe through a [`Probe`] when the call is parked and when it wakes.
 //! - [`wake_at`] moves the clock onto a bound and proves that the bound, and
 //!   nothing before it, wakes the call.
+//! - [`RpcAnswers`] counts the answers the RPC client has read, the state after
+//!   which a call waits for a timer that follows an answer.
 
 // The `expect` calls in this module are on `std::sync::Mutex::lock()` results
 // and on joins of blocking tasks that cannot panic.
 #![allow(clippy::expect_used)]
 
 use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use tokio::time::Instant;
+
+use crate::log_capture::{RAW_TRANSPORT_LOG_TARGET, WarningFields, inert_dispatcher};
 
 /// The real time [`wait_until`] waits before it reports a hang.
 /// Real I/O and blocking-pool scheduling share this allowance on loaded test hosts.
@@ -317,4 +322,74 @@ pub async fn wake_at(probe: &Probe, at: Instant, what: &str, early: impl FnOnce(
     tokio::time::advance(TICK).await;
     wait_until(what, || probe.wakes().len() > woken).await;
     assert_eq!(probe.wakes()[woken], at, "{what} wakes the call");
+}
+
+/// The number of answers the RPC client has read on this thread.
+///
+/// The client emits its answer event in the task poll that reads the answer, and
+/// what the call does next without I/O, such as arming a timer, belongs to that
+/// poll. The request count of a server rises before its answer leaves, so it does
+/// not show that.
+#[derive(Clone, Debug)]
+pub struct RpcAnswers {
+    read: Arc<AtomicUsize>,
+    /// Keeps the interest of every callsite current while the count runs.
+    _inert: tracing::Dispatch,
+}
+
+impl RpcAnswers {
+    /// Counts from now until the returned guard drops, on this thread.
+    #[must_use]
+    pub fn count() -> (Self, tracing::subscriber::DefaultGuard) {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let answers = Self {
+            read: Arc::default(),
+            _inert: inert_dispatcher(),
+        };
+        let guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(answers.clone()));
+        tracing::callsite::rebuild_interest_cache();
+        (answers, guard)
+    }
+
+    /// The number of answers read so far.
+    #[must_use]
+    pub fn read(&self) -> usize {
+        self.read.load(Ordering::SeqCst)
+    }
+
+    /// Waits until `answers` answers are read, then lets the bound at `at` wake the
+    /// call as [`wake_at`] does. A call that ends earlier ends the wait.
+    ///
+    /// # Panics
+    ///
+    /// Panics as [`wait_until`] and [`wake_at`] do.
+    pub async fn wake_after(&self, answers: usize, probe: &Probe, at: Instant, what: &str) {
+        wait_until(&format!("answer {answers} before {what}"), || {
+            probe.finished() || self.read() >= answers
+        })
+        .await;
+        if !probe.finished() {
+            wake_at(probe, at, what, || {}).await;
+        }
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for RpcAnswers {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if event.metadata().target() == RAW_TRANSPORT_LOG_TARGET {
+            let mut fields = WarningFields::default();
+            event.record(&mut fields);
+            let answer = fields
+                .0
+                .get("message")
+                .is_some_and(|message| message.starts_with("response = "));
+            self.read.fetch_add(usize::from(answer), Ordering::SeqCst);
+        }
+    }
 }

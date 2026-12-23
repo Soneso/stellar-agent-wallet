@@ -4,12 +4,13 @@
 //!
 //! Provides:
 //! - [`fetch_vault_instance_storage`]: reads the vault's contract instance via
-//!   `getLedgerEntries`.
+//!   `getLedgerEntries` and refuses one that does not run the pinned code.
 //! - [`read_vault_upgradable_flag`]: finds `DataKey::Upgradable` in it.
 //! - [`read_vault_assets`]: finds the asset+strategy set in it.
 //!
 //! The storage MUST be fetched ONLY after
-//! [`crate::pins::verify_defindex_vault_wasm`] passes.
+//! [`crate::pins::verify_defindex_vault_wasm`] passes. That check covers the
+//! code at its own request only, so each fetched instance is checked again.
 //!
 //! # `DataKey::Upgradable` encoding
 //!
@@ -54,11 +55,12 @@ use stellar_agent_network::StellarRpcClient;
 use stellar_agent_xdr_limits::untrusted_decode_limits;
 use stellar_strkey::Contract;
 use stellar_xdr::{
-    ContractDataDurability, Hash, LedgerEntryData, LedgerKey, LedgerKeyContractData, ReadXdr,
-    ScAddress, ScMap, ScSymbol, ScVal, ScVec, StringM, VecM,
+    ContractDataDurability, ContractExecutable, Hash, LedgerEntryData, LedgerKey,
+    LedgerKeyContractData, ReadXdr, ScAddress, ScMap, ScSymbol, ScVal, ScVec, StringM, VecM,
 };
 
 use crate::abi::{WalletAssetStrategySet, WalletStrategy};
+use crate::pins::{DEFINDEX_VAULT_WASM_HASH, DefindexPinError};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Asset count safety bound
@@ -112,6 +114,9 @@ pub enum VaultStorageFetchError {
     /// The vault contract instance entry was not found on the ledger.
     #[error("vault contract instance not found on ledger")]
     InstanceNotFound,
+    /// The instance does not run the pinned vault code.
+    #[error(transparent)]
+    Pin(DefindexPinError),
     /// An XDR encoding or decoding operation failed.
     #[error("XDR encode/decode error: {reason}")]
     XdrError {
@@ -283,12 +288,16 @@ pub fn read_vault_assets(
 
 /// Fetches and decodes a vault's contract-instance storage map from RPC.
 ///
+/// The storage is returned only when the executable of the same instance is the
+/// pinned vault Wasm.
+///
 /// An instance without a storage map yields an empty one, in which every key
 /// is absent.
 ///
 /// # Errors
 ///
-/// Returns [`VaultStorageFetchError`] on any RPC or XDR failure.
+/// Returns [`VaultStorageFetchError::Pin`] for an instance under other code, and
+/// another [`VaultStorageFetchError`] on any RPC or XDR failure.
 pub async fn fetch_vault_instance_storage(
     vault_address: &str,
     primary_rpc: &StellarRpcClient,
@@ -335,7 +344,20 @@ pub async fn fetch_vault_instance_storage(
         }
     };
 
-    Ok(instance.storage.unwrap_or_default())
+    match instance.executable {
+        ContractExecutable::Wasm(Hash(DEFINDEX_VAULT_WASM_HASH)) => {
+            Ok(instance.storage.unwrap_or_default())
+        }
+        ContractExecutable::Wasm(_) => {
+            Err(VaultStorageFetchError::Pin(DefindexPinError::HashMismatch))
+        }
+        ContractExecutable::StellarAsset => {
+            Err(VaultStorageFetchError::Pin(DefindexPinError::SacNotVault))
+        }
+        ContractExecutable::ExternalRef(_) => {
+            Err(VaultStorageFetchError::Pin(DefindexPinError::ExternalRef))
+        }
+    }
 }
 
 fn build_instance_ledger_key(vault_address: &str) -> Result<LedgerKey, VaultStorageFetchError> {
@@ -719,6 +741,52 @@ pub(crate) mod tests {
             })
             .await;
             assert_bounded_reason(err, reason);
+        }
+    }
+
+    /// An instance under other code yields no storage, only the refusal of the pin
+    /// step. An external reference is refused whatever it resolves to.
+    #[tokio::test]
+    async fn fetch_vault_instance_storage_refuses_other_code() {
+        let external = stellar_xdr::ContractExecutableExternalRef {
+            executable_owner: ScAddress::Contract(stellar_xdr::ContractId(Hash([0; 32]))),
+            tag: stellar_xdr::ScString("vault".try_into().unwrap()),
+        };
+        for (executable, reason) in [
+            (
+                ContractExecutable::Wasm(Hash([0xEE; 32])),
+                "vault_address must identify a DeFindex vault with the supported WASM hash; \
+                 choose a supported vault on the selected network.",
+            ),
+            (
+                ContractExecutable::StellarAsset,
+                "vault_address must identify a DeFindex vault contract; choose a vault rather \
+                 than a Stellar Asset Contract.",
+            ),
+            (
+                ContractExecutable::ExternalRef(external),
+                "vault_address must identify a DeFindex vault with immutable supported code; \
+                 choose a vault without an external executable reference.",
+            ),
+        ] {
+            let entry = LedgerEntryData::ContractData(stellar_xdr::ContractDataEntry {
+                ext: stellar_xdr::ExtensionPoint::V0,
+                contract: ScAddress::Contract(stellar_xdr::ContractId(Hash([0; 32]))),
+                key: ScVal::LedgerKeyContractInstance,
+                durability: ContractDataDurability::Persistent,
+                val: ScVal::ContractInstance(stellar_xdr::ScContractInstance {
+                    executable,
+                    storage: None,
+                }),
+            });
+            let err = serve_single_ledger_entry(entry, |rpc| async move {
+                fetch_vault_instance_storage(TEST_VAULT_ADDR, &rpc)
+                    .await
+                    .expect_err("other code must fail")
+            })
+            .await;
+            assert!(matches!(err, VaultStorageFetchError::Pin(_)), "{err:?}");
+            assert_eq!(err.to_string(), reason);
         }
     }
 

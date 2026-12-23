@@ -345,17 +345,7 @@ mod tests {
         let name = "trade-timeout";
         let mut profile = crate::test_rpc::witness_profile(name, &url, None, home.path());
         profile.submit_timeout_seconds = Some(1);
-        let seed = [0x99; 32];
-        profile.mcp_signer_default.account =
-            stellar_agent_test_support::signed_envelope::account_id_for_seed(seed);
-        stellar_agent_network::keyring::write_keyring_string(
-            &profile.mcp_signer_default,
-            &stellar_strkey::ed25519::PrivateKey(seed)
-                .as_unredacted()
-                .to_string(),
-        )
-        .unwrap();
-        crate::common::identity_fixture::store_signer_identity_of_seed(name, &profile, seed);
+        crate::common::identity_fixture::enroll_signer_seed(name, &mut profile, [0x99; 32]);
         let mut args = swap_args(name);
         args.secondary_rpc_url = Some(stellar_agent_test_support::second_loopback_host(&url));
         let run = run_with_dependencies(&args, |_| Ok(profile.clone()), || Ok(()));

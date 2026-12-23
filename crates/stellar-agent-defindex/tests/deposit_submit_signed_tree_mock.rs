@@ -30,6 +30,7 @@ use stellar_agent_network::signing::test_doubles::CountingSigner;
 use stellar_agent_test_support::auth_tree_rpc::{AuthTreeEndpoint, AuthTreeRpc};
 use stellar_agent_test_support::second_loopback_host;
 use stellar_agent_test_support::signed_envelope::{TESTNET_PASSPHRASE, account_id_for_seed};
+use stellar_agent_test_support::timing::{RpcAnswers, drive_call};
 use stellar_agent_test_support::xdr_fixtures::defindex_vault_storage;
 use stellar_xdr::{
     ContractExecutable, ContractId, Hash, HostFunction, Int128Parts, InvokeContractArgs,
@@ -140,6 +141,8 @@ struct Outcome {
     result: Result<(), DefiAdapterError>,
     signs: usize,
     endpoint: AuthTreeEndpoint,
+    /// The endpoint behind the secondary client when it has its own answers.
+    second: Option<AuthTreeEndpoint>,
 }
 
 impl Outcome {
@@ -186,27 +189,39 @@ impl Outcome {
 
 /// Runs the vault adapter's deposit submit against an endpoint that reports
 /// `instance` for the vault and whose authorized simulation of the deposit
-/// carries `transfer` under it. The caller's inspection saw the assets `seen`.
+/// carries `transfer` under it. The caller's inspection saw the assets `seen`. The
+/// secondary client reads the same endpoint, or one that reports `second`.
 async fn deposit(
     instance: ScContractInstance,
+    second: Option<ScContractInstance>,
     seen: &[ScAddress],
     override_upgradable: bool,
     transfer: impl Fn() -> SorobanAuthorizedInvocation + Send + Sync + 'static,
 ) -> Outcome {
     static KEYRING: std::sync::Once = std::sync::Once::new();
     KEYRING.call_once(|| stellar_agent_test_support::keyring_mock::install().unwrap());
-    let endpoint = AuthTreeRpc::new(TESTNET_PASSPHRASE, wallet())
-        .account(&account_id_for_seed(SEED))
-        .instance(vault(), instance)
+    let reporting = |instance| {
+        AuthTreeRpc::new(TESTNET_PASSPHRASE, wallet())
+            .account(&account_id_for_seed(SEED))
+            .instance(vault(), instance)
+    };
+    let endpoint = reporting(instance)
         .tree(move |invoke| {
             (invoke.function_name.0.as_slice() == b"deposit")
                 .then(|| deposit_tree(invoke, transfer()))
         })
         .start()
         .await;
+    let second = match second {
+        Some(instance) => Some(reporting(instance).start().await),
+        None => None,
+    };
 
     let rpc = StellarRpcClient::new(&endpoint.uri()).unwrap();
-    let secondary_rpc = StellarRpcClient::new(&second_loopback_host(&endpoint.uri())).unwrap();
+    let secondary_rpc = StellarRpcClient::new(&second_loopback_host(
+        &second.as_ref().unwrap_or(&endpoint).uri(),
+    ))
+    .unwrap();
     let pin = DefiContractPin::new(
         "defindex",
         "vault",
@@ -224,7 +239,7 @@ async fn deposit(
         Some(TESTNET_PASSPHRASE),
         Some("stellar:testnet"),
         Some(&secondary_rpc),
-        Some(Duration::from_secs(5)),
+        Some(Duration::from_secs(30)),
     );
     ctx.submission_recorder =
         Some(&stellar_agent_smart_account::signing::intent_test_helpers::NoLimitRecorder);
@@ -249,6 +264,7 @@ async fn deposit(
         result,
         signs: signer.sign_calls(),
         endpoint,
+        second,
     }
 }
 
@@ -260,6 +276,7 @@ async fn an_honest_deposit_signs_the_simulated_tree() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     let outcome = deposit(
         vault_instance(Some(false), &[asset()]),
+        None,
         &[asset()],
         false,
         || transfer(vault(), DESIRED),
@@ -286,6 +303,7 @@ async fn an_honest_deposit_signs_the_simulated_tree() {
 async fn a_transfer_above_the_desired_amount_is_refused_before_signing() {
     let outcome = deposit(
         vault_instance(Some(false), &[asset()]),
+        None,
         &[asset()],
         false,
         || transfer(vault(), DESIRED + 1),
@@ -300,6 +318,7 @@ async fn a_transfer_above_the_desired_amount_is_refused_before_signing() {
 async fn a_transfer_to_another_recipient_is_refused_before_signing() {
     let outcome = deposit(
         vault_instance(Some(false), &[asset()]),
+        None,
         &[asset()],
         false,
         || transfer(attacker(), DESIRED),
@@ -324,7 +343,7 @@ async fn a_vault_that_changed_since_the_preview_is_refused_before_signing() {
         let reported: Vec<String> = reported.iter().map(strkey).collect();
         format!(
             "invalid adapter arguments: the assets of the vault changed since the preview; \
-             the primary endpoint now reports, in order: {}",
+             both endpoints now report, in order: {}",
             reported.join(", ")
         )
     };
@@ -367,7 +386,7 @@ async fn a_vault_that_changed_since_the_preview_is_refused_before_signing() {
         for (verb, outcome) in [
             (
                 "deposit",
-                deposit(instance.clone(), &seen, false, || {
+                deposit(instance.clone(), None, &seen, false, || {
                     transfer(vault(), DESIRED)
                 })
                 .await,
@@ -385,6 +404,47 @@ async fn a_vault_that_changed_since_the_preview_is_refused_before_signing() {
                 "{verb}: nothing is simulated"
             );
         }
+    }
+}
+
+/// A second endpoint that keeps reporting another flag stops the submission under the
+/// same code as the preview, before a signature, a simulation or a send.
+#[tokio::test(start_paused = true)]
+#[serial_test::serial]
+async fn endpoints_that_disagree_are_refused_before_signing() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    // Two answers to the pin and two to the instance precede the retry, which follows
+    // them by one ledger interval.
+    let retry = tokio::time::Instant::now() + Duration::from_secs(5);
+    let (read, _count) = RpcAnswers::count();
+    let outcome = drive_call(
+        deposit(
+            vault_instance(Some(false), &[asset()]),
+            Some(vault_instance(Some(true), &[asset()])),
+            &[asset()],
+            false,
+            || transfer(vault(), DESIRED),
+        ),
+        |probe| async move {
+            read.wake_after(4, &probe, retry, "the retry").await;
+        },
+    )
+    .await;
+
+    let Err(DefiAdapterError::SigningRefusal { wire_code, message }) = outcome.result else {
+        panic!("expected the disagreement, got {:?}", outcome.result)
+    };
+    assert_eq!(wire_code, "vault.rpc_divergence");
+    assert!(message.ends_with("upgradable flag"), "{message}");
+    assert_eq!(outcome.signs, 0, "nothing is signed");
+    for endpoint in [Some(outcome.endpoint), outcome.second]
+        .into_iter()
+        .flatten()
+    {
+        assert_eq!(endpoint.simulations(), 0, "nothing is simulated");
+        assert!(endpoint.sent().is_empty(), "nothing is sent");
     }
 }
 
@@ -416,7 +476,7 @@ fn an_accepted_override_is_logged_once() {
         .unwrap();
     let logs = stellar_agent_test_support::with_captured_logs(|| {
         assert!(inspection.refuse_upgradable(&caller).is_ok());
-        let outcome = rt.block_on(deposit(upgradable, &[asset()], true, || {
+        let outcome = rt.block_on(deposit(upgradable, None, &[asset()], true, || {
             transfer(vault(), DESIRED)
         }));
         assert!(outcome.result.is_ok(), "{:?}", outcome.result);
@@ -490,6 +550,7 @@ async fn withdraw(instance: ScContractInstance, seen: &[ScAddress]) -> Outcome {
         result,
         signs: signer.sign_calls(),
         endpoint,
+        second: None,
     }
 }
 
@@ -507,6 +568,7 @@ fn submit_invoke_and_audit_preserves_per_caller_log_texts() {
     let deposit_logs = stellar_agent_test_support::with_captured_logs(|| {
         let outcome = rt.block_on(deposit(
             vault_instance(Some(false), &[asset()]),
+            None,
             &[asset()],
             false,
             || transfer(vault(), DESIRED),

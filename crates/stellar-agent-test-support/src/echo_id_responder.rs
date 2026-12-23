@@ -145,6 +145,26 @@ impl KeyedLedgerEntriesResponder {
         server
     }
 
+    /// Starts a server as [`Self::serve`] does that answers its first `answered`
+    /// requests with this responder and every later one with `later`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `answered` is zero.
+    pub async fn serve_then(self, answered: u64, later: Self) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(self)
+            .up_to_n_times(answered)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(later)
+            .mount(&server)
+            .await;
+        server
+    }
+
     /// Registers `entry` as the answer for the requested base64 `key`,
     /// whatever `entry` itself carries in its `key` field.
     #[must_use]

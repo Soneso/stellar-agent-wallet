@@ -43,6 +43,25 @@ pub(crate) fn store_signer_identity_of_seed(name: &str, profile: &Profile, seed:
     );
 }
 
+/// Makes the account of `seed` the signer of `profile` and stores the seed with its
+/// identity record.
+///
+/// # Panics
+///
+/// Panics if the mock keyring refuses a write.
+pub(crate) fn enroll_signer_seed(name: &str, profile: &mut Profile, seed: [u8; 32]) {
+    profile.mcp_signer_default.account =
+        stellar_agent_test_support::signed_envelope::account_id_for_seed(seed);
+    stellar_agent_network::keyring::write_keyring_string(
+        &profile.mcp_signer_default,
+        &stellar_strkey::ed25519::PrivateKey(seed)
+            .as_unredacted()
+            .to_string(),
+    )
+    .expect("the seed is written");
+    store_signer_identity_of_seed(name, profile, seed);
+}
+
 /// [`store_signer_identity`] for the profile's signer account, for a test
 /// that stores no seed and stops before the signer loads.
 ///

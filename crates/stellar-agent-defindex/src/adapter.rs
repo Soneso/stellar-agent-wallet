@@ -15,8 +15,9 @@
 //!
 //! 1. **Pin**: the vault's on-chain WASM hash matches the pinned DeFindex vault
 //!    hash (two-RPC check).
-//! 2. **Flag, roles and assets**: one read of the contract instance, whose asset
-//!    count must match the call's amounts.
+//! 2. **Flag, roles and assets**: one read of the contract instance from both
+//!    endpoints, which must agree. Each answer must itself run the pinned code. The
+//!    asset count must match the call's amounts.
 //! 3. **Same assets**: the asset addresses equal, in order, the ones of the first
 //!    inspection, because the amounts are positional.
 //! 4. **Upgradable refusal**: `UpgradableEvalExt::evaluate` refuses when
@@ -173,7 +174,8 @@ impl DefiAdapter for DefindexVaultAdapter<'_> {
     ///    before step 3.
     /// 3. Read the vault again (fail-closed, in order):
     ///    a. Verify the vault WASM hash against the pin.
-    ///    b. Read the flag, the roles and the assets, and validate the
+    ///    b. Read the flag, the roles and the assets from both endpoints, refuse an
+    ///       answer under other code, compare the answers, and validate the
     ///       amounts-vector lengths.
     ///    c. Compare the asset addresses, in order, with the previewed ones.
     ///    d. Evaluate the upgradable refusal (exempt for self-managed, refused
@@ -190,8 +192,8 @@ impl DefiAdapter for DefindexVaultAdapter<'_> {
     /// - Submit context fields absent, including the recorder.
     /// - [`refuse_request`] refuses the source address, the network, the chain id
     ///   or the secondary endpoint.
-    /// - The second read refuses (pin, asset count mismatch, assets that changed
-    ///   since the preview, upgradable refusal).
+    /// - The second read refuses (pin, endpoints that disagree, asset count
+    ///   mismatch, assets that changed since the preview, upgradable refusal).
     /// - ScVal encoding fails.
     /// - `submit_signed_invoke` returns an error.
     async fn submit(
@@ -337,8 +339,8 @@ impl DefindexVaultAdapter<'_> {
                 .collect();
             return Err(DefiAdapterError::InvalidArguments {
                 reason: format!(
-                    "the assets of the vault changed since the preview; the primary endpoint \
-                     now reports, in order: {}",
+                    "the assets of the vault changed since the preview; both endpoints now \
+                     report, in order: {}",
                     reported.join(", ")
                 ),
             });
@@ -587,7 +589,7 @@ fn build_invoke_contract_args(
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
@@ -630,7 +632,7 @@ mod tests {
         }
     }
 
-    fn test_pin() -> DefiContractPin {
+    pub(crate) fn test_pin() -> DefiContractPin {
         DefiContractPin::new(
             "defindex",
             "v1",
@@ -646,7 +648,7 @@ mod tests {
         StellarRpcClient::new("https://soroban-testnet.stellar.org").expect("valid URL")
     }
 
-    fn deposit_args() -> VaultDepositArgs {
+    pub(crate) fn deposit_args() -> VaultDepositArgs {
         VaultDepositArgs {
             vault_address: "CBMVK2JK6NTOT2O4HNQAIQFJY232BHKGLIMXDVQVHIIZKDACXDFZDWHN".to_owned(),
             amounts_desired: vec![1_000_000_000i128],

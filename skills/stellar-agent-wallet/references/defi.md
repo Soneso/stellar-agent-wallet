@@ -57,8 +57,9 @@ Before signing, each one:
    keyring, the signer, and any RPC call.
 3. Pins the target contract by WASM hash so the named address runs the code the
    wallet expects. `--secondary-rpc-url` or the profile's `secondary_rpc_url`
-   supplies the secondary endpoint. `vault` requires it and verifies the vault
-   WASM hash on both endpoints before policy evaluation. `trade` verifies the
+   supplies the secondary endpoint. `vault` requires it. Before policy
+   evaluation it verifies the vault WASM hash on both endpoints and compares
+   what both report about the vault. `trade` verifies the
    router WASM hash inside the adapter, after policy evaluation and the signer
    load, and requires both endpoints for the cross-check.
 4. Evaluates the operator policy engine for the tool descriptor. A `Deny`
@@ -118,9 +119,14 @@ by its URL pattern only.
 Ordered trust gate (both deposit and withdraw):
 
 1. Verify the vault WASM hash.
-2. Read the upgradable flag, the four role addresses and the assets in one
-   request to the primary endpoint. Compute self-managed vs delegated mode, and
-   validate the amount lengths against the asset count (else
+2. Read the upgradable flag, the four role addresses and the assets with their
+   strategies in one request to each endpoint. Each answer must itself name the
+   pinned WASM hash, because the vault can be upgraded after step 1. Other code
+   refuses as in step 1, without a retry. Both must report the same values
+   in the same order. After a disagreement the wallet waits one ledger, about 5
+   seconds, and asks both once more. If they still differ, it refuses with
+   `vault.rpc_divergence` and names what differs. Then compute self-managed vs
+   delegated mode, and validate the amount lengths against the asset count (else
    `vault.asset_count_mismatch`).
 3. Detect Blend-backed strategies.
 4. Evaluate the operator policy. The MCP withdrawal evaluates it before step 1,
@@ -132,12 +138,27 @@ Ordered trust gate (both deposit and withdraw):
    `--override-upgradable` to proceed; the submission then logs one
    `vault.upgradable_override` warning.
 
-The wallet reads the vault again before it signs, because its manager can change
-it in between. It refuses when the assets or their order differ from those of the
-first inspection, and the refusal names the assets that the second read reports.
-After this refusal, do not repeat the command with the same amounts, because each
-amount belongs to the asset at its position. Check the assets of the vault with a
-source other than this endpoint. Then get new amounts and a new consent for them.
+The wallet reads the vault again from both endpoints before it signs, because its
+manager can change it in between. That read has the same checks, the same single
+retry and the same `vault.rpc_divergence`. The wallet refuses when the assets or
+their order differ from those of the first inspection, and the refusal names the
+assets that the second read reports. After this refusal of changed assets, do not
+repeat the command with the same amounts, because each amount belongs to the asset
+at its position. Check the assets of the vault with a source other than these two
+endpoints. Then get new amounts and a new consent for them.
+
+The comparison has three limits:
+
+- Two endpoints under one control can lie together. Use endpoints of two
+  independent operators. `--secondary-rpc-url` and the `secondary_rpc_url` of the
+  MCP tools replace the second endpoint of the profile for one call, so the
+  comparison does not help against a caller who also controls the first endpoint.
+- Agreement does not freeze the vault. Its roles, strategies or code can change
+  after the last read.
+- Two honest endpoints at different ledgers can refuse a call that works a moment
+  later. After `vault.rpc_divergence`, repeat the command once. If the refusal
+  returns, submit neither a deposit nor a withdrawal. Compare the vault with a
+  third source.
 
 The profile's `submit_timeout_seconds` (60 seconds when unset) bounds each phase
 separately: the inspection, the second read, the steps before the send, and the
@@ -161,7 +182,7 @@ protection on that asset, opted into explicitly.
 | `--amounts-min <i128>...` | Minimum accepted amount per asset (same length as `--amounts-desired`); `0` disables slippage protection on that asset | Required | none |
 | `--invest` | Auto-invest immediately after deposit | Optional | `false` |
 | `--override-upgradable` | Proceed on an `upgradable:true` vault that is not self-managed; logs a `vault.upgradable_override` warning | Optional | `false` |
-| `--secondary-rpc-url <URL>` | Second RPC endpoint for the two-RPC WASM-hash cross-check and the ledger observation of signing | Required, here or in the profile | profile `secondary_rpc_url`, else the command refuses before any request |
+| `--secondary-rpc-url <URL>` | Second RPC endpoint for the comparison of the vault (WASM hash, flag, roles, assets, strategies) and the ledger observation of signing | Required, here or in the profile | profile `secondary_rpc_url`, else the command refuses before any request |
 
 ```bash
 stellar-agent vault deposit \
@@ -186,7 +207,7 @@ it is a structural pre-sign refusal.
 | `--shares <i128>` | Number of vault shares to redeem (raw on-chain value) | Required | none |
 | `--min-amounts-out <i128>...` | Minimum amount to receive per asset (one or more) | Required | none |
 | `--override-upgradable` | Proceed on an `upgradable:true` vault that is not self-managed | Optional | `false` |
-| `--secondary-rpc-url <URL>` | Second RPC endpoint for the two-RPC WASM-hash cross-check and the ledger observation of signing | Required, here or in the profile | profile `secondary_rpc_url`, else the command refuses before any request |
+| `--secondary-rpc-url <URL>` | Second RPC endpoint for the comparison of the vault (WASM hash, flag, roles, assets, strategies) and the ledger observation of signing | Required, here or in the profile | profile `secondary_rpc_url`, else the command refuses before any request |
 
 ```bash
 stellar-agent vault withdraw \
@@ -197,8 +218,8 @@ stellar-agent vault withdraw \
   --profile default
 ```
 
-Refusal codes: `vault.upgradable_refused`, `vault.asset_count_mismatch`, plus the
-shared policy codes.
+Refusal codes: `vault.rpc_divergence`, `vault.upgradable_refused`,
+`vault.asset_count_mismatch`, plus the shared policy codes.
 
 ## Soroswap: `stellar-agent trade` / `stellar_dex_trade`
 
@@ -387,6 +408,7 @@ stellar-agent pool status --profile default
 | `policy.approval_required` | CLI signing verbs | Policy requires approval; these verbs have no CLI approval path |
 | `policy.approval_required_unsupported` | MCP DeFi signing tools | Policy requires approval; these tools have no approval flow |
 | `policy.engine_unavailable` | all signing verbs | Policy engine configured but cannot be built, when the failure has no code of its own |
+| `vault.rpc_divergence` | `vault` | The two RPC endpoints still report another flag, role, asset or strategy after one retry; nothing is signed |
 | `vault.upgradable_refused` | `vault` | Vault `upgradable:true`, not self-managed, and not overridden |
 | `vault.asset_count_mismatch` | `vault` | Slippage-vector length differs from pinned asset count |
 | `dex.unrecognised_network` | `stellar_dex_trade` | No pinned Soroswap router for the network |

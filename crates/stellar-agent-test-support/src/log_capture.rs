@@ -65,7 +65,9 @@ impl Default for WarningCapture {
     }
 }
 
-struct WarningFields(std::collections::BTreeMap<String, String>);
+/// The fields of one event, by name.
+#[derive(Default)]
+pub(crate) struct WarningFields(pub(crate) std::collections::BTreeMap<String, String>);
 
 impl tracing::field::Visit for WarningFields {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
@@ -85,7 +87,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarningCapture {
                 .target_prefix
                 .is_none_or(|prefix| metadata.target().starts_with(prefix))
         {
-            let mut fields = WarningFields(std::collections::BTreeMap::new());
+            let mut fields = WarningFields::default();
             event.record(&mut fields);
             self.events
                 .lock()

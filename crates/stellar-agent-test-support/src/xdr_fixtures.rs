@@ -449,6 +449,25 @@ pub fn defindex_vault_storage(
     ScMap(bounded(entries))
 }
 
+/// Returns the instance storage of a DeFindex vault with `value` under the key
+/// `name`, such as a role or the asset count. `None` removes the key.
+///
+/// # Panics
+///
+/// Panics if `name` exceeds the length of a symbol.
+#[must_use]
+pub fn with_defindex_value(
+    storage: stellar_xdr::ScMap,
+    name: &str,
+    value: Option<stellar_xdr::ScVal>,
+) -> stellar_xdr::ScMap {
+    let key = sc_vec(vec![sc_symbol(name)]);
+    let mut entries = storage.0.into_vec();
+    entries.retain(|entry| entry.key != key);
+    entries.extend(value.map(|val| stellar_xdr::ScMapEntry { key, val }));
+    stellar_xdr::ScMap(bounded(entries))
+}
+
 /// Builds the `AssetStrategySet` value of a DeFindex vault, with its fields in
 /// alphabetical order.
 ///

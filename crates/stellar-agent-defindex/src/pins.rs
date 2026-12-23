@@ -92,7 +92,9 @@ const BLEND_STRATEGY_WASM_HASH_PUBNET: [u8; 32] =
 ///
 /// This is **step 1** of the ordered trust gate (pin-verify → read flag,
 /// roles and assets), which must complete before any vault storage
-/// value is consumed (ordered trust invariant).
+/// value is consumed (ordered trust invariant). It covers the code at its own
+/// request. [`crate::storage::fetch_vault_instance_storage`] checks the code of
+/// each instance whose storage it returns.
 ///
 /// # Errors
 ///
@@ -170,7 +172,8 @@ pub fn is_blend_strategy(strategy_wasm_hash: &[u8; 32], network: &str) -> bool {
 // DefindexPinError
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Error returned by [`verify_defindex_vault_wasm`].
+/// Error returned by [`verify_defindex_vault_wasm`], and for an instance under other
+/// code by [`crate::storage::fetch_vault_instance_storage`].
 ///
 /// `Display` states the rule a refused vault failed and holds no address or
 /// hash; `FetchFailed` carries the classified fetch reason.

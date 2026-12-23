@@ -207,7 +207,7 @@ pub struct VaultWithdrawArgs {
 ///
 /// Mirrors `common::models::Strategy` from the DeFindex `common/src/models.rs`.
 /// Used in the typed preview display.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalletStrategy {
     /// C-strkey address of the strategy contract.
     pub address: String,
@@ -219,7 +219,7 @@ pub struct WalletStrategy {
 ///
 /// Mirrors `common::models::AssetStrategySet` from the DeFindex
 /// `common/src/models.rs`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalletAssetStrategySet {
     /// C-strkey address of the asset contract (Stellar Asset Contract).
     pub address: String,

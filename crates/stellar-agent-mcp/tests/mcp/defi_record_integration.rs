@@ -36,7 +36,7 @@ use stellar_agent_network::{envelope_hash_hex, policy_state::PersistedWindowStor
 use stellar_agent_test_support::{
     keyring_mock,
     signed_envelope::{account_id_for_seed, send_transaction_hash_hex},
-    timing::{ClockHold, drive_call, wait_until},
+    timing::{ClockHold, RpcAnswers, drive_call, wait_until},
 };
 use stellar_xdr::{
     ContractDataDurability, ContractDataEntry, ContractExecutable, ContractId, ExtensionPoint,
@@ -88,11 +88,11 @@ fn map(case: &str, entries: Vec<(ScVal, ScVal)>) -> ScMap {
     )
 }
 
-fn vault_entry(case: &str) -> (String, String) {
+fn vault_entry(case: &str, upgradable: bool) -> (String, String) {
     let mut storage = vec![
         (
             vector(case, vec![symbol(case, "Upgradable")]),
-            ScVal::Bool(false),
+            ScVal::Bool(upgradable),
         ),
         (
             vector(case, vec![symbol(case, "TotalAssets")]),
@@ -439,7 +439,28 @@ fn secret_strkey(seed: [u8; 32]) -> String {
         .to_string()
 }
 
+/// The method of every request `server` received, in order.
+async fn requested_methods(case: &str, server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_else(|| panic!("case {case}: mock request recording disabled"))
+        .iter()
+        .map(|request| {
+            let body: Value = serde_json::from_slice(&request.body)
+                .unwrap_or_else(|e| panic!("case {case}: recorded RPC body JSON: {e}"));
+            body["method"]
+                .as_str()
+                .unwrap_or_else(|| panic!("case {case}: recorded RPC missing method: {body}"))
+                .to_owned()
+        })
+        .collect()
+}
+
 /// Runs `tool` against the fixture endpoint and checks its record.
+///
+/// With `disagrees_after`, a second endpoint answers that many requests alike and
+/// then reports the vault as upgradable.
 ///
 /// The settling tests run on a paused clock that this holds still, so the
 /// pre-submit deadline and the confirmation deadline both start at the
@@ -456,6 +477,7 @@ async fn exercise(
     tool: Tool,
     initially_confirmed: bool,
     fault: Option<SignerFault>,
+    disagrees_after: Option<u64>,
 ) {
     let _hold = ClockHold::new();
     let _root = crate::common::isolated_data_root_for(case);
@@ -465,7 +487,10 @@ async fn exercise(
     let seed = match fault {
         None if case == "dex_quote" => [0x97; 32],
         None if case == "dex_auth" => [0x98; 32],
-        None => tool.seed(initially_confirmed),
+        None => match disagrees_after {
+            None => tool.seed(initially_confirmed),
+            Some(after) => [tool.seed(false)[0] + if after == 1 { 0x60 } else { 0x61 }; 32],
+        },
         Some(fault) => [tool.seed(initially_confirmed)[0] + fault.seed_offset(); 32],
     };
     let source = account_id_for_seed(seed);
@@ -499,35 +524,51 @@ async fn exercise(
             .unwrap_or_else(|e| panic!("case {case}: router strkey decode failed: {e}"))
             .0,
     )));
+    let rpc = |upgradable| Rpc {
+        case,
+        entries: vec![
+            (
+                rpc_helpers::account_key_xdr(&source),
+                rpc_helpers::account_entry_xdr(&source, 42),
+            ),
+            (
+                rpc_helpers::contract_instance_key_xdr(&router),
+                rpc_helpers::contract_instance_entry_xdr(
+                    &router,
+                    SOROSWAP_ROUTER_WASM_HASH_TESTNET,
+                ),
+            ),
+            vault_entry(case, upgradable),
+        ],
+        confirming: Arc::clone(&confirming),
+        sent: Arc::clone(&sent),
+        polls: Arc::clone(&polls),
+    };
     Mock::given(method("POST"))
-        .respond_with(Rpc {
-            case,
-            entries: vec![
-                (
-                    rpc_helpers::account_key_xdr(&source),
-                    rpc_helpers::account_entry_xdr(&source, 42),
-                ),
-                (
-                    rpc_helpers::contract_instance_key_xdr(&router),
-                    rpc_helpers::contract_instance_entry_xdr(
-                        &router,
-                        SOROSWAP_ROUTER_WASM_HASH_TESTNET,
-                    ),
-                ),
-                vault_entry(case),
-            ],
-            confirming: Arc::clone(&confirming),
-            sent: Arc::clone(&sent),
-            polls: Arc::clone(&polls),
-        })
+        .respond_with(rpc(false))
         .mount(&mock)
         .await;
     let mut profile = crate::common::timeout_profile_for(&mock.uri(), &source, case);
     if case == "trade_timeout" {
         profile.submit_timeout_seconds = Some(60);
     }
+    let mut second = None;
+    if let Some(after) = disagrees_after {
+        profile.submit_timeout_seconds = Some(60);
+        let other = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(rpc(false))
+            .up_to_n_times(after)
+            .mount(&other)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(rpc(true))
+            .mount(&other)
+            .await;
+        second = Some(other);
+    }
     profile.secondary_rpc_url = Some(stellar_agent_test_support::second_loopback_host(
-        &mock.uri(),
+        &second.as_ref().unwrap_or(&mock).uri(),
     ));
     let mut server = WalletServer::new(profile.clone())
         .unwrap_or_else(|e| panic!("case {case}: WalletServer::new failed: {e}"));
@@ -562,7 +603,17 @@ async fn exercise(
             Ok(tick.fetch_add(1000, Ordering::Relaxed))
         })))
     });
-    let result = if initially_confirmed || fault.is_some() {
+    let result = if let Some(after) = disagrees_after {
+        // The retry follows the last answer before it by one ledger interval: two
+        // answers to the pin and two to the instance in each inspection.
+        let answers = if after == 1 { 4 } else { 8 };
+        let retry = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (read, _count) = RpcAnswers::count();
+        drive_call(tool.call(case, &server), |probe| async move {
+            read.wake_after(answers, &probe, retry, "the retry").await;
+        })
+        .await
+    } else if initially_confirmed || fault.is_some() {
         tool.call(case, &server).await
     } else {
         let submit_timeout = profile.submit_timeout();
@@ -600,6 +651,26 @@ async fn exercise(
             message.contains(case) && message.contains("budget of 1s elapsed"),
             "{case}: {response}"
         );
+        return;
+    }
+    if let (Some(second), Some(after)) = (&second, disagrees_after) {
+        let (code, message, _) = crate::common::assert_business_envelope_for(&result, case);
+        assert_eq!(code, "vault.rpc_divergence", "{case}: {response}");
+        assert!(
+            message.contains("disagree on this vault: upgradable flag"),
+            "{case}: {response}"
+        );
+        assert!(sent.is_empty(), "case {case}: nothing is sent");
+        // The preview reads the pin once and the instance twice. The read before
+        // signing follows a preview that read each once.
+        let requests = if after == 1 { 3 } else { 5 };
+        for endpoint in [&mock, second] {
+            assert_eq!(
+                requested_methods(case, endpoint).await,
+                vec!["getLedgerEntries"; requests],
+                "case {case}"
+            );
+        }
         return;
     }
     if let Some(fault) = fault {
@@ -651,20 +722,7 @@ async fn exercise(
         );
         // The vault tools read the pinned vault before the gate; nothing is
         // simulated or sent once the signer fails to load.
-        let methods: Vec<String> = mock
-            .received_requests()
-            .await
-            .unwrap_or_else(|| panic!("case {case}: mock request recording disabled"))
-            .iter()
-            .map(|request| {
-                let body: Value = serde_json::from_slice(&request.body)
-                    .unwrap_or_else(|e| panic!("case {case}: recorded RPC body JSON: {e}"));
-                body["method"]
-                    .as_str()
-                    .unwrap_or_else(|| panic!("case {case}: recorded RPC missing method: {body}"))
-                    .to_owned()
-            })
-            .collect();
+        let methods = requested_methods(case, &mock).await;
         let reads_vault = !matches!(tool, Tool::Trade);
         assert_eq!(
             !methods.is_empty(),
@@ -932,7 +990,22 @@ fn defi_settlement_retains_and_settles_record() {
             .start_paused(!matches!(case, "dex_quote" | "dex_auth"))
             .build()
             .unwrap_or_else(|e| panic!("case {case}: paused runtime build failed: {e}"));
-        runtime.block_on(exercise(case, tool, initially_confirmed, None));
+        runtime.block_on(exercise(case, tool, initially_confirmed, None, None));
+    }
+}
+
+/// A second endpoint that keeps reporting another flag refuses both vault tools with
+/// one code, at the preview and before signing, and nothing follows the last read.
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn vault_tools_refuse_endpoints_that_disagree() {
+    for (case, tool, disagrees_after) in [
+        ("deposit_preview_disagrees", Tool::Deposit, 1),
+        ("deposit_signing_disagrees", Tool::Deposit, 2),
+        ("withdraw_preview_disagrees", Tool::Withdraw, 1),
+        ("withdraw_signing_disagrees", Tool::Withdraw, 2),
+    ] {
+        exercise(case, tool, false, None, Some(disagrees_after)).await;
     }
 }
 
@@ -986,6 +1059,6 @@ async fn defi_signer_faults_preserve_auth_errors() {
     ];
 
     for (case, tool, fault) in CASES {
-        exercise(case, tool, false, Some(fault)).await;
+        exercise(case, tool, false, Some(fault), None).await;
     }
 }
