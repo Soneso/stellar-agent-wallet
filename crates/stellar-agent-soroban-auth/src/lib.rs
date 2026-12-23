@@ -12,9 +12,10 @@
 //! Both arms carry the same `SorobanAddressCredentials` payload. The type 10
 //! preimage adds the credential's `address`, so a type 10 signature is bound to
 //! the address it authorizes and cannot be replayed for another address that
-//! shares the key (CAP-71). `SorobanCredentials::SourceAccount` carries no
-//! signature and `SorobanCredentials::AddressWithDelegates` (CAP-71-01 delegate
-//! trees) is refused by every caller that sees the entry; both map to `None`.
+//! shares the key (CAP-71). [`credentials_version`] and
+//! [`credentials_version_mut`] return `None` for the two other arms:
+//! `SorobanCredentials::SourceAccount`, which carries no signature, and
+//! `SorobanCredentials::AddressWithDelegates`, the CAP-71-01 delegate tree.
 //!
 //! The crate depends on `stellar-xdr`, `sha2` and `thiserror` only, so every
 //! signing crate in the workspace can build its preimage here without taking a
@@ -61,12 +62,28 @@ pub enum AuthPreimageError {
 ///
 /// `Address` is [`AuthCredentialsVersion::V1`] and `AddressV2` is
 /// [`AuthCredentialsVersion::V2`]. `SourceAccount` and `AddressWithDelegates`
-/// return `None`: the first carries no signature, and callers that see the
-/// entry refuse the second, a CAP-71-01 delegate tree.
+/// return `None`: the first carries no signature, and the second is a CAP-71-01
+/// delegate tree.
 #[must_use]
 pub fn credentials_version(
     credentials: &SorobanCredentials,
 ) -> Option<(AuthCredentialsVersion, &SorobanAddressCredentials)> {
+    match credentials {
+        SorobanCredentials::Address(address) => Some((AuthCredentialsVersion::V1, address)),
+        SorobanCredentials::AddressV2(address) => Some((AuthCredentialsVersion::V2, address)),
+        SorobanCredentials::SourceAccount | SorobanCredentials::AddressWithDelegates(_) => None,
+    }
+}
+
+/// Returns what [`credentials_version`] returns, with the address credentials
+/// mutable.
+///
+/// A signer writes the expiration ledger and the signature through it, so the
+/// entry keeps its credential arm.
+#[must_use]
+pub fn credentials_version_mut(
+    credentials: &mut SorobanCredentials,
+) -> Option<(AuthCredentialsVersion, &mut SorobanAddressCredentials)> {
     match credentials {
         SorobanCredentials::Address(address) => Some((AuthCredentialsVersion::V1, address)),
         SorobanCredentials::AddressV2(address) => Some((AuthCredentialsVersion::V2, address)),
@@ -302,6 +319,34 @@ mod tests {
 
         assert!(credentials_version(&SorobanCredentials::SourceAccount).is_none());
         assert!(credentials_version(&with_delegates()).is_none());
+    }
+
+    #[test]
+    fn credentials_version_mut_writes_through_and_keeps_the_arm() {
+        let changed = SorobanAddressCredentials {
+            signature_expiration_ledger: EXPIRATION + 1,
+            ..address_credentials(0x11)
+        };
+        for (mut credentials, version, expected) in [
+            (
+                SorobanCredentials::Address(address_credentials(0x11)),
+                AuthCredentialsVersion::V1,
+                SorobanCredentials::Address(changed.clone()),
+            ),
+            (
+                SorobanCredentials::AddressV2(address_credentials(0x11)),
+                AuthCredentialsVersion::V2,
+                SorobanCredentials::AddressV2(changed.clone()),
+            ),
+        ] {
+            let (found, creds) = credentials_version_mut(&mut credentials).unwrap();
+            assert_eq!(found, version);
+            creds.signature_expiration_ledger += 1;
+            assert_eq!(credentials, expected);
+        }
+
+        assert!(credentials_version_mut(&mut SorobanCredentials::SourceAccount).is_none());
+        assert!(credentials_version_mut(&mut with_delegates()).is_none());
     }
 
     #[test]

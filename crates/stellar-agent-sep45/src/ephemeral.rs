@@ -21,9 +21,10 @@
 //! 2. Wrap the 32-byte seed in `Zeroizing<[u8; 32]>` so it is zeroed on drop.
 //! 3. Fetch and validate the SEP-45 challenge via
 //!    [`Sep45Client::fetch_challenge`].
-//! 4. Sign the client entry's `HashIdPreimageSorobanAuthorization` with the
-//!    ephemeral key; attach the `Vec<Map{public_key, signature}>` to the client
-//!    entry's credentials (`SorobanAddressCredentials::signature`).
+//! 4. Sign the client entry's authorization preimage, of the credential form
+//!    the entry carries, with the ephemeral key; attach the
+//!    `Vec<Map{public_key, signature}>` to the client entry's credentials
+//!    (`SorobanAddressCredentials::signature`).
 //! 5. Re-encode all entries as `SorobanAuthorizationEntries` XDR base64.
 //! 6. Submit via [`Sep45Client::submit_signed_challenge`] → return `Sep45Session`.
 //! 7. The `SigningKey` is dropped at end of function scope and zeroed automatically
@@ -40,9 +41,10 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use ed25519_dalek::{Signer, SigningKey};
 use rand_core::{OsRng, RngCore};
+use stellar_agent_soroban_auth::credentials_version_mut;
 use stellar_xdr::{
     BytesM, Limits, ScBytes, ScMap, ScMapEntry, ScSymbol, ScVal, ScVec,
-    SorobanAuthorizationEntries, SorobanAuthorizationEntry, SorobanCredentials, VecM, WriteXdr,
+    SorobanAuthorizationEntries, SorobanAuthorizationEntry, VecM, WriteXdr,
 };
 use zeroize::Zeroizing;
 
@@ -75,9 +77,10 @@ use crate::session::Sep45Session;
 ///
 /// # SEP-45 signing flow
 ///
-/// Per the SEP-45 signing section, the client must sign the
-/// `HashIdPreimageSorobanAuthorization` of its auth entry, the same preimage
-/// the server signs for the server entry. The signature is attached to
+/// Per the SEP-45 signing section, the client must sign the authorization
+/// preimage of its auth entry: `HashIdPreimageSorobanAuthorization` for
+/// `Address` credentials, `HashIdPreimageSorobanAuthorizationWithAddress` for
+/// `AddressV2`. The signature is attached to
 /// `SorobanAddressCredentials::signature` as
 /// `ScVal::Vec([ScVal::Map({public_key: ScBytes(32), signature: ScBytes(64)})])`.
 ///
@@ -87,8 +90,8 @@ use crate::session::Sep45Session;
 /// 2. Fetch + validate the challenge (steps 1-12 SEP-45 validation; server
 ///    signature verified against `expected_server_signing_key`; step 13 deferred
 ///    to the caller's smart-contract layer).
-/// 3. Sign the client entry's `HashIdPreimageSorobanAuthorization` SHA-256
-///    with the ephemeral key using `request.signature_expiration_ledger`.
+/// 3. Sign the SHA-256 of the client entry's authorization preimage with the
+///    ephemeral key using `request.signature_expiration_ledger`.
 /// 4. Attach `Vec<Map{public_key, signature}>` to the client entry credentials.
 /// 5. Re-encode all entries as `SorobanAuthorizationEntries` XDR base64.
 /// 6. POST to server; parse JWT session.
@@ -210,8 +213,9 @@ pub async fn auth_with_ephemeral_key(
 /// 2. Extract the client entry at `challenge.client_entry_index`.
 /// 3. SET `addr_creds.signature_expiration_ledger = signature_expiration_ledger`
 ///    in the client entry BEFORE computing the preimage.
-/// 4. Compute `HashIdPreimageSorobanAuthorization` SHA-256 using the entry's
-///    nonce, the new `signature_expiration_ledger`, and root invocation.
+/// 4. Compute the SHA-256 of the preimage of the form the entry carries, using
+///    the entry's nonce, the new `signature_expiration_ledger`, and root
+///    invocation.
 /// 5. Sign the hash with `signing_key` via `ed25519_dalek::Signer::sign`.
 /// 6. Build `ScVal::Vec([ScVal::Map({public_key: ScBytes(32), signature: ScBytes(64)})])`.
 /// 7. Store in `SorobanAddressCredentials::signature` of the client entry.
@@ -219,9 +223,15 @@ pub async fn auth_with_ephemeral_key(
 ///
 /// # XDR preimage
 ///
-/// `HashIdPreimageSorobanAuthorization { network_id, nonce, signature_expiration_ledger, invocation }`.
-/// `signature_expiration_ledger` is set by the caller; the server's challenge
-/// entry carries a placeholder that is overwritten here.
+/// - `Address`: `HashIdPreimageSorobanAuthorization { network_id, nonce,
+///   signature_expiration_ledger, invocation }` (envelope type 9).
+/// - `AddressV2`: `HashIdPreimageSorobanAuthorizationWithAddress { network_id,
+///   nonce, signature_expiration_ledger, address, invocation }` (envelope type
+///   10).
+///
+/// The entry keeps its form. `signature_expiration_ledger` is set by the
+/// caller; the server's challenge entry carries a placeholder that is
+/// overwritten here.
 ///
 /// # Errors
 ///
@@ -257,9 +267,9 @@ fn sign_client_entry(
         })?;
 
     // Extract address credentials from the client entry.
-    let SorobanCredentials::Address(ref mut addr_creds) = client_entry.credentials else {
+    let Some((version, addr_creds)) = credentials_version_mut(&mut client_entry.credentials) else {
         return Err(Sep45Error::XdrDecodeError {
-            detail: "client entry does not have SorobanCredentials::Address".to_owned(),
+            detail: "client entry has neither Address nor AddressV2 credentials".to_owned(),
         });
     };
 
@@ -270,11 +280,12 @@ fn sign_client_entry(
     addr_creds.signature_expiration_ledger = signature_expiration_ledger;
 
     let payload_hash = auth_payload_hash(
+        version,
         client.network_passphrase(),
         addr_creds,
         &client_entry.root_invocation,
         |detail| Sep45Error::XdrDecodeError {
-            detail: format!("HashIdPreimageSorobanAuthorization XDR encode failed: {detail}"),
+            detail: format!("authorization preimage XDR encode failed: {detail}"),
         },
     )?;
 
@@ -414,9 +425,10 @@ pub fn signing_key_from_seed(seed: &Zeroizing<[u8; 32]>) -> SigningKey {
 /// specific persistent public key (e.g. multisig wallets). For contracts that
 /// accept any ephemeral key, use [`auth_with_ephemeral_key`] instead.
 ///
-/// Only the entry whose `credentials.address` equals `client_account` is signed.
-/// All other entries (server entry, client-domain entry) are passed through
-/// unchanged.
+/// Only the client entry selected by [`AuthorizationEntries::client_entry_index`]
+/// is signed, over the preimage of the credential form it carries (`Address` or
+/// `AddressV2`), and it keeps that form. All other entries (server entry,
+/// client-domain entry) are passed through unchanged.
 ///
 /// When `signers` is empty no entry is modified: the client entry credentials
 /// remain as the server issued them (suitable for contracts that do not require a
@@ -509,9 +521,9 @@ pub fn sign_authorization_entries(
         })?;
 
     // Extract address credentials.
-    let SorobanCredentials::Address(ref mut addr_creds) = client_entry.credentials else {
+    let Some((version, addr_creds)) = credentials_version_mut(&mut client_entry.credentials) else {
         return Err(Sep45Error::XdrDecodeError {
-            detail: "client entry does not have SorobanCredentials::Address".to_owned(),
+            detail: "client entry has neither Address nor AddressV2 credentials".to_owned(),
         });
     };
 
@@ -520,11 +532,12 @@ pub fn sign_authorization_entries(
     addr_creds.signature_expiration_ledger = signature_expiration_ledger;
 
     let payload_hash = auth_payload_hash(
+        version,
         client.network_passphrase(),
         addr_creds,
         &client_entry.root_invocation,
         |detail| Sep45Error::XdrDecodeError {
-            detail: format!("HashIdPreimageSorobanAuthorization XDR encode failed: {detail}"),
+            detail: format!("authorization preimage XDR encode failed: {detail}"),
         },
     )?;
 
@@ -597,457 +610,64 @@ mod tests {
 
     use ed25519_dalek::SigningKey;
     use rand_core::OsRng;
+    use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
+    use stellar_agent_soroban_auth::{
+        AuthCredentialsVersion::{V1, V2},
+        credentials_version,
+    };
     use zeroize::Zeroizing;
+
+    use crate::test_helpers::{
+        CLIENT_ENTRY_INDEX, assert_both_functions_sign_only_the_client_entry, canonical_challenge,
+        parse_challenge,
+    };
 
     use super::{generate_ephemeral_seed, sign_authorization_entries, signing_key_from_seed};
 
     // ── sign_authorization_entries ────────────────────────────────────────────
 
-    /// `sign_authorization_entries` with a single real signer must produce a
-    /// client entry whose credential signature contains exactly that signer's
-    /// public key and a valid ed25519 signature over the correct preimage.
+    /// Both signing functions sign the client entry with exactly the public key
+    /// and a valid signature of the signer given, over the preimage of the form
+    /// the entry carries, for each combination of server and client form. The
+    /// signature covers the requested expiration, which replaces the placeholder
+    /// 0 of the challenge.
     #[test]
     fn sign_authorization_entries_single_signer_correct_pubkey_and_valid_sig() {
-        use crate::entries::AuthorizationEntries;
-        use base64::Engine as _;
-        use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-        use ed25519_dalek::{Signature as DalekSignature, VerifyingKey};
-        use sha2::{Digest, Sha256};
-        use stellar_xdr::{
-            AccountId, ContractId, Hash, HashIdPreimage, HashIdPreimageSorobanAuthorization,
-            InvokeContractArgs, Limits, PublicKey as XdrPublicKey, ReadXdr, ScAddress, ScBytes,
-            ScMap, ScMapEntry, ScString, ScSymbol, ScVal, ScVec, SorobanAddressCredentials,
-            SorobanAuthorizationEntries, SorobanAuthorizationEntry, SorobanAuthorizedFunction,
-            SorobanAuthorizedInvocation, SorobanCredentials, Uint256, VecM, WriteXdr,
-        };
-
-        let network = "Test SDF Network ; September 2015";
-        let contract = "CALI6JC3MSNDGFRP7Z2OKUEPREHOJRRXKMJEWQDEFZPFGXALA45RAUTH";
-        let client_account = "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ";
-        let home = "example.com";
-        let web_auth = "auth.example.com";
-        let server_seed = [1u8; 32];
-        const EXPIRY: u32 = 7_777_777;
-
-        let server_key = SigningKey::from_bytes(&server_seed);
-        let server_pubkey = server_key.verifying_key().to_bytes();
-        let server_g_str = format!("{}", stellar_strkey::ed25519::PublicKey(server_pubkey));
-
-        let contract_bytes = stellar_strkey::Contract::from_string(contract).unwrap().0;
-        let contract_address = ScAddress::Contract(ContractId(Hash(contract_bytes)));
-
-        let map_entries = vec![
-            ScMapEntry {
-                key: ScVal::Symbol(ScSymbol("account".try_into().unwrap())),
-                val: ScVal::String(ScString(client_account.try_into().unwrap())),
-            },
-            ScMapEntry {
-                key: ScVal::Symbol(ScSymbol("home_domain".try_into().unwrap())),
-                val: ScVal::String(ScString(home.try_into().unwrap())),
-            },
-            ScMapEntry {
-                key: ScVal::Symbol(ScSymbol("nonce".try_into().unwrap())),
-                val: ScVal::String(ScString("SIGNTEST_NONCE01".try_into().unwrap())),
-            },
-            ScMapEntry {
-                key: ScVal::Symbol(ScSymbol("web_auth_domain".try_into().unwrap())),
-                val: ScVal::String(ScString(web_auth.try_into().unwrap())),
-            },
-            ScMapEntry {
-                key: ScVal::Symbol(ScSymbol("web_auth_domain_account".try_into().unwrap())),
-                val: ScVal::String(ScString(server_g_str.as_str().try_into().unwrap())),
-            },
-        ];
-        let args_scmap: VecM<ScMapEntry> = map_entries.try_into().unwrap();
-        let args_val = ScVal::Map(Some(ScMap(args_scmap)));
-        let fn_args = InvokeContractArgs {
-            contract_address: contract_address.clone(),
-            function_name: ScSymbol("web_auth_verify".try_into().unwrap()),
-            args: vec![args_val].try_into().unwrap(),
-        };
-        let invocation = SorobanAuthorizedInvocation {
-            function: SorobanAuthorizedFunction::ContractFn(fn_args),
-            sub_invocations: VecM::default(),
-        };
-
-        let server_nonce: i64 = 99887766;
-        let server_expiry: u32 = 9_000_000;
-        let network_id_hash = {
-            let mut h = Sha256::new();
-            h.update(network.as_bytes());
-            Hash(h.finalize().into())
-        };
-        let preimage = HashIdPreimage::SorobanAuthorization(HashIdPreimageSorobanAuthorization {
-            network_id: network_id_hash,
-            nonce: server_nonce,
-            signature_expiration_ledger: server_expiry,
-            invocation: invocation.clone(),
-        });
-        let mut pbuf = Vec::new();
-        preimage
-            .write_xdr(&mut stellar_xdr::Limited::new(&mut pbuf, Limits::none()))
-            .unwrap();
-        let payload = {
-            let mut h = Sha256::new();
-            h.update(&pbuf);
-            h.finalize()
-        };
-        use ed25519_dalek::Signer;
-        let sig_bytes_srv = server_key.sign(&payload).to_bytes();
-
-        let server_sig_scval = ScVal::Vec(Some(ScVec(
-            vec![ScVal::Map(Some(ScMap(
-                vec![
-                    ScMapEntry {
-                        key: ScVal::Symbol(ScSymbol("public_key".try_into().unwrap())),
-                        val: ScVal::Bytes(ScBytes(server_pubkey.to_vec().try_into().unwrap())),
-                    },
-                    ScMapEntry {
-                        key: ScVal::Symbol(ScSymbol("signature".try_into().unwrap())),
-                        val: ScVal::Bytes(ScBytes(sig_bytes_srv.to_vec().try_into().unwrap())),
-                    },
-                ]
-                .try_into()
-                .unwrap(),
-            )))]
-            .try_into()
-            .unwrap(),
-        )));
-
-        let client_nonce: i64 = 11223344;
-        let server_entry = SorobanAuthorizationEntry {
-            credentials: SorobanCredentials::Address(SorobanAddressCredentials {
-                address: ScAddress::Account(AccountId(XdrPublicKey::PublicKeyTypeEd25519(
-                    Uint256(server_pubkey),
-                ))),
-                nonce: server_nonce,
-                signature_expiration_ledger: server_expiry,
-                signature: server_sig_scval,
-            }),
-            root_invocation: invocation.clone(),
-        };
-        let client_bytes = stellar_strkey::Contract::from_string(client_account)
-            .unwrap()
-            .0;
-        let client_entry = SorobanAuthorizationEntry {
-            credentials: SorobanCredentials::Address(SorobanAddressCredentials {
-                address: ScAddress::Contract(ContractId(Hash(client_bytes))),
-                nonce: client_nonce,
-                signature_expiration_ledger: 0,
-                signature: ScVal::Void,
-            }),
-            root_invocation: invocation.clone(),
-        };
-
-        let entries_xdr =
-            SorobanAuthorizationEntries(vec![server_entry, client_entry].try_into().unwrap());
-        let mut out = Vec::new();
-        entries_xdr
-            .write_xdr(&mut stellar_xdr::Limited::new(&mut out, Limits::none()))
-            .unwrap();
-        let xdr_b64 = BASE64_STANDARD.encode(&out);
-
-        let challenge = AuthorizationEntries::parse_and_validate(
-            &xdr_b64,
-            network,
-            contract,
-            home,
-            web_auth,
-            &server_g_str,
-            None,
-            client_account,
-        )
-        .unwrap();
-
-        let test_client = crate::client::Sep45Client::new_for_unit_test(network).unwrap();
-
-        // The real signer's key (deterministic).
-        let signer_seed = [0xDEu8; 32];
-        let real_signer = SigningKey::from_bytes(&signer_seed);
-        let expected_pubkey = real_signer.verifying_key().to_bytes();
-
-        let signed_b64 =
-            sign_authorization_entries(&challenge, &[real_signer], &test_client, EXPIRY).unwrap();
-
-        // Decode the signed XDR.
-        let raw = BASE64_STANDARD.decode(&signed_b64).unwrap();
-        let decoded = SorobanAuthorizationEntries::read_xdr(&mut stellar_xdr::Limited::new(
-            raw.as_slice(),
-            Limits::none(),
-        ))
-        .unwrap();
-        let entries: Vec<_> = decoded.0.into_vec();
-
-        // Client entry must have a non-Void Vec signature.
-        let SorobanCredentials::Address(ref addr_creds) =
-            entries[challenge.client_entry_index].credentials
-        else {
-            panic!("client entry must have Address credentials");
-        };
-        assert_eq!(
-            addr_creds.signature_expiration_ledger, EXPIRY,
-            "expiration ledger must be EXPIRY={EXPIRY}"
-        );
-
-        let sig_vec = match &addr_creds.signature {
-            stellar_xdr::ScVal::Vec(Some(v)) => v,
-            other => panic!("expected ScVal::Vec(Some(_)), got {other:?}"),
-        };
-        assert_eq!(sig_vec.len(), 1, "single signer → single sig map in Vec");
-
-        let sig_map = match &sig_vec[0] {
-            stellar_xdr::ScVal::Map(Some(m)) => m,
-            other => panic!("expected ScVal::Map(Some(_)), got {other:?}"),
-        };
-
-        let mut pk_bytes: Option<&[u8]> = None;
-        let mut sig_bytes: Option<&[u8]> = None;
-        for entry in sig_map.iter() {
-            let key = match &entry.key {
-                stellar_xdr::ScVal::Symbol(sym) => {
-                    std::str::from_utf8(sym.0.as_slice()).unwrap_or("")
-                }
-                _ => continue,
-            };
-            match key {
-                "public_key" => {
-                    if let stellar_xdr::ScVal::Bytes(b) = &entry.val {
-                        pk_bytes = Some(b.0.as_slice());
-                    }
-                }
-                "signature" => {
-                    if let stellar_xdr::ScVal::Bytes(b) = &entry.val {
-                        sig_bytes = Some(b.0.as_slice());
-                    }
-                }
-                _ => {}
+        for server_form in [V1, V2] {
+            for client_form in [V1, V2] {
+                let xdr_b64 = canonical_challenge([server_form, client_form]);
+                let challenge = parse_challenge(&xdr_b64, None).unwrap();
+                let (_, placeholder) =
+                    credentials_version(&challenge.entries[CLIENT_ENTRY_INDEX].credentials)
+                        .unwrap();
+                assert_eq!(placeholder.signature_expiration_ledger, 0);
+                assert_both_functions_sign_only_the_client_entry(
+                    &xdr_b64,
+                    &challenge,
+                    CLIENT_ENTRY_INDEX,
+                    client_form,
+                    7_777_777,
+                );
             }
         }
-
-        let pk = pk_bytes.expect("public_key must be present");
-        let sig = sig_bytes.expect("signature must be present");
-
-        // Public key must match the real signer's verifying key.
-        assert_eq!(
-            pk, &expected_pubkey,
-            "public_key in signed entry must be the real signer's verifying key"
-        );
-
-        // Verify the signature is cryptographically valid.
-        // Recompute the payload independently.
-        let client_invocation = entries[challenge.client_entry_index]
-            .root_invocation
-            .clone();
-        let preimage2 = HashIdPreimage::SorobanAuthorization(HashIdPreimageSorobanAuthorization {
-            network_id: Hash(Sha256::digest(network.as_bytes()).into()),
-            nonce: addr_creds.nonce,
-            signature_expiration_ledger: EXPIRY,
-            invocation: client_invocation,
-        });
-        let mut pbuf2 = Vec::new();
-        preimage2
-            .write_xdr(&mut stellar_xdr::Limited::new(&mut pbuf2, Limits::none()))
-            .unwrap();
-        let expected_payload: [u8; 32] = Sha256::digest(&pbuf2).into();
-
-        let pk_arr: [u8; 32] = pk.try_into().expect("pk must be 32 bytes");
-        let sig_arr: [u8; 64] = sig.try_into().expect("sig must be 64 bytes");
-        let vk = VerifyingKey::from_bytes(&pk_arr).expect("valid ed25519 point");
-        let dalek_sig = DalekSignature::from_bytes(&sig_arr);
-        assert!(
-            vk.verify_strict(&expected_payload, &dalek_sig).is_ok(),
-            "signature must verify over HashIdPreimageSorobanAuthorization with EXPIRY={EXPIRY}"
-        );
-
-        // Server entry must remain unchanged (non-Void Vec).
-        let SorobanCredentials::Address(ref srv_creds) =
-            entries[challenge.server_entry_index].credentials
-        else {
-            panic!("server entry must have Address credentials");
-        };
-        assert!(
-            matches!(srv_creds.signature, stellar_xdr::ScVal::Vec(Some(_))),
-            "server entry must remain untouched"
-        );
     }
 
-    /// When `signers` is empty, `sign_authorization_entries` returns the entries
-    /// re-encoded with the client entry unchanged (still Void signature).
+    /// When `signers` is empty, `sign_authorization_entries` returns the
+    /// challenge byte for byte, so the client entry keeps its Void signature.
     #[test]
     fn sign_authorization_entries_empty_signers_passthrough() {
-        use crate::entries::AuthorizationEntries;
-        use base64::Engine as _;
-        use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-        use sha2::{Digest, Sha256};
-        use stellar_xdr::{
-            AccountId, ContractId, Hash, HashIdPreimage, HashIdPreimageSorobanAuthorization,
-            InvokeContractArgs, Limits, PublicKey as XdrPublicKey, ReadXdr, ScAddress, ScBytes,
-            ScMap, ScMapEntry, ScString, ScSymbol, ScVal, ScVec, SorobanAddressCredentials,
-            SorobanAuthorizationEntries, SorobanAuthorizationEntry, SorobanAuthorizedFunction,
-            SorobanAuthorizedInvocation, SorobanCredentials, Uint256, VecM, WriteXdr,
-        };
+        let client = crate::client::Sep45Client::new_for_unit_test(TESTNET_PASSPHRASE).unwrap();
+        for server_form in [V1, V2] {
+            for client_form in [V1, V2] {
+                let xdr_b64 = canonical_challenge([server_form, client_form]);
+                let challenge = parse_challenge(&xdr_b64, None).unwrap();
 
-        let network = "Test SDF Network ; September 2015";
-        let contract = "CALI6JC3MSNDGFRP7Z2OKUEPREHOJRRXKMJEWQDEFZPFGXALA45RAUTH";
-        let client_account = "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ";
-        let home = "example.com";
-        let web_auth = "auth.example.com";
-        let server_seed = [1u8; 32];
+                let answer =
+                    sign_authorization_entries(&challenge, &[], &client, 5_000_000).unwrap();
 
-        let server_key = SigningKey::from_bytes(&server_seed);
-        let server_pubkey = server_key.verifying_key().to_bytes();
-        let server_g_str = format!("{}", stellar_strkey::ed25519::PublicKey(server_pubkey));
-
-        let contract_bytes = stellar_strkey::Contract::from_string(contract).unwrap().0;
-        let contract_address = ScAddress::Contract(ContractId(Hash(contract_bytes)));
-
-        let map_entries = vec![
-            ScMapEntry {
-                key: ScVal::Symbol(ScSymbol("account".try_into().unwrap())),
-                val: ScVal::String(ScString(client_account.try_into().unwrap())),
-            },
-            ScMapEntry {
-                key: ScVal::Symbol(ScSymbol("home_domain".try_into().unwrap())),
-                val: ScVal::String(ScString(home.try_into().unwrap())),
-            },
-            ScMapEntry {
-                key: ScVal::Symbol(ScSymbol("nonce".try_into().unwrap())),
-                val: ScVal::String(ScString("PASSTHROUGH_NONCE".try_into().unwrap())),
-            },
-            ScMapEntry {
-                key: ScVal::Symbol(ScSymbol("web_auth_domain".try_into().unwrap())),
-                val: ScVal::String(ScString(web_auth.try_into().unwrap())),
-            },
-            ScMapEntry {
-                key: ScVal::Symbol(ScSymbol("web_auth_domain_account".try_into().unwrap())),
-                val: ScVal::String(ScString(server_g_str.as_str().try_into().unwrap())),
-            },
-        ];
-        let args_scmap: VecM<ScMapEntry> = map_entries.try_into().unwrap();
-        let args_val = ScVal::Map(Some(ScMap(args_scmap)));
-        let fn_args = InvokeContractArgs {
-            contract_address: contract_address.clone(),
-            function_name: ScSymbol("web_auth_verify".try_into().unwrap()),
-            args: vec![args_val].try_into().unwrap(),
-        };
-        let invocation = SorobanAuthorizedInvocation {
-            function: SorobanAuthorizedFunction::ContractFn(fn_args),
-            sub_invocations: VecM::default(),
-        };
-
-        let server_nonce: i64 = 55667788;
-        let server_expiry: u32 = 8_000_000;
-        let network_id_hash = {
-            let mut h = Sha256::new();
-            h.update(network.as_bytes());
-            Hash(h.finalize().into())
-        };
-        let preimage = HashIdPreimage::SorobanAuthorization(HashIdPreimageSorobanAuthorization {
-            network_id: network_id_hash,
-            nonce: server_nonce,
-            signature_expiration_ledger: server_expiry,
-            invocation: invocation.clone(),
-        });
-        let mut pbuf = Vec::new();
-        preimage
-            .write_xdr(&mut stellar_xdr::Limited::new(&mut pbuf, Limits::none()))
-            .unwrap();
-        let payload = {
-            let mut h = Sha256::new();
-            h.update(&pbuf);
-            h.finalize()
-        };
-        use ed25519_dalek::Signer;
-        let sig_bytes_srv = server_key.sign(&payload).to_bytes();
-
-        let server_sig_scval = ScVal::Vec(Some(ScVec(
-            vec![ScVal::Map(Some(ScMap(
-                vec![
-                    ScMapEntry {
-                        key: ScVal::Symbol(ScSymbol("public_key".try_into().unwrap())),
-                        val: ScVal::Bytes(ScBytes(server_pubkey.to_vec().try_into().unwrap())),
-                    },
-                    ScMapEntry {
-                        key: ScVal::Symbol(ScSymbol("signature".try_into().unwrap())),
-                        val: ScVal::Bytes(ScBytes(sig_bytes_srv.to_vec().try_into().unwrap())),
-                    },
-                ]
-                .try_into()
-                .unwrap(),
-            )))]
-            .try_into()
-            .unwrap(),
-        )));
-
-        let server_entry = SorobanAuthorizationEntry {
-            credentials: SorobanCredentials::Address(SorobanAddressCredentials {
-                address: ScAddress::Account(AccountId(XdrPublicKey::PublicKeyTypeEd25519(
-                    Uint256(server_pubkey),
-                ))),
-                nonce: server_nonce,
-                signature_expiration_ledger: server_expiry,
-                signature: server_sig_scval,
-            }),
-            root_invocation: invocation.clone(),
-        };
-        let client_bytes = stellar_strkey::Contract::from_string(client_account)
-            .unwrap()
-            .0;
-        let client_entry = SorobanAuthorizationEntry {
-            credentials: SorobanCredentials::Address(SorobanAddressCredentials {
-                address: ScAddress::Contract(ContractId(Hash(client_bytes))),
-                nonce: 9988776i64,
-                signature_expiration_ledger: 0,
-                signature: ScVal::Void,
-            }),
-            root_invocation: invocation,
-        };
-
-        let entries_xdr =
-            SorobanAuthorizationEntries(vec![server_entry, client_entry].try_into().unwrap());
-        let mut out = Vec::new();
-        entries_xdr
-            .write_xdr(&mut stellar_xdr::Limited::new(&mut out, Limits::none()))
-            .unwrap();
-        let xdr_b64 = BASE64_STANDARD.encode(&out);
-
-        let challenge = AuthorizationEntries::parse_and_validate(
-            &xdr_b64,
-            network,
-            contract,
-            home,
-            web_auth,
-            &server_g_str,
-            None,
-            client_account,
-        )
-        .unwrap();
-
-        let test_client = crate::client::Sep45Client::new_for_unit_test(network).unwrap();
-
-        // Empty signers → passthrough.
-        let signed_b64 =
-            sign_authorization_entries(&challenge, &[], &test_client, 5_000_000).unwrap();
-
-        let raw = BASE64_STANDARD.decode(&signed_b64).unwrap();
-        let decoded = SorobanAuthorizationEntries::read_xdr(&mut stellar_xdr::Limited::new(
-            raw.as_slice(),
-            Limits::none(),
-        ))
-        .unwrap();
-        let entries: Vec<_> = decoded.0.into_vec();
-
-        // Client entry must still carry Void (not signed).
-        let SorobanCredentials::Address(ref addr_creds) =
-            entries[challenge.client_entry_index].credentials
-        else {
-            panic!("client entry must have Address credentials");
-        };
-        assert!(
-            matches!(addr_creds.signature, stellar_xdr::ScVal::Void),
-            "empty signers must leave client entry Void; got {:?}",
-            addr_creds.signature
-        );
+                assert_eq!(answer, xdr_b64);
+            }
+        }
     }
 
     /// Two distinct deterministic signers produce a `ScVal::Vec` of length 2 in
@@ -1399,8 +1019,6 @@ mod tests {
         );
     }
 
-    const TESTNET: &str = "Test SDF Network ; September 2015";
-
     /// A minimal challenge whose only entry is the client's, with address
     /// credentials: enough for the signing functions, which sign that entry.
     fn client_only_challenge() -> crate::entries::AuthorizationEntries {
@@ -1473,7 +1091,7 @@ mod tests {
     #[test]
     fn sign_authorization_entries_signs_on_testnet() {
         reset_access_counts();
-        let client = crate::client::Sep45Client::new_for_unit_test(TESTNET).unwrap();
+        let client = crate::client::Sep45Client::new_for_unit_test(TESTNET_PASSPHRASE).unwrap();
         sign_authorization_entries(
             &client_only_challenge(),
             &[SigningKey::from_bytes(&[0xDE; 32])],
@@ -1487,7 +1105,7 @@ mod tests {
     #[test]
     fn sign_challenge_for_test_signs_on_testnet() {
         reset_access_counts();
-        let client = crate::client::Sep45Client::new_for_unit_test(TESTNET).unwrap();
+        let client = crate::client::Sep45Client::new_for_unit_test(TESTNET_PASSPHRASE).unwrap();
         super::sign_challenge_for_test(
             &client_only_challenge(),
             &SigningKey::from_bytes(&[0xDE; 32]),
@@ -1517,7 +1135,7 @@ mod tests {
         reset_access_counts();
         let server = wiremock::MockServer::start().await;
         let endpoint = format!("{}/auth", server.uri());
-        let client = crate::client::Sep45Client::new_for_unit_test(TESTNET).unwrap();
+        let client = crate::client::Sep45Client::new_for_unit_test(TESTNET_PASSPHRASE).unwrap();
 
         let result = super::auth_with_ephemeral_key(&client, request(&endpoint)).await;
 

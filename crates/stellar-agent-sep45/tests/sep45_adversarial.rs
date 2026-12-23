@@ -5,14 +5,8 @@
 //!
 //! # Feature gate
 //!
-//! Tests (a) and (b) are pure unit tests (no network I/O) and run under the
-//! default feature set (no extra flag needed):
-//! ```sh
-//! cargo test -p stellar-agent-sep45 --test sep45_adversarial
-//! ```
-//!
-//! Test (c) requires `--features test-helpers` because it uses the
-//! `generate_ephemeral_seed` helper function:
+//! The target requires `--features test-helpers`: its fixtures live in
+//! `stellar_agent_sep45::test_helpers`, which the unit tests share.
 //! ```sh
 //! cargo test -p stellar-agent-sep45 --features test-helpers \
 //!     --test sep45_adversarial
@@ -30,241 +24,22 @@
     reason = "test-only; panics acceptable in adversarial tests"
 )]
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Shared fixture helpers (always compiled for tests a + b)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Builds a minimal two-entry `SorobanAuthorizationEntries` XDR base64 string
-/// in the standard challenge format expected by `parse_and_validate`.
-///
-/// The server entry receives a real ed25519 signature computed over the
-/// `HashIdPreimageSorobanAuthorization` preimage. The client entry has a `Void`
-/// signature (not yet signed by the client).
-///
-/// `nonce_override_for_client` — when `Some`, uses a DIFFERENT nonce string for
-/// the client entry's args map, triggering `Sep45Error::NonceMismatch` in step 9
-/// of `parse_and_validate`. When `None`, all entries share the same nonce.
-///
-/// `web_auth_domain_override` — when `Some`, replaces the `web_auth_domain` arg
-/// in the client entry's args map with the given string, triggering
-/// `Sep45Error::WebAuthDomainMismatch` if the entries are re-validated with the
-/// standard expected domain.
-#[allow(clippy::too_many_arguments)]
-fn build_adversarial_entries_xdr(
-    web_auth_contract: &str,
-    home_domain: &str,
-    web_auth_domain: &str,
-    server_signing_key_seed: &[u8; 32],
-    client_account: &str,
-    nonce_str: &str,
-    network_passphrase: &str,
-    nonce_override_for_client: Option<&str>,
-    web_auth_domain_override_for_client: Option<&str>,
-) -> String {
-    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-    use ed25519_dalek::{Signer, SigningKey};
-    use sha2::{Digest, Sha256};
-    use stellar_xdr::{
-        AccountId, ContractId, Hash, HashIdPreimage, HashIdPreimageSorobanAuthorization,
-        InvokeContractArgs, Limits, PublicKey as XdrPublicKey, ScAddress, ScBytes, ScMap,
-        ScMapEntry, ScString, ScSymbol, ScVal, ScVec, SorobanAddressCredentials,
-        SorobanAuthorizationEntries, SorobanAuthorizationEntry, SorobanAuthorizedFunction,
-        SorobanAuthorizedInvocation, SorobanCredentials, Uint256, VecM, WriteXdr,
-    };
-
-    let contract_bytes = stellar_strkey::Contract::from_string(web_auth_contract)
-        .unwrap()
-        .0;
-    let contract_address = ScAddress::Contract(ContractId(Hash(contract_bytes)));
-
-    let server_key = SigningKey::from_bytes(server_signing_key_seed);
-    let server_pubkey_bytes = server_key.verifying_key().to_bytes();
-    let server_g_str = format!(
-        "{}",
-        stellar_strkey::ed25519::PublicKey(server_pubkey_bytes)
-    );
-
-    // Build the args map for the SERVER entry (always uses the canonical nonce
-    // and web_auth_domain — the server entry is the reference for step 9).
-    let server_map_entries = vec![
-        ScMapEntry {
-            key: ScVal::Symbol(ScSymbol("account".try_into().unwrap())),
-            val: ScVal::String(ScString(client_account.try_into().unwrap())),
-        },
-        ScMapEntry {
-            key: ScVal::Symbol(ScSymbol("home_domain".try_into().unwrap())),
-            val: ScVal::String(ScString(home_domain.try_into().unwrap())),
-        },
-        ScMapEntry {
-            key: ScVal::Symbol(ScSymbol("nonce".try_into().unwrap())),
-            val: ScVal::String(ScString(nonce_str.try_into().unwrap())),
-        },
-        ScMapEntry {
-            key: ScVal::Symbol(ScSymbol("web_auth_domain".try_into().unwrap())),
-            val: ScVal::String(ScString(web_auth_domain.try_into().unwrap())),
-        },
-        ScMapEntry {
-            key: ScVal::Symbol(ScSymbol("web_auth_domain_account".try_into().unwrap())),
-            val: ScVal::String(ScString(server_g_str.as_str().try_into().unwrap())),
-        },
-    ];
-
-    // Build the args map for the CLIENT entry — apply adversarial overrides.
-    let client_nonce = nonce_override_for_client.unwrap_or(nonce_str);
-    let client_web_auth_domain = web_auth_domain_override_for_client.unwrap_or(web_auth_domain);
-    let client_map_entries = vec![
-        ScMapEntry {
-            key: ScVal::Symbol(ScSymbol("account".try_into().unwrap())),
-            val: ScVal::String(ScString(client_account.try_into().unwrap())),
-        },
-        ScMapEntry {
-            key: ScVal::Symbol(ScSymbol("home_domain".try_into().unwrap())),
-            val: ScVal::String(ScString(home_domain.try_into().unwrap())),
-        },
-        ScMapEntry {
-            key: ScVal::Symbol(ScSymbol("nonce".try_into().unwrap())),
-            val: ScVal::String(ScString(client_nonce.try_into().unwrap())),
-        },
-        ScMapEntry {
-            key: ScVal::Symbol(ScSymbol("web_auth_domain".try_into().unwrap())),
-            val: ScVal::String(ScString(client_web_auth_domain.try_into().unwrap())),
-        },
-        ScMapEntry {
-            key: ScVal::Symbol(ScSymbol("web_auth_domain_account".try_into().unwrap())),
-            val: ScVal::String(ScString(server_g_str.as_str().try_into().unwrap())),
-        },
-    ];
-
-    // Build server invocation (canonical args — used for signature preimage).
-    let server_args_val = ScVal::Map(Some(ScMap(server_map_entries.try_into().unwrap())));
-    let server_fn_args = InvokeContractArgs {
-        contract_address: contract_address.clone(),
-        function_name: ScSymbol("web_auth_verify".try_into().unwrap()),
-        args: vec![server_args_val].try_into().unwrap(),
-    };
-    let server_invocation = SorobanAuthorizedInvocation {
-        function: SorobanAuthorizedFunction::ContractFn(server_fn_args),
-        sub_invocations: VecM::default(),
-    };
-
-    // Build client invocation (possibly-tampered args).
-    let client_args_val = ScVal::Map(Some(ScMap(client_map_entries.try_into().unwrap())));
-    let client_fn_args = InvokeContractArgs {
-        contract_address: contract_address.clone(),
-        function_name: ScSymbol("web_auth_verify".try_into().unwrap()),
-        args: vec![client_args_val].try_into().unwrap(),
-    };
-    let client_invocation = SorobanAuthorizedInvocation {
-        function: SorobanAuthorizedFunction::ContractFn(client_fn_args),
-        sub_invocations: VecM::default(),
-    };
-
-    // Compute the server's auth preimage over the SERVER invocation (canonical).
-    let nonce_i64: i64 = 12_345_678;
-    let expiry: u32 = 9_999_999;
-    let network_id_hash = {
-        use sha2::Digest;
-        let mut h = Sha256::new();
-        h.update(network_passphrase.as_bytes());
-        Hash(h.finalize().into())
-    };
-
-    let preimage = HashIdPreimage::SorobanAuthorization(HashIdPreimageSorobanAuthorization {
-        network_id: network_id_hash,
-        nonce: nonce_i64,
-        signature_expiration_ledger: expiry,
-        invocation: server_invocation.clone(),
-    });
-    let mut preimage_bytes = Vec::new();
-    preimage
-        .write_xdr(&mut stellar_xdr::Limited::new(
-            &mut preimage_bytes,
-            Limits::none(),
-        ))
-        .unwrap();
-    let payload: [u8; 32] = {
-        let mut h = Sha256::new();
-        h.update(&preimage_bytes);
-        h.finalize().into()
-    };
-    let sig_bytes = server_key.sign(&payload).to_bytes();
-
-    let sig_map_entry = ScVal::Map(Some(ScMap(
-        vec![
-            ScMapEntry {
-                key: ScVal::Symbol(ScSymbol("public_key".try_into().unwrap())),
-                val: ScVal::Bytes(ScBytes(server_pubkey_bytes.to_vec().try_into().unwrap())),
-            },
-            ScMapEntry {
-                key: ScVal::Symbol(ScSymbol("signature".try_into().unwrap())),
-                val: ScVal::Bytes(ScBytes(sig_bytes.to_vec().try_into().unwrap())),
-            },
-        ]
-        .try_into()
-        .unwrap(),
-    )));
-    let server_sig_val = ScVal::Vec(Some(ScVec(vec![sig_map_entry].try_into().unwrap())));
-
-    let server_address = ScAddress::Account(AccountId(XdrPublicKey::PublicKeyTypeEd25519(
-        Uint256(server_pubkey_bytes),
-    )));
-
-    let server_entry = SorobanAuthorizationEntry {
-        credentials: SorobanCredentials::Address(SorobanAddressCredentials {
-            address: server_address,
-            nonce: nonce_i64,
-            signature_expiration_ledger: expiry,
-            signature: server_sig_val,
-        }),
-        root_invocation: server_invocation,
-    };
-
-    // Build client entry — unsigned (Void signature), using the client invocation.
-    let client_contract_bytes = stellar_strkey::Contract::from_string(client_account)
-        .unwrap()
-        .0;
-    let client_address = ScAddress::Contract(ContractId(Hash(client_contract_bytes)));
-    let client_entry = SorobanAuthorizationEntry {
-        credentials: SorobanCredentials::Address(SorobanAddressCredentials {
-            address: client_address,
-            nonce: 87_654_321i64,
-            signature_expiration_ledger: 0,
-            signature: ScVal::Void,
-        }),
-        root_invocation: client_invocation,
-    };
-
-    // Encode as `SorobanAuthorizationEntries` XDR.
-    let entries_xdr =
-        SorobanAuthorizationEntries(vec![server_entry, client_entry].try_into().unwrap());
-    let mut out = Vec::new();
-    entries_xdr
-        .write_xdr(&mut stellar_xdr::Limited::new(&mut out, Limits::none()))
-        .unwrap();
-    BASE64_STANDARD.encode(&out)
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Constants shared across all test modules
-// ─────────────────────────────────────────────────────────────────────────────
-
-const WEB_AUTH_CONTRACT: &str = "CALI6JC3MSNDGFRP7Z2OKUEPREHOJRRXKMJEWQDEFZPFGXALA45RAUTH";
-const CLIENT_ACCOUNT: &str = "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ";
-const HOME_DOMAIN: &str = "example.com";
-const WEB_AUTH_DOMAIN: &str = "auth.example.com";
-const NETWORK_PASSPHRASE: &str = "Test SDF Network ; September 2015";
-const SERVER_SEED: [u8; 32] = [1u8; 32];
-const CANONICAL_NONCE: &str = "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6";
-
-/// Returns the G-strkey for a server seed.
-fn server_signing_key_str(seed: &[u8; 32]) -> String {
-    use ed25519_dalek::SigningKey;
-    let sk = SigningKey::from_bytes(seed);
-    format!(
-        "{}",
-        stellar_strkey::ed25519::PublicKey(sk.verifying_key().to_bytes())
-    )
-}
+use ed25519_dalek::SigningKey;
+use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
+use stellar_agent_sep45::Sep45Error;
+use stellar_agent_sep45::test_helpers::{
+    CANONICAL_NONCE, CLIENT_ACCOUNT, CLIENT_ENTRY_INDEX, HOME_DOMAIN, SERVER_SEED,
+    WEB_AUTH_CONTRACT, WEB_AUTH_DOMAIN, canonical_challenge, decode_entries, encode_entries,
+    parse_challenge, server_signing_key_str, sign_entry, wrap,
+};
+use stellar_agent_soroban_auth::{
+    AuthCredentialsVersion::{V1, V2},
+    credentials_version, credentials_version_mut,
+};
+use stellar_xdr::{
+    ScMap, ScMapEntry, ScString, ScVal, SorobanAddressCredentials, SorobanAuthorizationEntry,
+    SorobanAuthorizedFunction, SorobanCredentials, VecM,
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Adversarial fixture (a): nonce-reuse rejection
@@ -293,21 +68,11 @@ fn nonce_mismatch_across_entries_is_rejected() {
     // Build a challenge where the client entry has a DIFFERENT nonce.
     // The server entry nonce is CANONICAL_NONCE; the client entry nonce is TAMPERED.
     let tampered_nonce = "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ";
-    let xdr_b64 = build_adversarial_entries_xdr(
-        WEB_AUTH_CONTRACT,
-        HOME_DOMAIN,
-        WEB_AUTH_DOMAIN,
-        &SERVER_SEED,
-        CLIENT_ACCOUNT,
-        CANONICAL_NONCE,
-        NETWORK_PASSPHRASE,
-        Some(tampered_nonce), // client entry nonce override
-        None,
-    );
+    let xdr_b64 = challenge_with_client_arg("nonce", tampered_nonce);
 
     let result = stellar_agent_sep45::AuthorizationEntries::parse_and_validate(
         &xdr_b64,
-        NETWORK_PASSPHRASE,
+        TESTNET_PASSPHRASE,
         WEB_AUTH_CONTRACT,
         HOME_DOMAIN,
         WEB_AUTH_DOMAIN,
@@ -357,26 +122,15 @@ fn tampered_web_auth_domain_in_client_entry_is_rejected() {
     let server_key = server_signing_key_str(&SERVER_SEED);
 
     // Build a challenge where the CLIENT entry carries a TAMPERED web_auth_domain.
-    // The builder's `web_auth_domain_override_for_client` injects the tampered
-    // value into the client entry's args map while leaving the server entry intact.
+    // The server entry keeps the canonical value.
     let tampered_domain = "attacker-controlled.example.com";
-    let xdr_b64 = build_adversarial_entries_xdr(
-        WEB_AUTH_CONTRACT,
-        HOME_DOMAIN,
-        WEB_AUTH_DOMAIN, // server entry uses the canonical domain
-        &SERVER_SEED,
-        CLIENT_ACCOUNT,
-        CANONICAL_NONCE,
-        NETWORK_PASSPHRASE,
-        None,
-        Some(tampered_domain), // CLIENT entry's web_auth_domain is tampered
-    );
+    let xdr_b64 = challenge_with_client_arg("web_auth_domain", tampered_domain);
 
     // Step 9b must detect the divergence between the server entry (canonical
     // web_auth_domain) and the client entry (tampered domain).
     let result = stellar_agent_sep45::AuthorizationEntries::parse_and_validate(
         &xdr_b64,
-        NETWORK_PASSPHRASE,
+        TESTNET_PASSPHRASE,
         WEB_AUTH_CONTRACT,
         HOME_DOMAIN,
         WEB_AUTH_DOMAIN,
@@ -416,23 +170,13 @@ fn tampered_web_auth_domain_in_client_entry_is_rejected() {
 fn wrong_expected_contract_is_rejected() {
     let server_key = server_signing_key_str(&SERVER_SEED);
 
-    let xdr_b64 = build_adversarial_entries_xdr(
-        WEB_AUTH_CONTRACT,
-        HOME_DOMAIN,
-        WEB_AUTH_DOMAIN,
-        &SERVER_SEED,
-        CLIENT_ACCOUNT,
-        CANONICAL_NONCE,
-        NETWORK_PASSPHRASE,
-        None,
-        None,
-    );
+    let xdr_b64 = canonical_challenge([V1; 2]);
 
     // A DIFFERENT contract address than what is in the entries.
     let wrong_contract = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
     let result = stellar_agent_sep45::AuthorizationEntries::parse_and_validate(
         &xdr_b64,
-        NETWORK_PASSPHRASE,
+        TESTNET_PASSPHRASE,
         wrong_contract, // differs from WEB_AUTH_CONTRACT in the entries
         HOME_DOMAIN,
         WEB_AUTH_DOMAIN,
@@ -466,17 +210,7 @@ fn wrong_expected_contract_is_rejected() {
 #[serial_test::serial]
 fn wrong_server_signing_key_is_rejected() {
     // Build the challenge with SERVER_SEED (key A).
-    let xdr_b64 = build_adversarial_entries_xdr(
-        WEB_AUTH_CONTRACT,
-        HOME_DOMAIN,
-        WEB_AUTH_DOMAIN,
-        &SERVER_SEED,
-        CLIENT_ACCOUNT,
-        CANONICAL_NONCE,
-        NETWORK_PASSPHRASE,
-        None,
-        None,
-    );
+    let xdr_b64 = canonical_challenge([V1; 2]);
 
     // But pass a DIFFERENT key as expected_server_signing_key (key B).
     let different_seed = [2u8; 32];
@@ -484,7 +218,7 @@ fn wrong_server_signing_key_is_rejected() {
 
     let result = stellar_agent_sep45::AuthorizationEntries::parse_and_validate(
         &xdr_b64,
-        NETWORK_PASSPHRASE,
+        TESTNET_PASSPHRASE,
         WEB_AUTH_CONTRACT,
         HOME_DOMAIN,
         WEB_AUTH_DOMAIN,
@@ -530,12 +264,6 @@ fn wrong_server_signing_key_is_rejected() {
 ///
 /// If this test fails, it means the CSPRNG is returning repeated values —
 /// a critical security failure that would allow session reuse.
-///
-/// # Feature gate
-///
-/// Requires `--features test-helpers` because `generate_ephemeral_seed` is a
-/// test-helper function.
-#[cfg(feature = "test-helpers")]
 #[test]
 #[serial_test::serial]
 fn ephemeral_key_per_request_uniqueness_across_50_calls() {
@@ -561,7 +289,7 @@ fn ephemeral_key_per_request_uniqueness_across_50_calls() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Fail-closed: non-Address credential types rejected
+// Fail-closed: entries without Address or AddressV2 credentials rejected
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// A challenge entry carrying `SorobanCredentials::SourceAccount` must be
@@ -569,7 +297,8 @@ fn ephemeral_key_per_request_uniqueness_across_50_calls() {
 ///
 /// `SourceAccount` entries are not defined in the SEP-45 challenge protocol.
 /// The implementation returns `UnsupportedCredentialType` immediately on
-/// encountering any non-Address entry at step-10 role classification.
+/// encountering an entry with neither `Address` nor `AddressV2` credentials at
+/// step-10 role classification.
 #[test]
 #[serial_test::serial]
 fn source_account_entry_is_rejected() {
@@ -649,7 +378,7 @@ fn source_account_entry_is_rejected() {
     let server_key = server_signing_key_str(&SERVER_SEED);
     let result = stellar_agent_sep45::AuthorizationEntries::parse_and_validate(
         &b64,
-        NETWORK_PASSPHRASE,
+        TESTNET_PASSPHRASE,
         WEB_AUTH_CONTRACT,
         HOME_DOMAIN,
         WEB_AUTH_DOMAIN,
@@ -673,15 +402,273 @@ fn source_account_entry_is_rejected() {
     assert_eq!(err.wire_code(), "sep45.unsupported_credential_type");
 }
 
+/// A challenge entry carrying `SorobanCredentials::AddressWithDelegates` is
+/// rejected with its index, in every position of a challenge of either form.
+#[test]
+#[serial_test::serial]
+fn delegate_entry_is_rejected_with_its_index() {
+    for form in [V1, V2] {
+        let mut entries = decode_entries(&canonical_challenge([form; 2]));
+        entries.push(entries[1].clone());
+        for index in 0..entries.len() {
+            let mut entries = entries.clone();
+            entries[index].credentials = SorobanCredentials::AddressWithDelegates(
+                stellar_xdr::SorobanAddressCredentialsWithDelegates {
+                    address_credentials: credentials_version(&entries[index].credentials)
+                        .unwrap()
+                        .1
+                        .clone(),
+                    delegates: VecM::default(),
+                },
+            );
+
+            let err = parse_challenge(&encode_entries(entries), None).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    Sep45Error::UnsupportedCredentialType { entry_index } if entry_index == index
+                ),
+                "expected UnsupportedCredentialType at {index}, got {err:?}"
+            );
+            assert_eq!(err.wire_code(), "sep45.unsupported_credential_type");
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// The server signature is bound to the form and the fields of its entry
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Asserts that step 12 refuses the challenge because the signature does not
+/// verify, not because of its shape or its public key.
+fn assert_signature_does_not_verify(entries: Vec<SorobanAuthorizationEntry>, case: &str) {
+    let err = parse_challenge(&encode_entries(entries), None).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            Sep45Error::InvalidServerSignature { detail }
+                if detail.starts_with("ed25519 verification failed")
+        ),
+        "{case}: expected a failed verification, got {err:?}"
+    );
+}
+
+/// A server entry signed for one form and presented in the other is rejected,
+/// whatever the form of the client entry.
+#[test]
+#[serial_test::serial]
+fn server_entry_presented_in_the_other_form_is_rejected() {
+    for (signed, presented) in [(V1, V2), (V2, V1)] {
+        for client_form in [V1, V2] {
+            let xdr_b64 = canonical_challenge([signed, client_form]);
+            parse_challenge(&xdr_b64, None).expect("the form that was signed is accepted");
+
+            let mut entries = decode_entries(&xdr_b64);
+            let (_, creds) = credentials_version(&entries[0].credentials).unwrap();
+            entries[0].credentials = wrap(presented, creds.clone());
+            assert_signature_does_not_verify(
+                entries,
+                &format!("signed {signed:?}, presented {presented:?}, client {client_form:?}"),
+            );
+        }
+    }
+}
+
+/// A changed nonce, expiration, invocation or address in an `AddressV2` server
+/// entry is rejected.
+#[test]
+#[serial_test::serial]
+fn changed_v2_server_entry_is_rejected() {
+    let entries = decode_entries(&canonical_challenge([V2, V2]));
+    let with_server_creds = |change: &dyn Fn(&mut SorobanAddressCredentials)| {
+        let mut entries = entries.clone();
+        change(
+            credentials_version_mut(&mut entries[0].credentials)
+                .unwrap()
+                .1,
+        );
+        entries
+    };
+
+    assert_signature_does_not_verify(with_server_creds(&|creds| creds.nonce += 1), "nonce");
+    assert_signature_does_not_verify(
+        with_server_creds(&|creds| creds.signature_expiration_ledger += 1),
+        "expiration",
+    );
+
+    // Every entry gets the same additional argument and the argument checks
+    // ignore its key, so only the signature covers it.
+    let mut changed = entries.clone();
+    for entry in &mut changed {
+        push_named_arg(
+            entry,
+            ScVal::Symbol("zz_extra".try_into().unwrap()),
+            ScVal::Bool(true),
+        );
+    }
+    assert_signature_does_not_verify(changed, "invocation");
+
+    // The role is assigned by the address, so an entry of another address is
+    // not the server entry.
+    let (_, client_creds) = credentials_version(&entries[CLIENT_ENTRY_INDEX].credentials).unwrap();
+    let other_address = with_server_creds(&|creds| creds.address = client_creds.address.clone());
+    assert!(matches!(
+        parse_challenge(&encode_entries(other_address.clone()), None),
+        Err(Sep45Error::MissingServerEntry)
+    ));
+
+    // A signature the server key made for another address does not verify for
+    // the server's own address.
+    let signature = server_signature(&other_address[0]);
+    assert_signature_does_not_verify(
+        with_server_creds(&|creds| creds.signature = signature.clone()),
+        "address",
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Every entry carries the same arguments
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn server_signature(entry: &SorobanAuthorizationEntry) -> ScVal {
+    sign_entry(
+        &SigningKey::from_bytes(&SERVER_SEED),
+        TESTNET_PASSPHRASE,
+        &entry.credentials,
+        &entry.root_invocation,
+    )
+}
+
+fn change_args(entry: &mut SorobanAuthorizationEntry, change: impl FnOnce(&mut Vec<ScVal>)) {
+    let SorobanAuthorizedFunction::ContractFn(call) = &mut entry.root_invocation.function else {
+        panic!("expected a contract call");
+    };
+    let mut args = call.args.to_vec();
+    change(&mut args);
+    call.args = args.try_into().unwrap();
+}
+
+fn change_named_args(
+    entry: &mut SorobanAuthorizationEntry,
+    change: impl FnOnce(&mut Vec<ScMapEntry>),
+) {
+    change_args(entry, |args| {
+        let ScVal::Map(Some(map)) = &args[0] else {
+            panic!("expected the args map");
+        };
+        let mut map = map.to_vec();
+        change(&mut map);
+        args[0] = ScVal::Map(Some(ScMap(map.try_into().unwrap())));
+    });
+}
+
+fn push_named_arg(entry: &mut SorobanAuthorizationEntry, key: ScVal, val: ScVal) {
+    change_named_args(entry, |map| map.push(ScMapEntry { key, val }));
+}
+
+/// The canonical challenge with another value of the argument `name` in the
+/// client entry only.
+fn challenge_with_client_arg(name: &str, value: &str) -> String {
+    let mut entries = decode_entries(&canonical_challenge([V1; 2]));
+    change_named_args(&mut entries[CLIENT_ENTRY_INDEX], |map| {
+        let key = ScVal::Symbol(name.try_into().unwrap());
+        let arg = map.iter_mut().find(|arg| arg.key == key).unwrap();
+        arg.val = ScVal::String(ScString(value.try_into().unwrap()));
+    });
+    encode_entries(entries)
+}
+
+/// Applies `change` to a canonical challenge of each form, signs its server
+/// entry again, and asserts the refusal with exactly `detail`, so the message
+/// repeats nothing the server sent.
+fn assert_changed_args_are_rejected(
+    change: impl Fn(&mut [SorobanAuthorizationEntry]),
+    detail: &str,
+) {
+    for form in [V1, V2] {
+        let mut entries = decode_entries(&canonical_challenge([form; 2]));
+        change(&mut entries);
+        let signature = server_signature(&entries[0]);
+        credentials_version_mut(&mut entries[0].credentials)
+            .unwrap()
+            .1
+            .signature = signature;
+
+        let err = parse_challenge(&encode_entries(entries), None).unwrap_err();
+        assert!(
+            matches!(&err, Sep45Error::InvalidArgsFormat { detail: found } if found == detail),
+            "{form:?}: expected InvalidArgsFormat with {detail:?}, got {err:?}"
+        );
+        assert_eq!(err.wire_code(), "sep45.invalid_args_format");
+    }
+}
+
+/// `client_domain` and `client_domain_account` only in the client entry are
+/// rejected: the caller asked for no client domain, and step 7 reads the first
+/// entry only.
+#[test]
+#[serial_test::serial]
+fn client_domain_only_in_the_client_entry_is_rejected() {
+    assert_changed_args_are_rejected(
+        |entries| {
+            for (key, val) in [
+                ("client_domain", "attacker.example.com"),
+                ("client_domain_account", &server_signing_key_str(&[3; 32])),
+            ] {
+                push_named_arg(
+                    &mut entries[CLIENT_ENTRY_INDEX],
+                    ScVal::Symbol(key.try_into().unwrap()),
+                    ScVal::String(ScString(val.try_into().unwrap())),
+                );
+            }
+        },
+        "the args of entry 1 differ from the args of entry 0",
+    );
+}
+
+/// A second positional argument is rejected in the client entry, in the first
+/// entry, and in every entry.
+#[test]
+#[serial_test::serial]
+fn second_positional_argument_is_rejected() {
+    let push = |entry: &mut SorobanAuthorizationEntry| {
+        change_args(entry, |args| args.push(ScVal::U32(7)));
+    };
+    assert_changed_args_are_rejected(
+        |entries| push(&mut entries[CLIENT_ENTRY_INDEX]),
+        "the args of entry 1 differ from the args of entry 0",
+    );
+    assert_changed_args_are_rejected(
+        |entries| push(&mut entries[0]),
+        "entry 0 holds more than one positional argument",
+    );
+    assert_changed_args_are_rejected(
+        |entries| entries.iter_mut().for_each(push),
+        "entry 0 holds more than one positional argument",
+    );
+}
+
+/// A key that is not a Symbol, which the named checks ignore, is rejected when
+/// only the client entry carries it.
+#[test]
+#[serial_test::serial]
+fn key_of_another_type_only_in_the_client_entry_is_rejected() {
+    assert_changed_args_are_rejected(
+        |entries| {
+            push_named_arg(
+                &mut entries[CLIENT_ENTRY_INDEX],
+                ScVal::U32(7),
+                ScVal::String(ScString("transfer".try_into().unwrap())),
+            );
+        },
+        "the args of entry 1 differ from the args of entry 0",
+    );
+}
+
 /// Two sequential simulated `auth_with_ephemeral_key` calls produce distinct
 /// ephemeral public keys — pure unit form of fixture (c).
 ///
 /// Exercises the seed-generation path directly without any network I/O.
-///
-/// # Feature gate
-///
-/// Requires `--features test-helpers`.
-#[cfg(feature = "test-helpers")]
 #[test]
 #[serial_test::serial]
 fn two_sequential_auth_calls_use_distinct_ephemeral_keys() {
@@ -712,11 +699,6 @@ fn two_sequential_auth_calls_use_distinct_ephemeral_keys() {
 /// Callers must supply a non-zero future ledger sequence from their RPC layer
 /// (e.g. `current_ledger + 100`). A value of 0 indicates the caller did not
 /// derive an expiration and must be rejected before any signature computation.
-///
-/// # Feature gate
-///
-/// Requires `--features test-helpers`.
-#[cfg(feature = "test-helpers")]
 #[test]
 #[serial_test::serial]
 fn sign_client_entry_zero_expiration_rejected() {
@@ -724,32 +706,10 @@ fn sign_client_entry_zero_expiration_rejected() {
     use stellar_agent_sep45::ephemeral::{sign_challenge_for_test, signing_key_from_seed};
     use zeroize::Zeroizing;
 
-    // Build a valid challenge.
-    let server_key = server_signing_key_str(&SERVER_SEED);
-    let xdr_b64 = build_adversarial_entries_xdr(
-        WEB_AUTH_CONTRACT,
-        HOME_DOMAIN,
-        WEB_AUTH_DOMAIN,
-        &SERVER_SEED,
-        CLIENT_ACCOUNT,
-        CANONICAL_NONCE,
-        NETWORK_PASSPHRASE,
-        None,
-        None,
-    );
-    let challenge = stellar_agent_sep45::AuthorizationEntries::parse_and_validate(
-        &xdr_b64,
-        NETWORK_PASSPHRASE,
-        WEB_AUTH_CONTRACT,
-        HOME_DOMAIN,
-        WEB_AUTH_DOMAIN,
-        &server_key,
-        None,
-        CLIENT_ACCOUNT,
-    )
-    .expect("valid challenge must parse");
+    let xdr_b64 = canonical_challenge([V1; 2]);
+    let challenge = parse_challenge(&xdr_b64, None).expect("valid challenge must parse");
 
-    let client = Sep45Client::new_for_unit_test(NETWORK_PASSPHRASE).expect("client");
+    let client = Sep45Client::new_for_unit_test(TESTNET_PASSPHRASE).expect("client");
     let key = signing_key_from_seed(&Zeroizing::new([0x42u8; 32]));
 
     // signature_expiration_ledger == 0 must be rejected.
@@ -762,77 +722,4 @@ fn sign_client_entry_zero_expiration_rejected() {
         "expected InvalidSignatureExpirationLedger for zero expiration; got {err:?}"
     );
     assert_eq!(err.wire_code(), "sep45.invalid_signature_expiration_ledger");
-}
-
-/// `sign_client_entry` writes `signature_expiration_ledger` into
-/// the client entry's `SorobanAddressCredentials` before computing the preimage.
-///
-/// After signing, the re-encoded XDR must contain the caller-supplied ledger
-/// sequence in the client entry's credentials. This verifies that the field is
-/// set in the credentials, not just validated at the function entry point.
-///
-/// # Feature gate
-///
-/// Requires `--features test-helpers`.
-#[cfg(feature = "test-helpers")]
-#[test]
-#[serial_test::serial]
-fn sign_client_entry_sets_expiration_in_entry() {
-    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-    use stellar_agent_sep45::client::Sep45Client;
-    use stellar_agent_sep45::ephemeral::{sign_challenge_for_test, signing_key_from_seed};
-    use stellar_xdr::{Limits, ReadXdr, SorobanAuthorizationEntries, SorobanCredentials};
-    use zeroize::Zeroizing;
-
-    // Build a valid challenge.
-    let server_key = server_signing_key_str(&SERVER_SEED);
-    let xdr_b64 = build_adversarial_entries_xdr(
-        WEB_AUTH_CONTRACT,
-        HOME_DOMAIN,
-        WEB_AUTH_DOMAIN,
-        &SERVER_SEED,
-        CLIENT_ACCOUNT,
-        CANONICAL_NONCE,
-        NETWORK_PASSPHRASE,
-        None,
-        None,
-    );
-    let challenge = stellar_agent_sep45::AuthorizationEntries::parse_and_validate(
-        &xdr_b64,
-        NETWORK_PASSPHRASE,
-        WEB_AUTH_CONTRACT,
-        HOME_DOMAIN,
-        WEB_AUTH_DOMAIN,
-        &server_key,
-        None,
-        CLIENT_ACCOUNT,
-    )
-    .expect("valid challenge must parse");
-
-    let client = Sep45Client::new_for_unit_test(NETWORK_PASSPHRASE).expect("client");
-    let key = signing_key_from_seed(&Zeroizing::new([0x42u8; 32]));
-    let expected_expiry: u32 = 7_777_777;
-
-    let signed_b64 = sign_challenge_for_test(&challenge, &key, &client, expected_expiry)
-        .expect("sign must succeed for non-zero expiration");
-
-    // Decode the re-encoded XDR and check the client entry's expiration ledger.
-    let raw = BASE64_STANDARD.decode(&signed_b64).expect("base64 decode");
-    let entries = SorobanAuthorizationEntries::read_xdr(&mut stellar_xdr::Limited::new(
-        &mut raw.as_slice(),
-        Limits::none(),
-    ))
-    .expect("XDR decode");
-
-    let client_entry = entries
-        .0
-        .get(challenge.client_entry_index)
-        .expect("client entry must exist");
-    let SorobanCredentials::Address(ref creds) = client_entry.credentials else {
-        panic!("client entry must have Address credentials");
-    };
-    assert_eq!(
-        creds.signature_expiration_ledger, expected_expiry,
-        "sign_client_entry must set signature_expiration_ledger to the caller-supplied value"
-    );
 }

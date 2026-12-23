@@ -57,6 +57,8 @@ pub mod entries;
 pub mod ephemeral;
 pub mod error;
 pub mod session;
+#[cfg(any(test, feature = "test-helpers"))]
+pub mod test_helpers;
 
 pub use client::{ChallengeRequest, Sep45Client};
 pub use entries::AuthorizationEntries;

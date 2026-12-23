@@ -1,0 +1,1 @@
+- `stellar-agent-sep45` accepts SEP-45 challenges with `AddressV2` credentials (CAP-71). It verifies the server entry and signs the client entry in the form each carries, and one challenge can hold both forms. `stellar-agent-soroban-auth` adds `credentials_version_mut`, which returns the version and the mutable address credentials of an entry.

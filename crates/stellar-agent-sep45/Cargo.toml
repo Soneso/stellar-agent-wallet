@@ -46,5 +46,9 @@ wiremock = { workspace = true }
 # do not receive cfg(test) and so cannot reach test-only inherent functions.
 test-helpers = []
 
+[[test]]
+name = "sep45_adversarial"
+required-features = ["test-helpers"]
+
 [lints]
 workspace = true
