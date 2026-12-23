@@ -772,7 +772,7 @@ fn engine() -> Arc<PolicyEngineV1> {
 #[test]
 #[serial]
 fn protected_opt_in_verifies_consent_and_refuses_wrong_scope() {
-    use crate::profile::caip2::Caip2;
+    use crate::profile::{ProtectionRequirements, ProtectionSetting, caip2::Caip2};
     for chain in [Caip2::Testnet, Caip2::Mainnet] {
         let fixture = MainnetConsentFixture::on_chain("actual-opt-in", chain);
         let policy = fixture.current_policy();
@@ -823,6 +823,35 @@ fn protected_opt_in_verifies_consent_and_refuses_wrong_scope() {
                 )
                 .unwrap()
         );
+        let other = if chain.is_mainnet() {
+            Caip2::Testnet
+        } else {
+            Caip2::Mainnet
+        };
+        let own = fixture.profile().protection_requirements();
+        let foreign =
+            ProtectionRequirements::derive(other, Some(ProtectionSetting::MainnetEquivalent))
+                .unwrap();
+        for (requirements, policy, expected) in [
+            (own, Some(&policy), true),
+            (own, None, false),
+            (foreign, Some(&policy), false),
+        ] {
+            assert_eq!(
+                store.verified_trustline_clawback_opt_in(
+                    &ATTESTATION_KEY,
+                    &fixture.binding(),
+                    requirements,
+                    policy,
+                    "USDC",
+                    ISSUER,
+                    now_ms()
+                ),
+                expected,
+                "{requirements:?}, policy: {}",
+                policy.is_some()
+            );
+        }
         let admission = fixture.authority().admit().unwrap();
         assert!(
             store
@@ -869,11 +898,6 @@ fn protected_opt_in_verifies_consent_and_refuses_wrong_scope() {
                 "approval.binding_mismatch"
             );
         }
-        let other = if chain.is_mainnet() {
-            Caip2::Testnet
-        } else {
-            Caip2::Mainnet
-        };
         let binding = AttestationBinding::new(fixture.name(), other.caip2_str());
         assert_eq!(
             store
@@ -990,6 +1014,17 @@ fn protected_testnet_refuses_genuine_standard_attestations() {
                     "approval.presence_required"
                 );
             } else {
+                for policy in [Some(&policy), None] {
+                    assert!(!store.verified_trustline_clawback_opt_in(
+                        &ATTESTATION_KEY,
+                        &fixture.binding(),
+                        fixture.profile().protection_requirements(),
+                        policy,
+                        "USDC",
+                        ISSUER,
+                        now_ms()
+                    ));
+                }
                 assert!(store.verify_attested_trustline_clawback_opt_in(
                     &ATTESTATION_KEY,
                     &fixture.binding(),
@@ -3914,6 +3949,15 @@ fn mainnet_opt_in_requires_signed_presence() {
             )
             .unwrap()
     );
+    assert!(!store.verified_trustline_clawback_opt_in(
+        &ATTESTATION_KEY,
+        &binding,
+        fixture.profile().protection_requirements(),
+        Some(&policy),
+        "USDC",
+        ISSUER,
+        now_ms()
+    ));
 
     let presence_opt_in = opt_in(MAINNET_CHAIN_ID);
     let (store, surfaced) = fixture.consent(&presence_opt_in);
@@ -3962,6 +4006,25 @@ fn mainnet_opt_in_requires_signed_presence() {
             now_ms()
         )),
         "approval.presence_policy_unavailable"
+    );
+    let logs = stellar_agent_test_support::log_capture::with_captured_trace_logs(|| {
+        assert!(!store.verified_trustline_clawback_opt_in(
+            &ATTESTATION_KEY,
+            &binding,
+            fixture.profile().protection_requirements(),
+            Some(&policy),
+            "USDC",
+            ISSUER,
+            now_ms()
+        ));
+    });
+    let refusals: Vec<_> = logs
+        .lines()
+        .filter(|line| line.contains("approval.presence_policy_unavailable"))
+        .collect();
+    assert!(
+        matches!(refusals[..], [line] if line.contains("DEBUG")),
+        "{logs}"
     );
 }
 

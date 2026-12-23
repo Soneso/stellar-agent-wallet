@@ -282,26 +282,14 @@ impl WalletServer {
             return false;
         };
         let network = self.context.chain_id.caip2_str();
-        let binding = stellar_agent_core::approval::AttestationBinding::new(&profile_name, network);
-        if self.protected() {
-            let Some(policy) = self.current_mainnet_policy() else {
-                tracing::debug!("no current mainnet policy; treating clawback opt-in as absent");
-                return false;
-            };
-            return store
-                .verify_mainnet_trustline_clawback_opt_in(
-                    &key, &binding, code, issuer, policy, now_ms,
-                )
-                .unwrap_or_else(|error| {
-                    tracing::debug!(
-                        code = error.code(),
-                        "mainnet clawback opt-in refused; treating it as absent"
-                    );
-                    false
-                });
-        }
-        store.verify_attested_trustline_clawback_opt_in(
-            &key, &binding, network, code, issuer, now_ms,
+        store.verified_trustline_clawback_opt_in(
+            &key,
+            &stellar_agent_core::approval::AttestationBinding::new(&profile_name, network),
+            self.security_profile().protection_requirements(),
+            self.current_mainnet_policy(),
+            code,
+            issuer,
+            now_ms,
         )
     }
 
@@ -661,7 +649,7 @@ impl WalletServer {
         // The probe, readiness, issuer and holder share one deadline.
         let deadline = stellar_agent_network::operational::readiness_deadline();
         if let Err(e) = self.probe_write_endpoint(&client, deadline).await {
-            return Ok(crate::tools::common::endpoint_refusal_result(&e));
+            return Ok(crate::tools::common::wallet_error_result(&e));
         }
 
         // ── Business id ───────────────────────────────────────────────────────

@@ -511,14 +511,12 @@ where
     ) {
         return Ok(());
     }
-    let client = primary
-        .get()
-        .map_err(|error| endpoint_refusal_result(&error))?;
+    let client = primary.get().map_err(|error| wallet_error_result(&error))?;
     let deadline = early_deadline.get();
     let identity = client
         .probe_endpoint(profile.protection_requirements(), deadline)
         .await
-        .map_err(|error| endpoint_refusal_result(&error))?;
+        .map_err(|error| wallet_error_result(&error))?;
     stellar_agent_x402::exact::check_payee_protocol(pay_to, &identity)
         .map_err(|error| x402_error_to_tool_result(&error))
 }
@@ -537,12 +535,12 @@ pub(super) async fn check_x402_entry_ready(
             deadline,
         )
         .await
-        .map_err(|error| endpoint_refusal_result(&error))?;
+        .map_err(|error| wallet_error_result(&error))?;
     stellar_agent_x402::exact::check_payee_protocol(pay_to, &identity)
         .map_err(|error| x402_error_to_tool_result(&error))?;
     stellar_agent_network::operational::operational_check(client, deadline)
         .await
-        .map_err(|error| endpoint_refusal_result(&error))
+        .map_err(|error| wallet_error_result(&error))
 }
 
 pub(super) fn envelope_error_result(
@@ -554,19 +552,6 @@ pub(super) fn envelope_error_result(
     let mut result = rmcp::model::CallToolResult::success(vec![rmcp::model::Content::text(json)]);
     result.is_error = Some(true);
     result
-}
-
-/// Renders an endpoint identity refusal of a prepare or commit tool as an
-/// error tool result.
-///
-/// The refusal carries its own wire code rather than being collapsed into the
-/// nonce taxonomy: the caller has to be able to tell "your endpoint serves the
-/// wrong network" from "your nonce expired", because only the first is fixed
-/// by changing configuration.
-pub(super) fn endpoint_refusal_result(
-    err: &stellar_agent_core::error::WalletError,
-) -> rmcp::model::CallToolResult {
-    wallet_error_result(err)
 }
 
 /// Renders a [`stellar_agent_core::error::WalletError`] as an `is_error`
@@ -2352,7 +2337,7 @@ pub(super) fn rpc_client_failure(
     err: &stellar_agent_core::error::WalletError,
 ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
     if stellar_agent_network::is_credential_error(err) {
-        return Ok(endpoint_refusal_result(err));
+        return Ok(wallet_error_result(err));
     }
     Err(rmcp::ErrorData::internal_error(
         redact_rpc_error_detail("rpc_client_error", err),
@@ -3613,10 +3598,10 @@ impl WalletServer {
         // account.
         self.probe_write_endpoint(client, deadline)
             .await
-            .map_err(|error| ToolError::Business(endpoint_refusal_result(&error)))?;
+            .map_err(|error| ToolError::Business(wallet_error_result(&error)))?;
         stellar_agent_network::operational::operational_check(client, deadline)
             .await
-            .map_err(|error| ToolError::Business(endpoint_refusal_result(&error)))?;
+            .map_err(|error| ToolError::Business(wallet_error_result(&error)))?;
         stellar_agent_network::operational::read_within_readiness_deadline(
             deadline,
             stellar_agent_network::fetch_account(client, payer, &[]),
@@ -19496,7 +19481,8 @@ pub(crate) mod tests {
         /// Each commit re-reads the ledger state its action depends on and
         /// refuses a change since the preparation: a destination that now
         /// requires a memo, a claim predicate that no longer holds, and an
-        /// issuer that enabled clawback.
+        /// issuer that enabled clawback. The owner's presence-backed opt-in
+        /// then admits a new trustline preparation.
         #[tokio::test]
         #[serial_test::serial(keyring)]
         #[serial_test::serial(mainnet_clock)]
@@ -19582,6 +19568,14 @@ pub(crate) mod tests {
                         .unwrap()
                         .is_none(),
                         "clawback opt-in insertion opens no durable value record"
+                    );
+                    let opt_in = inbox.get(&opt_in.approval_nonce).unwrap().clone();
+                    drop(inbox);
+                    run.f.attest(&opt_in);
+                    let response = wire(&tool.prepare(&run.f.server, &run.args).await);
+                    assert_eq!(
+                        response["ok"], true,
+                        "the opt-in counts under the current signed policy: {response}"
                     );
                 }
             }

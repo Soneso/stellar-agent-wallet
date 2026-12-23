@@ -35,9 +35,9 @@ policy. See
   carrying the CAIP-2 chain id (e.g. `stellar:testnet`), which must match the
   loaded profile. `stellar_dex_quote` is the exception: it never matches its
   `chain_id` against the profile and selects the router from it. Its router
-  lookup accepts `stellar:testnet` and `stellar:pubnet`. It refuses
-  `stellar:mainnet` with JSON-RPC error -32602 and
-  `dex.quote.unrecognised_network`.
+  lookup accepts `stellar:testnet`, `stellar:mainnet`, and `stellar:pubnet`.
+  The last two select the same router. It refuses any other CAIP-2 chain id
+  with JSON-RPC error -32602 and `dex.quote.unrecognised_network`.
 - Default network: testnet (`stellar:testnet`). Friendbot funding is
   testnet-only.
 
@@ -229,7 +229,7 @@ explicit address vector and is never auto-routed.
 | `--amount-out-min <i128>` | Minimum output amount, as an absolute floor (not a percent) | Required | none |
 | `--path <ASSET>` | One swap-path element; repeat the flag to build the path. First element is the input token, last is the output token. The path is validated to have at least two and at most five elements before signing. Each value is a C-strkey, `native`, or `CODE:ISSUER` | Required | none |
 | `--deadline <UNIX_SECS>` | Swap deadline as a Unix timestamp in seconds. An omitted deadline defaults to the current time plus 300 seconds; one at or before the current time, or over 3600 seconds ahead, is refused | Optional | `now + 300s` |
-| `--secondary-rpc-url <URL>` | Second RPC endpoint for the two-RPC router WASM-hash cross-check and the ledger observation of signing | Required to sign | profile `secondary_rpc_url`, else signing refuses |
+| `--secondary-rpc-url <URL>` | Second RPC endpoint for the two-RPC router WASM-hash cross-check and the ledger observation of signing | Required, here or in the profile | profile `secondary_rpc_url`, else the command refuses before any request |
 
 ```bash
 stellar-agent trade \

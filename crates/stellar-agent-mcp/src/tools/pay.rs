@@ -1129,7 +1129,7 @@ impl WalletServer {
         let deadline = stellar_agent_network::operational::readiness_deadline();
         self.probe_write_endpoint(&client, deadline)
             .await
-            .map_err(|error| super::common::endpoint_refusal_result(&error))?;
+            .map_err(|error| super::common::wallet_error_result(&error))?;
         // The id is checked after the refusals above, so their codes stay.
         let business_id = self.entry_business_id(chain, id)?;
         let memo = memo();
@@ -1534,7 +1534,7 @@ impl WalletServer {
                                         tool,
                                     )
                                     .await
-                                    .map_err(|e| super::common::endpoint_refusal_result(&e))?;
+                                    .map_err(|e| super::common::wallet_error_result(&e))?;
                                 use stellar_agent_network::mainnet::canonical::witnessed_claim_payload;
                                 let payload = witnessed_claim_payload(checked.witness())
                                     .map_err(|e| ledger_err_result(&e))?;
@@ -1649,7 +1649,7 @@ impl WalletServer {
         // signs and the policy gate, so an endpoint serving another network
         // answers none of them.
         if let Err(e) = self.probe_write_endpoint(&client, pay_deadline).await {
-            return Ok(crate::tools::common::endpoint_refusal_result(&e));
+            return Ok(crate::tools::common::wallet_error_result(&e));
         }
 
         // ── Business id ───────────────────────────────────────────────────────

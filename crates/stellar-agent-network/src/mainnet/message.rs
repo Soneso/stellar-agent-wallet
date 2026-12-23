@@ -67,11 +67,10 @@ pub struct ChallengeFacts<'a> {
 /// fn requires_clone<T: Clone>() {}
 /// requires_clone::<MessageUseReceipt>();
 /// ```
-pub struct MessageUseReceipt<C: CheckedChain = Mainnet>(ConsumedMessage<C>);
-
-/// The consumed authorization and the message facts its binding held.
-struct ConsumedMessage<C: CheckedChain> {
+pub struct MessageUseReceipt<C: CheckedChain = Mainnet> {
+    /// The consumed authorization.
     inner: super::authorization::Authorization<C, super::authorization::MessageSign>,
+    /// The message facts its binding held.
     facts: MessageFacts,
 }
 
@@ -82,7 +81,7 @@ impl<C: CheckedChain> MessageUseReceipt<C> {
         inner: super::authorization::Authorization<C, super::authorization::MessageSign>,
         facts: MessageFacts,
     ) -> Self {
-        Self(ConsumedMessage { inner, facts })
+        Self { inner, facts }
     }
 
     /// Checks the retained profile, checked chain and claim store before a continuation.
@@ -99,39 +98,39 @@ impl<C: CheckedChain> MessageUseReceipt<C> {
 
     #[cfg(test)]
     pub(crate) fn into_chain_marker(self) -> C {
-        self.0.inner.header.chain_marker
+        self.inner.header.chain_marker
     }
 
     /// The identity of the consumed authorization record.
     #[must_use]
     pub fn id(&self) -> AuthorizationId {
-        self.0.inner.header.id
+        self.inner.header.id
     }
 
     /// The home domain the consumed authorization bound.
     #[must_use]
     pub fn home_domain(&self) -> &str {
-        self.0.facts.domain.home_domain.as_str()
+        self.facts.domain.home_domain.as_str()
     }
 
     /// The content digest the consumed authorization bound.
     #[cfg(any(test, feature = "test-helpers"))]
     #[must_use]
     pub fn content_digest(&self) -> [u8; 32] {
-        self.0.facts.content_digest
+        self.facts.content_digest
     }
 
     /// The ephemeral key the consumed authorization bound.
     #[cfg(any(test, feature = "test-helpers"))]
     #[must_use]
     pub fn ephemeral_public_key(&self) -> [u8; 32] {
-        self.0.facts.ephemeral_public_key
+        self.facts.ephemeral_public_key
     }
 
     /// The consumed authorization's header, whose profile, chain and claim store
     /// an authenticated payment compares through [`Self::check_owner`].
     pub(in crate::mainnet) fn header(&self) -> &super::authorization::Header<C> {
-        &self.0.inner.header
+        &self.inner.header
     }
 }
 
@@ -139,8 +138,8 @@ impl<C: CheckedChain> std::fmt::Debug for MessageUseReceipt<C> {
     /// The domain, an identity prefix, and the home domain; nothing else.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MessageUseReceipt")
-            .field("domain", &self.0.inner.header.domain)
-            .field("id", &self.0.inner.header.id)
+            .field("domain", &self.inner.header.domain)
+            .field("id", &self.inner.header.id)
             .field("home_domain", &self.home_domain())
             .finish_non_exhaustive()
     }
@@ -227,11 +226,11 @@ pub fn check_challenge_against_receipt<C: CheckedChain>(
         challenge.validated_network_id == expected && challenge.completion_network_id == expected,
         mismatch,
     )?;
-    let header = &receipt.0.inner.header;
+    let header = &receipt.inner.header;
     header.check_chain(C::CHAIN)?;
     header.check_consumer(consumer)?;
     header.check_not_expired(now_ms)?;
-    let bound = &receipt.0.facts;
+    let bound = &receipt.facts;
     let message = challenge.message;
     require(
         bound.content_digest == message.content_digest
@@ -270,7 +269,7 @@ pub(super) mod tests {
                 content_digest: [72; 32],
                 ephemeral_public_key: [73; 32],
             };
-            let receipt = MessageUseReceipt(ConsumedMessage {
+            let receipt = MessageUseReceipt {
                 inner: Authorization {
                     header,
                     payload: MessageSignInner {
@@ -282,7 +281,7 @@ pub(super) mod tests {
                     },
                 },
                 facts: facts.clone(),
-            });
+            };
             assert_eq!(receipt.id(), AuthorizationId::from_bytes([51; 32]));
             assert_eq!(receipt.home_domain(), facts.domain.home_domain);
             assert_eq!(receipt.content_digest(), facts.content_digest);
@@ -317,7 +316,7 @@ pub(super) mod tests {
         use sha2::{Digest as _, Sha256};
         let p = Payment::new("message-header-chain", MainnetConsumer::X402Authenticated).await;
         let mut receipt = p.receipt.unwrap();
-        receipt.0.inner.header.chain = stellar_agent_core::profile::caip2::Caip2::Mainnet;
+        receipt.inner.header.chain = stellar_agent_core::profile::caip2::Caip2::Mainnet;
         let network =
             Sha256::digest(stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE.as_bytes())
                 .into();
@@ -364,13 +363,13 @@ pub(super) mod tests {
             .await;
             let mut receipt = p.receipt.take().unwrap();
             if case.starts_with("profile") {
-                receipt.0.inner.header.profile = "foreign".to_owned();
+                receipt.inner.header.profile = "foreign".to_owned();
             }
             if case.contains("chain") {
-                receipt.0.inner.header.chain = Caip2::Mainnet;
+                receipt.inner.header.chain = Caip2::Mainnet;
             }
             if case == "home" {
-                receipt.0.facts.domain.home_domain = "other.example.com".to_owned();
+                receipt.facts.domain.home_domain = "other.example.com".to_owned();
             }
             let before = p.bytes();
             let probes = p.methods().await.len();
@@ -430,17 +429,15 @@ pub(super) mod tests {
                     at,
                 )
             };
-            let end = receipt.0.inner.header.expires_at_ms;
-            receipt.0.inner.header.expires_at_ms =
-                receipt.0.inner.header.authority.expires_at_ms() + 1;
+            let end = receipt.inner.header.expires_at_ms;
+            receipt.inner.header.expires_at_ms = receipt.inner.header.authority.expires_at_ms() + 1;
             assert_eq!(
                 check(&receipt, p.now - 1),
                 Err(MainnetAuthorizationError::Refused(P::LifetimeInvalid))
             );
-            receipt.0.inner.header.expires_at_ms = end;
+            receipt.inner.header.expires_at_ms = end;
             assert_eq!(check(&receipt, p.now), Ok(()));
             receipt
-                .0
                 .inner
                 .header
                 .audit
@@ -539,7 +536,7 @@ pub(super) mod tests {
         if case == "soroban_header_chain" {
             let approval = f.x402_approval(&root, Some(MESSAGE_HOME_DOMAIN), f.now);
             let mut receipt = f.message_receipt_for(&root, &bound, &approval);
-            receipt.0.inner.header.chain = stellar_agent_core::profile::caip2::Caip2::Testnet;
+            receipt.inner.header.chain = stellar_agent_core::profile::caip2::Caip2::Testnet;
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -620,13 +617,13 @@ pub(super) mod tests {
         match case {
             "accept" => {}
             "header_chain" => {
-                receipt.0.inner.header.chain = stellar_agent_core::profile::caip2::Caip2::Testnet
+                receipt.inner.header.chain = stellar_agent_core::profile::caip2::Caip2::Testnet
             }
             "testnet_validated" => validated_network_id = network_id(TESTNET_PASSPHRASE),
             "testnet_completion" => completion_network_id = network_id(TESTNET_PASSPHRASE),
             "consumer" => consumer = MainnetConsumer::X402Create,
-            "before_issue" => now_ms = receipt.0.inner.header.issued_at_ms - 1,
-            "at_expiry" => now_ms = receipt.0.inner.header.expires_at_ms,
+            "before_issue" => now_ms = receipt.inner.header.issued_at_ms - 1,
+            "at_expiry" => now_ms = receipt.inner.header.expires_at_ms,
             "content" => message.content_digest = [2; 32],
             "key" => {
                 message.ephemeral_public_key = [0xe2; 32];

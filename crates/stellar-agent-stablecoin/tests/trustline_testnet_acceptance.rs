@@ -19,7 +19,7 @@
 //!   run the gate (no opt-in → `RefuseWithWarning`), record + HMAC-attest the
 //!   opt-in via `new_trustline_clawback_opt_in_pending` + `compute_attestation_v4`
 //!   + `record_trustline_clawback_opt_in_attestation`, verify with
-//!     `verify_attested_trustline_clawback_opt_in` (HMAC key required; presence-
+//!     `verified_trustline_clawback_opt_in` (HMAC key required; presence-
 //!     only `has_attested_trustline_clawback_opt_in` is insufficient), submit
 //!     `ChangeTrust`, assert balance line on holder account.
 //!
@@ -58,6 +58,7 @@ use stellar_agent_core::approval::{
     DEFAULT_TTL_MS, PendingApproval, PendingApprovalStore, compute_attestation_v4,
     compute_trustline_clawback_opt_in_digest, process_uid_for_attestation,
 };
+use stellar_agent_core::profile::{ProtectionRequirements, caip2::Caip2};
 use stellar_agent_network::{
     Asset, ClassicOpBuilder, SoftwareSigningKey, StellarRpcClient, SubmissionSignerKind,
     account::AccountFlagsView,
@@ -325,7 +326,7 @@ async fn happy_path_usdc_trustline() {
 ///    assert `auth_clawback_enabled = true, auth_revocable = true`.
 /// 4. Drive the live gate path for `TEST:<issuer G-address>` with the holder:
 ///    resolve via `CodeAndIssuer` → allowed, live flag fetch (clawback=true),
-///    `clawback_gate` with `verify_attested_trustline_clawback_opt_in` against
+///    `clawback_gate` with `verified_trustline_clawback_opt_in` against
 ///    a real `PendingApprovalStore` in a temp-dir → assert `RefuseWithWarning`.
 ///    Network key: `"stellar:testnet"` (CAIP-2 canonical form) used
 ///    at mint, digest, record, and lookup so all four sites agree.
@@ -333,7 +334,7 @@ async fn happy_path_usdc_trustline() {
 ///    `new_trustline_clawback_opt_in_pending` (network=`"stellar:testnet"`)
 ///    → `store.insert` → `compute_trustline_clawback_opt_in_digest` +
 ///    `compute_attestation_v4` → `record_trustline_clawback_opt_in_attestation`.
-/// 6. Re-run the gate with `store.verify_attested_trustline_clawback_opt_in`
+/// 6. Re-run the gate with `store.verified_trustline_clawback_opt_in`
 ///    (HMAC key required — the test key is `[0x42; 32]`, the same key used to
 ///    compute the blob in step 5; a wrong key would return false) → assert
 ///    `Proceed` → build + sign + submit `ChangeTrust TEST:<issuer>` on-chain →
@@ -561,7 +562,7 @@ async fn clawback_gate_opt_in_round_trip() {
     // Test-only key: 32 bytes of 0x42.  The digest input uses the caip2_str
     // canonical network key ("stellar:testnet"), not the passphrase, matching
     // how the live `approve --id <nonce> --profile <name>` flow computes it.  The blob is later verified
-    // via verify_attested_trustline_clawback_opt_in using the same key.
+    // via verified_trustline_clawback_opt_in using the same key.
     let test_hmac_key = Zeroizing::new([0x42u8; 32]);
     let digest = compute_trustline_clawback_opt_in_digest(
         "stellar:testnet",
@@ -587,20 +588,22 @@ async fn clawback_gate_opt_in_round_trip() {
         .expect("record_trustline_clawback_opt_in_attestation must succeed");
 
     // Now the HMAC-verified lookup must return true.  This is the production-
-    // grade check: verify_attested_trustline_clawback_opt_in recomputes the
+    // grade check: verified_trustline_clawback_opt_in recomputes the
     // HMAC-SHA256 blob and constant-time-compares it against the stored value.
     // A forged or absent blob returns false (fail-closed).
-    let opt_in_present = store.verify_attested_trustline_clawback_opt_in(
+    let opt_in_present = store.verified_trustline_clawback_opt_in(
         &test_hmac_key,
         &stellar_agent_core::approval::AttestationBinding::new("default", "stellar:testnet"),
-        "stellar:testnet",
+        ProtectionRequirements::derive(Caip2::Testnet, None)
+            .expect("testnet without a protections setting must derive"),
+        None,
         &resolved.code,
         &resolved.issuer,
         0,
     );
     assert!(
         opt_in_present,
-        "after attestation, verify_attested_trustline_clawback_opt_in \
+        "after attestation, verified_trustline_clawback_opt_in \
          must return true with correct key; got false"
     );
     eprintln!("gate step 4: opt-in attested; store lookup returns true");

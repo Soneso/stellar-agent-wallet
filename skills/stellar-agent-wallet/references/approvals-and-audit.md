@@ -328,8 +328,9 @@ The checked library can resolve and mint classic canonical transactions on
 protected Testnet in both builds. Its canonical rebuild binds the checked chain,
 fresh source sequence and current signed fee cap, and obtains one witness over
 the final bytes. Canonical mint and attempt opening consume authority together;
-they do not renew the original execution or grant end. Public protected-Testnet
-execution remains unavailable.
+they do not renew the original execution or grant end. The full modes of `pay`,
+`claim`, `trustline` and sponsored `accounts create`, their MCP tools and both
+x402 payment tools run on protected testnet in both builds.
 The count is kept per profile and window, in the profile's window-state store.
 Every `rate_limit` and `bundle_rate_limit` criterion of the profile with the
 same window reads one shared count, whichever rule carries it.

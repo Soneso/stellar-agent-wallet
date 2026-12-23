@@ -188,12 +188,12 @@ pub(super) fn require_policy_scope<'a>(
 }
 
 fn unavailable(code: &str) -> WalletError {
-    tracing::debug!(code, "mainnet approval policy unavailable");
+    tracing::debug!(code, "protected approval policy unavailable");
     WalletError::Approval(ApprovalFailure::PresencePolicyUnavailable)
 }
 
 fn busy() -> WalletError {
-    tracing::debug!("mainnet approval policy-state lock busy");
+    tracing::debug!("protected approval policy-state lock busy");
     WalletError::Approval(ApprovalFailure::PresencePolicyBusy)
 }
 

@@ -25,7 +25,7 @@ serde_json = { workspace = true, optional = true }
 stellar-strkey = { workspace = true, optional = true }
 stellar-xdr = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread", "time"], optional = true }
+tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread", "test-util", "time"], optional = true }
 wiremock = { workspace = true, optional = true }
 ed25519-dalek = { workspace = true, optional = true }
 p256 = { workspace = true, optional = true }

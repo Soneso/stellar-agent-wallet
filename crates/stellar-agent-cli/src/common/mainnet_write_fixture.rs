@@ -112,7 +112,7 @@ pub(crate) const AGENT_VAR: &str = "STELLAR_AGENT_MAINNET_FIXTURE_AGENT_SK";
 /// The seed of the enrolled policy owner.
 const OWNER_SEED: [u8; 32] = [0x42; 32];
 /// The variable holding the owner seed for the policy signature.
-const OWNER_VAR: &str = "STELLAR_AGENT_MAINNET_FIXTURE_OWNER_SK";
+pub(crate) const OWNER_VAR: &str = "STELLAR_AGENT_MAINNET_FIXTURE_OWNER_SK";
 /// The native cross-check threshold, the 1000 XLM floor a signed threshold
 /// may not undercut: the 1 XLM payment and the 2 XLM create stay below it.
 pub(crate) const NATIVE_THRESHOLD_STROOPS: i64 = 10_000_000_000;

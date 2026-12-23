@@ -5,7 +5,7 @@ import pathlib
 import re
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-PREREQUISITES = (r'write context', r'verified policy', r'enablement record',
+PREREQUISITES = (r'startup (mainnet )?write context', r'verified policy', r'enablement record',
                  r'explicit profiles directory', r'build support', r'halt', r'freshness')
 CHECKS = {
     'skills/stellar-agent-wallet/references/troubleshooting.md': (

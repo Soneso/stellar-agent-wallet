@@ -307,7 +307,7 @@
 //! Receipt storage remains private:
 //! ```compile_fail,E0616
 //! use stellar_agent_network::{Testnet, mainnet::message::MessageUseReceipt};
-//! fn raw(receipt: MessageUseReceipt<Testnet>) { let _ = receipt.0; }
+//! fn raw(receipt: MessageUseReceipt<Testnet>) { let _ = receipt.inner; }
 //! ```
 //!
 //! Consumed evidence cannot become signing authority:

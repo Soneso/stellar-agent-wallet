@@ -64,9 +64,9 @@ use crate::server::WalletServer;
 use crate::tools::common::{
     ApprovalOutcome, DispatchOutcome, GateSnapshot, GatedApprovalKind, LazyPrimaryClient,
     SuppliedProof, ToolError, business_error_result, check_sep43_envelope_address_forms,
-    endpoint_refusal_result, ledger_err_result, mainnet_signing_forbidden_result,
-    policy_denial_error_result, rpc_client_failure, single_shot_require_approval_error,
-    verify_attestation_gate,
+    ledger_err_result, mainnet_signing_forbidden_result, policy_denial_error_result,
+    rpc_client_failure, single_shot_require_approval_error, verify_attestation_gate,
+    wallet_error_result,
 };
 use crate::tools::mpp::success;
 
@@ -734,7 +734,7 @@ impl WalletServer {
             tokio::time::Instant::now() + stellar_agent_network::PRE_SEND_BUDGET,
         )
         .await
-        .map_err(|error| ToolError::Business(endpoint_refusal_result(&error)))?;
+        .map_err(|error| ToolError::Business(wallet_error_result(&error)))?;
         Ok(client)
     }
 

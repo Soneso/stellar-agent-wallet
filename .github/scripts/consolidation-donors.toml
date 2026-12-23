@@ -4,8 +4,11 @@ baseline = "0ddf274f0b36d964e19a1ba7e3898157115caa8e"
 # Keep landed sorted, with one key per line and a trailing comma.
 landed = [
   "acceptance-browser-origin",
+  "acceptance-live-classic-payment",
+  "acceptance-live-negative-replay",
   "acceptance-platform-keyring",
   "acceptance-provider-preflight",
+  "adapter-removal-donor-closure",
   "admission-before-effects",
   "approval-consumption-store",
   "approval-producer-exclusion",
@@ -17,17 +20,29 @@ landed = [
   "authorization-claim-consume-checks",
   "balance-fee-composition",
   "balance-fee-validation",
+  "canonical-commit-helper-removal",
   "capped-read-shared",
   "chain-aware-endpoint-probes",
   "checked-write-context",
+  "claim-cli-full-composition",
+  "claim-cli-staged-composition",
+  "claim-mcp-composition",
+  "claim-preparation-guards",
   "classic-authorization-mint",
+  "classic-execution-core",
+  "clawback-consent-coordination",
   "cli-build-refusal-routing",
+  "cli-classic-dispatch",
+  "cli-confirmation-business-entry",
   "clock-helper-move",
   "commit-bounds-trustline-fee-gate",
   "consent-publication",
   "consolidation-donors",
   "consolidation-gates",
   "consolidation-prefix-ci",
+  "create-account-cli-composition",
+  "create-account-mcp-composition",
+  "create-account-observations-fees",
   "dex-execution-checks",
   "dex-trade-composition",
   "enrollment-signer-ceremony",
@@ -43,27 +58,39 @@ landed = [
   "key-scope-signer-binding",
   "keyring-payload-signing",
   "local-consent-admission",
+  "lower-entry-staged-guards",
   "mcp-checked-admission",
+  "mcp-classic-business-entry-routing",
+  "mcp-classic-commit-freshness",
+  "mcp-classic-prepare-dispatch",
   "mcp-x402-business-entry",
   "mcp-x402-create-execution",
   "message-authorization-receipts",
   "mpp-clock-audit-callbacks",
   "mpp-commit-authority",
+  "mpp-composition",
   "mpp-prepare-policy",
   "operation-provenance-storage",
   "oracle-outcome-verification",
   "passkey-chain-verification",
+  "pay-cli-staged-composition",
+  "pay-mcp-commit-adapter",
+  "pay-mcp-prepare-composition",
+  "payment-observations",
+  "payment-validation-fees",
   "policy-dispatch-snapshot",
   "policy-views-floors",
   "pre-send-recorder-core",
   "private-io-leaves-shared",
   "process-hardening-shared",
+  "protected-testnet-activation",
   "protection-provisioning-ceremonies",
   "protection-requirements",
   "receipt-status-projection",
   "recorder-execution-binding",
   "recovery-settlement-core",
   "refusal-classification-core",
+  "remaining-protocol-gates",
   "remote-consent-origin",
   "remote-origin-context",
   "requirement-selected-bounds",
@@ -73,9 +100,9 @@ landed = [
   "resolver-requests",
   "rule-proposal-install",
   "rule-read-source",
+  "sep10-checked-sessions",
   "sep43-checked-soroban-signing",
   "sep43-supplied-envelope-workflow",
-  "sep10-checked-sessions",
   "signed-policy-chain-binding",
   "smart-account-definition-validation",
   "soroban-authorization-use",
@@ -83,7 +110,13 @@ landed = [
   "strict-funding-entries",
   "submission-engine-core",
   "toolset-grant-evidence",
+  "toolset-policy-delegates",
   "toolset-restriction-lease",
+  "trace-parity-matrix",
+  "trustline-cli-composition",
+  "trustline-mcp-commit-composition",
+  "trustline-mcp-prepare-composition",
+  "trustline-observations-fees",
   "typed-authorization-header",
   "typed-signing-payloads",
   "vault-deposit-composition",
@@ -158,7 +191,7 @@ change = [
   {key = "acceptance-platform-keyring", depends = ["acceptance-provider-preflight", "audit-readiness-requirements", "key-scope-signer-binding"], change = "Provision the platform keyring and a signed protected profile and enablement in the acceptance driver."},
   {key = "acceptance-browser-origin", depends = ["acceptance-platform-keyring", "protection-provisioning-ceremonies"], change = "Wire browser and remote-origin acceptance for signed origin, enrollment and consent delivery."},
   {key = "acceptance-live-classic-payment", depends = ["checked-write-context", "execution-completion-core", "acceptance-browser-origin"], change = "Add a thin live classic-payment driver in the CLI acceptance harness that calls the shared library steps through an acceptance-only unlock."},
-  {key = "acceptance-live-negative-replay", depends = ["acceptance-live-classic-payment", "recovery-settlement-core"], change = "Add live replay, expired-consent, unavailable-oracle and recovery cases to the CLI acceptance harness."},
+  {key = "acceptance-live-negative-replay", depends = ["acceptance-live-classic-payment", "recovery-settlement-core"], change = "Add live replay and recovery cases to the CLI acceptance harness; local servers cover the expired consent (pay_with_expired_consent_withholds_the_signature) and the unavailable oracle (pay_requires_an_independent_answer_before_signing), which refuse before a send."},
   {key = "policy-dispatch-snapshot", depends = ["policy-views-floors", "status-receipt-selection", "recovery-settlement-core"], change = "Share the policy dispatch and snapshot step so both surfaces give the same first denial and read-admission order."},
   {key = "payment-observations", depends = ["policy-dispatch-snapshot"], change = "Share the payment observations: balances, liabilities, reserve, memo and sequence before approval."},
   {key = "payment-validation-fees", depends = ["payment-observations"], change = "Share payment validation, intent normalization and fee precedence."},
@@ -185,7 +218,7 @@ change = [
   {key = "cli-classic-dispatch", depends = ["cli-confirmation-business-entry", "payment-validation-fees", "create-account-observations-fees", "claim-preparation-guards", "clawback-consent-coordination"], change = "Dispatch the four CLI classic commands by effective requirements, not by chain."},
   {key = "mcp-classic-prepare-dispatch", depends = ["mcp-classic-business-entry-routing", "payment-validation-fees", "create-account-observations-fees", "claim-preparation-guards", "clawback-consent-coordination"], change = "Dispatch the four MCP classic prepares by effective requirements and refuse only actual mainnet without the feature."},
   {key = "mcp-classic-commit-freshness", depends = ["mcp-classic-business-entry-routing", "mcp-classic-prepare-dispatch", "execution-completion-core"], change = "Route the four MCP classic commits by effective requirements and check pay freshness before asset and amount parsing."},
-  {key = "trace-parity-matrix", depends = ["cli-classic-dispatch", "mcp-classic-prepare-dispatch", "mcp-classic-commit-freshness"], change = "Add the test-only trace-parity matrix over modes, surfaces, feature states and requirements."},
+  {key = "trace-parity-matrix", depends = ["cli-classic-dispatch", "mcp-classic-prepare-dispatch", "mcp-classic-commit-freshness"], change = "Add the test-only trace-parity matrix of protected profiles over chains, surfaces, verbs, outcomes and feature states; separate tests cover the standard modes (public_entries_share_readiness_and_deadline_contract of each surface), the staged modes on standard testnet (build_only_checks_the_endpoint_once_on_its_one_client, sign_only_of_a_decoded_envelope_checks_the_endpoint_once, submit_only_checks_the_endpoint_first_and_sends_through_one_client of pay and claim) and their refusal on protected testnet (protected_writes_check_route_support_before_signer_and_rpc, protected_claim_helpers_require_supported_endpoint_protocol)."},
   {key = "smart-account-definition-validation", depends = [], change = "Share smart-account rule definition and signer validation so malformed inputs refuse the same way on both surfaces."},
   {key = "rule-proposal-install", depends = ["smart-account-definition-validation"], change = "Share rule proposal and install coordination; the approval is spent before the install and the CLI operator authority stays explicit."},
   {key = "rule-read-source", depends = ["protection-requirements", "smart-account-definition-validation"], change = "Share the rule reads with an explicit source input that protected enumeration requires."},
@@ -719,7 +752,7 @@ kind = "remove"
 spans = ["crates/stellar-agent-mcp/src/tools/canonical_commit.rs:1-407"]
 symbols = ["CanonicalCommit"]
 scope = ["crates/stellar-agent-mcp/src"]
-absent = ["canonical_commit::", "mod canonical_commit"]
+absent = ["CanonicalCommit", "fn canonical_commit", "placeholder_source"]
 
 [[donor]]
 key = "submit-engines"
@@ -868,8 +901,7 @@ kind = "remove"
 spans = ["crates/stellar-agent-cli/src/commands/pay.rs:1-2352", "crates/stellar-agent-cli/src/commands/pay.rs:2691-2695", "crates/stellar-agent-mcp/src/tools/pay.rs:1-2731"]
 symbols = ["ClassicOpBuilder"]
 scope = ["crates/stellar-agent-cli/src/commands/pay.rs", "crates/stellar-agent-mcp/src/tools/pay.rs"]
-absent = ["run_mainnet_pipeline", "ClassicOpBuilder"]
-pending_expansion = "Unresolved: the direct sign and send orchestration, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+absent = ["run_mainnet_pipeline", "ClassicOpBuilder", "fetch_account", "fetch_account_with_sequence_catchup", "read_send_asset", "check_memo_required", "attach_signature", "submit_and_wait", "commit_envelope_and_verify_nonce"]
 
 [[donor]]
 key = "account-creation"
@@ -892,8 +924,7 @@ kind = "remove"
 spans = ["crates/stellar-agent-cli/src/commands/trustline.rs:1-1256", "crates/stellar-agent-mcp/src/tools/trustline.rs:1-1884"]
 symbols = []
 scope = ["crates/stellar-agent-cli/src/commands/trustline.rs", "crates/stellar-agent-mcp/src/tools/trustline.rs"]
-absent = ["run_mainnet_pipeline"]
-pending_expansion = "Unresolved: the local issuer-read, consent-store and build sequences, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+absent = ["run_mainnet_pipeline", "ClassicOpBuilder", "fetch_account", "fetch_account_with_sequence_catchup", "attach_signature", "submit_and_wait", "commit_envelope_and_verify_nonce", "verify_mainnet_trustline_clawback_opt_in", "verify_attested_trustline_clawback_opt_in"]
 
 [[donor]]
 key = "claim-orchestration"
@@ -904,8 +935,7 @@ kind = "remove"
 spans = ["crates/stellar-agent-cli/src/commands/claim.rs:1-2024", "crates/stellar-agent-cli/src/commands/claim.rs:2314-2318", "crates/stellar-agent-mcp/src/tools/claim.rs:1-1475"]
 symbols = []
 scope = ["crates/stellar-agent-cli/src/commands/claim.rs", "crates/stellar-agent-mcp/src/tools/claim.rs"]
-absent = ["run_mainnet_pipeline"]
-pending_expansion = "Unresolved: the local claimant, predicate and trustline-guard sequences, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+absent = ["run_mainnet_pipeline", "ClassicOpBuilder", "fetch_claimable_balance_entry", "fetch_trustline_state", "require_claimant", "require_predicate_satisfied", "check_trustline", "attach_signature", "submit_and_wait", "commit_envelope_and_verify_nonce"]
 
 [[donor]]
 key = "vault-deposit-withdrawal"

@@ -2662,7 +2662,7 @@ impl PendingApproval {
             // `attestation_blob_b64` is DELIBERATELY excluded from this list:
             // `record_trustline_clawback_opt_in_attestation` stores the
             // operator's HMAC there, and the trustline gate
-            // (`verify_attested_trustline_clawback_opt_in`) clears only by
+            // (`verified_trustline_clawback_opt_in`) clears only by
             // verifying that stored blob. An attested opt-in legitimately
             // carries this field.
             for (field, present) in payment_flat_fields.into_iter().chain([
@@ -5677,9 +5677,8 @@ impl PendingApprovalStore {
     /// This `pub` method checks only whether an attestation blob is present and
     /// verifies no HMAC or signature against the attestation key. It has no
     /// production caller. Callers with the attestation key must use
-    /// [`Self::verify_attested_trustline_clawback_opt_in`] (or
-    /// [`Self::verify_mainnet_trustline_clawback_opt_in`] for protected
-    /// profiles) so a forged blob in the store file cannot pass.
+    /// [`Self::verified_trustline_clawback_opt_in`] so a forged blob in the
+    /// store file cannot pass.
     ///
     /// # Panics
     ///
@@ -5731,59 +5730,93 @@ impl PendingApprovalStore {
         })
     }
 
+    /// Whether the store holds a current clawback opt-in for `code:issuer` on
+    /// `binding.chain_id` that counts under `requirements`.
+    ///
+    /// `requirements` must come from the loaded profile, never from an entry
+    /// or a caller's argument. A protected profile accepts only an opt-in with
+    /// the owner's presence under `policy`, and none without a policy. Any
+    /// other profile accepts an attestation that verifies under `key`. When
+    /// `binding` names another chain than `requirements`, there is no opt-in.
+    ///
+    /// Every failure reads as no opt-in. A refusal of the protected check is
+    /// logged at `debug` with its code.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use stellar_agent_core::approval::{AttestationBinding, PendingApprovalStore};
+    /// use stellar_agent_core::profile::{ProtectionRequirements, caip2::Caip2};
+    ///
+    /// # fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let store = PendingApprovalStore::open(std::path::PathBuf::from("/tmp/t/d.toml"))?;
+    /// let opt_in = store.verified_trustline_clawback_opt_in(
+    ///     &[0x42; 32],
+    ///     &AttestationBinding::new("default", "stellar:testnet"),
+    ///     ProtectionRequirements::derive(Caip2::Testnet, None)?,
+    ///     None,
+    ///     "USDC",
+    ///     "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
+    ///     0, // now_ms = 0: nothing is expired
+    /// );
+    /// assert!(!opt_in); // empty store
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the opt-in inputs and the protections that select the check"
+    )]
+    pub fn verified_trustline_clawback_opt_in(
+        &self,
+        key: &[u8; 32],
+        binding: &super::AttestationBinding<'_>,
+        requirements: crate::profile::ProtectionRequirements,
+        policy: Option<&crate::mainnet::verified_policy::VerifiedPolicy>,
+        code: &str,
+        issuer: &str,
+        now_ms: u64,
+    ) -> bool {
+        if binding.chain_id != requirements.chain().caip2_str() {
+            return false;
+        }
+        if !requirements.is_protected() {
+            return self.verify_attested_trustline_clawback_opt_in(
+                key,
+                binding,
+                binding.chain_id,
+                code,
+                issuer,
+                now_ms,
+            );
+        }
+        let Some(policy) = policy else {
+            tracing::debug!("no current signed policy; treating the clawback opt-in as absent");
+            return false;
+        };
+        self.verify_mainnet_trustline_clawback_opt_in(key, binding, code, issuer, policy, now_ms)
+            .unwrap_or_else(|error| {
+                tracing::debug!(
+                    code = error.code(),
+                    "protected clawback opt-in refused; treating it as absent"
+                );
+                false
+            })
+    }
+
     /// Returns `true` when the store contains at least one non-expired
     /// `TrustlineClawbackOptIn` entry for `(network, code, issuer)` whose
     /// HMAC-SHA256 attestation blob cryptographically verifies against `key`.
     ///
-    /// This is the **production gate check**.  Unlike
-    /// [`Self::has_attested_trustline_clawback_opt_in`], this method:
-    ///
-    /// 1. Decodes the stored `attestation_blob_b64` from URL-safe base64 no-pad.
-    /// 2. Recomputes `compute_trustline_clawback_opt_in_digest(network, code, issuer)`.
-    /// 3. Calls `verify_attestation(key, binding, nonce, &digest, process_uid,
-    ///    &scope, &blob)` under the layout the entry stores (constant-time
-    ///    HMAC-SHA256 comparison).
-    ///
     /// A missing blob, a blob with a wrong length, or a blob that does not match
-    /// the HMAC all return `false`, keeping the gate closed.  Callers that cannot
-    /// load the attestation key MUST fail-closed (return `false`) rather than
-    /// falling back to the presence-only check.
+    /// the HMAC under the layout the entry stores all return `false`.
     ///
     /// A mainnet binding, a mainnet `network`, or a version 5 or 6 passkey
     /// record always returns `false`. Protected opt-in is verified only by
     /// [`Self::verify_mainnet_trustline_clawback_opt_in`], which requires the
     /// signed presence proof.
-    ///
-    /// # Key discipline
-    ///
-    /// The caller wraps the key in `zeroize::Zeroizing<[u8; 32]>` and passes
-    /// `&*key` here.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use stellar_agent_core::approval::store::PendingApprovalStore;
-    ///
-    /// # fn example() -> Result<(), stellar_agent_core::approval::error::ApprovalError> {
-    /// let key = [0x42u8; 32];
-    /// let store = PendingApprovalStore::open(std::path::PathBuf::from("/tmp/t/d.toml"))?;
-    /// let verified = store.verify_attested_trustline_clawback_opt_in(
-    ///     &key, &stellar_agent_core::approval::AttestationBinding::new("default", "stellar:testnet"),
-    ///     "stellar:testnet",
-    ///     "USDC",
-    ///     "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
-    ///     0, // now_unix_ms = 0 ⟹ nothing is expired
-    /// );
-    /// assert!(!verified); // empty store
-    /// # Ok(())
-    /// # }
-    /// ```
-    #[must_use]
-    pub fn verify_attested_trustline_clawback_opt_in(
+    pub(super) fn verify_attested_trustline_clawback_opt_in(
         &self,
         key: &[u8; 32],
         binding: &super::AttestationBinding<'_>,
@@ -5844,24 +5877,13 @@ impl PendingApprovalStore {
         })
     }
 
-    /// Whether the store holds a live, passkey-consented
-    /// `TrustlineClawbackOptIn` for `(binding.chain_id, code, issuer)`.
-    ///
-    /// The current owner-signed policy of `binding.profile_name` must be
-    /// `policy`, with matching protected requirements and actual chain.
-    /// A matching entry counts only with a version 5 attestation
-    /// that verifies under `key` and a presence receipt that names `policy`
-    /// and whose assertion verifies again under the credential key `policy`
-    /// signs. The opt-in keeps its own lifetime; every trustline transaction
-    /// still needs its own consent.
+    /// [`Self::verify_mainnet_trustline_clawback_opt_in_admitted`] for a caller
+    /// without an admission: the current policy is read on its own.
     ///
     /// # Errors
     ///
-    /// `approval.binding_mismatch` for an unsupported binding chain.
-    /// `approval.presence_policy_unavailable` when the current policy cannot
-    /// be loaded or differs from `policy`; an unavailable authority is never
-    /// read as an opt-in.
-    pub fn verify_mainnet_trustline_clawback_opt_in(
+    /// As [`Self::verify_mainnet_trustline_clawback_opt_in_admitted`].
+    pub(super) fn verify_mainnet_trustline_clawback_opt_in(
         &self,
         key: &[u8; 32],
         binding: &super::AttestationBinding<'_>,
@@ -5873,12 +5895,26 @@ impl PendingApprovalStore {
         self.opt_in_under(key, binding, code, issuer, policy, now_ms, None)
     }
 
-    /// [`Self::verify_mainnet_trustline_clawback_opt_in`] for a caller that
-    /// holds `admission`: the current policy is read through its guard.
+    /// Whether the store holds a live, passkey-consented
+    /// `TrustlineClawbackOptIn` for `(binding.chain_id, code, issuer)`.
+    ///
+    /// The current owner-signed policy of `binding.profile_name` must be
+    /// `policy`, with matching protected requirements and actual chain.
+    /// A matching entry counts only with a version 5 attestation
+    /// that verifies under `key` and a presence receipt that names `policy`
+    /// and whose assertion verifies again under the credential key `policy`
+    /// signs. The opt-in keeps its own lifetime; every trustline transaction
+    /// still needs its own consent.
+    ///
+    /// The current policy is read through the guard of `admission`, which the
+    /// caller holds.
     ///
     /// # Errors
     ///
-    /// As [`Self::verify_mainnet_trustline_clawback_opt_in`].
+    /// `approval.binding_mismatch` for an unsupported binding chain.
+    /// `approval.presence_policy_unavailable` when the current policy cannot
+    /// be loaded or differs from `policy`; an unavailable authority is never
+    /// read as an opt-in.
     #[allow(
         clippy::too_many_arguments,
         reason = "the opt-in inputs and the admission the read runs under"
@@ -9686,7 +9722,7 @@ user_handle = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
     /// the gate on any `Some(_)` blob, letting any writer of the profile store
     /// file forge consent.
     #[test]
-    fn verify_attested_trustline_clawback_opt_in_rejects_forged_and_wrong_key() {
+    fn verified_trustline_clawback_opt_in_rejects_forged_and_wrong_key() {
         use crate::approval::attestation::{
             compute_attestation_v4, compute_trustline_clawback_opt_in_digest,
         };
@@ -9713,17 +9749,26 @@ user_handle = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
         store.insert(entry, TEST_NOW_MS).unwrap();
 
         let now = 1u64; // not expired (TTL is in the future)
+        let standard = crate::profile::ProtectionRequirements::derive(
+            crate::profile::caip2::Caip2::Testnet,
+            None,
+        )
+        .unwrap();
+        let read = |store: &PendingApprovalStore, key: &[u8; 32], profile: &str, code: &str| {
+            store.verified_trustline_clawback_opt_in(
+                key,
+                &crate::approval::AttestationBinding::new(profile, network),
+                standard,
+                None,
+                code,
+                issuer,
+                now,
+            )
+        };
 
         // Pre-attestation: no blob → gate stays closed.
         assert!(
-            !store.verify_attested_trustline_clawback_opt_in(
-                &real_key,
-                &crate::approval::AttestationBinding::new("clawback-profile", "stellar:testnet"),
-                network,
-                code,
-                issuer,
-                now
-            ),
+            !read(&store, &real_key, "clawback-profile", code),
             "unattested opt-in must NOT clear the gate"
         );
 
@@ -9748,48 +9793,20 @@ user_handle = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
 
         // Correct key → verifies.
         assert!(
-            store.verify_attested_trustline_clawback_opt_in(
-                &real_key,
-                &crate::approval::AttestationBinding::new("clawback-profile", "stellar:testnet"),
-                network,
-                code,
-                issuer,
-                now
-            ),
+            read(&store, &real_key, "clawback-profile", code),
             "opt-in attested with the real key MUST verify"
         );
 
-        assert!(!store.verify_attested_trustline_clawback_opt_in(
-            &real_key,
-            &crate::approval::AttestationBinding::new("other", "stellar:testnet"),
-            network,
-            code,
-            issuer,
-            now
-        ));
+        assert!(!read(&store, &real_key, "other", code));
         // Wrong key → rejected (the core forged-consent defence).
         assert!(
-            !store.verify_attested_trustline_clawback_opt_in(
-                &wrong_key,
-                &crate::approval::AttestationBinding::new("clawback-profile", "stellar:testnet"),
-                network,
-                code,
-                issuer,
-                now
-            ),
+            !read(&store, &wrong_key, "clawback-profile", code),
             "a blob verified under the WRONG key must be rejected"
         );
 
         // Wrong (network, code, issuer) → digest differs → rejected.
         assert!(
-            !store.verify_attested_trustline_clawback_opt_in(
-                &real_key,
-                &crate::approval::AttestationBinding::new("clawback-profile", "stellar:testnet"),
-                network,
-                "EURC",
-                issuer,
-                now
-            ),
+            !read(&store, &real_key, "clawback-profile", "EURC"),
             "a different asset code must not match the attested digest"
         );
 
@@ -9829,14 +9846,7 @@ user_handle = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
             )
             .unwrap();
         assert!(
-            !forged_store.verify_attested_trustline_clawback_opt_in(
-                &real_key,
-                &crate::approval::AttestationBinding::new("clawback-profile", "stellar:testnet"),
-                network,
-                code,
-                issuer,
-                now
-            ),
+            !read(&forged_store, &real_key, "clawback-profile", code),
             "a blob forged with a non-keyring key must be rejected under the real key"
         );
     }

@@ -1,0 +1,4 @@
+- `stellar_dex_quote` accepts the `chain_id` `stellar:mainnet` that its schema names, and selects the mainnet Soroswap router as for `stellar:pubnet`. Previously, it refused the name with `dex.quote.unrecognised_network`. The library functions of `stellar-agent-dex` that take a network name accept it too.
+- The `stellar_dex_quote` schema and the refusals `dex.quote.unrecognised_network` and `dex.unrecognised_network` name all three accepted CAIP-2 values: `stellar:testnet`, `stellar:pubnet`, and `stellar:mainnet`.
+- `stellar_dex_trade` on a standard testnet profile refuses `stellar:mainnet` as a `chain_id` mismatch. Previously, it refused the name with `dex.unrecognised_network`.
+- The documentation states that `stellar_dex_quote` does not verify the router WASM hash; only `stellar_dex_trade` and `trade` do.

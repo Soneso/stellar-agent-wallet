@@ -2682,7 +2682,7 @@ async fn signed_origin_resign_before_challenge_refuses_stale_listener() {
     assert_eq!(body["error"], "approval.listener_policy_stale");
     assert_eq!(
         body["message"],
-        "The approval listener serves an earlier owner-signed mainnet policy; restart it under the current policy."
+        "The approval listener serves an earlier owner-signed protected policy; restart it under the current policy."
     );
     assert!(body.get("challenge").is_none());
     let (status, body) = so
@@ -2706,7 +2706,7 @@ async fn signed_origin_resign_before_challenge_refuses_stale_listener() {
 #[serial_test::serial]
 async fn local_inbox_refuses_consent_under_signed_origin() {
     const MESSAGE: &str =
-        "The owner-signed policy serves mainnet consent at its approval origin; approve there.";
+        "The owner-signed policy serves protected consent at its approval origin; approve there.";
     {
         let mut fixture = MainnetConsentFixture::new("local-refusal-start");
         let entry = fixture.payment(600_000);

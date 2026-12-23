@@ -346,9 +346,7 @@ pub enum RemoteServeStartError {
     #[error("{0}")]
     Tls(#[from] TlsProvisionError),
     /// Protected remote consent requires a signed approval origin.
-    #[error(
-        "Mainnet consent uses the local passkey page; remote approval is unavailable for mainnet."
-    )]
+    #[error("{}", ApprovalFailure::MainnetRemoteUnsupported)]
     MainnetPresenceUnsupported,
     /// The TLS certificate/key could not be loaded into a `rustls`
     /// `ServerConfig`.

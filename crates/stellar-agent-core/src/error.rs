@@ -785,16 +785,16 @@ pub enum ApprovalFailure {
         /// Non-secret operator-facing diagnostic.
         detail: String,
     },
-    /// A mainnet consent lacks a verified WebAuthn assertion from an approval
+    /// A protected consent lacks a verified WebAuthn assertion from an approval
     /// credential in the owner-signed policy: a terminal, local-HMAC or
-    /// remote approval reached a mainnet binding.
+    /// remote approval reached a protected profile.
     ///
     /// # Wire code
     ///
     /// `"approval.presence_required"`.
     #[error("{}", Self::PRESENCE_REQUIRED)]
     PresenceRequired,
-    /// A mainnet presence assertion is malformed, names a credential the
+    /// A presence assertion is malformed, names a credential the
     /// signed policy does not list, or fails a signature, challenge, origin
     /// or flag check.
     ///
@@ -829,7 +829,7 @@ pub enum ApprovalFailure {
     /// `"approval.presence_consumed"`.
     #[error("{}", Self::PRESENCE_CONSUMED)]
     PresenceConsumed,
-    /// The current owner-signed mainnet approval policy cannot be loaded and
+    /// The current owner-signed protected policy cannot be loaded and
     /// verified, lists no approval credential, or differs from the policy the
     /// ceremony bound.
     ///
@@ -838,8 +838,8 @@ pub enum ApprovalFailure {
     /// `"approval.presence_policy_unavailable"`.
     #[error("{}", Self::PRESENCE_POLICY_UNAVAILABLE)]
     PresencePolicyUnavailable,
-    /// The policy-state lock that the current owner-signed mainnet approval
-    /// policy load requires stays busy through the final retry. The pin
+    /// The policy-state lock that the current owner-signed protected policy
+    /// load requires stays busy through the final retry. The pin
     /// freshness check has not run, so retrying the operation can succeed.
     ///
     /// # Wire code
@@ -875,7 +875,7 @@ pub enum ApprovalFailure {
         "The profile's remote approval rp_id is not the host of the owner-signed approval origin."
     )]
     OriginProfileMismatch,
-    /// A local consent page or command ceremony reached a mainnet consent
+    /// A local consent page or command ceremony reached a protected consent
     /// whose owner-signed policy names an approval origin, where only the
     /// signed origin serves consent.
     ///
@@ -921,7 +921,8 @@ pub enum ApprovalFailure {
     /// `"approval.presence_canceled"`.
     #[error("{}", Self::PRESENCE_CANCELED)]
     PresenceCanceled,
-    /// A remote approval surface reached a mainnet consent.
+    /// A remote approval surface without a signed approval origin reached a
+    /// protected consent.
     ///
     /// # Wire code
     ///
@@ -1003,26 +1004,27 @@ impl ApprovalFailure {
         }
     }
 
-    const PRESENCE_REQUIRED: &'static str = "Mainnet consent requires a verified assertion from an approval credential in the owner-signed policy; use the local passkey approval page.";
+    const PRESENCE_REQUIRED: &'static str = "Protected consent requires a verified assertion from an approval credential in the owner-signed policy; use the local passkey approval page.";
     const PRESENCE_INVALID: &'static str =
-        "The mainnet presence assertion is invalid; start a new approval ceremony.";
+        "The presence assertion is invalid; start a new approval ceremony.";
     const PRESENCE_CHANGED: &'static str =
         "The consent details have changed; reload the approval page and review them again.";
     const PRESENCE_EXPIRED: &'static str =
-        "The mainnet presence challenge has expired; start a new approval ceremony.";
-    const PRESENCE_CONSUMED: &'static str = "The mainnet presence challenge is unavailable or already used; start a new approval ceremony.";
-    const PRESENCE_POLICY_UNAVAILABLE: &'static str = "The current owner-signed mainnet approval policy cannot be verified; restore a valid policy and start a new approval ceremony.";
+        "The presence challenge has expired; start a new approval ceremony.";
+    const PRESENCE_CONSUMED: &'static str =
+        "The presence challenge is unavailable or already used; start a new approval ceremony.";
+    const PRESENCE_POLICY_UNAVAILABLE: &'static str = "The current owner-signed protected policy cannot be verified; restore a valid policy and start a new approval ceremony.";
     const PRESENCE_POLICY_BUSY: &'static str =
-        "The owner-signed mainnet approval policy is in use by another request; retry the request.";
-    const LISTENER_POLICY_STALE: &'static str = "The approval listener serves an earlier owner-signed mainnet policy; restart it under the current policy.";
+        "The owner-signed protected policy is in use by another request; retry the request.";
+    const LISTENER_POLICY_STALE: &'static str = "The approval listener serves an earlier owner-signed protected policy; restart it under the current policy.";
     const ORIGIN_SIGNED_REMOTE: &'static str =
-        "The owner-signed policy serves mainnet consent at its approval origin; approve there.";
-    const PRESENCE_BROWSER_REQUIRED: &'static str = "Mainnet consent requires a local browser with WebAuthn user verification; no approval is recorded.";
+        "The owner-signed policy serves protected consent at its approval origin; approve there.";
+    const PRESENCE_BROWSER_REQUIRED: &'static str = "Protected consent requires a local browser with WebAuthn user verification; no approval is recorded.";
     const PRESENCE_UNAVAILABLE: &'static str =
-        "The mainnet presence ceremony cannot start or complete; no approval is recorded.";
-    const PRESENCE_CANCELED: &'static str = "Mainnet consent is canceled; no approval is recorded.";
-    const MAINNET_REMOTE_UNSUPPORTED: &'static str =
-        "Mainnet consent uses the local passkey page; remote approval is unavailable for mainnet.";
+        "The presence ceremony cannot start or complete; no approval is recorded.";
+    const PRESENCE_CANCELED: &'static str =
+        "Protected consent is canceled; no approval is recorded.";
+    const MAINNET_REMOTE_UNSUPPORTED: &'static str = "Protected consent uses the local passkey page; remote approval requires a signed approval origin.";
 
     /// The fixed message of a presence refusal, the text its `Display`
     /// renders; `None` for every other failure.
@@ -7264,12 +7266,12 @@ mod tests {
             (
                 ApprovalFailure::PresenceRequired,
                 "approval.presence_required",
-                "Mainnet consent requires a verified assertion from an approval credential in the owner-signed policy; use the local passkey approval page.",
+                "Protected consent requires a verified assertion from an approval credential in the owner-signed policy; use the local passkey approval page.",
             ),
             (
                 ApprovalFailure::PresenceInvalid,
                 "approval.presence_invalid",
-                "The mainnet presence assertion is invalid; start a new approval ceremony.",
+                "The presence assertion is invalid; start a new approval ceremony.",
             ),
             (
                 ApprovalFailure::PresenceChanged,
@@ -7279,27 +7281,27 @@ mod tests {
             (
                 ApprovalFailure::PresenceExpired,
                 "approval.presence_expired",
-                "The mainnet presence challenge has expired; start a new approval ceremony.",
+                "The presence challenge has expired; start a new approval ceremony.",
             ),
             (
                 ApprovalFailure::PresenceConsumed,
                 "approval.presence_consumed",
-                "The mainnet presence challenge is unavailable or already used; start a new approval ceremony.",
+                "The presence challenge is unavailable or already used; start a new approval ceremony.",
             ),
             (
                 ApprovalFailure::PresencePolicyUnavailable,
                 "approval.presence_policy_unavailable",
-                "The current owner-signed mainnet approval policy cannot be verified; restore a valid policy and start a new approval ceremony.",
+                "The current owner-signed protected policy cannot be verified; restore a valid policy and start a new approval ceremony.",
             ),
             (
                 ApprovalFailure::PresencePolicyBusy,
                 "approval.presence_policy_busy",
-                "The owner-signed mainnet approval policy is in use by another request; retry the request.",
+                "The owner-signed protected policy is in use by another request; retry the request.",
             ),
             (
                 ApprovalFailure::ListenerPolicyStale,
                 "approval.listener_policy_stale",
-                "The approval listener serves an earlier owner-signed mainnet policy; restart it under the current policy.",
+                "The approval listener serves an earlier owner-signed protected policy; restart it under the current policy.",
             ),
             (
                 ApprovalFailure::CertPinMismatch,
@@ -7314,7 +7316,7 @@ mod tests {
             (
                 ApprovalFailure::OriginSignedRemote,
                 "approval.origin_signed_remote",
-                "The owner-signed policy serves mainnet consent at its approval origin; approve there.",
+                "The owner-signed policy serves protected consent at its approval origin; approve there.",
             ),
             (
                 ApprovalFailure::ListenerBusy,
@@ -7324,22 +7326,22 @@ mod tests {
             (
                 ApprovalFailure::PresenceBrowserRequired,
                 "approval.presence_browser_required",
-                "Mainnet consent requires a local browser with WebAuthn user verification; no approval is recorded.",
+                "Protected consent requires a local browser with WebAuthn user verification; no approval is recorded.",
             ),
             (
                 ApprovalFailure::PresenceUnavailable,
                 "approval.presence_unavailable",
-                "The mainnet presence ceremony cannot start or complete; no approval is recorded.",
+                "The presence ceremony cannot start or complete; no approval is recorded.",
             ),
             (
                 ApprovalFailure::PresenceCanceled,
                 "approval.presence_canceled",
-                "Mainnet consent is canceled; no approval is recorded.",
+                "Protected consent is canceled; no approval is recorded.",
             ),
             (
                 ApprovalFailure::MainnetRemoteUnsupported,
                 "approval.mainnet_remote_unsupported",
-                "Mainnet consent uses the local passkey page; remote approval is unavailable for mainnet.",
+                "Protected consent uses the local passkey page; remote approval requires a signed approval origin.",
             ),
             (
                 ApprovalFailure::ConsentUndelivered {

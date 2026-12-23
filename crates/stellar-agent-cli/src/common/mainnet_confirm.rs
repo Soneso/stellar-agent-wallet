@@ -1940,7 +1940,7 @@ pub(crate) mod tests {
                     ApprovalFailure::PresenceBrowserRequired,
                 )),
                 "approval.presence_browser_required",
-                "Mainnet consent requires a local browser with WebAuthn user verification; no approval is recorded.",
+                "Protected consent requires a local browser with WebAuthn user verification; no approval is recorded.",
             ),
             (
                 CliAuthorityRefusal::Refusal(MainnetRefusal::Denied {

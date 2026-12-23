@@ -51,7 +51,7 @@ use stellar_agent_core::approval::store::{PendingApproval, PendingApprovalStore}
 use stellar_agent_core::approval::user_id::process_uid_for_attestation;
 use stellar_agent_core::approval::{
     AttestationBinding, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, DEFAULT_TTL_MS,
-    load_attestation_key, open_with_retry,
+    approve_hint, load_attestation_key, open_with_retry,
 };
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{InternalError, NetworkError, WalletError};
@@ -369,19 +369,15 @@ impl<'a> TrustlineRun<'a> {
         let Ok(store) = self.approvals() else {
             return false;
         };
-        let network = profile.chain_id.caip2_str();
-        let binding = AttestationBinding::new(self.name, network);
-        if profile.protection_requirements().is_protected() {
-            return policy.is_some_and(|policy| {
-                store
-                    .verify_mainnet_trustline_clawback_opt_in(
-                        key, &binding, code, issuer, policy, now_ms,
-                    )
-                    .unwrap_or(false)
-            });
-        }
-        store
-            .verify_attested_trustline_clawback_opt_in(key, &binding, network, code, issuer, now_ms)
+        store.verified_trustline_clawback_opt_in(
+            key,
+            &AttestationBinding::new(self.name, profile.chain_id.caip2_str()),
+            profile.protection_requirements(),
+            policy,
+            code,
+            issuer,
+            now_ms,
+        )
     }
 
     /// Refuses when no valid opt-in is left for the clawback-enabled issuer
@@ -442,9 +438,10 @@ impl<'a> TrustlineRun<'a> {
             "opt_in_approval": {
                 "approval_nonce": entry.approval_nonce,
                 "expires_at_unix_ms": entry.expires_at_unix_ms,
-                "instructions": "Run `stellar-agent approve \
-                    --id <approval_nonce>` to record the \
-                    clawback opt-in, then re-invoke trustline.",
+                "instructions": format!(
+                    "Run `{}` to record the clawback opt-in, then re-invoke trustline.",
+                    approve_hint(&entry.approval_nonce, self.name)
+                ),
             },
         });
         store.insert(entry, now_ms)?;
@@ -2180,7 +2177,7 @@ pub(crate) mod tests {
                 oracle_rpc.report(stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE);
             }
             let oracle = oracle_rpc.serve().await;
-            let name = format!("trustline-witness-{case:?}").to_ascii_lowercase();
+            let name = format!("trustline witness {case:?}").to_ascii_lowercase();
             let (mut profile, from, _dir, _home) = seeded_trustline_profile(&name, &primary.uri());
             profile.oracle_provider_url = if matches!(case, Case::Skipped) {
                 None
@@ -4245,12 +4242,21 @@ pub(crate) mod tests {
         }
     }
 
-    /// Consents to the opt-in the refused run in `refused` parked.
+    /// Consents to the opt-in the refused run in `refused` parked. The answer
+    /// holds the whole command, with a name that has a space in quotes.
     async fn approve_opt_in(name: &str, refused: &serde_json::Value, yes: bool) {
+        let opt_in = &refused["data"]["opt_in_approval"];
+        let nonce = opt_in["approval_nonce"].as_str().unwrap();
+        let quote = if name.contains(' ') { "'" } else { "" };
+        assert_eq!(
+            opt_in["instructions"],
+            format!(
+                "Run `stellar-agent approve --id {nonce} --profile {quote}{name}{quote}` to record \
+                 the clawback opt-in, then re-invoke trustline."
+            )
+        );
         let code = crate::commands::approve::run::run(crate::commands::approve::run::RunArgs {
-            id: refused["data"]["opt_in_approval"]["approval_nonce"]
-                .as_str()
-                .map(str::to_owned),
+            id: Some(nonce.to_owned()),
             profile: Some(name.to_owned()),
             yes,
             open_by_operator: false,

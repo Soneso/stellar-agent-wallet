@@ -249,7 +249,7 @@ review of the rebuilt protocol.
   - Token inputs are SEP-41/SAC canonicalized; ambiguous inputs (bare code, non-canonicalizing code+issuer) are refused before signing.
   - The swap deadline is a Unix timestamp that the wallet sets 300 seconds ahead after settling open reservations and before checking the router pin when the caller omits it. A deadline at or before the current time, or more than 3600 seconds ahead, is refused.
   - The swap path is an explicit address vector; it is never auto-routed.
-  - Soroswap is the only wired venue; routes through an un-allowlisted venue are refused, and the router WASM pin is verified first.
+  - Soroswap is the only wired venue; routes through an un-allowlisted venue are refused. `trade` verifies the router WASM pin before it reads the router; `stellar_dex_quote` does not verify it.
   - The Soroswap aggregator, Aquarius/Phoenix execution, classic SDEX limit orders (`CreatePassiveSellOffer`), and oracle price-deviation checks are out of scope.
 
 ### DeFindex: vault (`vault`)

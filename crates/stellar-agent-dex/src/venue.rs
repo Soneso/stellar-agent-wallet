@@ -144,11 +144,22 @@ mod tests {
     }
 
     #[test]
-    fn soroswap_pubnet_router_is_allowed() {
-        assert!(
-            check_venue_allowed(SOROSWAP_ROUTER_ADDRESS_PUBNET, "stellar:pubnet").is_ok(),
-            "Soroswap pubnet router must be on the allowlist"
-        );
+    fn pubnet_allowlist_holds_only_the_soroswap_router() {
+        for network in ["stellar:pubnet", "stellar:mainnet"] {
+            assert_eq!(
+                allowlist_for_network(network),
+                Some(["CAG5LRYQ5JVEUI5TEID72EYOVX44TTUJT5BQR2J6J77FH65PCCFAJDDH"].as_slice()),
+                "{network}"
+            );
+            assert!(
+                check_venue_allowed(
+                    "CAG5LRYQ5JVEUI5TEID72EYOVX44TTUJT5BQR2J6J77FH65PCCFAJDDH",
+                    network
+                )
+                .is_ok(),
+                "{network}"
+            );
+        }
     }
 
     #[test]

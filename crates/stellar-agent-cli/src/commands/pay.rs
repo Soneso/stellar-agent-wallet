@@ -6798,8 +6798,8 @@ pub(crate) mod tests {
             bound_recorders_on_this_thread, submission_kinds_on_this_thread,
         };
         use crate::common::mainnet_write_fixture::{
-            AGENT_SEED, AGENT_VAR, DESTINATION, ISSUER, MainnetFixture, PinnedClock, Spec,
-            assert_no_invalidation, balance_floor, install_ledger_double, minimum_reserve,
+            AGENT_SEED, AGENT_VAR, DESTINATION, ISSUER, MainnetFixture, OWNER_VAR, PinnedClock,
+            Spec, assert_no_invalidation, balance_floor, install_ledger_double, minimum_reserve,
             open_authorizations_of, pay_rule, pay_rule_capped, refusal_warnings,
         };
         use crate::common::signer_ceremony::signer_resolutions_on_this_thread;
@@ -8182,27 +8182,51 @@ pub(crate) mod tests {
             assert!(fixture.primary_methods().await.is_empty());
         }
 
-        /// Engine proofs: a signed policy without a `[mainnet]` table refuses
-        /// with the message naming the table and the ceremony step, before
-        /// any confirmation entry.
+        /// Engine proofs: a signed policy without a protections table refuses
+        /// with the message naming both spellings and the ceremony steps in
+        /// their order, before any confirmation entry, on an installation with
+        /// and without an enablement.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
         async fn a_policy_without_the_mainnet_table_refuses() {
-            let fixture = Spec::new("mainnet-pay-pre-enable")
-                .pre_enable()
-                .build()
-                .await;
+            use crate::commands::profile::sign_policy;
+            for enabled in [false, true] {
+                let spec = Spec::new("mainnet-pay-no-table");
+                let spec = if enabled { spec } else { spec.pre_enable() };
+                let fixture = spec.build().await;
+                if enabled {
+                    let path = fixture.policy_path();
+                    let raw = std::fs::read_to_string(&path).unwrap();
+                    let mut body: toml_edit::DocumentMut = raw.parse().unwrap();
+                    body.remove("mainnet").unwrap();
+                    std::fs::write(&path, body.to_string()).unwrap();
+                    let signed = sign_policy::run(&sign_policy::SignPolicyArgs {
+                        previous_owner_secret_env: None,
+                        profile: Some(fixture.name.to_owned()),
+                        secret_env: OWNER_VAR.to_owned(),
+                        file: None,
+                    })
+                    .await;
+                    assert_eq!(signed, 0, "the policy without the table is signed");
+                }
 
-            let run = run(&fixture, &memo_args(&fixture)).await;
+                let run = run(&fixture, &memo_args(&fixture)).await;
 
-            assert_refused_before_confirmation(&fixture, &run, "network.mainnet_write_forbidden")
+                assert_refused_before_confirmation(
+                    &fixture,
+                    &run,
+                    "network.mainnet_write_forbidden",
+                )
                 .await;
-            assert!(run.message().contains("[mainnet]"), "{}", run.message());
-            assert!(
-                run.message().contains("profile enable-mainnet"),
-                "{}",
-                run.message()
-            );
+                assert_eq!(
+                    run.message(),
+                    "pay on mainnet requires a signed policy with a [protections] or [mainnet] \
+                     table; run profile enable-mainnet (a first enablement needs a signed \
+                     version 2 policy, an existing one needs --rotate), complete the [mainnet] \
+                     table that it adds, then run profile sign-policy",
+                    "enabled: {enabled}"
+                );
+            }
         }
 
         /// Engine proofs: without the enablement nonce entry the enablement
@@ -8494,7 +8518,7 @@ pub(crate) mod tests {
                         r#"{"ok":false,"error":{"code":"wallet.clock_error","message":"system clock error: wallet clock error: policy clock unavailable (test injection)"},"request_id":"guard"}"#
                     }
                     _ => {
-                        r#"{"ok":false,"error":{"code":"approval.presence_browser_required","message":"Mainnet consent requires a local browser with WebAuthn user verification; no approval is recorded."},"request_id":"guard"}"#
+                        r#"{"ok":false,"error":{"code":"approval.presence_browser_required","message":"Protected consent requires a local browser with WebAuthn user verification; no approval is recorded."},"request_id":"guard"}"#
                     }
                 };
                 assert_eq!(envelope, serde_json::from_str::<Value>(expected).unwrap());

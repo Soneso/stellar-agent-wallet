@@ -704,29 +704,6 @@ pub(super) fn policy_denial_result(err: &WalletError) -> Option<CallToolResult> 
     ))
 }
 
-/// Reads an unresolved submission out of a DeFi adapter error, or `None`.
-fn unresolved_from_defi(
-    error: &stellar_agent_defi::adapter::DefiAdapterError,
-) -> Option<UnresolvedSubmission<'_>> {
-    match error {
-        stellar_agent_defi::adapter::DefiAdapterError::SubmissionUnresolved {
-            wire_code,
-            message,
-            tx_hash,
-            envelope_hash,
-            timeout_seconds,
-        } => Some(UnresolvedSubmission {
-            request: None,
-            wire_code,
-            message,
-            tx_hash: tx_hash.as_deref(),
-            envelope_hash: envelope_hash.as_deref(),
-            timeout_seconds: *timeout_seconds,
-        }),
-        _ => None,
-    }
-}
-
 /// Renders a DeFi submit failure as a tool result.
 ///
 /// A policy denial renders as the dispatch gate renders one. A mainnet refusal
@@ -752,7 +729,7 @@ pub(super) fn defi_submit_error_result(
         DefiAdapterError::SigningRefusal { wire_code, message } => {
             Envelope::err_raw(*wire_code, message.clone())
         }
-        _ => match unresolved_from_defi(inner) {
+        _ => match UnresolvedSubmission::from_defi(inner) {
             Some(unresolved) => unresolved.envelope(RECONCILE_TOOL),
             None => Envelope::err_raw(fallback_code, inner.to_string()),
         },
@@ -1942,10 +1919,24 @@ mod tests {
                 envelope.source(),
                 stellar_xdr::ClaimPredicate::Unconditional,
             )],
-            "stellar_trustline" => vec![(
-                account_ledger_key_xdr(TRUSTLINE_ISSUER),
-                account_entry_xdr_with_seq(TRUSTLINE_ISSUER, 100_000_000, 0, ACCOUNT_SEQUENCE),
-            )],
+            "stellar_trustline" => {
+                use stellar_xdr::{
+                    AccountFlags, LedgerEntryData, Limits, ReadXdr as _, WriteXdr as _,
+                };
+                let mut issuer = LedgerEntryData::from_xdr_base64(
+                    account_entry_xdr_with_seq(TRUSTLINE_ISSUER, 100_000_000, 0, ACCOUNT_SEQUENCE),
+                    Limits::none(),
+                )
+                .unwrap();
+                let LedgerEntryData::Account(account) = &mut issuer else {
+                    panic!("account expected")
+                };
+                account.flags = AccountFlags::ClawbackEnabledFlag as u32;
+                vec![(
+                    account_ledger_key_xdr(TRUSTLINE_ISSUER),
+                    issuer.to_xdr_base64(Limits::none()).unwrap(),
+                )]
+            }
             _ => vec![],
         };
         FloorRpc::healthy(envelope.source(), entries)
@@ -2213,6 +2204,8 @@ mod tests {
         }
     }
 
+    /// The trustline's issuer has clawback enabled, so its preparation first
+    /// needs the owner's presence-backed opt-in.
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial(mainnet_clock)]
@@ -2255,7 +2248,26 @@ mod tests {
                     args["asset"] = format!("USD:{TRUSTLINE_ISSUER}").into();
                     args["limit_stroops"] = "10".into();
                 }
-                let prepared = value(&call_direct(&server, tool, args.clone()).await);
+                let mut prepared = value(&call_direct(&server, tool, args.clone()).await);
+                if tool == "stellar_trustline" {
+                    assert_eq!(
+                        prepared["error"]["code"], "trustline.clawback_opt_in_required",
+                        "{prepared}"
+                    );
+                    let inbox = PendingApprovalStore::open(fixture.store_path()).unwrap();
+                    let pending =
+                        inbox.snapshot(stellar_agent_core::timefmt::now_unix_ms().unwrap());
+                    let opt_in = inbox.get(&pending[0].approval_nonce).unwrap().clone();
+                    drop(inbox);
+                    crate::tools::common::tests::attest_with(
+                        &server, &opt_in, "operator", chain, true,
+                    );
+                    prepared = value(&call_direct(&server, tool, args.clone()).await);
+                    assert_eq!(
+                        prepared["ok"], true,
+                        "the opt-in counts under the current signed policy: {prepared}"
+                    );
+                }
                 let data = &prepared["data"];
                 let operations =
                     OperationStatus::new(&server.window_store, server.security_profile());

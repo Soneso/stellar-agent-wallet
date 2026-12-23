@@ -63,15 +63,15 @@
 //! retained operation opened protected or that detached recovery material
 //! records, runs the steps above only after the enablement verifies, with
 //! clients built from the profile whose primary and oracle hosts the signed
-//! policy binds. When the signed policy has a `[mainnet]` table and the
-//! enablement does not verify, the verb refuses with
+//! policy binds. When the signed policy has a `[protections]` or `[mainnet]`
+//! table and the enablement does not verify, the verb refuses with
 //! `profile.mainnet_enablement_invalid` before any client is built. When the
 //! owner key or the signed policy does not load and the installation holds an
 //! enablement nonce, or its nonce entry is unreadable, the verb refuses with
 //! that load's code before any client is built. A profile without an
-//! enablement record, because its verified policy has no `[mainnet]` table
-//! or its installation holds no enablement nonce, runs no reconciliation,
-//! recovery or release, and `--retry-recovery` has no effect. A protected
+//! enablement record, because its verified policy has no `[protections]` or
+//! `[mainnet]` table or its installation holds no enablement nonce, runs no
+//! reconciliation, recovery or release, and `--retry-recovery` has no effect. A protected
 //! testnet target under a profile whose current requirements are standard
 //! runs none of them either, without the check, and its stored provenance
 //! stays as it opened. Every wallet-owned mainnet transaction and every

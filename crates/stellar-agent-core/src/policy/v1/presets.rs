@@ -59,6 +59,7 @@ use super::mainnet_minimum::{
 };
 use super::value::asset_normalise;
 use crate::amount::STELLAR_DECIMALS;
+use crate::build_info::MAINNET_WRITE;
 use crate::profile::caip2::Caip2;
 use serde::Serialize;
 use toml_edit::{DocumentMut, InlineTable, Item, Value};
@@ -136,7 +137,7 @@ const PAYMENT_TOOLS: [&str; 4] = [
 /// The payment tools whose rules carry the balance floor.
 const FLOOR_TOOLS: [&str; 2] = ["stellar_pay", "stellar_pay_commit"];
 
-/// The x402 tools. Off mainnet they evaluate without an account view.
+/// The x402 tools. Without mainnet protections they evaluate without an account view.
 const X402_TOOLS: [&str; 2] = [
     "stellar_x402_create_payment",
     "stellar_x402_authenticated_payment",
@@ -1729,7 +1730,7 @@ pub struct ToolLimits {
     /// Every recipient a payment rule lists, with this tool's treatment.
     pub recipients: Vec<RecipientTreatment>,
     /// Whether the tool denies every call: an x402 rule with a balance floor
-    /// off mainnet, where x402 tools evaluate without an account view.
+    /// on a standard profile, where x402 tools evaluate without an account view.
     pub denies_every_call: bool,
 }
 
@@ -2257,7 +2258,7 @@ struct ToolView {
     /// A payment beyond the budget requests approval, as the evaluation on
     /// a protected profile decides.
     budget_escalates: bool,
-    /// An x402 rule with a floor denies every call off mainnet.
+    /// An x402 rule with a floor denies every call on a standard profile.
     blocked: bool,
     /// The treatment of an address in no list.
     unlisted: Treatment,
@@ -2999,9 +3000,8 @@ fn tool_view(
                 });
             (stroops_of(u.get("per_tx_stroops")), period)
         });
-    let blocked = X402_TOOLS.contains(&tool)
-        && rule.of_kind("balance_floor").next().is_some()
-        && !Caip2::from_passphrase(passphrase).is_some_and(Caip2::is_mainnet);
+    let blocked =
+        X402_TOOLS.contains(&tool) && rule.of_kind("balance_floor").next().is_some() && !protected;
     // A `require_approval` rule escalates every call it does not deny.
     let decision = if rule.decision == "require_approval" {
         "require_approval"
@@ -3093,10 +3093,9 @@ fn amount_string(stroops: Option<i128>) -> Option<String> {
 /// naming the tools that carry it.
 ///
 /// Above the threshold the evaluation requires approval. What the tool then
-/// does depends on the network and the build: with mainnet writes, a mainnet
-/// call without an approval proof returns a pending approval; a build without
-/// mainnet writes refuses every mainnet payment; on another network the tool
-/// refuses a call that requires approval.
+/// does depends on the network and the build: a build without mainnet writes
+/// refuses every mainnet payment; every other call without an approval proof
+/// returns a pending approval, on standard and protected testnet too.
 fn x402_approval_notes(views: &[ToolView], asset: &str, mainnet: bool) -> Vec<String> {
     let mut thresholds: Vec<(i128, Vec<&str>)> = Vec::new();
     let paying = |v: &&ToolView| X402_TOOLS.contains(&v.tool.as_str()) && !v.blocked;
@@ -3119,11 +3118,14 @@ fn x402_approval_notes(views: &[ToolView], asset: &str, mainnet: bool) -> Vec<St
             None => thresholds.push((threshold, vec![&view.tool])),
         }
     }
-    let clause = match (mainnet, cfg!(feature = "mainnet-write")) {
-        (true, true) => "without an approval proof, a call above it returns a pending approval",
-        (true, false) => "this build has no mainnet writes and refuses every mainnet payment",
-        (false, _) => "on this network a call above it is refused",
+    let clause = |pending| {
+        if mainnet && !MAINNET_WRITE {
+            "this build has no mainnet writes and refuses every mainnet payment"
+        } else {
+            pending
+        }
     };
+    let above = clause("without an approval proof, a call above it returns a pending approval");
     let verb = |tools: &[&str]| {
         if tools.len() > 1 {
             "require"
@@ -3135,7 +3137,7 @@ fn x402_approval_notes(views: &[ToolView], asset: &str, mainnet: bool) -> Vec<St
         .into_iter()
         .map(|(threshold, tools)| {
             format!(
-                "{} {} approval above {} {}: {clause}.",
+                "{} {} approval above {} {}: {above}.",
                 tools.join(" and "),
                 verb(&tools),
                 format_amount(threshold),
@@ -3144,11 +3146,7 @@ fn x402_approval_notes(views: &[ToolView], asset: &str, mainnet: bool) -> Vec<St
         })
         .collect();
     if !every.is_empty() {
-        let clause = match (mainnet, cfg!(feature = "mainnet-write")) {
-            (true, true) => "without an approval proof, a call returns a pending approval",
-            (true, false) => "this build has no mainnet writes and refuses every mainnet payment",
-            (false, _) => "on this network such a call is refused",
-        };
+        let clause = clause("without an approval proof, a call returns a pending approval");
         notes.push(format!(
             "{} {} approval for every payment of {}: {clause}.",
             every.join(" and "),
@@ -3225,10 +3223,10 @@ pub fn total_bounds(body: &DocumentMut, network_passphrase: &str) -> Option<Vec<
 /// when its `kinds` select the recipient's kind. Its allowlist must also
 /// hold the recipient or, for an M or W address, its base G or C address. A
 /// rule without a counterparty criterion admits every recipient, reported as
-/// `unrestricted`. A rule's floor is its highest floor. On mainnet an x402
-/// floor is a funding condition on the payer's observed balance; off
-/// mainnet an x402 rule with a floor denies every call, since x402 tools
-/// evaluate there without an account view.
+/// `unrestricted`. A rule's floor is its highest floor. With mainnet
+/// protections an x402 floor is a funding condition on the payer's observed
+/// balance; without them an x402 rule with a floor denies every call, since
+/// x402 tools evaluate there without an account view.
 ///
 /// Period caps use one counter per normalized asset identifier
 /// (`asset_normalise`) and window. Total budgets use one counter per canonical
@@ -3255,9 +3253,10 @@ pub fn summarize(
 
 /// Summarizes policy bounds using the profile's actual network and effective protections.
 ///
-/// Protected profiles require approval beyond an unlisted budget. This describes
-/// policy requirements; runtime admission still determines which operations can run.
-/// Other fields follow [`summarize`], including network-specific x402 availability.
+/// Protected profiles require approval beyond an unlisted budget and evaluate the
+/// balance floor of x402 tools. This describes policy requirements; runtime
+/// admission still determines which operations can run. Other fields follow
+/// [`summarize`].
 #[must_use]
 pub fn summarize_for_profile(
     body: &DocumentMut,
@@ -3625,7 +3624,7 @@ fn summarize_with_protection(
         ));
     }
     for (tool, _) in x402_floors.iter().filter(|(_, floored)| *floored) {
-        notes.push(if mainnet_chain {
+        notes.push(if protected {
             format!(
                 "{tool} pays only while the payer's native balance, less retained native \
                  reservations and the payment's native debit, stays at or above its balance \
@@ -3636,7 +3635,7 @@ fn summarize_with_protection(
         } else {
             format!(
                 "{tool} denies every call: its rule carries a balance floor, and x402 tools \
-                 evaluate without an account view off mainnet."
+                 evaluate without an account view on a standard profile."
             )
         });
     }
@@ -4191,7 +4190,7 @@ mod tests {
 
     /// Evaluates `payment` as its tool does: classic payments pass a fresh
     /// read of an account holding `balance` and the envelope fee `fee`; x402
-    /// payments pass that account view on mainnet and `None` off mainnet.
+    /// payments pass that account view on mainnet and `None` on standard testnet.
     fn evaluate_payment(
         engine: &PolicyEngineV1,
         payment: Payment<'_>,
@@ -4210,8 +4209,8 @@ mod tests {
             observed: &observed,
             effective_reservations_stroops: 0,
         };
-        // Mainnet x402 tools read the payer; elsewhere they evaluate
-        // without an account view.
+        // x402 tools read the payer on a protected profile; `net.profile()`
+        // is protected only on mainnet.
         if X402_TOOLS.contains(&payment.tool) {
             return engine
                 .evaluate_with_value(
@@ -5670,13 +5669,10 @@ mod tests {
                     "requires"
                 };
                 let clause = match (net, cfg!(feature = "mainnet-write")) {
-                    (Net::Mainnet, true) => {
-                        "without an approval proof, a call above it returns a pending approval"
-                    }
                     (Net::Mainnet, false) => {
                         "this build has no mainnet writes and refuses every mainnet payment"
                     }
-                    (Net::Testnet, _) => "on this network a call above it is refused",
+                    _ => "without an approval proof, a call above it returns a pending approval",
                 };
                 assert_eq!(
                     approval_notes(&net.summary(&body)),
@@ -6574,21 +6570,28 @@ mod tests {
                 }
                 // These clauses describe actual x402 runtime wiring, including
                 // on protected Testnet, independently of budget escalation.
-                for clause in ["balance_floor", "approval_above", "require_approval"] {
+                for (floored, approval) in [
+                    (true, None),
+                    (false, Some("approval_above")),
+                    (false, Some("require_approval")),
+                    (true, Some("approval_above")),
+                    (true, Some("require_approval")),
+                ] {
+                    let blocked = floored && !protected;
                     let base = listed_body(&derived("shop-week", false, true), &account(7));
                     let mut body = doc(&net.body(&edit_rules(&base, &X402_TOOLS, |criteria| {
                         criteria.retain(|c| {
-                            clause == "approval_above"
+                            approval == Some("approval_above")
                                 || c.as_inline_table().unwrap()["kind"].as_str()
                                     != Some("approval_above")
                         });
-                        if clause == "balance_floor" {
+                        if floored {
                             criteria.push(criterion(
                                 "{ kind = \"balance_floor\", min_stroops = \"100000000\" }",
                             ));
                         }
                     })));
-                    if clause == "require_approval" {
+                    if approval == Some("require_approval") {
                         for rule in body["rules"].as_array_of_tables_mut().unwrap().iter_mut() {
                             if X402_TOOLS.contains(&rule["match"]["tool"].as_str().unwrap()) {
                                 rule["decision"] = toml_edit::value("require_approval");
@@ -6599,38 +6602,41 @@ mod tests {
                     for tool in X402_TOOLS {
                         assert_eq!(
                             tool_limits(&summary, tool).denies_every_call,
-                            clause == "balance_floor" && net == Net::Testnet,
-                            "{net:?} {setting:?} {clause} {tool}"
+                            blocked,
+                            "{net:?} {setting:?} {floored} {approval:?} {tool}"
                         );
                     }
-                    if clause == "balance_floor" {
+                    if floored {
                         for tool in X402_TOOLS {
-                            let expected = if net == Net::Mainnet {
+                            let expected = if protected {
                                 format!(
                                     "{tool} pays only while the payer's native balance, less retained native reservations and the payment's native debit, stays at or above its balance floor. Below it a call refuses account.floor_refused, and without the window's native coverage marker account.unread."
                                 )
                             } else {
                                 format!(
-                                    "{tool} denies every call: its rule carries a balance floor, and x402 tools evaluate without an account view off mainnet."
+                                    "{tool} denies every call: its rule carries a balance floor, and x402 tools evaluate without an account view on a standard profile."
                                 )
                             };
                             assert!(summary.notes.contains(&expected), "{summary:?}");
                         }
-                    } else {
+                    }
+                    if blocked {
+                        assert!(
+                            !summary.notes.iter().any(|note| {
+                                note.contains(" approval above ")
+                                    || note.contains(" approval for every payment")
+                            }),
+                            "{summary:?}"
+                        );
+                    } else if let Some(clause) = approval {
                         let runtime = match (net, crate::build_info::MAINNET_WRITE, clause) {
                             (Net::Mainnet, false, _) => {
                                 "this build has no mainnet writes and refuses every mainnet payment"
                             }
-                            (Net::Mainnet, true, "approval_above") => {
+                            (_, _, "approval_above") => {
                                 "without an approval proof, a call above it returns a pending approval"
                             }
-                            (Net::Mainnet, true, _) => {
-                                "without an approval proof, a call returns a pending approval"
-                            }
-                            (Net::Testnet, _, "approval_above") => {
-                                "on this network a call above it is refused"
-                            }
-                            (Net::Testnet, _, _) => "on this network such a call is refused",
+                            _ => "without an approval proof, a call returns a pending approval",
                         };
                         let requirement = if clause == "approval_above" {
                             "approval above 70 USDC"

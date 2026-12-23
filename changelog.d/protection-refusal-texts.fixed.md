@@ -1,0 +1,4 @@
+- The refusal of a CLI payment, claim, trustline or account creation on mainnet whose signed policy has no protections table names both accepted tables, `[protections]` and `[mainnet]`. It says that a first `profile enable-mainnet` needs a signed version 2 policy, that an existing enablement needs `--rotate`, and that the command adds the `[mainnet]` table. The refusal of a policy that changed during the command names the profile's enablement.
+- The policy summary says that an x402 payment that requires approval returns a pending approval on testnet. It said that the payment is refused.
+- On a testnet profile with mainnet protections, the policy summary treats the balance floor of an x402 rule as a condition on the balance, because an approval rule beside it still asks for an approval. It said that the rule denies every call.
+- The help of `pay` says that its staged modes refuse on a testnet profile with mainnet protections.

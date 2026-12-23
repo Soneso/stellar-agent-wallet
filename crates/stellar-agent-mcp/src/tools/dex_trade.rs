@@ -29,7 +29,8 @@
 //! - Tokens are canonicalised to their SAC addresses.
 //! - The swap deadline is bounded.
 //! - The venue allowlist is fail-closed.
-//! - The router WASM-hash pin is verified before any quote read.
+//! - The trade tool verifies the router WASM-hash pin before it reads a quote.
+//!   The quote tool does not verify it.
 //! - The trade tool exposes a typed preview.
 
 use rmcp::{
@@ -61,13 +62,14 @@ use crate::server::WalletServer;
 /// The refusal of a `chain_id` with no pinned Soroswap router. It names the
 /// accepted values and never the refused argument.
 const UNRECOGNISED_NETWORK_TEXT: &str = "dex.unrecognised_network: chain_id must name a network \
-                                         with a pinned Soroswap router (stellar:testnet or \
-                                         stellar:pubnet)";
+                                         with a pinned Soroswap router (stellar:testnet, \
+                                         stellar:pubnet or stellar:mainnet)";
 
 /// The quote tool's form of [`UNRECOGNISED_NETWORK_TEXT`].
 const QUOTE_UNRECOGNISED_NETWORK_TEXT: &str = "dex.quote.unrecognised_network: chain_id must name \
                                                a network with a pinned Soroswap router \
-                                               (stellar:testnet or stellar:pubnet)";
+                                               (stellar:testnet, stellar:pubnet or \
+                                               stellar:mainnet)";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Argument types
@@ -130,7 +132,8 @@ pub struct DexTradeArgs {
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct DexQuoteArgs {
-    /// CAIP-2 chain identifier: `stellar:testnet` or `stellar:mainnet`.
+    /// CAIP-2 chain identifier: `stellar:testnet`, `stellar:mainnet` or
+    /// `stellar:pubnet`. The last two select the same router.
     pub chain_id: String,
     /// Exact input token amount in native base units, as a decimal string
     /// (e.g. `"250000000"`). A raw JSON number is rejected (see
@@ -792,7 +795,16 @@ pub(crate) mod secondary_rule_tests {
             ("future", "too far"),
             ("missing", "no secondary"),
             ("same", "on a host other"),
-            ("chain", "chain_id mismatch"),
+            (
+                "stellar:pubnet",
+                "chain_id mismatch: invalid CAIP-2 chain_id argument: unknown CAIP-2 chain ID; \
+                 supported values: stellar:testnet, stellar:mainnet",
+            ),
+            (
+                "stellar:mainnet",
+                "chain_id mismatch: chain_id argument 'stellar:mainnet' does not match profile \
+                 chain_id 'stellar:testnet'",
+            ),
         ] {
             let mut args = trade_args("stellar:testnet", Some(&other_host));
             match case {
@@ -804,13 +816,13 @@ pub(crate) mod secondary_rule_tests {
                 "future" => args.deadline = Some(u64::MAX),
                 "missing" => args.secondary_rpc_url = None,
                 "same" => args.secondary_rpc_url = Some(rpc.uri()),
-                _ => args.chain_id = "stellar:pubnet".into(),
+                chain => args.chain_id = chain.into(),
             }
             let result = server.call_stellar_dex_trade(args).await;
-            if case == "chain" {
+            if case.starts_with("stellar:") {
                 let err = result.unwrap_err();
                 assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-                assert!(err.message.contains(expected));
+                assert_eq!(err.message, expected);
             } else {
                 let (code, message, _) =
                     crate::tools::common::assert_business_envelope(&result.unwrap());
@@ -864,7 +876,11 @@ pub(crate) mod secondary_rule_tests {
         let cases: [(&str, &str); 3] = [
             ("qty_in", "qty_in: not a valid decimal i128"),
             ("from_address", "from_address must be a C-strkey (contract)"),
-            ("chain_id", UNRECOGNISED_NETWORK_TEXT),
+            (
+                "chain_id",
+                "dex.unrecognised_network: chain_id must name a network with a pinned Soroswap \
+                 router (stellar:testnet, stellar:pubnet or stellar:mainnet)",
+            ),
         ];
         for (field, expected) in cases {
             let mut args = serde_json::json!({
@@ -935,8 +951,58 @@ pub(crate) mod secondary_rule_tests {
             .call_stellar_dex_quote(args)
             .await
             .expect_err("the chain is refused");
-        assert_eq!(err.message, QUOTE_UNRECOGNISED_NETWORK_TEXT);
+        assert_eq!(
+            err.message,
+            "dex.quote.unrecognised_network: chain_id must name a network with a pinned Soroswap \
+             router (stellar:testnet, stellar:pubnet or stellar:mainnet)"
+        );
         assert_no_marker_in_text(&format!("{err:?}"), CREDENTIAL_MARKER);
         assert!(rpc.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Both mainnet names quote from the mainnet router on a testnet profile.
+    /// The endpoint returns amounts for a call to that router only.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn dex_quote_reads_the_mainnet_router_for_both_mainnet_names() {
+        use stellar_agent_defi::scval::{contract_strkey_to_sc_address, encode_i128};
+        use stellar_xdr::{ScVal, ScVec};
+
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let router = contract_strkey_to_sc_address(
+            "CAG5LRYQ5JVEUI5TEID72EYOVX44TTUJT5BQR2J6J77FH65PCCFAJDDH",
+        )
+        .unwrap();
+        let rpc = stellar_agent_test_support::auth_tree_rpc::AuthTreeRpc::new(
+            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+            router.clone(),
+        )
+        .returns(move |invoke| {
+            if invoke.contract_address != router {
+                return ScVal::Void;
+            }
+            let amounts = vec![encode_i128(5), encode_i128(4)];
+            ScVal::Vec(Some(ScVec(amounts.try_into().unwrap())))
+        })
+        .start()
+        .await;
+        let server = testnet_server(&rpc.uri());
+        for chain_id in ["stellar:mainnet", "stellar:pubnet"] {
+            let result = server
+                .call_stellar_dex_quote(DexQuoteArgs {
+                    chain_id: chain_id.into(),
+                    qty_in: "5".into(),
+                    path: vec!["native".into(), "native".into()],
+                })
+                .await
+                .unwrap();
+            let text = &result.content[0].as_text().unwrap().text;
+            let quote: serde_json::Value = serde_json::from_str(text).unwrap();
+            assert_eq!(quote["expected_out"], "4", "{chain_id}: {quote}");
+            assert_eq!(quote["router_redacted"], "CAG5L...AJDDH", "{chain_id}");
+        }
     }
 }
