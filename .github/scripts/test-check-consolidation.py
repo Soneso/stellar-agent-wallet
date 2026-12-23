@@ -431,11 +431,10 @@ def case_r3_shrunk(m, tmp):
 def case_r3_moved(m, tmp):
     fixture = Fixture(m, tmp)
     moved = [{'crate': A, 'from': f'{A}:src/lib::fn gamma', 'to': f'{A}:src/moved::fn gamma', 'change': 'g'}]
-    fixture.change({LIB: SOURCE.replace(FEATURE + '\npub fn gamma() {}\n', 'mod moved;\n'),
-                    'crates/a/src/moved.rs': FEATURE + '\npub fn gamma() {}\n'}, moved=moved)
+    first = fixture.change({LIB: SOURCE.replace(FEATURE + '\npub fn gamma() {}\n', 'mod moved;\n'),
+                            'crates/a/src/moved.rs': FEATURE + '\npub fn gamma() {}\n'}, moved=moved)
     clean(fixture.pair_errors(), 'r3-moved-accept')
     clean(fixture.tree_errors(), 'r3-moved-accept covered')
-    first = fixture.git('rev-parse', 'HEAD')
     again = [{**moved[0], 'from': moved[0]['to'], 'to': f'{A}:src/again::fn gamma'}]
     fixture.change({LIB: SOURCE.replace(FEATURE + '\npub fn gamma() {}\n', 'mod again;\n'), 'crates/a/src/moved.rs': None,
                     'crates/a/src/again.rs': FEATURE + '\npub fn gamma() {}\n'}, moved=again)

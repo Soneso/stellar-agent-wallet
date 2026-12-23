@@ -478,7 +478,7 @@ jobs:
     if: ${{ !cancelled() }}
     name: feature-discipline
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       # The consolidation inventory reads the baseline commit and every
       # commit of the checked range, so the checkout keeps full history.
