@@ -61,6 +61,11 @@ fn keyring_platform_roundtrip() {
         vendor.starts_with("macOS Keychain Store"),
         "the macOS platform store is the Keychain, not {vendor}"
     );
+    #[cfg(target_os = "windows")]
+    assert!(
+        vendor.starts_with("Windows Credential Manager"),
+        "the Windows platform store is the Credential Manager, not {vendor}"
+    );
 
     let account = format!("round-trip-{}", std::process::id());
     let entry = Entry::new(SERVICE, &account).expect("the test entry opens");
