@@ -8494,7 +8494,7 @@ pub(crate) mod tests {
                         r#"{"ok":false,"error":{"code":"wallet.clock_error","message":"system clock error: wallet clock error: policy clock unavailable (test injection)"},"request_id":"guard"}"#
                     }
                     _ => {
-                        r#"{"ok":false,"error":{"code":"approval.presence_browser_required","message":"Mainnet consent requires a local browser with WebAuthn user verification; no approval is recorded."},"request_id":"guard"}"#
+                        r#"{"ok":false,"error":{"code":"approval.presence_browser_required","message":"Protected consent requires a local browser with WebAuthn user verification; no approval is recorded."},"request_id":"guard"}"#
                     }
                 };
                 assert_eq!(envelope, serde_json::from_str::<Value>(expected).unwrap());

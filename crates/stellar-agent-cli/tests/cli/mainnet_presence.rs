@@ -429,7 +429,7 @@ fn mainnet_presence_stdin_cannot_supply_signed_authority() {
         );
         assert_eq!(
             json["error"]["message"],
-            "Mainnet consent requires a local browser with WebAuthn user verification; no approval is recorded."
+            "Protected consent requires a local browser with WebAuthn user verification; no approval is recorded."
         );
         assert!(
             stderr.contains(

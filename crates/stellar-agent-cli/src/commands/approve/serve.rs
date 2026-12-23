@@ -661,7 +661,7 @@ pub(crate) mod tests {
             (
                 PresenceStartRefusal::PolicyUnavailable,
                 "approval.presence_policy_unavailable",
-                "The current owner-signed mainnet approval policy cannot be verified; restore a \
+                "The current owner-signed protected policy cannot be verified; restore a \
                  valid policy and start a new approval ceremony.",
             ),
             (
@@ -672,7 +672,7 @@ pub(crate) mod tests {
             (
                 PresenceStartRefusal::Unavailable,
                 "approval.presence_unavailable",
-                "The mainnet presence ceremony cannot start or complete; no approval is recorded.",
+                "The presence ceremony cannot start or complete; no approval is recorded.",
             ),
         ] {
             let error = start_error_to_wallet_error(&ServeStartError::Presence(refusal));
@@ -1249,7 +1249,7 @@ pub(crate) mod tests {
         assert_eq!(error.code(), "approval.presence_browser_required");
         assert_eq!(
             error.to_string(),
-            "Mainnet consent requires a local browser with WebAuthn user verification; no approval is recorded."
+            "Protected consent requires a local browser with WebAuthn user verification; no approval is recorded."
         );
         #[cfg(feature = "mainnet-write")]
         {
@@ -1305,7 +1305,7 @@ pub(crate) mod tests {
             assert_eq!(error.code(), "approval.presence_browser_required");
             assert_eq!(
                 error.to_string(),
-                "Mainnet consent requires a local browser with WebAuthn user verification; no approval is recorded."
+                "Protected consent requires a local browser with WebAuthn user verification; no approval is recorded."
             );
         }
     }

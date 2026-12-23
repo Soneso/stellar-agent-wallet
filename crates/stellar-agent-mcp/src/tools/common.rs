@@ -19496,7 +19496,8 @@ pub(crate) mod tests {
         /// Each commit re-reads the ledger state its action depends on and
         /// refuses a change since the preparation: a destination that now
         /// requires a memo, a claim predicate that no longer holds, and an
-        /// issuer that enabled clawback.
+        /// issuer that enabled clawback. The owner's presence-backed opt-in
+        /// then admits a new trustline preparation.
         #[tokio::test]
         #[serial_test::serial(keyring)]
         #[serial_test::serial(mainnet_clock)]
@@ -19582,6 +19583,14 @@ pub(crate) mod tests {
                         .unwrap()
                         .is_none(),
                         "clawback opt-in insertion opens no durable value record"
+                    );
+                    let opt_in = inbox.get(&opt_in.approval_nonce).unwrap().clone();
+                    drop(inbox);
+                    run.f.attest(&opt_in);
+                    let response = wire(&tool.prepare(&run.f.server, &run.args).await);
+                    assert_eq!(
+                        response["ok"], true,
+                        "the opt-in counts under the current signed policy: {response}"
                     );
                 }
             }

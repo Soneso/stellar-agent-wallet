@@ -2678,7 +2678,7 @@ mod tests {
             outcome,
             Outcome::PresenceRefused {
                 code: "approval.presence_required",
-                message: "Mainnet consent requires a verified assertion from an approval \
+                message: "Protected consent requires a verified assertion from an approval \
                           credential in the owner-signed policy; use the local passkey approval page.",
             }
         );
@@ -3776,8 +3776,8 @@ mod tests {
             outcome,
             Outcome::PresenceRefused {
                 code: "approval.mainnet_remote_unsupported",
-                message: "Mainnet consent uses the local passkey page; remote \
-                          approval is unavailable for mainnet.",
+                message: "Protected consent uses the local passkey page; remote \
+                          approval requires a signed approval origin.",
             }
         );
         let store = PendingApprovalStore::open(fx.ctx.store_path.clone()).unwrap();

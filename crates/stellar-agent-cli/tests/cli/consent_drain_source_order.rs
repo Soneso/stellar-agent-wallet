@@ -255,10 +255,7 @@ fn trustline_acquires_the_writer_between_the_opt_in_read_and_the_signer() {
             "commands/trustline.rs",
             TRUSTLINE,
             "fn opted_in(",
-            &[
-                "verify_mainnet_trustline_clawback_opt_in(",
-                "verify_attested_trustline_clawback_opt_in(",
-            ][..],
+            &["verified_trustline_clawback_opt_in("][..],
         ),
         (
             "commands/trustline.rs",

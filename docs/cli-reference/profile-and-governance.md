@@ -2166,7 +2166,7 @@ Exits `1` on refusal, and exports nothing:
 |---|---|
 | `approve.credential_enroll_tty_required` | `Approval credential enrollment needs a terminal on stdin and stderr to type the code shown by the browser.` |
 | `approve.credential_enroll_profile_required` | `Approval credential enrollment requires a persisted protected profile selected with --profile.` |
-| `approval.presence_browser_required` | `Mainnet consent requires a local browser with WebAuthn user verification; no approval is recorded.` No display, or the browser did not open. |
+| `approval.presence_browser_required` | `Protected consent requires a local browser with WebAuthn user verification; no approval is recorded.` No display, or the browser did not open. |
 | `approve.credential_enroll_confirmation_mismatch` | `The confirmation code does not match the browser credential; no policy credential is exported.` |
 | `approve.credential_enroll_expired` | `The approval credential enrollment deadline has passed; no policy credential is exported.` |
 | `approve.credential_enroll_canceled` | `Approval credential enrollment is canceled; no policy credential is exported.` Ctrl-C, or the prompt ended without a code. |

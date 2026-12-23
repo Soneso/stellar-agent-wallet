@@ -202,7 +202,7 @@ expiry. A canceled authenticator prompt ends the ceremony; retry the command
 for a fresh challenge.
 Standard testnet approvals retain version 4 and their terminal and remote paths.
 
-`approval.presence_required`: `Mainnet consent requires a verified assertion from an approval credential in the owner-signed policy; use the local passkey approval page.`
+`approval.presence_required`: `Protected consent requires a verified assertion from an approval credential in the owner-signed policy; use the local passkey approval page.`
 
 `approve.yes_refused_on_mainnet`: `approve --yes is refused on a mainnet profile; approve with a pinned passkey in the local browser.`
 

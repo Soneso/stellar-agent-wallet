@@ -685,7 +685,7 @@ fn durable_witness_state_matrix() {
     refusal(
         verify(&fx, Some(&no_consent), &blob, at),
         "approval.presence_required",
-        "Mainnet consent requires a verified assertion from an approval credential in the owner-signed policy; use the local passkey approval page.",
+        "Protected consent requires a verified assertion from an approval credential in the owner-signed policy; use the local passkey approval page.",
     );
     refusal(
         verify(

@@ -1,0 +1,1 @@
+- `PendingApprovalStore::verified_trustline_clawback_opt_in` checks a clawback opt-in under the protections of the loaded profile. A protected profile needs the owner's verified presence under the current signed policy, a binding of another chain has no opt-in, and every failure reads as none.

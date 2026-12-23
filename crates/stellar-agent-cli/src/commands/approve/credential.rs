@@ -1035,7 +1035,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 hex::encode(Sha256::digest(transcript.as_bytes())),
-                "814c59ff347ab260d3c652b5dad467aec35d3a7727600a6a96e4eb793ba48ce9",
+                "9096f24f9a0b147ce49f7dc5d67d348a4cc7c5e02c8969b4bca265e2f78ee2e1",
                 "transcript:\n{transcript}"
             );
             return;
@@ -1483,7 +1483,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             envelope["error"]["message"],
-            "Mainnet consent requires a local browser with WebAuthn user verification; no \
+            "Protected consent requires a local browser with WebAuthn user verification; no \
              approval is recorded."
         );
 
