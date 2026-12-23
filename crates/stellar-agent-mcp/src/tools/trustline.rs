@@ -375,7 +375,7 @@ impl WalletServer {
                     code = %resolved.code,
                     issuer = %redact_strkey_first5_last5(&resolved.issuer),
                     warning = %warning,
-                    "clawback gate RefuseWithWarning — minting opt-in pending entry"
+                    "clawback gate RefuseWithWarning: requesting the opt-in"
                 );
 
                 let uid = process_uid_for_attestation().map_err(|e| {
@@ -405,35 +405,26 @@ impl WalletServer {
                         }
                     })?;
 
-                let opt_in_entry = PendingApproval::new_trustline_clawback_opt_in_pending(
-                    network_key.to_owned(),
-                    resolved.code.clone(),
-                    resolved.issuer.clone(),
-                    uid,
-                    APPROVAL_TTL_MS,
-                )
-                .map_err(|e| {
-                    rmcp::ErrorData::internal_error(
-                        format!("approval.store_error: new_trustline_clawback_opt_in_pending failed: {e}"),
-                        None,
-                    )
-                })?;
-
-                let opt_in_expires = opt_in_entry.expires_at_unix_ms;
-                let opt_in_nonce = opt_in_entry.approval_nonce.clone();
-
                 let now_ms = now_unix_ms().map_err(|e| {
                     rmcp::ErrorData::internal_error(
                         format!("approval.store_error: current time unavailable: {e}"),
                         None,
                     )
                 })?;
-                store.insert(opt_in_entry, now_ms).map_err(|e| {
-                    rmcp::ErrorData::internal_error(
-                        format!("approval.store_error: insert failed: {e}"),
-                        None,
+                let (opt_in_nonce, opt_in_expires) = store
+                    .request_trustline_clawback_opt_in(
+                        network_key,
+                        &resolved.code,
+                        &resolved.issuer,
+                        &uid,
+                        now_ms,
                     )
-                })?;
+                    .map_err(|e| {
+                        rmcp::ErrorData::internal_error(
+                            format!("approval.store_error: insert failed: {e}"),
+                            None,
+                        )
+                    })?;
 
                 let message = format!(
                     "{warning} Run `{hint}` to record the \
@@ -1507,7 +1498,13 @@ pub(crate) mod tests {
         reason = "test fixtures and assertions"
     )]
     async fn clawback_refuse_with_warning_uses_approval_dir_override() {
-        use stellar_agent_core::approval::store::PendingApprovalStore;
+        use crate::tools::common::tests::repeated_opt_in_request;
+        use crate::tools::x402_create_payment::approval_tests::value;
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use stellar_agent_core::approval::{
+            AttestationBinding, AttestedApprover, ConsentAudit, ConsentAuthorization, Surface,
+            attest_and_persist, store::PendingApprovalStore,
+        };
         use stellar_xdr::{LedgerEntryData, Limits, ReadXdr as _, WriteXdr as _};
 
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1604,6 +1601,13 @@ pub(crate) mod tests {
         .with_noop_engine()
         .rpc_url(rpc.uri())
         .build();
+        let key = [0x42; 32];
+        for entry in [&profile.attestation_key_id, &profile.mcp_nonce_key_alias] {
+            keyring_core::Entry::new(&entry.service, &entry.account)
+                .unwrap()
+                .set_password(&URL_SAFE_NO_PAD.encode(key))
+                .unwrap();
+        }
         let mut server = WalletServer::new(profile).unwrap();
         let override_dir = home.path().join("custom-approvals");
         server.set_approval_dir_for_test(override_dir.clone());
@@ -1614,9 +1618,8 @@ pub(crate) mod tests {
         }))
         .unwrap();
 
-        let result = server.call_stellar_trustline(args.clone()).await.unwrap();
-        let (code, _, _) = crate::tools::common::assert_business_envelope(&result);
-        assert_eq!(code, "trustline.clawback_opt_in_required");
+        let call = async || server.call_stellar_trustline(args.clone()).await.unwrap();
+        let (first, second) = (call().await, call().await);
         let name = server.profile_name_for_approval();
         let override_store_path = override_dir.join(format!("{name}.toml"));
         assert!(
@@ -1630,9 +1633,26 @@ pub(crate) mod tests {
             !default_store_path.exists(),
             "opt-in pending entry must not bypass approval_dir_override into default_approval_dir"
         );
-        let store = PendingApprovalStore::open(override_store_path).unwrap();
+        let opt_in = repeated_opt_in_request(&server, &first, &second);
+        let mut store = PendingApprovalStore::open(override_store_path).unwrap();
         assert_eq!(store.len(), 1);
+        let mut audit =
+            stellar_agent_core::audit_log::AuditWriter::open(home.path().join("owner.jsonl"), None)
+                .unwrap();
+        attest_and_persist(
+            &mut store,
+            &opt_in,
+            &key,
+            &AttestationBinding::new(&name, "stellar:testnet"),
+            Surface::Cli,
+            ConsentAudit::Writer(&mut audit),
+            ConsentAuthorization::Standard(&AttestedApprover::Local),
+            |_, _| panic!("no grant"),
+        )
+        .unwrap();
         drop(store);
+        let accepted = value(&call().await);
+        assert_eq!(accepted["ok"], true, "{accepted}");
 
         // CreateDir failure mapping.
         let blocking_file = home.path().join("not-a-dir");

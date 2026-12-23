@@ -47,11 +47,11 @@ use std::ops::ControlFlow;
 
 use clap::Args;
 use serde_json::json;
-use stellar_agent_core::approval::store::{PendingApproval, PendingApprovalStore};
+use stellar_agent_core::approval::store::PendingApprovalStore;
 use stellar_agent_core::approval::user_id::process_uid_for_attestation;
 use stellar_agent_core::approval::{
-    AttestationBinding, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, DEFAULT_TTL_MS,
-    approve_hint, load_attestation_key, open_with_retry,
+    AttestationBinding, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, approve_hint,
+    load_attestation_key, open_with_retry,
 };
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{InternalError, NetworkError, WalletError};
@@ -413,39 +413,36 @@ impl<'a> TrustlineRun<'a> {
         )?)
     }
 
-    /// Parks an opt-in request for the operator to approve and returns the
-    /// answer that names it.
+    /// Returns the answer that names the asset's waiting opt-in request, which
+    /// it parks for the operator to approve when none waits.
     fn request_opt_in(
         &self,
         network: &str,
         asset: &TrustlineAsset,
         warning: &str,
-        uid: String,
-        now_ms: u64,
+        uid: &str,
     ) -> Result<Envelope<serde_json::Value>, Box<dyn std::error::Error>> {
         std::fs::create_dir_all(default_approval_dir()?)?;
         let mut store = self.approvals()?;
-        let entry = PendingApproval::new_trustline_clawback_opt_in_pending(
-            network.to_owned(),
-            asset.code.clone(),
-            asset.issuer.clone(),
+        let (nonce, expires_at_unix_ms) = store.request_trustline_clawback_opt_in(
+            network,
+            &asset.code,
+            &asset.issuer,
             uid,
-            DEFAULT_TTL_MS,
+            stellar_agent_core::timefmt::now_unix_ms()?,
         )?;
-        let request = json!({
+        Ok(Envelope::ok(json!({
             "outcome": "clawback_opt_in_required",
             "warning": warning,
             "opt_in_approval": {
-                "approval_nonce": entry.approval_nonce,
-                "expires_at_unix_ms": entry.expires_at_unix_ms,
+                "approval_nonce": nonce,
+                "expires_at_unix_ms": expires_at_unix_ms,
                 "instructions": format!(
                     "Run `{}` to record the clawback opt-in, then re-invoke trustline.",
-                    approve_hint(&entry.approval_nonce, self.name)
+                    approve_hint(&nonce, self.name)
                 ),
             },
-        });
-        store.insert(entry, now_ms)?;
-        Ok(Envelope::ok(request))
+        })))
     }
 
     /// Applies the clawback gate after the audit log opened, which an ordinary
@@ -487,7 +484,7 @@ impl<'a> TrustlineRun<'a> {
             GateDecisionView::RefuseWithWarning { warning } => {
                 let uid = process_uid_for_attestation()
                     .map_err(|e| Envelope::err_raw("trustline.uid_unavailable", e.to_string()))?;
-                match self.request_opt_in(network, asset, warning, uid, now_ms) {
+                match self.request_opt_in(network, asset, warning, &uid) {
                     Ok(request) => {
                         self.gate.get_or_init(|| ConsentGate::Requested(request));
                     }
@@ -2436,7 +2433,8 @@ pub(crate) mod tests {
         }
 
         /// Without the audit key the run refuses and parks no opt-in. With it
-        /// the run parks one, which `approve` consents to.
+        /// the run and its repeat name one parked opt-in, which `approve`
+        /// consents to.
         async fn opt_in(name: &str, args: &TrustlineArgs, profile: &Profile) {
             profile_loader::save_to_dir(
                 name,
@@ -2463,7 +2461,13 @@ pub(crate) mod tests {
                 assert_eq!(rc, 1, "{value}");
                 assert_eq!(store.exists(), audited, "{value}");
                 if audited {
-                    assert_eq!(value["data"]["outcome"], "clawback_opt_in_required");
+                    let mut out = Vec::new();
+                    let rc =
+                        run_with_dependencies(args, |_| Ok(profile.clone()), || Ok(()), &mut out)
+                            .await;
+                    let again = crate::common::render::single_json_document(&out);
+                    assert_eq!(rc, 1, "{again}");
+                    assert_one_opt_in_request(name, &value, &again);
                     KeyringEntry::new(
                         &profile.attestation_key_id.service,
                         &profile.attestation_key_id.account,
@@ -4042,6 +4046,75 @@ pub(crate) mod tests {
         lost(&run);
     }
 
+    /// On protected testnet two runs name one opt-in request, and after the
+    /// owner's passkey consents to it the next run sends.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn a_protected_testnet_repeat_names_the_waiting_opt_in() {
+        use crate::common::mainnet_presence::driver;
+        use crate::test_rpc::{ClassicRpc, account_key, account_xdr, sent};
+        use stellar_agent_core::approval::mainnet_fixtures::{
+            ENDPOINT_HOST, MainnetConsentFixture, ORACLE_HOST, TRUSTLINE_ISSUER,
+        };
+        use stellar_agent_core::profile::caip2::Caip2;
+        const SEED: [u8; 32] = [0x5d; 32];
+        let source = stellar_agent_test_support::signed_envelope::account_id_for_seed(SEED);
+        let name = "cli-testnet-opt-in";
+        let fixture = MainnetConsentFixture::with_chain_profile(name, Caip2::Testnet, |profile| {
+            profile.mcp_signer_default.account.clone_from(&source);
+        });
+        fixture.write_signed(&fixture.policy_body(
+            2,
+            &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
+        ));
+        let audit = &fixture.profile().audit_log_hash_chain_key_id;
+        stellar_agent_network::keyring::rotate_keyring_secret_32(&audit.service, &audit.account)
+            .unwrap();
+        fixture.enroll_agent(SEED);
+        let rpc = ClassicRpc::testnet(&[&source])
+            .with_entry(
+                account_key(TRUSTLINE_ISSUER),
+                account_xdr(TRUSTLINE_ISSUER, 0, 8, ""),
+            )
+            .serve()
+            .await;
+        let uri = rpc.uri();
+        let _routes = crate::common::mainnet_write::set_test_routes(&[
+            (ENDPOINT_HOST, &uri),
+            (ORACLE_HOST, &uri),
+        ]);
+        let _driver = driver::install(driver::fixture_credential());
+        let args = TrustlineArgs {
+            profile: Some(name.to_owned()),
+            from: source,
+            asset: format!("USD:{TRUSTLINE_ISSUER}"),
+            limit_stroops: None,
+            classic_base: None,
+            timeout_seconds: None,
+            business_id: Some("opt-in-repeat".to_owned()),
+        };
+        let run = async || {
+            let mut out = Vec::new();
+            let code = run_with_dependencies(
+                &args,
+                |_| Ok(fixture.profile().clone()),
+                || Ok(()),
+                &mut out,
+            )
+            .await;
+            (code, crate::common::render::single_json_document(&out))
+        };
+        let ((first_code, first), (second_code, second)) = (run().await, run().await);
+        assert_eq!((first_code, second_code), (1, 1), "{first} {second}");
+        assert_one_opt_in_request(name, &first, &second);
+        approve_opt_in(name, &first, false).await;
+        assert!(!sent(&rpc).await);
+        let (code, accepted) = run().await;
+        assert_eq!(code, 0, "{accepted}");
+        assert!(sent(&rpc).await);
+    }
+
     /// Protected testnet reads the stored profile and
     /// its signed policy, and refuses protocol 31 at the endpoint check.
     #[tokio::test]
@@ -4240,6 +4313,31 @@ pub(crate) mod tests {
                 "{case:?}: {rendered}"
             );
         }
+    }
+
+    /// The approval store of profile `name` holds one clawback opt-in request,
+    /// whose nonce and expiry both refused runs name.
+    fn assert_one_opt_in_request(
+        name: &str,
+        first: &serde_json::Value,
+        second: &serde_json::Value,
+    ) {
+        assert_eq!(
+            first["data"]["outcome"], "clawback_opt_in_required",
+            "{first}"
+        );
+        assert_eq!(first["data"], second["data"]);
+        let path = default_approval_dir().unwrap().join(format!("{name}.toml"));
+        let requests: Vec<_> = PendingApprovalStore::open(path)
+            .unwrap()
+            .snapshot(stellar_agent_core::timefmt::now_unix_ms().unwrap())
+            .into_iter()
+            .filter(|view| view.kind_name == "TrustlineClawbackOptIn")
+            .collect();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        let named = &first["data"]["opt_in_approval"];
+        assert_eq!(named["approval_nonce"], requests[0].approval_nonce);
+        assert_eq!(named["expires_at_unix_ms"], requests[0].expires_at_unix_ms);
     }
 
     /// Consents to the opt-in the refused run in `refused` parked. The answer
