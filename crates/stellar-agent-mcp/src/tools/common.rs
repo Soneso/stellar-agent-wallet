@@ -10620,6 +10620,38 @@ pub(crate) mod tests {
         Some(serde_json::from_slice(&bytes[32..]).unwrap())
     }
 
+    /// The one clawback opt-in request in the approval store of `server`, whose
+    /// nonce and expiry both refused preparations name.
+    pub(crate) fn repeated_opt_in_request(
+        server: &WalletServer,
+        first: &rmcp::model::CallToolResult,
+        second: &rmcp::model::CallToolResult,
+    ) -> stellar_agent_core::approval::PendingApproval {
+        let (code, message, text) = assert_business_envelope(first);
+        assert_eq!(code, "trustline.clawback_opt_in_required", "{text}");
+        let (second_code, second_message, _) = assert_business_envelope(second);
+        assert_eq!((&code, &message), (&second_code, &second_message));
+        let inbox = stellar_agent_core::approval::PendingApprovalStore::open(
+            server
+                .resolve_approval_dir()
+                .unwrap()
+                .join(format!("{}.toml", server.profile_name_for_approval())),
+        )
+        .unwrap();
+        let requests: Vec<_> = inbox
+            .snapshot(stellar_agent_core::timefmt::now_unix_ms().unwrap())
+            .into_iter()
+            .filter(|view| view.kind_name == "TrustlineClawbackOptIn")
+            .collect();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(
+            message.contains(&requests[0].approval_nonce)
+                && message.contains(&format!("{} unix ms", requests[0].expires_at_unix_ms)),
+            "{message}"
+        );
+        inbox.get(&requests[0].approval_nonce).unwrap().clone()
+    }
+
     /// Approves the pending intent under the selected server's binding. A
     /// foreign chain supplies a standard proof for the rejection case.
     pub(crate) fn attest_with(
@@ -19536,29 +19568,9 @@ pub(crate) mod tests {
                 *run.oracle_control.entries.lock().unwrap() = Some(entries);
                 assert_refused_before_mint(&run, &run.commit().await, code);
                 if matches!(tool, Tool::Trustline) {
-                    let response = wire(&tool.prepare(&run.f.server, &run.args).await);
-                    assert_eq!(
-                        response["error"]["code"],
-                        "trustline.clawback_opt_in_required"
-                    );
-                    let inbox = stellar_agent_core::approval::PendingApprovalStore::open(
-                        run.f
-                            .server
-                            .resolve_approval_dir()
-                            .unwrap()
-                            .join("operator.toml"),
-                    )
-                    .unwrap();
-                    let opt_in = inbox
-                        .snapshot(stellar_agent_core::timefmt::now_unix_ms().unwrap())
-                        .into_iter()
-                        .find(|view| {
-                            matches!(
-                                inbox.get(&view.approval_nonce).unwrap().kind,
-                                stellar_agent_core::approval::ApprovalKind::TrustlineClawbackOptIn { .. }
-                            )
-                        })
-                        .expect("the preparation inserts the opt-in");
+                    let first = tool.prepare(&run.f.server, &run.args).await;
+                    let second = tool.prepare(&run.f.server, &run.args).await;
+                    let opt_in = repeated_opt_in_request(&run.f.server, &first, &second);
                     assert!(
                         stellar_agent_network::policy_state::ApprovalStatus::new(
                             &run.f.server.window_store,
@@ -19569,8 +19581,6 @@ pub(crate) mod tests {
                         .is_none(),
                         "clawback opt-in insertion opens no durable value record"
                     );
-                    let opt_in = inbox.get(&opt_in.approval_nonce).unwrap().clone();
-                    drop(inbox);
                     run.f.attest(&opt_in);
                     let response = wire(&tool.prepare(&run.f.server, &run.args).await);
                     assert_eq!(

@@ -3766,7 +3766,8 @@ impl PendingApproval {
     /// Constructs a new `TrustlineClawbackOptIn` approval pending operator
     /// confirmation of the clawback risk for the specified asset.
     ///
-    /// Minted by `stellar_trustline` simulate and the CLI `trustline` command.
+    /// `stellar_trustline` simulate and the CLI `trustline` command request one
+    /// through [`PendingApprovalStore::request_trustline_clawback_opt_in`].
     /// The next simulate verifies it; commit does not consume it.
     /// All fields are validated at construction time.
     ///
@@ -3810,12 +3811,31 @@ impl PendingApproval {
         process_uid: String,
         ttl_ms: u64,
     ) -> Result<Self, ApprovalError> {
+        let created_at_unix_ms = approval_now_unix_ms()?;
+        Self::trustline_clawback_opt_in_pending_at(
+            network,
+            code,
+            issuer,
+            process_uid,
+            ttl_ms,
+            created_at_unix_ms,
+        )
+    }
+
+    /// [`Self::new_trustline_clawback_opt_in_pending`] created at the caller's
+    /// `created_at_unix_ms`.
+    fn trustline_clawback_opt_in_pending_at(
+        network: String,
+        code: String,
+        issuer: String,
+        process_uid: String,
+        ttl_ms: u64,
+        created_at_unix_ms: u64,
+    ) -> Result<Self, ApprovalError> {
         validate_trustline_clawback_opt_in_invariants(&network, &code, &issuer)
             .map_err(|reason| ApprovalError::Invalid { reason })?;
 
         let approval_nonce = generate_approval_nonce();
-
-        let created_at_unix_ms = approval_now_unix_ms()?;
         let expires_at_unix_ms = created_at_unix_ms.saturating_add(ttl_ms);
 
         Ok(Self {
@@ -4337,6 +4357,19 @@ impl PendingApproval {
     #[must_use]
     pub fn is_expired(&self, now_unix_ms: u64) -> bool {
         self.expires_at_unix_ms <= now_unix_ms
+    }
+
+    /// Whether the entry is a `TrustlineClawbackOptIn` for exactly
+    /// `(network, code, issuer)`.
+    fn is_clawback_opt_in_for(&self, network: &str, code: &str, issuer: &str) -> bool {
+        matches!(
+            &self.kind,
+            ApprovalKind::TrustlineClawbackOptIn {
+                network: n,
+                code: c,
+                issuer: iss,
+            } if n == network && c == code && iss == issuer
+        )
     }
 
     fn decoded_attestation_blob(&self) -> Option<[u8; 32]> {
@@ -5671,6 +5704,57 @@ impl PendingApprovalStore {
         Ok(true)
     }
 
+    /// Returns the nonce and the expiry, in Unix milliseconds, of the request
+    /// for the owner's clawback opt-in for `(network, code, issuer)`.
+    ///
+    /// The first entry in file order that waits for the owner answers: a
+    /// `TrustlineClawbackOptIn` for the same asset and `process_uid`, without
+    /// an attestation and not expired at `now_unix_ms`. It keeps its
+    /// timestamps, because a consent in progress compares them, and the store
+    /// is not written. It answers in a full store too.
+    ///
+    /// Otherwise a new entry is stored that lives for [`DEFAULT_TTL_MS`] from
+    /// `now_unix_ms`. An attested entry never answers, so an attestation that
+    /// does not count under the profile leads to a new request.
+    ///
+    /// Read `now_unix_ms` after opening the store, whose lock can take time.
+    ///
+    /// # Errors
+    ///
+    /// When no entry waits:
+    ///
+    /// - [`ApprovalError::Invalid`] if `network`, `code` or `issuer` fails
+    ///   validation.
+    /// - The errors of [`Self::insert`].
+    pub fn request_trustline_clawback_opt_in(
+        &mut self,
+        network: &str,
+        code: &str,
+        issuer: &str,
+        process_uid: &str,
+        now_unix_ms: u64,
+    ) -> Result<(String, u64), ApprovalError> {
+        if let Some(waiting) = self.entries.iter().find(|e| {
+            e.is_clawback_opt_in_for(network, code, issuer)
+                && e.process_uid == process_uid
+                && e.attestation_blob_b64.is_none()
+                && !e.is_expired(now_unix_ms)
+        }) {
+            return Ok((waiting.approval_nonce.clone(), waiting.expires_at_unix_ms));
+        }
+        let entry = PendingApproval::trustline_clawback_opt_in_pending_at(
+            network.to_owned(),
+            code.to_owned(),
+            issuer.to_owned(),
+            process_uid.to_owned(),
+            DEFAULT_TTL_MS,
+            now_unix_ms,
+        )?;
+        let request = (entry.approval_nonce.clone(), entry.expires_at_unix_ms);
+        self.insert(entry, now_unix_ms)?;
+        Ok(request)
+    }
+
     /// Presence check for a non-expired `TrustlineClawbackOptIn` entry for
     /// `(network, code, issuer)` with a non-`None` `attestation_blob_b64`.
     ///
@@ -5718,15 +5802,7 @@ impl PendingApprovalStore {
             if e.attestation_blob_b64.is_none() {
                 return false;
             }
-            // Must be a TrustlineClawbackOptIn for the exact (network, code, issuer).
-            matches!(
-                &e.kind,
-                ApprovalKind::TrustlineClawbackOptIn {
-                    network: n,
-                    code: c,
-                    issuer: iss,
-                } if n == network && c == code && iss == issuer
-            )
+            e.is_clawback_opt_in_for(network, code, issuer)
         })
     }
 
@@ -5840,16 +5916,7 @@ impl PendingApprovalStore {
             if e.is_expired(now_unix_ms) {
                 return false;
             }
-            // Must be a TrustlineClawbackOptIn for the exact (network, code, issuer).
-            let matches_kind = matches!(
-                &e.kind,
-                ApprovalKind::TrustlineClawbackOptIn {
-                    network: n,
-                    code: c,
-                    issuer: iss,
-                } if n == network && c == code && iss == issuer
-            );
-            if !matches_kind {
+            if !e.is_clawback_opt_in_for(network, code, issuer) {
                 return false;
             }
             let Some(blob_arr) = e.decoded_attestation_blob() else {
@@ -5967,15 +6034,7 @@ impl PendingApprovalStore {
             if e.is_expired(now_ms) {
                 return false;
             }
-            let matches_kind = matches!(
-                &e.kind,
-                ApprovalKind::TrustlineClawbackOptIn {
-                    network: n,
-                    code: c,
-                    issuer: iss,
-                } if n == binding.chain_id && c == code && iss == issuer
-            );
-            if !matches_kind {
+            if !e.is_clawback_opt_in_for(binding.chain_id, code, issuer) {
                 return false;
             }
             let Some(blob) = e.decoded_attestation_blob() else {
@@ -10447,6 +10506,154 @@ amount_max_stroops = 1000000
                 "case {label}"
             );
         }
+    }
+
+    // ── request_trustline_clawback_opt_in ─────────────────────────────────────
+
+    /// The request of user `1000` for the testnet `USDC` opt-in at `now`.
+    fn request_usdc_opt_in(store: &mut PendingApprovalStore, now: u64) -> (String, u64) {
+        store
+            .request_trustline_clawback_opt_in(
+                "stellar:testnet",
+                "USDC",
+                TESTNET_USDC_ISSUER,
+                "1000",
+                now,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn a_waiting_opt_in_request_answers_after_a_reopen_and_in_a_full_store() {
+        let dir = TempDir::new().unwrap();
+        let mut store = open_store(&dir);
+        let first = request_usdc_opt_in(&mut store, TEST_NOW_MS);
+        assert_eq!(first.1, TEST_NOW_MS + DEFAULT_TTL_MS);
+        let answers_again = |store: &mut PendingApprovalStore, held: usize| {
+            let (again, persists) = persists_during(|| request_usdc_opt_in(store, TEST_NOW_MS + 1));
+            assert_eq!((again, persists), (first.clone(), 0));
+            let stored = store.get(&first.0).unwrap();
+            assert_eq!(stored.created_at_unix_ms, TEST_NOW_MS);
+            assert_eq!(store.len(), held);
+        };
+        answers_again(&mut store, 1);
+        drop(store);
+        let mut store = open_store(&dir);
+        answers_again(&mut store, 1);
+
+        store
+            .entries
+            .extend((1..MAX_PENDING_APPROVALS).map(|_| make_payment_entry(DEFAULT_TTL_MS)));
+        answers_again(&mut store, MAX_PENDING_APPROVALS);
+        assert!(matches!(
+            store.request_trustline_clawback_opt_in(
+                "stellar:testnet",
+                "EURC",
+                TESTNET_USDC_ISSUER,
+                "1000",
+                TEST_NOW_MS,
+            ),
+            Err(ApprovalError::PendingStoreFull { .. })
+        ));
+    }
+
+    /// Each change leaves no waiting request for the asset and user asked for,
+    /// so the call stores one, which then answers.
+    #[test]
+    fn an_opt_in_request_without_a_waiting_match_is_new() {
+        type Change = fn(&mut PendingApprovalStore, &str);
+        const TESTNET: &str = "stellar:testnet";
+        const EXPIRY: u64 = TEST_NOW_MS + DEFAULT_TTL_MS;
+        let unchanged: Change = |_, _| {};
+        let attest: Change = |store, nonce| {
+            store
+                .record_trustline_clawback_opt_in_attestation_at(
+                    nonce,
+                    [0x42; 32],
+                    AttestedApprover::Local,
+                    TEST_NOW_MS,
+                )
+                .unwrap();
+        };
+        let reject: Change = |store, nonce| {
+            assert!(store.reject(nonce, TEST_NOW_MS, DEFAULT_TTL_MS).unwrap());
+        };
+        let remove: Change = |store, nonce| assert!(store.remove(nonce).unwrap());
+        let usdc = (TESTNET, "USDC", TESTNET_USDC_ISSUER, "1000");
+        for (label, change, (network, code, issuer, uid), now, held) in [
+            (
+                "network",
+                unchanged,
+                ("stellar:mainnet", usdc.1, usdc.2, usdc.3),
+                TEST_NOW_MS,
+                2,
+            ),
+            (
+                "code",
+                unchanged,
+                (TESTNET, "EURC", usdc.2, usdc.3),
+                TEST_NOW_MS,
+                2,
+            ),
+            (
+                "issuer",
+                unchanged,
+                (TESTNET, usdc.1, VALID_SUMMARY_TO, usdc.3),
+                TEST_NOW_MS,
+                2,
+            ),
+            (
+                "user",
+                unchanged,
+                (TESTNET, usdc.1, usdc.2, "1001"),
+                TEST_NOW_MS,
+                2,
+            ),
+            ("attested", attest, usdc, TEST_NOW_MS, 2),
+            ("rejected", reject, usdc, TEST_NOW_MS, 2),
+            ("removed", remove, usdc, TEST_NOW_MS, 1),
+            ("expired", unchanged, usdc, EXPIRY, 1),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let mut store = open_store(&dir);
+            let (first, _) = request_usdc_opt_in(&mut store, TEST_NOW_MS);
+            change(&mut store, &first);
+            let mut request =
+                || store.request_trustline_clawback_opt_in(network, code, issuer, uid, now);
+            let new = request().unwrap();
+            assert_ne!(new.0, first, "{label}");
+            assert_eq!(new.1, now + DEFAULT_TTL_MS, "{label}");
+            assert_eq!(request().unwrap(), new, "{label}");
+            assert_eq!(store.len(), held, "{label}");
+        }
+    }
+
+    /// A store can hold equal requests that an earlier version parked.
+    #[test]
+    fn the_first_of_equal_waiting_opt_in_requests_answers() {
+        let dir = TempDir::new().unwrap();
+        let mut store = open_store(&dir);
+        let [first, second] = [(); 2].map(|()| {
+            crate::approval::fixtures::clawback_opt_in_pending(
+                "stellar:testnet",
+                TESTNET_USDC_ISSUER,
+            )
+        });
+        for entry in [&first, &second] {
+            store.insert(entry.clone(), TEST_NOW_MS).unwrap();
+        }
+        assert_eq!(
+            store
+                .request_trustline_clawback_opt_in(
+                    "stellar:testnet",
+                    "USDC",
+                    TESTNET_USDC_ISSUER,
+                    &first.process_uid,
+                    TEST_NOW_MS,
+                )
+                .unwrap(),
+            (first.approval_nonce, first.expires_at_unix_ms)
+        );
     }
 
     // ── record_passkey_assertion: NotFound path ───────────────────────────────

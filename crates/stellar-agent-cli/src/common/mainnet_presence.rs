@@ -323,11 +323,10 @@ fn presence_deadline(expires_at: u64) -> Result<std::time::Instant, WalletError>
         .ok_or(WalletError::Approval(ApprovalFailure::PresenceUnavailable))
 }
 
-/// The environment variable that, in a build with the `test-helpers`
-/// feature, reports the local browser unavailable to every ceremony, so a
-/// binary-level test reaches the browser boundary without launching one. The
-/// release build never reads it.
-#[cfg(feature = "test-helpers")]
+/// The variable that, in a `test-helpers` or unit-test build, reports the
+/// local browser unavailable to every ceremony, so a test reaches the browser
+/// boundary without launching one. The release build never reads it.
+#[cfg(any(test, feature = "test-helpers"))]
 pub(crate) const TEST_NO_BROWSER_ENV: &str = "STELLAR_AGENT_TEST_PRESENCE_NO_BROWSER";
 
 /// The variable that makes a `test-helpers` or unit-test build report its bound remote endpoint.
@@ -336,9 +335,9 @@ pub(crate) const TEST_NO_BROWSER_ENV: &str = "STELLAR_AGENT_TEST_PRESENCE_NO_BRO
 pub(crate) const TEST_REMOTE_READY_ENV: &str = "STELLAR_AGENT_TEST_REMOTE_READY";
 
 /// Whether a local browser can take the ceremony: a graphical session, and
-/// in a `test-helpers` build no `TEST_NO_BROWSER_ENV`.
+/// in a `test-helpers` or unit-test build no `TEST_NO_BROWSER_ENV`.
 fn browser_available() -> bool {
-    #[cfg(feature = "test-helpers")]
+    #[cfg(any(test, feature = "test-helpers"))]
     if std::env::var_os(TEST_NO_BROWSER_ENV).is_some() {
         return false;
     }
@@ -1193,6 +1192,19 @@ mod tests {
             let (stdout, stderr) = capture(name).unwrap();
             assert_url_output(&stdout, &stderr);
         }
+    }
+
+    /// The literal is the name `child_command` sets for a captured test.
+    #[test]
+    #[serial]
+    fn the_no_browser_variable_outweighs_a_display() {
+        use crate::common::test_support::EnvGuard;
+        let _display = EnvGuard::set("DISPLAY".to_owned(), ":0");
+        let variable = "STELLAR_AGENT_TEST_PRESENCE_NO_BROWSER";
+        let _cleared = EnvGuard::cleared(variable.to_owned());
+        assert!(browser_available());
+        let _set = EnvGuard::set(variable.to_owned(), "1");
+        assert!(!browser_available());
     }
 
     /// The private opener completes real assertions and refuses failed launches.

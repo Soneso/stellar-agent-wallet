@@ -3396,6 +3396,47 @@ fn attest_mainnet_with_writer(
     )
 }
 
+/// A second opt-in request while the owner's consent runs leaves the entry the
+/// consent validated as it was, so the consent completes.
+#[test]
+#[serial]
+fn a_second_opt_in_request_leaves_a_running_consent_valid() {
+    let fixture = MainnetConsentFixture::new(PROFILE);
+    let policy = fixture.current_policy();
+    let uid = process_uid_for_attestation().unwrap();
+    let request = |now_ms| {
+        let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
+        let (nonce, _) = store
+            .request_trustline_clawback_opt_in(MAINNET_CHAIN_ID, "USDC", ISSUER, &uid, now_ms)
+            .unwrap();
+        store.get(&nonce).unwrap().clone()
+    };
+    let started = now_ms();
+    let entry = request(started);
+    let pending = fixture.challenge(&entry, &policy);
+    request(started + 1);
+    let assertion = MainnetConsentFixture::sign(&fixture_authenticator(), &pending);
+    let presence = verify_mainnet_presence(
+        pending,
+        MainnetConsentFixture::input(&assertion),
+        now_ms(),
+        Instant::now(),
+    )
+    .unwrap();
+    attest_mainnet_with_writer(
+        &fixture,
+        &entry,
+        presence,
+        &policy,
+        &fixture.binding(),
+        Surface::Cli,
+        true,
+    )
+    .unwrap();
+    let store = PendingApprovalStore::open(fixture.store_path()).unwrap();
+    assert_eq!(store.len(), 1, "the consent found the entry it validated");
+}
+
 /// The mainnet attester refuses another chain, another entry, and a presence
 /// verified under a policy other than the current one.
 #[test]

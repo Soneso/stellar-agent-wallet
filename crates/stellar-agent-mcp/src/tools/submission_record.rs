@@ -2205,7 +2205,8 @@ mod tests {
     }
 
     /// The trustline's issuer has clawback enabled, so its preparation first
-    /// needs the owner's presence-backed opt-in.
+    /// needs the owner's presence-backed opt-in, which a repeat does not
+    /// request twice.
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial(mainnet_clock)]
@@ -2248,26 +2249,23 @@ mod tests {
                     args["asset"] = format!("USD:{TRUSTLINE_ISSUER}").into();
                     args["limit_stroops"] = "10".into();
                 }
-                let mut prepared = value(&call_direct(&server, tool, args.clone()).await);
+                let mut prepared = call_direct(&server, tool, args.clone()).await;
                 if tool == "stellar_trustline" {
-                    assert_eq!(
-                        prepared["error"]["code"], "trustline.clawback_opt_in_required",
-                        "{prepared}"
+                    let again = call_direct(&server, tool, args.clone()).await;
+                    let opt_in = crate::tools::common::tests::repeated_opt_in_request(
+                        &server, &prepared, &again,
                     );
-                    let inbox = PendingApprovalStore::open(fixture.store_path()).unwrap();
-                    let pending =
-                        inbox.snapshot(stellar_agent_core::timefmt::now_unix_ms().unwrap());
-                    let opt_in = inbox.get(&pending[0].approval_nonce).unwrap().clone();
-                    drop(inbox);
                     crate::tools::common::tests::attest_with(
                         &server, &opt_in, "operator", chain, true,
                     );
-                    prepared = value(&call_direct(&server, tool, args.clone()).await);
+                    prepared = call_direct(&server, tool, args.clone()).await;
                     assert_eq!(
-                        prepared["ok"], true,
-                        "the opt-in counts under the current signed policy: {prepared}"
+                        value(&prepared)["ok"],
+                        true,
+                        "the opt-in counts under the current signed policy: {prepared:?}"
                     );
                 }
+                let prepared = value(&prepared);
                 let data = &prepared["data"];
                 let operations =
                     OperationStatus::new(&server.window_store, server.security_profile());

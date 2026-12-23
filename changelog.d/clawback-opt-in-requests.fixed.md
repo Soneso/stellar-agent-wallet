@@ -1,0 +1,1 @@
+- `stellar_trustline` and `stellar-agent trustline` answer a repeated call with the clawback opt-in request that already waits for the asset, its nonce and expiry unchanged. Before, each call added one more request, and at 4,096 entries the approval store refused every new approval. Library callers use `PendingApprovalStore::request_trustline_clawback_opt_in`.
