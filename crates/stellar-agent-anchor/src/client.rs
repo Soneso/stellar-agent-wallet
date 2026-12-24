@@ -169,7 +169,7 @@ impl AnchorClient {
                 .await
                 .map_err(|e| AnchorError::AnchorFetchFailed {
                     authority_hint: authority_hint.to_owned(),
-                    detail: format!("request failed: {e}"),
+                    detail: format!("request failed: {}", e.without_url()),
                 })?;
 
         let status = response.status();
@@ -213,7 +213,7 @@ impl AnchorClient {
             .await
             .map_err(|e| AnchorError::AnchorFetchFailed {
                 authority_hint: authority_hint.to_owned(),
-                detail: format!("request failed: {e}"),
+                detail: format!("request failed: {}", e.without_url()),
             })?;
 
         let status = response.status();
