@@ -1,0 +1,1 @@
+- SEP-45 error details no longer include the endpoint URL, query parameters, or error page text. Thanks to @KBVKarthik.
