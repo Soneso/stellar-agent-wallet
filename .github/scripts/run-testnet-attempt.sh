@@ -87,12 +87,13 @@ record_attempt() {
     return 3
   fi
   # The pipeline streams output; the sidecar carries its subshell's measurements.
-  {
+  # Explicit, because Bash 3.2 skips the callbacks' EXIT trap at the end of a group.
+  (
     rc=0
     run_suite "$crate" "$feature" "$target" || rc=$?
     printf '%s\n' "$rc" >> "$status"
     printf '%s %s\n' "$LAST_SECONDS" "$LAST_SKIPS" >> "$metrics"
-  } 2>&1 | run_aux tee "$log"
+  ) 2>&1 | run_aux tee "$log"
   read -r LAST_STATUS < "$status"
   read -r LAST_SECONDS LAST_SKIPS < "$metrics"
   ATTEMPT_STATUSES="${ATTEMPT_STATUSES:+$ATTEMPT_STATUSES, }attempt $number: $LAST_STATUS"

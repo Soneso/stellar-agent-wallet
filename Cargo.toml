@@ -170,6 +170,11 @@ stellar-agent-claimable = { path = "crates/stellar-agent-claimable", version = "
 unsafe_code = "deny"
 missing_docs = "deny"
 
+[workspace.lints.cargo]
+# The lint judges one feature set at a time and warns about dependencies that
+# another set or a test target uses. `cargo machete` in CI stays the check.
+unused_dependencies = "allow"
+
 [workspace.lints.clippy]
 # Core lint groups.
 all = { level = "deny", priority = -1 }
