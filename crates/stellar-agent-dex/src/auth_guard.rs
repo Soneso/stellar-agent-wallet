@@ -30,6 +30,7 @@ use stellar_agent_core::protocol_consts::{
 };
 use stellar_agent_defi::scval::contract_strkey_to_sc_address;
 use stellar_agent_network::quote_server_text;
+use stellar_agent_network::simulated_resources::decode_simulation_results;
 use stellar_rpc_client::Client;
 use stellar_xdr::{
     HostFunction, InvokeContractArgs, InvokeHostFunctionOp, Memo, MuxedAccount, Operation,
@@ -224,10 +225,9 @@ pub async fn count_wallet_auth_entries(
         });
     }
 
-    // Collect auth entries from the simulate response via `.results()`.
-    // An absent or empty results list yields an empty auth list.
-    let auth_entries: Vec<_> = simulate_response
-        .results()
+    // Absent results and results that do not decode yield an empty auth list,
+    // which the count check refuses.
+    let auth_entries: Vec<_> = decode_simulation_results(&simulate_response)
         .ok()
         .and_then(|rs| rs.into_iter().next())
         .map(|r| r.auth)

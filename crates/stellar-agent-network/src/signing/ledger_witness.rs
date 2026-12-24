@@ -822,8 +822,7 @@ async fn read_state(
     if response.error.is_some() {
         return Err(unavailable("the operation state simulation refuses"));
     }
-    let result = response
-        .results()
+    let result = crate::simulated_resources::decode_simulation_results(&response)
         .map_err(|_| unavailable("the operation state answer is unreadable"))?
         .into_iter()
         .next()

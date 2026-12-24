@@ -94,7 +94,9 @@ use crate::signing::ledger_witness::{
     witness_signing_ledger,
 };
 use stellar_agent_core::audit_log::signer_set::RuleAccount;
-use stellar_agent_network::simulated_resources::{FeeCeiling, check_simulated_resources};
+use stellar_agent_network::simulated_resources::{
+    FeeCeiling, check_simulated_resources, decode_simulation_results,
+};
 use stellar_agent_network::{
     AuthSubject, IntentSubject, SignedIntentPlan, SignerDescriptor, SigningAdmission,
     SigningPayload,
@@ -1333,8 +1335,7 @@ pub async fn submit_signed_invoke(
             },
         )?;
 
-    let sim_first_result = sim_response
-        .results()
+    let sim_first_result = decode_simulation_results(&sim_response)
         .map_err(|e| SaError::DeploymentFailed {
             phase: "simulate",
             redacted_reason: format!("simulate results decode failed: {e}"),

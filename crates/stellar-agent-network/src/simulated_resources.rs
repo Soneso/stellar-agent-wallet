@@ -1,15 +1,20 @@
-//! Checks the fee and the transaction data of a simulation answer.
+//! Checks the fee and the transaction data of a simulation answer, and decodes
+//! its results.
 //!
 //! A contract transaction pays a base fee plus the resource fee that the
 //! endpoint's simulation reports, and signs the sum as the most its source
 //! account may pay. [`check_simulated_resources`] bounds both parts with a
 //! constant, so the bound needs no honest endpoint.
+//!
+//! [`decode_simulation_results`] and [`decode_transaction_data`] decode under
+//! the limits for untrusted input, so no length the endpoint declares exceeds
+//! the length of the text it sent.
 
 use stellar_agent_core::protocol_consts::{
     MAX_DEPLOY_RESOURCE_FEE_STROOPS, MAX_RESOURCE_FEE_STROOPS,
 };
 use stellar_agent_xdr_limits::untrusted_decode_limits;
-use stellar_rpc_client::SimulateTransactionResponse;
+use stellar_rpc_client::{SimulateHostFunctionResult, SimulateTransactionResponse};
 use stellar_xdr::{ReadXdr, SorobanTransactionData};
 
 // The base fee and the resource fee each stay within one ceiling, so their sum
@@ -75,6 +80,38 @@ pub struct SimulatedResources {
     pub transaction_data: SorobanTransactionData,
 }
 
+fn decode_untrusted<T: ReadXdr>(encoded: &str) -> Result<T, stellar_xdr::Error> {
+    T::from_xdr_base64(encoded, untrusted_decode_limits(encoded.len()))
+}
+
+/// Decodes the results of `response` under the limits for untrusted input.
+///
+/// # Errors
+///
+/// `Xdr` when a return value or an authorization entry does not decode.
+#[allow(
+    clippy::result_large_err,
+    reason = "the callers render the RPC client's own error type"
+)]
+pub fn decode_simulation_results(
+    response: &SimulateTransactionResponse,
+) -> Result<Vec<SimulateHostFunctionResult>, stellar_rpc_client::Error> {
+    response
+        .results
+        .iter()
+        .map(|result| {
+            Ok(SimulateHostFunctionResult {
+                auth: result
+                    .auth
+                    .iter()
+                    .map(|entry| decode_untrusted(entry))
+                    .collect::<Result<_, _>>()?,
+                xdr: decode_untrusted(&result.xdr)?,
+            })
+        })
+        .collect()
+}
+
 /// Decodes the transaction data of `response` under the limits for untrusted
 /// input.
 ///
@@ -84,8 +121,7 @@ pub struct SimulatedResources {
 pub fn decode_transaction_data(
     response: &SimulateTransactionResponse,
 ) -> Result<SorobanTransactionData, SimulatedResourcesError> {
-    let encoded = &response.transaction_data;
-    SorobanTransactionData::from_xdr_base64(encoded, untrusted_decode_limits(encoded.len()))
+    decode_untrusted(&response.transaction_data)
         .map_err(|error| SimulatedResourcesError::UndecodableData(Box::new(error.into())))
 }
 
@@ -133,17 +169,80 @@ pub fn check_simulated_resources(
     })
 }
 
+/// Fixtures above the limits for untrusted input.
+#[cfg(any(test, feature = "test-helpers"))]
+pub mod test_helpers {
+    #![allow(clippy::expect_used, reason = "fixture invariants")]
+
+    use base64::Engine as _;
+    use stellar_xdr::ScVal;
+
+    /// A chain of 600 nested `ScVal::Vec` values.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a vector refuses its one child.
+    #[must_use]
+    pub fn deep_value() -> ScVal {
+        let mut value = ScVal::Void;
+        for _ in 0..600 {
+            value = ScVal::Vec(Some(vec![value].try_into().expect("one child")));
+        }
+        value
+    }
+
+    /// Runs `body` on a thread whose stack holds the recursion over a
+    /// [`deep_value`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the thread does not start or `body` panics.
+    pub fn on_decode_fixture_stack<T: Send + 'static>(
+        body: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(body)
+            .expect("fixture thread")
+            .join()
+            .expect("fixture body")
+    }
+
+    /// `prefix` and an `ScVal::Bytes` that declares 1 KiB and holds nothing.
+    pub(super) fn truncated_bytes(mut prefix: Vec<u8>) -> String {
+        prefix.extend([13_u32, 1 << 10].map(u32::to_be_bytes).concat());
+        base64::engine::general_purpose::STANDARD.encode(prefix)
+    }
+
+    /// An authorization entry whose signature declares more bytes than the
+    /// text holds.
+    #[must_use]
+    pub fn truncated_authorization() -> String {
+        // Address credentials of a contract, up to their signature: the nonce
+        // and the expiration ledger are zero.
+        let mut credentials = [1_u32, 1].map(u32::to_be_bytes).concat();
+        credentials.extend([3; 32]);
+        credentials.extend([0; 12]);
+        truncated_bytes(credentials)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(
         clippy::unwrap_used,
+        clippy::panic,
         reason = "test-only; panics are acceptable in unit tests"
     )]
 
-    use base64::Engine as _;
-    use stellar_xdr::{Limits, WriteXdr};
+    use stellar_rpc_client::SimulateHostFunctionResultRaw;
+    use stellar_xdr::{Limits, ScVal, WriteXdr};
 
+    use super::test_helpers::{
+        deep_value, on_decode_fixture_stack, truncated_authorization, truncated_bytes,
+    };
     use super::*;
+    use crate::cross_check::entry_with;
 
     /// An answer whose transaction data embeds `embedded`.
     fn answer(min_resource_fee: u64, embedded: i64) -> SimulateTransactionResponse {
@@ -240,6 +339,51 @@ mod tests {
         }
     }
 
+    fn results_error(auth: Vec<String>, xdr: String) -> stellar_xdr::Error {
+        let response = SimulateTransactionResponse {
+            results: vec![SimulateHostFunctionResultRaw { auth, xdr }],
+            ..Default::default()
+        };
+        match decode_simulation_results(&response).unwrap_err() {
+            stellar_rpc_client::Error::Xdr(error) => error,
+            other => panic!("{other}"),
+        }
+    }
+
+    #[test]
+    fn a_result_of_excess_depth_refuses_by_the_depth_limit() {
+        on_decode_fixture_stack(|| {
+            let error = results_error(vec![], deep_value().to_xdr_base64(Limits::none()).unwrap());
+            assert_eq!(error, stellar_xdr::Error::DepthLimitExceeded);
+        });
+    }
+
+    #[test]
+    fn an_authorization_of_excess_depth_refuses_by_the_depth_limit() {
+        on_decode_fixture_stack(|| {
+            let entry = entry_with(7, 1000, deep_value(), 1);
+            let error = results_error(
+                vec![entry.to_xdr_base64(Limits::none()).unwrap()],
+                ScVal::Void.to_xdr_base64(Limits::none()).unwrap(),
+            );
+            assert_eq!(error, stellar_xdr::Error::DepthLimitExceeded);
+        });
+    }
+
+    #[test]
+    fn a_length_beyond_the_text_of_a_result_refuses_by_the_length_limit() {
+        let void = ScVal::Void.to_xdr_base64(Limits::none()).unwrap();
+        for (auth, xdr) in [
+            (vec![], truncated_bytes(vec![])),
+            (vec![truncated_authorization()], void),
+        ] {
+            assert_eq!(
+                results_error(auth, xdr),
+                stellar_xdr::Error::LengthLimitExceeded
+            );
+        }
+    }
+
     /// The length prefix of a truncated field refuses before its allocation.
     #[test]
     fn a_length_prefix_beyond_the_input_refuses_by_the_length_limit() {
@@ -247,10 +391,8 @@ mod tests {
         // address type of a contract.
         let mut truncated = [0_u32, 1, 6, 1].map(u32::to_be_bytes).concat();
         truncated.extend([3; 32]);
-        // The key is `ScVal::Bytes` with a length of 256 MiB and no content.
-        truncated.extend([13_u32, 256 << 20].map(u32::to_be_bytes).concat());
         let response = SimulateTransactionResponse {
-            transaction_data: base64::engine::general_purpose::STANDARD.encode(truncated),
+            transaction_data: truncated_bytes(truncated),
             ..answer(1000, 0)
         };
         let error = check_simulated_resources(&response, 100, FeeCeiling::Call).unwrap_err();

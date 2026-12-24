@@ -11,6 +11,8 @@ pub use bound::{
     obtain_soroban_witness_bound, obtain_soroban_witness_bound_with_ledger,
 };
 pub use inputs::*;
+#[cfg(test)]
+pub(crate) use soroban::tests::entry_with;
 
 use crate::{
     client::StellarRpcClient,

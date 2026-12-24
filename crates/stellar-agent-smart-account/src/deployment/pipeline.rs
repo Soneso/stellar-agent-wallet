@@ -12,7 +12,9 @@ use stellar_agent_core::rpc_budget::{
     SequentialRpcBudget, SequentialRpcBudgetElapsed, bound_stage,
 };
 use stellar_agent_network::retry::{BusyRetryError, retry_preflight_busy};
-use stellar_agent_network::simulated_resources::{FeeCeiling, check_simulated_resources};
+use stellar_agent_network::simulated_resources::{
+    FeeCeiling, check_simulated_resources, decode_simulation_results,
+};
 use stellar_agent_network::{
     StellarRpcClient, SubmissionResult, fetch_account, quote_server_text,
     signing::envelope_signing::attach_signature, submit_transaction_and_wait,
@@ -585,9 +587,15 @@ async fn simulate_prepare_sign_submit(
     let sim_auth: Option<VecM<SorobanAuthorizationEntry>> = match params.step {
         TxStep::Upload => None,
         TxStep::Deploy { .. } => Some(
-            sim.results()
-                .ok()
-                .and_then(|rs| rs.into_iter().next())
+            decode_simulation_results(&sim)
+                .map_err(|error| SaError::DeploymentFailed {
+                    phase: "simulate",
+                    redacted_reason: format!(
+                        "{step_label} simulation: results decode failed: {error}"
+                    ),
+                })?
+                .into_iter()
+                .next()
                 .map(|r| r.auth)
                 .unwrap_or_default()
                 .try_into()
@@ -1157,6 +1165,7 @@ mod tests {
 
     use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
     use stellar_agent_network::signing::test_doubles::CountingSigner;
+    use stellar_agent_network::simulated_resources::test_helpers::truncated_authorization;
     use stellar_baselib::account::{Account as BaselibAccount, AccountBehavior as _};
     use stellar_xdr::{
         ContractDataDurability, ContractDataEntry, ContractExecutable, ContractId, ExtensionPoint,
@@ -1778,22 +1787,47 @@ mod tests {
         )
         .await;
 
-        let [above_ceiling_server, honest_server, failing_server] = [
+        let [
+            above_ceiling_server,
+            honest_server,
+            failing_server,
+            undecodable_auth_server,
+        ] = [
+            wiremock::MockServer::start().await,
             wiremock::MockServer::start().await,
             wiremock::MockServer::start().await,
             wiremock::MockServer::start().await,
         ];
-        for (server, wasm_on_chain, fee) in [
-            (&above_ceiling_server, Some(false), 100_000_001),
-            (&honest_server, Some(false), 1000),
-            (&failing_server, None, 1000),
+        for (server, wasm_on_chain, simulate) in [
+            (
+                &above_ceiling_server,
+                Some(false),
+                MockSimBehavior::reporting(100_000_001),
+            ),
+            (
+                &honest_server,
+                Some(false),
+                MockSimBehavior::reporting(1000),
+            ),
+            (&failing_server, None, MockSimBehavior::reporting(1000)),
+            (
+                &undecodable_auth_server,
+                Some(false),
+                MockSimBehavior::Normal {
+                    busy: 0,
+                    delayed: false,
+                    auth_b64: Some(truncated_authorization()),
+                    calls: std::sync::Arc::default(),
+                    min_resource_fee: 1000,
+                },
+            ),
         ] {
             mount_deploy_rpc_mock(
                 server,
                 DeployRpcMockConfig {
                     wasm_on_chain,
                     contract_data: MockContractDataBehavior::RpcError,
-                    simulate: MockSimBehavior::reporting(fee),
+                    simulate,
                     send: MockSendBehavior::Pending,
                 },
             )
@@ -1872,36 +1906,54 @@ mod tests {
                 &format!("{}: upload empty_sim_suffix", case.name),
             );
 
-            // 2. Deploy simulation without min_resource_fee -> empty_sim_suffix.
-            let mut acct = BaselibAccount::new(&deployer_pubkey, "1").unwrap();
-            let err = execute_create_contract_v2(
-                &mut acct,
-                CreateContractParams {
-                    profile: case.profile,
-                    clients: &empty_clients,
-                    deployer: &deployer,
-                    deployer_pubkey: &deployer_pubkey,
-                    network_passphrase: TESTNET_PASSPHRASE,
-                    timeout,
-                    base_fee: 100,
-                    salt,
-                    salt_hex: &salt_hex,
-                    wasm_hash_bytes,
-                    wasm_hash_hex: &wasm_hash_hex,
-                    constructor_args: VecM::default(),
-                },
-            )
-            .await
-            .unwrap_err();
-            assert_deployment_failed(
-                err,
-                "simulate",
-                &format!(
-                    "deploy rpc returned response without simulation result{}",
-                    case.empty_sim_suffix
+            // 2. Deploy simulation without min_resource_fee -> empty_sim_suffix, and
+            // one with a valid fee, valid transaction data, and an authorization
+            // that declares more bytes than its text holds.
+            for (server, expected_reason, check) in [
+                (
+                    &empty_server,
+                    format!(
+                        "deploy rpc returned response without simulation result{}",
+                        case.empty_sim_suffix
+                    ),
+                    "empty_sim_suffix",
                 ),
-                &format!("{}: deploy empty_sim_suffix", case.name),
-            );
+                (
+                    &undecodable_auth_server,
+                    "deploy simulation: results decode failed: xdr processing error: length \
+                     limit exceeded"
+                        .to_owned(),
+                    "undecodable authorization",
+                ),
+            ] {
+                let clients = DeployClients::new(&server.uri(), timeout).unwrap();
+                let mut acct = BaselibAccount::new(&deployer_pubkey, "1").unwrap();
+                let err = execute_create_contract_v2(
+                    &mut acct,
+                    CreateContractParams {
+                        profile: case.profile,
+                        clients: &clients,
+                        deployer: &deployer,
+                        deployer_pubkey: &deployer_pubkey,
+                        network_passphrase: TESTNET_PASSPHRASE,
+                        timeout,
+                        base_fee: 100,
+                        salt,
+                        salt_hex: &salt_hex,
+                        wasm_hash_bytes,
+                        wasm_hash_hex: &wasm_hash_hex,
+                        constructor_args: VecM::default(),
+                    },
+                )
+                .await
+                .unwrap_err();
+                assert_deployment_failed(
+                    err,
+                    "simulate",
+                    &expected_reason,
+                    &format!("{}: deploy {check}", case.name),
+                );
+            }
 
             // 3. A resource fee or a base fee above the ceiling, on each step.
             for (clients, base_fee, check) in [

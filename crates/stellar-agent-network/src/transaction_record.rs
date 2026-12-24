@@ -163,9 +163,10 @@ mod tests {
     )]
 
     use super::*;
+    use crate::simulated_resources::test_helpers::{deep_value, on_decode_fixture_stack};
     use stellar_xdr::{
         ContractEventBody, ContractEventType, ContractEventV0, ExtensionPoint, Limits, ScVal,
-        ScVec, WriteXdr,
+        WriteXdr,
     };
 
     fn record(json: serde_json::Value) -> TransactionRecord {
@@ -190,18 +191,7 @@ mod tests {
     /// untrusted-decode depth bound. Encoded on a thread with an extended
     /// stack because XDR encoding of the chain is recursive.
     fn depth_bomb_event_b64() -> String {
-        std::thread::Builder::new()
-            .stack_size(32 * 1024 * 1024)
-            .spawn(|| {
-                let mut nested = ScVal::Bool(false);
-                for _ in 0..600 {
-                    nested = ScVal::Vec(Some(ScVec(vec![nested].try_into().unwrap())));
-                }
-                event_b64(nested)
-            })
-            .expect("spawn encoder")
-            .join()
-            .expect("encoder thread")
+        on_decode_fixture_stack(|| event_b64(deep_value()))
     }
 
     fn detail(e: NetworkError) -> String {

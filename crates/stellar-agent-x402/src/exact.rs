@@ -133,6 +133,7 @@ use stellar_agent_network::refuse_mainnet_write;
 use stellar_agent_network::signing::Signer;
 use stellar_agent_network::simulated_resources::{
     FeeCeiling, SimulatedResources, SimulatedResourcesError, check_simulated_resources,
+    decode_simulation_results,
 };
 use stellar_agent_network::{
     CheckedChain, CheckedWriteContext, Mainnet,
@@ -1627,9 +1628,8 @@ async fn create_payment_inner<M: PaymentMode>(
 
     // Extract the auth entry containing the simulated nonce. The transfer is
     // one host function call, so the answer holds exactly one result.
-    let results = sim_response
-        .results()
-        .map_err(|e| X402Error::RpcSimulateFailed {
+    let results =
+        decode_simulation_results(&sim_response).map_err(|e| X402Error::RpcSimulateFailed {
             detail: format!("simulate results decode failed: {e}"),
         })?;
     let [first_result] =
@@ -2678,9 +2678,8 @@ fn check_resimulation_auth(
     response: &stellar_rpc_client::SimulateTransactionResponse,
     signed: &[SorobanAuthorizationEntry],
 ) -> Result<(), X402Error> {
-    let results = response
-        .results()
-        .map_err(|_| X402Error::RpcSimulateFailed {
+    let results =
+        decode_simulation_results(response).map_err(|_| X402Error::RpcSimulateFailed {
             detail: "the re-simulation results do not decode".to_owned(),
         })?;
     let Some(result) = results.first() else {

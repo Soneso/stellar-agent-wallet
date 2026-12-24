@@ -113,6 +113,7 @@ use stellar_agent_core::scval::scval_variant_name;
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
 use stellar_agent_core::timefmt::now_unix_ms;
 use stellar_agent_network::signing::Signer;
+use stellar_agent_network::simulated_resources::decode_simulation_results;
 use stellar_agent_network::{StellarRpcClient, fetch_account, quote_server_text};
 use stellar_baselib::account::{Account as BaselibAccount, AccountBehavior};
 use stellar_baselib::transaction::TransactionBehavior;
@@ -9158,7 +9159,7 @@ pub(super) async fn simulate_read_only_at_ledger_with_client(
     }
 
     let return_val =
-        sim.results()
+        decode_simulation_results(&sim)
             .map_err(|e| SaError::DeploymentFailed {
                 phase: "simulate",
                 redacted_reason: format!(

@@ -57,6 +57,7 @@ use stellar_agent_core::{
     scval::scval_variant_name,
 };
 use stellar_agent_network::signing::Signer;
+use stellar_agent_network::simulated_resources::decode_simulation_results;
 use stellar_agent_network::submit::{RECHECK_INTERVAL, sleep_before_next_poll};
 use stellar_agent_network::{StellarRpcClient, TransactionRecord};
 use stellar_baselib::account::{Account as BaselibAccount, AccountBehavior};
@@ -2644,8 +2645,7 @@ async fn simulate_hash_operation(
     let extract_hash = |sim: &stellar_rpc_client::SimulateTransactionResponse,
                         label: &str|
      -> Result<[u8; 32], SaError> {
-        let return_val = sim
-            .results()
+        let return_val = decode_simulation_results(sim)
             .map_err(|e| failed(format!("{label} simulate results decode failed: {e}")))?
             .into_iter()
             .next()

@@ -42,7 +42,9 @@ use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_core::scval::scval_variant_name;
 use stellar_agent_network::quote_server_text;
 use stellar_agent_network::signing::Signer;
-use stellar_agent_network::simulated_resources::decode_transaction_data;
+use stellar_agent_network::simulated_resources::{
+    decode_simulation_results, decode_transaction_data,
+};
 
 use crate::SaError;
 use crate::error::PostSubmitVerificationKind;
@@ -1022,8 +1024,7 @@ pub(crate) fn cross_rpc_compare_simulate_responses(
 
     // Check 1 preserves each invocation tree and credential address.
     let auth_entries = |response: &stellar_rpc_client::SimulateTransactionResponse| {
-        response
-            .results()
+        decode_simulation_results(response)
             .ok()
             .and_then(|results| results.into_iter().next())
             .map(|result| result.auth)

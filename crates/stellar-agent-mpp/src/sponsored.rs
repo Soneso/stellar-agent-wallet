@@ -15,7 +15,9 @@ use stellar_agent_core::{
 use stellar_agent_network::{
     sep41::build_sep41_transfer_invoke,
     signing::Signer,
-    simulated_resources::{FeeCeiling, SimulatedResources, check_simulated_resources},
+    simulated_resources::{
+        FeeCeiling, SimulatedResources, check_simulated_resources, decode_simulation_results,
+    },
 };
 use stellar_agent_sep43::signing::sign_soroban_auth_entry;
 use stellar_agent_xdr_limits::untrusted_decode_limits;
@@ -24,7 +26,7 @@ use stellar_baselib::{
     transaction::TransactionBehavior,
     transaction_builder::{TransactionBuilder, TransactionBuilderBehavior},
 };
-use stellar_rpc_client::{Client, SimulateHostFunctionResult, SimulateTransactionResponse};
+use stellar_rpc_client::{Client, SimulateTransactionResponse};
 use stellar_strkey::Strkey;
 use stellar_xdr::{
     AccountId, ContractId, Hash, HashIdPreimage, HashIdPreimageSorobanAuthorization, HostFunction,
@@ -262,7 +264,7 @@ pub async fn prepare_sponsored(
 
     let response = rpc.simulate(&envelope).await?;
     validate_simulation_response(&response)?;
-    let mut results = decode_simulation_results(&response)?;
+    let mut results = decode_simulation_results(&response).map_err(|_error| simulation_error())?;
     if results.len() != 1 {
         return Err(simulation_error());
     }
@@ -559,8 +561,8 @@ fn invoke_operation(
     }
 }
 
-// Simulation responses and stored artifacts expose base64 XDR fields; each
-// decode applies the workspace bounded limits.
+// Stored artifacts expose base64 XDR fields; each decode applies the workspace
+// bounded limits.
 fn decode_bounded_xdr<T: ReadXdr>(encoded: &str) -> Result<T, MppError> {
     T::from_xdr_base64(encoded, untrusted_decode_limits(encoded.len()))
         .map_err(|_error| simulation_error())
@@ -572,25 +574,6 @@ fn simulated_resources(
 ) -> Result<SimulatedResources, MppError> {
     check_simulated_resources(response, DEFAULT_CLASSIC_FEE_STROOPS, FeeCeiling::Call)
         .map_err(|_error| simulation_error())
-}
-
-fn decode_simulation_results(
-    response: &SimulateTransactionResponse,
-) -> Result<Vec<SimulateHostFunctionResult>, MppError> {
-    response
-        .results
-        .iter()
-        .map(|result| {
-            Ok(SimulateHostFunctionResult {
-                auth: result
-                    .auth
-                    .iter()
-                    .map(|entry| decode_bounded_xdr(entry))
-                    .collect::<Result<_, _>>()?,
-                xdr: decode_bounded_xdr(&result.xdr)?,
-            })
-        })
-        .collect()
 }
 
 fn validate_simulation_response(response: &SimulateTransactionResponse) -> Result<(), MppError> {
@@ -616,7 +599,7 @@ fn validate_resimulation_auth(
     response: &SimulateTransactionResponse,
     expected: &[SorobanAuthorizationEntry],
 ) -> Result<(), MppError> {
-    let results = decode_simulation_results(response)?;
+    let results = decode_simulation_results(response).map_err(|_error| simulation_error())?;
     let Some(result) = results.first() else {
         return Err(simulation_error());
     };
@@ -837,6 +820,9 @@ pub(crate) mod tests {
 
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use stellar_agent_network::signing::SoftwareSigningKey;
+    use stellar_agent_network::simulated_resources::test_helpers::{
+        deep_value, on_decode_fixture_stack,
+    };
     use stellar_xdr::{SorobanAddressCredentials, SorobanAuthorizedInvocation};
 
     use super::*;
@@ -1152,71 +1138,18 @@ pub(crate) mod tests {
             .expect("fixture data")
     }
 
-    fn deep_value() -> ScVal {
-        let mut value = ScVal::Void;
-        for _ in 0..600 {
-            value = ScVal::Vec(Some(vec![value].try_into().expect("one child")));
-        }
-        value
-    }
-
-    fn on_decode_fixture_stack(test: fn()) {
-        std::thread::Builder::new()
-            .stack_size(32 * 1024 * 1024)
-            .spawn(test)
-            .expect("fixture thread")
-            .join()
-            .expect("decode assertion");
-    }
-
     #[test]
-    fn simulation_result_decode_rejects_excess_depth() {
-        on_decode_fixture_stack(|| {
-            let response = SimulateTransactionResponse {
-                results: vec![stellar_rpc_client::SimulateHostFunctionResultRaw {
-                    auth: vec![],
-                    xdr: deep_value()
-                        .to_xdr_base64(Limits::none())
-                        .expect("fixture XDR"),
-                }],
-                ..Default::default()
-            };
-            let error =
-                decode_simulation_results(&response).expect_err("deep result must be refused");
-            assert_eq!(error.code(), "mpp.simulation_failed");
-        });
-    }
-
-    #[test]
-    fn simulation_auth_decode_rejects_excess_depth() {
-        on_decode_fixture_stack(|| {
-            let entry = SorobanAuthorizationEntry {
-                credentials: SorobanCredentials::Address(SorobanAddressCredentials {
-                    address: ScAddress::Contract(ContractId(Hash([1; 32]))),
-                    nonce: 7,
-                    signature_expiration_ledger: 1000,
-                    signature: deep_value(),
-                }),
-                root_invocation: SorobanAuthorizedInvocation {
-                    function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
-                        contract_address: ScAddress::Contract(ContractId(Hash([2; 32]))),
-                        function_name: "transfer".try_into().expect("function name"),
-                        args: VecM::default(),
-                    }),
-                    sub_invocations: VecM::default(),
-                },
-            };
-            let response = SimulateTransactionResponse {
-                results: vec![stellar_rpc_client::SimulateHostFunctionResultRaw {
-                    auth: vec![entry.to_xdr_base64(Limits::none()).expect("fixture XDR")],
-                    xdr: ScVal::Void.to_xdr_base64(Limits::none()).expect("void XDR"),
-                }],
-                ..Default::default()
-            };
-            let error = decode_simulation_results(&response)
-                .expect_err("deep authorization must be refused");
-            assert_eq!(error.code(), "mpp.simulation_failed");
-        });
+    fn a_resimulation_result_that_does_not_decode_is_a_failed_simulation() {
+        let response = SimulateTransactionResponse {
+            results: vec![stellar_rpc_client::SimulateHostFunctionResultRaw {
+                auth: vec![],
+                xdr: "AAAA".to_owned(),
+            }],
+            ..Default::default()
+        };
+        let error = validate_resimulation_auth(&response, &[])
+            .expect_err("an undecodable result must be refused");
+        assert_eq!(error.code(), "mpp.simulation_failed");
     }
 
     #[test]

@@ -919,29 +919,20 @@ mod tests {
         use stellar_strkey::Contract as StrkeyContract;
         use stellar_xdr::{
             ContractDataDurability, ContractDataEntry, ContractId, ExtensionPoint, Hash,
-            LedgerEntryData, LedgerKey, LedgerKeyContractData, Limits, ScAddress, ScVal, ScVec,
-            WriteXdr,
+            LedgerEntryData, LedgerKey, LedgerKeyContractData, Limits, ScAddress, ScVal, WriteXdr,
         };
+
+        use crate::simulated_resources::test_helpers::{deep_value, on_decode_fixture_stack};
 
         let contract = StrkeyContract::from_string(TEST_CONTRACT).expect("valid contract strkey");
         let sc_addr = ScAddress::Contract(ContractId(Hash(contract.0)));
-
-        // Build a 600-deep `ScVal::Vec` chain iteratively (innermost first,
-        // wrap outward). 600 > XDR_DECODE_MAX_DEPTH (500), so the bounded
-        // decoder rejects it at the read side.
-        let mut nested: ScVal = ScVal::Bool(false);
-        for _ in 0..600 {
-            nested = ScVal::Vec(Some(ScVec(
-                vec![nested].try_into().expect("single-element ScVec"),
-            )));
-        }
 
         let entry_data = LedgerEntryData::ContractData(ContractDataEntry {
             ext: ExtensionPoint::V0,
             contract: sc_addr.clone(),
             key: ScVal::LedgerKeyContractInstance,
             durability: ContractDataDurability::Persistent,
-            val: nested,
+            val: deep_value(),
         });
 
         let key = LedgerKey::ContractData(LedgerKeyContractData {
@@ -954,18 +945,13 @@ mod tests {
         // 600-deep ScVal::Vec overflows the default 8 MiB thread stack. The
         // extended stack is test-only; it is not available to the production
         // decode path, which remains bounded at XDR_DECODE_MAX_DEPTH.
-        let (key_b64, val_b64) = std::thread::Builder::new()
-            .stack_size(32 * 1024 * 1024)
-            .spawn(move || {
-                let k = key.to_xdr_base64(Limits::none()).expect("key XDR encode");
-                let v = entry_data
-                    .to_xdr_base64(Limits::none())
-                    .expect("entry XDR encode");
-                (k, v)
-            })
-            .expect("thread spawn")
-            .join()
-            .expect("thread join");
+        let (key_b64, val_b64) = on_decode_fixture_stack(move || {
+            let k = key.to_xdr_base64(Limits::none()).expect("key XDR encode");
+            let v = entry_data
+                .to_xdr_base64(Limits::none())
+                .expect("entry XDR encode");
+            (k, v)
+        });
 
         let result_json = serde_json::json!({
             "entries": [{

@@ -74,7 +74,9 @@ use stellar_agent_network::{
     signing::Signer,
     signing::SorobanAuthPayload,
     signing::envelope_signing::attach_signature,
-    simulated_resources::{FeeCeiling, SimulatedResourcesError, check_simulated_resources},
+    simulated_resources::{
+        FeeCeiling, SimulatedResourcesError, check_simulated_resources, decode_simulation_results,
+    },
     submit_transaction_and_wait_sent_by,
 };
 use stellar_baselib::account::{Account as BaselibAccount, AccountBehavior};
@@ -400,8 +402,7 @@ pub(crate) async fn submit_timelock_invoke_described(
             return Err(refuse_resources(error, "simulate").into());
         }
 
-        let sim_first_result = sim_response
-            .results()
+        let sim_first_result = decode_simulation_results(sim_response)
             .map_err(|e| SaError::DeploymentFailed {
                 phase: "simulate",
                 redacted_reason: format!("{}: simulate results decode failed: {e}", args.op_label),
@@ -740,8 +741,7 @@ pub(crate) async fn submit_timelock_invoke_described(
             ));
         }
         if args.schedule_identity.is_some() {
-            let prediction = resim_response
-                .results()
+            let prediction = decode_simulation_results(&resim_response)
                 .map_err(|_| SaError::IntentBindingMismatch { field: "purpose" })?
                 .into_iter()
                 .next()
