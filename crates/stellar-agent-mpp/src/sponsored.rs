@@ -1242,12 +1242,7 @@ pub(crate) mod tests {
         let CredentialOutput::Http { authorization } = credential else {
             panic!("HTTP challenge must produce HTTP credential")
         };
-        let encoded: serde_json::Value = serde_json::from_slice(
-            &URL_SAFE_NO_PAD
-                .decode(authorization.strip_prefix("Payment ").expect("scheme"))
-                .expect("base64url credential"),
-        )
-        .expect("credential JSON");
+        let encoded = crate::credential::tests::decode_authorization(&authorization);
         let transaction = encoded["payload"]["transaction"]
             .as_str()
             .expect("transaction credential");

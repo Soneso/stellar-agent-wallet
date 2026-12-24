@@ -1,0 +1,1 @@
+- The wallet accepts an MPP challenge whose request holds fields that the wallet does not know, as the specification requires, and keeps them unchanged in the credential. It previously refused such a challenge with `mpp.challenge_invalid`. A challenge that announces another `methodDetails.version` than 1 refuses with `mpp.unsupported_mode`.

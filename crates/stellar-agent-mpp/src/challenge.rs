@@ -176,22 +176,29 @@ impl fmt::Debug for SelectedChallenge {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct RequestWire {
     amount: String,
     currency: String,
     recipient: String,
     description: Option<String>,
     external_id: Option<String>,
-    method_details: Option<MethodDetailsWire>,
+    method_details: MethodDetailsWire,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct MethodDetailsWire {
     network: String,
     fee_payer: Option<bool>,
     credential_types: Option<Vec<String>>,
+    /// Announces a breaking change of the method; absent means 1.
+    #[serde(default = "first_version")]
+    version: Value,
+}
+
+fn first_version() -> Value {
+    Value::from(1_u64)
 }
 
 struct Candidate {
@@ -284,6 +291,15 @@ pub fn select_and_validate(
 fn validate_candidate(candidate: Candidate, now_unix: i64) -> Result<SelectedChallenge, MppError> {
     let object = candidate.echo.0.as_object().ok_or_else(invalid_challenge)?;
     validate_required_challenge_fields(object)?;
+    // Serde also fills a struct from an array by position. This refuses an
+    // array as the request or as `methodDetails`.
+    if !candidate
+        .request_value
+        .get("methodDetails")
+        .is_some_and(Value::is_object)
+    {
+        return Err(invalid_challenge());
+    }
     let request: RequestWire =
         serde_json::from_value(candidate.request_value).map_err(|_error| {
             MppError::new(
@@ -294,7 +310,10 @@ fn validate_candidate(candidate: Candidate, now_unix: i64) -> Result<SelectedCha
     let terms = validate_request(request)?;
     validate_digest_binding(object, &candidate.context)?;
     let effective_expires_at = challenge_expiry(object, now_unix)?;
-    let challenge_digest = Sha256::digest(canonical_json(&candidate.echo.0)?).into();
+    // The bytes the credential carries. The canonical form writes numbers as
+    // doubles, so different echoes could share one digest.
+    let echo_bytes = serde_json::to_vec(&candidate.echo.0).map_err(|_error| invalid_challenge())?;
+    let challenge_digest = Sha256::digest(echo_bytes).into();
     Ok(SelectedChallenge {
         echo: candidate.echo,
         request: terms,
@@ -565,7 +584,13 @@ fn validate_request(request: RequestWire) -> Result<StellarChargeRequest, MppErr
     ) {
         return Err(invalid_challenge());
     }
-    let details = request.method_details.ok_or_else(invalid_challenge)?;
+    let details = request.method_details;
+    if details.version.as_u64() != Some(1) {
+        return Err(MppError::new(
+            MppErrorCode::UnsupportedMode,
+            "unsupported Stellar charge version",
+        ));
+    }
     if details.network != TESTNET_NETWORK {
         return Err(MppError::new(
             MppErrorCode::NetworkForbidden,
@@ -738,7 +763,7 @@ const fn invalid_challenge() -> MppError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::expect_used,
         clippy::needless_pass_by_value,
@@ -746,6 +771,8 @@ mod tests {
     )]
 
     use super::*;
+    use crate::{CredentialOutput, build_credential, credential::tests::decode_authorization};
+    use base64::engine::general_purpose::STANDARD;
     use proptest::prelude::*;
 
     const CONTRACT: &str = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
@@ -764,7 +791,7 @@ mod tests {
         .expect("valid context")
     }
 
-    fn request() -> Value {
+    pub(crate) fn request() -> Value {
         serde_json::json!({
             "amount": "10000000",
             "currency": CONTRACT,
@@ -776,9 +803,8 @@ mod tests {
         })
     }
 
-    fn http_input() -> ChallengeInput {
-        let encoded =
-            URL_SAFE_NO_PAD.encode(canonical_json(&request()).expect("canonical request"));
+    fn http_input(request: Value) -> ChallengeInput {
+        let encoded = URL_SAFE_NO_PAD.encode(canonical_json(&request).expect("canonical request"));
         ChallengeInput::Http {
             www_authenticate: vec![format!(
                 "Payment id=\"challenge-1\", realm=\"api.example.com\", method=\"stellar\", intent=\"charge\", request={encoded}, expires=\"{EXPIRES}\""
@@ -798,7 +824,7 @@ mod tests {
         .expect("valid context")
     }
 
-    fn mcp_challenge(request: Value) -> Value {
+    pub(crate) fn mcp_challenge(request: Value) -> Value {
         serde_json::json!({
             "id": "challenge-1",
             "realm": "server",
@@ -809,7 +835,10 @@ mod tests {
         })
     }
 
-    fn mcp_input(challenges: Vec<Value>, selected_challenge_id: Option<&str>) -> ChallengeInput {
+    pub(crate) fn mcp_input(
+        challenges: Vec<Value>,
+        selected_challenge_id: Option<&str>,
+    ) -> ChallengeInput {
         ChallengeInput::Mcp {
             challenges,
             selected_challenge_id: selected_challenge_id.map(str::to_owned),
@@ -819,7 +848,8 @@ mod tests {
 
     #[test]
     fn selects_valid_sponsored_http_charge() {
-        let selected = select_and_validate(&http_input(), 1_700_000_000).expect("valid challenge");
+        let selected =
+            select_and_validate(&http_input(request()), 1_700_000_000).expect("valid challenge");
         assert_eq!(selected.request().amount(), 10_000_000);
         assert_eq!(selected.echo().id(), Some("challenge-1"));
         assert_eq!(selected.effective_expires_at(), 1_700_000_300);
@@ -963,9 +993,6 @@ mod tests {
             .remove("methodDetails");
         cases.push((value, "mpp.challenge_invalid"));
         let mut value = request();
-        value["unexpected"] = Value::Bool(true);
-        cases.push((value, "mpp.challenge_invalid"));
-        let mut value = request();
         value["methodDetails"]["network"] = Value::String("stellar:pubnet".to_owned());
         cases.push((value, "mpp.network_forbidden"));
         for fee_payer in [Value::Bool(false), Value::Null] {
@@ -982,6 +1009,30 @@ mod tests {
         let mut value = request();
         value["externalId"] = Value::String("bad\nreference".to_owned());
         cases.push((value, "mpp.input_too_large"));
+        for version in [
+            Value::Null,
+            serde_json::json!(2),
+            serde_json::json!(1.0),
+            serde_json::json!(1.5),
+            serde_json::json!("1"),
+        ] {
+            let mut value = request();
+            value["methodDetails"]["version"] = version;
+            cases.push((value, "mpp.unsupported_mode"));
+        }
+        let mut value = request();
+        value["methodDetails"]["version"] = serde_json::json!(2);
+        value["methodDetails"]["network"] = Value::String("stellar:pubnet".to_owned());
+        cases.push((value, "mpp.unsupported_mode"));
+        for details in [
+            Value::Null,
+            serde_json::json!(["stellar:testnet", true, null]),
+            serde_json::json!(["stellar:testnet", true, null, 1]),
+        ] {
+            let mut value = request();
+            value["methodDetails"] = details;
+            cases.push((value, "mpp.challenge_invalid"));
+        }
 
         for (request, expected) in cases {
             let error = select_and_validate(
@@ -991,6 +1042,125 @@ mod tests {
             .expect_err("invalid request");
             assert_eq!(error.code(), expected);
         }
+
+        // Only HTTP can carry an array as the whole request.
+        let valid = request();
+        let array = serde_json::json!([
+            valid["amount"],
+            valid["currency"],
+            valid["recipient"],
+            null,
+            null,
+            valid["methodDetails"]
+        ]);
+        let error = select_and_validate(&http_input(array), 1_700_000_000).expect_err("array");
+        assert_eq!(error.code(), "mpp.challenge_invalid");
+    }
+
+    #[test]
+    fn unknown_request_fields_are_echoed_and_digested_over_both_transports() {
+        let extended = |reference: &str| {
+            let mut value = request();
+            value["unexpected"] = Value::Bool(true);
+            value["methodDetails"]["reference"] = Value::String(reference.to_owned());
+            value["methodDetails"]["issuedAt"] = Value::String("2023-11-14T22:13:20Z".to_owned());
+            value["methodDetails"]["version"] = serde_json::json!(1);
+            value
+        };
+        let http: fn(Value) -> ChallengeInput = http_input;
+        let mcp: fn(Value) -> ChallengeInput =
+            |request| mcp_input(vec![mcp_challenge(request)], None);
+        for input in [http, mcp] {
+            let select = |reference: &str| {
+                select_and_validate(&input(extended(reference)), 1_700_000_000)
+                    .expect("unknown fields are ignored")
+            };
+            let selected = select("order-1");
+            assert_eq!(selected.request().amount(), 10_000_000);
+            let xdr = STANDARD.encode([0_u8; 32]);
+            let output = build_credential(&selected, ACCOUNT, &xdr).expect("valid credential");
+            let (echoed, expected) = match (input(extended("order-1")), output) {
+                (
+                    ChallengeInput::Http {
+                        www_authenticate, ..
+                    },
+                    CredentialOutput::Http { authorization },
+                ) => {
+                    let token = www_authenticate[0]
+                        .split_once("request=")
+                        .and_then(|(_, rest)| rest.split_once(','))
+                        .expect("request parameter")
+                        .0;
+                    (
+                        decode_authorization(&authorization)["challenge"].take(),
+                        serde_json::json!({
+                            "id": "challenge-1",
+                            "realm": "api.example.com",
+                            "method": "stellar",
+                            "intent": "charge",
+                            "request": token,
+                            "expires": EXPIRES
+                        }),
+                    )
+                }
+                (ChallengeInput::Mcp { .. }, CredentialOutput::Mcp { mut credential }) => (
+                    credential["challenge"].take(),
+                    mcp_challenge(extended("order-1")),
+                ),
+                _ => unreachable!("the credential follows the transport"),
+            };
+            assert_eq!(echoed, expected);
+            assert_ne!(
+                selected.challenge_digest(),
+                select("order-2").challenge_digest()
+            );
+        }
+    }
+
+    #[test]
+    fn the_challenge_digest_follows_the_echo() {
+        let digest_of = |challenge: Value| {
+            *select_and_validate(&mcp_input(vec![challenge], None), 1_700_000_000)
+                .expect("valid challenge")
+                .challenge_digest()
+        };
+        let parsed = |text: String| serde_json::from_str::<Value>(&text).expect("challenge JSON");
+        let sha256 = |bytes: Vec<u8>| <[u8; 32]>::from(Sha256::digest(bytes));
+
+        let mut in_request = mcp_challenge(request());
+        in_request["request"]["extension"] = serde_json::json!(["NUMBER"]);
+        let mut outer = mcp_challenge(request());
+        outer["extension"] = Value::String("NUMBER".to_owned());
+        for template in [in_request, outer] {
+            let text = template.to_string();
+            let with = |number: &str| digest_of(parsed(text.replace("\"NUMBER\"", number)));
+            for (left, right) in [("9007199254740992", "9007199254740993"), ("1", "1.0")] {
+                assert_ne!(with(left), with(right), "{left} and {right} in {text}");
+            }
+        }
+
+        let challenge = mcp_challenge(request());
+        let reversed: Vec<String> = challenge
+            .as_object()
+            .expect("object")
+            .iter()
+            .rev()
+            .map(|(key, value)| format!("\"{key}\":{value}"))
+            .collect();
+        let reversed = parsed(format!("{{{}}}", reversed.join(",")));
+        assert_eq!(digest_of(reversed), digest_of(challenge.clone()));
+        // Older versions stored the digest of the canonical form.
+        assert_eq!(
+            digest_of(challenge.clone()),
+            sha256(canonical_json(&challenge).expect("canonical challenge"))
+        );
+
+        let mut fraction = challenge;
+        fraction["extension"] = serde_json::json!(1.0);
+        assert_eq!(
+            digest_of(fraction.clone()),
+            sha256(serde_json::to_vec(&fraction).expect("challenge bytes"))
+        );
     }
 
     #[test]
@@ -1248,7 +1418,7 @@ mod tests {
             "mpp.challenge_invalid"
         );
 
-        let mut input = http_input();
+        let mut input = http_input(request());
         let ChallengeInput::Http {
             www_authenticate, ..
         } = &mut input
@@ -1277,6 +1447,17 @@ mod tests {
         assert!(select_and_validate(&input_for("!!!!".to_owned()), 1_700_000_000).is_err());
         let noncanonical = URL_SAFE_NO_PAD.encode(br#"{ "amount": 1 }"#);
         assert!(select_and_validate(&input_for(noncanonical), 1_700_000_000).is_err());
+        let mut versioned = request();
+        versioned["methodDetails"]["version"] = serde_json::json!(1);
+        let fraction = String::from_utf8(canonical_json(&versioned).expect("canonical request"))
+            .expect("UTF-8 request")
+            .replace("\"version\":1", "\"version\":1.0");
+        assert_eq!(
+            select_and_validate(&input_for(URL_SAFE_NO_PAD.encode(fraction)), 1_700_000_000)
+                .expect_err("noncanonical version")
+                .code(),
+            "mpp.challenge_invalid"
+        );
         let oversized = URL_SAFE_NO_PAD.encode(vec![b'x'; MAX_REQUEST_BYTES + 1]);
         assert_eq!(
             select_and_validate(&input_for(oversized), 1_700_000_000)
@@ -1339,8 +1520,7 @@ mod tests {
     #[test]
     fn mcp_request_bound_bites_at_exactly_max_request_bytes() {
         // Build a request whose canonical form is exactly MAX_REQUEST_BYTES,
-        // using an unknown member so the size gate and the wire decode yield
-        // distinguishable codes.
+        // using an unknown member as filler.
         let request_of = |filler: usize| {
             let mut value = request();
             value["zzfiller"] = Value::String("x".repeat(filler));
@@ -1354,17 +1534,11 @@ mod tests {
             canonical_json(&at_limit).expect("canonical at-limit").len(),
             MAX_REQUEST_BYTES
         );
-        // At the bound: the size gate passes; the unknown member then fails
-        // wire decoding with the ordinary invalid code.
-        assert_eq!(
-            select_and_validate(
-                &mcp_input(vec![mcp_challenge(at_limit)], None),
-                1_700_000_000
-            )
-            .expect_err("unknown member")
-            .code(),
-            "mpp.challenge_invalid"
-        );
+        select_and_validate(
+            &mcp_input(vec![mcp_challenge(at_limit)], None),
+            1_700_000_000,
+        )
+        .expect("request at the bound");
         // One byte above: the size gate fires first.
         let over_limit = request_of(MAX_REQUEST_BYTES - base + 1);
         assert_eq!(

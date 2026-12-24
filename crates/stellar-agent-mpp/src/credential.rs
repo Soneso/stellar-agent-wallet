@@ -133,7 +133,7 @@ const fn credential_too_large() -> MppError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::expect_used,
         clippy::panic,
@@ -202,6 +202,18 @@ mod tests {
         select_and_validate(&input, 1_700_000_000).expect("valid MCP challenge")
     }
 
+    pub(crate) fn decode_authorization(authorization: &str) -> Value {
+        let token = authorization
+            .strip_prefix("Payment ")
+            .expect("Payment scheme");
+        serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(token)
+                .expect("valid base64url credential"),
+        )
+        .expect("valid credential JSON")
+    }
+
     #[test]
     fn builds_sdk_compatible_http_shape() {
         let xdr = STANDARD.encode([0_u8; 32]);
@@ -209,15 +221,7 @@ mod tests {
         let CredentialOutput::Http { authorization } = output else {
             unreachable!("HTTP input returns HTTP credential")
         };
-        let token = authorization
-            .strip_prefix("Payment ")
-            .expect("Payment scheme");
-        let value: Value = serde_json::from_slice(
-            &URL_SAFE_NO_PAD
-                .decode(token)
-                .expect("valid base64url credential"),
-        )
-        .expect("valid credential JSON");
+        let value = decode_authorization(&authorization);
         assert_eq!(value["payload"]["type"], "transaction");
         assert_eq!(
             value["source"],
