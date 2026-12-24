@@ -1053,25 +1053,36 @@ pub fn commit_identities(
     let Some(facts) = commit_facts(unsigned_envelope_b64, kind) else {
         return Vec::new();
     };
-    [
-        ClassicFeeChoice::ProfileDefault,
-        ClassicFeeChoice::Explicit(facts.fee_per_op_stroops),
-    ]
-    .into_iter()
-    .filter_map(|fee_choice| {
-        operation_identity(
-            IntentBaseFacts::new(
-                profile,
-                &facts.source,
-                policy,
-                fee_choice,
-                facts.memo.clone(),
-            ),
-            facts.identity.clone(),
-        )
-        .ok()
-    })
-    .collect()
+    identity_readings(
+        profile,
+        policy,
+        &facts.source,
+        &facts.memo,
+        &facts.identity,
+        Some(facts.fee_per_op_stroops),
+    )
+}
+
+/// The digests [`operation_identity`] gives a request under each reading of its
+/// fee: the cap bound, then `fee` per operation as an explicit choice.
+///
+/// A reading [`operation_identity`] refuses gives no digest.
+#[must_use]
+pub fn identity_readings(
+    profile: &Profile,
+    policy: &VerifiedPolicy,
+    source: &str,
+    memo: &MemoFact,
+    identity: &IdentityFacts,
+    fee: Option<u32>,
+) -> Vec<[u8; 32]> {
+    std::iter::once(ClassicFeeChoice::ProfileDefault)
+        .chain(fee.map(ClassicFeeChoice::Explicit))
+        .filter_map(|choice| {
+            let base = IntentBaseFacts::new(profile, source, policy, choice, memo.clone());
+            operation_identity(base, identity.clone()).ok()
+        })
+        .collect()
 }
 
 /// The request facts an unsigned classic envelope carries.

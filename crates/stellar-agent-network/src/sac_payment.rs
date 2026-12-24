@@ -3,9 +3,7 @@
 //! These helpers grant no signing or submission authority. Ordinary payment
 //! surfaces retain their C and W refusals.
 
-use sha2::{Digest as _, Sha256};
 use stellar_agent_core::approval::{ClassicIntent, IntentAsset, IntentPayload, MemoFact};
-use stellar_agent_core::asset_id::CanonicalAsset;
 use stellar_agent_core::error::{NetworkError, WalletError};
 use stellar_agent_core::profile::ProtectionRequirements;
 use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
@@ -176,14 +174,9 @@ fn invocation(request: &SacPaymentBuildRequest<'_>) -> Result<InvokeContractArgs
     {
         return Err(Refusal::Invalid.into());
     }
-    let asset = match asset {
-        IntentAsset::Native => CanonicalAsset::Native,
-        IntentAsset::Issued { code, issuer } => CanonicalAsset::Classic {
-            code: code.clone(),
-            issuer: issuer.clone(),
-        },
-    };
-    let sac = asset
+    let sac = request
+        .context
+        .canonical_asset()
         .sac_contract_id(request.context.chain().network_passphrase())
         .ok_or(Refusal::Invalid)?;
     let contract = stellar_strkey::Contract::from_string(&sac).map_err(|_| Refusal::Invalid)?;
@@ -277,48 +270,8 @@ fn instance_live(
 
 fn validate_data(
     payment: &VerifiedSacPayment,
-    data: &SorobanTransactionData,
     request: &SacPaymentBuildRequest<'_>,
 ) -> Result<SacTransferFee, WalletError> {
-    let invoke = payment.invoke();
-    let instance = LedgerKey::ContractData(contract_key(invoke, ScVal::LedgerKeyContractInstance));
-    let balance = LedgerKey::ContractData(contract_key(
-        invoke,
-        ScVal::Vec(Some(ScVec(
-            vec![
-                ScVal::Symbol(ScSymbol(
-                    "Balance".try_into().map_err(|_| Refusal::Invalid)?,
-                )),
-                invoke.args[1].clone(),
-            ]
-            .try_into()
-            .map_err(|_| Refusal::Invalid)?,
-        ))),
-    ));
-    if let SorobanTransactionDataExt::V1(ext) = &data.ext {
-        let indices = &ext.archived_soroban_entries;
-        let rw = &data.resources.footprint.read_write;
-        if indices.windows(2).any(|pair| pair[0] >= pair[1])
-            || indices.iter().any(|index| *index as usize >= rw.len())
-        {
-            return Err(Refusal::Footprint.into());
-        }
-        for index in indices {
-            let key = &rw[*index as usize];
-            if key != &instance && key != &balance {
-                let bytes = key
-                    .to_xdr(Limits {
-                        depth: MAX_XDR_DEPTH,
-                        len: MAX_XDR,
-                    })
-                    .map_err(|_| Refusal::Invalid)?;
-                return Err(Refusal::ArchivedEntry {
-                    key_sha256: Sha256::digest(bytes).into(),
-                }
-                .into());
-            }
-        }
-    }
     let mut cap = contract_transfer_fee_cap_for_requirements(request.requirements, request.policy)?;
     cap.stroops = cap.stroops.min(request.intent.base().fee_bound_stroops());
     let explicit = match request.fee_choice {
@@ -349,7 +302,7 @@ pub(crate) fn assemble_sac_payment(
         TransactionExt::V1(data.clone()),
     )?)?;
     let payment = verify_sac_payment(&envelope_xdr, request.context)?;
-    let fee = validate_data(&payment, data, request)?;
+    let fee = validate_data(&payment, request)?;
     Ok(PreparedSacPayment {
         envelope_xdr,
         intent: request.intent.clone(),

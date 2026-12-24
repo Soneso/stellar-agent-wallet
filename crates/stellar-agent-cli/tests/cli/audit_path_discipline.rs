@@ -799,7 +799,7 @@ fn value_verbs_evaluate_policy_before_the_audit_preflight() {
                 ".evaluate(",
                 ".check_affordable(",
                 ".check_guards(",
-                "check_built_fee_cap(",
+                "check_classic_fee_cap_signed(",
                 ".witness(",
                 "audit_acquisition::for_origin(",
                 "build_recorder(",

@@ -4,6 +4,7 @@
 //! the transaction data, policy, signatures and submission boundary.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use stellar_xdr::*;
 
 use crate::approval::IntentAsset;
@@ -59,7 +60,9 @@ impl SacPaymentContext {
         &self.asset
     }
 
-    fn canonical_asset(&self) -> CanonicalAsset {
+    /// The validated asset as a canonical classic asset.
+    #[must_use]
+    pub fn canonical_asset(&self) -> CanonicalAsset {
         match &self.asset {
             IntentAsset::Native => CanonicalAsset::Native,
             IntentAsset::Issued { code, issuer } => CanonicalAsset::Classic {
@@ -582,10 +585,22 @@ impl AllowedKeys {
             return Err(SacPaymentError::Footprint.into());
         }
         let rw = &data.resources.footprint.read_write;
+        if indices.iter().any(|index| *index as usize >= rw.len()) {
+            return Err(SacPaymentError::Footprint.into());
+        }
         for index in indices {
-            let key = rw.get(*index as usize).ok_or(SacPaymentError::Footprint)?;
+            let key = &rw[*index as usize];
             if key != &self.instance && key != &self.balance {
-                return Err(SacPaymentError::Footprint.into());
+                let bytes = key
+                    .to_xdr(Limits {
+                        depth: 64,
+                        len: 65_536,
+                    })
+                    .map_err(|_| SacPaymentError::Invalid)?;
+                return Err(SacPaymentError::ArchivedEntry {
+                    key_sha256: Sha256::digest(bytes).into(),
+                }
+                .into());
             }
         }
         if let Some(index) = rw.iter().position(|key| key == &self.instance)
@@ -614,6 +629,8 @@ fn decompose_sac_fee(total_stroops: u32, resource_fee: i64) -> Option<SacTransfe
 ///
 /// # Errors
 /// Returns `validation.contract_payment_footprint` for invalid keys or indices,
+/// `validation.contract_payment_archived_entry` for an indexed key other than the
+/// instance or the recipient balance,
 /// `validation.contract_payment_invalid` for absent Soroban data or invalid fee
 /// arithmetic, and `validation.contract_transfer_fee_exceeded` above the cap.
 pub fn validate_sac_payment_data(
@@ -625,8 +642,9 @@ pub fn validate_sac_payment_data(
         return Err(SacPaymentError::Invalid.into());
     };
     let keys = AllowedKeys::derive(payment)?;
-    keys.check_footprint(&data.resources.footprint)?;
+    // An archived key outside the allowances is named before the footprint refuses it.
     keys.check_restoration(data)?;
+    keys.check_footprint(&data.resources.footprint)?;
     let fee = decompose_sac_fee(payment.transaction.fee, data.resource_fee)
         .ok_or(SacPaymentError::Invalid)?;
     if explicit_inclusion_bid_stroops.is_some_and(|bid| bid != fee.inclusion_bid_stroops) {

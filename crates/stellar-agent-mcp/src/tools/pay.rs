@@ -42,7 +42,7 @@ use stellar_agent_network::{
     parse_memo_fields,
     payment::{
         Binding, CommitTerms, Operation, PayPreparation, PaymentSimulation, PreparationError,
-        Transfer, payment_facts, payment_payload,
+        Transfer, contract_intake, payment_facts, payment_payload,
     },
     policy_state::{BusinessId, OperationId, OperationKind},
     submit::SubmitGrant,
@@ -445,43 +445,6 @@ pub(super) fn parse_asset_and_amount(
     })?;
     let amount = resolve_payment_amount(amount, amount_in_stroops, &asset)?;
     Ok((asset, amount))
-}
-
-/// Refuses a payment to a canonical C or W contract before any account read,
-/// approval, nonce, hold, or signing.
-///
-/// A contract transfer `envelope_xdr` refuses first, proven for `asset` on
-/// `chain`: `validation.contract_payment_invalid` without a valid `asset`,
-/// otherwise `validation.contract_payment_memo_unsupported` for an envelope
-/// memo, `validation.contract_payment_unavailable` once proven, and
-/// `validation.contract_payment_invalid` when not proven. A C or W
-/// `destination` then refuses with
-/// `validation.contract_payment_memo_unsupported` when `memo` is set, and
-/// otherwise with `validation.contract_payment_unavailable`.
-pub(super) fn contract_payment_refusal(
-    chain: stellar_agent_core::profile::caip2::Caip2,
-    destination: &str,
-    memo: bool,
-    envelope_xdr: Option<&str>,
-    asset: Option<&Asset>,
-) -> Option<CallToolResult> {
-    use stellar_agent_core::sac_payment::{
-        SacPaymentContext, refuse_contract_destination, refuse_contract_transfer,
-    };
-    let context = asset.and_then(|asset| {
-        SacPaymentContext::new(
-            chain,
-            stellar_agent_network::operation_entry::intent_asset(asset),
-        )
-        .ok()
-    });
-    envelope_xdr
-        .map_or(Ok(()), |envelope| {
-            refuse_contract_transfer(envelope, context.as_ref())
-        })
-        .and_then(|()| refuse_contract_destination(destination, memo))
-        .err()
-        .map(|reason| super::common::ledger_err_result(&reason.into()))
 }
 
 impl StellarPayCommitArgs {
@@ -1021,36 +984,26 @@ impl WalletServer {
         } else {
             None
         };
-        use stellar_agent_network::{
-            fees::ClassicFeeChoice,
-            operation_entry::{self, IdentityFacts, IntentBaseFacts},
-        };
+        use stellar_agent_network::operation_entry::{self, IdentityFacts};
         let payload = payment_payload(&args.destination, asset, amount);
         let fact = operation_entry::memo_fact(&memo);
         let compacted = |digest| {
             // A commit carries no fee choice. Only the envelope can supply
             // an explicit fee bound. All other terms come from the call.
-            let matches = |fee| {
-                operation_entry::operation_identity(
-                    IntentBaseFacts::new(
-                        self.security_profile(),
-                        &args.source,
-                        guard.policy,
-                        fee,
-                        fact.clone(),
-                    ),
-                    IdentityFacts::Intent(payload.clone()),
-                )
-                .is_ok_and(|id| id == digest)
-            };
-            matches(ClassicFeeChoice::ProfileDefault)
-                || args
-                    .envelope_xdr
-                    .as_deref()
-                    .and_then(|xdr| operation_entry::envelope_facts(xdr).ok())
-                    .is_some_and(|facts| {
-                        matches(ClassicFeeChoice::Explicit(facts.fee_per_op_stroops))
-                    })
+            let fee = args
+                .envelope_xdr
+                .as_deref()
+                .and_then(|xdr| operation_entry::envelope_facts(xdr).ok())
+                .map(|facts| facts.fee_per_op_stroops);
+            operation_entry::identity_readings(
+                self.security_profile(),
+                guard.policy,
+                &args.source,
+                &fact,
+                &IdentityFacts::Intent(payload.clone()),
+                fee,
+            )
+            .contains(&digest)
         };
         let (client, target, deadline) = self
             .canonical_entry(
@@ -1618,14 +1571,14 @@ impl WalletServer {
             || args.memo_id.is_some()
             || args.memo_hash_hex.is_some()
             || args.memo_return_hex.is_some();
-        if let Some(refusal) = contract_payment_refusal(
+        if let Err(refusal) = contract_intake(
             self.context.chain_id,
-            &args.destination,
+            None,
+            Some(&args.destination),
             memo_argument,
             None,
-            None,
         ) {
-            return Ok(refusal);
+            return Ok(ledger_err_result(&refusal));
         }
         validate_payment_destination(&args.destination, "destination")?;
 
@@ -1934,7 +1887,8 @@ impl WalletServer {
     ///   canonical C contract or W muxed contract
     ///   (`validation.contract_payment_unavailable`,
     ///   `validation.contract_payment_memo_unsupported`, or
-    ///   `validation.contract_payment_invalid`; see `contract_payment_refusal`).
+    ///   `validation.contract_payment_invalid`; see
+    ///   `stellar_agent_network::payment::contract_intake`).
     /// - The nonce is expired, replayed, or HMAC-mismatched.
     /// - An envelope-only rebuild differs from `envelope_xdr`, or a canonical
     ///   candidate differs from stored intent.
@@ -2005,14 +1959,14 @@ impl WalletServer {
                 Err(result) => return Ok(result),
             };
         let (asset, payment_amount) = args.parse_asset_and_amount()?;
-        if let Some(refusal) = contract_payment_refusal(
+        if let Err(refusal) = contract_intake(
             self.context.chain_id,
-            &args.destination,
+            Some(&asset),
+            Some(&args.destination),
             args.memo_text.is_some() || args.has_non_text_memo(),
             args.envelope_xdr.as_deref(),
-            Some(&asset),
         ) {
-            return Ok(refusal);
+            return Ok(ledger_err_result(&refusal));
         }
         use crate::tools::business_entry::{CommitRoute, EnvelopeFields};
         let fields = EnvelopeFields {

@@ -327,7 +327,7 @@ pub async fn resolve_classic_fee_selection(
 }
 
 /// Names the source of the per-operation fee a parsed choice resolves to,
-/// for the fee-cap refusals of [`check_classic_fee_cap`] and of
+/// for the fee-cap refusals of [`check_classic_fee_cap_signed`] and of
 /// [`rebuild_canonical`](crate::operation_entry::rebuild_canonical).
 ///
 /// `default_source` is the source of the fee a [`ClassicFeeChoice::ProfileDefault`]
@@ -359,26 +359,6 @@ pub fn classic_fee_source_for_argument(
         },
         other => other,
     }
-}
-
-/// Checks a built CLI envelope's resolved fee against the profile cap.
-///
-/// A [`ClassicFeeChoice::ProfileDefault`] choice is reported with the source
-/// [`default_classic_fee`] names.
-///
-/// # Errors
-///
-/// Returns the refusal of [`check_classic_fee_cap`].
-pub fn check_built_fee_cap(
-    per_op: u32,
-    choice: ClassicFeeChoice,
-    profile: &Profile,
-) -> Result<(), WalletError> {
-    check_classic_fee_cap(
-        per_op,
-        classic_fee_source(choice, default_classic_fee(profile).1),
-        profile,
-    )
 }
 
 /// Selects the signed full transaction fee bound for contract transfers.
@@ -1094,14 +1074,6 @@ mod tests {
                     "truthful protected diagnostic: {err}"
                 );
             }
-            for choice in [
-                ClassicFeeChoice::ProfileDefault,
-                ClassicFeeChoice::Explicit(100),
-                ClassicFeeChoice::Auto(FeePercentile::P95),
-            ] {
-                let err = check_built_fee_cap(100, choice, &missing).unwrap_err();
-                assert_eq!(err.code(), "validation.classic_fee_cap_required");
-            }
 
             // Stored-cap check accepts equality and refuses cap + 1, including u32::MAX.
             let bounded = build_profile(Some(500));
@@ -1110,13 +1082,6 @@ mod tests {
                 let err = check_classic_fee_cap(501, source.clone(), &bounded).unwrap_err();
                 assert_eq!(err.code(), "fees.percentile_exceeds_cap");
             }
-            assert!(check_built_fee_cap(500, ClassicFeeChoice::ProfileDefault, &bounded).is_ok());
-            assert_eq!(
-                check_built_fee_cap(501, ClassicFeeChoice::ProfileDefault, &bounded)
-                    .unwrap_err()
-                    .code(),
-                "fees.percentile_exceeds_cap"
-            );
             let max_cap = build_profile(Some(u32::MAX));
             assert!(check_classic_fee_cap(u32::MAX, FeeSource::Envelope, &max_cap).is_ok());
 
@@ -1147,7 +1112,6 @@ mod tests {
         // Standard testnet retains optional cap and fallback behavior.
         let std_none = testnet(None);
         assert!(check_classic_fee_cap(u32::MAX, FeeSource::Explicit, &std_none).is_ok());
-        assert!(check_built_fee_cap(u32::MAX, ClassicFeeChoice::ProfileDefault, &std_none).is_ok());
         assert!(
             check_classic_fee_cap_signed(u32::MAX, FeeSource::Envelope, &std_none, None).is_ok()
         );
