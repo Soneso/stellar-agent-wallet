@@ -520,8 +520,12 @@ select_for_path() {
       select_gate feature-discipline
       select_gate self-test:test-check-feature-discipline.py
       select_gate consolidation
-      select_gate self-test:test-check-consolidation.py
       select_gate serial-order
+      ;;
+  esac
+  case "$path" in
+    .github/workflows/* | .github/actions/* | .github/scripts/*)
+      select_gate self-test:test-check-consolidation.py
       select_gate self-test:test-check-serial-order.py
       select_gate self-test:test-check-serial-order.py-mutations
       ;;
@@ -1030,8 +1034,16 @@ install_hint() {
       echo "cargo install --locked $1 --version $(version_or_file "$(tool_pin "$ci" "$1")" "$ci")"
       ;;
     yaml)
+      # A Windows virtual environment has Scripts/python.exe and no python3.exe.
       # shellcheck disable=SC2016 # The reader's shell expands $PWD and $PATH.
-      echo 'python3 -m venv .venv && .venv/bin/python -m pip install --require-hashes -r .github/scripts/workflow-check-requirements.txt && export PATH=$PWD/.venv/bin:$PATH'
+      case "$(uname -s 2>/dev/null)" in
+        MINGW* | MSYS* | CLANGARM64*)
+          echo 'python3 -m venv .venv && .venv/Scripts/python.exe -m pip install --require-hashes -r .github/scripts/workflow-check-requirements.txt && cp .venv/Scripts/python.exe .venv/Scripts/python3.exe && export PATH=$PWD/.venv/Scripts:$PATH'
+          ;;
+        *)
+          echo 'python3 -m venv .venv && .venv/bin/python -m pip install --require-hashes -r .github/scripts/workflow-check-requirements.txt && export PATH=$PWD/.venv/bin:$PATH'
+          ;;
+      esac
       ;;
     jq | zip) echo "brew install $1 or apt-get install $1" ;;
     libudev) echo "apt-get install libudev-dev pkg-config" ;;
