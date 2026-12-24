@@ -1252,9 +1252,6 @@ if "workflow" in selected:
         assert oracle_run['env']['STELLAR_AGENT_ACCEPTANCE_PROVIDERS'] == '${{ vars.TESTNET_ACCEPTANCE_PROVIDERS_V2 }}'
         for role in ('PRIMARY', 'ORACLE'):
             assert oracle_run['env'][f'STELLAR_AGENT_ACCEPTANCE_{role}_CREDENTIAL'] == '${{ secrets[vars.TESTNET_ACCEPTANCE_' + role + '_SECRET_REF] }}'
-        oracle_download = [step for step in execute['steps'] if 'download-artifact@' in step.get('uses', '')
-                           and step['with']['name'].startswith('oracle-outcome-')]
-        assert [step['with'] for step in oracle_download] == [{'name': 'oracle-outcome-${{ github.sha }}-${{ github.run_attempt }}', 'path': '${{ runner.temp }}/oracle-outcome'}]
         build_step = next(step for step in build['steps'] if step.get('name') == 'Build provider preflight')
         assert ' --build-provider-preflight' in build_step['run']
         assert build_step['env']['SHARE'] == '2/2'
@@ -1266,8 +1263,6 @@ if "workflow" in selected:
             assert run['env'][f'STELLAR_AGENT_ACCEPTANCE_{role}_CREDENTIAL'] == '${{ secrets[vars.TESTNET_ACCEPTANCE_' + role + '_SECRET_REF] }}'
         for step in execute['steps']:
             assert not any(word in str(step) for word in ('rust-toolchain', 'rust-cache', 'cargo ', 'install-packages'))
-        download = next(step for step in execute['steps'] if 'download-artifact@' in step.get('uses', ''))
-        assert download['with'] == {'name': 'provider-share-2-${{ github.sha }}-${{ github.run_attempt }}', 'path': '${{ runner.temp }}/provider-preflight'}
         assert '--delegate-provider-preflight' in str(jobs['acceptance-2'])
         assert '--delegate-provider-preflight' in str(jobs['acceptance-1'])
         platform_build = jobs['platform-build']
@@ -1288,6 +1283,33 @@ if "workflow" in selected:
         # Each attempt generates its TLS, owner and signer material.
         browser_step = next(step for step in browser_run['steps'] if step.get('name') == 'Execute protected browser origin')
         platform_step = next(step for step in platform_run['steps'] if step.get('name') == 'Execute protected provisioning')
+        platform_build_step = next(step for step in platform_build['steps'] if step.get('name') == 'Build protected provisioning bundle')
+        browser_build_step = next(step for step in browser_build['steps'] if step.get('name') == 'Build protected browser origin bundle')
+        # A rerun of the failed jobs uses the bundles of the builds that succeeded in an earlier attempt.
+        bundles = [
+            ('provider-share-2-${{ github.sha }}', '${{ runner.temp }}/provider-preflight', 'PROVIDER_ARTIFACT',
+             'provider-build', build_step, 'provider-execution', run),
+            ('oracle-outcome-${{ github.sha }}', '${{ runner.temp }}/oracle-outcome', 'ORACLE_ARTIFACT',
+             'oracle-build', oracle_build_step, 'provider-execution', oracle_run),
+            ('platform-share-1-${{ github.sha }}', '${{ runner.temp }}/platform-provisioning', 'STELLAR_AGENT_ACCEPTANCE_BUNDLE',
+             'platform-build', platform_build_step, 'platform-execution', platform_step),
+            ('browser-share-2-${{ github.sha }}', '${{ runner.temp }}/browser-origin', 'STELLAR_AGENT_ACCEPTANCE_BUNDLE',
+             'browser-build', browser_build_step, 'browser-execution', browser_step)]
+        uploads, downloads = ([(job, index, step.get('with', {})) for job, body in jobs.items()
+                               for index, step in enumerate(body['steps']) if step.get('uses', '').startswith(f'actions/{action}-artifact@')]
+                              for action in ('upload', 'download'))
+        for executor in ('provider-execution', 'platform-execution', 'browser-execution'):
+            actual = [inputs for job, _, inputs in downloads if job == executor]
+            assert actual == [{'name': row[0], 'path': row[1]} for row in bundles if row[5] == executor], (executor, actual)
+        for name, path, variable, builder, built, executor, execution in bundles:
+            fetched = [(job, index) for job, index, inputs in downloads if inputs.get('name') == name]
+            assert [job for job, _ in fetched] == [executor], (name, fetched)
+            assert fetched[0][1] < jobs[executor]['steps'].index(execution), (name, 'download must precede its execution step')
+            sent = [(job, inputs) for job, _, inputs in uploads if inputs.get('name') == name]
+            assert [job for job, _ in sent] == [builder], (name, sent)
+            assert sent[0][1].get('overwrite') is True, (name, sent)
+            paths = [built['env'][variable], sent[0][1]['path'].rstrip('/'), execution['env'][variable]]
+            assert paths == [path] * 3, (name, paths)
         for step in (browser_step, platform_step):
             assert step['env']['STELLAR_AGENT_ACCEPTANCE_PROVIDERS'] == '${{ vars.TESTNET_ACCEPTANCE_PROVIDERS_V2 }}'
             assert step['env']['STELLAR_AGENT_ACCEPTANCE_PLATFORM'] == '${{ vars.TESTNET_ACCEPTANCE_PLATFORM_V2 }}'
