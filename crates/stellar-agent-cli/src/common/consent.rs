@@ -42,6 +42,13 @@ pub(crate) fn publication_completion(
 /// The sink an operator row is written through: the consent row of
 /// `approve --id` and of the mainnet confirmation, and the halt and resume
 /// rows of `profile halt` and `profile resume`.
+#[cfg_attr(
+    windows,
+    allow(
+        clippy::large_enum_variant,
+        reason = "a command holds one value, so the size of the smaller variant costs nothing"
+    )
+)]
 pub(crate) enum OperatorRowSink {
     /// This process holds the keyed writer.
     Writer(Arc<Mutex<AuditWriter>>),

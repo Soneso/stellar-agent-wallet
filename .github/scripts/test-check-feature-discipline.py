@@ -1605,16 +1605,21 @@ def case_cargo_error(m, tmp, checker):
     original = m.subprocess.run
     class Failed:
         returncode = 1
-        stderr = 'fixture cargo error'
         stdout = ''
-    m.subprocess.run = lambda *a, **k: Failed()
     try:
-        try:
-            m.run_cargo(tmp, ['tree'])
-        except ValueError:
-            pass
-        else:
-            raise AssertionError('cargo error accepted')
+        for stderr, expected in (
+                ('fixture cargo error', 'cargo tree --offline: fixture cargo error'),
+                ('fixture cargo error\nnote: offline mode was specified',
+                 'cargo tree --offline: fixture cargo error\nnote: offline mode was specified\n'
+                 'If the Cargo cache is incomplete, run `cargo fetch --locked` and repeat the check.')):
+            Failed.stderr = stderr
+            m.subprocess.run = lambda *a, **k: Failed()
+            try:
+                m.run_cargo(tmp, ['tree', '--offline'])
+            except ValueError as error:
+                assert str(error) == expected, str(error)
+            else:
+                raise AssertionError('cargo error accepted')
     finally:
         m.subprocess.run = original
 

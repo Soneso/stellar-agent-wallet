@@ -988,7 +988,8 @@ local equivalent off Windows.
   readers) and the approval / toolset-grant store persistence tests, scoped to
   `stellar-agent-core`, plus the headless keyring, Windows identity, DPAPI, and
   the MPP store. Changes to `audit_log`, the approval store, or file-locking
-  behavior should expect this job to be the deciding signal.
+  behavior should expect this job to be the deciding signal. It ends with Clippy
+  over the workspace, with `mainnet-write` off.
 - `windows-libraries` runs the smart-account library suite and the MCP rule
   tools.
 - `windows-console` tests the MCP console events with the feature off, then on.
@@ -1008,7 +1009,7 @@ an empty target or filter. Each timed step runs under `set -euo pipefail`, so
 command failure and timeout fail the step before any log check.
 
 The three jobs share one setup: `windows-2025`, a 90-minute timeout, the same
-checkout, Rust toolchain, and Python 3.13 steps, and a
+checkout, Rust toolchain (with `clippy`), and Python 3.13 steps, and a
 rust-cache step with the `windows-storage` prefix, `cache-on-failure`, and the
 push-only save. The action adds the job ID to each cache key, so each job
 caches its own build. Each job sets `CARGO_PROFILE_TEST_DEBUG: "0"`.

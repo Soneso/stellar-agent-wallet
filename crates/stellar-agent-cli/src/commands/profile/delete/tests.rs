@@ -16,9 +16,9 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use stellar_agent_core::profile::loader;
-use stellar_agent_core::profile::ownership::{
-    generated_tls_paths, outbox_generation_entry, outbox_owner_entry,
-};
+#[cfg(unix)]
+use stellar_agent_core::profile::ownership::generated_tls_paths;
+use stellar_agent_core::profile::ownership::{outbox_generation_entry, outbox_owner_entry};
 use stellar_agent_core::profile::{ProtectionSetting, caip2::Caip2};
 use stellar_agent_test_support::{StellarAgentHomeGuard, keyring_mock, sandbox::StateSandbox};
 

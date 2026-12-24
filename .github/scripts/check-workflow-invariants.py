@@ -393,7 +393,8 @@ runs the function.
 - ``windows-lane-setup``: a Windows job's runner, timeout or ``changes``
   dependency differs, its first steps differ from ``WINDOWS_SETUP`` (checkout,
   toolchain, Python, cache with ``cache-on-failure`` and the push-only save),
-  or its cache step sets one of ``CACHE_KEY_INPUTS``.
+  or its cache step sets one of ``CACHE_KEY_INPUTS``, or the shell of a step
+  after the setup is not bash.
 - ``windows-test-debug-zero``: a Windows job's ``env`` is not exactly
   ``WINDOWS_ENV``, or one of its steps sets ``CARGO_PROFILE_TEST_DEBUG``.
 - ``windows-command-union``: a Windows job's steps after setup differ from its
@@ -1165,6 +1166,9 @@ CI_FEATURE_JOBS = {
         "bash .github/scripts/test-release-checks.sh",
         '"$RUNNER_TEMP/feature-check/bin/python" .github/scripts/test-check-provenance.py --mutations'),
     "release-shape": ("bash .github/scripts/release/check-host.sh",),
+    "windows-storage": (
+        'cargo clippy --workspace --all-targets --no-default-features --features "$FEATURES_EXCEPT_MAINNET_WRITE" '
+        '-- -D warnings',),
 }
 # The feature jobs of ci.yml that skip a pull request or unforced push into next that
 # changes only documentation. Each needs only the changes job and runs under
@@ -1174,7 +1178,7 @@ CI_FEATURE_JOBS = {
 # registry tests in the feature states of test and
 # feature-on-test.
 DOCS_ONLY_SKIPPED_JOBS = ("clippy", "doc", "feature-on-clippy", "feature-on-doc",
-                          "release-shape")
+                          "release-shape", "windows-storage")
 DOCS_ONLY_CONDITION = "!cancelled() && needs.changes.outputs.docs_only != 'true'"
 RUST_JOBS = {
     "fmt", "clippy", "doc", "test", "test-extra", "feature-on-clippy",
@@ -1702,8 +1706,8 @@ EXECUTED_TEST_BUILDS = {'Profile delete regressions, feature off': {
      'shell': 'bash',
      'run': 'cargo test -p stellar-agent-cli -p stellar-agent-mcp --features test-helpers --no-run\n'}}
 TEST_RESULTS_PYTHON = {'uses': 'actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0', 'with': {'python-version': '3.13'}}
-# The three Windows jobs and, in order, the compile and timed steps each owns
-# after the shared setup. Every timed step's compile runs earlier in the same
+# The three Windows jobs and, in order, the steps each owns after the shared
+# setup. Every timed step's compile runs earlier in the same
 # job; console feature off precedes feature on.
 WINDOWS_LANES = {
     "windows-storage": ("Build headless keyring and Windows identity tests (unbounded compile phase)",
@@ -1717,7 +1721,8 @@ WINDOWS_LANES = {
                         "Audit-log regression (stellar-agent-core)",
                         "Approval + toolset-grant store persist regression (stellar-agent-core)",
                         "Build MPP tests (unbounded compile phase)",
-                        "MPP authorization-store regression"),
+                        "MPP authorization-store regression",
+                        "Run clippy on Windows"),
     "windows-libraries": ("Build smart-account tests (unbounded compile phase)",
                           "Smart-account wire-code suite",
                           "Smart-account submission-records mock regression",
@@ -1744,7 +1749,7 @@ WINDOWS_ENV = {"CARGO_PROFILE_TEST_DEBUG": "0"}
 # action adds the job ID to its key, so each job caches its own build.
 WINDOWS_SETUP = [
     {'uses': 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1', 'with': {'persist-credentials': False}},
-    {'uses': 'dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31', 'with': {'toolchain': '1.100.0'}},
+    {'uses': 'dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31', 'with': {'toolchain': '1.100.0', 'components': 'clippy'}},
     TEST_RESULTS_PYTHON,
     {'uses': 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0',
      'with': {'prefix-key': 'windows-storage', 'cache-on-failure': True,
@@ -3833,6 +3838,9 @@ class Checker:
                 self.report(owner, "windows-test-debug-zero", "job env must be exactly CARGO_PROFILE_TEST_DEBUG: \"0\"")
             if any("CARGO_PROFILE_TEST_DEBUG" in (step.get("env") or {}) for step in steps):
                 self.report(owner, "windows-test-debug-zero", "a step overrides CARGO_PROFILE_TEST_DEBUG")
+            for step in steps[len(WINDOWS_SETUP):]:
+                if self.effective_shell("ci.yml", lane, step) != "bash":
+                    self.report(owner, "windows-lane-setup", f"{step.get('name')}: shell must be bash")
             owned = [step.get("name") for step in steps[len(WINDOWS_SETUP):]]
             if owned != list(names):
                 self.report(owner, "windows-command-union", f"steps after setup are {owned}, expected {list(names)}")

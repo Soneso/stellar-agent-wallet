@@ -328,6 +328,7 @@ impl TlsFiles {
         if !metadata.is_dir() || metadata.file_type().is_symlink() {
             return Err(refused("tls_directory", "parent_invalid"));
         }
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -540,6 +541,7 @@ impl Drop for OwnedAttemptDir {
 }
 
 fn create_private_dir_exact(path: &Path) -> Result<(), Refusal> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
