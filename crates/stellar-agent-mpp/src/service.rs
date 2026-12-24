@@ -953,10 +953,12 @@ mod tests {
     use super::*;
     use crate::{
         ReceiptInput,
+        challenge::tests::{mcp_challenge, mcp_input, request},
         limits::MAX_CHALLENGE_LIFETIME_SECS,
-        parse_receipt,
+        parse_receipt, select_and_validate,
         sponsored::tests::{
             prepared_fixture, prepared_fixture_expiring, prepared_fixture_for_resource,
+            prepared_fixture_for_selected, rfc3339,
         },
     };
 
@@ -974,34 +976,56 @@ mod tests {
         let state = store(&directory);
         let mut approvals = PendingApprovalStore::open(directory.path().join("approvals.toml"))
             .expect("approval store");
-        let (prepared, _, _) = prepared_fixture(NOW).await;
-        let first = persist_prepared_authorization(
-            "mpp-profile",
-            TESTNET_PASSPHRASE,
-            &prepared,
-            ApprovalDisposition::RequireApproval,
-            "424242",
+        let prepare = async |number: u64, now| {
+            let mut value = request();
+            value["extension"] = json!(number);
+            let mut challenge = mcp_challenge(value);
+            challenge["expires"] = json!(rfc3339(NOW + MAX_CHALLENGE_LIFETIME_SECS));
+            let selected = select_and_validate(&mcp_input(vec![challenge], None), now)
+                .expect("valid challenge");
+            prepared_fixture_for_selected(selected).await.0
+        };
+        let persist =
+            |prepared: PreparedSponsoredCharge, now, approvals: &mut PendingApprovalStore| {
+                persist_prepared_authorization(
+                    "mpp-profile",
+                    TESTNET_PASSPHRASE,
+                    &prepared,
+                    ApprovalDisposition::RequireApproval,
+                    "424242",
+                    now,
+                    &state,
+                    Some(approvals),
+                )
+            };
+        let first = persist(
+            prepare(9_007_199_254_740_992, NOW).await,
             NOW,
-            &state,
-            Some(&mut approvals),
+            &mut approvals,
         )
         .expect("first pending approval");
-        let (prepared, _, _) =
-            prepared_fixture_expiring(NOW + 10, NOW + MAX_CHALLENGE_LIFETIME_SECS).await;
-        let later = persist_prepared_authorization(
-            "mpp-profile",
-            TESTNET_PASSPHRASE,
-            &prepared,
-            ApprovalDisposition::RequireApproval,
-            "424242",
+        let later = persist(
+            prepare(9_007_199_254_740_992, NOW + 10).await,
             NOW + 10,
-            &state,
-            Some(&mut approvals),
+            &mut approvals,
         )
         .expect("reuse pending approval");
         assert_eq!(later.authorization_id, first.authorization_id);
         assert_eq!(later.approval_id, first.approval_id);
         assert_eq!(approvals.len(), 1);
+        let other = persist(
+            prepare(9_007_199_254_740_993, NOW + 10).await,
+            NOW + 10,
+            &mut approvals,
+        )
+        .expect("second pending approval");
+        assert_ne!(other.authorization_id, first.authorization_id);
+        let first_nonce = first.approval_id.expect("approval nonce of A");
+        let other_nonce = other.approval_id.expect("approval nonce of B");
+        assert_ne!(other_nonce, first_nonce);
+        assert!(approvals.get(&first_nonce).is_some());
+        assert!(approvals.get(&other_nonce).is_some());
+        assert_eq!(approvals.len(), 2);
     }
 
     #[tokio::test]

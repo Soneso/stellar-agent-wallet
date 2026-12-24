@@ -71,15 +71,16 @@ An HTTP CLI input has this shape:
 }
 ```
 
-Input is strict and bounded. Unknown members, duplicate JSON members or auth
-parameters, ambiguous supported challenges, non-canonical amounts, invalid
-addresses, cross-origin resources, unsupported modes, challenges without an
-`expires`, challenges that expire more than six minutes ahead, and expired or
-near-expiry challenges fail before signing. A challenge without `expires`, or
-expiring more than six minutes ahead, refuses with `mpp.challenge_invalid`. A
-challenge with under 30 seconds left refuses with `mpp.challenge_expired`.
-Examples use synthetic account
-values; obtain real testnet terms from the server challenge.
+Input is strict and bounded. Unknown members of `context`, duplicate JSON
+members or auth parameters, ambiguous supported challenges, non-canonical
+amounts, invalid addresses, cross-origin resources, unsupported modes,
+challenges without an `expires`, challenges that expire more than six minutes
+ahead, and expired or near-expiry challenges fail before signing. The wallet
+ignores unknown fields in the request of a challenge and keeps them unchanged
+in the credential. A challenge without `expires`, or expiring more than six
+minutes ahead, refuses with `mpp.challenge_invalid`. A challenge with under 30
+seconds left refuses with `mpp.challenge_expired`. Examples use synthetic
+account values; obtain real testnet terms from the server challenge.
 
 ## CLI workflow
 

@@ -422,7 +422,7 @@ Two transport-boundary properties are deliberate:
 - Duplicate JSON members are rejected on the HTTP wire, where the wallet is
   the first parser. On the native MCP transport the challenge objects arrive
   through the host's JSON parser, so duplicate members are resolved (last
-  wins) before the wallet sees them; the canonical digest binds the value the
+  wins) before the wallet sees them; the challenge digest binds the value the
   wallet actually validated.
 
 ## Fixtures and tests
