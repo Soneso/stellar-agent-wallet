@@ -836,7 +836,7 @@ impl Respond for Rpc {
                     return delayed(ResponseTemplate::new(200).set_body_json(json!({
                         "jsonrpc": "2.0",
                         "id": body["id"],
-                        "error": {"code": -32603, "message": "mock ledger read failure"}
+                        "error": {"code": -32603, "message": "mock ledger read failure ".repeat(20)}
                     })));
                 }
                 let entries: Vec<Value> = keys
@@ -2395,7 +2395,7 @@ async fn a_repointed_external_reference_refuses_with_the_observed_executable() {
 // ── Checks that cannot run ────────────────────────────────────────────────────
 
 /// An RPC failure while observing a pinned contract refuses as unavailable,
-/// naming the inner code, and nothing is simulated or sent.
+/// naming the inner code and the reason, and nothing is simulated or sent.
 #[tokio::test]
 #[serial_test::serial]
 async fn an_rpc_failure_during_the_check_refuses_and_sends_nothing() {
@@ -2425,6 +2425,10 @@ async fn an_rpc_failure_during_the_check_refuses_and_sends_nothing() {
             assert_eq!(*rule_id, 1);
             assert_eq!(redacted.as_str(), smart_account_redacted());
             assert!(reason.starts_with("sa.deployment_failed: "), "{reason}");
+            assert!(
+                reason.contains("mock ledger read failure") && reason.ends_with("\"..."),
+                "the endpoint's text keeps its closing quote: {reason}"
+            );
             assert_eq!(request_id, "req-rpc-failure");
         }
         other => panic!("expected PinCheckUnavailable; got {other:?}"),

@@ -1,0 +1,3 @@
+- Error messages of smart-account, DeFi and DEX operations show text that an RPC endpoint chooses inside quotes, as one escaped line of at most 200 characters.
+- Every error that quotes the text of an RPC endpoint shortens the addresses and hashes in it.
+- A spending-limit value of an unexpected shape is reported by its type. The message does not show the value.

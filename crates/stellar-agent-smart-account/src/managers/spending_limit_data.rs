@@ -29,6 +29,7 @@
 //! [`compute_spending_window`] produces a snapshot that is exact only as of
 //! the ledger it is given. See [`SpendingWindow`] for the full caveat.
 
+use stellar_agent_core::scval::scval_variant_name;
 use stellar_xdr::{Int128Parts, ScVal};
 
 use crate::SaError;
@@ -117,7 +118,10 @@ pub struct SpendingEntry {
 ///   (missing `amount` / `ledger_sequence`, wrong type, or non-`Map` shape).
 pub fn decode_spending_limit_data(val: &ScVal) -> Result<SpendingLimitData, SaError> {
     let ScVal::Map(Some(map)) = val else {
-        return Err(shape_err(&format!("expected ScVal::Map, got {val:?}")));
+        return Err(shape_err(&format!(
+            "expected an ScVal::Map with a body, got type {}",
+            scval_variant_name(val)
+        )));
     };
 
     let mut spending_limit: Option<i128> = None;
@@ -139,8 +143,8 @@ pub fn decode_spending_limit_data(val: &ScVal) -> Result<SpendingLimitData, SaEr
             b"spending_history" => {
                 let ScVal::Vec(Some(entries)) = &entry.val else {
                     return Err(shape_err(&format!(
-                        "spending_history field is not ScVal::Vec, got {:?}",
-                        entry.val
+                        "spending_history field is not an ScVal::Vec with a body, got type {}",
+                        scval_variant_name(&entry.val)
                     )));
                 };
                 let mut history = Vec::with_capacity(entries.len());
@@ -174,7 +178,8 @@ pub fn decode_spending_limit_data(val: &ScVal) -> Result<SpendingLimitData, SaEr
 fn decode_spending_entry(val: &ScVal) -> Result<SpendingEntry, SaError> {
     let ScVal::Map(Some(map)) = val else {
         return Err(shape_err(&format!(
-            "spending_history entry is not ScVal::Map, got {val:?}"
+            "spending_history entry is not an ScVal::Map with a body, got type {}",
+            scval_variant_name(val)
         )));
     };
 
@@ -213,7 +218,8 @@ fn decode_spending_entry(val: &ScVal) -> Result<SpendingEntry, SaError> {
 fn decode_i128_field(val: &ScVal, field_name: &'static str) -> Result<i128, SaError> {
     let ScVal::I128(parts) = val else {
         return Err(shape_err(&format!(
-            "{field_name} field is not ScVal::I128, got {val:?}"
+            "{field_name} field is not ScVal::I128, got {}",
+            scval_variant_name(val)
         )));
     };
     Ok(i128_from_parts(parts))
@@ -223,7 +229,8 @@ fn decode_i128_field(val: &ScVal, field_name: &'static str) -> Result<i128, SaEr
 fn decode_u32_field(val: &ScVal, field_name: &'static str) -> Result<u32, SaError> {
     let ScVal::U32(n) = val else {
         return Err(shape_err(&format!(
-            "{field_name} field is not ScVal::U32, got {val:?}"
+            "{field_name} field is not ScVal::U32, got {}",
+            scval_variant_name(val)
         )));
     };
     Ok(*n)
@@ -474,10 +481,24 @@ mod tests {
 
     #[test]
     fn decode_spending_limit_data_refuses_non_map_scval() {
-        let result = decode_spending_limit_data(&ScVal::Void);
-        match result {
-            Err(SaError::DeploymentFailed { phase, .. }) => assert_eq!(phase, "simulate"),
-            other => panic!("expected DeploymentFailed, got {other:?}"),
+        for (val, variant) in [(ScVal::Void, "Void"), (ScVal::Map(None), "Map")] {
+            let result = decode_spending_limit_data(&val);
+            match result {
+                Err(SaError::DeploymentFailed {
+                    phase,
+                    redacted_reason,
+                }) => {
+                    assert_eq!(phase, "simulate");
+                    assert_eq!(
+                        redacted_reason,
+                        format!(
+                            "get_spending_limit_data: expected an ScVal::Map with a body, got \
+                             type {variant}"
+                        )
+                    );
+                }
+                other => panic!("expected DeploymentFailed, got {other:?}"),
+            }
         }
     }
 
@@ -547,7 +568,10 @@ mod tests {
                 redacted_reason,
             }) => {
                 assert_eq!(phase, "simulate");
-                assert!(redacted_reason.contains("period_ledgers"));
+                assert_eq!(
+                    redacted_reason,
+                    "get_spending_limit_data: period_ledgers field is not ScVal::U32, got I128"
+                );
             }
             other => panic!("expected DeploymentFailed, got {other:?}"),
         }
@@ -593,22 +617,41 @@ mod tests {
 
     #[test]
     fn decode_spending_limit_data_refuses_non_map_history_entry() {
-        let val = spending_limit_data_val(500, 100, &[], 0);
-        let ScVal::Map(Some(ScMap(mut outer_entries))) = val else {
-            panic!("fixture must be Map")
-        };
-        for entry in outer_entries.iter_mut() {
-            if entry.key == sym("spending_history") {
-                let bad_history: VecM<ScVal> = vec![ScVal::U32(7)].try_into().unwrap();
-                entry.val = ScVal::Vec(Some(ScVec(bad_history)));
+        let entry_of = |item: ScVal| ScVal::Vec(Some(ScVec(vec![item].try_into().unwrap())));
+        let entry_text = "spending_history entry is not an ScVal::Map with a body, got type";
+        for (history, detail) in [
+            (entry_of(ScVal::U32(7)), format!("{entry_text} U32")),
+            (entry_of(ScVal::Map(None)), format!("{entry_text} Map")),
+            (
+                ScVal::Vec(None),
+                "spending_history field is not an ScVal::Vec with a body, got type Vec".to_owned(),
+            ),
+        ] {
+            let val = spending_limit_data_val(500, 100, &[], 0);
+            let ScVal::Map(Some(ScMap(mut outer_entries))) = val else {
+                panic!("fixture must be Map")
+            };
+            for entry in outer_entries.iter_mut() {
+                if entry.key == sym("spending_history") {
+                    entry.val = history.clone();
+                }
             }
-        }
-        let spliced = ScVal::Map(Some(ScMap(outer_entries)));
+            let spliced = ScVal::Map(Some(ScMap(outer_entries)));
 
-        let result = decode_spending_limit_data(&spliced);
-        match result {
-            Err(SaError::DeploymentFailed { phase, .. }) => assert_eq!(phase, "simulate"),
-            other => panic!("expected DeploymentFailed, got {other:?}"),
+            let result = decode_spending_limit_data(&spliced);
+            match result {
+                Err(SaError::DeploymentFailed {
+                    phase,
+                    redacted_reason,
+                }) => {
+                    assert_eq!(phase, "simulate");
+                    assert_eq!(
+                        redacted_reason,
+                        format!("get_spending_limit_data: {detail}")
+                    );
+                }
+                other => panic!("expected DeploymentFailed, got {other:?}"),
+            }
         }
     }
 

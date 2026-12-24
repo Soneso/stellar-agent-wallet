@@ -783,7 +783,10 @@ async fn h5_bundle_under_a_rule_other_than_0_checks_its_signer_set() {
             ..
         } => {
             assert_eq!(*phase, "policy_gate");
-            assert_eq!(redacted_reason, "submit error: sa.signer_set_diverged");
+            assert!(
+                redacted_reason.starts_with("submit error: sa.signer_set_diverged: "),
+                "[h5] {redacted_reason}"
+            );
         }
         other => panic!("[h5] expected MulticallFailed at policy_gate; got {other:?}"),
     }

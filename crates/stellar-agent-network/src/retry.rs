@@ -74,10 +74,12 @@ pub enum BusyRetryError {
     Expired,
 }
 
+/// Renders the RPC error through [`crate::quote_server_text`], because the
+/// endpoint chooses its text, and an expired deadline in the wallet's words.
 impl std::fmt::Display for BusyRetryError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Rpc(error) => error.fmt(formatter),
+            Self::Rpc(error) => formatter.write_str(&crate::quote_server_text(&error.to_string())),
             Self::Expired => formatter.write_str("deadline elapsed"),
         }
     }

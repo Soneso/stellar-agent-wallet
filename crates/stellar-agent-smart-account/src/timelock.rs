@@ -57,6 +57,7 @@ use stellar_agent_core::{
     scval::scval_variant_name,
 };
 use stellar_agent_network::signing::Signer;
+use stellar_agent_network::simulated_resources::decode_simulation_results;
 use stellar_agent_network::submit::{RECHECK_INTERVAL, sleep_before_next_poll};
 use stellar_agent_network::{StellarRpcClient, TransactionRecord};
 use stellar_baselib::account::{Account as BaselibAccount, AccountBehavior};
@@ -587,7 +588,9 @@ fn shown_failure(
 ///
 /// Mainnet, policy, intent, and ledger witness refusals keep their codes.
 /// Every other error becomes
-/// [`SaError::TimelockCancelFailed`], classified from its text error.
+/// [`SaError::TimelockCancelFailed`], classified from its text error. For
+/// [`TimelockCancelFailureReason::InvalidOperationState`] the reason ends with
+/// the check on `operation_id`.
 fn cancel_submit_error(e: impl Into<TimelockSubmitFailure>, request_id: &str) -> SaError {
     let f = e.into();
     if keeps_its_wire_code(f.text_error()) {
@@ -596,7 +599,10 @@ fn cancel_submit_error(e: impl Into<TimelockSubmitFailure>, request_id: &str) ->
 
     let reason = f.text_error().inner().to_string();
     let classified = classify_cancel_error(&reason);
-    shown_failure(f, &reason, |redacted_reason| {
+    shown_failure(f, &reason, |mut redacted_reason| {
+        if classified == TimelockCancelFailureReason::InvalidOperationState {
+            redacted_reason.push_str("; operation_id must identify a pending scheduled operation");
+        }
         SaError::TimelockCancelFailed {
             failure_reason: classified,
             redacted_reason,
@@ -2639,8 +2645,7 @@ async fn simulate_hash_operation(
     let extract_hash = |sim: &stellar_rpc_client::SimulateTransactionResponse,
                         label: &str|
      -> Result<[u8; 32], SaError> {
-        let return_val = sim
-            .results()
+        let return_val = decode_simulation_results(sim)
             .map_err(|e| failed(format!("{label} simulate results decode failed: {e}")))?
             .into_iter()
             .next()

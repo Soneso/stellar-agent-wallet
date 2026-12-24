@@ -4,6 +4,7 @@
 //! Stellar RPC transport layer before those strings cross CLI, MCP, or SEP
 //! protocol wire boundaries.
 
+use stellar_agent_core::audit_log::entry::redact_decision_reason;
 pub use stellar_agent_core::redact::{redact_url_authority, redact_url_userinfo};
 
 /// Redacts every URL in an RPC error display string to authority only.
@@ -155,12 +156,18 @@ pub fn escape_server_text(text: &str) -> String {
 
 /// Renders server-derived text for an error or a refusal reason.
 ///
-/// The body is the one [`escape_server_text`] builds, wrapped in `"`. A body
-/// cut at [`MAX_SERVER_TEXT_CHARS`] gets `...` after the closing quote, so the
-/// reader sees where the server's text ends. Empty text gives `""`.
+/// [`redact_decision_reason`] first shortens the strkeys it recognizes to their
+/// first and last five characters, and each 64-character lowercase hex hash to
+/// its first and last eight. The bound applies to the shortened text, so a cut
+/// leaves no longer part of an address or a hash.
+///
+/// The body is the one [`escape_server_text`] builds from that text, wrapped in
+/// `"`. A body cut at [`MAX_SERVER_TEXT_CHARS`] gets `...` after the closing
+/// quote, so the reader sees where the server's text ends. Empty text gives
+/// `""`.
 #[must_use]
 pub fn quote_server_text(text: &str) -> String {
-    let (body, cut) = render_server_text(text);
+    let (body, cut) = render_server_text(&redact_decision_reason(text));
     let mut out = String::with_capacity(body.len() + 2 + CUT_MARKER.len());
     out.push('"');
     out.push_str(&body);
@@ -382,6 +389,29 @@ mod tests {
         assert!(quoted.contains(" archive."), "{quoted}");
         for leaked in ["SECRET", "user", "https", "/rpc", "token"] {
             assert!(!quoted.contains(leaked), "{leaked} survived: {quoted}");
+        }
+    }
+
+    /// An address and a hash are shortened before the bound applies, so a cut
+    /// leaves no part of the full value.
+    #[test]
+    fn quote_server_text_shortens_an_address_and_a_hash_across_the_bound() {
+        let padding = "x".repeat(179);
+        for (value, body_end) in [
+            (
+                "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+                "CAAAA...AD2KM xxxxxx",
+            ),
+            (
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "01234567...89abcdef",
+            ),
+        ] {
+            assert_eq!(
+                quote_server_text(&format!("{padding} {value} {padding}")),
+                format!("\"{padding} {body_end}\"...")
+            );
+            assert_eq!(escape_server_text(value), value);
         }
     }
 

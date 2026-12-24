@@ -33,6 +33,8 @@
 //!   before matching, so braces inside `format!` templates do not corrupt the
 //!   brace-matching and message text like `"AuthError::KeyringNotFound"` (a
 //!   diagnostic label) is not mistaken for a construction.
+//!
+//! A second test applies the same scan to the decode of simulation results.
 
 #![allow(clippy::expect_used, clippy::panic, reason = "test-only")]
 
@@ -119,33 +121,11 @@ fn no_production_call_site_hand_rolls_keyring_not_found() {
         );
     }
 
-    let crates_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("crates/ is the parent of this crate's manifest dir");
-
-    let mut rs_files = Vec::new();
-    let mut crates_scanned = 0usize;
-    for entry in std::fs::read_dir(crates_root).expect("read crates/") {
-        let crate_dir = entry.expect("crates/ entry").path();
-        let src = crate_dir.join("src");
-        if src.is_dir() {
-            crates_scanned += 1;
-            collect_rs_files(&src, &mut rs_files);
-        }
-    }
-    assert!(
-        crates_scanned >= 30,
-        "expected to scan every workspace crate's src/ tree; found only {crates_scanned}"
-    );
-
     let mut total_raw_ops = 0usize;
     let mut violations = Vec::new();
 
-    for path in &rs_files {
-        let source = std::fs::read_to_string(path).expect("read source");
-        let production = strip_test_modules(&clean_source(&source));
+    for (rel, production) in production_sources() {
         let lines: Vec<&str> = production.lines().collect();
-        let rel = relative_path(path, crates_root);
 
         for (idx, line) in lines.iter().enumerate() {
             if !RAW_OP_NEEDLES.iter().any(|n| line.contains(n)) {
@@ -186,6 +166,73 @@ fn no_production_call_site_hand_rolls_keyring_not_found() {
         "keyring-classification discipline violated:\n{}",
         violations.join("\n")
     );
+}
+
+/// The length an endpoint declares in a simulation result is bounded only by
+/// the wallet's own decode; `results()` of the RPC client bounds the depth.
+#[test]
+fn no_production_source_decodes_simulation_results_through_the_rpc_client() {
+    let calls: Vec<String> = production_sources()
+        .into_iter()
+        .filter(|(rel, source)| {
+            !rel.starts_with("stellar-agent-test-support/") && source.contains(".results()")
+        })
+        .map(|(rel, _)| rel)
+        .collect();
+    assert!(
+        calls.is_empty(),
+        "use stellar_agent_network::simulated_resources::decode_simulation_results in place of \
+         `.results()`: {calls:?}"
+    );
+}
+
+#[test]
+fn only_test_gated_modules_are_stripped() {
+    let source = r#"
+#[cfg(not(test))]
+mod hook { fn production_hook() {} }
+#[cfg(not(any(test, feature = "test-helpers")))]
+pub(super) mod guard { fn production_guard() {} }
+#[cfg(all(test, not(windows)))]
+pub(crate) mod tests { fn gated() {} }
+"#;
+    let stripped = strip_test_modules(&clean_source(source));
+    assert!(stripped.contains("fn production_hook"), "{stripped}");
+    assert!(stripped.contains("fn production_guard"), "{stripped}");
+    assert!(!stripped.contains("fn gated"), "{stripped}");
+}
+
+/// Every source below `crates/*/src` by its path from `crates/`, without its
+/// comments, literals, and test modules.
+fn production_sources() -> Vec<(String, String)> {
+    let crates_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates/ is the parent of this crate's manifest dir");
+
+    let mut rs_files = Vec::new();
+    let mut crates_scanned = 0usize;
+    for entry in std::fs::read_dir(crates_root).expect("read crates/") {
+        let crate_dir = entry.expect("crates/ entry").path();
+        let src = crate_dir.join("src");
+        if src.is_dir() {
+            crates_scanned += 1;
+            collect_rs_files(&src, &mut rs_files);
+        }
+    }
+    assert!(
+        crates_scanned >= 30,
+        "expected to scan every workspace crate's src/ tree; found only {crates_scanned}"
+    );
+    rs_files
+        .iter()
+        .map(|path| {
+            let source = std::fs::read_to_string(path).expect("read source");
+            (
+                relative_path(path, crates_root),
+                strip_test_modules(&clean_source(&source)),
+            )
+        })
+        .collect()
 }
 
 /// Recursively collects `.rs` files under `dir`.
@@ -398,7 +445,8 @@ fn strip_test_modules(cleaned: &str) -> String {
 
     for (li, line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
-        if !trimmed.starts_with("mod ") {
+        let has_visibility = trimmed.starts_with("pub") && trimmed.contains(" mod ");
+        if !trimmed.starts_with("mod ") && !has_visibility {
             continue;
         }
         if !preceding_attrs_are_test_gated(&lines, li) {
@@ -476,7 +524,18 @@ fn attr_gates_on_test(attr: &str) -> bool {
     if !attr.contains("cfg(") {
         return false;
     }
-    attr.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+    // A `test` inside `not(...)` gates production code, so those groups go.
+    let mut positive = attr.to_owned();
+    while let Some(start) = positive.find("not(") {
+        let mut depth = 0i32;
+        let close = positive[start..].find(|ch| {
+            depth += i32::from(ch == '(') - i32::from(ch == ')');
+            ch == ')' && depth == 0
+        });
+        positive.replace_range(start..close.map_or(positive.len(), |c| start + c + 1), "");
+    }
+    positive
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
         .any(|tok| tok == "test")
 }
 

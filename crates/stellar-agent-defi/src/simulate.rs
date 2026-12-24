@@ -42,6 +42,7 @@ use stellar_agent_core::protocol_consts::{
     DEFAULT_CLASSIC_FEE_STROOPS, MAX_TRANSACTION_OPERATIONS,
 };
 use stellar_agent_core::scval::scval_variant_name;
+use stellar_agent_network::quote_server_text;
 use stellar_agent_xdr_limits::untrusted_decode_limits;
 use stellar_rpc_client::Client;
 use stellar_xdr::{
@@ -190,7 +191,10 @@ pub async fn simulate_invoke_returning_scval(
     // http:// (loopback test servers) and https:// (production) without any
     // opt-in flag.
     let client = Client::new(rpc_url).map_err(|e| SimulateError::SimulateFailed {
-        reason: format!("RPC client construction failed: {e}"),
+        reason: format!(
+            "RPC client construction failed: {}",
+            quote_server_text(&e.to_string())
+        ),
     })?;
 
     let simulate_response = stellar_agent_network::retry::retry_preflight_busy(None, || {
@@ -204,7 +208,7 @@ pub async fn simulate_invoke_returning_scval(
     // Check for a contract-level error in the response.
     if let Some(err_msg) = &simulate_response.error {
         return Err(SimulateError::SimulateError {
-            reason: err_msg.clone(),
+            reason: quote_server_text(err_msg),
         });
     }
 
@@ -372,7 +376,7 @@ mod tests {
                     let body: serde_json::Value = request.body_json().unwrap();
                     wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                         "jsonrpc": "2.0", "id": body["id"],
-                        "error": {"code": -32004, "message": "preflight queue full"}
+                        "error": {"code": -32004, "message": "q".repeat(300)}
                     }))
                 })
                 .with_priority(1)
@@ -384,9 +388,17 @@ mod tests {
             if busy == 1 {
                 assert!(matches!(result, Ok(ScVal::Void)), "{result:?}");
             } else {
-                assert!(
-                    matches!(result, Err(SimulateError::SimulateFailed { .. })),
-                    "{result:?}"
+                let Err(SimulateError::SimulateFailed { reason }) = &result else {
+                    panic!("a busy endpoint must fail the simulation: {result:?}")
+                };
+                // The quoted text holds 200 characters, 52 of them before the
+                // endpoint's message.
+                assert_eq!(
+                    reason,
+                    &format!(
+                        r#"simulate_transaction_envelope failed: "ErrorObject {{ code: ServerError(-32004), message: \"{}"..."#,
+                        "q".repeat(148)
+                    )
                 );
             }
             assert_eq!(
@@ -444,12 +456,15 @@ mod tests {
 
     #[tokio::test]
     async fn simulate_rpc_error_field_returns_simulate_error() {
-        let (_server, url) =
-            mock_simulate_server(simulate_error_response_json("contract error: balance")).await;
+        let error = format!("contract error:\n\"balance\" {}", "x".repeat(300));
+        let (_server, url) = mock_simulate_server(simulate_error_response_json(&error)).await;
         let result = simulate_invoke_returning_scval(TEST_CONTRACT, "balance", vec![], &url).await;
-        assert!(
-            matches!(result, Err(SimulateError::SimulateError { ref reason }) if reason.contains("contract error")),
-            "error field must return SimulateError with the error message: {result:?}"
+        let Err(SimulateError::SimulateError { reason }) = &result else {
+            panic!("error field must return SimulateError: {result:?}")
+        };
+        assert_eq!(
+            reason,
+            &format!(r#""contract error: \"balance\" {}"..."#, "x".repeat(172))
         );
     }
 

@@ -2725,7 +2725,7 @@ mod tests {
             assert_eq!(
                 error.to_string(),
                 format!(
-                    r#"smart-account deployment failed at phase simulate: {role} RPC endpoint '{}' is unreachable: getLedgerEntries failed: "ErrorObject {{ code: ServerError(-32000), message: \"upstream archive.example.com:8443 failed\", data: None }}" (request_id=req-1)"#,
+                    r#"smart-account operation failed at phase simulate: {role} RPC endpoint '{}' is unreachable: getLedgerEntries failed: "ErrorObject {{ code: ServerError(-32000), message: \"upstream archive.example.com:8443 failed\", data: None }}" (request_id=req-1)"#,
                     failing.uri()
                 )
             );

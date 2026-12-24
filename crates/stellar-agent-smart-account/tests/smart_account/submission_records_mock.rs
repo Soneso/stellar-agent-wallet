@@ -1345,6 +1345,64 @@ async fn confirmed_timelock_cancel_keeps_the_request() {
     check_timelock("cancel", "operation_cancelled").await;
 }
 
+/// Only the contract's `InvalidOperationState` ends the reason of a failed
+/// cancel with the check on `operation_id`: a refused repeated simulation
+/// states it, a simulation request that fails does not.
+#[tokio::test]
+#[serial]
+async fn a_failed_cancel_states_the_check_only_for_the_contract_refusal() {
+    let refusal = json!({"result": {
+        "error": "HostError: Error(Contract, #4002)", "latestLedger": 1000
+    }});
+    let failure = json!({"error": {"code": -32000, "message": "upstream unavailable"}});
+    for (simulation, answer, failure_reason, states_the_check) in [
+        (1, &failure, "SimulationFailed", false),
+        (2, &failure, "SimulationFailed", false),
+        (2, &refusal, "InvalidOperationState", true),
+    ] {
+        let case = format!("simulation {simulation}: {answer}");
+        let fixture = Fixture::new();
+        let (server, sends, _) = rpc("SUCCESS").await;
+        let simulations = AtomicUsize::new(0);
+        let answer = answer.clone();
+        Mock::given(wiremock::matchers::body_partial_json(
+            json!({"method": "simulateTransaction"}),
+        ))
+        .and(move |_: &Request| simulations.fetch_add(1, Ordering::SeqCst) + 1 == simulation)
+        .respond_with(move |request: &Request| {
+            let body: Value = request.body_json().unwrap();
+            let mut answer = answer.clone();
+            answer["jsonrpc"] = json!("2.0");
+            answer["id"] = body["id"].clone();
+            ResponseTemplate::new(200).set_body_json(answer)
+        })
+        .with_priority(1)
+        .mount(&server)
+        .await;
+        let error = fixture
+            .timelock_error("cancel", &server, no_limit())
+            .await
+            .error;
+        assert_eq!(error.wire_code(), "sa.timelock_cancel_failed", "{case}");
+        let context = serde_json::to_value(error.inner()).unwrap()["context"].clone();
+        assert_eq!(context["failure_reason"], failure_reason, "{case}");
+        assert_eq!(
+            context["redacted_reason"]
+                .as_str()
+                .unwrap()
+                .ends_with("; operation_id must identify a pending scheduled operation"),
+            states_the_check,
+            "{case}: {context}"
+        );
+        assert_eq!(
+            error.to_string().contains("operation_id must identify"),
+            states_the_check,
+            "{case}: {error}"
+        );
+        assert_eq!(sends.load(Ordering::SeqCst), 0, "{case}");
+    }
+}
+
 #[tokio::test]
 #[serial]
 async fn timed_out_and_confirmed_timelock_schedule_keep_the_request() {
@@ -1423,7 +1481,7 @@ async fn check_timelock(verb: &str, topic: &str) {
             // The error class is the one in the responder's answer.
             assert_eq!(
                 serde_json::to_value(error.inner()).unwrap()["context"]["redacted_reason"],
-                "smart-account deployment failed at phase simulate: timelock_schedule re-simulate \
+                "smart-account operation failed at phase simulate: timelock_schedule re-simulate \
                  returned error: Error(Auth, InvalidAction)"
             );
             assert_eq!(
@@ -1434,6 +1492,10 @@ async fn check_timelock(verb: &str, topic: &str) {
                 })
             );
         } else if verb == "cancel" {
+            assert!(
+                !error.to_string().contains("operation_id must identify"),
+                "{failure}: the cancel landed: {error}"
+            );
             rpc_helpers::assert_sent_request(&server, &error, Some(1100)).await;
         } else {
             let hash = sent_hash.lock().unwrap().clone();
@@ -1870,6 +1932,39 @@ async fn allow_opaque_signing_admits_an_unvalued_call() {
     assert_eq!(sends.load(Ordering::SeqCst), 1);
 }
 
+/// A resource fee above the limit, which both endpoints report, refuses the
+/// bundle at phase `simulate` with the code and the reason; the denied row
+/// holds the code and the phase.
+#[tokio::test]
+#[serial]
+async fn a_resource_fee_above_the_limit_names_the_code_and_the_reason() {
+    let fixture = Fixture::new();
+    let (server, sends, _) = rpc("SUCCESS").await;
+    let mut simulation =
+        rpc_helpers::build_simulate_response(&ScVal::Void.to_xdr_base64(Limits::none()).unwrap());
+    simulation["minResourceFee"] = json!("10000001");
+    Mock::given(wiremock::matchers::body_partial_json(
+        json!({"method": "simulateTransaction"}),
+    ))
+    .respond_with(stellar_agent_test_support::EchoIdResponder::new(simulation))
+    .with_priority(1)
+    .mount(&server)
+    .await;
+    let error = fixture.multicall(&server.uri()).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "multicall bundle failed at phase 'simulate': submit error: sa.deployment_failed: \
+         smart-account operation failed at phase simulate: multicall_bundle simulation: the \
+         minimum resource fee exceeds the wallet's ceiling of 10000000 stroops"
+    );
+    let rows = fixture.rows("sa_multicall_bundle_denied");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["deny_wire_code"], "multicall.sa.deployment_failed");
+    assert_eq!(rows[0]["refusal_phase"], "simulate");
+    assert!(!rows[0].to_string().contains("stroops"), "{}", rows[0]);
+    assert_eq!(sends.load(Ordering::SeqCst), 0);
+}
+
 /// A simulated `exec` subtree that carries a transfer after the declared
 /// calls is refused by the declared sub-invocation check before anything is
 /// signed: the bundle reports the divergence at phase `sign` and writes the
@@ -1887,7 +1982,8 @@ async fn a_simulated_transfer_outside_the_bundle_is_refused() {
                 phase: "sign",
                 redacted_reason,
                 post_submit_kind: None,
-            } if redacted_reason == "submit error: simulation.divergence.auth_contexts"
+            } if redacted_reason
+                .starts_with("submit error: simulation.divergence.auth_contexts: simulation divergence: ")
         ),
         "{error:?}"
     );

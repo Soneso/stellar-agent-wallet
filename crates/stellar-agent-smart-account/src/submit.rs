@@ -41,10 +41,12 @@ use std::collections::HashMap;
 use sha2::{Digest as _, Sha256};
 use stellar_agent_core::observability::{RedactedStrkey, redact_strkey_first5_last5};
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
+use stellar_agent_network::retry::{BusyRetryError, retry_preflight_busy};
 use stellar_agent_network::signing::Signer;
 use stellar_agent_network::signing::envelope_signing::attach_signature;
 use stellar_agent_network::{
-    SentByError, StellarRpcClient, refuse_mainnet_write, submit_transaction_and_wait_sent_by,
+    SentByError, StellarRpcClient, quote_server_text, refuse_mainnet_write,
+    submit_transaction_and_wait_sent_by,
 };
 use stellar_baselib::account::{Account as BaselibAccount, AccountBehavior};
 use stellar_baselib::transaction::TransactionBehavior;
@@ -92,7 +94,9 @@ use crate::signing::ledger_witness::{
     witness_signing_ledger,
 };
 use stellar_agent_core::audit_log::signer_set::RuleAccount;
-use stellar_agent_network::simulated_resources::{FeeCeiling, check_simulated_resources};
+use stellar_agent_network::simulated_resources::{
+    FeeCeiling, check_simulated_resources, decode_simulation_results,
+};
 use stellar_agent_network::{
     AuthSubject, IntentSubject, SignedIntentPlan, SignerDescriptor, SigningAdmission,
     SigningPayload,
@@ -1163,21 +1167,23 @@ pub async fn submit_signed_invoke(
     let tx_for_simulate = tx_builder.build_for_simulation();
 
     // ── Step 2: Simulate ──────────────────────────────────────────────────────
-    let server = Client::new(args.primary_rpc_url)
-        .map_err(|e| auth_payload_err(format!("RPC Client construction failed: {e}")))?;
+    let server = Client::new(args.primary_rpc_url).map_err(|e| {
+        auth_payload_err(format!(
+            "RPC Client construction failed: {}",
+            quote_server_text(&e.to_string())
+        ))
+    })?;
 
     let sim_envelope = tx_for_simulate
         .to_envelope()
         .map_err(|e| auth_payload_err(format!("to_envelope failed: {e:?}")))?;
-    let simulate_failure =
-        |e: stellar_rpc_client::Error| format!("simulate_transaction_envelope failed: {e}");
     let mut sim_response = simulate_within_budget(
         &server,
         &sim_envelope,
         pre_submit_budget,
         "simulate_initial",
         None,
-        simulate_failure,
+        "simulate_transaction_envelope failed",
     )
     .await?;
 
@@ -1203,7 +1209,7 @@ pub async fn submit_signed_invoke(
             pre_submit_budget,
             "simulate_recovery",
             None,
-            simulate_failure,
+            "simulate_transaction_envelope failed",
         )
         .await?;
         validate_latest_ledger(sim_response.latest_ledger)?;
@@ -1276,24 +1282,28 @@ pub async fn submit_signed_invoke(
         // compare normalized response against primary result (including
         // sub_invocations byte-exact; see cross_rpc_compare_simulate_responses).
         let secondary_server = stellar_rpc_client::Client::new(secondary_rpc_url).map_err(|e| {
-            auth_payload_err(format!("secondary RPC Client construction failed: {e}"))
+            auth_payload_err(format!(
+                "secondary RPC Client construction failed: {}",
+                quote_server_text(&e.to_string())
+            ))
         })?;
         let secondary_sim = tokio::time::timeout_at(
             pre_submit_budget.deadline,
-            stellar_agent_network::retry::retry_preflight_busy(
-                Some(pre_submit_budget.deadline),
-                || secondary_server.simulate_transaction_envelope(&sim_envelope, None),
-            ),
+            retry_preflight_busy(Some(pre_submit_budget.deadline), || {
+                secondary_server.simulate_transaction_envelope(&sim_envelope, None)
+            }),
         )
         .await
-        .map_err(|_| {
-            crate::multicall::rpc_client_divergence(
-                "secondary RPC simulate failed",
-                &"deadline elapsed",
-            )
-        })?
-        .map_err(|e| {
-            crate::multicall::rpc_client_divergence("secondary RPC simulate failed", &e)
+        .unwrap_or(Err(BusyRetryError::Expired))
+        .map_err(|e| match e {
+            BusyRetryError::Rpc(e) => {
+                crate::multicall::rpc_client_divergence("secondary RPC simulate failed", &e)
+            }
+            BusyRetryError::Expired => SaError::MulticallFailed {
+                phase: "rpc_divergence",
+                redacted_reason: format!("secondary RPC simulate failed: {e}"),
+                post_submit_kind: None,
+            },
         })?;
         crate::multicall::cross_rpc_compare_simulate_responses(&sim_response, &secondary_sim)?;
     }
@@ -1325,8 +1335,7 @@ pub async fn submit_signed_invoke(
             },
         )?;
 
-    let sim_first_result = sim_response
-        .results()
+    let sim_first_result = decode_simulation_results(&sim_response)
         .map_err(|e| SaError::DeploymentFailed {
             phase: "simulate",
             redacted_reason: format!("simulate results decode failed: {e}"),
@@ -1943,20 +1952,20 @@ pub async fn submit_signed_invoke(
 /// A busy endpoint is retried until the deadline. An elapsed deadline refuses
 /// as [`PreSubmitBudget::elapsed`] at stage `auth_payload`; an RPC failure
 /// refuses with [`SaError::AuthEntryConstructionFailed`] at stage
-/// `auth_payload`, with the reason `rpc_failure` gives it.
+/// `auth_payload`, with the reason `<rpc_failure>: <quoted RPC error>`.
 pub(crate) async fn simulate_within_budget(
     server: &Client,
     envelope: &stellar_xdr::TransactionEnvelope,
     budget: PreSubmitBudget,
     stage: &'static str,
     mut sent: Option<&mut bool>,
-    rpc_failure: impl FnOnce(stellar_rpc_client::Error) -> String,
+    rpc_failure: &str,
 ) -> Result<stellar_rpc_client::SimulateTransactionResponse, SaError> {
     bound_pre_submit_stage(
         budget,
         stage,
         "auth_payload",
-        stellar_agent_network::retry::retry_preflight_busy(Some(budget.deadline), || {
+        retry_preflight_busy(Some(budget.deadline), || {
             if let Some(sent) = sent.as_deref_mut() {
                 *sent = true;
             }
@@ -1965,15 +1974,11 @@ pub(crate) async fn simulate_within_budget(
     )
     .await?
     .map_err(|e| match e {
-        stellar_agent_network::retry::BusyRetryError::Rpc(e) => {
-            SaError::AuthEntryConstructionFailed {
-                stage: "auth_payload",
-                redacted_reason: rpc_failure(e),
-            }
-        }
-        stellar_agent_network::retry::BusyRetryError::Expired => {
-            budget.elapsed(stage, "auth_payload")
-        }
+        BusyRetryError::Rpc(_) => SaError::AuthEntryConstructionFailed {
+            stage: "auth_payload",
+            redacted_reason: format!("{rpc_failure}: {e}"),
+        },
+        BusyRetryError::Expired => budget.elapsed(stage, "auth_payload"),
     })
 }
 
@@ -4281,7 +4286,7 @@ mod tests {
                     let n = if simulation { calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 } else { 0 };
                     if (start..start + busy).contains(&n) {
                         return wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                            "jsonrpc": "2.0", "id": body["id"], "error": {"code": -32004, "message": "preflight queue full"}
+                            "jsonrpc": "2.0", "id": body["id"], "error": {"code": -32004, "message": crate::managers::rules::event_reason_tests::long_endpoint_message()}
                         }));
                     }
                     let answer: serde_json::Value = std::thread::scope(|scope| {
@@ -4539,15 +4544,21 @@ mod tests {
                         );
                         assert_eq!(requests, start + 1);
                     } else if busy == 4 {
-                        assert!(
-                            matches!(
-                                result,
-                                Err(SaError::AuthEntryConstructionFailed {
-                                    stage: "auth_payload",
-                                    ..
-                                })
-                            ),
-                            "{result:?}"
+                        let Err(SaError::AuthEntryConstructionFailed {
+                            stage: "auth_payload",
+                            redacted_reason,
+                        }) = result
+                        else {
+                            panic!("expected an auth payload refusal, got {result:?}")
+                        };
+                        assert_eq!(
+                            redacted_reason,
+                            format!(
+                                "simulate_transaction_envelope failed: {}",
+                                crate::managers::rules::event_reason_tests::quoted_long_error(
+                                    -32004
+                                )
+                            )
                         );
                         assert_eq!(requests, start + 3);
                     } else {
@@ -4597,11 +4608,13 @@ mod tests {
                 if delayed {
                     assert!(
                         matches!(
-                            result,
+                            &result,
                             Err(SaError::MulticallFailed {
                                 phase: "rpc_divergence",
+                                redacted_reason,
                                 ..
-                            })
+                            }) if redacted_reason
+                                == "secondary RPC simulate failed: deadline elapsed"
                         ),
                         "{result:?}"
                     );

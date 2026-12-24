@@ -856,7 +856,7 @@ async fn a_rule_with_an_undecodable_signer_refuses_the_plan() {
     assert_eq!(*phase, "plan_build");
     assert_eq!(
         detail,
-        "rule-signer inventory failed: smart-account deployment failed at phase simulate: \
+        "rule-signer inventory failed: smart-account operation failed at phase simulate: \
          parse ContextRule id=1: get_context_rule: signer at index 1 (id 21) is not a \
          recognised Signer: signer tag must be Delegated or External"
     );
@@ -940,7 +940,7 @@ async fn a_rule_with_a_surplus_item_signer_refuses_the_plan() {
     assert_eq!(*phase, "plan_build");
     assert_eq!(
         detail,
-        "rule-signer inventory failed: smart-account deployment failed at phase simulate: \
+        "rule-signer inventory failed: smart-account operation failed at phase simulate: \
          parse ContextRule id=1: get_context_rule: signer at index 1 (id 21) is not a \
          recognised Signer: External signer expected 3 items, got 4"
     );
@@ -1141,7 +1141,7 @@ fn a_rule_deleted_between_the_listing_and_the_read_refuses_without_its_id() {
     assert_eq!(*phase, "plan_build");
     assert_eq!(
         detail,
-        "get_context_rule simulation failed: smart-account deployment failed at phase \
+        "get_context_rule simulation failed: smart-account operation failed at phase \
          simulate: get_context_rule: rule_id must identify an existing on-chain rule \
          [OZ:ContextRuleNotFound]"
     );

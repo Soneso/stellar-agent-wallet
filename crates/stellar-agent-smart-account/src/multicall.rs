@@ -30,7 +30,7 @@ use stellar_xdr::{HostFunction, InvokeContractArgs, ScAddress, ScSymbol, ScVal, 
 use tracing::warn;
 
 use stellar_agent_core::audit_log::AuditWriter;
-use stellar_agent_core::audit_log::entry::AuditEntry;
+use stellar_agent_core::audit_log::entry::{AuditEntry, redact_decision_reason};
 use stellar_agent_core::observability::{RedactedStrkey, redact_strkey_first5_last5};
 use stellar_agent_core::policy::v1::PolicyEngineV1;
 use stellar_agent_core::policy::v1::bundle::{
@@ -40,8 +40,11 @@ use stellar_agent_core::policy::{Decision, DenyReason};
 use stellar_agent_core::profile::protections::refuse_unsupported_write;
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_core::scval::scval_variant_name;
+use stellar_agent_network::quote_server_text;
 use stellar_agent_network::signing::Signer;
-use stellar_agent_network::simulated_resources::decode_transaction_data;
+use stellar_agent_network::simulated_resources::{
+    decode_simulation_results, decode_transaction_data,
+};
 
 use crate::SaError;
 use crate::error::PostSubmitVerificationKind;
@@ -853,17 +856,13 @@ pub(crate) fn cross_rpc_compare_wasm_hashes(
 /// Builds the `rpc_divergence` refusal for a failed RPC client call.
 ///
 /// The client error text can carry the endpoint URL, with credentials in its
-/// userinfo, path, or query, and account or contract strkeys. Every URL keeps
-/// only its authority. Every G, C, T, M, or P strkey keeps its first and last
-/// five characters as the `MulticallFailed` contract requires. Every
-/// 64-character lowercase hex hash keeps its first and last eight.
+/// userinfo, path, or query, and account or contract strkeys.
+/// [`quote_server_text`] keeps only the authority of every URL and shortens
+/// every address, as the `MulticallFailed` contract requires.
 pub(crate) fn rpc_client_divergence(context: &str, error: &dyn std::fmt::Display) -> SaError {
-    let url_redacted = stellar_agent_network::redact_rpc_error(&format!("{context}: {error}"));
     SaError::MulticallFailed {
         phase: "rpc_divergence",
-        redacted_reason: stellar_agent_core::audit_log::entry::redact_decision_reason(
-            &url_redacted,
-        ),
+        redacted_reason: format!("{context}: {}", quote_server_text(&error.to_string())),
         post_submit_kind: None,
     }
 }
@@ -1025,8 +1024,7 @@ pub(crate) fn cross_rpc_compare_simulate_responses(
 
     // Check 1 preserves each invocation tree and credential address.
     let auth_entries = |response: &stellar_rpc_client::SimulateTransactionResponse| {
-        response
-            .results()
+        decode_simulation_results(response)
             .ok()
             .and_then(|results| results.into_iter().next())
             .map(|result| result.auth)
@@ -2253,7 +2251,8 @@ struct SubmitDeniedRow {
 ///   post-submit kind, and writes a denied row at that phase.
 /// - Every other error writes a row at the phase of
 ///   `map_sa_error_to_multicall_phase` and becomes [`SaError::MulticallFailed`]
-///   in that phase.
+///   in that phase, with the reason `submit error: <wire code>: <message>`. The
+///   reason passes [`redact_decision_reason`]; the row holds no message.
 fn classify_submit_failure(sa_err: SaError) -> (Option<SubmitDeniedRow>, SaError) {
     match sa_err {
         SaError::AfterSignedRequest(source, ledger) => {
@@ -2283,7 +2282,10 @@ fn classify_submit_failure(sa_err: SaError) -> (Option<SubmitDeniedRow>, SaError
                 SaError::MulticallFailed { .. } => other,
                 _ => SaError::MulticallFailed {
                     phase,
-                    redacted_reason: format!("submit error: {}", other.wire_code()),
+                    redacted_reason: redact_decision_reason(&format!(
+                        "submit error: {}: {other}",
+                        other.wire_code()
+                    )),
                     post_submit_kind: None,
                 },
             };
@@ -4697,12 +4699,13 @@ wasm_sha256 = "{drifted_sha}"
     }
 
     /// Another submit failure still writes a row at its mapped phase and
-    /// returns wrapped in `MulticallFailed`.
+    /// returns wrapped in `MulticallFailed`, which names its code and message
+    /// with each address shortened.
     #[test]
     fn classify_submit_failure_still_wraps_another_failure() {
         let failure = SaError::DeploymentFailed {
             phase: "submit",
-            redacted_reason: "endpoint refused the bytes".to_owned(),
+            redacted_reason: format!("endpoint refused the bytes of {ROUTER_UNDER_TEST}"),
         };
         let wire = serde_json::to_value(&failure).unwrap();
         let signed = failure.after_signed_request(Some(456));
@@ -4721,8 +4724,11 @@ wasm_sha256 = "{drifted_sha}"
                 returned.inner(),
                 SaError::MulticallFailed {
                     phase: "submit",
+                    redacted_reason,
                     ..
-                }
+                } if redacted_reason
+                    == "submit error: sa.deployment_failed: smart-account operation failed at \
+                        phase submit: endpoint refused the bytes of CAAAA...AD2KM"
             ),
             "another failure must return wrapped, got {returned:?}"
         );
@@ -5453,9 +5459,9 @@ wasm_sha256 = "{drifted_sha}"
 
     // ── rpc_client_divergence ─────────────────────────────────────────────────
 
-    /// A refusal built from an RPC client error at each call site keeps only
-    /// the endpoint authority of every URL and the first and last five
-    /// characters of every strkey.
+    /// A refusal built from an RPC client error at each call site quotes the
+    /// error once and keeps only the endpoint authority of every URL and the
+    /// first and last five characters of every strkey.
     #[test]
     fn rpc_client_divergence_redacts_urls_and_strkeys_at_every_site() {
         const ACCOUNT: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
@@ -5482,8 +5488,8 @@ wasm_sha256 = "{drifted_sha}"
             assert_eq!(
                 redacted_reason,
                 format!(
-                    "{context}: error sending request for url (rpc.example.com:8443) \
-                     for GAQAA...QSTVY at CAAAA...AD2KM"
+                    "{context}: \"error sending request for url (rpc.example.com:8443) \
+                     for GAQAA...QSTVY at CAAAA...AD2KM\""
                 )
             );
         }

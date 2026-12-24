@@ -29,6 +29,8 @@ use stellar_agent_core::protocol_consts::{
     DEFAULT_CLASSIC_FEE_STROOPS, MAX_TRANSACTION_OPERATIONS,
 };
 use stellar_agent_defi::scval::contract_strkey_to_sc_address;
+use stellar_agent_network::quote_server_text;
+use stellar_agent_network::simulated_resources::decode_simulation_results;
 use stellar_rpc_client::Client;
 use stellar_xdr::{
     HostFunction, InvokeContractArgs, InvokeHostFunctionOp, Memo, MuxedAccount, Operation,
@@ -203,7 +205,10 @@ pub async fn count_wallet_auth_entries(
     });
 
     let client = Client::new(rpc_url).map_err(|e| AuthGuardError::SimulateFailed {
-        reason: format!("RPC client construction failed: {e}"),
+        reason: format!(
+            "RPC client construction failed: {}",
+            quote_server_text(&e.to_string())
+        ),
     })?;
 
     let simulate_response = stellar_agent_network::retry::retry_preflight_busy(None, || {
@@ -216,14 +221,13 @@ pub async fn count_wallet_auth_entries(
 
     if let Some(err_msg) = &simulate_response.error {
         return Err(AuthGuardError::SimulateFailed {
-            reason: format!("simulation returned error: {err_msg}"),
+            reason: format!("simulation returned error: {}", quote_server_text(err_msg)),
         });
     }
 
-    // Collect auth entries from the simulate response via `.results()`.
-    // An absent or empty results list yields an empty auth list.
-    let auth_entries: Vec<_> = simulate_response
-        .results()
+    // Absent results and results that do not decode yield an empty auth list,
+    // which the count check refuses.
+    let auth_entries: Vec<_> = decode_simulation_results(&simulate_response)
         .ok()
         .and_then(|rs| rs.into_iter().next())
         .map(|r| r.auth)
@@ -357,11 +361,12 @@ mod tests {
     // ── Unit tests for the production counting + classification logic ─────────
 
     #[tokio::test]
-    async fn auth_guard_simulate_retries_busy() {
+    async fn auth_guard_simulate_retries_busy_and_quotes_the_endpoint() {
         use stellar_xdr::{Limits, WriteXdr};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        for busy in [1, 4] {
+        let refusal = format!("contract error:\n\"swap\" {}", "x".repeat(300));
+        for (busy, refused) in [(1, false), (4, false), (0, true)] {
             let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
                 .await
                 .unwrap();
@@ -395,7 +400,10 @@ mod tests {
                     requests.set(requests.get() + 1);
                     let answer = if requests.get() <= busy {
                         serde_json::json!({"jsonrpc": "2.0", "id": body["id"],
-                            "error": {"code": -32004, "message": "preflight queue full"}})
+                            "error": {"code": -32004, "message": "q".repeat(300)}})
+                    } else if refused {
+                        serde_json::json!({"jsonrpc": "2.0", "id": body["id"], "result": {
+                            "latestLedger": 100, "error": refusal}})
                     } else {
                         serde_json::json!({"jsonrpc": "2.0", "id": body["id"], "result": {
                             "latestLedger": 100, "minResourceFee": "100",
@@ -419,14 +427,24 @@ mod tests {
             if busy == 1 {
                 assert!(matches!(result, Ok(1)), "{result:?}");
                 assert_eq!(requests.get(), 2);
-            } else {
-                assert!(
-                    matches!(result, Err(AuthGuardError::SimulateFailed { ref reason })
-                    if reason.starts_with("simulate_transaction_envelope failed: ")),
-                    "{result:?}"
-                );
-                assert_eq!(requests.get(), 4);
+                continue;
             }
+            let Err(AuthGuardError::SimulateFailed { reason }) = &result else {
+                panic!("the simulation must fail: {result:?}")
+            };
+            let expected = if refused {
+                format!(
+                    r#"simulation returned error: "contract error: \"swap\" {}"..."#,
+                    "x".repeat(175)
+                )
+            } else {
+                format!(
+                    r#"simulate_transaction_envelope failed: "ErrorObject {{ code: ServerError(-32004), message: \"{}"..."#,
+                    "q".repeat(148)
+                )
+            };
+            assert_eq!(reason, &expected);
+            assert_eq!(requests.get(), if refused { 1 } else { 4 });
         }
     }
 

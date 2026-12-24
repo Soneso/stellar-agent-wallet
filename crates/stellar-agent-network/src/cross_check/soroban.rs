@@ -7,6 +7,7 @@
 //! oracle's error text is read for its presence only and never rendered.
 
 use super::{SorobanWitnessInputs, inputs::invalid_observation, unavailable};
+use crate::simulated_resources::decode_simulation_results;
 use stellar_agent_core::{
     cross_check::{WitnessEntry, WitnessField},
     error::{NetworkError, WalletError, WitnessUnavailableReason as Reason},
@@ -36,10 +37,8 @@ impl Primary {
     /// not hold exactly one result: the caller's flow checks both before it
     /// asks for the witness.
     pub(super) fn decode(inputs: &SorobanWitnessInputs<'_>) -> Result<Self, WalletError> {
-        let results = inputs
-            .primary
-            .results()
-            .map_err(|_| invalid_observation())?;
+        let results =
+            decode_simulation_results(inputs.primary).map_err(|_| invalid_observation())?;
         let [result] = <[_; 1]>::try_from(results).map_err(|_| invalid_observation())?;
         Ok(Self { auth: result.auth })
     }
@@ -85,7 +84,7 @@ pub(super) fn compare(
     if oracle.error.is_some() || oracle.restore_preamble.is_some() {
         return Err(divergence(F::SimulationResult));
     }
-    let results = oracle.results().map_err(|_| {
+    let results = decode_simulation_results(oracle).map_err(|_| {
         unavailable(Reason::InvalidAnswer {
             authority: authority.to_owned(),
         })
@@ -154,7 +153,7 @@ pub(super) fn compare_ledger(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
@@ -208,7 +207,7 @@ mod tests {
         }
     }
 
-    fn entry_with(
+    pub(crate) fn entry_with(
         nonce: i64,
         expiration: u32,
         signature: ScVal,
