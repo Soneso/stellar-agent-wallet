@@ -535,7 +535,8 @@ impl std::fmt::Debug for Sep45Client {
 // Helper: capped answer bodies
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The [`Sep45Error::HttpError`] for a successful-answer read that failed.
+/// The [`Sep45Error::HttpError`] for a request with method that failed to send,
+/// or for a successful answer that could not be read.
 ///
 /// The detail names the method and a fixed class: a timeout, a failed
 /// connection, or the transport's error kind. The URL the transport would
