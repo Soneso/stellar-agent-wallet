@@ -116,7 +116,7 @@ use stellar_xdr::{
     InvokeHostFunctionOp, Limits, Operation, OperationBody, ScAddress, ScBytes, ScMap, ScMapEntry,
     ScSymbol, ScVal, ScVec, SorobanAddressCredentials, SorobanAuthorizationEntry,
     SorobanAuthorizedFunction, SorobanAuthorizedInvocation, SorobanCredentials,
-    SorobanTransactionData, SorobanTransactionDataExt, StringM, VecM, WriteXdr,
+    SorobanTransactionDataExt, StringM, VecM, WriteXdr,
 };
 use tokio::time::Instant;
 
@@ -131,6 +131,9 @@ use stellar_agent_network::cross_check::{
 use stellar_agent_network::operational::{await_before_deadline, operational_check};
 use stellar_agent_network::refuse_mainnet_write;
 use stellar_agent_network::signing::Signer;
+use stellar_agent_network::simulated_resources::{
+    FeeCeiling, SimulatedResources, SimulatedResourcesError, check_simulated_resources,
+};
 use stellar_agent_network::{
     CheckedChain, CheckedWriteContext, Mainnet,
     checked::authorization::{Authorization, SignedSorobanIntent, X402Submit},
@@ -155,14 +158,6 @@ use crate::wire::{ExactStellarPayloadV2, PaymentPayload, PaymentRequirements};
 /// A larger value is clamped to this one, which bounds the signature window
 /// at 60 ledgers.
 const MAX_SIGNED_VALIDITY_SECONDS: u32 = 300;
-
-// The final fee is `DEFAULT_CLASSIC_FEE_STROOPS` plus a resource fee no larger
-// than the ceiling, so the sum fits the `u32` fee field.
-const _: () = assert!(
-    MAX_RESOURCE_FEE_STROOPS
-        .checked_add(DEFAULT_CLASSIC_FEE_STROOPS)
-        .is_some()
-);
 
 /// Detail returned when `PaymentRequirements::asset` is not a C-strkey.
 const ASSET_C_STRKEY_DETAIL: &str = "the asset must be a canonical C-strkey (contract)";
@@ -1628,19 +1623,7 @@ async fn create_payment_inner<M: PaymentMode>(
         detail: format!("{}{e}", FIRST_SIMULATION.request_failed),
     })?;
 
-    let first_min_resource_fee =
-        check_simulation_answer(&sim_response, &FIRST_SIMULATION, muxed_contract)?;
-    let first_transaction_data =
-        sim_response
-            .transaction_data()
-            .map_err(|_| X402Error::RpcSimulateFailed {
-                detail: FIRST_SIMULATION_DATA_UNDECODABLE.to_owned(),
-            })?;
-    check_transaction_data(
-        &first_transaction_data,
-        first_min_resource_fee,
-        &FIRST_SIMULATION,
-    )?;
+    check_simulation_answer(&sim_response, &FIRST_SIMULATION, muxed_contract)?;
 
     // Extract the auth entry containing the simulated nonce. The transfer is
     // one host function call, so the answer holds exactly one result.
@@ -1899,17 +1882,10 @@ async fn create_payment_inner<M: PaymentMode>(
             detail: format!("{}{e}", RESIMULATION.request_failed),
         })?;
 
-    let resource_fee = check_simulation_answer(&resim_response, &RESIMULATION, muxed_contract)?;
     // A malformed footprint fails closed: a footprint-less envelope cannot
     // settle, so the error is surfaced rather than producing an unsubmittable
     // payload.
-    let soroban_data =
-        resim_response
-            .transaction_data()
-            .map_err(|e| X402Error::TransactionBuildFailed {
-                detail: format!("re-simulate transaction_data decode failed: {e}"),
-            })?;
-    check_transaction_data(&soroban_data, resource_fee, &RESIMULATION)?;
+    let resources = check_simulation_answer(&resim_response, &RESIMULATION, muxed_contract)?;
 
     // The answer returns no authorization other than the signed entries. The
     // final envelope below carries the wallet's own signed entries.
@@ -1951,14 +1927,12 @@ async fn create_payment_inner<M: PaymentMode>(
     let mut source_account3 = placeholder_source_account()?;
 
     let mut final_builder = TransactionBuilder::new(&mut source_account3, network_passphrase, None);
-    // `resource_fee` is at most MAX_RESOURCE_FEE_STROOPS, and the compile-time
-    // assertion beside that constant shows the sum fits `u32`.
-    final_builder.fee(DEFAULT_CLASSIC_FEE_STROOPS.saturating_add(resource_fee));
+    final_builder.fee(resources.total_fee);
     final_builder.add_operation(final_op);
     let mut final_tx = final_builder.build_for_simulation();
 
     // Transaction::soroban_data becomes TransactionExt::V1 on to_envelope().
-    final_tx.soroban_data = Some(soroban_data);
+    final_tx.soroban_data = Some(resources.transaction_data);
 
     let envelope = final_tx
         .to_envelope()
@@ -2259,6 +2233,8 @@ struct SimulationPhase {
     restore_preamble: &'static str,
     /// The answer carries no minimum resource fee or no transaction data.
     no_fee_or_data: &'static str,
+    /// The refusal of transaction data that does not decode.
+    undecodable_data: fn(stellar_rpc_client::Error) -> X402Error,
     /// Prefix of the detail when the minimum resource fee exceeds
     /// [`MAX_RESOURCE_FEE_STROOPS`].
     fee_ceiling_prefix: &'static str,
@@ -2277,6 +2253,9 @@ const FIRST_SIMULATION: SimulationPhase = SimulationPhase {
     restore_preamble: "the simulation returned a restore preamble; this wallet does not restore \
                        archived ledger entries",
     no_fee_or_data: "simulate returned no min_resource_fee / transaction_data",
+    undecodable_data: |_| X402Error::RpcSimulateFailed {
+        detail: "the simulation's transaction data does not decode".to_owned(),
+    },
     fee_ceiling_prefix: "the simulation's minimum resource fee exceeds the wallet's ceiling of ",
     archived_entries: "the simulation's transaction data restores archived ledger entries; this \
                        wallet does not restore them",
@@ -2292,6 +2271,9 @@ const RESIMULATION: SimulationPhase = SimulationPhase {
     restore_preamble: "the re-simulation returned a restore preamble; this wallet does not \
                        restore archived ledger entries",
     no_fee_or_data: "re-simulate returned no min_resource_fee / transaction_data",
+    undecodable_data: |error| X402Error::TransactionBuildFailed {
+        detail: format!("re-simulate transaction_data decode failed: {error}"),
+    },
     fee_ceiling_prefix: "the re-simulation's minimum resource fee exceeds the wallet's ceiling of ",
     archived_entries: "the re-simulation's transaction data restores archived ledger entries; \
                        this wallet does not restore them",
@@ -2299,25 +2281,23 @@ const RESIMULATION: SimulationPhase = SimulationPhase {
                    its minimum resource fee",
 };
 
-/// The first simulation's transaction data does not decode.
-const FIRST_SIMULATION_DATA_UNDECODABLE: &str = "the simulation's transaction data does not decode";
-
-/// Checks the parts of a simulation answer that precede its transaction data
-/// and its authorization, and returns its minimum resource fee.
+/// Checks the parts of a simulation answer that precede its authorization, and
+/// returns its fees and its transaction data.
 ///
-/// In order: the answer carries no error and no restore preamble, and it
-/// carries transaction data and a minimum resource fee in
-/// `1..=MAX_RESOURCE_FEE_STROOPS`.
+/// In order: the answer carries no error and no restore preamble, it passes
+/// [`check_simulated_resources`], and its transaction data lists no archived
+/// entries to restore.
 ///
 /// # Errors
 ///
-/// [`X402Error::RpcSimulateFailed`] with the phase's detail for the first
+/// The phase's refusal of transaction data that does not decode, and
+/// [`X402Error::RpcSimulateFailed`] with the phase's detail for every other
 /// failed check. Only the error check carries the answer's own text.
 fn check_simulation_answer(
     response: &SimulateTransactionResponse,
     phase: &SimulationPhase,
     muxed_contract: bool,
-) -> Result<u32, X402Error> {
+) -> Result<SimulatedResources, X402Error> {
     let refuse = |detail: &str| X402Error::RpcSimulateFailed {
         detail: detail.to_owned(),
     };
@@ -2334,48 +2314,26 @@ fn check_simulation_answer(
     if response.restore_preamble.is_some() {
         return Err(refuse(phase.restore_preamble));
     }
-    if response.min_resource_fee == 0 || response.transaction_data.is_empty() {
-        return Err(refuse(phase.no_fee_or_data));
-    }
-    let fee_ceiling_err = || {
-        refuse(&format!(
-            "{}{MAX_RESOURCE_FEE_STROOPS} stroops",
-            phase.fee_ceiling_prefix
-        ))
-    };
-    if response.min_resource_fee > u64::from(MAX_RESOURCE_FEE_STROOPS) {
-        return Err(fee_ceiling_err());
-    }
-    // The ceiling above is a `u32`, so the conversion succeeds.
-    u32::try_from(response.min_resource_fee).map_err(|_| fee_ceiling_err())
-}
-
-/// Checks decoded simulation transaction data against the answer's minimum
-/// resource fee.
-///
-/// The data lists no archived entries to restore, and its embedded resource
-/// fee lies in `0..=min_resource_fee`.
-///
-/// # Errors
-///
-/// [`X402Error::RpcSimulateFailed`] with the phase's fixed detail.
-fn check_transaction_data(
-    data: &SorobanTransactionData,
-    min_resource_fee: u32,
-    phase: &SimulationPhase,
-) -> Result<(), X402Error> {
-    let refuse = |detail: &str| X402Error::RpcSimulateFailed {
-        detail: detail.to_owned(),
-    };
-    if let SorobanTransactionDataExt::V1(ext) = &data.ext
+    let resources =
+        check_simulated_resources(response, DEFAULT_CLASSIC_FEE_STROOPS, FeeCeiling::Call)
+            .map_err(|error| match error {
+                SimulatedResourcesError::MissingFeeOrData => refuse(phase.no_fee_or_data),
+                SimulatedResourcesError::UndecodableData(error) => (phase.undecodable_data)(*error),
+                // The base fee is a constant below the ceiling.
+                SimulatedResourcesError::ResourceFeeAboveCeiling(ceiling)
+                | SimulatedResourcesError::BaseFeeAboveCeiling(ceiling) => refuse(&format!(
+                    "{}{} stroops",
+                    phase.fee_ceiling_prefix,
+                    ceiling.stroops()
+                )),
+                SimulatedResourcesError::EmbeddedFeeOutOfRange => refuse(phase.embedded_fee),
+            })?;
+    if let SorobanTransactionDataExt::V1(ext) = &resources.transaction_data.ext
         && !ext.archived_soroban_entries.is_empty()
     {
         return Err(refuse(phase.archived_entries));
     }
-    if data.resource_fee < 0 || data.resource_fee > i64::from(min_resource_fee) {
-        return Err(refuse(phase.embedded_fee));
-    }
-    Ok(())
+    Ok(resources)
 }
 
 /// Checks the first simulation's ledger `simulation` against the later health

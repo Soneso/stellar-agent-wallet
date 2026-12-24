@@ -11,6 +11,9 @@ use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
 use stellar_agent_core::smart_account::auth_digest::compute_auth_digest;
 use stellar_agent_core::smart_account::rule_id::{ContextRuleId, encode_context_rule_ids};
 use stellar_agent_network::signing::{Signer, SmartAccountAuthDigest, SorobanAuthPayload};
+use stellar_agent_network::simulated_resources::{
+    FeeCeiling, SimulatedResources, check_simulated_resources,
+};
 use stellar_agent_network::{StellarRpcClient, fetch_account};
 use stellar_agent_soroban_auth::{AuthCredentialsVersion, auth_signature_payload};
 use stellar_baselib::account::{Account as BaselibAccount, AccountBehavior};
@@ -1539,11 +1542,12 @@ pub(super) async fn sign_within_budget<T>(
 }
 
 /// Re-simulates the InvokeHostFunction op with the signed smart-account
-/// auth entry attached, returning the new simulation response. The new
-/// response's `transaction_data` carries the proper footprint (including
-/// `ContextRuleData(rule_id)` and `SignerData(signer_id)` keys read by
-/// the on-chain `__check_auth`); the new `min_resource_fee` reflects the
-/// real cost of running `__check_auth` on top of the entrypoint body.
+/// auth entry attached, returning the checked fees and transaction data of
+/// the new simulation response. Its `transaction_data` carries the proper
+/// footprint (including `ContextRuleData(rule_id)` and
+/// `SignerData(signer_id)` keys read by the on-chain `__check_auth`), and its
+/// `resource_fee` reflects the real cost of running `__check_auth` on top of
+/// the entrypoint body.
 ///
 /// Without this re-simulation step the first simulate's footprint would
 /// be used, which omits `__check_auth`'s storage reads (because the
@@ -1556,6 +1560,9 @@ pub(super) async fn sign_within_budget<T>(
 /// `budget` carries the collective pre-submit deadline `submit_signed_invoke`
 /// computes once at function entry (see [`PreSubmitBudget`]); the re-fetch
 /// and re-simulate below are bounded against that same deadline.
+///
+/// `base_fee` is the fee of the simulated transaction and the base part of the
+/// returned total fee.
 #[allow(
     clippy::too_many_arguments,
     reason = "irreducible RPC + smart-account + auth-entry-list + source-account + \
@@ -1573,8 +1580,9 @@ pub(crate) async fn resimulate_with_signed_auth(
     sent: &mut bool,
     source_account_strkey: &str,
     network_passphrase: &str,
+    base_fee: u32,
     budget: PreSubmitBudget,
-) -> Result<stellar_rpc_client::SimulateTransactionResponse, SaError> {
+) -> Result<SimulatedResources, SaError> {
     let auth_payload_err = |reason: String| SaError::AuthEntryConstructionFailed {
         stage: "auth_payload",
         redacted_reason: reason,
@@ -1617,7 +1625,7 @@ pub(crate) async fn resimulate_with_signed_auth(
     .map_err(|e| auth_payload_err(format!("re-simulate: BaselibAccount::new failed: {e:?}")))?;
 
     let mut tx_builder = TransactionBuilder::new(&mut source_account, network_passphrase, None);
-    tx_builder.fee(crate::managers::rules::BASE_FEE_STROOPS);
+    tx_builder.fee(base_fee);
     tx_builder.add_operation(op);
     let resim_tx = tx_builder.build_for_simulation();
 
@@ -1647,16 +1655,13 @@ pub(crate) async fn resimulate_with_signed_auth(
             ),
         });
     }
-    if resim_response.min_resource_fee == 0 || resim_response.transaction_data.is_empty() {
-        return Err(SaError::DeploymentFailed {
-            phase: "simulate",
-            redacted_reason: "re-simulate returned no min_resource_fee / \
-                              transaction_data"
-                .to_owned(),
-        });
-    }
-
-    Ok(resim_response)
+    check_simulated_resources(&resim_response, base_fee, FeeCeiling::Call).map_err(|error| {
+        crate::managers::rules::simulated_resources_refusal(
+            &error,
+            "re-simulate",
+            "re-simulate returned no min_resource_fee / transaction_data".to_owned(),
+        )
+    })
 }
 
 /// Test-only construction helpers for [`AuthorizationSimulation`] and
@@ -4074,6 +4079,7 @@ mod tests {
             RPC30_ERROR, SAC, SMART_ACCOUNT, address, address_entry, read_only_server,
             refusal_result, rpc30_events,
         };
+        use stellar_xdr::{Limits, ReadXdr as _};
         let source = stellar_strkey::ed25519::PublicKey([7; 32]).to_string();
         let server = read_only_server(&source, refusal_result(RPC30_ERROR, &rpc30_events())).await;
         let rpc = Client::new(&server.uri()).unwrap();
@@ -4088,6 +4094,7 @@ mod tests {
             &mut false,
             &source,
             TESTNET_PASSPHRASE,
+            250,
             PreSubmitBudget::new(std::time::Duration::from_secs(30)),
         )
         .await
@@ -4103,12 +4110,27 @@ mod tests {
             ),
             other => panic!("expected the simulate refusal, got {other:?}"),
         }
+        let simulated = stellar_agent_test_support::echo_id_responder::rpc_requests(&server)
+            .await
+            .into_iter()
+            .find(|body| body["method"] == "simulateTransaction")
+            .unwrap();
+        let stellar_xdr::TransactionEnvelope::Tx(simulated) =
+            stellar_xdr::TransactionEnvelope::from_xdr_base64(
+                simulated["params"]["transaction"].as_str().unwrap(),
+                Limits::none(),
+            )
+            .unwrap()
+        else {
+            panic!("v1 envelope")
+        };
+        assert_eq!(simulated.tx.fee, 250, "the base fee reaches the simulation");
     }
 
     async fn busy_resimulation(
         server: &wiremock::MockServer,
         budget: PreSubmitBudget,
-    ) -> Result<stellar_rpc_client::SimulateTransactionResponse, SaError> {
+    ) -> Result<SimulatedResources, SaError> {
         use crate::managers::rules::event_reason_tests::{
             SAC, SMART_ACCOUNT, address, address_entry,
         };
@@ -4123,6 +4145,7 @@ mod tests {
             &mut false,
             &source,
             TESTNET_PASSPHRASE,
+            100,
             budget,
         )
         .await

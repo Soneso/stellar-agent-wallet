@@ -45,11 +45,20 @@ pub const DEFAULT_CLASSIC_FEE_STROOPS: u32 = 100;
 pub const MAX_TRANSACTION_OPERATIONS: u32 = 100;
 
 /// Ceiling, in stroops, on the Soroban resource fee a simulation answer may
-/// report for a sponsored payment (1 XLM = 10,000,000 stroops).
+/// report for a contract call (1 XLM = 10,000,000 stroops).
 ///
-/// Shared by x402 and MPP sponsored Soroban payments as a local sanity bound
-/// on the simulated resource fee.
+/// Applies to x402 and MPP sponsored payments, smart-account calls, and
+/// timelock calls as a local bound on the simulated resource fee.
 pub const MAX_RESOURCE_FEE_STROOPS: u32 = 10_000_000;
+
+/// Ceiling, in stroops, on the Soroban resource fee a simulation answer may
+/// report for one deployment step (10 XLM = 100,000,000 stroops).
+///
+/// Covers the upload of a contract's code and the creation of a contract from
+/// it. The first upload of the largest vendored contract, 46,253 bytes, costs
+/// 27,069,490 stroops in a testnet simulation of 2026-12-23. Mainnet charges
+/// more for the same code, so the value holds for testnet deployments only.
+pub const MAX_DEPLOY_RESOURCE_FEE_STROOPS: u32 = 100_000_000;
 
 /// Estimated Stellar ledger close interval in seconds (5 seconds).
 ///
@@ -75,6 +84,7 @@ mod tests {
     fn default_classic_fee_is_the_protocol_minimum() {
         assert_eq!(super::DEFAULT_CLASSIC_FEE_STROOPS, 100);
         assert_eq!(super::MAX_RESOURCE_FEE_STROOPS, 10_000_000);
+        assert_eq!(super::MAX_DEPLOY_RESOURCE_FEE_STROOPS, 100_000_000);
         assert_eq!(super::ESTIMATED_LEDGER_CLOSE_SECONDS, 5);
         assert_eq!(
             super::SPONSORED_PLACEHOLDER_SOURCE,

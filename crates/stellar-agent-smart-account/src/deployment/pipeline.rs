@@ -12,6 +12,7 @@ use stellar_agent_core::rpc_budget::{
     SequentialRpcBudget, SequentialRpcBudgetElapsed, bound_stage,
 };
 use stellar_agent_network::retry::{BusyRetryError, retry_preflight_busy};
+use stellar_agent_network::simulated_resources::{FeeCeiling, check_simulated_resources};
 use stellar_agent_network::{
     StellarRpcClient, SubmissionResult, fetch_account, signing::envelope_signing::attach_signature,
     submit_transaction_and_wait,
@@ -33,10 +34,10 @@ use crate::SaError;
 use crate::deployment::address::derive_smart_account_address;
 use crate::deployment::deploy::{
     DeployerKeypair, ResolvedFeePerOp, caip2_chain_id_for_passphrase, map_sa_invocation_result,
-    parse_min_resource_fee_deploy, random_request_id_hex, redact_wasm_hash, to_hex,
-    verify_post_deploy_wasm_hash,
+    random_request_id_hex, redact_wasm_hash, to_hex, verify_post_deploy_wasm_hash,
 };
 use crate::deployment::map_budget_elapsed;
+use crate::managers::rules::simulated_resources_refusal;
 use crate::submit::refuse_mainnet_sa;
 use crate::verifiers::{RecordOutcome, VerifierRegistry};
 
@@ -343,8 +344,6 @@ pub(super) struct DeployTxProfile {
     pub(super) log_sink: DeployLogSink,
     pub(super) wasm_too_large_msg: &'static str,
     pub(super) empty_sim_suffix: &'static str,
-    pub(super) upload_fee_cast_prefix: &'static str,
-    pub(super) deploy_fee_cast_prefix: &'static str,
     pub(super) classify_submit_errors: bool,
     pub(super) deployer_reparse_msg: &'static str,
 }
@@ -354,8 +353,6 @@ impl DeployTxProfile {
         log_sink: DeployLogSink::SmartAccount,
         wasm_too_large_msg: "WASM exceeds BytesM maximum length",
         empty_sim_suffix: " (no error field and no min_resource_fee/transaction_data)",
-        upload_fee_cast_prefix: "min_resource_fee u64->u32 cast failed",
-        deploy_fee_cast_prefix: "min_resource_fee u64->u32 cast failed",
         classify_submit_errors: true,
         deployer_reparse_msg: "deployer G-strkey parse failed after fetch_account succeeded \
                                (unexpected internal inconsistency)",
@@ -365,8 +362,6 @@ impl DeployTxProfile {
         log_sink: DeployLogSink::TimelockController,
         wasm_too_large_msg: "TIMELOCK_CONTROLLER_WASM exceeds BytesM maximum length",
         empty_sim_suffix: "",
-        upload_fee_cast_prefix: "upload min_resource_fee cast failed",
-        deploy_fee_cast_prefix: "deploy min_resource_fee cast failed",
         classify_submit_errors: false,
         deployer_reparse_msg: "deployer G-strkey parse failed after fetch_account succeeded",
     };
@@ -376,8 +371,6 @@ impl DeployTxProfile {
             log_sink,
             wasm_too_large_msg: "WASM exceeds BytesM maximum length",
             empty_sim_suffix: "",
-            upload_fee_cast_prefix: "upload min_resource_fee cast failed",
-            deploy_fee_cast_prefix: "deploy min_resource_fee cast failed",
             classify_submit_errors: true,
             deployer_reparse_msg: "deployer G-strkey parse failed after fetch_account succeeded",
         }
@@ -572,21 +565,17 @@ async fn simulate_prepare_sign_submit(
             ),
         });
     }
-    if sim.min_resource_fee == 0 || sim.transaction_data.is_empty() {
-        return Err(SaError::DeploymentFailed {
-            phase: "simulate",
-            redacted_reason: format!(
-                "{step_label} rpc returned response without simulation result{}",
-                params.profile.empty_sim_suffix
-            ),
-        });
-    }
-
-    let fee_cast_prefix = match params.step {
-        TxStep::Upload => params.profile.upload_fee_cast_prefix,
-        TxStep::Deploy { .. } => params.profile.deploy_fee_cast_prefix,
-    };
-    let resource_fee = parse_min_resource_fee_deploy(&sim, fee_cast_prefix)?;
+    let resources = check_simulated_resources(&sim, params.base_fee, FeeCeiling::Deployment)
+        .map_err(|error| {
+            simulated_resources_refusal(
+                &error,
+                &format!("{step_label} simulation"),
+                format!(
+                    "{step_label} rpc returned response without simulation result{}",
+                    params.profile.empty_sim_suffix
+                ),
+            )
+        })?;
 
     // CreateContractV2 from the deployer address requires the SourceAccount-credential
     // authorization entry computed by simulation.
@@ -607,15 +596,8 @@ async fn simulate_prepare_sign_submit(
     };
 
     let mut prepared = tx.clone();
-    prepared.fee = prepared.fee.saturating_add(resource_fee);
-    prepared.soroban_data =
-        Some(
-            sim.transaction_data()
-                .map_err(|e| SaError::DeploymentFailed {
-                    phase: "simulate",
-                    redacted_reason: format!("{step_label} transaction_data decode failed: {e}"),
-                })?,
-        );
+    prepared.fee = resources.total_fee;
+    prepared.soroban_data = Some(resources.transaction_data);
     if let Some(deploy_sim_auth) = sim_auth
         && let Some(op) = prepared.operations.as_mut().and_then(|ops| ops.get_mut(0))
         && let OperationBody::InvokeHostFunction(ihf) = &mut op.body
@@ -1161,8 +1143,6 @@ mod tests {
     )]
 
     use std::path::PathBuf;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
 
     use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
@@ -1296,13 +1276,14 @@ mod tests {
             self,
             rpc_url: String,
             registry_path: PathBuf,
+            base_fee: u32,
         ) -> Result<(String, &'static str), SaError> {
             let deployer = DeployerKeypair::from_signer(
                 "counting".to_owned(),
                 Box::new(CountingSigner::new([0x61; 32])),
             );
             let fee = ResolvedFeePerOp {
-                stroops: 100,
+                stroops: base_fee,
                 percentile_label: "profile_default".to_owned(),
             };
             let timeout = Duration::from_secs(10);
@@ -1415,7 +1396,7 @@ mod tests {
                 reg.persist().unwrap();
             }
             let (addr, status) = kind
-                .deploy("http://127.0.0.1:1".to_owned(), registry_path)
+                .deploy("http://127.0.0.1:1".to_owned(), registry_path, 100)
                 .await
                 .unwrap_or_else(|e| panic!("{kind:?} already_deployed must succeed: {e:?}"));
             assert_eq!(status, "already_deployed", "{kind:?}");
@@ -1436,7 +1417,7 @@ mod tests {
                 reg.persist().unwrap();
             }
             let err = kind
-                .deploy("http://127.0.0.1:1".to_owned(), drift_path)
+                .deploy("http://127.0.0.1:1".to_owned(), drift_path, 100)
                 .await
                 .unwrap_err();
             assert!(
@@ -1475,12 +1456,7 @@ mod tests {
                         } else {
                             MockContractDataBehavior::RpcError
                         },
-                        simulate: MockSimBehavior::Normal {
-                            busy: 0,
-                            delayed: false,
-                            auth_b64: None,
-                            calls: Arc::new(AtomicUsize::new(0)),
-                        },
+                        simulate: MockSimBehavior::reporting(1000),
                         send: MockSendBehavior::Pending,
                     },
                 )
@@ -1488,7 +1464,7 @@ mod tests {
 
                 let tmp = tempfile::tempdir().unwrap();
                 let registry_path = tmp.path().join("networks.toml");
-                let outcome = kind.deploy(server.uri(), registry_path.clone()).await;
+                let outcome = kind.deploy(server.uri(), registry_path.clone(), 100).await;
                 if !verify {
                     let error = outcome.unwrap_err();
                     assert!(
@@ -1531,6 +1507,65 @@ mod tests {
         }
     }
 
+    /// The upload and the creation each pay the caller's base fee plus the
+    /// resource fee of their own simulation and carry its data. The endpoint
+    /// embeds zero, and the data embeds the resource fee.
+    #[tokio::test]
+    async fn each_step_sends_the_base_fee_and_the_resource_fee() {
+        use stellar_agent_test_support::echo_id_responder::{rpc_requests, sent_envelopes};
+        use stellar_xdr::{ReadXdr as _, TransactionEnvelope, TransactionExt};
+
+        for (base_fee, resource_fee, total) in
+            [(250, 1000, 1250), (100_000_000, 100_000_000, 200_000_000)]
+        {
+            let server = wiremock::MockServer::start().await;
+            mount_deploy_rpc_mock(
+                &server,
+                DeployRpcMockConfig {
+                    wasm_on_chain: false,
+                    contract_data: MockContractDataBehavior::RpcError,
+                    simulate: MockSimBehavior::reporting(resource_fee),
+                    send: MockSendBehavior::Pending,
+                },
+            )
+            .await;
+            let tmp = tempfile::tempdir().unwrap();
+            let error = SingletonKind::Ed25519Verifier
+                .deploy(server.uri(), tmp.path().join("networks.toml"), base_fee)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error.inner(),
+                    SaError::DeploymentFailed {
+                        phase: "post_deploy_verification",
+                        ..
+                    }
+                ),
+                "both steps confirm: {error:?}"
+            );
+            let requests = rpc_requests(&server).await;
+            let sent: Vec<_> = sent_envelopes(&requests)
+                .map(|envelope| {
+                    let TransactionEnvelope::Tx(envelope) =
+                        TransactionEnvelope::from_xdr_base64(envelope, Limits::none()).unwrap()
+                    else {
+                        panic!("v1 envelope")
+                    };
+                    (envelope.tx.fee, envelope.tx.ext)
+                })
+                .collect();
+            let expected = [1, 2].map(|simulation| {
+                let data = crate::signing::recovery_test_fixtures::numbered_transaction_data(
+                    simulation,
+                    resource_fee.try_into().unwrap(),
+                );
+                (total, TransactionExt::V1(data))
+            });
+            assert_eq!(sent, expected, "the upload and the creation at {base_fee}");
+        }
+    }
+
     #[tokio::test]
     async fn stale_sequence_reports_submit_phase() {
         use stellar_agent_core::error::{SubmissionError, WalletError};
@@ -1549,12 +1584,7 @@ mod tests {
             DeployRpcMockConfig {
                 wasm_on_chain: false,
                 contract_data: MockContractDataBehavior::Empty,
-                simulate: MockSimBehavior::Normal {
-                    busy: 0,
-                    delayed: false,
-                    auth_b64: None,
-                    calls: Arc::new(AtomicUsize::new(0)),
-                },
+                simulate: MockSimBehavior::reporting(1000),
                 send: MockSendBehavior::PendingThenFailed { result_xdr: stale },
             },
         )
@@ -1685,8 +1715,6 @@ mod tests {
             profile: DeployTxProfile,
             wasm_too_large_msg: &'static str,
             empty_sim_suffix: &'static str,
-            upload_fee_cast_prefix: &'static str,
-            deploy_fee_cast_prefix: &'static str,
             deployer_reparse_msg: &'static str,
             post_deploy: Option<PostDeployTexts>,
         }
@@ -1698,8 +1726,6 @@ mod tests {
                 profile: DeployTxProfile::SMART_ACCOUNT,
                 wasm_too_large_msg: "WASM exceeds BytesM maximum length",
                 empty_sim_suffix: " (no error field and no min_resource_fee/transaction_data)",
-                upload_fee_cast_prefix: "min_resource_fee u64->u32 cast failed",
-                deploy_fee_cast_prefix: "min_resource_fee u64->u32 cast failed",
                 deployer_reparse_msg: "deployer G-strkey parse failed after fetch_account succeeded \
                                        (unexpected internal inconsistency)",
                 post_deploy: Some(PostDeployTexts {
@@ -1713,8 +1739,6 @@ mod tests {
                 profile: DeployTxProfile::TIMELOCK,
                 wasm_too_large_msg: "TIMELOCK_CONTROLLER_WASM exceeds BytesM maximum length",
                 empty_sim_suffix: "",
-                upload_fee_cast_prefix: "upload min_resource_fee cast failed",
-                deploy_fee_cast_prefix: "deploy min_resource_fee cast failed",
                 deployer_reparse_msg: "deployer G-strkey parse failed after fetch_account succeeded",
                 post_deploy: None,
             },
@@ -1723,8 +1747,6 @@ mod tests {
                 profile: DeployTxProfile::singleton(DeployLogSink::Ed25519Verifier),
                 wasm_too_large_msg: "WASM exceeds BytesM maximum length",
                 empty_sim_suffix: "",
-                upload_fee_cast_prefix: "upload min_resource_fee cast failed",
-                deploy_fee_cast_prefix: "deploy min_resource_fee cast failed",
                 deployer_reparse_msg: "deployer G-strkey parse failed after fetch_account succeeded",
                 post_deploy: Some(PostDeployTexts {
                     rpc_err_prefix: "getLedgerEntries (post-deploy verify) failed: ",
@@ -1745,22 +1767,26 @@ mod tests {
         )
         .await;
 
-        let overflow_server = wiremock::MockServer::start().await;
-        mount_deploy_rpc_mock(
-            &overflow_server,
-            DeployRpcMockConfig {
-                wasm_on_chain: false,
-                contract_data: MockContractDataBehavior::RpcError,
-                simulate: MockSimBehavior::OverflowMinResourceFee,
-                send: MockSendBehavior::Pending,
-            },
-        )
-        .await;
+        let [above_ceiling_server, honest_server] = [
+            wiremock::MockServer::start().await,
+            wiremock::MockServer::start().await,
+        ];
+        for (server, fee) in [(&above_ceiling_server, 100_000_001), (&honest_server, 1000)] {
+            mount_deploy_rpc_mock(
+                server,
+                DeployRpcMockConfig {
+                    wasm_on_chain: false,
+                    contract_data: MockContractDataBehavior::RpcError,
+                    simulate: MockSimBehavior::reporting(fee),
+                    send: MockSendBehavior::Pending,
+                },
+            )
+            .await;
+        }
 
-        let deployer = DeployerKeypair::from_signer(
-            "counting".to_owned(),
-            Box::new(CountingSigner::new([0x61; 32])),
-        );
+        let signer = CountingSigner::new([0x61; 32]);
+        let deployer =
+            DeployerKeypair::from_signer("counting".to_owned(), Box::new(signer.clone()));
         let deployer_pubkey = deployer.deployer_pubkey().await.unwrap();
         let timeout = Duration::from_secs(5);
         let wasm = b"\0asm\x01\0\0\0";
@@ -1768,7 +1794,6 @@ mod tests {
         let wasm_hash_hex = "aa".repeat(32);
         let salt = [0xBB; 32];
         let salt_hex = "bb".repeat(32);
-        let overflow_detail = u32::try_from(u64::from(u32::MAX) + 1).unwrap_err();
 
         fn assert_deployment_failed(
             err: SaError,
@@ -1796,7 +1821,9 @@ mod tests {
             );
 
             let empty_clients = DeployClients::new(&empty_server.uri(), timeout).unwrap();
-            let overflow_clients = DeployClients::new(&overflow_server.uri(), timeout).unwrap();
+            let above_ceiling_clients =
+                DeployClients::new(&above_ceiling_server.uri(), timeout).unwrap();
+            let honest_clients = DeployClients::new(&honest_server.uri(), timeout).unwrap();
 
             // 1. Upload simulation without min_resource_fee -> empty_sim_suffix.
             let mut acct = BaselibAccount::new(&deployer_pubkey, "1").unwrap();
@@ -1859,62 +1886,65 @@ mod tests {
                 &format!("{}: deploy empty_sim_suffix", case.name),
             );
 
-            // 3. Upload min_resource_fee u64->u32 overflow -> upload_fee_cast_prefix.
-            let mut acct = BaselibAccount::new(&deployer_pubkey, "1").unwrap();
-            let err = ensure_wasm_uploaded(
-                &mut acct,
-                UploadWasmParams {
-                    profile: case.profile,
-                    clients: &overflow_clients,
-                    deployer: &deployer,
-                    deployer_pubkey: &deployer_pubkey,
-                    network_passphrase: TESTNET_PASSPHRASE,
-                    timeout,
-                    base_fee: 100,
-                    wasm,
-                    wasm_hash_bytes,
-                    wasm_hash_hex: &wasm_hash_hex,
-                },
-            )
-            .await
-            .err()
-            .expect("upload fee overflow must fail");
-            assert_deployment_failed(
-                err,
-                "simulate",
-                &format!("{}: {overflow_detail}", case.upload_fee_cast_prefix),
-                &format!("{}: upload_fee_cast_prefix", case.name),
-            );
+            // 3. A resource fee or a base fee above the ceiling, on each step.
+            for (clients, base_fee, check) in [
+                (&above_ceiling_clients, 100, "the minimum resource fee"),
+                (&honest_clients, 100_000_001, "the base fee"),
+            ] {
+                let mut acct = BaselibAccount::new(&deployer_pubkey, "1").unwrap();
+                let upload_err = ensure_wasm_uploaded(
+                    &mut acct,
+                    UploadWasmParams {
+                        profile: case.profile,
+                        clients,
+                        deployer: &deployer,
+                        deployer_pubkey: &deployer_pubkey,
+                        network_passphrase: TESTNET_PASSPHRASE,
+                        timeout,
+                        base_fee,
+                        wasm,
+                        wasm_hash_bytes,
+                        wasm_hash_hex: &wasm_hash_hex,
+                    },
+                )
+                .await
+                .err()
+                .expect("an upload fee above the ceiling must fail");
+                let mut acct = BaselibAccount::new(&deployer_pubkey, "1").unwrap();
+                let deploy_err = execute_create_contract_v2(
+                    &mut acct,
+                    CreateContractParams {
+                        profile: case.profile,
+                        clients,
+                        deployer: &deployer,
+                        deployer_pubkey: &deployer_pubkey,
+                        network_passphrase: TESTNET_PASSPHRASE,
+                        timeout,
+                        base_fee,
+                        salt,
+                        salt_hex: &salt_hex,
+                        wasm_hash_bytes,
+                        wasm_hash_hex: &wasm_hash_hex,
+                        constructor_args: VecM::default(),
+                    },
+                )
+                .await
+                .unwrap_err();
+                for (step, err) in [("upload", upload_err), ("deploy", deploy_err)] {
+                    assert_deployment_failed(
+                        err,
+                        "simulate",
+                        &format!(
+                            "{step} simulation: {check} exceeds the wallet's ceiling of \
+                             100000000 stroops"
+                        ),
+                        &format!("{}: {step} {check}", case.name),
+                    );
+                }
+            }
+            assert_eq!(signer.sign_calls(), 0, "{}: nothing is signed", case.name);
 
-            // 4. Deploy min_resource_fee u64->u32 overflow -> deploy_fee_cast_prefix.
-            let mut acct = BaselibAccount::new(&deployer_pubkey, "1").unwrap();
-            let err = execute_create_contract_v2(
-                &mut acct,
-                CreateContractParams {
-                    profile: case.profile,
-                    clients: &overflow_clients,
-                    deployer: &deployer,
-                    deployer_pubkey: &deployer_pubkey,
-                    network_passphrase: TESTNET_PASSPHRASE,
-                    timeout,
-                    base_fee: 100,
-                    salt,
-                    salt_hex: &salt_hex,
-                    wasm_hash_bytes,
-                    wasm_hash_hex: &wasm_hash_hex,
-                    constructor_args: VecM::default(),
-                },
-            )
-            .await
-            .unwrap_err();
-            assert_deployment_failed(
-                err,
-                "simulate",
-                &format!("{}: {overflow_detail}", case.deploy_fee_cast_prefix),
-                &format!("{}: deploy_fee_cast_prefix", case.name),
-            );
-
-            // 5. Invalid deployer strkey on CreateContractV2 -> deployer_reparse_msg.
+            // 4. Invalid deployer strkey on CreateContractV2 -> deployer_reparse_msg.
             let mut acct = BaselibAccount::new(&deployer_pubkey, "1").unwrap();
             let err = execute_create_contract_v2(
                 &mut acct,
@@ -1943,7 +1973,7 @@ mod tests {
             );
 
             if let Some(post_deploy) = case.post_deploy {
-                // 6. Empty contract-instance entry -> is_smart_account() empty-entry text.
+                // 5. Empty contract-instance entry -> is_smart_account() empty-entry text.
                 let err = verify_deployed_instance(
                     &empty_clients,
                     derived_address,
@@ -1959,9 +1989,9 @@ mod tests {
                     &format!("{}: post_deploy empty entry", case.name),
                 );
 
-                // 7. Post-deploy getLedgerEntries RPC error -> is_smart_account() RPC error prefix.
+                // 6. Post-deploy getLedgerEntries RPC error -> is_smart_account() RPC error prefix.
                 let err = verify_deployed_instance(
-                    &overflow_clients,
+                    &honest_clients,
                     derived_address,
                     &wasm_hash_hex,
                     case.profile,

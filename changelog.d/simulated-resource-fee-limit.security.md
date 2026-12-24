@@ -1,0 +1,4 @@
+- Smart-account calls, timelock calls, and contract deployments refuse a simulated resource fee or a base fee above a fixed limit before the transaction is signed. The limit is 1 XLM for a call and 10 XLM for each deployment step. An RPC endpoint could previously report a resource fee of almost 430 XLM, and the wallet signed it.
+  - A call also refuses transaction data that does not decode. The wallet previously signed the transaction without that data.
+  - MPP and these transactions also refuse transaction data whose embedded resource fee is negative or above the reported one, as x402 does.
+  - These transactions, x402 payments, and MPP payments embed the reported minimum resource fee. An RPC endpoint could previously embed a lower one, and the network counted the difference as inclusion fee.

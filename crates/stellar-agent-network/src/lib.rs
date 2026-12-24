@@ -73,6 +73,7 @@ pub mod sep29;
 pub mod sep41;
 pub mod sequence_floor;
 pub mod signing;
+pub mod simulated_resources;
 pub mod simulation_audit;
 pub mod submission_flow;
 pub mod submission_record;
