@@ -52,6 +52,8 @@ use stellar_agent_approval_remote::{
 use stellar_agent_approval_ui::DecisionContext;
 #[cfg(unix)]
 use stellar_agent_core::constants::{PRIVATE_DIR_MODE, PRIVATE_FILE_MODE};
+#[cfg(unix)]
+use stellar_agent_core::policy::DenyReason;
 use stellar_agent_core::{
     approval::{
         ApprovalContext, ConsentAudit, ConsentAuthorization, PendingApprovalStore,
@@ -66,7 +68,6 @@ use stellar_agent_core::{
     },
     audit_log::BindingCheck,
     error::{NetworkError, WalletError},
-    policy::DenyReason,
     policy::v1::{
         presets,
         verified::{OwnerKeySource, PinMode, PolicyLoad, load_verified_policy},

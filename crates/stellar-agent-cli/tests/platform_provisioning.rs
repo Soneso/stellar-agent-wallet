@@ -1444,6 +1444,7 @@ fn signed_env() -> Env {
 #[tokio::test]
 #[serial_test::serial]
 async fn platform_signed_origin_and_duplicate_seed_refuse_before_effects() {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut pins: Vec<(Option<OsString>, &str)> = vec![
         (None, "missing"),
         (Some("BAD-PIN".into()), "invalid"),

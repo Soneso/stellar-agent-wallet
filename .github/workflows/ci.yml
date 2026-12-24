@@ -790,9 +790,10 @@ jobs:
     #    counterparty cache clock/overflow bounds, keyring logon-session errors,
     #    and seam-injected audit/store failures.
     #
-    # Bounded to the touched crates' unit tests (not the full workspace
-    # matrix) to keep each job cheap. All three Windows jobs share one setup
-    # and build with the runner image's MSVC and LLVM toolchains.
+    # The tests are bounded to the touched crates (not the full workspace
+    # matrix) to keep each job cheap. This job also runs Clippy over the
+    # workspace. All three Windows jobs share one setup and build with the
+    # runner image's MSVC and LLVM toolchains.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -800,6 +801,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.0"
+          components: clippy
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
@@ -877,6 +879,9 @@ jobs:
           set -euo pipefail
           timeout 600 cargo test -p stellar-agent-mpp --no-default-features --lib store::tests:: 2>&1 | tee test-results-mpp.log
           python3 .github/scripts/check-test-results.py test-results-mpp.log --results 1 --expect stellar_agent_mpp=lib --require-prefix stellar_agent_mpp=lib=store::tests::
+      - name: Run clippy on Windows
+        shell: bash
+        run: cargo clippy --workspace --all-targets --no-default-features --features "$FEATURES_EXCEPT_MAINNET_WRITE" -- -D warnings
 
   windows-libraries:
     name: windows-libraries
@@ -899,6 +904,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.0"
+          components: clippy
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
@@ -964,6 +970,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.0"
+          components: clippy
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"

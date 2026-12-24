@@ -981,6 +981,7 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(error.to_string(), "trust_bundle_unavailable");
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut overrides = vec![std::ffi::OsString::new()];
         #[cfg(unix)]
         {

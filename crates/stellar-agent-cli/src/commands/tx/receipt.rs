@@ -4863,6 +4863,7 @@ mod tests {
         }
 
         /// Writes the stored profile as `self.profile` holds it.
+        #[cfg(unix)]
         fn store_profile(&self) {
             stellar_agent_core::profile::loader::save_to_dir(
                 &self.name,

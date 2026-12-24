@@ -474,8 +474,10 @@ mod tests {
 
     /// Clears the hook [`set_before_write`] installed when dropped, whether
     /// or not an open ran it.
+    #[cfg(unix)]
     struct BeforeWriteGuard;
 
+    #[cfg(unix)]
     impl Drop for BeforeWriteGuard {
         fn drop(&mut self) {
             BEFORE_WRITE.with(|slot| *slot.borrow_mut() = None);
@@ -484,13 +486,14 @@ mod tests {
 
     /// Installs `hook` for the next open on this thread until the returned
     /// guard drops.
+    #[cfg(unix)]
     #[must_use]
     fn set_before_write(hook: impl FnOnce(&Path, &Path) + 'static) -> BeforeWriteGuard {
         BEFORE_WRITE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
         BeforeWriteGuard
     }
 
-    /// Runs and clears the hook [`set_before_write`] installed, if any.
+    /// Runs and clears the installed before-write hook, if any.
     pub(super) fn run_before_write(directory: &Path, file: &Path) {
         if let Some(hook) = BEFORE_WRITE.with(|slot| slot.borrow_mut().take()) {
             hook(directory, file);

@@ -704,6 +704,11 @@ def live_text(relative, pattern, purpose):
     return matches[0].group(0)
 
 
+def job_block(name):
+    """Returns the block of a ci.yml job that another job follows."""
+    return live_text(CI, re.compile(r"^  " + name + r":\n.*?(?=^  [a-z])", re.M | re.S), f"{name} job")
+
+
 # The pinned revision of the download action changes with every bump, so this
 # fixture comes from the live workflow. The pattern pins the action, the
 # artifact name, and the path, and nothing else.
@@ -930,6 +935,8 @@ PASSING = [
         (path, old, new.format(VARS_TEXT), 1)])
     for where, path, old, new in VARS_LOCATIONS
 ]
+
+CI_OFF_BLOCKS = {job: job_block(job) for job in CI_OFF_JOBS}
 
 # label, expected rule, a fragment that one line naming the rule must hold,
 # [(file, old, new, expected occurrences)], optional exact count; each edit
@@ -2206,12 +2213,14 @@ CASES = [
         (CI, DOCS_TESTS_ON_RUN, DOCS_TESTS_ON_RUN + "        continue-on-error: true\n", 1)]),
 ] + [
     (f"{job} step that continues on error", "ci-feature-jobs", f"ci.yml: ci-feature-jobs: {job} step can be bypassed", [
-        (CI, f"        run: {command}", f"        continue-on-error: true\n        run: {command}", 1)])
+        (CI, CI_OFF_BLOCKS[job], CI_OFF_BLOCKS[job].replace(
+            f"        run: {command}", f"        continue-on-error: true\n        run: {command}"), 1)])
     for job, (_, command) in CI_OFF_JOBS.items()
 ] + [
     (f"{job} without --no-default-features", "ci-feature-jobs",
      f"ci.yml: ci-feature-jobs: {job} does not run unconditionally: {command}", [
-        (CI, f"        run: {command}", f"        run: {command.replace(' --no-default-features', '')}", 1)])
+        (CI, CI_OFF_BLOCKS[job], CI_OFF_BLOCKS[job].replace(
+            f"        run: {command}", f"        run: {command.replace(' --no-default-features', '')}"), 1)])
     for job, (_, command) in CI_OFF_JOBS.items()
 ] + [
     ("coverage off measurement without --no-default-features", ("coverage-split", "ci-feature-jobs"), (
@@ -4463,7 +4472,7 @@ MUTATIONS["test-layout-cache-value"] = (
 
 
 for name in ("feature-on-clippy", "feature-on-doc"):
-    block = live_text(CI, re.compile(r"^  " + name + r":\n.*?(?=^  [a-z])", re.M | re.S), name)
+    block = job_block(name)
     for label, changed in (
             ("key", block.replace("shared-key: feature-on", "shared-key: other")),
             ("writer", block.replace("save-if: false", "save-if: ${{ github.event_name == 'push' }}"))):
@@ -4491,9 +4500,8 @@ MUTATIONS["test-layout-lint-cache-writer"] = (
 
 
 for name in ("feature-on-clippy", "feature-on-doc"):
-    block = live_text(CI, re.compile(r"^  " + name + r":\n.*?(?=^  [a-z])", re.M | re.S), name)
-    cache = live_text(CI, re.compile(r"^  " + name + r":\n.*?(?=^  [a-z])", re.M | re.S), name)
-    cache = re.search(r"      - uses: Swatinem/rust-cache@.*?          save-if: false\n", cache, re.S)[0]
+    block = job_block(name)
+    cache = re.search(r"      - uses: Swatinem/rust-cache@.*?          save-if: false\n", block, re.S)[0]
     for label, value in (("missing", ""), ("duplicate", cache + cache)):
         CASES.append((f"test-layout {name} cache {label}", "cache-save-if", "must have one shared cache restore",
                       [(CI, block, block.replace(cache, value), 1)]))
@@ -5007,7 +5015,7 @@ MUTATIONS.update({
         ["release local files stay plain"]),
 })
 
-RELEASE_SHAPE_BLOCK = live_text(CI, re.compile(r"^  release-shape:\n.*?(?=^  [a-z])", re.M | re.S), "release shape")
+RELEASE_SHAPE_BLOCK = job_block("release-shape")
 RELEASE_SHAPE_CACHE_BLOCK = re.search(r"^      - uses: Swatinem/rust-cache@.*?save-if: [^\n]*\n", RELEASE_SHAPE_BLOCK, re.M | re.S)[0]
 for label, cache in (
         ("release-shape cache contract", ""),
@@ -5141,7 +5149,9 @@ CASES.append(("release-shape cache after build", "release-shape-cache", "one iso
         HOST_BUILD_STEP, HOST_BUILD_STEP + RELEASE_SHAPE_CACHE_BLOCK), 1)]))
 WINDOWS_BUILD_STEP = delivery_step(CI, "Build headless keyring and Windows identity tests (unbounded compile phase)")
 WINDOWS_TEST_STEP = delivery_step(CI, "Headless keyring and Windows identity suites")
-WINDOWS_BLOCK = live_text(CI, re.compile(r"^  windows-storage:\n.*?(?=^  [a-z])", re.M | re.S), "Windows job")
+WINDOWS_LANES = ("windows-storage", "windows-libraries", "windows-console")
+WINDOWS_LANE_BLOCKS = {lane: job_block(lane) for lane in WINDOWS_LANES}
+WINDOWS_BLOCK = WINDOWS_LANE_BLOCKS["windows-storage"]
 PYTHON_STEP = re.search(r"^      - uses: actions/setup-python@[^\n]+\n        with:\n          python-version: \"3.13\"\n", WINDOWS_BLOCK, re.M)[0]
 for label, changed, fragment in (
         ("Windows compile after execution", WINDOWS_BLOCK.replace(WINDOWS_BUILD_STEP, "").replace(
@@ -5153,9 +5163,6 @@ for label, changed, fragment in (
         ("Windows missing Python", WINDOWS_BLOCK.replace(PYTHON_STEP, ""), "pinned Python"),
         ("Windows Python version", WINDOWS_BLOCK.replace(PYTHON_STEP, PYTHON_STEP.replace('"3.13"', '"3.12"')), "pinned Python")):
     CASES.append((label, "executed-tests", fragment, [(CI, WINDOWS_BLOCK, changed, 1)]))
-WINDOWS_LANES = ("windows-storage", "windows-libraries", "windows-console")
-WINDOWS_LANE_BLOCKS = {lane: live_text(CI, re.compile(r"^  " + lane + r":\n.*?(?=^  [a-z])", re.M | re.S), f"{lane} job")
-                       for lane in WINDOWS_LANES}
 WINDOWS_FIRST_BUILDS = {"windows-storage": WINDOWS_BUILD_STEP,
                         "windows-libraries": delivery_step(CI, "Build smart-account tests (unbounded compile phase)"),
                         "windows-console": delivery_step(
@@ -5229,6 +5236,13 @@ CASES.extend([
                 "Portable CLI and MCP regressions, feature on", "Repeated portable CLI and MCP regressions")
             + WINDOWS_LAST_TESTS["windows-console"]), 1)]),
 ])
+WINDOWS_CLIPPY_STEP = delivery_step(CI, "Run clippy on Windows")
+CASES.append(("Windows clippy under the default shell", "windows-lane-setup", "Run clippy on Windows: shell must be bash", [
+    (CI, WINDOWS_CLIPPY_STEP, WINDOWS_CLIPPY_STEP.replace("        shell: bash\n", ""), 1)]))
+CASES.append(("windows-storage without Windows clippy", ("windows-command-union", "ci-feature-jobs"), (
+    "ci.yml:windows-storage: windows-command-union: steps after setup are",
+    "ci.yml: ci-feature-jobs: windows-storage does not run unconditionally: " + CI_OFF_JOBS["clippy"][1]), [
+    (CI, WINDOWS_CLIPPY_STEP, "", 1)]))
 for key, needle, label in (
         ("windows-lane-set", "if windows != set(WINDOWS_LANES):", "windows three lanes"),
         ("windows-matrix", 'if "strategy" in job or "continue-on-error" in job:', "windows-console matrix"),

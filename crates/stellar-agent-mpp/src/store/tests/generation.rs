@@ -14,6 +14,7 @@ fn counters(store: &MppAuthorizationStore) -> (Option<u64>, Option<u64>) {
     )
 }
 
+#[cfg(unix)]
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }

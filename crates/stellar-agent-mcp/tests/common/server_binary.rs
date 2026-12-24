@@ -159,7 +159,9 @@ const UNMARKED_ROOT_REFUSAL: &str = "could not determine OS-conventional state d
 /// # Errors
 ///
 /// Returns the reason when the run fails or the build answers.
-fn require_sandboxed_data_root(canonical: &Path) -> Result<(), String> {
+fn require_sandboxed_data_root(
+    #[cfg_attr(not(unix), allow(unused_variables))] canonical: &Path,
+) -> Result<(), String> {
     #[cfg(unix)]
     {
         let root = canonical
