@@ -152,6 +152,9 @@ impl WalletServer {
             Err(refusal) => return Ok(refusal),
         };
 
+        if let Err(error) = self.admit_own_rule("stellar_sep43_sign_message") {
+            return error.into_result();
+        }
         match module
             .sign_message(
                 &args.message,
@@ -525,5 +528,40 @@ mod tests {
             .await
             .unwrap();
         crate::tools::message_signing_tests::assert_refusal(&result, "audit.chain_key_unavailable");
+    }
+
+    /// With `max_calls = 1` one message is signed and counted; the next call
+    /// refuses without a signature.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn the_rate_limit_admits_one_signature() {
+        use crate::tools::sep43_effects::tests::{Fixture, rate, rule};
+
+        let fx = Fixture::new(vec![rule(
+            "stellar_sep43_sign_message",
+            vec![rate(1)],
+            false,
+        )])
+        .await;
+        let first = fx
+            .server
+            .call_stellar_sep43_sign_message(message_args())
+            .await
+            .unwrap();
+        let text = &first.content[0].as_text().unwrap().text;
+        assert!(text.contains("\"signedMessage\""), "{text}");
+        assert_eq!(fx.usage("rate_limit").1, 1);
+        let second = fx
+            .server
+            .call_stellar_sep43_sign_message(message_args())
+            .await
+            .unwrap();
+        crate::tools::message_signing_tests::assert_refusal(
+            &second,
+            "policy.deny.rate_limit_exceeded",
+        );
+        assert_eq!(fx.rows("opaque_payload_signed").len(), 1);
+        assert_eq!(fx.usage("rate_limit").1, 1);
     }
 }

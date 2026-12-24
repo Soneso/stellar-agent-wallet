@@ -218,6 +218,9 @@ impl WalletServer {
         let signer: Arc<dyn stellar_agent_network::signing::Signer + Send + Sync> =
             Arc::new(signer_handle);
 
+        if let Err(error) = self.admit_own_rule("stellar_sep53_sign_message") {
+            return error.into_result();
+        }
         match stellar_agent_sep53::sign_message(
             &message_bytes,
             signer.as_ref(),
@@ -829,21 +832,31 @@ mod tests {
         crate::tools::message_signing_tests::assert_refusal(&result, "audit.chain_key_unavailable");
     }
 
+    /// A wallet whose rule allows one signature and whose audit log cannot be
+    /// opened, so a call that passes the message checks refuses at the audit
+    /// preflight.
+    async fn rate_limited_without_audit() -> crate::tools::sep43_effects::tests::Fixture {
+        use crate::tools::sep43_effects::tests::{Fixture, rate, rule};
+
+        let rules = vec![rule("stellar_sep53_sign_message", vec![rate(1)], false)];
+        Fixture::with(rules, |profile| {
+            profile.audit_log_path.pop();
+        })
+        .await
+    }
+
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
     async fn malformed_message_reports_its_code_before_the_audit_preflight() {
-        stellar_agent_test_support::keyring_mock::install().unwrap();
-        let mut fixture = crate::tools::message_signing_tests::Fixture::new();
-        fixture.seed_audit();
-        fixture.profile.audit_log_path = fixture.dir.path().to_path_buf();
-        let server = fixture.server();
+        let fx = rate_limited_without_audit().await;
         for (encoding, code) in [
             ("base64", "sep53.invalid_message_base64"),
             ("hex", "sep53.invalid_encoding"),
             ("CREDMARKER7", "sep53.invalid_encoding"),
         ] {
-            let result = server
+            let result = fx
+                .server
                 .call_stellar_sep53_sign_message(Sep53SignMessageArgs {
                     message_encoding: Some(encoding.to_owned()),
                     message: "not base64!".to_owned(),
@@ -858,6 +871,7 @@ mod tests {
             );
             crate::tools::message_signing_tests::assert_refusal(&result, code);
         }
+        assert_eq!(fx.usage("rate_limit").1, 0);
     }
 
     /// A message that is not base64 is refused by the field and the expected
@@ -871,12 +885,9 @@ mod tests {
             CREDENTIAL_MARKER, assert_no_marker_in_text,
         };
 
-        stellar_agent_test_support::keyring_mock::install().unwrap();
-        let mut fixture = crate::tools::message_signing_tests::Fixture::new();
-        fixture.seed_audit();
-        fixture.profile.audit_log_path = fixture.dir.path().to_path_buf();
-        let result = fixture
-            .server()
+        let fx = rate_limited_without_audit().await;
+        let result = fx
+            .server
             .call_stellar_sep53_sign_message(Sep53SignMessageArgs {
                 message_encoding: Some("base64".to_owned()),
                 message: format!("{CREDENTIAL_MARKER}~"),
@@ -892,5 +903,41 @@ mod tests {
         );
         assert_no_marker_in_text(&text, CREDENTIAL_MARKER);
         assert_no_marker_in_text(&text, "symbol");
+        assert_eq!(fx.usage("rate_limit").1, 0);
+    }
+
+    /// With `max_calls = 1` one message is signed and counted; the next call
+    /// refuses without a signature.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn the_rate_limit_admits_one_signature() {
+        use crate::tools::sep43_effects::tests::{Fixture, rate, rule};
+
+        let fx = Fixture::new(vec![rule(
+            "stellar_sep53_sign_message",
+            vec![rate(1)],
+            false,
+        )])
+        .await;
+        let first = fx
+            .server
+            .call_stellar_sep53_sign_message(message_args())
+            .await
+            .unwrap();
+        let text = &first.content[0].as_text().unwrap().text;
+        assert!(text.contains("\"signature\""), "{text}");
+        assert_eq!(fx.usage("rate_limit").1, 1);
+        let second = fx
+            .server
+            .call_stellar_sep53_sign_message(message_args())
+            .await
+            .unwrap();
+        crate::tools::message_signing_tests::assert_refusal(
+            &second,
+            "policy.deny.rate_limit_exceeded",
+        );
+        assert_eq!(fx.rows("opaque_payload_signed").len(), 1);
+        assert_eq!(fx.usage("rate_limit").1, 1);
     }
 }

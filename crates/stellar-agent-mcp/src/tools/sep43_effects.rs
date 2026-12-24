@@ -53,7 +53,6 @@ use stellar_agent_core::policy::v1::{
 };
 use stellar_agent_core::policy::{ApprovalRequest, Decision, DenyReason, ToolDescriptor};
 use stellar_agent_core::protocol_consts::POOL_SHARE_TRUSTLINE_SUBENTRIES;
-use stellar_agent_network::policy_state::{WindowStoreError, record_authorized_window_states};
 use stellar_agent_network::{AccountView, Asset, StellarRpcClient};
 use stellar_agent_sep43::Sep43Error;
 use stellar_agent_sep43::module::ModuleAdapter as _;
@@ -461,7 +460,8 @@ impl WalletServer {
             self.audit_binding,
         )
         .map_err(|error| ToolError::Business(ledger_err_result(&error)))?;
-        self.sep43_admit(&effects).map_err(ToolError::Business)?;
+        self.record_admissions(&effects.admissions)
+            .map_err(ToolError::Business)?;
         let module = self
             .load_sep43_module()
             .await
@@ -1149,28 +1149,6 @@ impl WalletServer {
             .consume(nonce, &tx_hash, ConsumedOutcome::Unknown)
             .map(drop)
             .map_err(|error| unavailable(error.to_string()))
-    }
-
-    /// Admits every staged item in one durable batch.
-    ///
-    /// # Errors
-    ///
-    /// A limit denial keeps its policy code; every other store failure
-    /// refuses with `policy.engine_required`. A refused batch records nothing.
-    fn sep43_admit(&self, effects: &Sep43Effects) -> Result<(), CallToolResult> {
-        record_authorized_window_states(
-            self.policy_engine.as_ref(),
-            &effects.admissions,
-            &self.profile,
-            &self.profile_name_for_approval(),
-        )
-        .map_err(|error| match error {
-            WindowStoreError::PolicyDenied { reason } => policy_denial_error_result(&reason),
-            _ => business_error_result(
-                "policy.engine_required",
-                "authorized payment accounting is unavailable",
-            ),
-        })
     }
 
     /// Loads the profile's enrolled keyring signer into a SEP-43 module. The

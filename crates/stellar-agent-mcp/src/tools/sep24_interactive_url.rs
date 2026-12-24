@@ -54,7 +54,7 @@ use crate::tools::sep6_deposit_info::{anchor_error_to_wire, resolve_transfer_ser
 /// is FORBIDDEN without a dedicated security re-review.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
-struct Sep24InteractiveUrlArgs {
+pub(super) struct Sep24InteractiveUrlArgs {
     /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
     chain_id: String,
 
@@ -159,7 +159,7 @@ impl WalletServer {
                        read_only_hint=false (accesses JWT Bearer token); destructive_hint=false.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
-    async fn stellar_sep24_interactive_url(
+    pub(super) async fn stellar_sep24_interactive_url(
         &self,
         Parameters(args): Parameters<Sep24InteractiveUrlArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
@@ -197,6 +197,9 @@ impl WalletServer {
             }
         };
 
+        if let Err(error) = self.admit_own_rule("stellar_sep24_interactive_url") {
+            return error.into_result();
+        }
         let (transfer_server_sep0024, anchor_domain_str, anchor_network_passphrase) =
             match resolve_transfer_server(
                 args.anchor_domain.as_deref(),
@@ -310,13 +313,18 @@ mod tests {
     )]
 
     use super::*;
+    use crate::tools::sep43_effects::tests::{Fixture, rate, rule};
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
     async fn operation_marker_is_not_echoed() {
-        stellar_agent_test_support::keyring_mock::install().unwrap();
-        let fixture = crate::tools::message_signing_tests::Fixture::new();
+        let fx = Fixture::new(vec![rule(
+            "stellar_sep24_interactive_url",
+            vec![rate(1)],
+            false,
+        )])
+        .await;
         let args: Sep24InteractiveUrlArgs = serde_json::from_value(serde_json::json!({
             "chain_id": "stellar:testnet",
             "operation": "CREDMARKER7",
@@ -324,8 +332,8 @@ mod tests {
             "jwt": "fixture-token"
         }))
         .unwrap();
-        let result = fixture
-            .server()
+        let result = fx
+            .server
             .stellar_sep24_interactive_url(Parameters(args))
             .await
             .unwrap();
@@ -333,6 +341,37 @@ mod tests {
         let json = serde_json::to_string(&result).unwrap();
         assert!(!json.contains("CREDMARKER7"));
         assert!(json.contains("operation must be 'deposit' or 'withdraw'"));
+        assert_eq!(fx.usage("rate_limit").1, 0);
+    }
+
+    /// With `max_calls = 1` a session whose transfer server does not resolve
+    /// stays counted, and the next call refuses before the resolution.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn a_failed_session_fills_the_rate_limit() {
+        let fx = Fixture::new(vec![rule(
+            "stellar_sep24_interactive_url",
+            vec![rate(1)],
+            false,
+        )])
+        .await;
+        for code in ["anchor.invalid_domain", "policy.deny.rate_limit_exceeded"] {
+            let args = serde_json::from_value(serde_json::json!({
+                "chain_id": "stellar:testnet",
+                "operation": "deposit",
+                "asset_code": "USDC",
+                "jwt": "fixture-token"
+            }))
+            .unwrap();
+            let result = fx
+                .server
+                .stellar_sep24_interactive_url(Parameters(args))
+                .await
+                .unwrap();
+            crate::tools::message_signing_tests::assert_refusal(&result, code);
+            assert_eq!(fx.usage("rate_limit").1, 1, "{code}");
+        }
     }
 
     /// Without an anchor domain or a direct URL the refusal names the argument

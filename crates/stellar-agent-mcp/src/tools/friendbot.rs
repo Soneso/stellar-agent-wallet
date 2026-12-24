@@ -208,6 +208,9 @@ impl WalletServer {
         // somehow bypassed.
         let network_passphrase = self.context.network_passphrase();
 
+        if let Err(error) = self.admit_own_rule("stellar_friendbot") {
+            return error.into_result();
+        }
         match fund(
             &friendbot_url,
             &args.account_id,
@@ -254,11 +257,28 @@ mod tests {
 
     use super::*;
     use std::sync::Mutex;
+    use stellar_agent_core::policy::{ApprovalRequest, Decision};
     use stellar_agent_core::profile::schema::Profile;
     use stellar_agent_network::FriendbotResult;
     use stellar_agent_network::friendbot::fund_with_friendbot_allowing_loopback;
     use wiremock::matchers::{method, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use crate::tools::message_signing_tests::assert_refusal;
+    use crate::tools::sep43_effects::tests::{Fixture, UnrecordableEngine, per_day, rate, rule};
+
+    const ACCOUNT: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
+    const TX_HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn friendbot_result(account: &str) -> FriendbotResult {
+        serde_json::from_value(json!({
+            "tx_hash": TX_HASH,
+            "account_id": account,
+            "friendbot_url_used": "https://friendbot.stellar.org",
+            "funding_confirmed_after_ms": 17,
+        }))
+        .expect("FriendbotResult fixture")
+    }
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
@@ -266,21 +286,14 @@ mod tests {
     async fn stellar_friendbot_forwards_arguments_and_renders_success_envelope() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().expect("sandbox");
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        let account = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
-        let expected_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let account = ACCOUNT;
         let profile = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
             .with_noop_engine()
             .build();
         let expected_rpc = profile.rpc_url.clone();
         let server = WalletServer::new(profile).expect("server");
         let recorded: Mutex<Vec<(String, String, String, String)>> = Mutex::new(Vec::new());
-        let fixture: FriendbotResult = serde_json::from_value(json!({
-            "tx_hash": expected_hash,
-            "account_id": account,
-            "friendbot_url_used": "https://friendbot.stellar.org",
-            "funding_confirmed_after_ms": 17,
-        }))
-        .expect("FriendbotResult fixture");
+        let fixture = friendbot_result(account);
 
         let result = server
             .friendbot_with(
@@ -306,7 +319,7 @@ mod tests {
         let text = &result.content[0].as_text().expect("text envelope").text;
         let envelope: serde_json::Value = serde_json::from_str(text).expect("JSON envelope");
         assert_eq!(envelope["ok"], true);
-        assert_eq!(envelope["data"]["tx_hash"], expected_hash);
+        assert_eq!(envelope["data"]["tx_hash"], TX_HASH);
         assert_eq!(envelope["data"]["account_id"], account);
         assert_eq!(
             envelope["data"]["friendbot_url_used"],
@@ -331,7 +344,7 @@ mod tests {
     async fn stellar_friendbot_reports_an_account_created_by_an_earlier_attempt() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().expect("sandbox");
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        let account = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
+        let account = ACCOUNT;
         let mock = MockServer::start().await;
         Mock::given(method("GET"))
             .and(query_param("addr", account))
@@ -390,7 +403,7 @@ mod tests {
     async fn friendbot_preserves_query_and_fragment() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().expect("sandbox");
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        let account = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
+        let account = ACCOUNT;
         let profile = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
             .with_noop_engine()
             .build();
@@ -481,7 +494,7 @@ mod tests {
     async fn stellar_friendbot_refuses_loopback_url_before_funding_operation() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().expect("sandbox");
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        let account = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
+        let account = ACCOUNT;
         let mock = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(200))
@@ -518,5 +531,110 @@ mod tests {
         );
         assert_eq!(*calls.lock().expect("lock"), 0);
         mock.verify().await;
+    }
+
+    /// Calls the tool of `fx` with a funding operation that adds to `funded`.
+    async fn fund_once(fx: &Fixture, funded: &Mutex<usize>) -> CallToolResult {
+        fx.server
+            .friendbot_with(
+                StellarFriendbotArgs {
+                    chain_id: "stellar:testnet".to_owned(),
+                    account_id: ACCOUNT.to_owned(),
+                    friendbot_url: None,
+                },
+                async |_, account_id, _, _| {
+                    *funded.lock().expect("lock") += 1;
+                    Ok(friendbot_result(account_id))
+                },
+            )
+            .await
+            .expect("tool result")
+    }
+
+    /// With `max_calls = 1` one request is sent and counted, also under a rule
+    /// that requires approval; the next call refuses without a request.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn the_rate_limit_admits_one_funding_request() {
+        let approval = Decision::RequireApproval(ApprovalRequest::new("nonce".into(), 120));
+        for decision in [Decision::Allow, approval] {
+            let mut limited = rule("stellar_friendbot", vec![rate(1)], false);
+            limited.decision = decision;
+            let fx = Fixture::new(vec![limited]).await;
+            let funded = Mutex::new(0);
+            assert_ne!(fund_once(&fx, &funded).await.is_error, Some(true));
+            assert_eq!(fx.usage("rate_limit").1, 1);
+            let second = fund_once(&fx, &funded).await;
+            assert_refusal(&second, "policy.deny.rate_limit_exceeded");
+            assert_eq!(*funded.lock().expect("lock"), 1);
+            assert_eq!(fx.usage("rate_limit").1, 1);
+        }
+    }
+
+    /// Accounting that fails after the gate allowed the call withholds the
+    /// request.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn unavailable_accounting_withholds_the_funding_request() {
+        let mut fx = Fixture::new(Vec::new()).await;
+        fx.server
+            .set_policy_engine_for_test(std::sync::Arc::new(UnrecordableEngine));
+        let funded = Mutex::new(0);
+        assert_refusal(&fund_once(&fx, &funded).await, "policy.engine_required");
+        assert_eq!(*funded.lock().expect("lock"), 0);
+    }
+
+    /// The signatures, the session and the request take no charge under a rule
+    /// without a `rate_limit`, so no window file exists after them.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn a_rule_without_a_rate_limit_writes_no_window_file() {
+        for tool in [
+            "stellar_sep53_sign_message",
+            "stellar_sep43_sign_message",
+            "stellar_sep24_interactive_url",
+            "stellar_friendbot",
+        ] {
+            let fx = Fixture::new(vec![rule(tool, vec![per_day(1)], false)]).await;
+            let message = json!({"chain_id": "stellar:testnet", "message": "text"});
+            let (result, refusal) = match tool {
+                "stellar_sep53_sign_message" => {
+                    let args = serde_json::from_value(message).expect("arguments");
+                    (fx.server.call_stellar_sep53_sign_message(args).await, None)
+                }
+                "stellar_sep43_sign_message" => {
+                    let args = serde_json::from_value(message).expect("arguments");
+                    (fx.server.call_stellar_sep43_sign_message(args).await, None)
+                }
+                "stellar_sep24_interactive_url" => {
+                    let args = serde_json::from_value(json!({
+                        "chain_id": "stellar:testnet",
+                        "operation": "deposit",
+                        "asset_code": "USDC",
+                        "jwt": "fixture-token",
+                    }))
+                    .expect("arguments");
+                    (
+                        fx.server
+                            .stellar_sep24_interactive_url(Parameters(args))
+                            .await,
+                        Some("anchor.invalid_domain"),
+                    )
+                }
+                _ => (Ok(fund_once(&fx, &Mutex::new(0)).await), None),
+            };
+            let result = result.expect("tool result");
+            match refusal {
+                Some(code) => assert_refusal(&result, code),
+                None => assert_ne!(result.is_error, Some(true), "{tool}"),
+            }
+            let window = stellar_agent_core::profile::schema::default_policy_window_state_path_for(
+                &fx.server.profile_name_for_approval(),
+            );
+            assert!(!window.exists(), "{tool}");
+        }
     }
 }

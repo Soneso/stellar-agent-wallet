@@ -1289,7 +1289,7 @@ scope = ["crates/stellar-agent-mcp/src/tools/sep43_effects.rs", "crates/stellar-
 single = "sep43_sign_supplied"
 retain = ["fn stellar_sep43_sign_transaction", "fn stellar_sep43_sign_auth_entry"]
 delegates_to = "sep43_sign_supplied"
-sequences = [["sep43_admit", "load_sep43_module"]]
+sequences = [["record_admissions", "load_sep43_module"]]
 reason = "Supplied-envelope authority remains an explicit artifact kind."
 
 [[donor]]

@@ -4084,6 +4084,15 @@ decision = "allow"
             args
         }
 
+        /// [`testnet_args`] submitting the signed envelope `xdr`, without a
+        /// signer flag.
+        pub(crate) fn submit_only_args(fixture: &ProtectedWriteFixture, xdr: String) -> ClaimArgs {
+            let mut args = testnet_args(fixture);
+            args.secret_env = None;
+            args.submit_only = Some(xdr);
+            args
+        }
+
         pub(crate) struct Run {
             pub(crate) code: i32,
             pub(crate) envelope: Value,

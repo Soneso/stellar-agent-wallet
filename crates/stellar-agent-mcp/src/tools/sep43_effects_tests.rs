@@ -227,7 +227,7 @@ fn per_tx(cap: i128) -> Box<dyn Criterion> {
     Box::new(stellar_agent_core::policy::v1::criteria::PerTxCapCriterion::new("native".into(), cap))
 }
 
-fn per_day(cap: i128) -> Box<dyn Criterion> {
+pub(crate) fn per_day(cap: i128) -> Box<dyn Criterion> {
     Box::new(
         stellar_agent_core::policy::v1::criteria::PerPeriodCapCriterion::new(
             "native".into(),
@@ -237,7 +237,7 @@ fn per_day(cap: i128) -> Box<dyn Criterion> {
     )
 }
 
-fn rate(calls: u32) -> Box<dyn Criterion> {
+pub(crate) fn rate(calls: u32) -> Box<dyn Criterion> {
     Box::new(
         stellar_agent_core::policy::v1::criteria::rate_limit::RateLimitCriterion::new(
             stellar_agent_core::policy::v1::criteria::per_period_cap::Window::parse("1m").unwrap(),
@@ -2668,7 +2668,7 @@ async fn classic_and_contract_payments_share_window_limits() {
     assert_eq!(fx.usage("native"), (10 * i128::from(XLM), 2));
 }
 
-struct UnrecordableEngine;
+pub(crate) struct UnrecordableEngine;
 
 impl PolicyEngine for UnrecordableEngine {
     fn evaluate(
@@ -2712,16 +2712,13 @@ async fn sep43_admission_errors_keep_their_channel() {
     let mut fx = Fixture::new(tools(false)).await;
     fx.server
         .set_policy_engine_for_test(Arc::new(UnrecordableEngine));
-    let effects = super::Sep43Effects {
-        legs: Vec::new(),
-        admissions: vec![(
+    let refusal = fx
+        .server
+        .record_admissions(&[(
             fx.server.policy_descriptor(SIGN).unwrap(),
             stellar_agent_core::policy::v1::ValueClass::ReadOnly,
-        )],
-        approval_nonce: None,
-        decision: stellar_agent_core::audit_log::PolicyDecision::Allow,
-    };
-    let refusal = fx.server.sep43_admit(&effects).unwrap_err();
+        )])
+        .unwrap_err();
     let (code, message, _) = assert_business_envelope(&refusal);
     assert_eq!(code, "policy.engine_required");
     assert_eq!(message, "authorized payment accounting is unavailable");

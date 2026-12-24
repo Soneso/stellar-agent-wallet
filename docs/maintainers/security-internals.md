@@ -938,7 +938,7 @@ The wire mapping depends on the entry point:
 | MCP x402 payment admission | `policy.accounting_overflow` |
 | Submission recording and recorder hydration, CLI and MCP | `submission.record_unavailable` |
 | Signed-intent recording | `submission.intent_record_unavailable` |
-| MCP SEP-43 effects admission | `policy.engine_required` |
+| MCP admission of SEP-43 effects, message signatures, SEP-24 sessions and Friendbot requests | `policy.engine_required` |
 | MPP accounting, CLI and MCP | `mpp.state_unavailable` |
 | State inspection | `policy.window_state_unverifiable` |
 
@@ -976,7 +976,7 @@ explicit mode selects sign, submit or auth entry. It runs:
 5. For a submission, the primary client. One client serves the source read,
    the leg decisions and the send. A missing credential refuses at the first
    source or leg read of step 4, or here when no read ran.
-6. Audit writer, `sep43_admit`, `load_sep43_module`, signature.
+6. Audit writer, `record_admissions`, `load_sep43_module`, signature.
 7. Sign-only spends the approval and writes its row; submit hands the signed
    envelope to `sep43_submit_signed`.
 
@@ -1021,7 +1021,7 @@ explicit mode selects sign, submit or auth entry. It runs:
     proof refuses there. On success, `Sep43Effects` carries the nonce and
     `PolicyDecision::RequireApproval`.
 
-`sep43_admit` then admits every staged item in one batch through
+`record_admissions` then admits every staged item in one batch through
 `record_authorized_window_states`. A limit denial keeps its code; any other
 store failure refuses with `policy.engine_required`.
 
@@ -1131,7 +1131,7 @@ of [SEP-43 transaction effects](#sep-43-transaction-effects):
    No pending approval is stored, so the transaction approval wrapper is never
    reached.
 
-The sequence then runs the audit pre-flight, `sep43_admit` and the signer. The
+The sequence then runs the audit pre-flight, `record_admissions` and the signer. The
 row passes the admitted legs. The lock order is the audit writer sidecar, the
 window-state lock inside admission, released before signer acquisition. No
 approval lock is taken. A repeated preimage is a new signature and charges
@@ -2545,7 +2545,7 @@ states the binding rules.
 
 Stateful spending criteria read amounts and counts from `PolicyStateStore`. Confirmed spend uses ordinary timestamps. Submission exposure has a separate execution bound, first success observation, reported chain time, admitted duration, and accounting horizon. Both persistence and hydration count exposure at equality and expire it strictly after its horizon.
 
-`rate_limit` and `bundle_rate_limit` key their entries by profile name, the fixed scope specificity `1`, the bucket `rate_limit`, and the window. Neither the rule nor the tool is part of the key. Every rate-limit criterion of a profile with the same window reads one shared count. Each criterion compares that count against its own `max_calls`. An entry is written only when a submission is reserved immediately before its send (`record_pending`) or an x402 or MPP authorization is recorded (`record_authorized`). The CLI and MCP dispatch gates evaluate without recording. Endpoint failure and refusal retain the count. Exposure keeps its admitted duration across policy edits.
+`rate_limit` and `bundle_rate_limit` key their entries by profile name, the fixed scope specificity `1`, the bucket `rate_limit`, and the window. Neither the rule nor the tool is part of the key. Every rate-limit criterion of a profile with the same window reads one shared count. Each criterion compares that count against its own `max_calls`. An entry is written only at these points. `record_pending` reserves a submission immediately before its send. `record_authorized` records an x402 or MPP authorization, a SEP-43 signing, a message signature, a SEP-24 session, or a Friendbot request before it starts. `admit_signed_intent` admits a smart-account signing before its first signature. The authorization ledger turns the hold of a protected authorization into an entry when it is consumed, or when its claim expires. The CLI and MCP dispatch gates evaluate without recording. Endpoint failure and refusal retain the count. Exposure keeps its admitted duration across policy edits.
 
 `PersistedWindowStore` is one file per profile at `<canonical_data_root>/policy/<profile>.window`. It lives in `stellar-agent-network::policy_state`, not `stellar-agent-core`; see the crate-placement rationale in that module's rustdoc. The store needs the keyring primitives that live in `stellar-agent-network`, and `stellar-agent-core` must not depend on `stellar-agent-network`.
 

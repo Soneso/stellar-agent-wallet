@@ -103,7 +103,7 @@ pub struct SubmitRecord<'a> {
     /// The authenticated value effects the policy gate sizes.
     /// Without effects, `unvalued` supplies checked count sizing when present.
     pub effects: Option<&'a ValueEffects>,
-    /// The reason a contract call has no measurable value effects.
+    /// The reason a call or an envelope has no measurable value effects.
     pub unvalued: Option<stellar_agent_core::policy::v1::OpaqueReason>,
     /// The audit writer the origin-aware pre-flight acquired.
     /// A synthesized profile attempts a keyed open and can return `None`
