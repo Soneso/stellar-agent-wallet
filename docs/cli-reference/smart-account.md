@@ -482,7 +482,7 @@ Retuning the period requires `remove-policy` followed by
 contract's `install` initializes empty history).
 There is no way to change the period without that reset.
 
-Refused client-side before any network call when `--limit <= 0` (mirroring the on-chain `InvalidLimitOrPeriod` constraint). Pre-reads the current spending-limit data before submitting, both to report `old_limit` in the audit row and to fail closed early if no spending-limit policy is installed on the rule.
+Refused client-side before any network call when `--limit <= 0` (mirroring the on-chain `InvalidLimitOrPeriod` constraint). Pre-reads the current spending-limit data before submitting, both to report `old_limit` in the audit row and to fail closed early if no spending-limit policy is installed on the rule. Before signing, both RPC endpoints must return this rule. The command refuses with `network.rpc_divergence` when they disagree, and with `sa.deployment_failed` when an answer is for another rule.
 
 Flags:
 
@@ -627,7 +627,7 @@ stellar-agent smart-account signers set-threshold \
 
 ### `smart-account signers set-weighted-threshold`
 
-Changes a rule's weighted-threshold policy's `threshold` (OZ `set_threshold` on the weighted-threshold policy contract). Signs and submits. Testnet only. The policy is identified by wasm-hash allowlist lookup (a separate allowlist from the simple threshold-policy's: the two kinds never cross-identify); zero or multiple matches refuse with the typed `sa.weighted_threshold_not_installed` / `sa.weighted_threshold_policy_identification_failed`. Refused after the policy, rule, and weight reads, before signing and submission, when the new threshold is `0` or exceeds the checked sum of current signer weights.
+Changes a rule's weighted-threshold policy's `threshold` (OZ `set_threshold` on the weighted-threshold policy contract). Signs and submits. Testnet only. The policy is identified by wasm-hash allowlist lookup (a separate allowlist from the simple threshold-policy's: the two kinds never cross-identify); zero or multiple matches refuse with the typed `sa.weighted_threshold_not_installed` / `sa.weighted_threshold_policy_identification_failed`. Refused after the policy, rule, and weight reads, before signing and submission, when the new threshold is `0` or exceeds the checked sum of current signer weights. Before signing, both RPC endpoints must return this rule. The command refuses with `network.rpc_divergence` when they disagree, and with `sa.deployment_failed` when an answer is for another rule.
 
 Extra flags:
 
@@ -644,7 +644,7 @@ stellar-agent smart-account signers set-weighted-threshold \
 
 ### `smart-account signers set-signer-weight`
 
-Changes one signer's weight in a rule's weighted-threshold policy (OZ `set_signer_weight`). Signs and submits. Testnet only. Refused client-side when the adjusted weight sum (current sum minus the target signer's old weight plus the new weight) would fall below the current threshold.
+Changes one signer's weight in a rule's weighted-threshold policy (OZ `set_signer_weight`). Signs and submits. Testnet only. Refused client-side when the adjusted weight sum (current sum minus the target signer's old weight plus the new weight) would fall below the current threshold. Before signing, both RPC endpoints must return this rule. The command refuses with `network.rpc_divergence` when they disagree, and with `sa.deployment_failed` when an answer is for another rule.
 
 Exactly one of the following identifies the target signer (mutually exclusive group):
 

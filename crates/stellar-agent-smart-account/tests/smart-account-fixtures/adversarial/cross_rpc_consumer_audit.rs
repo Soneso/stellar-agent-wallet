@@ -63,23 +63,21 @@ const CROSS_RPC_CONSUMER_SITES: &[(&str, &str)] = &[
     // lists, and their thresholds) is built by this one helper, which
     // `list_signers`, `refresh_signer_baseline`,
     // `verify_signer_set_against_chain` and the signer verbs reach through
-    // `observe_signer_set_v2`.
+    // `observe_signer_set_v2`. The three policy retunes reach it through
+    // `rule_policy_to_retune`, which reads the rule with
+    // `read_rule_from_both`.
     (
         "crates/stellar-agent-smart-account/src/managers/signers.rs",
         "signer_set_rpc_divergence",
     ),
-    // Spending-limit-policy identification: 1 consumer in signers.rs;
-    // a two-RPC wasm-hash agreement check against a single-entry allowlist.
+    // Spending-limit and weighted-threshold policy identification: 1 consumer
+    // in signers.rs, a two-RPC wasm-hash agreement check against the allowlist
+    // of the policy kind. `identify_spending_limit_policy`,
+    // `identify_weighted_threshold_policy` and the three policy retunes reach
+    // it.
     (
         "crates/stellar-agent-smart-account/src/managers/signers.rs",
-        "identify_spending_limit_policy",
-    ),
-    // Weighted-threshold-policy identification: 1 consumer in signers.rs;
-    // mirrors identify_spending_limit_policy's two-RPC wasm-hash agreement
-    // check against a single-entry allowlist.
-    (
-        "crates/stellar-agent-smart-account/src/managers/signers.rs",
-        "identify_weighted_threshold_policy",
+        "single_allowlisted_policy",
     ),
     // Executable identification and drift detection; 1 consumer in signers.rs
     (
@@ -183,8 +181,8 @@ fn is_emit_site(line: &str) -> bool {
 /// `timelock.rs`; each timelock consumer calls it.
 const TIMELOCK_DIVERGENCE_HELPER: &str = "timelock_rpc_divergence";
 
-/// The helper that builds the `SaError::NetworkRpcDivergence` of both policy
-/// identification consumers of `signers.rs`; each of them calls it once.
+/// The helper that builds the `SaError::NetworkRpcDivergence` of the policy
+/// identification consumer of `signers.rs`, which calls it once.
 const POLICY_HASH_AGREEMENT_HELPER: &str = "agreed_policy_hashes";
 
 /// Counts the production lines of `file_path` that call `helper`, outside
@@ -248,8 +246,8 @@ fn count_in_function(
 /// `SaError::NetworkRpcDivergence`, with the one inside
 /// [`POLICY_HASH_AGREEMENT_HELPER`] replaced by the helper's call sites.
 ///
-/// Refuses a helper without exactly one construction and a policy
-/// identification consumer that does not call the helper exactly once.
+/// Refuses a helper without exactly one construction, and the policy
+/// identification consumer unless it calls the helper exactly once.
 fn signers_consumer_count(workspace: &Path, file_path: &str) -> Result<usize, String> {
     let helper = POLICY_HASH_AGREEMENT_HELPER;
     let (helper_emits, _) = count_in_function(workspace, file_path, helper, helper)?;
@@ -258,17 +256,13 @@ fn signers_consumer_count(workspace: &Path, file_path: &str) -> Result<usize, St
             "`{helper}` must build the divergence once, found {helper_emits}"
         ));
     }
-    for consumer in [
-        "identify_spending_limit_policy",
-        "identify_weighted_threshold_policy",
-    ] {
-        let counts = count_in_function(workspace, file_path, consumer, helper)?;
-        if counts != (0, 1) {
-            return Err(format!(
-                "`{consumer}` must call `{helper}` once and build no divergence itself, \
-                 found (emits, calls) {counts:?}"
-            ));
-        }
+    let consumer = "single_allowlisted_policy";
+    let counts = count_in_function(workspace, file_path, consumer, helper)?;
+    if counts != (0, 1) {
+        return Err(format!(
+            "`{consumer}` must call `{helper}` once and build no divergence itself, \
+             found (emits, calls) {counts:?}"
+        ));
     }
     Ok(count_emit_sites(workspace, file_path) - helper_emits
         + count_helper_calls(workspace, file_path, helper))
@@ -290,31 +284,30 @@ fn policy_hash_agreement_delegations_are_counted() {
         };
         format!("fn {name}() {{\n{call}}}\n")
     };
-    let spending = consumer("identify_spending_limit_policy", true);
-    let weighted = consumer("identify_weighted_threshold_policy", true);
+    let identification = consumer("single_allowlisted_policy", true);
     let path = workspace.path().join("fixture.rs");
 
-    fs::write(&path, format!("{helper}{spending}{weighted}")).expect("fixture source");
+    fs::write(&path, format!("{helper}{identification}")).expect("fixture source");
     assert_eq!(
         signers_consumer_count(workspace.path(), "fixture.rs"),
-        Ok(2)
+        Ok(1)
     );
 
     // A policy consumer that stops delegating is refused.
-    let removed = consumer("identify_weighted_threshold_policy", false);
-    fs::write(&path, format!("{helper}{spending}{removed}")).expect("fixture source");
+    let removed = consumer("single_allowlisted_policy", false);
+    fs::write(&path, format!("{helper}{removed}")).expect("fixture source");
     let refusal = signers_consumer_count(workspace.path(), "fixture.rs").unwrap_err();
     assert!(
-        refusal.contains("`identify_weighted_threshold_policy` must call"),
+        refusal.contains("`single_allowlisted_policy` must call"),
         "{refusal}"
     );
 
     // An unlisted function that delegates raises the count above the list.
     let unlisted = consumer("unlisted_policy_consumer", true);
-    fs::write(&path, format!("{helper}{spending}{weighted}{unlisted}")).expect("fixture source");
+    fs::write(&path, format!("{helper}{identification}{unlisted}")).expect("fixture source");
     assert_eq!(
         signers_consumer_count(workspace.path(), "fixture.rs"),
-        Ok(3)
+        Ok(2)
     );
 }
 
@@ -451,16 +444,15 @@ fn cross_rpc_consumer_between_test_modules_is_scanned() {
 /// Asserts every cross-RPC consumer call site enumerated in
 /// `CROSS_RPC_CONSUMER_SITES` matches the actual source-grep count.
 ///
-/// There are 4 `SaError::NetworkRpcDivergence` emit sites in `signers.rs`
-/// (`signer_set_rpc_divergence`, `identify_spending_limit_policy`,
-/// `identify_weighted_threshold_policy`, `fetch_observed_executable`), 1 in
-/// `verifiers.rs`, and 3 in `timelock.rs`
+/// There are 3 `SaError::NetworkRpcDivergence` emit sites in `signers.rs`
+/// (`signer_set_rpc_divergence`, `single_allowlisted_policy`,
+/// `fetch_observed_executable`), 1 in `verifiers.rs`, and 3 in `timelock.rs`
 /// (`query_operation_state_cross_rpc`, `cross_confirm_event`, `simulate_hash_operation`)
-/// = 8 total. A `timelock.rs` emit site is a call of
+/// = 7 total. A `timelock.rs` emit site is a call of
 /// [`TIMELOCK_DIVERGENCE_HELPER`], the file's one construction of the variant.
-/// The two policy identification sites of `signers.rs` are calls of
+/// The policy identification site of `signers.rs` is a call of
 /// [`POLICY_HASH_AGREEMENT_HELPER`] (see [`signers_consumer_count`]).
-/// The `CROSS_RPC_CONSUMER_SITES` list above MUST account for all 8.
+/// The `CROSS_RPC_CONSUMER_SITES` list above MUST account for all 7.
 ///
 /// A new cross-RPC consumer MUST add an entry here, OR this test fails.
 #[test]
@@ -496,6 +488,44 @@ fn cross_rpc_consumer_audit_list_matches_source_grep() {
          without updating the canonical list at `tests/smart-account-fixtures/adversarial/\
          cross_rpc_consumer_audit.rs` — add the (file_path, fn_name) entry + \
          file a per-consumer divergent-secondary-RPC adversarial fixture.",
+    );
+}
+
+/// Asserts who reaches the policy identification of `signers.rs`: the two
+/// display methods and the read of the policy retunes call it once each and
+/// nothing else does, and that read takes the rule from both endpoints.
+#[test]
+fn policy_identification_callers_are_the_displays_and_the_retune_read() {
+    let workspace = workspace_root();
+    let signers = "crates/stellar-agent-smart-account/src/managers/signers.rs";
+    let identification = "single_allowlisted_policy";
+    let callers = [
+        "identify_spending_limit_policy",
+        "identify_weighted_threshold_policy",
+        "rule_policy_to_retune",
+    ];
+    for caller in callers {
+        assert_eq!(
+            count_in_function(&workspace, signers, caller, identification),
+            Ok((0, 1)),
+            "`{caller}` must call `{identification}` once and build no divergence itself",
+        );
+    }
+    assert_eq!(
+        count_helper_calls(&workspace, signers, identification),
+        callers.len(),
+        "`{identification}` has a caller other than {callers:?}; a caller that signs must take \
+         the rule from both endpoints",
+    );
+    assert_eq!(
+        count_in_function(
+            &workspace,
+            signers,
+            "rule_policy_to_retune",
+            "read_rule_from_both"
+        ),
+        Ok((0, 1)),
+        "`rule_policy_to_retune` must read the rule from both endpoints once",
     );
 }
 
@@ -555,10 +585,10 @@ fn cross_rpc_consumer_audit_covers_both_threat_surfaces() {
         .count();
 
     assert!(
-        signers_count >= 4,
-        "signers.rs must have ≥4 cross-RPC consumers \
-         (signer_set_rpc_divergence + identify_spending_limit_policy + \
-         identify_weighted_threshold_policy + fetch_observed_executable); \
+        signers_count >= 3,
+        "signers.rs must have ≥3 cross-RPC consumers \
+         (signer_set_rpc_divergence + single_allowlisted_policy + \
+         fetch_observed_executable); \
          got {signers_count}",
     );
     assert!(
@@ -595,25 +625,14 @@ fn cross_rpc_consumer_audit_covers_both_threat_surfaces() {
          consumer enumerated",
     );
 
-    // The spending-limit-policy identification consumer must be enumerated
-    // explicitly, not merely covered by the >= bound above.
-    let has_spending_limit_consumer = CROSS_RPC_CONSUMER_SITES
+    // The policy identification consumer must be enumerated explicitly, not
+    // merely covered by the >= bound above.
+    let has_policy_identification_consumer = CROSS_RPC_CONSUMER_SITES
         .iter()
-        .any(|(_, fn_name)| *fn_name == "identify_spending_limit_policy");
+        .any(|(_, fn_name)| *fn_name == "single_allowlisted_policy");
     assert!(
-        has_spending_limit_consumer,
-        "spending-limit-policy identification must have its \
-         `identify_spending_limit_policy` consumer enumerated",
-    );
-
-    // The weighted-threshold-policy identification consumer must be
-    // enumerated explicitly, not merely covered by the >= bound above.
-    let has_weighted_threshold_consumer = CROSS_RPC_CONSUMER_SITES
-        .iter()
-        .any(|(_, fn_name)| *fn_name == "identify_weighted_threshold_policy");
-    assert!(
-        has_weighted_threshold_consumer,
-        "weighted-threshold-policy identification must have its \
-         `identify_weighted_threshold_policy` consumer enumerated",
+        has_policy_identification_consumer,
+        "policy identification must have its `single_allowlisted_policy` \
+         consumer enumerated",
     );
 }
