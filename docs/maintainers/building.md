@@ -380,8 +380,8 @@ It also declares `crates/stellar-agent-mcp/src/tools/transaction_status.rs` and
 `preflight` group includes changelog files, `CONTRIBUTING.md`, this guide,
 `skills/**`, the smart-account vendor reference, and the sep7, sep5,
 windows-identity, test-support, mpp, and x402 `src/lib.rs` files. Both rename endpoints
-count. Outside `--quick`, local preflight retains its self-tests and runs the full registry, except
-the two doctest rows, with `--full`.
+count. Outside `--quick`, local preflight selects its self-tests by the changed paths;
+`--full` selects all of them.
 Local coverage and `cargo deny check` are optional reproductions; preflight
 runs `cargo machete` for every Rust change. See the build-gate dimension of the
 [review checklist](review-checklist.md#8-build-gates).
@@ -441,7 +441,8 @@ The preflight runs its Python checks with the `python3` first on PATH. macOS
 ships an older system `python3`, so a Homebrew or pyenv Python 3.11 or later
 has to come first on PATH. The workflow checks also need PyYAML. With that
 Python first on PATH, install PyYAML into a virtual environment with the
-command that the preflight prints when PyYAML is missing:
+command that the preflight prints when PyYAML is missing. Git Bash on Windows
+gets a command for `.venv/Scripts`; other platforms get this one:
 
 ```bash
 python3 -m venv .venv && .venv/bin/python -m pip install --require-hashes -r .github/scripts/workflow-check-requirements.txt && export PATH=$PWD/.venv/bin:$PATH
@@ -554,8 +555,10 @@ two doctest rows, which need `--no-suites`.
    locked dependencies to check the topology, workflow commands, and resolved
    features offline. CI keeps its separate fetch step. The same changes
    select `consolidation`, which runs `check-consolidation.py base` with the
-   preflight base, and its self-test `test-check-consolidation.py --mutations`.
-   They also select `serial-order` and its normal and `--mutations` self-tests.
+   preflight base. They also select `serial-order`. A change under
+   `.github/workflows/`, `.github/actions/`, or `.github/scripts/` also selects the
+   self-test `test-check-consolidation.py --mutations` and the normal and
+   `--mutations` self-tests of `serial-order`.
    In each test binary, shared serial keys follow `keyring` > `clock` > `default`.
    Every test body naming `ClassicRun` holds `clock`; comments and literals do not count.
    Other named keys retain a consistent order within the binary.

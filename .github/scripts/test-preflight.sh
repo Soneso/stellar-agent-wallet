@@ -406,10 +406,9 @@ expect_list() {
     ci-yml-only | release-rehearsal-workflow) extra+=(self-test:test-check-test-results.py self-test:test-check-test-results.py-mutations) ;;
   esac
   case "$CASE_NAME" in
-    build-path | build-workspace | build-renamed | target-build-path | target-build-workspace | target-build-renamed | \
-      no-suites-featureless)
-      extra+=(feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py serial-order self-test:test-check-serial-order.py self-test:test-check-serial-order.py-mutations) ;;
-    unowned-rust-path | no-suites-libraries | no-suites-features | no-suites-no-library | deleted-install-surface-doc | welcome-workflow | release-workflow | release-rehearsal-workflow | vendored-wasm-workflow | triage-workflow | triage-review-workflow | triage-sweep-workflow | ci-yml-only | python-check-script | run-evidence-script | proof-matrix-only | shell-check-script | one-crate | sep43-through-mcp | two-owners | target-specific-edge | dev-dependency-edge | optional-dependency-edge | root-manifest | lockfile | wallet-manifest | removed-member | untracked-test-file | crate-sources-select-proof-matrix | staged-rename-record | spaces-and-an-apostrophe | action-script | invariants-helper | release-build-scripts | duplicate-triggers | changed-self-test | rebuild-wasm-script | deleted-shell-script | deleted-self-test | the-preflight-itself)
+    deleted-install-surface-doc | build-path | build-workspace | build-renamed | target-build-path | target-build-workspace | target-build-renamed | one-crate | sep43-through-mcp | two-owners | target-specific-edge | dev-dependency-edge | optional-dependency-edge | root-manifest | lockfile | unowned-rust-path | wallet-manifest | removed-member | untracked-test-file | crate-sources-select-proof-matrix | staged-rename-record | no-suites-libraries | no-suites-features | no-suites-featureless | no-suites-no-library)
+      extra+=(feature-discipline self-test:test-check-feature-discipline.py consolidation serial-order) ;;
+    welcome-workflow | release-workflow | release-rehearsal-workflow | vendored-wasm-workflow | triage-workflow | triage-review-workflow | triage-sweep-workflow | ci-yml-only | python-check-script | run-evidence-script | proof-matrix-only | shell-check-script | spaces-and-an-apostrophe | action-script | invariants-helper | release-build-scripts | duplicate-triggers | changed-self-test | rebuild-wasm-script | deleted-shell-script | deleted-self-test | the-preflight-itself)
       extra+=(feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py serial-order self-test:test-check-serial-order.py self-test:test-check-serial-order.py-mutations)
       ;;
   esac
@@ -1699,13 +1698,14 @@ case_shell_exit_sentinels() {
 }
 
 check_input_gate() {
-  local path=$1 id=$2 original_case=$CASE_NAME
+  local path=$1 id=$2 count=${3:-1} times="exactly once" original_case=$CASE_NAME
+  [ "$count" = 1 ] || times="$count times"
   CASE_NAME="$CASE_NAME-${path//\//-}-$id"
   start_case
   edit "$path"
   "$REAL_BASH" "$SCRIPT_REL" --list --base main >"$CASE_DIR.selected"
-  [ "$(awk -F '\t' -v id="$id" '$1 == id {n++} END {print n+0}' "$CASE_DIR.selected")" = 1 ] ||
-    fail "maintenance input $path must select $id exactly once"
+  [ "$(awk -F '\t' -v id="$id" '$1 == id {n++} END {print n+0}' "$CASE_DIR.selected")" = "$count" ] ||
+    fail "maintenance input $path must select $id $times"
   CASE_NAME=$original_case
 }
 
@@ -1737,11 +1737,15 @@ case_sentinel_inputs() {
 
 case_serial_inputs() {
   local path id
-  for path in .github/scripts/check-serial-order.py .github/scripts/test-check-serial-order.py \
-    crates/stellar-agent-network/src/clock.rs; do
+  for path in .github/scripts/check-serial-order.py .github/scripts/test-check-serial-order.py; do
     for id in serial-order self-test:test-check-serial-order.py self-test:test-check-serial-order.py-mutations; do
       check_input_gate "$path" "$id"
     done
+  done
+  path=crates/stellar-agent-network/src/clock.rs
+  check_input_gate "$path" serial-order
+  for id in self-test:test-check-serial-order.py self-test:test-check-serial-order.py-mutations; do
+    check_input_gate "$path" "$id" 0
   done
 }
 
@@ -2310,6 +2314,11 @@ case_contracts() {
   printf '// extra\n' >contracts/cap85-beacon/src/extra.rs
   assert_changed contracts/cap85-beacon/src/extra.rs
   expect_list "${ALWAYS[@]}" vendored-tree-check
+  rm contracts/cap85-beacon/src/extra.rs
+  # A build script under contracts/ matches only */build.rs, not crates/*.rs.
+  edit contracts/cap85-beacon/build.rs
+  expect_list "${ALWAYS[@]}" feature-discipline self-test:test-check-feature-discipline.py \
+    consolidation serial-order vendored-tree-check
 }
 
 case_action_script() {
@@ -2881,7 +2890,7 @@ case_drift_renamed_step() {
 }
 
 case_install_hint() {
-  local pin hint missing
+  local pin hint missing system
   start_case
   pin=$(awk '$1 == "tool:" && $2 ~ /^cargo-machete@/ { sub(/^cargo-machete@/, "", $2); print $2 }' .github/workflows/ci.yml)
   [ -n "$pin" ] || fail "ci.yml pins no cargo-machete version"
@@ -2898,10 +2907,20 @@ case_install_hint() {
     *" 9.9.9") ;;
     *) fail "the hint '$hint' does not follow the pin to 9.9.9" ;;
   esac
-  hint=$(hint_of yaml)
+  mkdir "$CASE_DIR.uname"
+  printf '#!%s\necho Linux\n' "$REAL_BASH" >"$CASE_DIR.uname/uname"
+  chmod +x "$CASE_DIR.uname/uname"
+  hint=$(PATH="$CASE_DIR.uname" hint_of yaml)
   # shellcheck disable=SC2016 # The hint keeps $PWD and $PATH for the reader's shell.
   [ "$hint" = 'python3 -m venv .venv && .venv/bin/python -m pip install --require-hashes -r .github/scripts/workflow-check-requirements.txt && export PATH=$PWD/.venv/bin:$PATH' ] ||
     fail "the PyYAML hint '$hint' is not the virtual-environment command"
+  for system in MINGW64_NT-10.0-26300-ARM64 MSYS_NT-10.0-26300-ARM64 CLANGARM64_NT-10.0-26300-ARM64; do
+    printf '#!%s\necho %s\n' "$REAL_BASH" "$system" >"$CASE_DIR.uname/uname"
+    hint=$(PATH="$CASE_DIR.uname" hint_of yaml)
+    # shellcheck disable=SC2016 # The hint keeps $PWD and $PATH for the reader's shell.
+    [ "$hint" = 'python3 -m venv .venv && .venv/Scripts/python.exe -m pip install --require-hashes -r .github/scripts/workflow-check-requirements.txt && cp .venv/Scripts/python.exe .venv/Scripts/python3.exe && export PATH=$PWD/.venv/Scripts:$PATH' ] ||
+      fail "the PyYAML hint '$hint' for uname '$system' is not the Scripts command"
+  done
   # shellcheck disable=SC2016 # The inner shell expands its own variables.
   missing=$("$REAL_BASH" -c '
     . "$1"
