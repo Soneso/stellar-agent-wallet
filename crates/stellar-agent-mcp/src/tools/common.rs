@@ -3019,6 +3019,53 @@ impl WalletServer {
         })
     }
 
+    /// Records every item in one durable batch.
+    ///
+    /// # Errors
+    ///
+    /// A limit denial keeps its policy code; every other store failure
+    /// refuses with `policy.engine_required`. A refused batch records nothing.
+    pub(super) fn record_admissions(
+        &self,
+        items: &[(ToolDescriptor, stellar_agent_core::policy::v1::ValueClass)],
+    ) -> Result<(), rmcp::model::CallToolResult> {
+        use stellar_agent_network::policy_state::{
+            WindowStoreError, record_authorized_window_states,
+        };
+        record_authorized_window_states(
+            self.policy_engine.as_ref(),
+            items,
+            self.security_profile(),
+            &self.profile_name_for_approval(),
+        )
+        .map_err(|error| match error {
+            WindowStoreError::PolicyDenied { reason } => policy_denial_error_result(&reason),
+            _ => business_error_result(
+                "policy.engine_required",
+                "authorized payment accounting is unavailable",
+            ),
+        })
+    }
+
+    /// Counts one call of `tool`, which acts without moving value, against the
+    /// `rate_limit` criteria of its own rule.
+    ///
+    /// A handler calls this after its own refusals and directly before the
+    /// signature or request. A failure after it stays counted.
+    ///
+    /// # Errors
+    ///
+    /// The refusals of [`Self::record_admissions`], and a protocol error when
+    /// the registry lacks `tool`.
+    pub(super) fn admit_own_rule(&self, tool: &str) -> Result<(), ToolError> {
+        let descriptor = self.registered_descriptor(tool)?;
+        self.record_admissions(&[(
+            descriptor,
+            stellar_agent_core::policy::v1::ValueClass::ReadOnly,
+        )])
+        .map_err(ToolError::Business)
+    }
+
     pub(super) fn validate_call_chain(&self, chain: &str) -> Result<(), ErrorData> {
         validate_chain_id_matches_profile(chain, self.security_profile())
             .map_err(|error| ErrorData::invalid_params(format!("chain_id mismatch: {error}"), None))

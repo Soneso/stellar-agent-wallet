@@ -10881,15 +10881,16 @@ pub(crate) mod tests {
             }
         }
 
-        /// A staged envelope of `operations` from the fixture's agent.
-        fn staged_envelope(operations: Vec<Operation>) -> String {
+        /// A staged envelope of `operations` from the fixture's agent at
+        /// `sequence`.
+        fn staged_envelope(sequence: i64, operations: Vec<Operation>) -> String {
             let agent =
                 stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
             TransactionEnvelope::Tx(TransactionV1Envelope {
                 tx: Transaction {
                     source_account: g_to_muxed(&agent),
                     fee: 100 * u32::try_from(operations.len()).unwrap(),
-                    seq_num: SequenceNumber(101),
+                    seq_num: SequenceNumber(sequence),
                     cond: Preconditions::None,
                     memo: stellar_xdr::Memo::None,
                     operations: operations.try_into().unwrap(),
@@ -10914,23 +10915,30 @@ pub(crate) mod tests {
             }
         }
 
-        /// A rate-limited pay rule with the opaque-signing opt-in, which an
+        /// A pay rule of `max_calls` with the opaque-signing opt-in, which an
         /// envelope the decoder cannot classify matches.
-        fn opaque_rule() -> String {
-            "[[rules]]\nmatch = { tool = \"stellar_pay\", chain = \"stellar:mainnet\" }\n\
-             criteria = [\n{ kind = \"rate_limit\", window = \"1d\", max_calls = 100 },\n]\n\
-             decision = \"allow\"\nallow_opaque_signing = true\n"
-                .to_owned()
+        fn opaque_rule(max_calls: u32) -> String {
+            format!(
+                "[[rules]]\nmatch = {{ tool = \"stellar_pay\", chain = \"stellar:mainnet\" }}\n\
+                 criteria = [\n{{ kind = \"rate_limit\", window = \"1d\", max_calls = {max_calls} }},\n]\n\
+                 decision = \"allow\"\nallow_opaque_signing = true\n"
+            )
+        }
+
+        /// Signs `unsigned` in the sign-only stage of `pay`.
+        async fn sign_staged(fixture: &ProtectedWriteFixture, unsigned: String) -> Run {
+            let mut sign = testnet_args(fixture);
+            sign.sign_only = Some(unsigned);
+            let signed = run(fixture, &sign).await;
+            assert_eq!(signed.code, 0, "{}: {}", fixture.name, signed.envelope);
+            signed
         }
 
         /// Signs and submits `unsigned` on a testnet fixture under the
         /// opaque-signing rule; returns both results.
         async fn sign_and_submit_opaque(name: &'static str, unsigned: String) -> [Run; 2] {
-            let fixture = testnet_fixture(name, with_commit_rule(opaque_rule())).await;
-            let mut sign = testnet_args(&fixture);
-            sign.sign_only = Some(unsigned);
-            let signed = run(&fixture, &sign).await;
-            assert_eq!(signed.code, 0, "{name}: {}", signed.envelope);
+            let fixture = testnet_fixture(name, with_commit_rule(opaque_rule(100))).await;
+            let signed = sign_staged(&fixture, unsigned).await;
             let mut submit = testnet_args(&fixture);
             submit.secret_env = None;
             submit.submit_only = Some(
@@ -10951,13 +10959,16 @@ pub(crate) mod tests {
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
         async fn a_staged_envelope_without_payments_signs_with_no_destination() {
-            let unsigned = staged_envelope(vec![Operation {
-                source_account: None,
-                body: OperationBody::ManageData(stellar_xdr::ManageDataOp {
-                    data_name: "k".as_bytes().to_vec().try_into().unwrap(),
-                    data_value: None,
-                }),
-            }]);
+            let unsigned = staged_envelope(
+                101,
+                vec![Operation {
+                    source_account: None,
+                    body: OperationBody::ManageData(stellar_xdr::ManageDataOp {
+                        data_name: "k".as_bytes().to_vec().try_into().unwrap(),
+                        data_value: None,
+                    }),
+                }],
+            );
             for result in sign_and_submit_opaque("testnet-pay-opaque-no-payment", unsigned).await {
                 let data = &result.envelope["data"];
                 assert!(data.get("destination").is_none(), "{}", result.envelope);
@@ -10973,10 +10984,13 @@ pub(crate) mod tests {
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
         async fn staged_pay_results_list_differing_destinations() {
-            let unsigned = staged_envelope(vec![
-                native_payment(DESTINATION),
-                native_payment(DESTINATION_MMAX),
-            ]);
+            let unsigned = staged_envelope(
+                101,
+                vec![
+                    native_payment(DESTINATION),
+                    native_payment(DESTINATION_MMAX),
+                ],
+            );
             for result in sign_and_submit_opaque("testnet-pay-opaque-differing", unsigned).await {
                 let data = &result.envelope["data"];
                 assert_eq!(
@@ -10998,15 +11012,75 @@ pub(crate) mod tests {
                     ]
                 );
             }
-            let unsigned = staged_envelope(vec![
-                native_payment(DESTINATION_MMAX),
-                native_payment(DESTINATION_MMAX),
-            ]);
+            let unsigned = staged_envelope(
+                101,
+                vec![
+                    native_payment(DESTINATION_MMAX),
+                    native_payment(DESTINATION_MMAX),
+                ],
+            );
             for result in sign_and_submit_opaque("testnet-pay-opaque-shared", unsigned).await {
                 super::muxed_destination::assert_result_destination(
                     &result.envelope,
                     DESTINATION_MMAX,
                 );
+            }
+        }
+
+        /// With `max_calls = 1` one submission the wallet cannot size is sent
+        /// and counted; the next one refuses. `pay` submits two payments in
+        /// one envelope and `claim` a plain payment.
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn the_rate_limit_admits_one_opaque_submission() {
+            use crate::commands::claim::tests::protected_full as claim;
+
+            for (name, claims) in [
+                ("testnet-pay-opaque-rate", false),
+                ("testnet-claim-opaque-rate", true),
+            ] {
+                let mut rules = with_commit_rule(opaque_rule(1));
+                rules.push(opaque_rule(1).replace("stellar_pay", "stellar_claim_commit"));
+                let fixture = testnet_fixture(name, rules).await;
+                let payments = if claims { 1 } else { 2 };
+                let mut signed = Vec::new();
+                for sequence in [101, 102] {
+                    let unsigned =
+                        staged_envelope(sequence, vec![native_payment(DESTINATION); payments]);
+                    let run = sign_staged(&fixture, unsigned).await;
+                    signed.push(
+                        run.envelope["data"]["envelope_xdr"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned(),
+                    );
+                }
+                for (xdr, refusal) in signed.iter().zip(["", "policy.deny.rate_limit_exceeded"]) {
+                    let envelope = if claims {
+                        let submit = claim::submit_only_args(&fixture, xdr.clone());
+                        claim::run(&fixture, &submit).await.envelope
+                    } else {
+                        let mut submit = testnet_args(&fixture);
+                        submit.secret_env = None;
+                        submit.submit_only = Some(xdr.clone());
+                        run(&fixture, &submit).await.envelope
+                    };
+                    assert_eq!(
+                        envelope["error"]["code"].as_str().unwrap_or(""),
+                        refusal,
+                        "{name}: {envelope}"
+                    );
+                }
+                assert_eq!(fixture.sent_envelopes().await, signed[..1], "{name}");
+                let body = fixture.window_body();
+                let counted: usize = body["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|entry| entry["bucket"] == "rate_limit")
+                    .map(|entry| entry["records"].as_array().unwrap().len())
+                    .sum();
+                assert_eq!(counted, 1, "{name}: {body}");
             }
         }
 

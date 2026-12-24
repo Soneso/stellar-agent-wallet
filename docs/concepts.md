@@ -295,7 +295,7 @@ Durable accounting overflow uses these wire codes:
 | MCP x402 payment admission | `policy.accounting_overflow` |
 | Submission recording and recorder hydration, CLI and MCP | `submission.record_unavailable` |
 | Signed-intent recording | `submission.intent_record_unavailable` |
-| MCP SEP-43 effects admission | `policy.engine_required` |
+| MCP admission of SEP-43 effects, message signatures, SEP-24 sessions and Friendbot requests | `policy.engine_required` |
 | MPP accounting, CLI and MCP | `mpp.state_unavailable` |
 | State inspection | `policy.window_state_unverifiable` |
 
@@ -459,10 +459,14 @@ A submission counts when the wallet reserves it immediately before the send.
 A standard testnet x402 or MPP payment counts when the wallet records its authorization,
 before it signs. A protected x402 intent reserves headroom when it is minted and
 records the debit when it is consumed.
+A message signature, SEP-24 session, or Friendbot request of an MCP tool counts
+when the tool starts the signature or the request. Whatever fails after that
+stays counted, such as an empty SEP-43 message or a transfer server that cannot
+be resolved.
 The policy gate only reads the count, so simulations and read-only calls do not
 count.
-A call refused before its submission is reserved or its authorization is
-recorded does not count either.
+A call refused before its submission is reserved, its authorization is
+recorded, or its signature or request starts does not count either.
 A recorded x402 or MPP authorization stays counted when a later step fails,
 such as signing or delivering the credential.
 On standard testnet, a later endpoint identity refusal keeps the admitted spend.

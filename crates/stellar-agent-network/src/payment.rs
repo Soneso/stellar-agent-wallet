@@ -17,7 +17,9 @@ use stellar_agent_core::{
     payment_accounts::PaymentAccount,
     policy::{
         PolicyEngine,
-        v1::{AccountIdentityView, AccountReservesView, PolicyEngineV1, ValueEffects},
+        v1::{
+            AccountIdentityView, AccountReservesView, OpaqueReason, PolicyEngineV1, ValueEffects,
+        },
     },
     profile::{Profile, ProtectionRequirements, loader::ProfileOrigin, schema::PolicyEngineKind},
     protected::verified_policy::VerifiedPolicy,
@@ -1127,8 +1129,8 @@ pub struct PaymentSession<'a> {
 
 /// The surface policy adapter handles ordinary approval and error wording.
 ///
-/// If it returns no effects under a signed policy, only a claim still refuses
-/// a policy that changed before the submission record.
+/// Under a V1 policy it returns no effects for an envelope the wallet cannot
+/// size, and the submission record then sizes the call as opaque.
 pub type PayGate = fn(
     &dyn PolicyEngine,
     &Profile,
@@ -1575,11 +1577,6 @@ impl PaymentSession<'_> {
                     }
                     Ok(fresh.engine)
                 };
-                // Opaque submissions have no effects to size, so the recorder skips its engine callback.
-                if effects.is_none() && loaded.v1.is_some() && matches!(request, Request::Claim(_))
-                {
-                    reload()?;
-                }
                 let witness = result
                     .cross_check
                     .as_ref()
@@ -1593,7 +1590,8 @@ impl PaymentSession<'_> {
                         policy_decision: stellar_agent_core::audit_log::PolicyDecision::Allow,
                         chain_id: context.chain_id.caip2_str(),
                         effects: effects.as_ref(),
-                        unvalued: None,
+                        unvalued: (effects.is_none() && loaded.v1.is_some())
+                            .then_some(OpaqueReason::RawTransactionSignature),
                         audit,
                         now_ms,
                     },
