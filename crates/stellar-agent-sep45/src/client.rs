@@ -677,24 +677,31 @@ mod tests {
         // Use the production constructor (https_only = true).
         let client = Sep45Client::new(TEST_PASSPHRASE).unwrap();
         // A plain http:// URL must be rejected without any network connection.
-        let err = client
-            .fetch_challenge(ChallengeRequest {
-                web_auth_endpoint: "http://example.com/auth",
-                contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
-                home_domain: "example.com",
-                expected_web_auth_contract: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
-                expected_server_signing_key:
-                    "GCHLHDBOKG2JWMJQBTLSL5XG6NO7ESXI2TAQKZXCXWXB5WI2X6W233PR",
-                client_domain: None,
-                web_auth_domain: Some("example.com"),
-                signature_expiration_ledger: 9_999_999,
-            })
+        let endpoint = "http://example.com/auth/QPATHSECRET?tok=QSECRET";
+        let fetch = client
+            .fetch_challenge(challenge_request(endpoint))
             .await
             .unwrap_err();
-        assert!(
-            matches!(err, Sep45Error::HttpError { .. }),
-            "http:// URL must produce Sep45Error::HttpError via https_only; got {err:?}"
-        );
+        let submit = client
+            .submit_signed_challenge(endpoint, "FAKEXDR")
+            .await
+            .unwrap_err();
+        for (err, prefix) in [
+            (fetch, "GET request failed: "),
+            (submit, "POST request failed: "),
+        ] {
+            assert!(
+                matches!(
+                    err,
+                    Sep45Error::HttpError { ref detail } if detail.starts_with(prefix)
+                ),
+                "expected HttpError for http:// URL on https-only client, got {err:?}"
+            );
+            let rendered = format!("{err} {err:?}");
+            for leaked in ["QPATHSECRET", "tok=QSECRET", "example.com", "account="] {
+                assert!(!rendered.contains(leaked), "{leaked}: {rendered}");
+            }
+        }
     }
 
     // ── HTTP error mapping ────────────────────────────────────────────────────
@@ -784,6 +791,67 @@ mod tests {
             matches!(err, Sep45Error::HttpError { .. }),
             "expected HttpError for 400, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_challenge_non_2xx_reports_method_and_status_only() {
+        let body = padded(
+            "BODYSECRET https://user:pw@leak.example/x \u{1b}[2J",
+            4 * 1024 * 1024,
+        );
+        assert_eq!(body.len(), 4 * 1024 * 1024);
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/auth/QPATHSECRET"))
+            .respond_with(ResponseTemplate::new(503).set_body_string(body))
+            .mount(&mock_server)
+            .await;
+
+        let client = Sep45Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+        let endpoint = format!("{}/auth/QPATHSECRET?tok=QSECRET", mock_server.uri());
+        let err = client
+            .fetch_challenge(challenge_request(&endpoint))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Sep45Error::HttpError { ref detail } if detail == "GET returned HTTP 503"
+            ),
+            "{err:?}"
+        );
+        let rendered = format!("{err} {err:?}");
+        assert!(!rendered.contains("BODYSECRET"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn submit_non_2xx_reports_method_and_status_only() {
+        let body = padded("BODYSECRET", 4 * 1024 * 1024);
+        assert_eq!(body.len(), 4 * 1024 * 1024);
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/QPATHSECRET"))
+            .respond_with(ResponseTemplate::new(401).set_body_string(body))
+            .mount(&mock_server)
+            .await;
+
+        let client = Sep45Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+        let endpoint = format!("{}/auth/QPATHSECRET?tok=QSECRET", mock_server.uri());
+        let err = client
+            .submit_signed_challenge(&endpoint, "FAKEXDR")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Sep45Error::HttpError { ref detail } if detail == "POST returned HTTP 401"
+            ),
+            "{err:?}"
+        );
+        let rendered = format!("{err} {err:?}");
+        assert!(!rendered.contains("BODYSECRET"), "{rendered}");
     }
 
     // ── Malformed JSON response ───────────────────────────────────────────────
@@ -912,6 +980,31 @@ mod tests {
         ] {
             assert!(!rendered.contains(leaked), "{leaked}: {rendered}");
         }
+    }
+
+    #[tokio::test]
+    async fn submit_signed_challenge_rejects_an_empty_token() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"token":""}"#))
+            .mount(&mock_server)
+            .await;
+
+        let client = Sep45Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+        let endpoint = format!("{}/auth", mock_server.uri());
+        let err = client
+            .submit_signed_challenge(&endpoint, "FAKEXDR")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Sep45Error::JwtParseError { ref detail }
+                    if detail == "token answer has an empty token"
+            ),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
@@ -1256,6 +1349,72 @@ mod tests {
             socket.shutdown().await.unwrap();
         });
         (base_url, server)
+    }
+
+    /// The detail of an error that carries an HTTP status, which a closed
+    /// port cannot produce: the port was taken by another listener between
+    /// its release and the request.
+    fn answered_with_a_status(err: &Sep45Error) -> Option<&str> {
+        match err {
+            Sep45Error::HttpError { detail } if detail.contains(" returned HTTP ") => Some(detail),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_failure_detail_names_the_class_and_no_url() {
+        const ATTEMPTS: usize = 3;
+        let client = Sep45Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+        let mut answered = Vec::new();
+        let mut refused = None;
+        for _ in 0..ATTEMPTS {
+            let port = {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                listener.local_addr().unwrap().port()
+            };
+            let endpoint = format!("http://127.0.0.1:{port}/auth/QPATHSECRET?tok=QSECRET");
+            let fetch = client
+                .fetch_challenge(challenge_request(&endpoint))
+                .await
+                .unwrap_err();
+            let submit = client
+                .submit_signed_challenge(&endpoint, "FAKEXDR")
+                .await
+                .unwrap_err();
+            let statuses: Vec<String> = [&fetch, &submit]
+                .into_iter()
+                .filter_map(|err| answered_with_a_status(err).map(str::to_owned))
+                .collect();
+            if statuses.is_empty() {
+                refused = Some((fetch, submit));
+                break;
+            }
+            answered.extend(statuses);
+        }
+        let Some((fetch, submit)) = refused else {
+            panic!("every one of {ATTEMPTS} closed ports answered with a status: {answered:?}");
+        };
+
+        for (err, expected) in [
+            (fetch, "GET connection failed"),
+            (submit, "POST connection failed"),
+        ] {
+            let Sep45Error::HttpError { ref detail } = err else {
+                panic!("expected HttpError, got {err:?}");
+            };
+            assert_eq!(detail, expected);
+            let rendered = format!("{err} {err:?}");
+            for leaked in [
+                "QPATHSECRET",
+                "QSECRET",
+                "account=",
+                challenge_request("").contract_id,
+                "127.0.0.1",
+                "/auth",
+            ] {
+                assert!(!rendered.contains(leaked), "{leaked}: {rendered}");
+            }
+        }
     }
 
     /// When a successful answer's body fails to read partway, `fetch_challenge`
