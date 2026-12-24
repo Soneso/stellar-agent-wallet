@@ -103,7 +103,7 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use crate::rpc_mock_helpers;
 
-use rpc_mock_helpers::KNOWN_WASM_HASH;
+use rpc_mock_helpers::{KNOWN_WASM_HASH, KNOWN_WEIGHTED_THRESHOLD_WASM_HASH};
 
 const PASSPHRASE: &str = "Test SDF Network ; September 2015";
 const CHAIN_ID: &str = "stellar:testnet";
@@ -9663,18 +9663,19 @@ async fn set_spending_limit_under(
     auth_rule_ids: &[u32],
     request_id: &str,
 ) -> Result<(), SaError> {
-    set_spending_limit_of(h, 1, auth_rule_ids, request_id).await
+    let signer = SoftwareSigningKey::new_from_bytes(SEED);
+    set_spending_limit_of(h, 1, auth_rule_ids, &signer, request_id).await
 }
 
 /// Retunes the spending limit of rule `target_rule_id`, authorized under
-/// `admin_rule_ids`.
+/// `admin_rule_ids` and signed by `signer`.
 async fn set_spending_limit_of(
     h: &Harness,
     target_rule_id: u32,
     admin_rule_ids: &[u32],
+    signer: &(dyn stellar_agent_network::Signer + Send + Sync),
     request_id: &str,
 ) -> Result<(), SaError> {
-    let signer = SoftwareSigningKey::new_from_bytes(SEED);
     let admin_rule_ids: Vec<ContextRuleId> = admin_rule_ids
         .iter()
         .copied()
@@ -9686,7 +9687,7 @@ async fn set_spending_limit_of(
             target_rule_id,
             &admin_rule_ids,
             2_000,
-            &signer,
+            signer,
             request_id.to_owned(),
         )
         .await
@@ -10069,9 +10070,10 @@ async fn crossed_retunes_complete_without_a_deadlock() {
         );
         drop(held);
     };
+    let signer = SoftwareSigningKey::new_from_bytes(SEED);
     let (first, second, ()) = tokio::join!(
-        set_spending_limit_of(&h, 1, &[2], "req-crossed-1"),
-        set_spending_limit_of(&h, 2, &[1], "req-crossed-2"),
+        set_spending_limit_of(&h, 1, &[2], &signer, "req-crossed-1"),
+        set_spending_limit_of(&h, 2, &[1], &signer, "req-crossed-2"),
         release,
     );
     first.unwrap();
@@ -11775,16 +11777,12 @@ fn assert_no_refused_number(error: &SaError) {
 /// A rule whose only policy is the weighted-threshold policy, with
 /// `threshold`, two signers of weight one, and the reads the weight checks
 /// use.
-async fn weighted_harness(threshold: u32) -> Harness {
+fn weighted_chain(threshold: u32) -> Chain {
     let weighted = contract(0x35);
-    let chain = Chain::default()
+    let mut chain = Chain::default()
         .with_rule(1, rule_with_ids(1, verb_signers(), vec![weighted.clone()]))
-        .with_wasm(
-            &weighted,
-            stellar_agent_smart_account::weighted_threshold_policy::WEIGHTED_THRESHOLD_POLICY_WASM_HASHES[0],
-        )
+        .with_wasm(&weighted, KNOWN_WEIGHTED_THRESHOLD_WASM_HASH)
         .with_threshold(&weighted, 1, threshold);
-    let h = Harness::new(chain).await;
     let weights: VecM<ScMapEntry> = vec![
         ScMapEntry {
             key: delegated_account(0x10),
@@ -11797,8 +11795,16 @@ async fn weighted_harness(threshold: u32) -> Harness {
     ]
     .try_into()
     .unwrap();
-    h.set_simulated_return("get_signer_weights", ScVal::Map(Some(ScMap(weights))));
-    h
+    chain.returns.insert(
+        "get_signer_weights",
+        VecDeque::from([ScVal::Map(Some(ScMap(weights)))]),
+    );
+    chain
+}
+
+/// A harness whose endpoints share [`weighted_chain`].
+async fn weighted_harness(threshold: u32) -> Harness {
+    Harness::new(weighted_chain(threshold)).await
 }
 
 /// A threshold above the fetched weight sum is refused with the check; the
@@ -12724,4 +12730,236 @@ async fn a_migration_whose_pin_record_is_unreadable_stops_with_the_pending_add()
         .await
         .unwrap_err();
     assert_eq!(err.wire_code(), "sa.audit_log");
+}
+
+// ── The rule a policy retune signs ────────────────────────────────────────────
+
+/// The three operations that change the policy of a rule.
+#[derive(Clone, Copy, Debug)]
+enum Retune {
+    SpendingLimit,
+    WeightedThreshold,
+    SignerWeight,
+}
+
+const RETUNES: [Retune; 3] = [
+    Retune::SpendingLimit,
+    Retune::WeightedThreshold,
+    Retune::SignerWeight,
+];
+
+/// A second contract with the code of the policy a retune changes.
+fn other_deployment() -> ScAddress {
+    contract(0x36)
+}
+
+impl Retune {
+    /// Rule 1 with the policy this retune changes, and [`other_deployment`]
+    /// running the same code. The reads before the call succeed on both
+    /// contracts.
+    fn chain(self) -> Chain {
+        match self {
+            Self::SpendingLimit => {
+                let mut chain =
+                    spending_limit_chain().with_wasm(&other_deployment(), spending_limit_hash());
+                chain.returns.insert(
+                    "get_spending_limit_data",
+                    VecDeque::from([spending_limit_data(1_000, 100)]),
+                );
+                chain
+            }
+            Self::WeightedThreshold | Self::SignerWeight => weighted_chain(2)
+                .with_wasm(&other_deployment(), KNOWN_WEIGHTED_THRESHOLD_WASM_HASH)
+                .with_threshold(&other_deployment(), 1, 2),
+        }
+    }
+
+    /// Runs the retune on rule 1, authorized under rule 0.
+    async fn run(
+        self,
+        h: &Harness,
+        signer: &(dyn stellar_agent_network::Signer + Send + Sync),
+        request_id: &str,
+    ) -> Result<(), SaError> {
+        let admin = [ContextRuleId::new(0)];
+        match self {
+            Self::SpendingLimit => set_spending_limit_of(h, 1, &[0], signer, request_id).await,
+            Self::WeightedThreshold => {
+                h.manager
+                    .set_weighted_threshold(
+                        smart_account(),
+                        1,
+                        1,
+                        &admin,
+                        signer,
+                        request_id.to_owned(),
+                    )
+                    .await
+            }
+            Self::SignerWeight => {
+                let target = stellar_agent_smart_account::weighted_threshold_policy::WeightedThresholdSignerInput::Delegated {
+                    g_strkey: OWNER_G.to_owned(),
+                };
+                h.manager
+                    .set_signer_weight(
+                        smart_account(),
+                        1,
+                        target,
+                        1,
+                        &admin,
+                        signer,
+                        request_id.to_owned(),
+                    )
+                    .await
+            }
+        }
+    }
+}
+
+/// `value` with the rule id `rule_id` and the policies `policies`.
+fn rule_changed_to(value: &ScVal, rule_id: u32, policies: Vec<ScAddress>) -> ScVal {
+    let (ids, signers, _) = rule_parts(value);
+    rule_with_ids(rule_id, ids.into_iter().zip(signers).collect(), policies)
+}
+
+/// A primary endpoint that answers the read of rule 1 with another rule id,
+/// or with the policy contract of another deployment, makes each retune
+/// refuse. Nothing is signed or sent. Every case runs before the check that
+/// none signed, so a failure names them all.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_primary_that_serves_another_rule_or_policy_refuses_each_retune() {
+    let _home = rpc_mock_helpers::isolated_home();
+    stellar_agent_test_support::keyring_mock::install().unwrap();
+    let digest = |value: &ScVal| {
+        stellar_agent_core::hex::wasm_hash_first8_hex(
+            &Sha256::digest(value.to_xdr(Limits::none()).unwrap()).into(),
+        )
+    };
+    let mut signed = Vec::new();
+    for retune in RETUNES {
+        let honest = retune.chain().rules[&1].clone();
+        let (_, _, policies) = rule_parts(&honest);
+        for (lie, served) in [
+            ("rule id", rule_changed_to(&honest, 2, policies)),
+            (
+                "policy",
+                rule_changed_to(&honest, 1, vec![other_deployment()]),
+            ),
+        ] {
+            let case = format!("{retune:?} with another {lie}");
+            let h = Harness::with_secondary(
+                retune.chain().with_rule(1, served.clone()),
+                retune.chain(),
+            )
+            .await;
+            let signer = stellar_agent_network::signing::test_doubles::CountingSigner::new(SEED);
+            let result = retune.run(&h, &signer, "req-retune-lie").await;
+            if signer.sign_calls() > 0 || h.sends() > 0 {
+                signed.push(format!(
+                    "{case}: {} signatures, {} sends, {result:?}",
+                    signer.sign_calls(),
+                    h.sends()
+                ));
+                continue;
+            }
+            match (lie, result.expect_err(&case)) {
+                (
+                    "rule id",
+                    SaError::DeploymentFailed {
+                        phase: "simulate",
+                        redacted_reason,
+                    },
+                ) => assert_eq!(
+                    redacted_reason, "get_context_rule: 'id' is not the requested rule id",
+                    "{case}"
+                ),
+                (
+                    "policy",
+                    SaError::NetworkRpcDivergence {
+                        rule_id: Some(1),
+                        primary_view_digest_first8,
+                        secondary_view_digest_first8,
+                        ..
+                    },
+                ) => assert_eq!(
+                    (primary_view_digest_first8, secondary_view_digest_first8),
+                    (digest(&served), digest(&honest)),
+                    "{case}: the endpoints disagree on the rule"
+                ),
+                (_, other) => panic!("{case}: unexpected refusal {other:?}"),
+            }
+        }
+    }
+    assert!(signed.is_empty(), "{signed:#?}");
+}
+
+/// Each retune reads rule 1 once from each endpoint. It submits the rule and
+/// the policy address of that read, although the primary serves a rule with
+/// another policy contract from its second read on.
+#[tokio::test]
+#[serial_test::serial]
+async fn each_retune_submits_the_rule_it_compared() {
+    let _home = rpc_mock_helpers::isolated_home();
+    stellar_agent_test_support::keyring_mock::install().unwrap();
+    for retune in RETUNES {
+        let h = Harness::with_secondary(retune.chain(), retune.chain()).await;
+        let compared = h.served_rule(1);
+        let (_, _, policies) = rule_parts(&compared);
+        h.replace_rule_after_reads(
+            Endpoint::Primary,
+            1,
+            1,
+            rule_changed_to(&compared, 1, vec![other_deployment()]),
+        );
+        let signer = SoftwareSigningKey::new_from_bytes(SEED);
+        retune.run(&h, &signer, "req-retune-once").await.unwrap();
+
+        for log in [&h.primary_log, &h.secondary_log] {
+            let reads = log.rule_reads().iter().filter(|id| **id == 1).count();
+            assert_eq!(reads, 1, "{retune:?}");
+        }
+        let requests = rpc_requests(&h.primary).await;
+        let sent: Vec<&str> = sent_envelopes(&requests).collect();
+        assert_eq!(sent.len(), 1, "{retune:?}");
+        let (_, invoke) = envelope_invocation(sent[0]);
+        assert_eq!(
+            invoke.args[0],
+            ScVal::Address(policies[0].clone()),
+            "{retune:?}"
+        );
+        let ScVal::Vec(Some(target_args)) = &invoke.args[2] else {
+            panic!("{retune:?}: execute takes the call's arguments as a Vec")
+        };
+        // The call's arguments end with the rule and the smart account.
+        assert_eq!(target_args[target_args.len() - 2], compared, "{retune:?}");
+    }
+}
+
+/// The display of a spending limit reads the rule from the primary alone: it
+/// finds the policy although the secondary does not hold the rule. An answer
+/// for another rule id refuses it.
+#[tokio::test]
+#[serial_test::serial]
+async fn the_display_identifies_the_policy_from_the_primarys_rule() {
+    let _home = rpc_mock_helpers::isolated_home();
+    let mut secondary = spending_limit_chain();
+    secondary.rules.remove(&1);
+    let h = Harness::with_secondary(spending_limit_chain(), secondary).await;
+    let identify = || {
+        h.manager
+            .identify_spending_limit_policy(smart_account(), 1, None, "req-display".to_owned())
+    };
+    assert_eq!(identify().await.unwrap(), policy_q());
+
+    h.set_rule(1, &rule_changed_to(&h.served_rule(1), 2, vec![policy_q()]));
+    let err = identify().await.unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            SaError::DeploymentFailed { phase: "simulate", redacted_reason }
+                if redacted_reason == "get_context_rule: 'id' is not the requested rule id"
+        ),
+        "{err:?}"
+    );
 }

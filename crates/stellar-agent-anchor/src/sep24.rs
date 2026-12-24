@@ -439,7 +439,9 @@ fn build_interactive_url(transfer_server_sep0024: &str, operation: Sep24Operatio
 ///   host does not equal `anchor_domain` or a subdomain of it (same-domain
 ///   SSRF bind).
 /// - [`AnchorError::InvalidDirectUrl`]: direct `transfer_server_sep0024` URL
-///   (no `anchor_domain`) is non-HTTPS, an IP address, or a single-label name.
+///   (no `anchor_domain`) is non-HTTPS, an IP address, or a single-label name;
+///   or the URL contains a username or password, with or without an
+///   `anchor_domain`.
 /// - [`AnchorError::AnchorFetchFailed`]: transport failure.
 /// - [`AnchorError::HttpStatusError`]: anchor returned non-200 HTTP status.
 /// - [`AnchorError::AnchorResponseDecodeFailed`]: body exceeds cap or JSON

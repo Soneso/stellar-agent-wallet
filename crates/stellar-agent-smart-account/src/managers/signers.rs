@@ -3645,7 +3645,8 @@ impl SignersManager {
     ///
     /// 1. Refuses `new_limit <= 0` client-side (OZ `set_spending_limit` panics
     ///    `InvalidLimitOrPeriod`, code 3222, for a non-positive value).
-    /// 2. Identifies the spending-limit-policy address via wasm-hash lookup.
+    /// 2. Reads the rule from both endpoints, which must agree on it, and
+    ///    identifies its spending-limit policy via wasm-hash lookup.
     /// 3. Reads the current on-chain data (`old_limit` for the audit row;
     ///    this also fails closed early with
     ///    [`SaError::SpendingLimitNotInstalled`] if the policy's storage was
@@ -3690,9 +3691,10 @@ impl SignersManager {
     /// - [`SaError::SpendingLimitNotInstalled`]: no accessible spending-limit
     ///   policy for this rule (client-side identification, or on-chain 3220).
     /// - [`SaError::SpendingLimitPolicyIdentificationFailed`]: ambiguous multi-match.
-    /// - [`SaError::NetworkRpcDivergence`]: two-RPC disagreement on policy
-    ///   hash.
-    /// - [`SaError::DeploymentFailed`]: submission or on-chain rejection.
+    /// - [`SaError::NetworkRpcDivergence`]: two-RPC disagreement on the rule
+    ///   or a policy hash.
+    /// - [`SaError::DeploymentFailed`]: an answer that holds another rule id,
+    ///   or a submission or on-chain rejection.
     ///
     /// # Implements
     ///
@@ -3835,13 +3837,12 @@ impl SignersManager {
     ) -> Result<(i128, u32, ScAddress, String), SaError> {
         let source_pubkey_strkey = signer_source_strkey(signer).await?;
 
-        // Identify the spending-limit policy (fail-closed).
-        let policy_addr = self
-            .identify_spending_limit_policy(
-                smart_account.clone(),
+        let (policy_addr, context_rule_scval) = self
+            .rule_policy_to_retune(
+                &smart_account,
                 rule_id,
-                Some(&source_pubkey_strkey),
-                request_id.to_owned(),
+                RetunedPolicyKind::SpendingLimit,
+                request_id,
             )
             .await?;
 
@@ -3860,11 +3861,6 @@ impl SignersManager {
         let old_limit = current_data.spending_limit;
         let period_ledgers = current_data.period_ledgers;
 
-        // Fetch context rule for the set_spending_limit args.
-        let context_rule = self
-            .fetch_context_rule_primary(smart_account.clone(), rule_id, Some(&source_pubkey_strkey))
-            .await?;
-
         // Route `set_spending_limit` through the smart account's `execute()`
         // entrypoint to avoid Soroban re-entry (the same rationale as
         // `set_threshold_locked_inner`: a direct call would re-enter
@@ -3876,7 +3872,6 @@ impl SignersManager {
                 redacted_reason: format!("encode set_spending_limit symbol: {e:?}"),
             }
         })?;
-        let context_rule_scval = context_rule.as_scval();
         let new_limit_parts = crate::managers::spending_limit_data::i128_to_parts(new_limit);
         // `target_args` = [spending_limit: i128, context_rule: ContextRule,
         // smart_account: Address], per the example contract signature
@@ -3975,27 +3970,17 @@ impl SignersManager {
     ///   attached policy matches the allowlist entry (ambiguous).
     /// - [`SaError::NetworkRpcDivergence`]: primary and secondary RPC
     ///   disagree on wasm-hash.
-    /// - [`SaError::DeploymentFailed`]: RPC `getLedgerEntries` failure, or
-    ///   the pinned `SPENDING_LIMIT_POLICY_WASM_SHA256` constant is not
-    ///   valid 64-char hex (unreachable in practice; guarded by
+    /// - [`SaError::DeploymentFailed`]: the rule read fails or its answer holds
+    ///   another rule id, an RPC `getLedgerEntries` failure, or the pinned
+    ///   `SPENDING_LIMIT_POLICY_WASM_SHA256` constant is not valid 64-char hex
+    ///   (unreachable in practice; guarded by
     ///   `spending_limit_policy::tests::spending_limit_policy_wasm_sha256_matches_provenance`).
-    ///
-    /// # Panics
-    ///
-    /// Does not panic in practice: the infallible `expect` on the
-    /// `Option<ScAddress>` guarded by `match_count == 1` is provably safe.
-    /// See inline comment.
     ///
     /// # Implements
     ///
     /// Spending-limit-policy identification: locates the single installed
     /// spending-limit policy by matching its wasm-hash against the allowlist,
-    /// ensuring `get_spending_limit_data` / `set_spending_limit` target the
-    /// correct contract.
-    #[allow(
-        clippy::expect_used,
-        reason = "infallible: match_count == 1 guarantees Some"
-    )]
+    /// ensuring `get_spending_limit_data` targets the correct contract.
     pub async fn identify_spending_limit_policy(
         &self,
         smart_account: ScAddress,
@@ -4003,70 +3988,133 @@ impl SignersManager {
         source_account_strkey: Option<&str>,
         request_id: String,
     ) -> Result<ScAddress, SaError> {
-        let smart_account_strkey = scaddress_to_strkey(&smart_account)?;
-        let smart_account_redacted = redact_strkey_first5_last5(&smart_account_strkey);
-
-        let allowed_hash = spending_limit_policy_wasm_hash()?;
-
-        // Fetch the on-chain context rule to get the policies list.
+        let smart_account_redacted =
+            redact_strkey_first5_last5(&scaddress_to_strkey(&smart_account)?);
         let context_rule = self
-            .fetch_context_rule_primary(smart_account.clone(), rule_id, source_account_strkey)
+            .fetch_context_rule_primary(smart_account, rule_id, source_account_strkey)
             .await?;
+        self.single_allowlisted_policy(
+            &context_rule,
+            RetunedPolicyKind::SpendingLimit,
+            &smart_account_redacted,
+            &request_id,
+        )
+        .await
+    }
 
-        // Empty policies list: nothing to check (fail-closed, same reported
-        // outcome as a zero-match against a non-empty list).
-        if context_rule.policies.is_empty() {
-            return Err(SaError::SpendingLimitNotInstalled {
+    /// Reads rule `rule_id` from both endpoints for a retune of its policy of
+    /// `kind`. Returns the policy's address and the value the retune signs as
+    /// its `context_rule` argument, both from the primary's answer once the
+    /// endpoints agree.
+    ///
+    /// The simulations name no source account, so a secondary that does not
+    /// know the signer's account still answers.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::read_rule_from_both`], then those of
+    /// [`Self::single_allowlisted_policy`].
+    async fn rule_policy_to_retune(
+        &self,
+        smart_account: &ScAddress,
+        rule_id: u32,
+        kind: RetunedPolicyKind,
+        request_id: &str,
+    ) -> Result<(ScAddress, ScVal), SaError> {
+        let smart_account_redacted =
+            redact_strkey_first5_last5(&scaddress_to_strkey(smart_account)?);
+        let (primary, _) = self
+            .read_rule_from_both(
+                smart_account,
                 rule_id,
-                smart_account_redacted: RedactedStrkey::from_already_redacted(
-                    smart_account_redacted,
-                ),
-                request_id,
-            });
-        }
-
-        let primary_hashes = self
-            .agreed_policy_hashes(
-                &context_rule.policies,
-                rule_id,
+                None,
+                None,
                 &smart_account_redacted,
-                &request_id,
+                request_id,
             )
             .await?;
+        let policy = self
+            .single_allowlisted_policy(&primary.rule, kind, &smart_account_redacted, request_id)
+            .await?;
+        // The endpoints agree on the id, the signers and the policy addresses
+        // of this value. Its name, context type, expiry and policy ids are the
+        // primary's alone: the vendored policy contracts (v0.7.2) decode them
+        // and select the storage they change by the rule id only.
+        Ok((policy, primary.rule.raw_scval))
+    }
 
-        // Single-entry allowlist match: exactly-one-match required, fail-closed.
-        let mut matched_policy_addr: Option<ScAddress> = None;
-        let mut match_count = 0usize;
-        for (opt_hash, policy_addr) in primary_hashes.iter().zip(context_rule.policies.iter()) {
-            let Some(hash) = opt_hash else { continue };
-            let allowlisted = hash == &allowed_hash;
-            debug!(
-                allowlisted,
-                "identify_spending_limit_policy: observed a policy wasm hash"
-            );
+    /// Returns the one policy of `rule` whose wasm-hash is in the allowlist
+    /// of `kind`, with the hashes both endpoints agree on.
+    ///
+    /// # Errors
+    ///
+    /// - [`SaError::SpendingLimitNotInstalled`] or
+    ///   [`SaError::WeightedThresholdNotInstalled`]: the rule has no policy,
+    ///   or none matches.
+    /// - [`SaError::SpendingLimitPolicyIdentificationFailed`] or
+    ///   [`SaError::WeightedThresholdPolicyIdentificationFailed`]: more than
+    ///   one policy matches.
+    /// - The errors of [`Self::agreed_policy_hashes`].
+    async fn single_allowlisted_policy(
+        &self,
+        rule: &OnChainContextRule,
+        kind: RetunedPolicyKind,
+        smart_account_redacted: &str,
+        request_id: &str,
+    ) -> Result<ScAddress, SaError> {
+        let allowlist = match kind {
+            RetunedPolicyKind::SpendingLimit => vec![spending_limit_policy_wasm_hash()?],
+            RetunedPolicyKind::WeightedThreshold => WEIGHTED_THRESHOLD_POLICY_WASM_HASHES.to_vec(),
+        };
+        // A rule without policies has no contract to read.
+        let hashes = if rule.policies.is_empty() {
+            vec![]
+        } else {
+            self.agreed_policy_hashes(&rule.policies, rule.id, smart_account_redacted, request_id)
+                .await?
+        };
+
+        let mut matches = Vec::new();
+        for (hash, policy) in hashes.iter().zip(&rule.policies) {
+            let Some(hash) = hash else { continue };
+            let allowlisted = allowlist.contains(hash);
+            debug!(?kind, allowlisted, "observed a policy wasm hash");
             if allowlisted {
-                match_count += 1;
-                matched_policy_addr = Some(policy_addr.clone());
+                matches.push(policy);
             }
         }
 
-        match match_count {
-            1 => Ok(matched_policy_addr.expect("match_count == 1 guarantees Some")),
-            0 => Err(SaError::SpendingLimitNotInstalled {
+        let rule_id = rule.id;
+        let smart_account_redacted = RedactedStrkey::from_already_redacted(smart_account_redacted);
+        let request_id = request_id.to_owned();
+        let observed_policy_count = u32::try_from(hashes.len()).unwrap_or(u32::MAX);
+        match (matches.as_slice(), kind) {
+            ([policy], _) => Ok((*policy).clone()),
+            ([], RetunedPolicyKind::SpendingLimit) => Err(SaError::SpendingLimitNotInstalled {
                 rule_id,
-                smart_account_redacted: RedactedStrkey::from_already_redacted(
-                    smart_account_redacted,
-                ),
+                smart_account_redacted,
                 request_id,
             }),
-            _ => {
-                let count = u32::try_from(primary_hashes.len()).unwrap_or(u32::MAX);
+            ([], RetunedPolicyKind::WeightedThreshold) => {
+                Err(SaError::WeightedThresholdNotInstalled {
+                    rule_id,
+                    smart_account_redacted,
+                    request_id,
+                })
+            }
+            (_, RetunedPolicyKind::SpendingLimit) => {
                 Err(SaError::SpendingLimitPolicyIdentificationFailed {
                     rule_id,
-                    smart_account_redacted: RedactedStrkey::from_already_redacted(
-                        smart_account_redacted,
-                    ),
-                    observed_policy_count: count,
+                    smart_account_redacted,
+                    observed_policy_count,
+                    request_id,
+                })
+            }
+            (_, RetunedPolicyKind::WeightedThreshold) => {
+                Err(SaError::WeightedThresholdPolicyIdentificationFailed {
+                    rule_id,
+                    smart_account_redacted,
+                    observed_policy_count,
                     request_id,
                 })
             }
@@ -4251,17 +4299,8 @@ impl SignersManager {
     ///   one attached policy matches the allowlist (ambiguous).
     /// - [`SaError::NetworkRpcDivergence`]: primary and secondary RPC
     ///   disagree on wasm-hash.
-    /// - [`SaError::DeploymentFailed`]: RPC `getLedgerEntries` failure.
-    ///
-    /// # Panics
-    ///
-    /// Does not panic in practice: the infallible `expect` on a SHA-256
-    /// slice and on the `Option<ScAddress>` guarded by `match_count == 1`
-    /// are provably safe. See inline comments.
-    #[allow(
-        clippy::expect_used,
-        reason = "infallible: match_count == 1 guarantees Some"
-    )]
+    /// - [`SaError::DeploymentFailed`]: the rule read fails or its answer holds
+    ///   another rule id, or an RPC `getLedgerEntries` failure.
     pub async fn identify_weighted_threshold_policy(
         &self,
         smart_account: ScAddress,
@@ -4269,70 +4308,18 @@ impl SignersManager {
         source_account_strkey: Option<&str>,
         request_id: String,
     ) -> Result<ScAddress, SaError> {
-        let smart_account_strkey = scaddress_to_strkey(&smart_account)?;
-        let smart_account_redacted = redact_strkey_first5_last5(&smart_account_strkey);
-
+        let smart_account_redacted =
+            redact_strkey_first5_last5(&scaddress_to_strkey(&smart_account)?);
         let context_rule = self
-            .fetch_context_rule_primary(smart_account.clone(), rule_id, source_account_strkey)
+            .fetch_context_rule_primary(smart_account, rule_id, source_account_strkey)
             .await?;
-
-        if context_rule.policies.is_empty() {
-            return Err(SaError::WeightedThresholdNotInstalled {
-                rule_id,
-                smart_account_redacted: RedactedStrkey::from_already_redacted(
-                    smart_account_redacted,
-                ),
-                request_id,
-            });
-        }
-
-        let primary_hashes = self
-            .agreed_policy_hashes(
-                &context_rule.policies,
-                rule_id,
-                &smart_account_redacted,
-                &request_id,
-            )
-            .await?;
-
-        let mut matched_policy_addr: Option<ScAddress> = None;
-        let mut match_count = 0usize;
-        for (opt_hash, policy_addr) in primary_hashes.iter().zip(context_rule.policies.iter()) {
-            let Some(hash) = opt_hash else { continue };
-            let allowlisted = WEIGHTED_THRESHOLD_POLICY_WASM_HASHES
-                .iter()
-                .any(|allowed| allowed == hash);
-            debug!(
-                allowlisted,
-                "identify_weighted_threshold_policy: observed a policy wasm hash"
-            );
-            if allowlisted {
-                match_count += 1;
-                matched_policy_addr = Some(policy_addr.clone());
-            }
-        }
-
-        match match_count {
-            1 => Ok(matched_policy_addr.expect("match_count == 1 guarantees Some")),
-            0 => Err(SaError::WeightedThresholdNotInstalled {
-                rule_id,
-                smart_account_redacted: RedactedStrkey::from_already_redacted(
-                    smart_account_redacted,
-                ),
-                request_id,
-            }),
-            _ => {
-                let count = u32::try_from(primary_hashes.len()).unwrap_or(u32::MAX);
-                Err(SaError::WeightedThresholdPolicyIdentificationFailed {
-                    rule_id,
-                    smart_account_redacted: RedactedStrkey::from_already_redacted(
-                        smart_account_redacted,
-                    ),
-                    observed_policy_count: count,
-                    request_id,
-                })
-            }
-        }
+        self.single_allowlisted_policy(
+            &context_rule,
+            RetunedPolicyKind::WeightedThreshold,
+            &smart_account_redacted,
+            &request_id,
+        )
+        .await
     }
 
     // ── get_weighted_threshold_data ────────────────────────────────────────────
@@ -4503,7 +4490,8 @@ impl SignersManager {
     ///
     /// Acquires the per-rule mutex, then:
     ///
-    /// 1. Identifies the weighted-threshold-policy address.
+    /// 1. Reads the rule from both endpoints, which must agree on it, and
+    ///    identifies its weighted-threshold policy.
     /// 2. Pre-reads the current `threshold` and `signer_weights` (MANDATORY
     ///    pre-flight; the vendored example contract exports both views).
     /// 3. Refuses client-side if `new_threshold == 0` or `new_threshold`
@@ -4544,8 +4532,10 @@ impl SignersManager {
     /// - [`SaError::WeightedThresholdNotInstalled`] /
     ///   [`SaError::WeightedThresholdPolicyIdentificationFailed`]:
     ///   identification failure.
-    /// - [`SaError::NetworkRpcDivergence`]: two-RPC disagreement.
-    /// - [`SaError::DeploymentFailed`]: submission or on-chain rejection.
+    /// - [`SaError::NetworkRpcDivergence`]: two-RPC disagreement on the rule
+    ///   or a policy hash.
+    /// - [`SaError::DeploymentFailed`]: an answer that holds another rule id,
+    ///   or a submission or on-chain rejection.
     pub async fn set_weighted_threshold(
         &self,
         smart_account: ScAddress,
@@ -4661,19 +4651,14 @@ impl SignersManager {
     ) -> Result<(u32, ScAddress, String), SaError> {
         let source_pubkey_strkey = signer_source_strkey(signer).await?;
 
-        let policy_addr = self
-            .identify_weighted_threshold_policy(
-                smart_account.clone(),
+        let (policy_addr, context_rule_scval) = self
+            .rule_policy_to_retune(
+                &smart_account,
                 rule_id,
-                Some(&source_pubkey_strkey),
-                request_id.to_owned(),
+                RetunedPolicyKind::WeightedThreshold,
+                request_id,
             )
             .await?;
-
-        let context_rule = self
-            .fetch_context_rule_primary(smart_account.clone(), rule_id, Some(&source_pubkey_strkey))
-            .await?;
-        let context_rule_scval = context_rule.as_scval();
 
         let view = self
             .get_weighted_threshold_view(
@@ -4751,7 +4736,8 @@ impl SignersManager {
     ///
     /// Acquires the per-rule mutex, then:
     ///
-    /// 1. Identifies the weighted-threshold-policy address.
+    /// 1. Reads the rule from both endpoints, which must agree on it, and
+    ///    identifies its weighted-threshold policy.
     /// 2. Pre-reads the current `threshold` and `signer_weights` (MANDATORY
     ///    pre-flight). The target signer's OLD weight is looked up by
     ///    canonical-key byte-equality (`0` if the signer is absent from the
@@ -4902,19 +4888,14 @@ impl SignersManager {
     ) -> Result<(u32, ScAddress, String), SaError> {
         let source_pubkey_strkey = signer_source_strkey(signer).await?;
 
-        let policy_addr = self
-            .identify_weighted_threshold_policy(
-                smart_account.clone(),
+        let (policy_addr, context_rule_scval) = self
+            .rule_policy_to_retune(
+                &smart_account,
                 rule_id,
-                Some(&source_pubkey_strkey),
-                request_id.to_owned(),
+                RetunedPolicyKind::WeightedThreshold,
+                request_id,
             )
             .await?;
-
-        let context_rule = self
-            .fetch_context_rule_primary(smart_account.clone(), rule_id, Some(&source_pubkey_strkey))
-            .await?;
-        let context_rule_scval = context_rule.as_scval();
 
         let view = self
             .get_weighted_threshold_view(
@@ -5997,16 +5978,11 @@ impl SignersManager {
                     .await?;
                 continue;
             }
-            let rule = decode_context_rule_scval(outcome.map_err(SimulationFailure::into_shown)?)?;
-            if rule.id != rule_id {
-                return Err(SaError::DeploymentFailed {
-                    phase: "simulate",
-                    redacted_reason: "get_context_rule: 'id' is not the requested rule id"
-                        .to_owned(),
-                });
-            }
             return Ok(EndpointRead {
-                rule,
+                rule: decode_requested_rule(
+                    outcome.map_err(SimulationFailure::into_shown)?,
+                    rule_id,
+                )?,
                 ledger,
                 threshold: None,
             });
@@ -6794,8 +6770,8 @@ impl SignersManager {
     /// # Errors
     ///
     /// - [`SaError::DeploymentFailed`]: simulation or decode failure (the
-    ///   rule does not exist, the `ContextRule` ScVal is malformed, or a
-    ///   signer does not decode).
+    ///   rule does not exist, the `ContextRule` ScVal is malformed or holds
+    ///   another rule id, or a signer does not decode).
     pub async fn get_rule_signers(
         &self,
         smart_account: ScAddress,
@@ -6826,7 +6802,7 @@ impl SignersManager {
             self.timeout,
         )
         .await?;
-        decode_context_rule_scval(scval)
+        decode_requested_rule(scval, rule_id)
     }
 
     fn rpc_client(&self, role: RpcEndpointRole) -> &StellarRpcClient {
@@ -7475,6 +7451,14 @@ pub(super) struct PinOverrides {
     /// Admit a contract whose hash is outside the allowlist, recording an
     /// unknown-contract override.
     pub(super) accept_unknown_verifier: bool,
+}
+
+/// The kind of policy a retune changes, each with its own wasm-hash
+/// allowlist and refusals.
+#[derive(Clone, Copy, Debug)]
+enum RetunedPolicyKind {
+    SpendingLimit,
+    WeightedThreshold,
 }
 
 /// A policy of an on-chain `ContextRule`, with the number of policies the
@@ -8487,10 +8471,8 @@ fn compute_post_op_invariant(
 /// Fetches the effective Wasm hash of each `ContractInstance` from one
 /// endpoint.
 ///
-/// Generic over any contract address slice; its consumers are the on-chain
-/// policy identification helpers `identify_spending_limit_policy`,
-/// `identify_weighted_threshold_policy` and `classify_rule_policies`. The two
-/// identify helpers compare aligned results from both endpoints. The
+/// Generic over any contract address slice. `agreed_policy_hashes` compares
+/// aligned results from both endpoints for the policy identifications. The
 /// display-only `classify_rule_policies` uses the primary endpoint.
 ///
 /// Returns `Vec<Option<[u8; 32]>>` **aligned with `keys`**:
@@ -9187,15 +9169,20 @@ pub(super) async fn simulate_read_only_at_ledger_with_client(
 /// signer is kept in full ([`DecodedOnChainSigner`]); the version-2 identity
 /// and the version-1 projection are derived from it. The `raw_scval` field
 /// preserves the verbatim simulation return value so it can be round-tripped
-/// back to the chain as the `context_rule` argument for `set_threshold`
-/// without re-encoding risk.
+/// back to the chain as the `context_rule` argument of the threshold, limit
+/// and weight changes and of the weight read, without re-encoding risk.
 ///
 /// # Round-trip strategy
 ///
-/// `set_threshold(e, threshold, context_rule, smart_account)` reads:
+/// `set_threshold(e, threshold, context_rule, smart_account)` of the
+/// simple-threshold policy reads:
 ///   - `context_rule.id`: storage key for the threshold
 ///   - `context_rule.signers.len()`: upper bound for threshold validation
 ///     (enforced by the threshold policy contract)
+///
+/// `set_spending_limit`, and `set_threshold`, `set_signer_weight` and
+/// `get_signer_weights` of the weighted-threshold policy, read only
+/// `context_rule.id`.
 ///
 /// The exact `ScVal::Map` returned by the `get_context_rule` simulation is
 /// stored and passed through verbatim, preserving byte-identity with the
@@ -9208,7 +9195,8 @@ struct OnChainContextRule {
     /// The attached policies in the rule's order.
     policies: Vec<ScAddress>,
     /// Verbatim `ScVal::Map` from `get_context_rule` simulation, passed through
-    /// as the `context_rule` argument to `set_threshold`.
+    /// as the `context_rule` argument of the threshold, limit and weight
+    /// changes and of the weight read.
     ///
     /// Stores the full on-chain `#[contracttype]` ScVal encoding so the wallet
     /// never re-encodes the 8-field struct off-chain.
@@ -9228,7 +9216,8 @@ impl OnChainContextRule {
     }
 
     /// Returns the verbatim `ScVal::Map` encoding of the ContextRule for use as
-    /// the `context_rule` argument to `set_threshold`.
+    /// the `context_rule` argument of the `get_signer_weights` read in
+    /// `get_weighted_threshold_data`.
     ///
     /// The stored ScVal is the exact value returned by the `get_context_rule`
     /// simulation, produced by the OZ soroban-sdk `#[contracttype]` derive on-chain.
@@ -9461,6 +9450,24 @@ fn decode_context_rule_scval(val: ScVal) -> Result<OnChainContextRule, SaError> 
         policies,
         raw_scval,
     })
+}
+
+/// Decodes the answer to a `get_context_rule` read of rule `rule_id`.
+///
+/// # Errors
+///
+/// [`SaError::DeploymentFailed`] (phase `"simulate"`) as
+/// [`decode_context_rule_scval`] lists, or when the answer holds another
+/// rule id.
+fn decode_requested_rule(val: ScVal, rule_id: u32) -> Result<OnChainContextRule, SaError> {
+    let rule = decode_context_rule_scval(val)?;
+    if rule.id != rule_id {
+        return Err(SaError::DeploymentFailed {
+            phase: "simulate",
+            redacted_reason: "get_context_rule: 'id' is not the requested rule id".to_owned(),
+        });
+    }
+    Ok(rule)
 }
 
 /// Returns the signer count and the policy count of a context rule the shared
