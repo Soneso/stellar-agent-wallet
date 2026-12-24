@@ -61,7 +61,7 @@ In plain terms, an agent connected to the wallet can:
   `allow_opaque_signing = true`.
 - Talk to anchors: start deposits and withdrawals with regulated
   on/off-ramp services (the SEP-6 and SEP-24 standards), handing you the
-  interactive part.
+  interactive part. SEP-24 needs a standard testnet profile.
 - Prove identity: before an authenticated x402 payment, the identity gate
   authenticates to the payee's server with SEP-10, using a fresh ephemeral
   key.

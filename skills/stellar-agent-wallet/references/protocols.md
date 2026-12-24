@@ -76,7 +76,7 @@ Ordinary ephemeral authentication refuses a mainnet passphrase before key genera
 
 ## SEP-6 and SEP-24: anchor deposit/withdraw
 
-SEP-6 discovery is `GET {transfer_server}/info` only. SEP-24 obtains the anchor's interactive URL via `POST .../transactions/{op}/interactive` using a caller-supplied JWT and returns that URL for browser hand-off.
+SEP-6 discovery is `GET {transfer_server}/info` only. SEP-24 obtains the anchor's interactive URL via `POST .../transactions/{op}/interactive` using a caller-supplied JWT and returns that URL for browser hand-off. It works only on standard testnet.
 
 Tool `stellar_sep6_deposit_info` (read-only):
 

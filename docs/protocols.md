@@ -52,7 +52,7 @@ The scope table defines mainnet admission for each build configuration. Public S
 - Spec: SEP-6 (discovery) and SEP-24 (interactive).
 - Capability:
   - SEP-6 discovery is `GET {transfer_server}/info` only: it reads the anchor's capability set and `authentication_required` flags.
-  - SEP-24 interactive obtains the anchor's interactive deposit/withdraw URL via `POST .../transactions/{op}/interactive` (using a SEP-10 or SEP-45 JWT supplied by the caller) and returns that URL to the operator for browser hand-off.
+  - SEP-24 interactive obtains the anchor's interactive deposit/withdraw URL via `POST .../transactions/{op}/interactive` (using a SEP-10 or SEP-45 JWT supplied by the caller) and returns that URL to the operator for browser hand-off. It works only on standard testnet.
 - Side: Client side, privacy-first. Surfaced as the `stellar_sep6_deposit_info` and `stellar_sep24_interactive_url` MCP tools.
 - Refusals and constraints:
   - Structurally incapable of calling `/deposit`, `/withdraw`, `/deposit-exchange`, `/withdraw-exchange`, `/customer` (SEP-12), `/fee`, or `/transaction(s)`.
