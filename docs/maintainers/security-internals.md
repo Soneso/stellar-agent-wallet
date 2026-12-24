@@ -140,7 +140,9 @@ The instance-unavailable reason carries validated context so its text safely
 names the asset and network. It states both possible causes, never deployed
 or not restorable, and explicitly makes no diagnosis. An empty instance read
 alone cannot distinguish those causes. This module performs no instance reads
-or simulations and produces neither simulation nor archived-entry diagnoses.
+or simulations and produces no simulation diagnoses. `validate_sac_payment_data`
+returns `ArchivedEntry` for an indexed key other than the instance or recipient
+balance, after the index order and range checks and before the footprint check.
 
 Every non-None memo receives this fixed refusal:
 
@@ -2081,8 +2083,8 @@ classic cap even when the profile sets `classic_max_fee_per_op_stroops`, refusin
 with `validation.classic_fee_cap_required` when absent. When both exist, the
 smaller value applies and a higher profile value warns. On protected profiles,
 unsigned MCP preparation requires a verified policy before building an envelope.
-Only standard profiles can fall back to `check_classic_fee_cap` without a signed
-policy, using the stored cap if present.
+Only standard profiles can call `check_classic_fee_cap_signed` without a signed
+cap; it then uses the stored cap if present.
 `sep43_fee_check` calls `select_signed_classic_fee_cap` before narrowing `per_op`
 to `u32`, so wide fees cannot bypass a cap. Its protected branches are
 unreachable from the tools, whose sequence refuses protected profiles first.

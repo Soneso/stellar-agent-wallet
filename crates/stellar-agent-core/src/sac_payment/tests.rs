@@ -749,7 +749,11 @@ fn atomic_restoration_indices() {
         for key in [account_key(1), trustline("USD", 3, 1), account_key(9)] {
             footprint(&mut e, vec![], vec![key]);
             indices(&mut e, &[0]);
-            bad_data(&e, &ctx, "nonrestorable key index");
+            assert_eq!(
+                validate(&e, &ctx, None, u32::MAX).err().map(|e| e.code()),
+                Some("validation.contract_payment_archived_entry"),
+                "nonrestorable key index"
+            );
         }
         footprint(&mut e, vec![instance], vec![balance]);
         indices(&mut e, &[]);

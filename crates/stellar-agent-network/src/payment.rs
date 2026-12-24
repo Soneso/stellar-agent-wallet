@@ -21,8 +21,12 @@ use stellar_agent_core::{
             AccountIdentityView, AccountReservesView, OpaqueReason, PolicyEngineV1, ValueEffects,
         },
     },
-    profile::{Profile, ProtectionRequirements, loader::ProfileOrigin, schema::PolicyEngineKind},
+    profile::{
+        Profile, ProtectionRequirements, caip2::Caip2, loader::ProfileOrigin,
+        schema::PolicyEngineKind,
+    },
     protected::verified_policy::VerifiedPolicy,
+    sac_payment::{SacPaymentContext, refuse_contract_destination, refuse_contract_transfer},
 };
 use stellar_xdr::{ClaimableBalanceId::ClaimableBalanceIdTypeV0 as V0, Hash, Memo};
 
@@ -32,7 +36,6 @@ use crate::{
     SubmissionResult, SubmissionSignerKind,
     account::AccountFlagsView,
     builder::ClassicOpBuilder,
-    check_built_fee_cap, check_classic_fee_cap,
     counterparty::{CounterpartyCacheSnapshot, resolver_for_profile},
     cross_check::{
         AccountObservation, ClaimWitnessInputs, ClaimableBalanceObservation, ClassicInputs,
@@ -41,8 +44,8 @@ use crate::{
         claim_trustline_observation, obtain_classic_witness, obtain_classic_witness_bound,
     },
     fees::{
-        check_classic_fee_cap_signed, default_classic_fee, effective_classic_fee_cap,
-        parse_classic_fee_choice, resolve_classic_fee_selection,
+        check_classic_fee_cap_signed, classic_fee_source, default_classic_fee,
+        effective_classic_fee_cap, parse_classic_fee_choice, resolve_classic_fee_selection,
     },
     operation_entry::{
         CanonicalRebuildRequest, EnvelopeFacts, IdentityFacts, build_canonical_provisional,
@@ -385,13 +388,13 @@ impl<'a> Payment<'a> {
     }
 
     /// On a contract recipient, amount errors take precedence.
-    fn contract_destination_refusal(&self) -> Result<(), WalletError> {
+    fn contract_destination_refusal(&self, chain: Caip2) -> Result<(), WalletError> {
         let memo = self.memo_text.is_some()
             || self.memo_id.is_some()
             || self.memo_hash_hex.is_some()
             || self.memo_return_hex.is_some();
-        stellar_agent_core::sac_payment::refuse_contract_destination(self.destination, memo)
-            .map_err(|reason| self.parse_asset_and_amount().err().unwrap_or(reason.into()))
+        contract_intake(chain, None, Some(self.destination), memo, None)
+            .map_err(|refusal| self.parse_asset_and_amount().err().unwrap_or(refusal))
     }
 
     /// Assembles a single payment and reads the destination for policy.
@@ -457,6 +460,35 @@ impl<'a> Payment<'a> {
     }
 }
 
+/// Refuses a payment to a canonical C or W contract before any account read,
+/// approval, nonce, hold, or signing.
+///
+/// `envelope` refuses before `destination`.
+///
+/// # Errors
+/// For `envelope`, the refusals of [`refuse_contract_transfer`] proven for
+/// `asset` on `chain`; without a valid `asset`,
+/// `validation.contract_payment_invalid`. For `destination`, the refusals of
+/// [`refuse_contract_destination`], where `memo` tells whether the request
+/// carries one.
+pub fn contract_intake(
+    chain: Caip2,
+    asset: Option<&Asset>,
+    destination: Option<&str>,
+    memo: bool,
+    envelope: Option<&str>,
+) -> Result<(), WalletError> {
+    if let Some(envelope) = envelope {
+        let context =
+            asset.and_then(|asset| SacPaymentContext::new(chain, intent_asset(asset)).ok());
+        refuse_contract_transfer(envelope, context.as_ref())?;
+    }
+    if let Some(destination) = destination {
+        refuse_contract_destination(destination, memo)?;
+    }
+    Ok(())
+}
+
 fn assemble<E: From<WalletError>>(
     context: &NetworkContext,
     profile: &Profile,
@@ -498,22 +530,6 @@ fn payment_account_address(destination: &str) -> String {
     )
 }
 
-/// Primary facts used for the independent read.
-struct PaymentObservations<'a> {
-    /// The source account view the build or the staged gate read.
-    source_view: &'a AccountView,
-    /// The destination as built; the witness observes its G base account.
-    destination: &'a str,
-    /// The destination view, `None` when the destination does not exist.
-    dest_view: Option<&'a AccountView>,
-    /// The SEP-29 observation.
-    memo: MemoObservation,
-    /// The asset the source sends.
-    asset: &'a Asset,
-    /// The source debit in the send asset's base units.
-    amount_stroops: i64,
-}
-
 struct PaymentWitness {
     amount: Option<(CanonicalAsset, i128)>,
     inputs: ClassicInputs,
@@ -547,30 +563,19 @@ impl PaymentWitness {
     }
 }
 
+/// The witness inputs of a payment. `trustline` resolves only after the source
+/// view is accepted.
 async fn payment_witness_inputs(
-    client: &StellarRpcClient,
-    observed: PaymentObservations<'_>,
-) -> Result<PaymentWitness, WalletError> {
-    let asset = observed.asset.to_canonical()?;
-    let source = AccountObservation::from_view(observed.source_view)?;
-    let trustline = TrustlineObservation::read_send_asset(
-        client,
-        &observed.source_view.account_id,
-        observed.asset,
-    )
-    .await?;
-    Ok(PaymentWitness {
-        amount: Some((asset, i128::from(observed.amount_stroops))),
-        inputs: PayWitnessInputs {
-            source,
-            destination: DestinationObservation::from_view(
-                &payment_account_address(observed.destination),
-                observed.dest_view,
-            ),
-            memo: observed.memo,
-            trustline,
-        }
-        .into(),
+    source: &AccountView,
+    (destination, view): (&str, Option<&AccountView>),
+    memo: MemoObservation,
+    trustline: impl Future<Output = Result<Option<TrustlineObservation>, WalletError>>,
+) -> Result<PayWitnessInputs, WalletError> {
+    Ok(PayWitnessInputs {
+        source: AccountObservation::from_view(source)?,
+        destination: DestinationObservation::from_view(&payment_account_address(destination), view),
+        memo,
+        trustline: trustline.await?,
     })
 }
 
@@ -796,18 +801,18 @@ impl BuiltPaymentEnvelope {
                 destination,
                 ..
             } => {
-                payment_witness_inputs(
-                    client,
-                    PaymentObservations {
-                        source_view: source,
-                        dest_view: self.dest_account_view.as_ref(),
-                        asset,
-                        amount_stroops: *amount_stroops,
-                        memo: *memo_observation,
-                        destination,
-                    },
+                let amount = (asset.to_canonical()?, i128::from(*amount_stroops));
+                let inputs = payment_witness_inputs(
+                    source,
+                    (destination, self.dest_account_view.as_ref()),
+                    *memo_observation,
+                    TrustlineObservation::read_send_asset(client, &source.account_id, asset),
                 )
-                .await
+                .await?;
+                Ok(PaymentWitness {
+                    amount: Some(amount),
+                    inputs: inputs.into(),
+                })
             }
             Details::Claim { record, .. } => Ok(PaymentWitness {
                 amount: None,
@@ -1287,10 +1292,11 @@ impl PaymentSession<'_> {
         let payment = payment
             .map(|(dest, asset, amount)| Asset::parse(&asset).map(|asset| (dest, asset, amount)))
             .transpose()?;
-        check_classic_fee_cap(
+        check_classic_fee_cap_signed(
             fee / CLASSIC_SINGLE_OPERATION_COUNT,
-            stellar_agent_core::error::FeeSource::Envelope,
+            FeeSource::Envelope,
             self.profile,
+            None,
         )?;
         let witness = if let Some((dest, asset, amount_stroops)) = payment {
             let shape = payment_memo_shape(xdr, tool).map_err(|e| {
@@ -1303,18 +1309,18 @@ impl PaymentSession<'_> {
             } else {
                 MemoObservation::NotRead
             };
-            payment_witness_inputs(
-                client,
-                PaymentObservations {
-                    source_view: &source,
-                    dest_view: destination.as_ref(),
-                    destination: &dest,
-                    asset: &asset,
-                    memo,
-                    amount_stroops,
-                },
+            let amount = (asset.to_canonical()?, i128::from(amount_stroops));
+            let inputs = payment_witness_inputs(
+                &source,
+                (&dest, destination.as_ref()),
+                memo,
+                TrustlineObservation::read_send_asset(client, &source.account_id, &asset),
             )
-            .await?
+            .await?;
+            PaymentWitness {
+                amount: Some(amount),
+                inputs: inputs.into(),
+            }
         } else {
             PaymentWitness {
                 amount: None,
@@ -1384,7 +1390,7 @@ impl PaymentSession<'_> {
                     let client;
                     let (built, guards) = match request {
                         Request::Pay(payment) => {
-                            payment.contract_destination_refusal()?;
+                            payment.contract_destination_refusal(context.chain_id)?;
                             if full && payment.source.is_none() {
                                 return Err(WalletError::Validation(
                                     ValidationError::address_check(
@@ -1496,7 +1502,11 @@ impl PaymentSession<'_> {
                     built.check_affordable(fee)?;
                     let trustline = built
                         .check_guards(guards, fee, || {
-                            check_built_fee_cap(fee, built.fee_choice, profile)
+                            let source = classic_fee_source(
+                                built.fee_choice,
+                                default_classic_fee(profile).1,
+                            );
+                            check_classic_fee_cap_signed(fee, source, profile, None)
                         })
                         .await?;
                     let cross_check = if full {
@@ -1525,18 +1535,8 @@ impl PaymentSession<'_> {
                     let (staged, xdr) = xdr;
                     check_envelope_address_forms(xdr)?;
                     if let Staged::Pay(payment) = staged {
-                        let sac = Asset::parse(payment.asset).ok().and_then(|asset| {
-                            stellar_agent_core::sac_payment::SacPaymentContext::new(
-                                context.chain_id,
-                                intent_asset(&asset),
-                            )
-                            .ok()
-                        });
-                        stellar_agent_core::sac_payment::refuse_contract_transfer(
-                            xdr,
-                            sac.as_ref(),
-                        )
-                        .map_err(WalletError::from)?;
+                        let asset = Asset::parse(payment.asset).ok();
+                        contract_intake(context.chain_id, asset.as_ref(), None, false, Some(xdr))?;
                     }
                     init()?;
                     let send = if matches!(mode, Mode::Submit(_)) {
@@ -1841,7 +1841,7 @@ impl<'a> Request<'a> {
         let mut candidate = match self {
             Self::Pay(payment) => {
                 let (asset, amount) = payment.parse_asset_and_amount()?;
-                payment.contract_destination_refusal()?;
+                payment.contract_destination_refusal(network.chain_id)?;
                 (enabled, client, _) = open().await?;
                 reconcile(&client).await?;
                 let inputs = payment.build_inputs(asset, amount)?;
@@ -2882,21 +2882,6 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
                 .map_err(Ledger)?;
             Ok::<_, PreparationError>((view, memo, trustline))
         };
-        let inputs = |source: &AccountView,
-                      address: &str,
-                      destination: Option<&AccountView>,
-                      memo,
-                      trustline| {
-            Ok::<_, PreparationError>(ClassicInputs::from(PayWitnessInputs {
-                source: AccountObservation::from_view(source).map_err(Endpoint)?,
-                destination: DestinationObservation::from_view(
-                    &payment_account_address(address),
-                    destination,
-                ),
-                memo,
-                trustline,
-            }))
-        };
 
         let choice = ClassicFeeChoice::ProfileDefault;
         let stored_fee = || {
@@ -2981,8 +2966,11 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
                     Some(facts) => facts,
                     None => read_facts(address, asset, *memo).await?,
                 };
-                let inputs = inputs(&source, address, dest.as_ref(), memo, line)?;
-                (dest, Observed::Ready(inputs))
+                let line = std::future::ready(Ok(line));
+                let inputs = payment_witness_inputs(&source, (address, dest.as_ref()), memo, line)
+                    .await
+                    .map_err(Endpoint)?;
+                (dest, Observed::Ready(inputs.into()))
             }
         };
         let prepared =

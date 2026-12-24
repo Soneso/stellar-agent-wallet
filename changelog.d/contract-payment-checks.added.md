@@ -1,0 +1,1 @@
+- `stellar_agent_network::payment::contract_intake` checks a request or an envelope for a payment to a contract address. `stellar_agent_network::operation_entry::identity_readings` returns the identity digests of a request for both readings of its fee. `stellar_agent_core::sac_payment::SacPaymentContext::canonical_asset` is public.

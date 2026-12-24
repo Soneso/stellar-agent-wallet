@@ -1,0 +1,1 @@
+- Breaking: `stellar-agent-network` removes `check_built_fee_cap`. Call `stellar_agent_network::fees::check_classic_fee_cap_signed` with the fee source and `None` as the signed cap. This function also refuses a protected profile that has no signed fee cap.

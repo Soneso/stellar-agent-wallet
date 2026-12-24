@@ -7,6 +7,7 @@
 use super::*;
 use crate::fees::{FeeDistribution, FeePercentile};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use std::cell::RefCell;
 use stellar_agent_core::approval::{IntentBase, fixtures::sac_transfer};
 use stellar_agent_core::profile::caip2::Caip2;

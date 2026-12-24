@@ -586,13 +586,15 @@ fn toolset_contract_refusal(
         .iter()
         .any(|key| args.get(key).is_some_and(|value| !value.is_null()));
     let asset = text("asset").and_then(|asset| stellar_agent_network::Asset::parse(asset).ok());
-    super::pay::contract_payment_refusal(
+    stellar_agent_network::payment::contract_intake(
         chain,
-        text("destination").unwrap_or_default(),
+        asset.as_ref(),
+        text("destination"),
         memo,
         text("envelope_xdr"),
-        asset.as_ref(),
     )
+    .err()
+    .map(|refusal| super::common::ledger_err_result(&refusal))
 }
 
 /// Keeps lease clock failures on the wallet error channel.

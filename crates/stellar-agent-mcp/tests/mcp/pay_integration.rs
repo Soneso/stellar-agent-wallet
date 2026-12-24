@@ -6307,6 +6307,21 @@ async fn witness_payment_case(
             .any(|m| m == "sendTransaction"),
         "case {label}: admitted commit must send"
     );
+    // The prepare reads the trustline beside the source, the commit alone.
+    let trustline_key = witness_trustline_entry(label, &source).0;
+    let trustline_reads = primary
+        .received_requests()
+        .await
+        .unwrap_or_else(|| panic!("case {label}: request recording is enabled"))
+        .iter()
+        .filter_map(|request| serde_json::from_slice::<serde_json::Value>(&request.body).ok())
+        .filter(|body| body["params"]["keys"] == serde_json::json!([trustline_key]))
+        .count();
+    assert_eq!(
+        trustline_reads,
+        usize::from(credit),
+        "case {label}: the commit reads the send trustline once"
+    );
     let rows = crate::common::audit_rows_for(&profile, label);
     for kind in ["value_action_pending", "value_action_submitted"] {
         if kind == "value_action_submitted" {
