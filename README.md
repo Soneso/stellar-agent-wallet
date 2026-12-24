@@ -79,7 +79,8 @@ flow, and where keys are kept.
 - Work with anchors, the services that move money onto and off Stellar,
   through the SEP tools of the MCP server. The tools read an anchor's deposit
   and withdrawal options (SEP-6). They also return the link to its interactive
-  deposit or withdrawal flow, which you open in a browser (SEP-24).
+  deposit or withdrawal flow, which you open in a browser (SEP-24). This link
+  is available only on standard testnet.
 - Preview `web+stellar:` request links (SEP-7) with the same MCP tools. They
   also sign through the standard wallet interface (SEP-43), sign and verify
   messages (SEP-53), and discover the SEPs a contract claims (SEP-47). For a

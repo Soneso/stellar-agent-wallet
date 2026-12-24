@@ -33,8 +33,10 @@ For a first-run walkthrough, see [getting-started.md](getting-started.md).
 
 Both builds apply mainnet checks to full payments, claims, sponsored account
 creation and trustline changes on protected testnet. MCP also supports toolset
-payments, x402 and SEP-24. Transaction status requires fresh evidence for
+payments and x402. Transaction status requires fresh evidence for
 protected settlement.
+Mainnet and protected testnet profiles cannot open SEP-24 sessions: no policy
+can enable `stellar_sep24_interactive_url` for them.
 Operator enrollment, binding and policy signatures remain permitted.
 These ceremonies do not establish live provider or browser acceptance evidence.
 

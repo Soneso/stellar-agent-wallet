@@ -4,7 +4,7 @@ Both builds verify protected version 2 policy minimums and selected installation
 bindings. Enabled mainnet starts with read access when `mainnet-write` is off.
 Its writes refuse with `network.mainnet_write_forbidden`.
 Protected testnet applies mainnet checks to payments (including toolset
-payments), direct claims, account creation, trustline changes, x402, SEP-24
+payments), direct claims, account creation, trustline changes, x402
 and settlement in both builds. [Unsupported writes](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/profiles.md#unsupported-writes-on-protected-testnet)
 return `profile.protected_writes_unavailable`. If a standard server finds that
 the stored profile now has mainnet protections, it returns
@@ -1302,7 +1302,7 @@ that `stellar_sep24_interactive_url` consumes; it has no standalone tool.
 | --- | --- | --- |
 | `stellar_sep6_deposit_info` | SEP-6 anchor capability discovery: `GET /info` only. Returns decoded capabilities including `authentication_required` per asset. Never calls `/deposit`, `/withdraw`, or any KYC endpoint. | Read-only. |
 | `stellar_sep7_parse_uri` | Parse an inbound `web+stellar:tx?...` or `web+stellar:pay?...` URI into a structured preview, optionally fetching `stellar.toml` and verifying the ed25519 origin signature. Never auto-signs or auto-POSTs. | Read-only. |
-| `stellar_sep24_interactive_url` | SEP-24 interactive deposit/withdraw hand-off: resolve the transfer server, POST the interactive endpoint with a SEP-10/45 JWT, return the interactive URL, transaction id, and a hand-off note. Never opens or scrapes the URL; never transmits KYC fields. | This tool neither signs nor submits. It has no approval route: when the policy requires approval, it returns `policy.approval_required_unsupported` before any anchor request. Under a last rule that requires approval for every tool, it needs an `allow` rule before that rule, because the first match wins. On a protected profile without write evidence, it returns `network.protected_write_refused` before policy evaluation or any anchor request. This always applies on mainnet in builds without `mainnet-write`. |
+| `stellar_sep24_interactive_url` | SEP-24 interactive deposit/withdraw hand-off: resolve the transfer server, POST the interactive endpoint with a SEP-10/45 JWT, return the interactive URL, transaction id, and a hand-off note. Never opens or scrapes the URL; never transmits KYC fields. | This tool neither signs nor submits. It has no approval route: when the policy requires approval, it returns `policy.approval_required_unsupported` before any anchor request. It works only on standard testnet. There, under a last rule that requires approval for every tool, it needs an `allow` rule before that rule, because the first match wins. Mainnet and protected testnet profiles refuse it before any anchor request: with `network.protected_write_refused` without write evidence, as on mainnet in builds without `mainnet-write`, and with `policy.deny.no_matching_rule` otherwise, because no policy can enable this tool for them. |
 
 Arguments:
 
