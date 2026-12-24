@@ -25,6 +25,8 @@
 //! When `anchor_domain` is `None` (direct URL input), the URL must be HTTPS
 //! and the host must be a public FQDN (≥2 labels, not an IP address).
 //!
+//! In both modes the URL must contain no username or password.
+//!
 //! # PSL-free
 //!
 //! No `publicsuffix` dependency.  The trust anchor is the operator-typed
@@ -42,15 +44,17 @@ use crate::error::AnchorError;
 /// When `anchor_domain` is `Some(domain)`, asserts:
 /// - `domain` is a valid lowercase LDH public FQDN (≥2 labels, not an IP).
 ///   An empty, single-label, or syntactically invalid domain is rejected with
-///   [`AnchorError::InvalidAnchorDomain`] before any URL parse is attempted.
+///   [`AnchorError::InvalidAnchorDomain`] before the host is compared with it.
 ///   This prevents degenerate suffix matches (e.g. `Some("")` → `"."` suffix
 ///   that matches every host ending in `.`).
 /// - The URL is HTTPS.
+/// - The URL contains no username or password.
 /// - The URL host equals `domain` OR ends with `".{domain}"` (subdomain).
 ///   The LEADING DOT prevents `evil-anchor.org` from matching `anchor.org`.
 ///
 /// When `anchor_domain` is `None` (direct URL input), asserts:
 /// - The URL is HTTPS.
+/// - The URL contains no username or password.
 /// - The URL host is a public FQDN (≥2 labels, not an IP address).
 ///
 /// # Errors
@@ -58,7 +62,8 @@ use crate::error::AnchorError;
 /// - [`AnchorError::InvalidAnchorDomain`]: supplied `anchor_domain` is empty,
 ///   a single label, an IP address, or otherwise invalid as a public FQDN.
 /// - [`AnchorError::InvalidDirectUrl`]: URL is not HTTPS, cannot be parsed,
-///   or (in `None` mode) the host is an IP or single-label name.
+///   contains a username or password, or (in `None` mode) the host is an IP
+///   or single-label name.
 /// - [`AnchorError::TransferServerHostMismatch`]: host does not match the
 ///   anchor domain or any subdomain of it.
 // `mod ssrf` is `pub(crate)` in production and `pub` under `test-helpers` in
@@ -76,6 +81,13 @@ pub fn assert_same_domain_or_https_fqdn(
     if parsed.scheme() != "https" {
         return Err(AnchorError::InvalidDirectUrl {
             detail: "transfer server URL must use https://".to_owned(),
+        });
+    }
+
+    // reqwest sends a username or password as an `Authorization: Basic` header.
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AnchorError::InvalidDirectUrl {
+            detail: "transfer server URL must not contain a username or password".to_owned(),
         });
     }
 
@@ -153,6 +165,27 @@ mod tests {
         }
         let error = assert_same_domain_or_https_fqdn("https://192.0.2.7", None).unwrap_err();
         assert_no_marker(&error, "192.0.2.7");
+    }
+
+    /// The exact detail also proves that the error does not repeat the URL.
+    #[test]
+    fn url_with_username_or_password_is_rejected() {
+        for url in [
+            "https://user@anchor.example",
+            "https://:secret@anchor.example",
+        ] {
+            for domain in [None, Some("anchor.example")] {
+                let result = assert_same_domain_or_https_fqdn(url, domain);
+                assert!(
+                    matches!(
+                        &result,
+                        Err(AnchorError::InvalidDirectUrl { detail })
+                            if detail == "transfer server URL must not contain a username or password"
+                    ),
+                    "{url} with domain {domain:?} must be rejected; got: {result:?}"
+                );
+            }
+        }
     }
 
     // ── Same-domain SSRF bind tests ───────────────────────────────────────────

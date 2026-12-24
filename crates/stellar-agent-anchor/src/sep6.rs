@@ -166,7 +166,8 @@ pub struct Sep6Info {
 ///   not equal `anchor_domain` or a subdomain of it (same-domain SSRF bind).
 /// - [`AnchorError::InvalidDirectUrl`]: direct `transfer_server` URL (no
 ///   `anchor_domain`) is non-HTTPS, is an IP address, or is a single-label
-///   hostname.
+///   hostname; or the URL contains a username or password, with or without
+///   an `anchor_domain`.
 /// - [`AnchorError::AnchorFetchFailed`]: transport failure.
 /// - [`AnchorError::HttpStatusError`]: anchor returned non-200 HTTP status.
 /// - [`AnchorError::AnchorResponseDecodeFailed`]: body exceeds cap or JSON

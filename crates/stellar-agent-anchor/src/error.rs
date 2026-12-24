@@ -84,7 +84,8 @@ pub enum AnchorError {
     },
 
     /// An anchor URL supplied directly (without an anchor domain) uses a
-    /// non-HTTPS scheme or is not a valid URL.
+    /// non-HTTPS scheme or is not a valid URL; or an anchor URL contains a
+    /// username or password, with or without an anchor domain.
     #[error("direct transfer server URL is invalid or non-HTTPS: {detail}")]
     InvalidDirectUrl {
         /// Description of the validation failure.
