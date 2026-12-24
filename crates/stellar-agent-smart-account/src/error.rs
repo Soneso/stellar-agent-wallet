@@ -214,7 +214,7 @@ fn after_transaction_suffix(tx_hash: &Option<String>) -> String {
 }
 
 /// Byte cap of [`SaError::PinCheckUnavailable`]'s `reason`.
-pub const PIN_CHECK_REASON_MAX_BYTES: usize = 256;
+pub const PIN_CHECK_REASON_MAX_BYTES: usize = 1024;
 
 const TRUNCATION_ELLIPSIS: &str = "...";
 
@@ -255,7 +255,7 @@ pub const BASELINE_WRITE_STAGES: [&str; 2] =
 
 /// Byte cap of the `reason` of [`SaError::BaselineWriteFailed`] and
 /// [`SaError::PinRecordWriteFailed`].
-pub const BASELINE_WRITE_REASON_MAX_BYTES: usize = 256;
+pub const BASELINE_WRITE_REASON_MAX_BYTES: usize = 1024;
 
 /// Builds the `reason` of a [`SaError::BaselineWriteFailed`] at stage
 /// `observe`, or of a [`SaError::PinRecordWriteFailed`] whose record could not
@@ -1081,7 +1081,9 @@ pub enum SaError {
         max_horizon: u32,
     },
 
-    /// Deployment failed at one of seven phases.
+    /// A smart-account operation failed at one of seven phases.
+    ///
+    /// Deployments, contract calls and read-only simulations report this variant.
     ///
     /// The `phase` discriminator tells the operator whether the failure occurred
     /// pre-submission (build / simulate), at wasm-upload, at contract-creation,
@@ -1118,10 +1120,10 @@ pub enum SaError {
     /// contain at most eight hex characters, except for the expected hash in
     /// `post_deploy_verification`, which uses eight bytes (16 hex characters)
     /// beside the redacted contract address.
-    #[error("smart-account deployment failed at phase {phase}: {redacted_reason}")]
+    #[error("smart-account operation failed at phase {phase}: {redacted_reason}")]
     #[serde(rename = "sa.deployment_failed")]
     DeploymentFailed {
-        /// Deployment phase in which the failure occurred.
+        /// Phase in which the failure occurred.
         ///
         /// Closed compile-time 7-value set; see variant-level rustdoc for the
         /// full enumeration. The field uses `&'static str` for zero-allocation
@@ -2533,7 +2535,9 @@ pub enum SaError {
     ///
     /// `redacted_reason` MUST NOT contain full C-strkeys; apply
     /// `stellar_agent_core::observability::redact_strkey_first5_last5` at
-    /// the call site.
+    /// the call site. A wrapped failure of the submit flow reads
+    /// `submit error: <wire code>: <message>` and passes through
+    /// `stellar_agent_core::audit_log::entry::redact_decision_reason` as a whole.
     #[error("multicall bundle failed at phase '{phase}': {redacted_reason}")]
     #[serde(rename = "sa.multicall_failed")]
     MulticallFailed {
@@ -2621,10 +2625,7 @@ pub enum SaError {
     /// `failure_reason` is a typed discriminator identifying the OZ-level cause.
     ///
     /// Wire-code is `sa.timelock_cancel_failed`.
-    #[error(
-        "timelock cancel failed ({failure_reason}): {redacted_reason}; operation_id must identify \
-         a pending scheduled operation"
-    )]
+    #[error("timelock cancel failed ({failure_reason}): {redacted_reason}")]
     #[serde(rename = "sa.timelock_cancel_failed")]
     TimelockCancelFailed {
         /// Typed discriminator identifying the cancel failure sub-cause.
@@ -5358,8 +5359,33 @@ mod tests {
         }
     }
 
+    /// A failed read through an endpoint with a host name of 253 characters,
+    /// the longest that DNS permits, and a text past its own bound.
+    fn failed_read_of_a_long_host() -> SaError {
+        let host = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        );
+        assert_eq!(host.len(), 253);
+        let unreachable = stellar_agent_core::error::NetworkError::RpcUnreachable {
+            url: format!("https://{host}:65535"),
+            reason: format!(
+                "getLedgerEntries failed: {}",
+                stellar_agent_network::quote_server_text(&"\"".repeat(1_000))
+            ),
+        };
+        SaError::DeploymentFailed {
+            phase: "simulate",
+            redacted_reason: format!("secondary {unreachable}"),
+        }
+    }
+
     /// The pin-check reason leads with the inner wire code, carries the
-    /// inner Display, and is capped at `PIN_CHECK_REASON_MAX_BYTES`.
+    /// inner Display, keeps the closing quote of a long endpoint text, and is
+    /// capped at `PIN_CHECK_REASON_MAX_BYTES`.
     #[test]
     fn pin_check_reason_carries_the_inner_code_and_is_capped() {
         let inner = SaError::MultiplePinnedHashesUnsupported {
@@ -5375,13 +5401,18 @@ mod tests {
             "{reason}"
         );
 
+        let read = failed_read_of_a_long_host();
+        let reason = pin_check_reason(&read);
+        assert_eq!(reason, format!("sa.deployment_failed: {read}"));
+        assert!(reason.ends_with(r#"\"\""..."#), "{reason}");
+
         let long = SaError::DeploymentFailed {
             phase: "simulate",
-            redacted_reason: "r".repeat(1_000),
+            redacted_reason: "r".repeat(4_096),
         };
         let reason = pin_check_reason(&long);
         assert!(reason.starts_with("sa.deployment_failed: "), "{reason}");
-        assert!(reason.len() <= PIN_CHECK_REASON_MAX_BYTES);
+        assert_eq!(reason.len(), 1024);
         assert!(reason.ends_with("..."));
     }
 
@@ -6486,16 +6517,25 @@ mod tests {
         );
     }
 
-    /// The observe-stage reason leads with the inner wire code and is capped.
+    /// The observe-stage reason leads with the inner wire code, keeps the
+    /// closing quote of a long endpoint text, and is capped.
     #[test]
     fn baseline_observe_reason_carries_the_inner_code_and_is_capped() {
-        let inner = SaError::DeploymentFailed {
-            phase: "simulate",
-            redacted_reason: "x".repeat(4 * BASELINE_WRITE_REASON_MAX_BYTES),
+        let read = failed_read_of_a_long_host();
+        let reason = baseline_observe_reason(&read);
+        assert_eq!(reason, format!("sa.deployment_failed: {read}"));
+        assert!(reason.ends_with(r#"\"\""..."#), "{reason}");
+
+        let inner = SaError::AuthEntryConstructionFailed {
+            stage: "context_rule_ids",
+            redacted_reason: "x".repeat(4_096),
         };
         let reason = baseline_observe_reason(&inner);
-        assert!(reason.starts_with("sa.deployment_failed: "), "{reason}");
-        assert!(reason.len() <= BASELINE_WRITE_REASON_MAX_BYTES);
+        assert!(
+            reason.starts_with("sa.auth_entry_construction_failed: "),
+            "{reason}"
+        );
+        assert_eq!(reason.len(), 1024);
         assert!(reason.ends_with("..."));
     }
 

@@ -70,7 +70,7 @@
 
 use sha2::{Digest as _, Sha256};
 use stellar_agent_network::{
-    StellarRpcClient, fetch_account,
+    StellarRpcClient, fetch_account, quote_server_text,
     signing::Signer,
     signing::SorobanAuthPayload,
     signing::envelope_signing::attach_signature,
@@ -345,7 +345,11 @@ pub(crate) async fn submit_timelock_invoke_described(
     let server = Client::new(args.primary_rpc_url).map_err(|e| {
         auth_err(
             "auth_payload",
-            format!("{}: RPC Client construction failed: {e}", args.op_label),
+            format!(
+                "{}: RPC Client construction failed: {}",
+                args.op_label,
+                quote_server_text(&e.to_string())
+            ),
         )
     })?;
 
@@ -437,7 +441,7 @@ pub(crate) async fn submit_timelock_invoke_described(
             pre_submit_budget,
             "simulate_recovery",
             None,
-            |e| format!("simulate_transaction_envelope failed: {e}"),
+            "simulate_transaction_envelope failed",
         )
         .await?;
         validate_latest_ledger(sim_response.latest_ledger)?;
@@ -714,12 +718,10 @@ pub(crate) async fn submit_timelock_invoke_described(
             pre_submit_budget,
             "simulate_resim",
             signs_entries.then_some(&mut sent),
-            |e| {
-                format!(
-                    "{}: re-simulate simulate_transaction_envelope failed: {e}",
-                    args.op_label
-                )
-            },
+            &format!(
+                "{}: re-simulate simulate_transaction_envelope failed",
+                args.op_label
+            ),
         )
         .await?;
 
@@ -1435,7 +1437,7 @@ mod tests {
                         {
                             return ResponseTemplate::new(200).set_body_json(json!({
                                 "jsonrpc": "2.0", "id": body["id"],
-                                "error": {"code": -32004, "message": "preflight queue full"}
+                                "error": {"code": -32004, "message": crate::managers::rules::event_reason_tests::long_endpoint_message()}
                             }));
                         }
                         let TransactionEnvelope::Tx(tx) = TransactionEnvelope::from_xdr_base64(
@@ -2652,10 +2654,20 @@ mod tests {
                         } else {
                             let error = outcome.result.as_ref().unwrap_err();
                             assert_simulation_request(error, ledger);
-                            assert!(
-                                auth_payload_reason(error)
-                                    .contains("simulate_transaction_envelope failed: "),
-                                "{stage}: {error:?}"
+                            let words = match stage {
+                                "initial" => "schedule: simulate_transaction_envelope failed",
+                                "recovery" => "simulate_transaction_envelope failed",
+                                _ => "schedule: re-simulate simulate_transaction_envelope failed",
+                            };
+                            assert_eq!(
+                                auth_payload_reason(error),
+                                format!(
+                                    "{words}: {}",
+                                    crate::managers::rules::event_reason_tests::quoted_long_error(
+                                        -32004
+                                    )
+                                ),
+                                "{stage}"
                             );
                             assert_eq!(primary.simulations.load(Ordering::SeqCst), start + 3);
                             assert_eq!(primary.sends().await, 0);

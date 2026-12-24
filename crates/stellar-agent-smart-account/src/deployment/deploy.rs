@@ -1067,7 +1067,8 @@ pub(crate) mod tests {
     }
 
     pub(crate) struct DeployRpcMockConfig {
-        pub(crate) wasm_on_chain: bool,
+        /// `None` fails the read of the contract code.
+        pub(crate) wasm_on_chain: Option<bool>,
         pub(crate) contract_data: MockContractDataBehavior,
         pub(crate) simulate: MockSimBehavior,
         pub(crate) send: MockSendBehavior,
@@ -1089,6 +1090,16 @@ pub(crate) mod tests {
                 let body: serde_json::Value = request.body_json().unwrap();
                 let method = body["method"].as_str().unwrap();
                 let mut delay: Option<Duration> = None;
+                let rpc_error = |code: i32| {
+                    wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "error": {
+                            "code": code,
+                            "message": crate::managers::rules::event_reason_tests::long_endpoint_message()
+                        }
+                    }))
+                };
                 let result = match method {
                     "getLedgerEntries" => {
                         let key_b64 = body["params"]["keys"][0].as_str().unwrap();
@@ -1103,8 +1114,8 @@ pub(crate) mod tests {
                                     &[&source],
                                 )
                             }
-                            LedgerKey::ContractCode(_) => {
-                                if config.wasm_on_chain {
+                            LedgerKey::ContractCode(_) => match config.wasm_on_chain {
+                                Some(true) => {
                                     let source =
                                         stellar_agent_test_support::signed_envelope::account_id_for_seed(
                                             [0x61; 32],
@@ -1112,10 +1123,12 @@ pub(crate) mod tests {
                                     stellar_agent_test_support::signed_envelope::ledger_entries_result_for(
                                         &[&source],
                                     )
-                                } else {
+                                }
+                                Some(false) => {
                                     serde_json::json!({"entries": [], "latestLedger": 100})
                                 }
-                            }
+                                None => return rpc_error(-32000),
+                            },
                             LedgerKey::ContractData(_) => match &config.contract_data {
                                 MockContractDataBehavior::Empty => {
                                     serde_json::json!({"entries": [], "latestLedger": 1001})
@@ -1131,18 +1144,7 @@ pub(crate) mod tests {
                                         "latestLedger": 1001
                                     })
                                 }
-                                MockContractDataBehavior::RpcError => {
-                                    return wiremock::ResponseTemplate::new(200).set_body_json(
-                                        serde_json::json!({
-                                            "jsonrpc": "2.0",
-                                            "id": body["id"],
-                                            "error": {
-                                                "code": -32000,
-                                                "message": "mock contract-instance rpc error"
-                                            }
-                                        }),
-                                    );
-                                }
+                                MockContractDataBehavior::RpcError => return rpc_error(-32000),
                             },
                             other => panic!("unexpected ledger key {other:?}"),
                         }
@@ -1162,13 +1164,7 @@ pub(crate) mod tests {
                         } => {
                             let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             if n < *busy {
-                                return wiremock::ResponseTemplate::new(200).set_body_json(
-                                    serde_json::json!({
-                                        "jsonrpc": "2.0",
-                                        "id": body["id"],
-                                        "error": {"code": -32004, "message": "preflight queue full"}
-                                    }),
-                                );
+                                return rpc_error(-32004);
                             }
                             if *delayed {
                                 delay = Some(Duration::from_secs(3));
@@ -1314,7 +1310,7 @@ pub(crate) mod tests {
                 mount_deploy_rpc_mock(
                     &server,
                     DeployRpcMockConfig {
-                        wasm_on_chain: !upload,
+                        wasm_on_chain: Some(!upload),
                         contract_data: MockContractDataBehavior::Empty,
                         simulate: MockSimBehavior::Normal {
                             busy,
@@ -1362,15 +1358,20 @@ pub(crate) mod tests {
                     }
                 }
                 if busy == 4 {
-                    assert!(
-                        matches!(
-                            error,
-                            SaError::DeploymentFailed {
-                                phase: "simulate",
-                                ..
-                            }
-                        ),
-                        "{error:?}"
+                    let SaError::DeploymentFailed {
+                        phase: "simulate",
+                        redacted_reason,
+                    } = &error
+                    else {
+                        panic!("expected a simulate refusal, got {error:?}")
+                    };
+                    assert_eq!(
+                        redacted_reason,
+                        &format!(
+                            "{} simulate_transaction_envelope failed: {}",
+                            if upload { "upload" } else { "deploy" },
+                            crate::managers::rules::event_reason_tests::quoted_long_error(-32004)
+                        )
                     );
                 } else {
                     assert_eq!(

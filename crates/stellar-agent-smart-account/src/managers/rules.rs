@@ -14258,6 +14258,26 @@ pub(crate) mod event_reason_tests {
         result
     }
 
+    /// An endpoint's error message that names a contract address and runs past
+    /// the bound of a quoted text.
+    pub(crate) fn long_endpoint_message() -> String {
+        format!(
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM: {}",
+            "preflight queue full ".repeat(20)
+        )
+    }
+
+    /// The JSON-RPC error `code` with [`long_endpoint_message`] as a message of
+    /// the wallet shows it: quoted once, with the address shortened and 200
+    /// characters inside the quotes.
+    pub(crate) fn quoted_long_error(code: i32) -> String {
+        let text = format!(
+            r#"ErrorObject {{ code: ServerError({code}), message: \"CAAAA...AD2KM: {}"#,
+            "preflight queue full ".repeat(20)
+        );
+        format!("\"{}\"...", &text[..200])
+    }
+
     /// The next `count` simulation requests receive a busy reply.
     pub(crate) async fn busy_replies(server: &wiremock::MockServer, count: u64) {
         wiremock::Mock::given(wiremock::matchers::body_partial_json(serde_json::json!({
@@ -14267,7 +14287,7 @@ pub(crate) mod event_reason_tests {
             let body: serde_json::Value = request.body_json().unwrap();
             wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "jsonrpc": "2.0", "id": body["id"],
-                "error": {"code": -32004, "message": "preflight queue full"}
+                "error": {"code": -32004, "message": long_endpoint_message()}
             }))
         })
         .with_priority(1)
@@ -14297,7 +14317,7 @@ pub(crate) mod event_reason_tests {
                 assert!(matches!(result, Ok(7)), "{result:?}");
             } else {
                 assert!(
-                    matches!(result, Err(SaError::AuthEntryConstructionFailed { stage: "auth_payload", ref redacted_reason }) if redacted_reason.starts_with("simulate_transaction_envelope failed: ")),
+                    matches!(result, Err(SaError::AuthEntryConstructionFailed { stage: "auth_payload", ref redacted_reason }) if *redacted_reason == format!("simulate_transaction_envelope failed: {}", quoted_long_error(-32004))),
                     "{result:?}"
                 );
             }

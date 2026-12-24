@@ -1,0 +1,4 @@
+- `sa.multicall_failed` shows the wire code and the reason of the inner error after `submit error:`. For a resource fee above the limit, the reason names the limit.
+- The message of `sa.deployment_failed` reads `smart-account operation failed at phase …`, because calls and reads other than deployments report this code.
+- `smart-account timelock cancel` asks for an `operation_id` of a pending operation only when the error carries the timelock contract's code for a wrong operation state.
+- The reasons of `sa.pin_check_unavailable` and `sa.baseline_write_failed` hold up to 1024 bytes, so a long endpoint message keeps its closing quote, even with a long host name.

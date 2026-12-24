@@ -587,7 +587,9 @@ fn shown_failure(
 ///
 /// Mainnet, policy, intent, and ledger witness refusals keep their codes.
 /// Every other error becomes
-/// [`SaError::TimelockCancelFailed`], classified from its text error.
+/// [`SaError::TimelockCancelFailed`], classified from its text error. For
+/// [`TimelockCancelFailureReason::InvalidOperationState`] the reason ends with
+/// the check on `operation_id`.
 fn cancel_submit_error(e: impl Into<TimelockSubmitFailure>, request_id: &str) -> SaError {
     let f = e.into();
     if keeps_its_wire_code(f.text_error()) {
@@ -596,7 +598,10 @@ fn cancel_submit_error(e: impl Into<TimelockSubmitFailure>, request_id: &str) ->
 
     let reason = f.text_error().inner().to_string();
     let classified = classify_cancel_error(&reason);
-    shown_failure(f, &reason, |redacted_reason| {
+    shown_failure(f, &reason, |mut redacted_reason| {
+        if classified == TimelockCancelFailureReason::InvalidOperationState {
+            redacted_reason.push_str("; operation_id must identify a pending scheduled operation");
+        }
         SaError::TimelockCancelFailed {
             failure_reason: classified,
             redacted_reason,

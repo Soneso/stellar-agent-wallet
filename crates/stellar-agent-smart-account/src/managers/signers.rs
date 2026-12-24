@@ -113,7 +113,7 @@ use stellar_agent_core::scval::scval_variant_name;
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
 use stellar_agent_core::timefmt::now_unix_ms;
 use stellar_agent_network::signing::Signer;
-use stellar_agent_network::{StellarRpcClient, fetch_account};
+use stellar_agent_network::{StellarRpcClient, fetch_account, quote_server_text};
 use stellar_baselib::account::{Account as BaselibAccount, AccountBehavior};
 use stellar_baselib::transaction::TransactionBehavior;
 use stellar_baselib::transaction_builder::{TransactionBuilder, TransactionBuilderBehavior};
@@ -9107,8 +9107,12 @@ pub(super) async fn simulate_read_only_at_ledger_with_client(
     tx_builder.add_operation(op);
     let tx_for_simulate = tx_builder.build_for_simulation();
 
-    let server = Client::new(rpc_url)
-        .map_err(|e| auth_payload_err(format!("RPC Client construction failed: {e}")))?;
+    let server = Client::new(rpc_url).map_err(|e| {
+        auth_payload_err(format!(
+            "RPC Client construction failed: {}",
+            quote_server_text(&e.to_string())
+        ))
+    })?;
 
     let sim_envelope = tx_for_simulate
         .to_envelope()
@@ -9125,7 +9129,7 @@ pub(super) async fn simulate_read_only_at_ledger_with_client(
             .await
             .map_err(|_| auth_payload_err("simulate_transaction_envelope timed out".to_owned()))?
             .map_err(|e| match e {
-                stellar_agent_network::retry::BusyRetryError::Rpc(e) => {
+                stellar_agent_network::retry::BusyRetryError::Rpc(_) => {
                     auth_payload_err(format!("simulate_transaction_envelope failed: {e}"))
                 }
                 stellar_agent_network::retry::BusyRetryError::Expired => {
@@ -9952,7 +9956,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn ledger_read_simulate_retries_busy() {
         use crate::managers::rules::event_reason_tests::{
-            SMART_ACCOUNT, address, busy_replies, read_only_server, successful_read_result,
+            SMART_ACCOUNT, address, busy_replies, quoted_long_error, read_only_server,
+            successful_read_result,
         };
         let source = stellar_strkey::ed25519::PublicKey([7; 32]).to_string();
         let server = read_only_server(&source, successful_read_result()).await;
@@ -9976,7 +9981,7 @@ pub(crate) mod tests {
         );
         let error = busy_ledger_read(Duration::from_secs(30), 4, false).await;
         assert!(
-            matches!(error, SaError::AuthEntryConstructionFailed { stage: "auth_payload", ref redacted_reason } if redacted_reason.starts_with("simulate_transaction_envelope failed: ")),
+            matches!(error, SaError::AuthEntryConstructionFailed { stage: "auth_payload", ref redacted_reason } if *redacted_reason == format!("simulate_transaction_envelope failed: {}", quoted_long_error(-32004))),
             "{error:?}"
         );
         let error = busy_ledger_read(Duration::from_secs(2), 1, true).await;
@@ -10642,9 +10647,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// A budget refusal renders the behind read as history, and the capped
-    /// `sa.baseline_write_failed` reason keeps that read whole at the largest
-    /// ledgers, the budget clause after it.
+    /// A budget refusal renders the behind read as history, and the
+    /// `sa.baseline_write_failed` reason holds it whole at the largest ledgers.
     #[test]
     fn a_budget_refusal_keeps_the_behind_read_within_the_reason_cap() {
         let behind = BehindRead {
@@ -10658,19 +10662,14 @@ pub(crate) mod tests {
             "get_context_rule (secondary) was last seen at latestLedger 4294967294, below \
              the confirmation ledger 4294967295"
         );
-        let reason = baseline_observe_reason(&behind.refusal(
-            "the confirmation_recording budget of 600000 ms leaves no time for another read",
-        ));
-        // The premise: the full reason exceeds the cap, so the cap cuts it.
         assert_eq!(
-            reason.len(),
-            crate::error::BASELINE_WRITE_REASON_MAX_BYTES,
-            "{reason}"
-        );
-        assert!(reason.ends_with("..."), "{reason}");
-        assert!(
-            reason.starts_with("sa.deployment_failed: ") && reason.contains(&behind.to_string()),
-            "{reason}"
+            baseline_observe_reason(&behind.refusal(
+                "the confirmation_recording budget of 600000 ms leaves no time for another read",
+            )),
+            "sa.deployment_failed: smart-account operation failed at phase simulate: \
+             get_context_rule (secondary) was last seen at latestLedger 4294967294, below the \
+             confirmation ledger 4294967295; the confirmation_recording budget of 600000 ms \
+             leaves no time for another read"
         );
     }
 
@@ -13224,8 +13223,16 @@ pub(crate) mod tests {
         );
         let result = SignersManager::new(config);
         match result {
-            Err(SaError::AuthEntryConstructionFailed { stage, .. }) => {
+            Err(SaError::AuthEntryConstructionFailed {
+                stage,
+                redacted_reason,
+            }) => {
                 assert_eq!(stage, "auth_payload", "error stage must be 'auth_payload'");
+                assert_eq!(
+                    redacted_reason,
+                    "StellarRpcClient construction failed for <invalid-url>: RPC endpoint \
+                     '<invalid-url>' is unreachable: \"invalid rpc url: invalid uri character\""
+                );
             }
             other => panic!("expected AuthEntryConstructionFailed, got: {other:?}"),
         }

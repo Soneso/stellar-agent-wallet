@@ -1638,7 +1638,7 @@ pub(crate) async fn resimulate_with_signed_auth(
         budget,
         "simulate_resimulate",
         Some(sent),
-        |e| format!("re-simulate: simulate_transaction_envelope failed: {e}"),
+        "re-simulate: simulate_transaction_envelope failed",
     )
     .await?;
 
@@ -4154,7 +4154,8 @@ mod tests {
     #[tokio::test]
     async fn busy_resimulation_fails_as_transport() {
         use crate::managers::rules::event_reason_tests::{
-            RPC30_ERROR, busy_replies, read_only_server, refusal_result, rpc30_events,
+            RPC30_ERROR, busy_replies, quoted_long_error, read_only_server, refusal_result,
+            rpc30_events,
         };
         use stellar_agent_network::retry::SIMULATE_BUSY_ATTEMPTS;
         let source = stellar_strkey::ed25519::PublicKey([7; 32]).to_string();
@@ -4179,8 +4180,11 @@ mod tests {
                         error,
                         SaError::AuthEntryConstructionFailed {
                             stage: "auth_payload",
-                            ..
-                        }
+                            ref redacted_reason,
+                        } if *redacted_reason == format!(
+                            "re-simulate: simulate_transaction_envelope failed: {}",
+                            quoted_long_error(-32004)
+                        )
                     ),
                     "{error:?}"
                 );

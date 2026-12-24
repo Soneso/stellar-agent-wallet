@@ -14,8 +14,8 @@ use stellar_agent_core::rpc_budget::{
 use stellar_agent_network::retry::{BusyRetryError, retry_preflight_busy};
 use stellar_agent_network::simulated_resources::{FeeCeiling, check_simulated_resources};
 use stellar_agent_network::{
-    StellarRpcClient, SubmissionResult, fetch_account, signing::envelope_signing::attach_signature,
-    submit_transaction_and_wait,
+    StellarRpcClient, SubmissionResult, fetch_account, quote_server_text,
+    signing::envelope_signing::attach_signature, submit_transaction_and_wait,
 };
 use stellar_baselib::account::{Account as BaselibAccount, AccountBehavior};
 use stellar_baselib::transaction::{Transaction, TransactionBehavior};
@@ -409,7 +409,10 @@ impl DeployClients {
     pub(super) fn new(rpc_url: &str, timeout: Duration) -> Result<Self, SaError> {
         let rpc_server = Client::new(rpc_url).map_err(|e| SaError::DeploymentFailed {
             phase: "build",
-            redacted_reason: format!("rpc-server construction failed: {e}"),
+            redacted_reason: format!(
+                "rpc-server construction failed: {}",
+                quote_server_text(&e.to_string())
+            ),
         })?;
         let mut network_client =
             StellarRpcClient::new(rpc_url).map_err(|e| SaError::DeploymentFailed {
@@ -543,7 +546,7 @@ async fn simulate_prepare_sign_submit(
     .await
     .map_err(|elapsed| map_budget_elapsed(elapsed, "simulate"))?
     .map_err(|e| match e {
-        BusyRetryError::Rpc(e) => SaError::DeploymentFailed {
+        BusyRetryError::Rpc(_) => SaError::DeploymentFailed {
             phase: "simulate",
             redacted_reason: format!("{step_label} simulate_transaction_envelope failed: {e}"),
         },
@@ -723,7 +726,10 @@ pub(super) async fn ensure_wasm_uploaded(
     .map_err(|elapsed| map_budget_elapsed(elapsed, "build"))?
     .map_err(|e| SaError::DeploymentFailed {
         phase: "build",
-        redacted_reason: format!("getLedgerEntries (wasm pre-flight) failed: {e}"),
+        redacted_reason: format!(
+            "getLedgerEntries (wasm pre-flight) failed: {}",
+            quote_server_text(&e.to_string())
+        ),
     })?;
 
     let wasm_already_on_chain = wasm_query_resp
@@ -877,11 +883,15 @@ pub(super) async fn verify_deployed_instance(
     .map_err(|elapsed| map_budget_elapsed(elapsed, "post_deploy_verification"))?
     .map_err(|e| SaError::DeploymentFailed {
         phase: "post_deploy_verification",
-        redacted_reason: if profile.is_smart_account() {
-            format!("get_ledger_entries (post-deploy) failed: {e}")
-        } else {
-            format!("getLedgerEntries (post-deploy verify) failed: {e}")
-        },
+        redacted_reason: format!(
+            "{} failed: {}",
+            if profile.is_smart_account() {
+                "get_ledger_entries (post-deploy)"
+            } else {
+                "getLedgerEntries (post-deploy verify)"
+            },
+            quote_server_text(&e.to_string())
+        ),
     })?;
 
     let entries = post_deploy_resp.entries.unwrap_or_default();
@@ -1174,6 +1184,7 @@ mod tests {
         WebAuthnVerifierDeployArgs, deploy_webauthn_verifier,
     };
     use crate::ed25519_verifier::ED25519_VERIFIER_WASM_SHA256;
+    use crate::managers::rules::event_reason_tests::quoted_long_error;
     use crate::signers::policy_identification::THRESHOLD_POLICY_WASM_HASHES;
     use crate::spending_limit_policy::SPENDING_LIMIT_POLICY_WASM_SHA256;
     use crate::verifiers::VerifierRegistry;
@@ -1450,7 +1461,7 @@ mod tests {
                 mount_deploy_rpc_mock(
                     &server,
                     DeployRpcMockConfig {
-                        wasm_on_chain: verify,
+                        wasm_on_chain: Some(verify),
                         contract_data: if verify {
                             MockContractDataBehavior::Entry(instance_xdr.clone())
                         } else {
@@ -1522,7 +1533,7 @@ mod tests {
             mount_deploy_rpc_mock(
                 &server,
                 DeployRpcMockConfig {
-                    wasm_on_chain: false,
+                    wasm_on_chain: Some(false),
                     contract_data: MockContractDataBehavior::RpcError,
                     simulate: MockSimBehavior::reporting(resource_fee),
                     send: MockSendBehavior::Pending,
@@ -1582,7 +1593,7 @@ mod tests {
         mount_deploy_rpc_mock(
             &server,
             DeployRpcMockConfig {
-                wasm_on_chain: false,
+                wasm_on_chain: Some(false),
                 contract_data: MockContractDataBehavior::Empty,
                 simulate: MockSimBehavior::reporting(1000),
                 send: MockSendBehavior::PendingThenFailed { result_xdr: stale },
@@ -1759,7 +1770,7 @@ mod tests {
         mount_deploy_rpc_mock(
             &empty_server,
             DeployRpcMockConfig {
-                wasm_on_chain: false,
+                wasm_on_chain: Some(false),
                 contract_data: MockContractDataBehavior::Empty,
                 simulate: MockSimBehavior::EmptyResult,
                 send: MockSendBehavior::Pending,
@@ -1767,15 +1778,20 @@ mod tests {
         )
         .await;
 
-        let [above_ceiling_server, honest_server] = [
+        let [above_ceiling_server, honest_server, failing_server] = [
+            wiremock::MockServer::start().await,
             wiremock::MockServer::start().await,
             wiremock::MockServer::start().await,
         ];
-        for (server, fee) in [(&above_ceiling_server, 100_000_001), (&honest_server, 1000)] {
+        for (server, wasm_on_chain, fee) in [
+            (&above_ceiling_server, Some(false), 100_000_001),
+            (&honest_server, Some(false), 1000),
+            (&failing_server, None, 1000),
+        ] {
             mount_deploy_rpc_mock(
                 server,
                 DeployRpcMockConfig {
-                    wasm_on_chain: false,
+                    wasm_on_chain,
                     contract_data: MockContractDataBehavior::RpcError,
                     simulate: MockSimBehavior::reporting(fee),
                     send: MockSendBehavior::Pending,
@@ -1824,6 +1840,7 @@ mod tests {
             let above_ceiling_clients =
                 DeployClients::new(&above_ceiling_server.uri(), timeout).unwrap();
             let honest_clients = DeployClients::new(&honest_server.uri(), timeout).unwrap();
+            let failing_clients = DeployClients::new(&failing_server.uri(), timeout).unwrap();
 
             // 1. Upload simulation without min_resource_fee -> empty_sim_suffix.
             let mut acct = BaselibAccount::new(&deployer_pubkey, "1").unwrap();
@@ -1944,6 +1961,37 @@ mod tests {
             }
             assert_eq!(signer.sign_calls(), 0, "{}: nothing is signed", case.name);
 
+            // The pre-flight read of the Wasm entry fails with the endpoint's text,
+            // quoted and bounded.
+            let mut acct = BaselibAccount::new(&deployer_pubkey, "1").unwrap();
+            let err = ensure_wasm_uploaded(
+                &mut acct,
+                UploadWasmParams {
+                    profile: case.profile,
+                    clients: &failing_clients,
+                    deployer: &deployer,
+                    deployer_pubkey: &deployer_pubkey,
+                    network_passphrase: TESTNET_PASSPHRASE,
+                    timeout,
+                    base_fee: 100,
+                    wasm,
+                    wasm_hash_bytes,
+                    wasm_hash_hex: &wasm_hash_hex,
+                },
+            )
+            .await
+            .err()
+            .expect("a failed pre-flight read must fail");
+            assert_deployment_failed(
+                err,
+                "build",
+                &format!(
+                    "getLedgerEntries (wasm pre-flight) failed: {}",
+                    quoted_long_error(-32000)
+                ),
+                &format!("{}: pre-flight RPC error", case.name),
+            );
+
             // 4. Invalid deployer strkey on CreateContractV2 -> deployer_reparse_msg.
             let mut acct = BaselibAccount::new(&deployer_pubkey, "1").unwrap();
             let err = execute_create_contract_v2(
@@ -1989,7 +2037,8 @@ mod tests {
                     &format!("{}: post_deploy empty entry", case.name),
                 );
 
-                // 6. Post-deploy getLedgerEntries RPC error -> is_smart_account() RPC error prefix.
+                // 6. Post-deploy getLedgerEntries RPC error -> is_smart_account() RPC error prefix
+                // and the endpoint's text, quoted and bounded.
                 let err = verify_deployed_instance(
                     &honest_clients,
                     derived_address,
@@ -1998,22 +2047,16 @@ mod tests {
                 )
                 .await
                 .unwrap_err();
-                match err {
-                    SaError::DeploymentFailed {
-                        phase: "post_deploy_verification",
-                        redacted_reason,
-                    } => assert!(
-                        redacted_reason.starts_with(post_deploy.rpc_err_prefix),
-                        "{}: expected prefix {:?}, got {:?}",
-                        case.name,
+                assert_deployment_failed(
+                    err,
+                    "post_deploy_verification",
+                    &format!(
+                        "{}{}",
                         post_deploy.rpc_err_prefix,
-                        redacted_reason
+                        quoted_long_error(-32000)
                     ),
-                    other => panic!(
-                        "{}: expected post_deploy_verification error, got {other:?}",
-                        case.name
-                    ),
-                }
+                    &format!("{}: post_deploy RPC error", case.name),
+                );
             }
         }
     }
