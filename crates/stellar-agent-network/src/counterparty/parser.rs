@@ -339,7 +339,7 @@ fn optional_string_field(
 
 /// Validates that a URL string from the stellar.toml uses the `https://` scheme.
 ///
-/// Applies the URL host rules documented by [`parse_minimal_sep1`].
+/// Applies the URL rules documented by [`parse_minimal_sep1`].
 fn validate_https_url(raw: &str, field: &str) -> Result<(), CounterpartyError> {
     if raw
         .strip_prefix("https://")
@@ -1316,14 +1316,6 @@ ANCHOR_QUOTE_SERVER = "https://quotes.example.com"
                         "counterparty stellar.toml parse failed: {field}: must not contain a username or password"
                     ),
                     "{field} with {url}"
-                );
-                assert!(
-                    !err.to_string().contains(username),
-                    "{field} leaked username"
-                );
-                assert!(
-                    !err.to_string().contains(password),
-                    "{field} leaked password"
                 );
             }
         }

@@ -568,26 +568,24 @@ async fn gate_abort_missing_web_auth_endpoint() {
 #[tokio::test]
 async fn gate_abort_web_auth_endpoint_with_userinfo() {
     let mock_server = MockServer::start().await;
-    let toml_body =
-        r#"WEB_AUTH_ENDPOINT = "https://userinfo-marker:password-marker@auth.example.com/auth""#;
-    Mock::given(method("GET"))
-        .and(path("/.well-known/stellar.toml"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("content-type", "text/plain")
-                .set_body_string(toml_body),
-        )
-        .mount(&mock_server)
-        .await;
-
+    let server_key = gen_keypair();
     let mock_host = server_host_port(&mock_server);
+    let toml_web_auth =
+        format!("https://userinfo-marker:password-marker@{mock_host}{SEP10_AUTH_PATH}");
+    let http_web_auth = format!("http://{mock_host}{SEP10_AUTH_PATH}");
+    mount_toml(
+        &mock_server,
+        build_stellar_toml(&pubkey_to_gstrkey(&server_key), &toml_web_auth),
+    )
+    .await;
+
     let http = test_http_client();
     let result = resolve_and_verify_counterparty_at(
         &mock_host,
         TESTNET_PASSPHRASE,
         &mock_server.uri(),
         &http,
-        None,
+        Some(&http_web_auth),
     )
     .await;
 

@@ -1,1 +1,1 @@
-- Refuse a `stellar.toml` URL that carries a username or password. Thanks to @KBVKarthik.
+- Refuse a `stellar.toml` file whose service URLs, such as `WEB_AUTH_ENDPOINT`, contain a username or password. Thanks to @KBVKarthik.
