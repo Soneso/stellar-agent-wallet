@@ -64,8 +64,7 @@ optional. The five `stellar_mpp_*` tools, `stellar_approval_status`, and
 `stellar_signed_intents_list` reject a `chain_id` field as unknown;
 they act on the chain of the profile the server was started with. `stellar_toolset_invoke` accepts an optional `chain_id` that it forwards
 to the routed tool, which may itself require it (a routed `stellar_balances` or
-`stellar_pay` does). `stellar_dex_quote` requires a `chain_id` but never
-matches it against the profile; it selects the router from it. A mismatch is
+`stellar_pay` does). A mismatch is
 refused before signing. On testnet and in builds with `mainnet-write`, the
 classic simulate tools read the endpoint and accounts before checking the
 argument. Commit tools do those reads after entry admission.

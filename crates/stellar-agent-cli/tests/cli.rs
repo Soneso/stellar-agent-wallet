@@ -114,6 +114,8 @@ mod rpc_credential_cli;
 mod rpc_error_text_redaction;
 #[path = "cli/smart_account_signer_free.rs"]
 mod smart_account_signer_free;
+#[path = "cli/source_scan.rs"]
+mod source_scan;
 #[path = "cli/staged_submit_probe_ordering.rs"]
 mod staged_submit_probe_ordering;
 #[path = "cli/toolset_resolution_discipline.rs"]

@@ -25,6 +25,8 @@ use serde_json::Value;
 use stellar_agent_core::audit_log::outbox::OUTBOX_LOCK_WAIT_ENV;
 use stellar_agent_core::profile::loader::ProfileLoadError;
 
+use crate::source_scan::collect_rs_files;
+
 /// One CLI row of the proof matrix.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CliProofRow {
@@ -370,17 +372,6 @@ const MATRIX: &str = include_str!("../../../../.github/scripts/proof-matrix.toml
 
 /// The CLI crate's path from the repository root.
 const CLI_CRATE: &str = "crates/stellar-agent-cli";
-
-fn collect_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-    for entry in std::fs::read_dir(dir).expect("source directory reads") {
-        let path = entry.expect("directory entry").path();
-        if path.is_dir() {
-            collect_rs_files(&path, out);
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
-            out.push(path);
-        }
-    }
-}
 
 /// The production lines of a source file: up to the first top-level
 /// `#[cfg(test)]` line that gates a `mod`, without `//` comment lines.

@@ -2964,12 +2964,21 @@ builds = "both"
 
 [[cell]]
 claim = "sizing.protected_classic_fee_caps"
-rows = ["mcp.pay", "mcp.create_account", "mcp.claim", "mcp.trustline", "mcp.toolset_pay"]
+rows = ["mcp.pay", "mcp.create_account", "mcp.claim", "mcp.trustline"]
 tests = [
   { package = "stellar-agent-core", target = "lib", name = "error::tests::fee_cap_texts_name_the_fee_source", builds = "both" },
   { package = "stellar-agent-network", target = "lib", name = "fees::tests::protected_classic_cap_matrix", builds = "both" },
   { package = "stellar-agent-network", target = "lib", name = "fees::tests::protected_signed_cap_fallback_contract", builds = "both" },
   { package = "stellar-agent-mcp", target = "lib", name = "server::tests::selected_enabled_profiles_preserve_read_only_startup", builds = "both" },
+]
+
+[[cell]]
+claim = "sizing.protected_classic_fee_caps"
+rows = ["mcp.toolset_pay"]
+tests = [
+  { package = "stellar-agent-network", target = "lib", name = "fees::tests::protected_classic_cap_matrix", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "fees::tests::protected_signed_cap_fallback_contract", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::toolsets_mainnet_tests::public_refreshed_toolset_fee_cap_drop_signs_nothing", builds = "feature-on" },
 ]
 
 [[cell]]

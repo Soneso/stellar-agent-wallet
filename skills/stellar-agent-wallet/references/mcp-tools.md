@@ -338,7 +338,7 @@ identity check and the account read, can run first.
 `stellar_mpp_authorization_status` check the profile and read the MPP store
 without a policy verdict.
 `stellar_x402_parse_receipt` decodes caller-supplied text offline, with no policy verdict and no profile, keyring, or network access.
-`stellar_dex_quote` passes no gate and never compares its `chain_id` with the profile. It picks the Soroswap router from `chain_id` and reads through the profile's RPC endpoint.
+`stellar_dex_quote` passes no gate. It reads through the profile's RPC endpoint.
 The policy engine returns one verdict:
 
 - `Allow`: the tool proceeds.
@@ -629,7 +629,7 @@ redacted destination.
 
 `chain_id` carries the CAIP-2 chain id (`stellar:testnet` or `stellar:mainnet`)
 and must match the loaded profile. The x402 requirement `network` spells mainnet
-`stellar:pubnet`; only `stellar_dex_quote` accepts that spelling as a `chain_id`.
+`stellar:pubnet`; that spelling is not a valid `chain_id`.
 
 - Required by every tool EXCEPT: `stellar_x402_parse_receipt`,
   `stellar_toolset_list`, `stellar_toolset_invoke`,
@@ -644,9 +644,6 @@ and must match the loaded profile. The x402 requirement `network` spells mainnet
 - For `stellar_sep43_get_address` and `stellar_sep43_get_network`, `chain_id` is
   optional and defaults to the profile chain when omitted, but is still validated
   against the profile when supplied.
-- `stellar_dex_quote` requires a `chain_id` but never matches it against the
-  profile; it selects the router from it. It accepts `stellar:testnet`,
-  `stellar:mainnet`, and `stellar:pubnet`; the last two select the same router.
 
 A mismatch is refused before policy evaluation. On testnet and in builds with
 `mainnet-write`, classic simulate tools check the endpoint and read accounts

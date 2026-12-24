@@ -1638,6 +1638,15 @@ async fn public_refreshed_toolset_fee_cap_drop_signs_nothing() {
         .await;
         run.grant(DESTINATIONS[0].0);
         let mut args = Tool::Pay.prepare_args(&run.f);
+        args["fee"] = "501".into();
+        let refused = run.prepare_route(&args, first).await;
+        assert_eq!(
+            refused["error"]["code"], "fees.percentile_exceeds_cap",
+            "{refused}"
+        );
+        assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
+        assert!(run.control.sent().is_empty());
+        assert!(authorizations(&run.f).is_empty());
         args["fee"] = "200".into();
         let prepared = run.prepare_route(&args, first).await;
         assert_eq!(prepared["ok"], true, "{prepared}");

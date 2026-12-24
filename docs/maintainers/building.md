@@ -1627,8 +1627,11 @@ Each legacy share uploads evidence and attempt records on every outcome; its
 artifact names include the feature state and `github.run_attempt`.
 Both shares keep the cache prefix `testnet` and share `testnet-on` or
 `testnet-off` through the config output. No artifacts transfer between the two
-legacy shares. Separate provider, platform and browser builds transfer their
-current-run artifacts to the corresponding credentialed execution jobs.
+legacy shares. Separate provider, oracle, platform and browser builds transfer
+their current-run artifacts to the corresponding credentialed execution jobs.
+The names of these artifacts hold the commit and no attempt number, so a rerun
+of the failed jobs uses the bundles of the builds that succeeded in an earlier
+attempt.
 
 The browser suites need a Chromium binary on `PATH` (or the `CHROME` env var).
 Among them, the presence browser suite
