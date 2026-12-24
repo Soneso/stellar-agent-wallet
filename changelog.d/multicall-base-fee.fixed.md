@@ -1,0 +1,1 @@
+- `smart-account multicall --fee` sets the inclusion fee of the submitted transaction, and the simulated resource fee is added to it. The flag previously changed the first simulation only, and the transaction carried the default of 100 stroops.

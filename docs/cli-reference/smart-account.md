@@ -51,7 +51,7 @@ After the last of those examples, run `unset WALLET_SK` to remove the seed from 
 
 ## Pre-submission checks
 
-Smart-account writes require a secondary RPC on the same network and on a host other than the primary's. The check compares normalized host names. Distinct names can resolve to the same machine; choose independently operated endpoints. Signing refuses unavailable or disagreeing ledger observations. The expiry bound assumes at least one independently operated endpoint reports the chain honestly. Ledger observations may differ by at most two in either order. Signature expiry is 100 ledgers beyond the lower observation. The simulated ledger height must lie between the lower observation minus two and the higher observation plus two, inclusive. A height below this range permits one unsigned re-simulation against the same pair. A height above it, or a replacement outside it, refuses with `simulation.divergence.ledger_skew`. Recovery runs within the same pre-submit deadline.
+Smart-account writes require a secondary RPC on the same network and on a host other than the primary's. The check compares normalized host names. Distinct names can resolve to the same machine; choose independently operated endpoints. Signing refuses unavailable or disagreeing ledger observations. The expiry bound assumes at least one independently operated endpoint reports the chain honestly. Ledger observations may differ by at most two in either order. Signature expiry is 100 ledgers beyond the lower observation. The simulated ledger height must lie between the lower observation minus two and the higher observation plus two, inclusive. A height below this range permits one unsigned re-simulation against the same pair. A height above it, or a replacement outside it, refuses with `simulation.divergence.ledger_skew`. Recovery runs within the same pre-submit deadline. The wallet signs no smart-account or timelock call whose base fee or simulated resource fee exceeds 10,000,000 stroops (1 XLM).
 
 Every verb that signs a transaction authorized by a rule other than rule `0` checks each such rule before anything is simulated or signed: `smart-account execute`, `smart-account multicall`, the `smart-account rules` and `smart-account signers` write verbs, and `smart-account migrate-verifier` (see that verb). For each authorizing rule other than `0`, in ascending order, the wallet:
 
@@ -772,11 +772,11 @@ Flags:
 - `--rule-id <U32>` (required): the context rule authorizing the bundle.
 - `--invocation <TARGET:FN:JSON_ARGS>` (required, repeatable, 1 to 50): one invocation descriptor. More than 50 values are refused as `validation.bundle_too_large`.
 - `--secondary-rpc-url <URL>`: secondary RPC for cross-verification and the ledger witness. Resolved from the flag, else the profile's `secondary_rpc_url`, else `smart_account.ledger_witness_unavailable`. The ledger-observation limits are in [Pre-submission checks](#pre-submission-checks).
-- `--fee <STROOPS>`: per-op base fee in stroops (default 100). Unlike the deploy verb, `auto[:pNN]` is rejected here.
+- `--fee <STROOPS>`: per-op base fee in stroops (default 100). The transaction bids this fee for inclusion, and the simulated resource fee is added to it. Unlike the deploy verb, `auto[:pNN]` is rejected here.
 - Signer-source flags are required (one of `--signer-secret-env` or `--sign-with-ledger`); `--account-index <INDEX>` defaults to `0`.
 - Shared: `--profile`, `--network`, `--rpc-url`, `--timeout-seconds`.
 
-A `--rule-id` other than `0` goes through the [pre-submission checks](#pre-submission-checks) before the bundle is simulated; a refusal surfaces as `sa.multicall_failed` at phase `policy_gate`, naming the inner code. A simulated authorization tree that holds a call outside the bundle refuses before anything is signed, as `sa.multicall_failed` at phase `sign` naming `simulation.divergence.auth_contexts`.
+A `--rule-id` other than `0` goes through the [pre-submission checks](#pre-submission-checks) before the bundle is simulated; a refusal surfaces as `sa.multicall_failed` at phase `policy_gate`, naming the inner code. A simulated authorization tree that holds a call outside the bundle refuses before anything is signed, as `sa.multicall_failed` at phase `sign` naming `simulation.divergence.auth_contexts`. When both endpoints agree on the unsigned simulation, a base fee or simulated resource fee above the [limit for a call](#pre-submission-checks) refuses as `sa.multicall_failed` at phase `simulate` naming `sa.deployment_failed`. When they disagree, the bundle refuses first at phase `rpc_divergence`.
 
 The policy gate values the encoded calls the transaction carries. A `transfer(Address from, Address to, i128 amount)` with the smart account as `from` counts against value criteria and bundle caps in the called contract's token. The destination is `to`, which can be an account or contract.
 
@@ -828,6 +828,7 @@ Flags:
 - `--fee <STROOPS|auto[:pNN]>` (optional): selects the base fee per operation; [Shared flags](stellar-ops.md#shared-flags) lists accepted integers and percentiles.
   Without this flag, the base is 100 stroops, regardless of the profile fee.
   Simulation adds the Soroban resource fee to that base.
+  The wallet signs no upload or deployment whose base fee or simulated resource fee exceeds 100,000,000 stroops (10 XLM).
 - `--timeout-seconds <SECONDS>`: default `60`.
 - `--output <FORMAT>`: `json` (default) or `table`.
 - `--dry-run`: derive the verifier address with no network access or signing;

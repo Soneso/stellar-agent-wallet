@@ -70,8 +70,12 @@
 
 use sha2::{Digest as _, Sha256};
 use stellar_agent_network::{
-    StellarRpcClient, fetch_account, signing::Signer, signing::SorobanAuthPayload,
-    signing::envelope_signing::attach_signature, submit_transaction_and_wait_sent_by,
+    StellarRpcClient, fetch_account,
+    signing::Signer,
+    signing::SorobanAuthPayload,
+    signing::envelope_signing::attach_signature,
+    simulated_resources::{FeeCeiling, SimulatedResourcesError, check_simulated_resources},
+    submit_transaction_and_wait_sent_by,
 };
 use stellar_baselib::account::{Account as BaselibAccount, AccountBehavior};
 use stellar_baselib::transaction::TransactionBehavior;
@@ -89,7 +93,7 @@ use crate::managers::auth_entry::{
     PreSubmitBudget, bound_pre_submit_stage, soroban_authorization_preimage,
 };
 use crate::managers::rules::{
-    BASE_FEE_STROOPS, SimulationFailure, fingerprint_invocation, parse_min_resource_fee,
+    BASE_FEE_STROOPS, SimulationFailure, fingerprint_invocation, simulated_resources_refusal,
     simulation_refusal, validate_latest_ledger,
 };
 use crate::signing::gate::{SignerMatch, SigningGate, SigningRequest};
@@ -367,6 +371,11 @@ pub(crate) async fn submit_timelock_invoke_described(
         )
     })?;
 
+    let refuse_resources = |error: &SimulatedResourcesError, simulation: &str| {
+        let simulation = format!("{}: {simulation}", args.op_label);
+        let missing = format!("{simulation} returned no min_resource_fee / transaction_data");
+        simulated_resources_refusal(error, &simulation, missing)
+    };
     let decode_simulation = |sim_response: &stellar_rpc_client::SimulateTransactionResponse| {
         if let Some(err) = &sim_response.error {
             return Err(simulation_refusal(
@@ -382,15 +391,9 @@ pub(crate) async fn submit_timelock_invoke_described(
                 },
             ));
         }
-        if sim_response.min_resource_fee == 0 || sim_response.transaction_data.is_empty() {
-            return Err(SaError::DeploymentFailed {
-                phase: "simulate",
-                redacted_reason: format!(
-                    "{}: simulate returned no min_resource_fee / transaction_data",
-                    args.op_label
-                ),
-            }
-            .into());
+        let resources = check_simulated_resources(sim_response, BASE_FEE_STROOPS, FeeCeiling::Call);
+        if let Err(error @ SimulatedResourcesError::MissingFeeOrData) = &resources {
+            return Err(refuse_resources(error, "simulate").into());
         }
 
         let sim_first_result = sim_response
@@ -407,6 +410,7 @@ pub(crate) async fn submit_timelock_invoke_described(
             })?;
         let return_val = sim_first_result.xdr;
         check_schedule_prediction(args.schedule_identity, &return_val)?;
+        resources.map_err(|error| refuse_resources(&error, "simulate"))?;
         Ok((return_val, sim_first_result.auth))
     };
     // The deadline starts after the initial response is decoded;
@@ -743,15 +747,10 @@ pub(crate) async fn submit_timelock_invoke_described(
                 .xdr;
             check_schedule_prediction(args.schedule_identity, &prediction)?;
         }
-        if resim_response.min_resource_fee == 0 || resim_response.transaction_data.is_empty() {
-            return Err(SaError::DeploymentFailed {
-                phase: "simulate",
-                redacted_reason: format!(
-                    "{}: re-simulate returned no min_resource_fee / transaction_data",
-                    args.op_label
-                ),
-            }
-            .into());
+        let resources =
+            check_simulated_resources(&resim_response, BASE_FEE_STROOPS, FeeCeiling::Call);
+        if let Err(error @ SimulatedResourcesError::MissingFeeOrData) = &resources {
+            return Err(refuse_resources(error, "re-simulate").into());
         }
 
         // ── Build final transaction envelope ──────────────────────────────────────
@@ -794,7 +793,8 @@ pub(crate) async fn submit_timelock_invoke_described(
             )
         })?;
 
-        let resource_fee = parse_min_resource_fee(&resim_response)?;
+        // A changed sequence refuses first: it invalidates the admitted plan.
+        let resources = resources.map_err(|error| refuse_resources(&error, "re-simulate"))?;
         let auth_vecm_final: VecM<SorobanAuthorizationEntry> =
             signed_entries.try_into().map_err(|e| {
                 auth_err(
@@ -819,16 +819,14 @@ pub(crate) async fn submit_timelock_invoke_described(
 
         let mut tx_builder3 =
             TransactionBuilder::new(&mut source_account3, args.network_passphrase, None);
-        tx_builder3.fee(BASE_FEE_STROOPS.saturating_add(resource_fee));
+        tx_builder3.fee(resources.total_fee);
         tx_builder3.add_operation(op_final);
         let mut tx_final = tx_builder3.build_for_simulation();
 
         // Inject the soroban_data (resource footprint + refundable fee) from the
         // re-simulate response.  Transaction::soroban_data is serialised into
         // TransactionExt::V1(data) by `to_envelope()`.
-        if let Ok(data) = resim_response.transaction_data() {
-            tx_final.soroban_data = Some(data);
-        }
+        tx_final.soroban_data = Some(resources.transaction_data);
 
         let mut envelope = tx_final.to_envelope().map_err(|e| {
             auth_err(
@@ -1234,15 +1232,16 @@ mod tests {
             OperationBody, PublicKey as XdrPublicKey, ReadXdr, ScAddress, ScSymbol, ScVal,
             SorobanAddressCredentials, SorobanAddressCredentialsWithDelegates,
             SorobanAuthorizationEntry, SorobanAuthorizedFunction, SorobanAuthorizedInvocation,
-            SorobanCredentials, SorobanTransactionData, TransactionEnvelope, Uint256, VecM,
-            WriteXdr,
+            SorobanCredentials, TransactionEnvelope, Uint256, VecM, WriteXdr,
         };
         use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers::method};
 
         use super::super::{TimelockSubmitArgs, submit_timelock_invoke_with_g_key_auth};
         use crate::SaError;
         use crate::error::SimulationDivergenceSubCode;
-        use crate::signing::recovery_test_fixtures::{RecoveryCase, recovery_response};
+        use crate::signing::recovery_test_fixtures::{
+            RecoveryCase, numbered_transaction_data, recovery_response,
+        };
 
         const SEED: [u8; 32] = [0x51; 32];
 
@@ -1341,7 +1340,8 @@ mod tests {
             /// which need no signature of their own.
             source_account_auth: bool,
             final_sequence_bump: bool,
-            overflowing_final_fee: bool,
+            /// The simulation, counted from 1, whose field takes the value.
+            edited_simulation: Option<(usize, &'static str, &'static str)>,
             schedule_predictions: Option<[[u8; 32]; 2]>,
             /// The height `getLatestLedger` reports once this many reads
             /// were answered.
@@ -1367,7 +1367,7 @@ mod tests {
                     pre_send_delay: None,
                     source_account_auth: false,
                     final_sequence_bump: false,
-                    overflowing_final_fee: false,
+                    edited_simulation: None,
                     schedule_predictions: None,
                     ledger_after_reads: None,
                     refused_simulation: None,
@@ -1504,10 +1504,7 @@ mod tests {
                         };
                         let mut response = json!({
                             "latestLedger": self.chain.simulated_ledger.unwrap_or(ledger),
-                            "minResourceFee": if self.chain.overflowing_final_fee && self.simulations.load(Ordering::SeqCst) >= 2 { "4294967296" } else { "1000" },
-                            "transactionData": SorobanTransactionData::default()
-                                .to_xdr_base64(Limits::none())
-                                .unwrap(),
+                            "minResourceFee": "1000",
                             "results": [{
                                 "auth": auth
                                     .iter()
@@ -1521,6 +1518,14 @@ mod tests {
                             - self.chain.busy_simulations.map_or(0, |(start, count)| {
                                 if number >= start + count { count } else { 0 }
                             });
+                        let data = numbered_transaction_data(number, 0);
+                        response["transactionData"] =
+                            json!(data.to_xdr_base64(Limits::none()).unwrap());
+                        if let Some((edited, field, value)) = self.chain.edited_simulation
+                            && edited == number
+                        {
+                            response[field] = json!(value);
+                        }
                         if self.chain.refused_simulation == Some(number) {
                             use crate::managers::rules::event_reason_tests::{
                                 RPC30_ERROR, encode, error_topics,
@@ -3259,6 +3264,102 @@ mod tests {
                 }
             }
 
+            /// A resource fee above the ceiling and data that does not decode
+            /// refuse on the unsigned simulation before any signature, and on
+            /// the signed one before the envelope's.
+            #[tokio::test]
+            #[serial_test::serial]
+            async fn a_simulation_outside_the_fee_bound_signs_no_envelope() {
+                let storage_sandbox =
+                    stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+                let _storage_home =
+                    stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+                stellar_agent_test_support::keyring_mock::install().unwrap();
+                for (simulation, label) in [(1, "simulate"), (2, "re-simulate")] {
+                    for (field, value, reason) in [
+                        (
+                            "minResourceFee",
+                            "10000001",
+                            "the minimum resource fee exceeds the wallet's ceiling of 10000000 \
+                             stroops",
+                        ),
+                        (
+                            "transactionData",
+                            "AAAA",
+                            "transaction_data decode failed: ",
+                        ),
+                    ] {
+                        let case = format!("{field} on simulation {simulation}");
+                        let primary = Endpoint::start(Chain {
+                            edited_simulation: Some((simulation, field, value)),
+                            ..Chain::at(LEDGER)
+                        })
+                        .await;
+                        let secondary = Endpoint::start(Chain::at(LEDGER)).await;
+                        let signer = super::AuthAndSourceSigner {
+                            auth: CountingSigner::new(SEED),
+                            source: CountingSigner::new(SEED),
+                        };
+                        let outcome = submit_through(
+                            &primary,
+                            &secondary.witness_uri(),
+                            &signer,
+                            &signer.source,
+                            DEADLINE,
+                        )
+                        .await;
+                        let Err(error) = &outcome.result else {
+                            panic!("{case}: the submission went through")
+                        };
+                        let expiry = (simulation == 2).then_some(LEDGER + 100);
+                        let SaError::DeploymentFailed {
+                            phase: "simulate",
+                            redacted_reason,
+                        } = assert_simulation_request(error, expiry)
+                        else {
+                            panic!("{case}: {error:?}")
+                        };
+                        assert!(
+                            redacted_reason.starts_with(&format!("schedule: {label}: {reason}")),
+                            "{case}: {redacted_reason}"
+                        );
+                        assert_eq!(signer.auth.sign_calls(), simulation - 1, "{case}");
+                        assert_eq!(outcome.resimulated.len(), simulation - 1, "{case}");
+                        assert_eq!(outcome.signs, 0, "{case}: the envelope is not signed");
+                        assert!(outcome.sent.is_none(), "{case}: nothing is sent");
+                    }
+                }
+            }
+
+            /// The envelope pays 100 stroops plus the resource fee of the signed
+            /// simulation, here the ceiling, and carries the data of that
+            /// simulation. The endpoint embeds zero, and the data embeds the
+            /// resource fee.
+            #[tokio::test]
+            #[serial_test::serial]
+            async fn the_sent_envelope_carries_the_base_fee_and_the_resource_fee() {
+                let storage_sandbox =
+                    stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+                let _storage_home =
+                    stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+                let primary = Endpoint::start(Chain {
+                    edited_simulation: Some((2, "minResourceFee", "10000000")),
+                    ..Chain::at(LEDGER)
+                })
+                .await;
+                let secondary = Endpoint::start(Chain::at(LEDGER)).await;
+                let outcome = submit(&primary, &secondary.witness_uri()).await;
+                assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+                let Some(stellar_xdr::TransactionEnvelope::Tx(sent)) = &outcome.sent else {
+                    panic!("one sent v1 envelope")
+                };
+                assert_eq!(sent.tx.fee, 10_000_100);
+                let data = crate::signing::recovery_test_fixtures::numbered_transaction_data(
+                    2, 10_000_000,
+                );
+                assert_eq!(sent.tx.ext, stellar_xdr::TransactionExt::V1(data));
+            }
+
             #[tokio::test]
             #[serial_test::serial]
             async fn timelock_admission_follows_its_first_signature() {
@@ -3317,7 +3418,11 @@ mod tests {
                     let primary = Endpoint::start_entries(
                         Chain {
                             final_sequence_bump: case.starts_with("sequence"),
-                            overflowing_final_fee: case == "sequence_fee",
+                            edited_simulation: (case == "sequence_fee").then_some((
+                                2,
+                                "minResourceFee",
+                                "10000001",
+                            )),
                             ..Chain::at(LEDGER)
                         },
                         Some(entries),
@@ -3699,6 +3804,7 @@ mod tests {
                     stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
                 for case in [
                     RecoveryCase::Valid,
+                    RecoveryCase::Undecodable,
                     RecoveryCase::Behind,
                     RecoveryCase::ReplacementAhead,
                     RecoveryCase::Ahead,
@@ -3710,7 +3816,7 @@ mod tests {
                     .await;
                     let secondary = Endpoint::start(Chain::at(LEDGER)).await;
                     let outcome = submit(&primary, &secondary.witness_uri()).await;
-                    if case == RecoveryCase::Valid {
+                    if matches!(case, RecoveryCase::Valid | RecoveryCase::Undecodable) {
                         assert_eq!(
                             outcome.result.as_ref().unwrap().return_val,
                             ScVal::U32(REPLACEMENT_VALUE)

@@ -327,6 +327,70 @@ mod tests {
         );
     }
 
+    /// A `getFeeStats` percentile above the ceiling resolves, and the
+    /// deployment refuses it as its base fee before any signature.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_automatic_fee_above_the_ceiling_refuses_the_deployment() {
+        use stellar_agent_network::signing::test_doubles::CountingSigner;
+        use stellar_agent_smart_account::deployment::{
+            DeployerKeypair, Ed25519VerifierDeployArgs, deploy_ed25519_verifier,
+        };
+        use stellar_xdr::{Limits, SorobanTransactionData, WriteXdr as _};
+
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let signer = CountingSigner::new([0x61; 32]);
+        let account = stellar_strkey::ed25519::PublicKey(signer.key_bytes()).to_string();
+        let server = crate::test_rpc::ClassicRpc::testnet(&[account.as_str()])
+            .with_script(|method, _, _| match method {
+                "getFeeStats" => Some(crate::commands::pay::tests::fee_stats_result(
+                    "100000001",
+                    "999",
+                )),
+                "simulateTransaction" => Some(serde_json::json!({
+                    "latestLedger": 1001,
+                    "minResourceFee": "1000",
+                    "transactionData": SorobanTransactionData::default()
+                        .to_xdr_base64(Limits::none())
+                        .unwrap(),
+                })),
+                _ => None,
+            })
+            .serve()
+            .await;
+        let context = NetworkContext::new(Caip2::Testnet, server.uri());
+        let fee = deployment_fee(&context, Some("auto"), false).await.unwrap();
+        assert_eq!(fee.stroops, 100_000_001);
+
+        let error = deploy_ed25519_verifier(
+            Ed25519VerifierDeployArgs {
+                deployer: DeployerKeypair::from_signer(
+                    "counting".to_owned(),
+                    Box::new(signer.clone()),
+                ),
+                network_passphrase: context.network_passphrase().to_owned(),
+                rpc_url: context.rpc_url.clone(),
+                timeout: std::time::Duration::from_secs(5),
+                fee,
+                dry_run: false,
+                registry_path_override: Some(storage_sandbox.path().join("networks.toml")),
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.wire_code(), "sa.deployment_failed");
+        assert!(
+            error.to_string().contains(
+                "upload simulation: the base fee exceeds the wallet's ceiling of 100000000 stroops"
+            ),
+            "{error}"
+        );
+        assert_eq!(signer.sign_calls(), 0);
+    }
+
     #[test]
     fn target_network_from_str_round_trips() {
         assert_eq!(

@@ -2369,31 +2369,32 @@ async fn embedded_resource_fee_is_bounded_and_covered() {
 }
 
 /// A minimum resource fee at the ceiling builds a payment whose fee is the
-/// ceiling plus the 100-stroop base fee.
+/// ceiling plus the 100-stroop base fee. The payment embeds that minimum, also
+/// when the endpoint embeds zero.
 #[tokio::test]
 async fn resource_fee_boundary_builds_exact_total() {
-    let at_ceiling = |auth: &[SorobanAuthorizationEntry]| {
-        let mut answer = answer_with(
-            auth,
-            "transactionData",
-            serde_json::json!(transaction_data_xdr_with_fee(
-                i64::try_from(FEE_CEILING).unwrap()
-            )),
-        );
-        answer["minResourceFee"] = serde_json::json!(FEE_CEILING.to_string());
-        answer
-    };
-    let outcome = run(Scenario::honest()
-        .with_first(at_ceiling(&[honest_entry()]))
-        .with_resimulation(move |_| at_ceiling(&[])))
-    .await;
-    assert_paid(&outcome);
-    let transaction = payment_transaction(&outcome);
-    assert_eq!(transaction.tx.fee, 10_000_100);
-    let TransactionExt::V1(data) = &transaction.tx.ext else {
-        panic!("the payment carries Soroban transaction data");
-    };
-    assert_eq!(data.resource_fee, i64::try_from(FEE_CEILING).unwrap());
+    for embedded in [0, 10_000_000] {
+        let at_ceiling = move |auth: &[SorobanAuthorizationEntry]| {
+            let mut answer = answer_with(
+                auth,
+                "transactionData",
+                serde_json::json!(transaction_data_xdr_with_fee(embedded)),
+            );
+            answer["minResourceFee"] = serde_json::json!("10000000");
+            answer
+        };
+        let outcome = run(Scenario::honest()
+            .with_first(at_ceiling(&[honest_entry()]))
+            .with_resimulation(move |_| at_ceiling(&[])))
+        .await;
+        assert_paid(&outcome);
+        let transaction = payment_transaction(&outcome);
+        assert_eq!(transaction.tx.fee, 10_000_100, "{embedded}");
+        let TransactionExt::V1(data) = &transaction.tx.ext else {
+            panic!("the payment carries Soroban transaction data");
+        };
+        assert_eq!(data.resource_fee, 10_000_000, "{embedded}");
+    }
 }
 
 // ── Restoration ──────────────────────────────────────────────────────────────
@@ -3830,13 +3831,25 @@ async fn witness_payload_keeps_the_primary_nonce_and_resource_data() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     let mut entry = honest_entry();
     address_credentials(&mut entry).nonce = NONCE + 7;
+    let data_with_instructions = |instructions| {
+        let mut data = transaction_data_with(SorobanTransactionDataExt::V0, 1000);
+        data.resources.instructions = instructions;
+        data
+    };
+    let encoded = move |instructions| {
+        serde_json::json!(
+            data_with_instructions(instructions)
+                .to_xdr_base64(Limits::none())
+                .unwrap()
+        )
+    };
     let mut simulation = answer(&[entry]);
-    simulation["transactionData"] = serde_json::json!(transaction_data_xdr_with_fee(999));
+    simulation["transactionData"] = encoded(999);
     let outcome = run(Scenario::honest()
         .with_oracle(simulation)
-        .with_resimulation(|_| {
+        .with_resimulation(move |_| {
             let mut answer = answer(&[]);
-            answer["transactionData"] = serde_json::json!(transaction_data_xdr_with_fee(998));
+            answer["transactionData"] = encoded(998);
             answer
         }))
     .await;
@@ -3853,7 +3866,7 @@ async fn witness_payload_keeps_the_primary_nonce_and_resource_data() {
     };
     assert_eq!(
         data,
-        transaction_data_with(SorobanTransactionDataExt::V0, 998),
+        data_with_instructions(998),
         "the payload carries the primary re-simulation's resource data"
     );
 }

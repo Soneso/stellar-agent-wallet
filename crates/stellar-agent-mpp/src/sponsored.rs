@@ -9,11 +9,14 @@ use stellar_agent_core::{
     observability::redact_strkey_first5_last5,
     profile::caip2::TESTNET_PASSPHRASE,
     protocol_consts::{
-        DEFAULT_CLASSIC_FEE_STROOPS, ESTIMATED_LEDGER_CLOSE_SECONDS, MAX_RESOURCE_FEE_STROOPS,
-        SPONSORED_PLACEHOLDER_SOURCE,
+        DEFAULT_CLASSIC_FEE_STROOPS, ESTIMATED_LEDGER_CLOSE_SECONDS, SPONSORED_PLACEHOLDER_SOURCE,
     },
 };
-use stellar_agent_network::{sep41::build_sep41_transfer_invoke, signing::Signer};
+use stellar_agent_network::{
+    sep41::build_sep41_transfer_invoke,
+    signing::Signer,
+    simulated_resources::{FeeCeiling, SimulatedResources, check_simulated_resources},
+};
 use stellar_agent_sep43::signing::sign_soroban_auth_entry;
 use stellar_agent_xdr_limits::untrusted_decode_limits;
 use stellar_baselib::{
@@ -273,14 +276,7 @@ pub async fn prepare_sponsored(
         .next()
         .ok_or_else(simulation_error)?;
     validate_auth_entry(&auth_entry, &payer_address, &invoke)?;
-    let resource_fee =
-        u32::try_from(response.min_resource_fee).map_err(|_error| simulation_error())?;
-    if resource_fee > MAX_RESOURCE_FEE_STROOPS {
-        return Err(simulation_error());
-    }
-    let simulated_fee_stroops = DEFAULT_CLASSIC_FEE_STROOPS
-        .checked_add(resource_fee)
-        .ok_or_else(simulation_error)?;
+    let simulated_fee_stroops = simulated_resources(&response)?.total_fee;
     let artifact_hash = prepared_artifact_hash(
         &selected,
         payer,
@@ -493,14 +489,9 @@ async fn finish_after_send(
     let response = rpc.simulate(resim_envelope).await?;
     validate_simulation_response(&response)?;
     validate_resimulation_auth(&response, &signed_entries)?;
-    let resource_fee =
-        u32::try_from(response.min_resource_fee).map_err(|_error| simulation_error())?;
-    if resource_fee > MAX_RESOURCE_FEE_STROOPS {
-        return Err(simulation_error());
-    }
-    let soroban_data: stellar_xdr::SorobanTransactionData =
-        decode_bounded_xdr(&response.transaction_data)?;
-    let data_size = soroban_data
+    let resources = simulated_resources(&response)?;
+    let data_size = resources
+        .transaction_data
         .to_xdr(Limits::none())
         .map_err(|_error| simulation_error())?
         .len();
@@ -514,8 +505,8 @@ async fn finish_after_send(
     let final_envelope = build_envelope(
         invoke_operation(prepared.invoke.clone(), final_auth),
         prepared.selected.effective_expires_at(),
-        DEFAULT_CLASSIC_FEE_STROOPS.saturating_add(resource_fee),
-        Some(soroban_data),
+        resources.total_fee,
+        Some(resources.transaction_data),
     )?;
     inspect_envelope(
         &final_envelope,
@@ -572,6 +563,14 @@ fn invoke_operation(
 // decode applies the workspace bounded limits.
 fn decode_bounded_xdr<T: ReadXdr>(encoded: &str) -> Result<T, MppError> {
     T::from_xdr_base64(encoded, untrusted_decode_limits(encoded.len()))
+        .map_err(|_error| simulation_error())
+}
+
+/// The checked fees and transaction data of either simulation.
+fn simulated_resources(
+    response: &SimulateTransactionResponse,
+) -> Result<SimulatedResources, MppError> {
+    check_simulated_resources(response, DEFAULT_CLASSIC_FEE_STROOPS, FeeCeiling::Call)
         .map_err(|_error| simulation_error())
 }
 
@@ -836,7 +835,7 @@ pub(crate) mod tests {
 
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use stellar_agent_network::signing::SoftwareSigningKey;
     use stellar_xdr::{SorobanAddressCredentials, SorobanAuthorizedInvocation};
 
@@ -907,9 +906,19 @@ pub(crate) mod tests {
     pub(crate) struct DeterministicRpc {
         calls: AtomicUsize,
         payer: ScAddress,
+        /// The simulation, counted from 1, whose field takes the value.
+        edited: Option<(usize, &'static str, String)>,
     }
 
     impl DeterministicRpc {
+        fn new(payer: &str) -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                payer: payer_sc_address(payer).expect("payer"),
+                edited: None,
+            }
+        }
+
         pub(crate) fn call_count(&self) -> usize {
             self.calls.load(Ordering::SeqCst)
         }
@@ -921,7 +930,7 @@ pub(crate) mod tests {
             &self,
             envelope: &TransactionEnvelope,
         ) -> Result<SimulateTransactionResponse, MppError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
+            let simulation = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
             let TransactionEnvelope::Tx(transaction) = envelope else {
                 return Err(simulation_error());
             };
@@ -957,7 +966,7 @@ pub(crate) mod tests {
             } else {
                 Vec::new()
             };
-            serde_json::from_value(serde_json::json!({
+            let mut response = serde_json::json!({
                 "transactionData": TRANSACTION_DATA,
                 "minResourceFee": "1000",
                 "results": [{
@@ -965,8 +974,13 @@ pub(crate) mod tests {
                     "xdr": ScVal::Void.to_xdr_base64(Limits::none()).map_err(|_| simulation_error())?
                 }],
                 "latestLedger": 1000
-            }))
-            .map_err(|_| simulation_error())
+            });
+            if let Some((edited, field, value)) = &self.edited
+                && *edited == simulation
+            {
+                response[field] = value.as_str().into();
+            }
+            serde_json::from_value(response).map_err(|_| simulation_error())
         }
     }
 
@@ -1076,10 +1090,7 @@ pub(crate) mod tests {
     ) {
         let signer = SoftwareSigningKey::new_from_bytes([1; 32]);
         let payer = signer.public_key().await.expect("public key").to_string();
-        let rpc = DeterministicRpc {
-            calls: AtomicUsize::new(0),
-            payer: payer_sc_address(&payer).expect("payer"),
-        };
+        let rpc = DeterministicRpc::new(&payer);
         let prepared = prepare_sponsored(selected, &payer, TESTNET_PASSPHRASE, &rpc)
             .await
             .expect("prepare fixture");
@@ -1122,10 +1133,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn mainnet_refusal_makes_zero_rpc_calls() {
-        let rpc = DeterministicRpc {
-            calls: AtomicUsize::new(0),
-            payer: payer_sc_address(RECIPIENT).expect("payer"),
-        };
+        let rpc = DeterministicRpc::new(RECIPIENT);
         let error = prepare_sponsored(
             selected_challenge(1_700_000_000),
             RECIPIENT,
@@ -1136,6 +1144,12 @@ pub(crate) mod tests {
         .expect_err("mainnet must be refused");
         assert_eq!(error.code(), "mpp.network_forbidden");
         assert_eq!(rpc.calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// The decoded [`TRANSACTION_DATA`].
+    fn fixture_data() -> stellar_xdr::SorobanTransactionData {
+        stellar_xdr::SorobanTransactionData::from_xdr_base64(TRANSACTION_DATA, Limits::none())
+            .expect("fixture data")
     }
 
     fn deep_value() -> ScVal {
@@ -1206,13 +1220,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn simulation_transaction_data_decode_rejects_excess_depth() {
+    fn preparation_rejects_transaction_data_of_excess_depth() {
         on_decode_fixture_stack(|| {
-            let mut data = stellar_xdr::SorobanTransactionData::from_xdr_base64(
-                TRANSACTION_DATA,
-                Limits::none(),
-            )
-            .expect("fixture data");
+            let mut data = fixture_data();
             data.resources.footprint.read_only = vec![stellar_xdr::LedgerKey::ContractData(
                 stellar_xdr::LedgerKeyContractData {
                     contract: ScAddress::Contract(ContractId(Hash([3; 32]))),
@@ -1223,15 +1233,70 @@ pub(crate) mod tests {
             .try_into()
             .expect("one footprint key");
             let encoded = data.to_xdr_base64(Limits::none()).expect("fixture XDR");
-            let error = decode_bounded_xdr::<stellar_xdr::SorobanTransactionData>(&encoded)
+            let rpc = DeterministicRpc {
+                edited: Some((1, "transactionData", encoded)),
+                ..DeterministicRpc::new(RECIPIENT)
+            };
+            let error = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("fixture runtime")
+                .block_on(prepare_sponsored(
+                    selected_challenge(1_700_000_000),
+                    RECIPIENT,
+                    TESTNET_PASSPHRASE,
+                    &rpc,
+                ))
                 .expect_err("deep footprint must be refused");
             assert_eq!(error.code(), "mpp.simulation_failed");
         });
     }
 
+    /// A minimum resource fee above the ceiling, one below the 3 stroops
+    /// [`TRANSACTION_DATA`] embeds, and data that does not decode refuse on
+    /// each simulation.
+    #[tokio::test]
+    async fn fees_and_transaction_data_are_checked_on_both_simulations() {
+        let now = 1_700_000_000;
+        for (field, value) in [
+            ("minResourceFee", "10000001"),
+            ("minResourceFee", "2"),
+            ("transactionData", "AAAA"),
+        ] {
+            let edited = |simulation| Some((simulation, field, value.to_owned()));
+            let (prepared, signer, mut rpc) = prepared_fixture(now).await;
+            rpc.edited = edited(2);
+            let (error, stage) =
+                commit_sponsored_staged(prepared, now + 1, TESTNET_PASSPHRASE, &signer, &rpc)
+                    .await
+                    .expect_err("the re-simulation must be refused");
+            assert_eq!(error.code(), "mpp.simulation_failed", "{field} {value}");
+            assert_eq!(stage, CommitStage::Resimulation, "{field} {value}");
+
+            let payer = signer.public_key().await.expect("public key").to_string();
+            let rpc = DeterministicRpc {
+                edited: edited(1),
+                ..DeterministicRpc::new(&payer)
+            };
+            let error =
+                prepare_sponsored(selected_challenge(now), &payer, TESTNET_PASSPHRASE, &rpc)
+                    .await
+                    .expect_err("the first simulation must be refused");
+            assert_eq!(error.code(), "mpp.simulation_failed", "{field} {value}");
+        }
+    }
+
     #[tokio::test]
     async fn sponsored_prepare_and_commit_builds_one_shot_credential() {
-        let (prepared, signer, rpc) = prepared_fixture(1_700_000_000).await;
+        let (prepared, signer, mut rpc) = prepared_fixture(1_700_000_000).await;
+        // The re-simulation embeds zero, and the payment embeds its minimum.
+        let mut data = fixture_data();
+        data.resource_fee = 0;
+        rpc.edited = Some((
+            2,
+            "transactionData",
+            data.to_xdr_base64(Limits::none()).expect("fixture XDR"),
+        ));
+        data.resource_fee = 1000;
         let payer = signer.public_key().await.expect("public key").to_string();
         assert_eq!(rpc.calls.load(Ordering::SeqCst), 1);
         assert_eq!(prepared.simulated_fee_stroops(), 1_100);
@@ -1253,7 +1318,14 @@ pub(crate) mod tests {
         let transaction = encoded["payload"]["transaction"]
             .as_str()
             .expect("transaction credential");
-        assert!(STANDARD.decode(transaction).is_ok());
+        let TransactionEnvelope::Tx(envelope) =
+            TransactionEnvelope::from_xdr_base64(transaction, Limits::none())
+                .expect("payment envelope")
+        else {
+            panic!("v1 envelope")
+        };
+        assert_eq!(envelope.tx.fee, 1100);
+        assert_eq!(envelope.tx.ext, stellar_xdr::TransactionExt::V1(data));
         assert_eq!(
             encoded["source"],
             format!("did:pkh:stellar:testnet:{payer}")

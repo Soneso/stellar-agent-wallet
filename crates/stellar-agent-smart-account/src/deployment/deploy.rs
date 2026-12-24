@@ -299,21 +299,6 @@ pub(super) fn to_hex(bytes: &[u8]) -> String {
     stellar_agent_core::hex::encode(bytes)
 }
 
-/// Extracts `min_resource_fee` from a simulation response as u32.
-///
-/// stellar-rpc-client exposes `min_resource_fee` as u64 (default 0 when absent).
-/// Deployment transactions fit within u32 range; a cast failure indicates an
-/// unexpected RPC response.
-pub(super) fn parse_min_resource_fee_deploy(
-    sim: &stellar_rpc_client::SimulateTransactionResponse,
-    reason_prefix: &str,
-) -> Result<u32, SaError> {
-    u32::try_from(sim.min_resource_fee).map_err(|e| SaError::DeploymentFailed {
-        phase: "simulate",
-        redacted_reason: format!("{reason_prefix}: {e}"),
-    })
-}
-
 /// Decodes a 64-char hex string into exactly 32 bytes.
 ///
 /// Adapts the typed `HexDecodeError` from
@@ -944,30 +929,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn parse_min_resource_fee_deploy_accepts_u32_and_refuses_overflow() {
-        let mut sim: stellar_rpc_client::SimulateTransactionResponse =
-            serde_json::from_value(json!({ "minResourceFee": "1000", "latestLedger": 1 }))
-                .expect("valid SimulateTransactionResponse");
-        assert_eq!(
-            parse_min_resource_fee_deploy(&sim, "deploy min_resource_fee overflow").unwrap(),
-            1000
-        );
-        sim.min_resource_fee = u64::from(u32::MAX) + 1;
-        let err =
-            parse_min_resource_fee_deploy(&sim, "upload min_resource_fee overflow").unwrap_err();
-        assert!(
-            matches!(
-                err,
-                SaError::DeploymentFailed {
-                    phase: "simulate",
-                    ref redacted_reason,
-                } if redacted_reason.starts_with("upload min_resource_fee overflow: ")
-            ),
-            "{err:?}"
-        );
-    }
-
     /// Asserts that `SHA256(MULTISIG_ACCOUNT_WASM)` equals `MULTISIG_ACCOUNT_WASM_SHA256`.
     ///
     /// The record check of `rebuild-vendored-wasm.sh --check-tree` holds the
@@ -1073,9 +1034,22 @@ pub(crate) mod tests {
             delayed: bool,
             auth_b64: Option<String>,
             calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            min_resource_fee: u64,
         },
         EmptyResult,
-        OverflowMinResourceFee,
+    }
+
+    impl MockSimBehavior {
+        /// Every simulation reports `min_resource_fee` at once.
+        pub(crate) fn reporting(min_resource_fee: u64) -> Self {
+            Self::Normal {
+                busy: 0,
+                delayed: false,
+                auth_b64: None,
+                calls: std::sync::Arc::default(),
+                min_resource_fee,
+            }
+        }
     }
 
     pub(crate) enum MockSendBehavior {
@@ -1107,6 +1081,8 @@ pub(crate) mod tests {
     ) {
         use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
         use stellar_xdr::{LedgerKey, ReadXdr, ScVal, SorobanTransactionData};
+
+        use crate::signing::recovery_test_fixtures::numbered_transaction_data;
 
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .respond_with(move |request: &wiremock::Request| {
@@ -1182,6 +1158,7 @@ pub(crate) mod tests {
                             delayed,
                             auth_b64,
                             calls,
+                            min_resource_fee,
                         } => {
                             let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             if n < *busy {
@@ -1197,12 +1174,11 @@ pub(crate) mod tests {
                                 delay = Some(Duration::from_secs(3));
                             }
                             let auth: Vec<&str> = auth_b64.iter().map(String::as_str).collect();
+                            let data = numbered_transaction_data(n + 1, 0);
                             serde_json::json!({
                                 "latestLedger": 100,
-                                "minResourceFee": "1000",
-                                "transactionData": SorobanTransactionData::default()
-                                    .to_xdr_base64(Limits::none())
-                                    .unwrap(),
+                                "minResourceFee": min_resource_fee.to_string(),
+                                "transactionData": data.to_xdr_base64(Limits::none()).unwrap(),
                                 "results": [{
                                     "auth": auth,
                                     "xdr": ScVal::Void.to_xdr_base64(Limits::none()).unwrap()
@@ -1214,17 +1190,6 @@ pub(crate) mod tests {
                             "transactionData": SorobanTransactionData::default()
                                 .to_xdr_base64(Limits::none())
                                 .unwrap()
-                        }),
-                        MockSimBehavior::OverflowMinResourceFee => serde_json::json!({
-                            "latestLedger": 100,
-                            "minResourceFee": (u64::from(u32::MAX) + 1).to_string(),
-                            "transactionData": SorobanTransactionData::default()
-                                .to_xdr_base64(Limits::none())
-                                .unwrap(),
-                            "results": [{
-                                "auth": [],
-                                "xdr": ScVal::Void.to_xdr_base64(Limits::none()).unwrap()
-                            }]
                         }),
                     },
                     "sendTransaction" => match &config.send {
@@ -1356,6 +1321,7 @@ pub(crate) mod tests {
                             delayed,
                             auth_b64: Some(expected_auth_b64.clone()),
                             calls: calls.clone(),
+                            min_resource_fee: 1000,
                         },
                         send: MockSendBehavior::ErrorResult {
                             delayed: slow_send,

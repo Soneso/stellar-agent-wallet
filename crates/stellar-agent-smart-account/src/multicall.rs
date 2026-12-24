@@ -41,6 +41,7 @@ use stellar_agent_core::profile::protections::refuse_unsupported_write;
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_core::scval::scval_variant_name;
 use stellar_agent_network::signing::Signer;
+use stellar_agent_network::simulated_resources::decode_transaction_data;
 
 use crate::SaError;
 use crate::error::PostSubmitVerificationKind;
@@ -1074,16 +1075,13 @@ pub(crate) fn cross_rpc_compare_simulate_responses(
 
     // Check 2 preserves transaction data after normalizing consumed nonce keys.
     //
-    // The guard in submit.rs after this check refuses an empty
-    // `transaction_data` string. `transaction_data()` returns
-    // `Result<SorobanTransactionData>`; convert to `Option`.
-    let primary_td = primary.transaction_data().ok();
-    let secondary_td = secondary.transaction_data().ok();
+    // `check_simulated_resources` in submit.rs runs after this check and
+    // refuses `transaction_data` that is empty or does not decode.
+    let primary_td = decode_transaction_data(primary).ok();
+    let secondary_td = decode_transaction_data(secondary).ok();
 
     match (primary_td, secondary_td) {
-        (None, None) => {
-            // The guard after this check refuses an empty `transaction_data` string.
-        }
+        (None, None) => {}
         (Some(_), None) | (None, Some(_)) => {
             return Err(SaError::MulticallFailed {
                 phase: "rpc_divergence",

@@ -71,7 +71,8 @@ use crate::managers::rules::{
     BASE_FEE_STROOPS, ExpiryCheck, HorizonCheck, build_signed_invoke_envelope,
     chain_id_fingerprint, check_rule_not_expired_standalone, fingerprint_invocation,
     fingerprint_invocation_nodes, locate_smart_account_auth_entry, parse_c_strkey_to_smart_account,
-    parse_min_resource_fee, passphrase_fingerprint, scaddress_to_strkey, validate_latest_ledger,
+    passphrase_fingerprint, scaddress_to_strkey, simulated_resources_refusal,
+    validate_latest_ledger,
 };
 use crate::managers::signers::{
     BorrowedRuleLocks, RuleLockGuard, SignersManager, V1Handling, find_rule_guard,
@@ -91,6 +92,7 @@ use crate::signing::ledger_witness::{
     witness_signing_ledger,
 };
 use stellar_agent_core::audit_log::signer_set::RuleAccount;
+use stellar_agent_network::simulated_resources::{FeeCeiling, check_simulated_resources};
 use stellar_agent_network::{
     AuthSubject, IntentSubject, SignedIntentPlan, SignerDescriptor, SigningAdmission,
     SigningPayload,
@@ -776,8 +778,8 @@ pub struct SubmitInvokeArgs<'a> {
     /// path only.
     pub timeout: std::time::Duration,
 
-    /// Per-operation fee (stroops). [`ResolvedFeePerOp::default()`] applies
-    /// `BASE_FEE_STROOPS`.
+    /// Per-operation fee (stroops) of the simulations and of the signed
+    /// envelope. [`ResolvedFeePerOp::default()`] applies `BASE_FEE_STROOPS`.
     #[builder(default)]
     pub fee: ResolvedFeePerOp,
 
@@ -1311,14 +1313,17 @@ pub async fn submit_signed_invoke(
             ),
         });
     }
-    if sim_response.min_resource_fee == 0 || sim_response.transaction_data.is_empty() {
-        return Err(SaError::DeploymentFailed {
-            phase: "simulate",
-            redacted_reason: "simulate_transaction returned no min_resource_fee / \
-                              transaction_data"
-                .to_owned(),
-        });
-    }
+    let sim_resources =
+        check_simulated_resources(&sim_response, args.fee.base_stroops, FeeCeiling::Call).map_err(
+            |error| {
+                simulated_resources_refusal(
+                    &error,
+                    &format!("{} simulation", args.op_label),
+                    "simulate_transaction returned no min_resource_fee / transaction_data"
+                        .to_owned(),
+                )
+            },
+        )?;
 
     let sim_first_result = sim_response
         .results()
@@ -1501,7 +1506,7 @@ pub async fn submit_signed_invoke(
         },
         fee_envelope: FeeEnvelopeContext {
             tx_fee: args.fee.base_stroops,
-            resource_fee: parse_min_resource_fee(&sim_response)?,
+            resource_fee: sim_resources.resource_fee,
         },
     };
     let envelope = EnvelopeContext {
@@ -1730,7 +1735,7 @@ pub async fn submit_signed_invoke(
         // `resimulate_with_signed_auth` share that budget with the stages already
         // run above (initial fetch, initial simulate, and the off-chain signing
         // step just completed).
-        let resim_response = resimulate_with_signed_auth(
+        let resources = resimulate_with_signed_auth(
             &server,
             &primary_rpc_client,
             &target_contract_scaddr,
@@ -1740,6 +1745,7 @@ pub async fn submit_signed_invoke(
             &mut sent,
             &source_pubkey_strkey,
             args.network_passphrase,
+            args.fee.base_stroops,
             pre_submit_budget,
         )
         .await?;
@@ -1751,7 +1757,7 @@ pub async fn submit_signed_invoke(
             function_name,
             invoke_args_vecm,
             auth_entries,
-            &resim_response,
+            resources,
         )?;
 
         // The envelope is signed only while the deadline the witness rests on is
@@ -4182,14 +4188,14 @@ mod tests {
 
         use super::super::{
             DeclaredSubInvocations, Ed25519RuleSigner, HorizonCheck, MulticallCheck,
-            SubmitInvokeArgs, SubmitInvokeResult, submit_signed_invoke,
+            ResolvedFeePerOp, SubmitInvokeArgs, SubmitInvokeResult, submit_signed_invoke,
         };
         use crate::SaError;
         use crate::managers::auth_entry::{network_id_of, soroban_authorization_preimage};
         use crate::managers::authorization::{AuthorizationInfo, Combinator, SignerGroup};
         use crate::multicall::MULTICALL_WASM_SHA256;
         use crate::signing::recovery_test_fixtures::{
-            REPLACEMENT_VALUE, RecoveryCase, recovery_response,
+            REPLACEMENT_VALUE, RecoveryCase, numbered_transaction_data, recovery_response,
         };
 
         const SEED: [u8; 32] = [0x61; 32];
@@ -4897,9 +4903,23 @@ mod tests {
             signer: &RecordingSigner,
             admission: stellar_agent_network::SigningAdmission<'_>,
         ) -> Outcome {
-            submit_with_options(path, primary, secondary, horizon, signer, admission, None).await
+            submit_with_options(
+                path,
+                primary,
+                secondary,
+                horizon,
+                signer,
+                admission,
+                None,
+                ResolvedFeePerOp::default(),
+            )
+            .await
         }
 
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "test helper with one parameter for each varied submission input"
+        )]
         async fn submit_with_options(
             path: SigningPath,
             primary: &AuthTreeEndpoint,
@@ -4908,6 +4928,7 @@ mod tests {
             signer: &RecordingSigner,
             admission: stellar_agent_network::SigningAdmission<'_>,
             expected_return: Option<super::super::ExpectedReturn>,
+            fee: ResolvedFeePerOp,
         ) -> Outcome {
             let target = wallet_strkey();
             let rule_ids = path.rule_ids();
@@ -4946,6 +4967,7 @@ mod tests {
                     .maybe_multicall_check(multicall_check)
                     .maybe_horizon_check(horizon)
                     .maybe_expected_return(expected_return)
+                    .fee(fee)
                     .build(),
             )
             .await;
@@ -5413,6 +5435,135 @@ mod tests {
             );
         }
 
+        /// A resource fee above the ceiling and data that does not decode
+        /// refuse on the unsigned simulation before any signature, and on the
+        /// signed one before the envelope's.
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn a_simulation_outside_the_fee_bound_signs_no_envelope() {
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            for (simulation, label) in [(1, "witness_test simulation"), (2, "re-simulate")] {
+                for (field, value, reason) in [
+                    (
+                        "minResourceFee",
+                        "10000001",
+                        "the minimum resource fee exceeds the wallet's ceiling of 10000000 stroops",
+                    ),
+                    (
+                        "transactionData",
+                        "AAAA",
+                        "transaction_data decode failed: ",
+                    ),
+                ] {
+                    let case = format!("{field} on simulation {simulation}");
+                    let primary = endpoint(LEDGER)
+                        .simulation_response(move |n, response| {
+                            if n == simulation {
+                                response[field] = value.into();
+                            }
+                        })
+                        .start()
+                        .await;
+                    let secondary = endpoint(LEDGER).start().await;
+                    let outcome = submit_with(
+                        SigningPath::Single,
+                        &primary,
+                        Some(&second_loopback_host(&secondary.uri())),
+                        None,
+                    )
+                    .await;
+                    let Err(error) = &outcome.result else {
+                        panic!("{case}: the submission went through")
+                    };
+                    let SaError::DeploymentFailed {
+                        phase: "simulate",
+                        redacted_reason,
+                    } = error.inner()
+                    else {
+                        panic!("{case}: {error:?}")
+                    };
+                    assert!(
+                        redacted_reason.starts_with(&format!("{label}: {reason}")),
+                        "{case}: {redacted_reason}"
+                    );
+                    if simulation == 1 {
+                        outcome.assert_refused("sa.deployment_failed", &case);
+                    } else {
+                        assert_eq!(outcome.signed_simulations, 1, "{case}");
+                        assert!(!outcome.auth_digests.is_empty(), "{case}");
+                        assert_eq!(
+                            outcome.signs,
+                            outcome.auth_digests.len(),
+                            "{case}: the envelope is not signed"
+                        );
+                        assert!(outcome.sent.is_empty(), "{case}: nothing is sent");
+                    }
+                }
+            }
+        }
+
+        /// The sent envelope pays the caller's base fee plus the resource fee
+        /// of the signed simulation and carries the data of that simulation.
+        /// The endpoint embeds zero, and the data embeds the resource fee. A
+        /// base fee above the ceiling refuses before any signature.
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn the_sent_envelope_carries_the_base_fee_and_the_resource_fee() {
+            use stellar_xdr::{Limits, TransactionExt, WriteXdr as _};
+
+            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _storage_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            for path in PATHS {
+                for (base_stroops, resource_fee, total) in [
+                    (250, 1000, Some(1250)),
+                    (10_000_000, 10_000_000, Some(20_000_000)),
+                    (10_000_001, 1000, None),
+                ] {
+                    let case = format!("{path:?} {base_stroops}");
+                    let answering = || {
+                        endpoint(LEDGER).simulation_response(move |n, response| {
+                            response["minResourceFee"] = resource_fee.to_string().into();
+                            response["transactionData"] = numbered_transaction_data(n, 0)
+                                .to_xdr_base64(Limits::none())
+                                .unwrap()
+                                .into();
+                        })
+                    };
+                    let primary = answering().start().await;
+                    let secondary = answering().start().await;
+                    let outcome = submit_with_options(
+                        path,
+                        &primary,
+                        Some(&second_loopback_host(&secondary.uri())),
+                        None,
+                        &RecordingSigner::new(),
+                        stellar_agent_network::SigningAdmission::NoValue(
+                            crate::signing::intent_test_helpers::no_value_admission(),
+                        ),
+                        None,
+                        ResolvedFeePerOp { base_stroops },
+                    )
+                    .await;
+                    let Some(total) = total else {
+                        outcome.assert_refused("sa.deployment_failed", &case);
+                        continue;
+                    };
+                    assert!(outcome.result.is_ok(), "{case}: {:?}", outcome.result.err());
+                    let [TransactionEnvelope::Tx(sent)] = outcome.sent.as_slice() else {
+                        panic!("{case}: one sent v1 envelope")
+                    };
+                    assert_eq!(sent.tx.fee, total, "{case}");
+                    assert_eq!(
+                        sent.tx.ext,
+                        TransactionExt::V1(numbered_transaction_data(2, resource_fee)),
+                        "{case}"
+                    );
+                }
+            }
+        }
+
         #[tokio::test]
         #[serial_test::serial]
         async fn allowed_skew_has_exact_bounded_expiry() {
@@ -5501,6 +5652,7 @@ mod tests {
             stellar_agent_test_support::keyring_mock::install().unwrap();
             for case in [
                 RecoveryCase::Valid,
+                RecoveryCase::Undecodable,
                 RecoveryCase::Behind,
                 RecoveryCase::ReplacementAhead,
                 RecoveryCase::Ahead,
@@ -5519,7 +5671,7 @@ mod tests {
                     None,
                 )
                 .await;
-                if case == RecoveryCase::Valid {
+                if matches!(case, RecoveryCase::Valid | RecoveryCase::Undecodable) {
                     outcome.assert_every_signature_expires_at(
                         LEDGER + 100,
                         &SigningPath::Single.rule_ids(),
@@ -5674,6 +5826,7 @@ mod tests {
                         crate::signing::intent_test_helpers::no_value_admission(),
                     ),
                     Some(super::super::ExpectedReturn::U32),
+                    ResolvedFeePerOp::default(),
                 )
                 .await;
                 let code = match case {

@@ -49,6 +49,7 @@ use stellar_agent_core::scval::scval_variant_name;
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
 use stellar_agent_network::StellarRpcClient;
 use stellar_agent_network::signing::Signer;
+use stellar_agent_network::simulated_resources::{SimulatedResources, SimulatedResourcesError};
 use stellar_agent_soroban_auth::credentials_version;
 use stellar_baselib::account::Account as BaselibAccount;
 use stellar_baselib::transaction::TransactionBehavior;
@@ -5581,15 +5582,21 @@ pub(super) fn read_only_refusal(
     }
 }
 
-/// Casts the simulation response's `min_resource_fee` (a u64) down to the u32
-/// the fee builder requires, erroring on overflow.
-pub(crate) fn parse_min_resource_fee(
-    sim: &stellar_rpc_client::SimulateTransactionResponse,
-) -> Result<u32, SaError> {
-    u32::try_from(sim.min_resource_fee).map_err(|e| SaError::DeploymentFailed {
+/// The refusal of a simulation answer whose fee or transaction data fails a
+/// check. `simulation` names the operation and its simulation, and `missing`
+/// is the whole reason for an answer without fee or data.
+pub(crate) fn simulated_resources_refusal(
+    error: &SimulatedResourcesError,
+    simulation: &str,
+    missing: String,
+) -> SaError {
+    SaError::DeploymentFailed {
         phase: "simulate",
-        redacted_reason: format!("min_resource_fee u64->u32 cast failed: {e}"),
-    })
+        redacted_reason: match error {
+            SimulatedResourcesError::MissingFeeOrData => missing,
+            _ => format!("{simulation}: {error}"),
+        },
+    }
 }
 
 /// Builds the final InvokeHostFunction transaction envelope with the signed
@@ -5602,7 +5609,7 @@ pub(crate) fn build_signed_invoke_envelope(
     function_name: ScSymbol,
     args: VecM<ScVal>,
     signed_auth_entries: Vec<SorobanAuthorizationEntry>,
-    sim_response: &stellar_rpc_client::SimulateTransactionResponse,
+    resources: SimulatedResources,
 ) -> Result<String, SaError> {
     let auth_payload_err = |reason: String| SaError::AuthEntryConstructionFailed {
         stage: "auth_payload",
@@ -5628,17 +5635,14 @@ pub(crate) fn build_signed_invoke_envelope(
     };
 
     let mut tx_builder = TransactionBuilder::new(source_account, network_passphrase, None);
-    let resource_fee = parse_min_resource_fee(sim_response)?;
-    tx_builder.fee(BASE_FEE_STROOPS.saturating_add(resource_fee));
+    tx_builder.fee(resources.total_fee);
     tx_builder.add_operation(op);
     let mut tx = tx_builder.build_for_simulation();
 
     // Attach the soroban transaction data (resource footprint + refundable fee).
     // Transaction::soroban_data is rendered into TransactionExt::V1(data) when
     // to_envelope() is called (stellar-baselib, Transaction::to_envelope).
-    if let Ok(data) = sim_response.transaction_data() {
-        tx.soroban_data = Some(data);
-    }
+    tx.soroban_data = Some(resources.transaction_data);
 
     let envelope = tx
         .to_envelope()
@@ -8373,31 +8377,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_min_resource_fee_rejects_u32_overflow() {
-        // `min_resource_fee` is a u64 on the simulation response; the fee builder
-        // needs a u32. A value above u32::MAX must surface as a typed
-        // DeploymentFailed rather than wrapping or panicking.
-        let over = u64::from(u32::MAX) + 1;
-        let sim = sim_from_json(serde_json::json!({
-            "latestLedger": 0,
-            "minResourceFee": over.to_string(),
-            "error": null,
-        }));
-        let err = parse_min_resource_fee(&sim).unwrap_err();
-        assert!(matches!(err, SaError::DeploymentFailed { phase, .. } if phase == "simulate"));
-    }
-
-    #[test]
-    fn parse_min_resource_fee_returns_value_on_well_formed() {
-        let sim = sim_from_json(serde_json::json!({
-            "latestLedger": 0,
-            "minResourceFee": "1234",
-            "error": null,
-        }));
-        assert_eq!(parse_min_resource_fee(&sim).unwrap(), 1234);
-    }
-
-    #[test]
     fn manager_constructs_with_valid_url() {
         let _manager = manager_for_test();
     }
@@ -8438,13 +8417,6 @@ mod tests {
         let scval = ScVal::Map(Some(ScMap(map_entries)));
         let err = parse_context_rule_id_from_return(&scval).unwrap_err();
         assert!(matches!(err, SaError::DeploymentFailed { phase, .. } if phase == "submit"));
-    }
-
-    /// Constructs a `SimulateTransactionResponse` via JSON deserialisation;
-    /// `stellar_rpc_client::SimulateTransactionResponse` does not expose a
-    /// public field-literal constructor from a downstream crate.
-    fn sim_from_json(v: serde_json::Value) -> stellar_rpc_client::SimulateTransactionResponse {
-        serde_json::from_value(v).expect("synthetic sim deserialise")
     }
 
     /// Classifies `SaError` variants, deployment phases, transaction-hash states,
