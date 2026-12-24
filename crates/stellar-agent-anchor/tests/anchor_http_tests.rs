@@ -463,6 +463,86 @@ async fn post_json_with_bearer_connection_refused_returns_fetch_failed() {
     );
 }
 
+/// GET transport error omits the request URL path and query.
+///
+/// Port 1 is refused immediately, so no listener and no timeout are needed.
+/// A path marker and a query marker ride on the URL; neither may leak into the
+/// error text, and neither may the `http://` scheme.
+#[tokio::test]
+async fn fetch_json_str_transport_error_omits_url() {
+    let client = AnchorClient::new_without_https_enforcement().unwrap();
+    let result = client
+        .fetch_json_str("http://127.0.0.1:1/PATHMARK7?x=QUERYMARK7", "127.0.0.1:1")
+        .await;
+    let Err(AnchorError::AnchorFetchFailed {
+        authority_hint,
+        detail,
+    }) = result
+    else {
+        panic!("connection refused must return AnchorFetchFailed; got: {result:?}");
+    };
+    assert_eq!(
+        authority_hint, "127.0.0.1:1",
+        "authority hint must be present"
+    );
+    let rendered = format!("{authority_hint} {detail}");
+    assert!(
+        !rendered.contains("PATHMARK7"),
+        "path marker leaked: {rendered}"
+    );
+    assert!(
+        !rendered.contains("QUERYMARK7"),
+        "query marker leaked: {rendered}"
+    );
+    assert!(
+        !rendered.contains("http://"),
+        "URL scheme leaked: {rendered}"
+    );
+}
+
+/// POST transport error omits the request URL path and query.
+///
+/// Port 1 is refused immediately, so no listener and no timeout are needed.
+/// A path marker and a query marker ride on the URL; neither may leak into the
+/// error text, and neither may the `http://` scheme.
+#[tokio::test]
+async fn post_json_with_bearer_transport_error_omits_url() {
+    let client = AnchorClient::new_without_https_enforcement().unwrap();
+    let json_body = serde_json::json!({"asset_code": "USDC"});
+    let result = client
+        .post_json_with_bearer(
+            "http://127.0.0.1:1/PATHMARK7?x=QUERYMARK7",
+            "127.0.0.1:1",
+            "jwt",
+            &json_body,
+        )
+        .await;
+    let Err(AnchorError::AnchorFetchFailed {
+        authority_hint,
+        detail,
+    }) = result
+    else {
+        panic!("connection refused must return AnchorFetchFailed; got: {result:?}");
+    };
+    assert_eq!(
+        authority_hint, "127.0.0.1:1",
+        "authority hint must be present"
+    );
+    let rendered = format!("{authority_hint} {detail}");
+    assert!(
+        !rendered.contains("PATHMARK7"),
+        "path marker leaked: {rendered}"
+    );
+    assert!(
+        !rendered.contains("QUERYMARK7"),
+        "query marker leaked: {rendered}"
+    );
+    assert!(
+        !rendered.contains("http://"),
+        "URL scheme leaked: {rendered}"
+    );
+}
+
 /// POST with bearer → oversized body → `AnchorResponseDecodeFailed`.
 #[tokio::test]
 async fn post_json_with_bearer_oversized_body_returns_decode_error() {
