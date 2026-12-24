@@ -118,6 +118,10 @@ pub(crate) use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
 /// poll loops.
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
+/// How long a read waits before it asks an endpoint again that can be a
+/// ledger behind.
+pub const RECHECK_INTERVAL: Duration = Duration::from_secs(1);
+
 /// How long the reads before a send may take together, counted from the
 /// start of the first.
 ///
@@ -2306,12 +2310,12 @@ fn usable_oracle_failure(
     Ok(result)
 }
 
-/// Sleeps `interval` before the next confirmation poll, or until `deadline`
-/// when that comes first.
+/// Sleeps `interval` before the next poll, or until `deadline` when that
+/// comes first.
 ///
-/// A poll interval never carries a submission past its deadline: the loop
-/// that sleeps here checks the deadline before its next request.
-pub(crate) async fn sleep_before_next_poll(interval: Duration, deadline: tokio::time::Instant) {
+/// A poll interval never carries a caller past its deadline: the loop that
+/// sleeps here checks the deadline before its next request.
+pub async fn sleep_before_next_poll(interval: Duration, deadline: tokio::time::Instant) {
     let until = deadline.min(tokio::time::Instant::now() + interval);
     #[cfg(any(test, feature = "test-helpers"))]
     confirmation_trace::sleep(tokio::time::Instant::now(), until);

@@ -30,9 +30,10 @@ use crate::endpoint_identity::{
 use crate::fees::FeeStatsView;
 use crate::redact::{quote_server_text, redact_url_authority};
 use crate::retry::{
-    RetryPolicy, is_retryable_identity_error, rejected_credential_status, retry_with_backoff,
+    RetryPolicy, is_retryable_identity_error, is_retryable_poll_error, rejected_credential_status,
+    retry_with_backoff,
 };
-use crate::submit::MAINNET_PASSPHRASE;
+use crate::submit::{MAINNET_PASSPHRASE, RECHECK_INTERVAL, sleep_before_next_poll};
 use crate::transaction_record::TransactionRecord;
 use stellar_agent_core::profile::ProtectionRequirements;
 
@@ -759,6 +760,46 @@ impl StellarRpcClient {
             .map_err(|e| rpc_unreachable(&self.url, GET_TRANSACTION_FAILED, &e))
     }
 
+    /// Asks for one transaction until the endpoint knows it or `deadline`
+    /// passes.
+    ///
+    /// An endpoint that is a ledger behind answers `NOT_FOUND` for a confirmed
+    /// transaction. After that status, and after an error the confirmation
+    /// poll retries, the next request starts [`RECHECK_INTERVAL`] later. Every
+    /// other status and error returns at once. At `deadline` the last answer
+    /// returns, so the record can still have the status `NOT_FOUND`.
+    ///
+    /// # Errors
+    ///
+    /// [`NetworkError::RpcUnreachable`] as [`Self::get_transaction_raw`]
+    /// returns it, for the last request that ended before `deadline`. When no
+    /// request did, the reason names the deadline.
+    pub async fn await_transaction(
+        &self,
+        hash: &stellar_xdr::Hash,
+        deadline: Instant,
+    ) -> Result<TransactionRecord, NetworkError> {
+        let mut last = Err(NetworkError::RpcUnreachable {
+            url: self.redacted_url(),
+            reason: TRANSACTION_DEADLINE_ELAPSED.to_owned(),
+        });
+        while let Some(answer) =
+            crate::operational::await_before_deadline(deadline, self.get_transaction_record(hash))
+                .await
+        {
+            let ask_again = match &answer {
+                Ok(record) => record.status() == "NOT_FOUND",
+                Err(e) => is_retryable_poll_error(e),
+            };
+            last = answer.map_err(|e| rpc_unreachable(&self.url, GET_TRANSACTION_FAILED, &e));
+            if !ask_again {
+                break;
+            }
+            sleep_before_next_poll(RECHECK_INTERVAL, deadline).await;
+        }
+        last
+    }
+
     /// Issues `getTransaction` through the RPC client's JSON-RPC transport
     /// and deserializes the raw response, decoding no XDR.
     ///
@@ -1423,6 +1464,10 @@ const PREPARED_READ_CLIENT_MISMATCH: &str = "the prepared read is bound to anoth
 
 /// The reason prefix of a failed `getTransaction` call.
 const GET_TRANSACTION_FAILED: &str = "getTransaction failed: ";
+
+/// The reason of a `getTransaction` wait whose deadline passed without an
+/// answer.
+const TRANSACTION_DEADLINE_ELAPSED: &str = "getTransaction exceeded its deadline";
 
 /// The reason prefix of a failed `simulateTransaction` call.
 const SIMULATE_TRANSACTION_FAILED: &str = "simulateTransaction failed: ";
@@ -2903,6 +2948,106 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), "network.endpoint_not_ready", "{err:?}");
         assert!(!err.to_string().contains("SECRET-TOKEN"), "{err}");
+    }
+
+    /// A `getTransaction` answer with `status`.
+    fn transaction_answer(status: &str) -> stellar_agent_test_support::EchoIdResponder {
+        stellar_agent_test_support::EchoIdResponder::new(serde_json::json!({"status": status}))
+    }
+
+    /// After `NOT_FOUND` and after a retryable error the wait asks again, and
+    /// the first answer that knows the transaction ends it.
+    #[tokio::test]
+    async fn await_transaction_asks_again_until_the_endpoint_knows_it() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        for behind in [true, false] {
+            let server = MockServer::start().await;
+            let first = Mock::given(method("POST"));
+            let first = if behind {
+                first.respond_with(transaction_answer("NOT_FOUND"))
+            } else {
+                first.respond_with(ResponseTemplate::new(503))
+            };
+            first.with_priority(1).up_to_n_times(1).mount(&server).await;
+            Mock::given(method("POST"))
+                .respond_with(transaction_answer("FAILED"))
+                .mount(&server)
+                .await;
+            let record = StellarRpcClient::new(&server.uri())
+                .unwrap()
+                .await_transaction(
+                    &stellar_xdr::Hash([7; 32]),
+                    Instant::now() + std::time::Duration::from_secs(60),
+                )
+                .await
+                .unwrap();
+            assert_eq!(record.status(), "FAILED");
+            assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        }
+    }
+
+    /// An endpoint that never knows the transaction is asked until the
+    /// deadline, and its last answer returns then.
+    #[tokio::test(start_paused = true)]
+    async fn await_transaction_returns_the_last_answer_at_the_deadline() {
+        use std::time::Duration;
+        use stellar_agent_test_support::timing::{ClockHold, RpcAnswers, drive_call};
+        let _hold = ClockHold::new();
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(transaction_answer("NOT_FOUND"))
+            .mount(&server)
+            .await;
+        let client = StellarRpcClient::new(&server.uri()).unwrap();
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(1_900);
+        let (answers, _count) = RpcAnswers::count();
+        let record = drive_call(
+            client.await_transaction(&stellar_xdr::Hash([7; 32]), deadline),
+            |probe| async move {
+                let pause = start + Duration::from_secs(1);
+                answers.wake_after(1, &probe, pause, "the pause").await;
+                answers
+                    .wake_after(2, &probe, deadline, "the deadline")
+                    .await;
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(Instant::now(), deadline);
+        assert_eq!(record.status(), "NOT_FOUND");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    /// A first answer that hangs is cut at the deadline, which the reason
+    /// names.
+    #[tokio::test]
+    async fn await_transaction_cuts_a_hanging_answer_at_the_deadline() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(30)),
+            )
+            .mount(&server)
+            .await;
+        let started = Instant::now();
+        let answer = StellarRpcClient::new(&server.uri())
+            .unwrap()
+            .await_transaction(
+                &stellar_xdr::Hash([7; 32]),
+                started + std::time::Duration::from_millis(200),
+            )
+            .await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+        assert!(
+            matches!(
+                &answer,
+                Err(NetworkError::RpcUnreachable { url, reason })
+                    if *url == server.uri() && reason == TRANSACTION_DEADLINE_ELAPSED
+            ),
+            "{answer:?}"
+        );
     }
 
     #[tokio::test]

@@ -32,6 +32,9 @@
 //! }
 //! ```
 //!
+//! Once a signed request has left the wallet, an error carries
+//! `operation_id_full_hex` and `salt` in `details`.
+//!
 //! Enforces proposer authorisation, derives a non-deterministic operation salt,
 //! and cross-confirms the emitted on-chain event before returning success.
 
@@ -43,7 +46,9 @@ use tracing::info;
 use uuid::Uuid;
 
 use super::{SigningEntry, signing_entry};
-use crate::commands::smart_account::common::{SignerSourceFlags, WriteEntry, emit_sa_error};
+use crate::commands::smart_account::common::{
+    SignerSourceFlags, WriteEntry, schedule_error_envelope,
+};
 use crate::common::network::{EndpointFlags, EndpointUrlFlag, TargetNetwork};
 use crate::common::render::render_json;
 
@@ -264,9 +269,10 @@ pub(super) async fn run(args: &ScheduleArgs) -> i32 {
     .await
     {
         Ok(o) => o,
-        // Route through emit_sa_error to apply redact_path_in_message before
-        // JSON emission (path-leak guard).
-        Err(e) => return emit_sa_error(&e),
+        Err(e) => {
+            render_json(&schedule_error_envelope(&e));
+            return 1;
+        }
     };
 
     info!(
@@ -385,6 +391,63 @@ mod tests {
                 .expect("requests")
                 .is_empty()
         );
+    }
+
+    /// An error after the signature reports the operation ID and the salt
+    /// beside its own details, for an ordinary error and for an unknown
+    /// outcome, and its message holds neither.
+    #[test]
+    fn an_error_after_the_signature_reports_the_operation_in_details() {
+        use stellar_agent_smart_account::error::TimelockScheduleFailureReason;
+        use stellar_agent_smart_account::timelock::{
+            ScheduledTimelockOperation, TimelockOperationId, TimelockScheduleError,
+        };
+        use stellar_agent_smart_account::{SaError, SubmissionUnresolvedKind};
+        let (operation_id, salt) = ("a1".repeat(32), "b2".repeat(32));
+        for (error, code, mut details) in [
+            (
+                SaError::TimelockScheduleFailed {
+                    failure_reason: TimelockScheduleFailureReason::EventConfirmationMissing,
+                    redacted_reason: "event not found".to_owned(),
+                    request_id: "req-id-000".to_owned(),
+                },
+                "sa.timelock_schedule_failed",
+                serde_json::json!({}),
+            ),
+            (
+                SaError::SubmissionUnresolved {
+                    kind: SubmissionUnresolvedKind::Timeout,
+                    message: "the transaction was not confirmed in time".to_owned(),
+                    tx_hash: Some("c3".repeat(32)),
+                    envelope_hash: Some("d4".repeat(32)),
+                    timeout_seconds: Some(60),
+                },
+                "submission.tx_timeout",
+                serde_json::json!({
+                    "tx_hash": "c3".repeat(32),
+                    "envelope_hash": "d4".repeat(32),
+                    "timeout_seconds": 60,
+                    "outcome": "unknown",
+                    "reconcile_with": "stellar-agent tx status",
+                }),
+            ),
+        ] {
+            let envelope = schedule_error_envelope(&TimelockScheduleError {
+                error: error.after_signed_request(Some(1_100)),
+                operation: Some(ScheduledTimelockOperation {
+                    operation_id: TimelockOperationId::from_bytes([0xa1; 32]),
+                    salt: [0xb2; 32],
+                }),
+            });
+            let error = envelope.error.unwrap();
+            assert_eq!(error.code, code);
+            details["signature_expiration_ledger"] = 1_100.into();
+            details["operation_id_full_hex"] = operation_id.clone().into();
+            details["salt"] = salt.clone().into();
+            assert_eq!(error.details, Some(details), "{code}");
+            assert!(!error.message.contains(&operation_id), "{code}");
+            assert!(!error.message.contains(&salt), "{code}");
+        }
     }
 
     #[test]

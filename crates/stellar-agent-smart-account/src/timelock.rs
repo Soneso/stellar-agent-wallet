@@ -57,6 +57,7 @@ use stellar_agent_core::{
     scval::scval_variant_name,
 };
 use stellar_agent_network::signing::Signer;
+use stellar_agent_network::submit::{RECHECK_INTERVAL, sleep_before_next_poll};
 use stellar_agent_network::{StellarRpcClient, TransactionRecord};
 use stellar_baselib::account::{Account as BaselibAccount, AccountBehavior};
 use stellar_baselib::transaction::TransactionBehavior;
@@ -116,6 +117,9 @@ const TIMELOCK_SUBMIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Deadline of each read-only operation query: the `get_operation_ledger`
 /// read of one endpoint, and the paired `hash_operation` simulations.
 const TIMELOCK_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a check of both endpoints waits for one that is a ledger behind.
+const CATCH_UP_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Leading characters of a transaction hash that the timelock `info` and
 /// `debug` logs show.
@@ -177,7 +181,10 @@ impl TimelockOperationId {
     }
 }
 
-/// Outcome of a successful [`schedule_upgrade`] call.
+/// The operation a [`schedule_upgrade`] call schedules.
+///
+/// A successful call returns it, and so does a [`TimelockScheduleError`] that
+/// follows the signature.
 ///
 /// Carries both the on-chain operation identifier and the 32-byte salt that was
 /// supplied to the OZ `schedule` call. The salt is derived non-deterministically
@@ -193,6 +200,44 @@ pub struct ScheduledTimelockOperation {
     /// Must be passed verbatim to the matching `execute` or `cancel` call.
     /// Non-deterministic and not stored anywhere; record it at schedule time.
     pub salt: [u8; 32],
+}
+
+/// Error of [`schedule_upgrade`].
+///
+/// `Display` is that of `error`. `Debug` shows the operation ID in its
+/// redacted form and leaves out the salt.
+#[derive(thiserror::Error)]
+#[error("{error}")]
+pub struct TimelockScheduleError {
+    /// The failure.
+    #[source]
+    pub error: SaError,
+    /// The operation of the signed transaction, present whenever
+    /// [`SaError::signed_request`] of `error` is.
+    ///
+    /// The transaction can have landed or land later, and `execute` then needs
+    /// the salt, so the caller MUST persist it.
+    pub operation: Option<ScheduledTimelockOperation>,
+}
+
+impl std::fmt::Debug for TimelockScheduleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let operation_id = self.operation.as_ref().map(|o| o.operation_id.redacted());
+        f.debug_struct("TimelockScheduleError")
+            .field("error", &self.error)
+            .field("operation_id", &operation_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A failure before the signature, which leaves no operation to report.
+impl From<SaError> for TimelockScheduleError {
+    fn from(error: SaError) -> Self {
+        Self {
+            error,
+            operation: None,
+        }
+    }
 }
 
 /// View of an operation's state, enriched with current-ledger context.
@@ -624,57 +669,69 @@ fn extract_oz_error_code(error: &str) -> Option<u32> {
 ///
 /// Each RPC call is a read-only simulate of
 /// `get_operation_ledger(operation_id)` on the timelock contract.
-/// Both RPCs must agree on the `ready_ledger` value; divergence is returned
-/// as [`SaError::NetworkRpcDivergence`].
+/// Both RPCs must agree on the `ready_ledger` value. While the two values
+/// differ, one RPC can be a ledger behind, so the pair is read again every
+/// [`RECHECK_INTERVAL`] until `deadline`. The check compares values, not
+/// ledgers: two RPCs that are both behind agree on an old state.
 ///
 /// # Errors
 ///
-/// - [`SaError::NetworkRpcDivergence`]: primary and secondary RPCs return
-///   different `ready_ledger` values for the same `operation_id`.
-/// - [`SaError::DeploymentFailed`]: RPC query or parse failure.
+/// - [`SaError::NetworkRpcDivergence`]: primary and secondary RPCs still
+///   return different `ready_ledger` values for the same `operation_id` at
+///   `deadline`.
+/// - [`SaError::DeploymentFailed`]: RPC query or parse failure, returned
+///   without another read.
 async fn query_operation_state_cross_rpc(
     primary: &StellarRpcClient,
     secondary: &StellarRpcClient,
     timelock_contract_strkey: &str,
     operation_id: &TimelockOperationId,
     network_passphrase: &str,
+    deadline: tokio::time::Instant,
     request_id: &str,
 ) -> Result<TimelockOperationStateView, SaError> {
-    let (primary_ledger, secondary_ledger) = tokio::join!(
-        query_operation_ready_ledger(
-            primary,
-            timelock_contract_strkey,
-            operation_id,
-            network_passphrase
-        ),
-        query_operation_ready_ledger(
-            secondary,
-            timelock_contract_strkey,
-            operation_id,
-            network_passphrase
-        ),
-    );
+    loop {
+        let (primary_ledger, secondary_ledger) = tokio::join!(
+            query_operation_ready_ledger(
+                primary,
+                timelock_contract_strkey,
+                operation_id,
+                network_passphrase,
+                deadline
+            ),
+            query_operation_ready_ledger(
+                secondary,
+                timelock_contract_strkey,
+                operation_id,
+                network_passphrase,
+                deadline
+            ),
+        );
 
-    let primary_val = primary_ledger.map_err(|e| SaError::DeploymentFailed {
-        phase: "simulate",
-        redacted_reason: format!("primary RPC timelock state query failed: {e}"),
-    })?;
-    let secondary_val = secondary_ledger.map_err(|e| SaError::DeploymentFailed {
-        phase: "simulate",
-        redacted_reason: format!("secondary RPC timelock state query failed: {e}"),
-    })?;
+        let primary_val = primary_ledger.map_err(|e| SaError::DeploymentFailed {
+            phase: "simulate",
+            redacted_reason: format!("primary RPC timelock state query failed: {e}"),
+        })?;
+        let secondary_val = secondary_ledger.map_err(|e| SaError::DeploymentFailed {
+            phase: "simulate",
+            redacted_reason: format!("secondary RPC timelock state query failed: {e}"),
+        })?;
 
-    if primary_val != secondary_val {
-        // Each side's digest is the SHA-256 of its `ready_ledger` value.
-        return Err(timelock_rpc_divergence(
-            &Sha256::digest(primary_val.to_be_bytes()),
-            &Sha256::digest(secondary_val.to_be_bytes()),
-            timelock_contract_strkey,
-            request_id,
-        ));
+        if primary_val == secondary_val {
+            return Ok(ready_ledger_to_state_view(primary_val));
+        }
+
+        sleep_before_next_poll(RECHECK_INTERVAL, deadline).await;
+        if tokio::time::Instant::now() >= deadline {
+            // Each side's digest is the SHA-256 of its `ready_ledger` value.
+            return Err(timelock_rpc_divergence(
+                &Sha256::digest(primary_val.to_be_bytes()),
+                &Sha256::digest(secondary_val.to_be_bytes()),
+                timelock_contract_strkey,
+                request_id,
+            ));
+        }
     }
-
-    Ok(ready_ledger_to_state_view(primary_val))
 }
 
 /// The divergence of the two endpoints' views of the timelock contract, from
@@ -760,18 +817,20 @@ fn enrich_state_view_with_current_ledger(
 /// # Parameters
 ///
 /// - `network_passphrase`: threaded from the caller for testnet/mainnet parity.
+/// - `deadline`: ends the read when it comes before [`TIMELOCK_READ_TIMEOUT`].
 async fn query_operation_ready_ledger(
     rpc: &StellarRpcClient,
     timelock_contract_strkey: &str,
     operation_id: &TimelockOperationId,
     network_passphrase: &str,
+    deadline: tokio::time::Instant,
 ) -> Result<u32, String> {
     stellar_agent_network::signing::ledger_witness::read_operation_ledger(
         rpc,
         timelock_contract_strkey,
         &operation_id.inner,
         network_passphrase,
-        tokio::time::Instant::now() + TIMELOCK_READ_TIMEOUT,
+        deadline.min(tokio::time::Instant::now() + TIMELOCK_READ_TIMEOUT),
     )
     .await
     .map_err(|error| error.to_string())
@@ -1036,17 +1095,19 @@ enum CrossConfirmError {
 /// on BOTH primary and secondary RPCs concurrently.
 ///
 /// Fetches the transaction via
-/// [`StellarRpcClient::get_transaction_raw`] on BOTH RPCs concurrently (via
-/// `tokio::join!`) and reads each answer's per-operation contract events from
-/// `events.contractEventsXdr` through [`TransactionRecord::contract_events`],
+/// [`StellarRpcClient::await_transaction`] on BOTH RPCs concurrently (via
+/// `tokio::join!`), so an RPC that is a ledger behind has until `deadline` to
+/// know the transaction. Each answer's per-operation contract events are read
+/// from `events.contractEventsXdr` through [`TransactionRecord::contract_events`],
 /// decoded under the wallet's untrusted-decode limits. The event read does
 /// not depend on the result meta decoding. An event that does not decode is a
 /// typed error that fails the cross-confirmation closed as
 /// [`CrossConfirmError::EventMissing`] naming the endpoint and the event's
 /// position. The expected event MUST be
-/// present in BOTH responses. If either RPC fails to confirm the event, or if
-/// the two RPCs disagree (event present in primary but not secondary, or
-/// vice-versa), returns the appropriate [`CrossConfirmError`].
+/// present in BOTH responses, each with status `SUCCESS`. If either RPC fails
+/// to confirm the event, or if the two RPCs disagree (event present in primary
+/// but not secondary, or vice-versa), returns the appropriate
+/// [`CrossConfirmError`].
 ///
 /// For each event in each transaction response, checks:
 ///
@@ -1081,17 +1142,19 @@ enum CrossConfirmError {
 ///
 /// # Errors
 ///
-/// - [`CrossConfirmError::EventMissing`]: event not found on at least one RPC,
-///   tx fetch failed, or an endpoint's contract events do not decode.
-/// - [`CrossConfirmError::Divergence`]: primary and secondary RPCs disagree on
-///   event presence; wraps a [`SaError::NetworkRpcDivergence`].
+/// - [`CrossConfirmError::EventMissing`]: event found on neither RPC, the tx
+///   fetch of one still fails at `deadline`, or an endpoint's contract events
+///   do not decode.
+/// - [`CrossConfirmError::Divergence`]: one RPC has the event, and the other
+///   knows the transaction without it or does not know the transaction at
+///   `deadline`; wraps a [`SaError::NetworkRpcDivergence`].
 async fn cross_confirm_event(
     event: TimelockEvent,
     tx_hash: &str,
     expected_operation_id: &TimelockOperationId,
     timelock_contract_strkey: &str,
-    primary_rpc: &str,
-    secondary_rpc: &str,
+    [primary_rpc, secondary_rpc]: [&str; 2],
+    deadline: tokio::time::Instant,
     request_id: &str,
 ) -> Result<(), CrossConfirmError> {
     let event_kind = event.name();
@@ -1126,8 +1189,8 @@ async fn cross_confirm_event(
 
     // Fetch the transaction from both RPCs concurrently.
     let (primary_result, secondary_result) = tokio::join!(
-        primary_server.get_transaction_raw(&tx_hash_xdr),
-        secondary_server.get_transaction_raw(&tx_hash_xdr),
+        primary_server.await_transaction(&tx_hash_xdr, deadline),
+        secondary_server.await_transaction(&tx_hash_xdr, deadline),
     );
 
     let primary_record =
@@ -1168,7 +1231,7 @@ async fn cross_confirm_event(
         }
         (true, false) => {
             // (true, false): primary confirms the event; secondary does not.
-            // Compromised secondary or secondary lagging behind ledger close.
+            // Compromised secondary, or one still behind the ledger close at the deadline.
             // Divergence: fail-CLOSED.
             Err(CrossConfirmError::Divergence {
                 sa_err: make_event_confirm_divergence_error(
@@ -1313,7 +1376,7 @@ fn emit_timelock_divergence_audit(
 /// Returns `Ok(true)` if the event with the given `expected_topic_symbol` (snake_case),
 /// matching `expected_contract_bytes`, and carrying the expected `operation_id` bytes
 /// in `topic[1]` is found in the answer's contract events. Returns `Ok(false)` if the
-/// answer carries no events or the event is absent.
+/// answer's status is not `SUCCESS`, it carries no events or the event is absent.
 ///
 /// Used by [`cross_confirm_event`] to check both primary and secondary RPC answers
 /// independently before comparing them.
@@ -1321,13 +1384,17 @@ fn emit_timelock_divergence_audit(
 /// # Errors
 ///
 /// The typed decode error from [`TransactionRecord::contract_events`] when any
-/// contract event in the answer does not decode.
+/// contract event in a `SUCCESS` answer does not decode.
 fn event_present_in_record(
     record: &TransactionRecord,
     expected_contract_bytes: &[u8; 32],
     expected_topic_symbol: &str,
     expected_operation_id: &TimelockOperationId,
 ) -> Result<bool, stellar_agent_core::error::NetworkError> {
+    if record.status() != "SUCCESS" {
+        return Ok(false);
+    }
+
     // Vec<Vec<ContractEvent>>: outer = per-op, inner = events for that op.
     let contract_events_by_op = record.contract_events()?;
 
@@ -1495,15 +1562,22 @@ const FN_EXECUTE: &str = "execute";
 ///
 /// # Errors
 ///
+/// A [`TimelockScheduleError`] with the [`SaError`] and, after a signed
+/// request, the operation and its salt. That includes a failed simulation of
+/// the signed transaction and a submission whose outcome is unknown.
+///
 /// After a signed request, match these errors through [`SaError::inner`].
 ///
 /// - [`SaError::MainnetWriteForbidden`]: the mainnet refusal above, or a
 ///   submit-layer refusal of an endpoint that reports mainnet.
 /// - [`SaError::TimelockScheduleFailed`]: authorisation, delay, or submission
-///   failure; typed `failure_reason` from the OZ error code.
+///   failure, an unknown outcome included; typed `failure_reason` from the OZ
+///   error code.
+/// - [`SaError::NetworkRpcDivergence`]: the RPCs return different operation
+///   IDs, or only one of them confirms the event within 20 seconds.
 pub async fn schedule_upgrade(
     args: TimelockScheduleArgs<'_>,
-) -> Result<ScheduledTimelockOperation, SaError> {
+) -> Result<ScheduledTimelockOperation, TimelockScheduleError> {
     refuse_mainnet_sa(args.network_passphrase, args.primary_rpc_url)?;
 
     let TimelockScheduleArgs {
@@ -1606,6 +1680,14 @@ pub async fn schedule_upgrade(
         TimelockVerb::Schedule,
     )
     .await?;
+    let scheduled = ScheduledTimelockOperation {
+        operation_id: operation_id.clone(),
+        salt: salt_bytes,
+    };
+    let failure = |error: SaError| TimelockScheduleError {
+        operation: error.signed_request().map(|_| scheduled.clone()),
+        error,
+    };
     let result = crate::timelock_submit::submit_timelock_invoke_described(
         crate::timelock_submit::TimelockSubmitArgs {
             schedule_identity: Some((timelock_contract_strkey, operation_id.inner)),
@@ -1620,11 +1702,13 @@ pub async fn schedule_upgrade(
         },
     )
     .await
-    .map_err(|e| schedule_submit_error(e, request_id))?;
+    .map_err(|e| failure(schedule_submit_error(e, request_id)))?;
 
     if !matches!(&result.return_val, ScVal::Bytes(bytes) if bytes.as_slice() == operation_id.inner)
     {
-        return Err(result.confirmed_error(SaError::IntentBindingMismatch { field: "purpose" }));
+        return Err(failure(result.confirmed_error(
+            SaError::IntentBindingMismatch { field: "purpose" },
+        )));
     }
 
     // Cross-confirm OperationScheduled event on BOTH primary and secondary RPCs.
@@ -1633,8 +1717,8 @@ pub async fn schedule_upgrade(
         &result.tx_hash,
         &operation_id,
         timelock_contract_strkey,
-        primary_rpc_url,
-        secondary_rpc_url,
+        [primary_rpc_url, secondary_rpc_url],
+        tokio::time::Instant::now() + CATCH_UP_TIMEOUT,
         request_id,
     )
     .await
@@ -1684,12 +1768,9 @@ pub async fn schedule_upgrade(
             request_id,
         )
     })
-    .map_err(|error| result.confirmed_error(error))?;
+    .map_err(|error| failure(result.confirmed_error(error)))?;
 
-    Ok(ScheduledTimelockOperation {
-        operation_id,
-        salt: salt_bytes,
-    })
+    Ok(scheduled)
 }
 
 /// Cancels a pending timelock operation.
@@ -1826,8 +1907,8 @@ pub async fn cancel(args: TimelockCancelArgs<'_>) -> Result<(), SaError> {
         &result.tx_hash,
         operation_id,
         timelock_contract_strkey,
-        primary_rpc_url,
-        secondary_rpc_url,
+        [primary_rpc_url, secondary_rpc_url],
+        tokio::time::Instant::now() + CATCH_UP_TIMEOUT,
         request_id,
     )
     .await
@@ -1916,8 +1997,10 @@ pub async fn cancel(args: TimelockCancelArgs<'_>) -> Result<(), SaError> {
 ///
 /// - [`SaError::TimelockExecuteFailed`]: pre-check failure, invalid state,
 ///   operation-id mismatch, or submission failure.
-/// - [`SaError::NetworkRpcDivergence`]: primary and secondary RPCs disagree
-///   on the operation state during pre-check.
+/// - [`SaError::NetworkRpcDivergence`]: primary and secondary RPCs still
+///   disagree on the operation state after 20 seconds of pre-check, return
+///   different operation IDs, or only one of them confirms the event within 20
+///   seconds.
 /// - [`SaError::MainnetWriteForbidden`]: the mainnet refusal above, or a
 ///   submit-layer refusal of an endpoint that reports mainnet.
 pub async fn execute(args: TimelockExecuteArgs<'_>) -> Result<String, SaError> {
@@ -2103,8 +2186,8 @@ pub async fn execute(args: TimelockExecuteArgs<'_>) -> Result<String, SaError> {
         &result.tx_hash,
         &operation_id,
         timelock_contract_strkey,
-        primary_rpc_url,
-        secondary_rpc_url,
+        [primary_rpc_url, secondary_rpc_url],
+        tokio::time::Instant::now() + CATCH_UP_TIMEOUT,
         request_id,
     )
     .await
@@ -2158,13 +2241,14 @@ pub async fn execute(args: TimelockExecuteArgs<'_>) -> Result<String, SaError> {
 ///
 /// Scans the audit log for `SaTimelockScheduled` rows that are not matched
 /// by a `SaTimelockCancelled` or `SaTimelockExecuted` row. For each candidate
-/// operation_id, queries `get_operation_state` cross-RPC and filters to
+/// operation_id, queries `get_operation_ledger` cross-RPC and filters to
 /// `Waiting` or `Ready` states.
 ///
 /// # Errors
 ///
-/// - [`SaError::NetworkRpcDivergence`]: primary and secondary RPCs disagree
-///   on `get_operation_state` for any candidate operation.
+/// - [`SaError::NetworkRpcDivergence`]: primary and secondary RPCs still
+///   disagree on `get_operation_ledger` for a candidate operation after 20
+///   seconds.
 /// - [`SaError::AuditLog`]: audit-log integrity error.
 pub async fn list_pending(
     timelock_contract_strkey: &str,
@@ -2250,6 +2334,7 @@ pub async fn list_pending(
                 timelock_contract_strkey,
                 &operation_id,
                 network_passphrase,
+                tokio::time::Instant::now() + CATCH_UP_TIMEOUT,
                 request_id,
             ),
         )
@@ -2314,6 +2399,7 @@ async fn require_operation_ready(
         timelock_contract_strkey,
         operation_id,
         network_passphrase,
+        tokio::time::Instant::now() + CATCH_UP_TIMEOUT,
         request_id,
     )
     .await?;
@@ -2644,6 +2730,7 @@ pub async fn query_operation_state(
         timelock_contract_strkey,
         operation_id,
         network_passphrase,
+        tokio::time::Instant::now() + CATCH_UP_TIMEOUT,
         request_id,
     )
     .await
@@ -3001,37 +3088,39 @@ mod tests {
         }
     }
 
-    /// The execute pre-check admits an operation both endpoints read as ready
-    /// at the primary's latest ledger, and refuses every other state with its
-    /// reason, and a ready operation when the latest ledger is unavailable.
-    #[tokio::test]
-    async fn the_execute_pre_check_admits_only_a_ready_operation() {
+    /// An endpoint whose first operation state read answers `first` and every
+    /// later one `later`. Its latest ledger is 1000, or an error without
+    /// `ledger`.
+    async fn state_endpoint([first, later]: [u32; 2], ledger: bool) -> wiremock::MockServer {
         use stellar_agent_test_support::signed_envelope::get_network_result;
         use stellar_xdr::WriteXdr as _;
-        async fn endpoint(ready_ledger: u32) -> wiremock::MockServer {
-            endpoint_with_ledger(ready_ledger, true).await
-        }
-        async fn endpoint_with_ledger(ready_ledger: u32, ledger: bool) -> wiremock::MockServer {
-            let server = wiremock::MockServer::start().await;
-            wiremock::Mock::given(wiremock::matchers::method("POST"))
-                .respond_with(move |request: &wiremock::Request| {
-                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-                    let result = match body["method"].as_str().unwrap() {
-                        "getNetwork" => get_network_result(
-                            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
-                        ),
-                        "getLatestLedger" if !ledger => {
-                            return wiremock::ResponseTemplate::new(200).set_body_json(
-                                serde_json::json!({
-                                    "jsonrpc": "2.0", "id": body["id"],
-                                    "error": {"code": -32000, "message": "ledger unavailable"}
-                                }),
-                            );
-                        }
-                        "getLatestLedger" => serde_json::json!({
-                            "id": "ab".repeat(32), "sequence": 1000, "protocolVersion": 27
-                        }),
-                        "simulateTransaction" => serde_json::json!({
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let result = match body["method"].as_str().unwrap() {
+                    "getNetwork" => {
+                        get_network_result(stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE)
+                    }
+                    "getLatestLedger" if !ledger => {
+                        return wiremock::ResponseTemplate::new(200).set_body_json(
+                            serde_json::json!({
+                                "jsonrpc": "2.0", "id": body["id"],
+                                "error": {"code": -32000, "message": "ledger unavailable"}
+                            }),
+                        );
+                    }
+                    "getLatestLedger" => serde_json::json!({
+                        "id": "ab".repeat(32), "sequence": 1000, "protocolVersion": 27
+                    }),
+                    "simulateTransaction" => {
+                        let ready_ledger =
+                            match reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                                0 => first,
+                                _ => later,
+                            };
+                        serde_json::json!({
                             "latestLedger": 1000,
                             "minResourceFee": "100",
                             "transactionData": stellar_xdr::SorobanTransactionData::default()
@@ -3043,19 +3132,26 @@ mod tests {
                                     .to_xdr_base64(stellar_xdr::Limits::none())
                                     .unwrap(),
                             }],
-                        }),
-                        other => panic!("unexpected method {other}"),
-                    };
-                    wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                        "jsonrpc": "2.0", "id": body["id"], "result": result
-                    }))
-                })
-                .mount(&server)
-                .await;
-            server
-        }
+                        })
+                    }
+                    other => panic!("unexpected method {other}"),
+                };
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0", "id": body["id"], "result": result
+                }))
+            })
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// The execute pre-check admits an operation both endpoints read as ready
+    /// at the primary's latest ledger, and refuses every other state with its
+    /// reason, and a ready operation when the latest ledger is unavailable.
+    #[tokio::test]
+    async fn the_execute_pre_check_admits_only_a_ready_operation() {
         for ready_ledger in [1000, 1001, UNSET_LEDGER, DONE_LEDGER] {
-            let server = endpoint(ready_ledger).await;
+            let server = state_endpoint([ready_ledger; 2], true).await;
             let rpc = StellarRpcClient::new(&server.uri()).unwrap();
             let result = require_operation_ready(
                 &rpc,
@@ -3111,7 +3207,7 @@ mod tests {
         }
 
         // The identity and state reads succeed; only `getLatestLedger` fails.
-        let server = endpoint_with_ledger(1000, false).await;
+        let server = state_endpoint([1000; 2], false).await;
         let rpc = StellarRpcClient::new(&server.uri()).unwrap();
         let result = require_operation_ready(
             &rpc,
@@ -3136,6 +3232,77 @@ mod tests {
         );
     }
 
+    /// While the endpoints read different states the pre-check reads the pair
+    /// again: a secondary that catches up admits the operation, and one that
+    /// does not is a divergence.
+    #[tokio::test(start_paused = true)]
+    async fn the_state_pair_is_read_again_while_it_differs() {
+        use stellar_agent_test_support::rpc_request_count;
+        use stellar_agent_test_support::timing::{ClockHold, RpcAnswers, drive_call};
+        let _hold = ClockHold::new();
+        let operation_id = TimelockOperationId::from_bytes([4; 32]);
+        let primary = state_endpoint([1000; 2], true).await;
+        let primary_rpc = StellarRpcClient::new(&primary.uri()).unwrap();
+
+        let late = state_endpoint([UNSET_LEDGER, 1000], true).await;
+        let late_rpc = StellarRpcClient::new(&late.uri()).unwrap();
+        let start = tokio::time::Instant::now();
+        // Each read of the pair takes four answers: the identity and the state
+        // of both endpoints.
+        let (answers, _count) = RpcAnswers::count();
+        drive_call(
+            require_operation_ready(
+                &primary_rpc,
+                &late_rpc,
+                ZERO_CONTRACT,
+                &operation_id,
+                stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                "req-late",
+            ),
+            |probe| async move {
+                let pause = start + Duration::from_secs(1);
+                answers.wake_after(4, &probe, pause, "the pause").await;
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rpc_request_count(&primary, "simulateTransaction").await, 2);
+        assert_eq!(rpc_request_count(&late, "simulateTransaction").await, 2);
+
+        let behind = state_endpoint([UNSET_LEDGER; 2], true).await;
+        let behind_rpc = StellarRpcClient::new(&behind.uri()).unwrap();
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_millis(1_900);
+        let (answers, _count) = RpcAnswers::count();
+        let result = drive_call(
+            query_operation_state_cross_rpc(
+                &primary_rpc,
+                &behind_rpc,
+                ZERO_CONTRACT,
+                &operation_id,
+                stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                deadline,
+                "req-behind",
+            ),
+            |probe| async move {
+                let pause = start + Duration::from_secs(1);
+                answers.wake_after(4, &probe, pause, "the pause").await;
+                answers
+                    .wake_after(8, &probe, deadline, "the deadline")
+                    .await;
+            },
+        )
+        .await;
+        assert_eq!(tokio::time::Instant::now(), deadline);
+        assert!(
+            matches!(result, Err(SaError::NetworkRpcDivergence { .. })),
+            "{result:?}"
+        );
+        // Two for each of the two calls.
+        assert_eq!(rpc_request_count(&primary, "simulateTransaction").await, 4);
+        assert_eq!(rpc_request_count(&behind, "simulateTransaction").await, 2);
+    }
+
     // ── cross_confirm_event over getTransaction answers ─────────────────────
 
     /// Timelock contract the cross-confirmation fixtures emit from.
@@ -3149,10 +3316,10 @@ mod tests {
         crate::test_helpers::timelock_event_b64(EVENT_TIMELOCK, "operation_scheduled", operation_id)
     }
 
-    /// Serves a SUCCESS `getTransaction` answer carrying `events` as its
+    /// Serves a `getTransaction` answer with `status`, carrying `events` as its
     /// `contractEventsXdr` and a result meta with discriminant 99, which the
     /// current XDR cannot decode.
-    async fn serve_events(events: serde_json::Value) -> wiremock::MockServer {
+    async fn serve_events(status: &str, events: serde_json::Value) -> wiremock::MockServer {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::body_partial_json(serde_json::json!({
@@ -3160,7 +3327,7 @@ mod tests {
             })))
             .respond_with(stellar_agent_test_support::EchoIdResponder::new(
                 serde_json::json!({
-                    "status": "SUCCESS",
+                    "status": status,
                     "txHash": EVENT_TX_HASH,
                     "ledger": 900,
                     "createdAt": "1700000000",
@@ -3175,10 +3342,16 @@ mod tests {
 
     /// Each endpoint's failure keeps its role, one method prefix, and the
     /// complete diagnostic with credentials scrubbed.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cross_confirm_event_names_get_transaction_once() {
+        use stellar_agent_test_support::timing::{ClockHold, RpcAnswers, drive_call};
+        let _hold = ClockHold::new();
         let operation_id = TimelockOperationId::from_bytes([0x5a; 32]);
-        let healthy = serve_events(serde_json::json!([[scheduled_event_b64(&operation_id)]])).await;
+        let healthy = serve_events(
+            "SUCCESS",
+            serde_json::json!([[scheduled_event_b64(&operation_id)]]),
+        )
+        .await;
         let failing = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::body_partial_json(serde_json::json!({
@@ -3208,16 +3381,27 @@ mod tests {
             ("primary", &failing_rpc, &healthy_rpc),
             ("secondary", &healthy_rpc, &failing_rpc),
         ] {
-            let outcome = cross_confirm_event(
-                TimelockEvent::Scheduled,
-                EVENT_TX_HASH,
-                &operation_id,
-                EVENT_TIMELOCK,
-                primary,
-                secondary,
-                "req-rpc-error",
+            // Shorter than the pause, so each endpoint is asked once.
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+            let (answers, _count) = RpcAnswers::count();
+            let outcome = drive_call(
+                cross_confirm_event(
+                    TimelockEvent::Scheduled,
+                    EVENT_TX_HASH,
+                    &operation_id,
+                    EVENT_TIMELOCK,
+                    [primary, secondary],
+                    deadline,
+                    "req-rpc-error",
+                ),
+                |probe| async move {
+                    answers
+                        .wake_after(2, &probe, deadline, "the deadline")
+                        .await;
+                },
             )
             .await;
+            assert_eq!(tokio::time::Instant::now(), deadline, "{role}");
             let Err(CrossConfirmError::EventMissing(reason)) = outcome else {
                 panic!("an RPC error must fail event confirmation");
             };
@@ -3239,16 +3423,16 @@ mod tests {
     async fn cross_confirm_event_reads_contract_events_independent_of_meta() {
         let operation_id = TimelockOperationId::from_bytes([0x5a; 32]);
         let events = serde_json::json!([[scheduled_event_b64(&operation_id)]]);
-        let primary = serve_events(events.clone()).await;
-        let secondary = serve_events(events).await;
+        let primary = serve_events("SUCCESS", events.clone()).await;
+        let secondary = serve_events("SUCCESS", events).await;
 
         let outcome = cross_confirm_event(
             TimelockEvent::Scheduled,
             EVENT_TX_HASH,
             &operation_id,
             EVENT_TIMELOCK,
-            &primary.uri(),
-            &secondary.uri(),
+            [&primary.uri(), &secondary.uri()],
+            tokio::time::Instant::now() + Duration::from_secs(20),
             "req-events",
         )
         .await;
@@ -3264,6 +3448,104 @@ mod tests {
         }
     }
 
+    /// An endpoint that is a ledger behind confirms with its second answer,
+    /// whichever role it has.
+    #[tokio::test]
+    async fn cross_confirm_event_waits_for_an_endpoint_that_is_behind() {
+        let operation_id = TimelockOperationId::from_bytes([0x5d; 32]);
+        let events = serde_json::json!([[scheduled_event_b64(&operation_id)]]);
+        for late_is_primary in [false, true] {
+            let prompt = serve_events("SUCCESS", events.clone()).await;
+            let late = serve_events("SUCCESS", events.clone()).await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                    serde_json::json!({"status": "NOT_FOUND"}),
+                ))
+                .with_priority(1)
+                .up_to_n_times(1)
+                .mount(&late)
+                .await;
+            let (prompt_uri, late_uri) = (prompt.uri(), late.uri());
+            let outcome = cross_confirm_event(
+                TimelockEvent::Scheduled,
+                EVENT_TX_HASH,
+                &operation_id,
+                EVENT_TIMELOCK,
+                if late_is_primary {
+                    [&late_uri, &prompt_uri]
+                } else {
+                    [&prompt_uri, &late_uri]
+                },
+                tokio::time::Instant::now() + Duration::from_secs(20),
+                "req-late",
+            )
+            .await;
+            assert!(outcome.is_ok(), "late primary: {late_is_primary}");
+            assert_eq!(prompt.received_requests().await.unwrap().len(), 1);
+            assert_eq!(late.received_requests().await.unwrap().len(), 2);
+        }
+    }
+
+    /// Only a `SUCCESS` answer holds the event. A secondary that knows the
+    /// transaction without it diverges after one request, and one that never
+    /// knows the transaction diverges at the deadline after a second request.
+    #[tokio::test(start_paused = true)]
+    async fn cross_confirm_event_diverges_from_an_endpoint_without_the_event() {
+        use stellar_agent_test_support::timing::{ClockHold, RpcAnswers, drive_call};
+        let _hold = ClockHold::new();
+        let operation_id = TimelockOperationId::from_bytes([0x5e; 32]);
+        let events = serde_json::json!([[scheduled_event_b64(&operation_id)]]);
+        let primary = serve_events("SUCCESS", events.clone()).await;
+        let limit = Duration::from_millis(1_900);
+        for (status, events, requests, waited) in [
+            ("SUCCESS", serde_json::json!([[]]), 1, Duration::ZERO),
+            ("FAILED", events.clone(), 1, Duration::ZERO),
+            ("NOT_FOUND", events, 2, limit),
+        ] {
+            let secondary = serve_events(status, events).await;
+            let (primary_uri, secondary_uri) = (primary.uri(), secondary.uri());
+            let start = tokio::time::Instant::now();
+            let deadline = start + limit;
+            let (answers, _count) = RpcAnswers::count();
+            let outcome = drive_call(
+                cross_confirm_event(
+                    TimelockEvent::Scheduled,
+                    EVENT_TX_HASH,
+                    &operation_id,
+                    EVENT_TIMELOCK,
+                    [&primary_uri, &secondary_uri],
+                    deadline,
+                    "req-diverges",
+                ),
+                |probe| async move {
+                    let pause = start + Duration::from_secs(1);
+                    answers.wake_after(2, &probe, pause, "the pause").await;
+                    answers
+                        .wake_after(3, &probe, deadline, "the deadline")
+                        .await;
+                },
+            )
+            .await;
+            assert_eq!(start.elapsed(), waited, "{status}");
+            assert!(
+                matches!(
+                    outcome,
+                    Err(CrossConfirmError::Divergence {
+                        primary_present: true,
+                        secondary_present: false,
+                        ..
+                    })
+                ),
+                "{status}"
+            );
+            assert_eq!(
+                secondary.received_requests().await.unwrap().len(),
+                requests,
+                "{status}"
+            );
+        }
+    }
+
     /// An event in `contractEventsXdr` that does not decode fails the
     /// cross-confirmation closed with the typed decode error, even when the
     /// expected event precedes it and the other endpoint confirms.
@@ -3271,16 +3553,16 @@ mod tests {
     async fn cross_confirm_event_undecodable_event_fails_closed() {
         let operation_id = TimelockOperationId::from_bytes([0x5b; 32]);
         let good = scheduled_event_b64(&operation_id);
-        let primary = serve_events(serde_json::json!([[good.clone(), "AAAA"]])).await;
-        let secondary = serve_events(serde_json::json!([[good]])).await;
+        let primary = serve_events("SUCCESS", serde_json::json!([[good.clone(), "AAAA"]])).await;
+        let secondary = serve_events("SUCCESS", serde_json::json!([[good]])).await;
 
         let outcome = cross_confirm_event(
             TimelockEvent::Scheduled,
             EVENT_TX_HASH,
             &operation_id,
             EVENT_TIMELOCK,
-            &primary.uri(),
-            &secondary.uri(),
+            [&primary.uri(), &secondary.uri()],
+            tokio::time::Instant::now() + Duration::from_secs(20),
             "req-undecodable",
         )
         .await;
@@ -3312,17 +3594,23 @@ mod tests {
         let mut outcomes = None;
         let logs = stellar_agent_test_support::log_capture::with_captured_trace_logs(|| {
             outcomes = Some(runtime.block_on(async {
-                let emitting = serve_events(serde_json::json!([[
-                    crate::test_helpers::timelock_event_b64(EVENT_TIMELOCK, topic, &operation_id)
-                ]]))
+                let emitting = serve_events(
+                    "SUCCESS",
+                    serde_json::json!([[crate::test_helpers::timelock_event_b64(
+                        EVENT_TIMELOCK,
+                        topic,
+                        &operation_id
+                    )]]),
+                )
                 .await;
-                let other = serve_events(serde_json::json!([[
-                    crate::test_helpers::timelock_event_b64(
+                let other = serve_events(
+                    "SUCCESS",
+                    serde_json::json!([[crate::test_helpers::timelock_event_b64(
                         EVENT_TIMELOCK,
                         "operation_other",
                         &operation_id
-                    )
-                ]]))
+                    )]]),
+                )
                 .await;
                 let (emitting, other) = (emitting.uri(), other.uri());
                 (
@@ -3331,8 +3619,8 @@ mod tests {
                         EVENT_TX_HASH,
                         &operation_id,
                         EVENT_TIMELOCK,
-                        &emitting,
-                        &emitting,
+                        [&emitting; 2],
+                        tokio::time::Instant::now() + Duration::from_secs(20),
                         "req-event",
                     )
                     .await,
@@ -3341,8 +3629,8 @@ mod tests {
                         EVENT_TX_HASH,
                         &operation_id,
                         EVENT_TIMELOCK,
-                        &other,
-                        &other,
+                        [&other; 2],
+                        tokio::time::Instant::now() + Duration::from_secs(20),
                         "req-event",
                     )
                     .await,
@@ -3864,7 +4152,8 @@ mod tests {
         )
         .await
         .err()
-        .unwrap();
+        .unwrap()
+        .error;
         assert!(
             matches!(error, SaError::NetworkRpcDivergence { .. }),
             "{error:?}"
@@ -3913,7 +4202,7 @@ mod tests {
             .audit_writer(&writer)
             .request_id("req-mainnet-schedule")
             .build();
-        let err = schedule_upgrade(args).await.err().unwrap();
+        let err = schedule_upgrade(args).await.err().unwrap().error;
         assert!(
             matches!(err, SaError::MainnetWriteForbidden),
             "expected the mainnet refusal, got {err:?}"

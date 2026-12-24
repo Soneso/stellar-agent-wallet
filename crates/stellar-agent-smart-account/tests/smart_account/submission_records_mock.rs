@@ -34,6 +34,7 @@ use stellar_agent_smart_account::multicall::{
     MulticallSubmitArgs, submit_multicall_bundle,
 };
 use stellar_agent_smart_account::submit::ResolvedFeePerOp;
+use stellar_agent_smart_account::timelock::TimelockScheduleError;
 use stellar_agent_test_support::signed_envelope::{
     account_id_for_seed, get_network_result, send_transaction_hash_hex,
 };
@@ -211,10 +212,17 @@ impl Respond for Rpc {
                         .signed_simulations
                         .push(TransactionEnvelope::Tx(tx.clone()));
                     if self.fail_signed {
-                        return ResponseTemplate::new(200).set_body_json(json!({"jsonrpc": "2.0", "id": body["id"], "result": {"error": "signed simulation refuses"}}));
+                        return ResponseTemplate::new(200).set_body_json(json!({"jsonrpc": "2.0", "id": body["id"], "result": {"latestLedger": 1000, "error": "signed simulation refuses: Error(Auth, InvalidAction)"}}));
                     }
                     op.auth.to_vec()
-                } else if function == "exec" {
+                } else if function == "exec" || (self.fail_signed && function == "schedule") {
+                    // The wallet authorizes a bundle, the proposer a schedule.
+                    let address = match invoke.args.last() {
+                        Some(ScVal::Address(proposer)) if function == "schedule" => {
+                            proposer.clone()
+                        }
+                        _ => ScAddress::Contract(ContractId(Hash([0x44; 32]))),
+                    };
                     let sub_invocations = if self.exec_subtree {
                         let mut calls = exec_subtree(invoke);
                         if self.extra_transfer {
@@ -250,7 +258,7 @@ impl Respond for Rpc {
                     };
                     vec![SorobanAuthorizationEntry {
                         credentials: SorobanCredentials::Address(SorobanAddressCredentials {
-                            address: ScAddress::Contract(ContractId(Hash([0x44; 32]))),
+                            address,
                             nonce: self.nonce,
                             signature_expiration_ledger: 0,
                             signature: ScVal::Void,
@@ -622,7 +630,7 @@ impl Fixture {
         case: &str,
         server: &MockServer,
         count: stellar_agent_core::policy::v1::CheckedSizing,
-    ) -> SaError {
+    ) -> TimelockScheduleError {
         if case == "cancel" {
             let admission =
                 stellar_agent_network::NoValueAdmission::new(self.profile.clone(), PROFILE, count)
@@ -646,6 +654,7 @@ impl Fixture {
             )
             .await
             .unwrap_err()
+            .into()
         } else {
             let entries = if case == "missing_sizing" {
                 vec![]
@@ -695,6 +704,7 @@ impl Fixture {
                 )
                 .await
                 .unwrap_err()
+                .into()
             } else {
                 stellar_agent_smart_account::timelock::schedule_upgrade(
                     stellar_agent_smart_account::timelock::TimelockScheduleArgs::builder()
@@ -747,9 +757,26 @@ async fn rpc_with_hook(
     status: &'static str,
     before_simulate: Option<SimulateHook>,
 ) -> (MockServer, Arc<AtomicUsize>, Arc<Mutex<String>>) {
+    let (server, sends, sent_hash, _) = rpc_with_seen(status, before_simulate, false).await;
+    (server, sends, sent_hash)
+}
+
+/// The endpoint of [`rpc_with_hook`] with the envelopes it received. With
+/// `fail_signed` it refuses the simulation of a signed request.
+async fn rpc_with_seen(
+    status: &'static str,
+    before_simulate: Option<SimulateHook>,
+    fail_signed: bool,
+) -> (
+    MockServer,
+    Arc<AtomicUsize>,
+    Arc<Mutex<String>>,
+    Arc<Mutex<SeenEnvelopes>>,
+) {
     let server = MockServer::start().await;
     let sends = Arc::new(AtomicUsize::new(0));
     let sent_hash = Arc::new(Mutex::new(String::new()));
+    let seen = Arc::new(Mutex::new(SeenEnvelopes::default()));
     Mock::given(method("POST"))
         .respond_with(Rpc {
             poll_status: status,
@@ -759,15 +786,15 @@ async fn rpc_with_hook(
             before_simulate: Arc::new(Mutex::new(before_simulate)),
             exec_subtree: false,
             extra_transfer: false,
-            fail_signed: false,
+            fail_signed,
             source_only: false,
             on_signed_or_send: None,
-            seen: Arc::default(),
+            seen: Arc::clone(&seen),
             exec_return: None,
         })
         .mount(&server)
         .await;
-    (server, sends, sent_hash)
+    (server, sends, sent_hash, seen)
 }
 
 /// A confirming endpoint whose router simulation returns `value`.
@@ -1320,7 +1347,7 @@ async fn confirmed_timelock_cancel_keeps_the_request() {
 
 #[tokio::test]
 #[serial]
-async fn confirmed_timelock_schedule_keeps_the_request() {
+async fn timed_out_and_confirmed_timelock_schedule_keep_the_request() {
     check_timelock("schedule", "operation_scheduled").await;
 }
 
@@ -1334,13 +1361,20 @@ fn no_limit() -> stellar_agent_core::policy::v1::CheckedSizing {
 
 async fn check_timelock(verb: &str, topic: &str) {
     use stellar_agent_smart_account::timelock::TimelockOperationId;
-    for failure in ["EventConfirmationMissing", "AuditWriterPoisoned", "Timeout"] {
+    for failure in [
+        "EventConfirmationMissing",
+        "AuditWriterPoisoned",
+        "Timeout",
+        "SimulationFailed",
+    ] {
         let timeout = failure == "Timeout";
-        if timeout && verb != "execute" {
+        let refused = failure == "SimulationFailed";
+        if (timeout && verb == "cancel") || (refused && verb != "schedule") {
             continue;
         }
         let fixture = Fixture::new();
-        let (server, sends, sent_hash) = rpc(if timeout { "UNKNOWN" } else { "SUCCESS" }).await;
+        let status = if timeout { "UNKNOWN" } else { "SUCCESS" };
+        let (server, sends, sent_hash, seen) = rpc_with_seen(status, None, refused).await;
         if failure == "AuditWriterPoisoned" {
             let event = stellar_agent_smart_account::test_helpers::timelock_event_b64(
                 &contract(0x49),
@@ -1367,9 +1401,10 @@ async fn check_timelock(verb: &str, topic: &str) {
             .mount(&server)
             .await;
         }
-        let error = fixture.timelock_error(verb, &server, no_limit()).await;
+        let TimelockScheduleError { error, operation } =
+            fixture.timelock_error(verb, &server, no_limit()).await;
         fixture.audit.clear_poison();
-        if timeout {
+        if timeout && verb == "execute" {
             assert_eq!(error.wire_code(), "submission.tx_timeout", "{error:?}");
         } else {
             assert_eq!(
@@ -1379,12 +1414,26 @@ async fn check_timelock(verb: &str, topic: &str) {
             );
             assert_eq!(
                 serde_json::to_value(error.inner()).unwrap()["context"]["failure_reason"],
-                failure,
+                if timeout { "Other" } else { failure },
                 "{error:?}"
             );
         }
-        assert_eq!(sends.load(Ordering::SeqCst), 1);
-        if verb == "cancel" {
+        assert_eq!(sends.load(Ordering::SeqCst), usize::from(!refused));
+        if refused {
+            // The error class is the one in the responder's answer.
+            assert_eq!(
+                serde_json::to_value(error.inner()).unwrap()["context"]["redacted_reason"],
+                "smart-account deployment failed at phase simulate: timelock_schedule re-simulate \
+                 returned error: Error(Auth, InvalidAction)"
+            );
+            assert_eq!(
+                error.signed_request(),
+                Some(&stellar_agent_core::error::SignedRequest {
+                    ledger: Some(1100),
+                    envelope_hash: None,
+                })
+            );
+        } else if verb == "cancel" {
             rpc_helpers::assert_sent_request(&server, &error, Some(1100)).await;
         } else {
             let hash = sent_hash.lock().unwrap().clone();
@@ -1405,6 +1454,48 @@ async fn check_timelock(verb: &str, topic: &str) {
             assert!(receipt.submitted);
             assert_eq!(fixture.rows("value_action_pending").len(), 1);
             assert!(fixture.rows("value_action_submitted").is_empty());
+        }
+        if verb == "schedule" {
+            let seen = seen.lock().unwrap();
+            let envelopes = if refused {
+                &seen.signed_simulations
+            } else {
+                &seen.sent
+            };
+            let [envelope] = envelopes.as_slice() else {
+                panic!("{failure}: one signed envelope")
+            };
+            let (invoke, auth) = invocation_of(envelope);
+            let operation = operation.expect("a signed schedule reports its operation");
+            assert_eq!(operation.operation_id.as_bytes(), &[0x46; 32]);
+            assert_eq!(
+                invoke.args[4],
+                ScVal::Bytes(operation.salt.to_vec().try_into().unwrap()),
+                "{failure}: the salt is the one in the signed envelope"
+            );
+            if refused {
+                let [entry] = auth.as_slice() else {
+                    panic!("one authorization entry")
+                };
+                let credentials = stellar_agent_test_support::signed_auth::verified_address_v2(
+                    entry,
+                    PASSPHRASE,
+                    &[fixture.signer.inner.key_bytes()],
+                );
+                assert_eq!(
+                    invoke.args.last(),
+                    Some(&ScVal::Address(credentials.address.clone())),
+                    "the proposer authorizes"
+                );
+                assert_eq!(
+                    entry.root_invocation,
+                    SorobanAuthorizedInvocation {
+                        function: SorobanAuthorizedFunction::ContractFn(invoke),
+                        sub_invocations: VecM::default(),
+                    },
+                    "the authorized root is the schedule call"
+                );
+            }
         }
     }
 }
@@ -1987,7 +2078,9 @@ async fn cap_refusal_precedes_any_signed_authorization() {
             .record_and_persist(&fixture.profile, count.entries())
             .unwrap();
         let before = std::fs::read(window.path()).ok();
-        let error = fixture.timelock_error(case, &server, count).await;
+        let TimelockScheduleError { error, operation } =
+            fixture.timelock_error(case, &server, count).await;
+        assert_eq!(operation, None, "{case}: nothing is signed");
         assert_eq!(
             error.wire_code(),
             match case {

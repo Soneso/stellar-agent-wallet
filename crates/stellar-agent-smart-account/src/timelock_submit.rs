@@ -3666,7 +3666,15 @@ mod tests {
                             .build(),
                     )
                     .await
-                    .err(),
+                    .err()
+                    .map(|failure| {
+                        assert_eq!(
+                            failure.operation.is_some(),
+                            failure.error.signed_request().is_some(),
+                            "{failure:?}"
+                        );
+                        failure.error
+                    }),
                     Verb::Cancel => cancel(
                         TimelockCancelArgs::builder()
                             .intent_admission(
