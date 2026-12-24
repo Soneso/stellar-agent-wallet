@@ -26,12 +26,14 @@ use stellar_agent_network::StellarRpcClient;
 use stellar_agent_network::signing::test_doubles::CountingSigner;
 use stellar_agent_test_support::auth_tree_rpc::{AuthTreeEndpoint, AuthTreeRpc};
 use stellar_agent_test_support::second_loopback_host;
-use stellar_agent_test_support::signed_envelope::{TESTNET_PASSPHRASE, account_id_for_seed};
+use stellar_agent_test_support::signed_auth::verified_smart_account_entry;
+use stellar_agent_test_support::signed_envelope::{
+    TESTNET_PASSPHRASE, account_id_for_seed, public_key_for_seed,
+};
 use stellar_xdr::{
     ContractExecutable, ContractId, Hash, HostFunction, Int128Parts, InvokeContractArgs,
     OperationBody, ScAddress, ScContractInstance, ScSymbol, ScVal, ScVec,
-    SorobanAuthorizedFunction, SorobanAuthorizedInvocation, SorobanCredentials,
-    TransactionEnvelope,
+    SorobanAuthorizedFunction, SorobanAuthorizedInvocation, TransactionEnvelope,
 };
 
 const SEED: [u8; 32] = [0x61; 32];
@@ -129,7 +131,8 @@ struct Outcome {
 }
 
 impl Outcome {
-    /// The router call and the wallet's signed tree in the one sent envelope.
+    /// The router call and the wallet's signed tree in the one sent envelope,
+    /// whose signatures bind the wallet as the authorizing account.
     fn sent_call_and_tree(&self) -> (InvokeContractArgs, SorobanAuthorizedInvocation) {
         let sent = self.endpoint.sent();
         assert_eq!(sent.len(), 1, "one envelope is sent");
@@ -142,14 +145,12 @@ impl Outcome {
         let HostFunction::InvokeContract(invoke) = &op.host_function else {
             panic!("contract function")
         };
-        let entry = op
-            .auth
-            .iter()
-            .find(|entry| {
-                matches!(&entry.credentials,
-                    SorobanCredentials::Address(creds) if creds.address == wallet())
-            })
-            .expect("the wallet's entry is in the envelope");
+        let entry = verified_smart_account_entry(
+            &sent[0],
+            &wallet(),
+            TESTNET_PASSPHRASE,
+            &[public_key_for_seed(SEED)],
+        );
         (invoke.clone(), entry.root_invocation.clone())
     }
 }

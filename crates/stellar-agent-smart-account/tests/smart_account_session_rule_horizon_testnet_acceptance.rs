@@ -48,6 +48,9 @@
 
 mod acceptance;
 
+mod common;
+use common::{assert_change_is_address_v2, fresh_signer_with_secret};
+
 use stellar_agent_test_support::{cli_child, sandbox::StateSandbox};
 
 use std::time::Duration;
@@ -84,31 +87,6 @@ const TIMEOUT_SECS: u64 = 120;
 const OVERSIZED_VALID_UNTIL: u32 = 4_000_000_000;
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
-
-fn fresh_signer() -> (
-    String,
-    String,
-    Box<dyn stellar_agent_network::Signer + Send + Sync>,
-) {
-    let signing_key = SigningKey::from_bytes(&{
-        let mut bytes = [0u8; 32];
-        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
-        bytes
-    });
-    let verifying_key = signing_key.verifying_key();
-    let g_strkey = format!(
-        "{}",
-        stellar_strkey::ed25519::PublicKey(verifying_key.to_bytes())
-    );
-    let s_strkey = format!(
-        "{}",
-        stellar_strkey::ed25519::PrivateKey(signing_key.to_bytes()).as_unredacted()
-    );
-    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(signing_key.to_bytes());
-    let signer: Box<dyn stellar_agent_network::Signer + Send + Sync> =
-        Box::new(stellar_agent_network::SoftwareSigningKey::new_from_zeroizing(seed));
-    (g_strkey, s_strkey, signer)
-}
 
 fn fresh_deployer() -> (String, DeployerKeypair) {
     let signing_key = SigningKey::from_bytes(&{
@@ -219,7 +197,7 @@ async fn h_a_install_horizon_exceeded() {
     eprintln!("[H-A] using binary: {}", binary.display());
 
     // ── Step 1: Fresh signer + fund ───────────────────────────────────────────
-    let (signer_g, signer_s, _signer_box) = fresh_signer();
+    let (signer_g, signer_s, _signer_box) = fresh_signer_with_secret();
     fund_via_friendbot(&signer_g).await;
     eprintln!("[H-A] signer funded: {}", &signer_g[..8]);
 
@@ -337,7 +315,7 @@ async fn h_b_update_horizon_exceeded() {
     eprintln!("[H-B] using binary: {}", binary.display());
 
     // ── Step 1: Fresh signer + fund ───────────────────────────────────────────
-    let (signer_g, signer_s, signer_box) = fresh_signer();
+    let (signer_g, signer_s, signer_box) = fresh_signer_with_secret();
     fund_via_friendbot(&signer_g).await;
     eprintln!("[H-B] signer funded: {}", &signer_g[..8]);
 
@@ -378,6 +356,7 @@ async fn h_b_update_horizon_exceeded() {
         )
         .await
         .expect("[H-B] install_rule must succeed (substrate setup)");
+    assert_change_is_address_v2(&signer_box, &sa_strkey).await;
 
     let rule_id = install_out.rule_id;
     eprintln!("[H-B] substrate rule installed: rule_id = {rule_id}");

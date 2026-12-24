@@ -12,17 +12,16 @@ use stellar_agent_core::smart_account::auth_digest::compute_auth_digest;
 use stellar_agent_core::smart_account::rule_id::{ContextRuleId, encode_context_rule_ids};
 use stellar_agent_network::signing::{Signer, SmartAccountAuthDigest, SorobanAuthPayload};
 use stellar_agent_network::{StellarRpcClient, fetch_account};
-use stellar_agent_soroban_auth::AuthCredentialsVersion;
+use stellar_agent_soroban_auth::{AuthCredentialsVersion, auth_signature_payload};
 use stellar_baselib::account::{Account as BaselibAccount, AccountBehavior};
 use stellar_baselib::transaction::TransactionBehavior;
 use stellar_baselib::transaction_builder::{TransactionBuilder, TransactionBuilderBehavior};
 use stellar_rpc_client::Client;
 use stellar_xdr::{
-    AccountId, BytesM, ContractId, Hash, HashIdPreimage, HostFunction, InvokeContractArgs,
-    InvokeHostFunctionOp, Limits, Operation, OperationBody, PublicKey, ScAddress, ScBytes, ScMap,
-    ScMapEntry, ScSymbol, ScVal, ScVec, SorobanAddressCredentials, SorobanAuthorizationEntry,
-    SorobanAuthorizedFunction, SorobanAuthorizedInvocation, SorobanCredentials, Uint256, VecM,
-    WriteXdr,
+    AccountId, BytesM, HashIdPreimage, HostFunction, InvokeContractArgs, InvokeHostFunctionOp,
+    Operation, OperationBody, PublicKey, ScAddress, ScBytes, ScMap, ScMapEntry, ScSymbol, ScVal,
+    ScVec, SorobanAddressCredentials, SorobanAuthorizationEntry, SorobanAuthorizedFunction,
+    SorobanAuthorizedInvocation, SorobanCredentials, Uint256, VecM,
 };
 
 use crate::SaError;
@@ -52,11 +51,11 @@ impl std::fmt::Display for ClassicSigScValStep {
 /// ScVal: `ScVal::Vec([ScVal::Map([{public_key: Bytes<32>, signature: Bytes<64>}])])`.
 ///
 /// Cross-reference: js-stellar-base auth.js:171-184 (canonical encoding for
-/// `SorobanCredentials::Address` whose address is a Stellar account).
+/// address credentials whose address is a Stellar account).
 ///
 /// Shared by [`build_and_sign_delegated_g_key_entry`] and
 /// `timelock_submit`'s per-signer re-signing loop; both attach a classic
-/// G-key signature to a `SorobanCredentials::Address` entry.
+/// G-key signature to a `SorobanCredentials::AddressV2` entry.
 ///
 /// # Errors
 ///
@@ -130,9 +129,9 @@ pub struct AuthorizationSimulation {
 ///
 /// The fields are public, so the digests are only as trustworthy as the
 /// facts they were computed from: [`Self::validate`] recomputes both from
-/// `network_id`, `nonce`, `signature_expiration_ledger`, `root_invocation`
-/// and `context_rule_ids`, and every function in this crate that signs a
-/// partial calls it before any signer key access.
+/// `smart_account`, `network_id`, `nonce`, `signature_expiration_ledger`,
+/// `root_invocation` and `context_rule_ids`, and every function in this crate
+/// that signs a partial calls it before any signer key access.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PartialSorobanAuthorizationEntry {
@@ -146,7 +145,7 @@ pub struct PartialSorobanAuthorizationEntry {
     pub signature_expiration_ledger: u32,
     /// Root invocation that the auth entry authorises.
     pub root_invocation: SorobanAuthorizedInvocation,
-    /// SHA-256 of `HashIdPreimage::SorobanAuthorization` XDR.
+    /// SHA-256 of `HashIdPreimage::SorobanAuthorizationWithAddress` XDR.
     pub signature_payload: [u8; 32],
     /// SHA-256 of `signature_payload || encode_context_rule_ids(rule_ids)`.
     pub auth_digest: [u8; 32],
@@ -159,11 +158,11 @@ impl PartialSorobanAuthorizationEntry {
     /// its `signature_payload` and `auth_digest` are the values its own facts
     /// produce.
     ///
-    /// Recomputes `signature_payload` from `network_id`, `nonce`,
-    /// `signature_expiration_ledger` and `root_invocation`, and `auth_digest`
-    /// from that payload and `context_rule_ids`, so `network_id` cannot
-    /// misstate the network the signature commits to. `smart_account` is
-    /// part of neither digest and is not checked.
+    /// Recomputes `signature_payload` from `smart_account`, `network_id`,
+    /// `nonce`, `signature_expiration_ledger` and `root_invocation`, and
+    /// `auth_digest` from that payload and `context_rule_ids`, so neither
+    /// `smart_account` nor `network_id` can misstate what the signature
+    /// commits to.
     ///
     /// # Errors
     ///
@@ -180,6 +179,7 @@ impl PartialSorobanAuthorizationEntry {
             return Err(SaError::MainnetWriteForbidden);
         }
         let (signature_payload, auth_digest) = derive_digests(
+            &self.smart_account,
             self.network_id,
             self.nonce,
             self.signature_expiration_ledger,
@@ -201,9 +201,10 @@ impl PartialSorobanAuthorizationEntry {
 
     /// Validates the entry with [`Self::validate`] and returns the digest a
     /// signer signs for it, built through
-    /// [`SmartAccountAuthDigest::new`] from the entry's own facts: the type 9
-    /// preimage of `network_id`, `nonce`, `signature_expiration_ledger` and
-    /// `root_invocation`, bound to `context_rule_ids`. Its bytes equal
+    /// [`SmartAccountAuthDigest::new`] from the entry's own facts: the type 10
+    /// preimage of `smart_account`, `network_id`, `nonce`,
+    /// `signature_expiration_ledger` and `root_invocation`, bound to
+    /// `context_rule_ids`. Its bytes equal
     /// `auth_digest`, which validation has just recomputed.
     ///
     /// # Errors
@@ -214,6 +215,7 @@ impl PartialSorobanAuthorizationEntry {
     pub(super) fn signing_digest(&self) -> Result<SmartAccountAuthDigest, SaError> {
         self.validate()?;
         let preimage = soroban_authorization_preimage(
+            &self.smart_account,
             self.network_id,
             self.nonce,
             self.signature_expiration_ledger,
@@ -266,6 +268,11 @@ fn check_partial_against_passphrase(
 
 /// Builds pre-signature state for a smart-account-targeted invocation.
 ///
+/// `target_contract` is the smart account itself: the invoked contract and
+/// the address the auth digest binds. A caller whose smart account
+/// authorizes a call of another contract uses
+/// [`build_authorization_entry_with_sub_invocations`].
+///
 /// This is the call-site-of-record that prepares the auth digest later signed
 /// by `Signer::sign_auth_digest`. Returns [`PartialSorobanAuthorizationEntry`]
 /// rather than a complete `SorobanAuthorizationEntry` because the signer
@@ -316,6 +323,7 @@ pub async fn build_authorization_entry(
     envelope: &EnvelopeContext,
 ) -> Result<PartialSorobanAuthorizationEntry, SaError> {
     build_authorization_entry_with_sub_invocations(
+        target_contract.clone(),
         target_contract,
         function_name,
         args,
@@ -330,7 +338,9 @@ pub async fn build_authorization_entry(
 /// Builds pre-signature state with an explicit `sub_invocations` tree.
 ///
 /// Identical to [`build_authorization_entry`] but allows the caller to inject
-/// a pre-constructed `sub_invocations` tree into the root invocation.
+/// a pre-constructed `sub_invocations` tree into the root invocation, and to
+/// name a `target_contract` other than the authorizing `smart_account`. The
+/// auth digest binds `smart_account`.
 ///
 /// Used by [`crate::submit::submit_signed_invoke`], which passes the
 /// simulated sub-invocations only after they matched the caller's
@@ -346,7 +356,12 @@ pub async fn build_authorization_entry(
 /// `SaError` variants from the underlying `build_authorization_entry` logic
 /// (nonce construction, XDR encoding, signer errors).
 ///
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the smart account and the called contract are separate facts of the entry"
+)]
 pub async fn build_authorization_entry_with_sub_invocations(
+    smart_account: ScAddress,
     target_contract: ScAddress,
     function_name: ScSymbol,
     args: Vec<ScVal>,
@@ -379,13 +394,10 @@ pub async fn build_authorization_entry_with_sub_invocations(
 
     detect_simulation_divergence(&simulation.context, envelope)?;
 
-    let root_invocation = root_contract_invocation(
-        target_contract.clone(),
-        function_name,
-        args,
-        sub_invocations,
-    )?;
+    let root_invocation =
+        root_contract_invocation(target_contract, function_name, args, sub_invocations)?;
     let (signature_payload, auth_digest) = derive_digests(
+        &smart_account,
         simulation.network_id,
         simulation.nonce,
         simulation.signature_expiration_ledger,
@@ -394,7 +406,7 @@ pub async fn build_authorization_entry_with_sub_invocations(
     )?;
 
     Ok(PartialSorobanAuthorizationEntry {
-        smart_account: target_contract,
+        smart_account,
         network_id: simulation.network_id,
         nonce: simulation.nonce,
         signature_expiration_ledger: simulation.signature_expiration_ledger,
@@ -412,6 +424,7 @@ pub async fn build_authorization_entry_with_sub_invocations(
 /// [`PartialSorobanAuthorizationEntry::validate`], so a partial validates
 /// exactly when its digests are the ones the builder would produce.
 fn derive_digests(
+    smart_account: &ScAddress,
     network_id: [u8; 32],
     nonce: i64,
     signature_expiration_ledger: u32,
@@ -419,6 +432,7 @@ fn derive_digests(
     rule_ids: &[ContextRuleId],
 ) -> Result<([u8; 32], [u8; 32]), SaError> {
     let signature_payload = compute_signature_payload(
+        smart_account,
         network_id,
         nonce,
         signature_expiration_ledger,
@@ -461,47 +475,46 @@ fn root_contract_invocation(
     })
 }
 
-/// The envelope type 9 preimage a smart-account auth entry is signed over:
-/// `network_id`, the entry's `nonce` and `signature_expiration_ledger`, and
-/// its root `invocation`.
+/// The envelope type 10 preimage an auth entry of this crate is signed over:
+/// the credential's `address`, `network_id`, the entry's `nonce` and
+/// `signature_expiration_ledger`, and its root `invocation`.
 pub(crate) fn soroban_authorization_preimage(
+    address: &ScAddress,
     network_id: [u8; 32],
     nonce: i64,
     signature_expiration_ledger: u32,
     invocation: SorobanAuthorizedInvocation,
 ) -> HashIdPreimage {
-    // The type 9 preimage commits to no address; `build_auth_preimage` reads
-    // `address` for the type 10 preimage only.
-    let unbound = ScAddress::Contract(ContractId(Hash([0; 32])));
     stellar_agent_soroban_auth::build_auth_preimage(
-        AuthCredentialsVersion::V1,
+        AuthCredentialsVersion::V2,
         network_id,
         nonce,
         signature_expiration_ledger,
-        &unbound,
+        address,
         invocation,
     )
 }
 
 fn compute_signature_payload(
+    address: &ScAddress,
     network_id: [u8; 32],
     nonce: i64,
     signature_expiration_ledger: u32,
     invocation: SorobanAuthorizedInvocation,
 ) -> Result<[u8; 32], SaError> {
-    let preimage =
-        soroban_authorization_preimage(network_id, nonce, signature_expiration_ledger, invocation);
-    let preimage_xdr =
-        preimage
-            .to_xdr(Limits::none())
-            .map_err(|e| SaError::AuthEntryConstructionFailed {
-                stage: "signature_payload",
-                redacted_reason: format!(
-                    "soroban authorization preimage XDR encode failed before signing: {e:?}"
-                ),
-            })?;
-    let digest: [u8; 32] = Sha256::digest(preimage_xdr).into();
-    Ok(digest)
+    let preimage = soroban_authorization_preimage(
+        address,
+        network_id,
+        nonce,
+        signature_expiration_ledger,
+        invocation,
+    );
+    auth_signature_payload(&preimage).map_err(|e| SaError::AuthEntryConstructionFailed {
+        stage: "signature_payload",
+        redacted_reason: format!(
+            "soroban authorization preimage XDR encode failed before signing: {e}"
+        ),
+    })
 }
 
 /// Completes a [`PartialSorobanAuthorizationEntry`] by attaching the signer's
@@ -520,7 +533,7 @@ fn compute_signature_payload(
 /// [`Signer::public_key`] once to derive the user's Stellar address, then
 /// [`Signer::sign_auth_digest`] once to produce the 64-byte ed25519
 /// signature, then assembles the on-chain canonical `AuthPayload` ScVal and
-/// wraps it in [`SorobanCredentials::Address`].
+/// wraps it in [`SorobanCredentials::AddressV2`].
 ///
 /// # Call sites
 ///
@@ -532,7 +545,7 @@ fn compute_signature_payload(
 ///
 /// # AuthPayload shape (OZ canonical)
 ///
-/// The signature ScVal stored in `SorobanCredentials::Address::signature`
+/// The signature ScVal stored in `SorobanCredentials::AddressV2::signature`
 /// follows the v0.7.0 OZ smart-account contract format:
 ///
 /// ```text
@@ -935,7 +948,7 @@ pub(super) async fn complete_authorization_entry_multi_signer_within_budget(
     let auth_payload =
         build_multi_signer_auth_payload_scval(&descriptors, &partial.context_rule_ids)?;
 
-    let credentials = SorobanCredentials::Address(SorobanAddressCredentials {
+    let credentials = SorobanCredentials::AddressV2(SorobanAddressCredentials {
         address: partial.smart_account,
         nonce: partial.nonce,
         signature_expiration_ledger: partial.signature_expiration_ledger,
@@ -1104,7 +1117,7 @@ pub(crate) async fn collect_external_ed25519_entries_within_budget(
         build_multi_signer_auth_payload_scval(&descriptors, &partial.context_rule_ids)?;
 
     let smart_account_entry = SorobanAuthorizationEntry {
-        credentials: SorobanCredentials::Address(SorobanAddressCredentials {
+        credentials: SorobanCredentials::AddressV2(SorobanAddressCredentials {
             address: partial.smart_account,
             nonce: partial.nonce,
             signature_expiration_ledger: partial.signature_expiration_ledger,
@@ -1303,6 +1316,7 @@ pub(crate) async fn build_and_sign_delegated_g_key_entry(
     // Compute the Soroban auth-entry signature_payload.
     let network_id = network_id_of(network_passphrase);
     let preimage = soroban_authorization_preimage(
+        &g_key_address,
         network_id,
         nonce,
         signature_expiration_ledger,
@@ -1332,12 +1346,12 @@ pub(crate) async fn build_and_sign_delegated_g_key_entry(
     // Stellar source-account auth signature shape:
     // ScVal::Vec([ScVal::Map([{public_key: BytesN<32>, signature: BytesN<64>}])])
     // Cross-reference: js-stellar-base auth.js:171-184 (canonical encoding
-    // for SorobanCredentials::Address whose address is a Stellar account).
+    // for address credentials whose address is a Stellar account).
     let signature_scval = build_classic_signature_scval(&pubkey.0, &signature_bytes)
         .map_err(|e| auth_payload_err(format!("delegated entry: {e}")))?;
 
     Ok(SorobanAuthorizationEntry {
-        credentials: SorobanCredentials::Address(SorobanAddressCredentials {
+        credentials: SorobanCredentials::AddressV2(SorobanAddressCredentials {
             address: g_key_address,
             nonce,
             signature_expiration_ledger,
@@ -1672,6 +1686,41 @@ pub mod test_helpers {
         SequenceContext, SimulationContext,
     };
 
+    /// The digest that `smart_account` binds for the nonce, expiration, root
+    /// invocation and rule IDs of `partial` on testnet, computed from the
+    /// fields of CAP-0071-02 and not from the stored digests.
+    #[cfg(test)]
+    #[allow(
+        clippy::unwrap_used,
+        reason = "a test fixture holds fewer rule IDs than the vector bound"
+    )]
+    pub(crate) fn cap_digest(
+        smart_account: &ScAddress,
+        partial: &PartialSorobanAuthorizationEntry,
+    ) -> [u8; 32] {
+        use stellar_agent_test_support::signed_auth::{address_v2_payload, rule_bound_digest};
+        use stellar_xdr::{ScVal, ScVec, SorobanAddressCredentials};
+
+        let rule_ids: Vec<ScVal> = partial
+            .context_rule_ids
+            .iter()
+            .map(|id| ScVal::U32(id.as_u32()))
+            .collect();
+        rule_bound_digest(
+            address_v2_payload(
+                stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                &SorobanAddressCredentials {
+                    address: smart_account.clone(),
+                    nonce: partial.nonce,
+                    signature_expiration_ledger: partial.signature_expiration_ledger,
+                    signature: ScVal::Void,
+                },
+                &partial.root_invocation,
+            ),
+            &ScVal::Vec(Some(ScVec(rule_ids.try_into().unwrap()))),
+        )
+    }
+
     /// Returns a baseline `AuthorizationSimulation` suitable for offline
     /// adversarial fixture tests.
     ///
@@ -1780,6 +1829,7 @@ pub mod test_helpers {
         let nonce = 42;
         let signature_expiration_ledger = 9999;
         let (signature_payload, auth_digest) = derive_digests(
+            &smart_account,
             network_id,
             nonce,
             signature_expiration_ledger,
@@ -1796,6 +1846,22 @@ pub mod test_helpers {
             auth_digest,
             context_rule_ids: rule_ids,
         })
+    }
+
+    /// Recomputes both digests of `partial` from its changed facts, so it
+    /// passes [`PartialSorobanAuthorizationEntry::validate`] for them.
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used, reason = "bounded fixture inputs always encode")]
+    pub(crate) fn recompute_digests(partial: &mut PartialSorobanAuthorizationEntry) {
+        (partial.signature_payload, partial.auth_digest) = derive_digests(
+            &partial.smart_account,
+            partial.network_id,
+            partial.nonce,
+            partial.signature_expiration_ledger,
+            &partial.root_invocation,
+            &partial.context_rule_ids,
+        )
+        .unwrap();
     }
 }
 
@@ -1816,7 +1882,8 @@ mod tests {
     use stellar_agent_core::profile::caip2::{FUTURENET_PASSPHRASE, TESTNET_PASSPHRASE};
     use stellar_agent_network::SignerDescriptor;
     use stellar_agent_network::signing::test_doubles::CountingSigner;
-    use stellar_xdr::HashIdPreimageSorobanAuthorization;
+    use stellar_agent_test_support::signed_auth::verified_address_v2;
+    use stellar_xdr::Hash;
 
     fn contract_address(byte: u8) -> ScAddress {
         ScAddress::Contract(stellar_xdr::ContractId(Hash([byte; 32])))
@@ -2240,8 +2307,8 @@ mod tests {
         .unwrap();
 
         // Credentials shape.
-        let SorobanCredentials::Address(addr_creds) = entry.credentials else {
-            panic!("expected SorobanCredentials::Address");
+        let SorobanCredentials::AddressV2(addr_creds) = entry.credentials else {
+            panic!("expected SorobanCredentials::AddressV2");
         };
         assert_eq!(addr_creds.address, smart_account);
         assert_eq!(addr_creds.nonce, nonce);
@@ -2324,8 +2391,8 @@ mod tests {
     /// whose credentials are the signer's G-key (not the smart account), whose
     /// root invocation targets `__check_auth` on the smart-account contract with
     /// the auth_digest as argument, and whose signature cryptographically verifies
-    /// against the signer's public key applied to the Soroban preimage of the
-    /// entry's own nonce / expiration.
+    /// against the signer's public key applied to the type 10 preimage of the
+    /// entry's own nonce, expiration and G-key.
     #[tokio::test]
     #[serial_test::serial]
     async fn delegated_g_key_entry_shape_and_signature_verify() {
@@ -2333,10 +2400,7 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
-        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-        use sha2::{Digest as _, Sha256};
         use stellar_agent_network::SoftwareSigningKey;
-        use stellar_xdr::{HashIdPreimage, HashIdPreimageSorobanAuthorization};
 
         let smart_account = contract_address(0x5A);
         let auth_digest = [0x42u8; 32];
@@ -2359,9 +2423,13 @@ mod tests {
         .await
         .unwrap();
 
+        // The signature covers the type 10 payload of the entry's own nonce,
+        // expiration, G-key and `__check_auth` invocation.
+        verified_address_v2(&entry, network_passphrase, &[pk]);
+
         // The credentials address must be the signer's G-key, NOT the smart account.
-        let SorobanCredentials::Address(addr_creds) = entry.credentials else {
-            panic!("expected SorobanCredentials::Address");
+        let SorobanCredentials::AddressV2(addr_creds) = entry.credentials else {
+            panic!("expected SorobanCredentials::AddressV2");
         };
         let ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(cred_pk)))) =
             addr_creds.address
@@ -2452,31 +2520,6 @@ mod tests {
         };
         let sig_vec: Vec<u8> = sig_bytesm.clone().into();
         assert_eq!(sig_vec.len(), 64, "signature must be 64 bytes");
-
-        // Cryptographic closure: re-derive the signature_payload from the XDR
-        // preimage using the nonce extracted from the credentials, then verify the
-        // signature against the signer's pubkey.
-        //
-        // OZ canonical: the G-key entry is a standard SorobanCredentials::Address
-        // whose signature covers sha256(HashIdPreimage::SorobanAuthorization) where
-        // the invocation is the __check_auth call on the smart-account contract.
-        // Cross-reference: js-stellar-base auth.js:171-184.
-        let nonce_from_entry = addr_creds.nonce;
-        let network_id: [u8; 32] = Sha256::digest(network_passphrase.as_bytes()).into();
-        let preimage = HashIdPreimage::SorobanAuthorization(HashIdPreimageSorobanAuthorization {
-            network_id: stellar_xdr::Hash(network_id),
-            nonce: nonce_from_entry,
-            signature_expiration_ledger: expiry,
-            invocation: entry.root_invocation,
-        });
-        let preimage_xdr = preimage.to_xdr(Limits::none()).unwrap();
-        let expected_payload: [u8; 32] = Sha256::digest(preimage_xdr).into();
-
-        let sig_arr: [u8; 64] = sig_vec.try_into().unwrap();
-        let sig = Signature::from_bytes(&sig_arr);
-        let vk = VerifyingKey::from_bytes(&pk).unwrap();
-        vk.verify(&expected_payload, &sig)
-            .expect("delegated G-key entry signature must verify against its own preimage payload");
     }
 
     // ── test_helpers module ──────────────────────────────────────────────────
@@ -2612,8 +2655,8 @@ mod tests {
 
         assert_eq!(entry.root_invocation.sub_invocations.len(), 0);
 
-        let SorobanCredentials::Address(addr_creds) = entry.credentials else {
-            panic!("expected SorobanCredentials::Address");
+        let SorobanCredentials::AddressV2(addr_creds) = entry.credentials else {
+            panic!("expected SorobanCredentials::AddressV2");
         };
         assert_eq!(addr_creds.address, saved_smart_account);
         assert_eq!(addr_creds.nonce, saved_nonce);
@@ -2890,9 +2933,8 @@ mod tests {
                 "External-only set must produce zero G-key sub-entries"
             );
             // The AuthPayload keys the signer as `External` at its verifier.
-            let SorobanCredentials::Address(credentials) = &entries[0].credentials else {
-                panic!("the smart-account entry carries Address credentials")
-            };
+            let public_key = ext.public_key().await.unwrap().0;
+            let credentials = verified_address_v2(&entries[0], network_passphrase, &[public_key]);
             let ScVal::Map(Some(ScMap(payload))) = &credentials.signature else {
                 panic!("AuthPayload must be Map")
             };
@@ -2906,7 +2948,6 @@ mod tests {
             assert_eq!(key[1], ScVal::Address(verifier));
             // The key carries the signer's public key, and the value its
             // 64-byte signature over the partial's auth digest.
-            let public_key = ext.public_key().await.unwrap().0;
             let ScVal::Bytes(ScBytes(key_data)) = &key[2] else {
                 panic!("key data must be Bytes")
             };
@@ -3175,24 +3216,15 @@ mod tests {
     }
 
     /// The typed digest a signer receives for a validated partial equals the
-    /// partial's `auth_digest`, and equals `SmartAccountAuthDigest::new` over
-    /// the partial's own preimage and rule ids.
+    /// partial's `auth_digest` and the digest computed from the CAP's fields.
     #[test]
     fn signing_digest_equals_the_validated_auth_digest() {
         let partial = partial_on(TESTNET_PASSPHRASE);
         let digest = partial.signing_digest().unwrap();
         assert_eq!(*digest.as_bytes(), partial.auth_digest);
-
-        let preimage = HashIdPreimage::SorobanAuthorization(HashIdPreimageSorobanAuthorization {
-            network_id: Hash(partial.network_id),
-            nonce: partial.nonce,
-            signature_expiration_ledger: partial.signature_expiration_ledger,
-            invocation: partial.root_invocation.clone(),
-        });
-        let rule_ids_xdr = encode_context_rule_ids(&partial.context_rule_ids).unwrap();
         assert_eq!(
-            SmartAccountAuthDigest::new(&preimage, &rule_ids_xdr).unwrap(),
-            digest
+            *digest.as_bytes(),
+            test_helpers::cap_digest(&contract_address(7), &partial)
         );
     }
 
@@ -3272,6 +3304,61 @@ mod tests {
                 field: "auth_digest"
             })
         ));
+    }
+
+    /// Two accounts with the same signer key and rule ID authorize a call that
+    /// names neither: the signature for one verifies over the digest of that
+    /// account and not over the digest of the other.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_signature_for_one_account_does_not_verify_for_another_with_the_same_key() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let (simulation, envelope) = contexts();
+        let partial = build_authorization_entry_with_sub_invocations(
+            contract_address(7),
+            contract_address(0x30),
+            symbol("ping"),
+            vec![],
+            vec![ContextRuleId::new(42)],
+            &simulation,
+            &envelope,
+            VecM::default(),
+        )
+        .await
+        .unwrap();
+        let [own_digest, other_digest] =
+            [7, 8].map(|account| test_helpers::cap_digest(&contract_address(account), &partial));
+
+        let signer = CountingSigner::new([0x46; 32]);
+        let signers = external_signer(&signer);
+        let entries = collect_external_ed25519_entries(
+            &admission_fixture::external_gate(&partial, &signers).await,
+            crate::submit::checked_rules_for_test(&partial),
+            partial,
+            &signers,
+            TESTNET_PASSPHRASE,
+        )
+        .await
+        .unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x46; 32]).verifying_key();
+        let credentials = verified_address_v2(&entries[0], TESTNET_PASSPHRASE, &[key.to_bytes()]);
+        let ScVal::Map(Some(payload)) = &credentials.signature else {
+            panic!("AuthPayload must be Map")
+        };
+        let ScVal::Map(Some(signers_map)) = &payload[1].val else {
+            panic!("signers val must be Map")
+        };
+        let ScVal::Bytes(signature) = &signers_map[0].val else {
+            panic!("signer val must be Bytes")
+        };
+        let signature = ed25519_dalek::Signature::from_slice(signature.as_slice()).unwrap();
+        key.verify_strict(&own_digest, &signature)
+            .expect("the signature covers the digest of its account");
+        key.verify_strict(&other_digest, &signature)
+            .expect_err("the digest of the other account differs");
     }
 
     #[tokio::test]
@@ -3812,17 +3899,19 @@ mod tests {
             .to_bytes();
         let mut other = partial.clone();
         other.smart_account = contract_address(8);
-        assert_eq!(partial.auth_digest, other.auth_digest);
+        assert!(matches!(
+            other.validate(),
+            Err(SaError::AuthEntryBindingMismatch {
+                field: "signature_payload"
+            })
+        ));
+        // The invocation is unchanged: with digests recomputed for the other
+        // account the partial is consistent, and the gate alone refuses it.
+        test_helpers::recompute_digests(&mut other);
+        other.validate().unwrap();
         let mut other_nonce = partial.clone();
         other_nonce.nonce += 1;
-        (other_nonce.signature_payload, other_nonce.auth_digest) = derive_digests(
-            other_nonce.network_id,
-            other_nonce.nonce,
-            other_nonce.signature_expiration_ledger,
-            &other_nonce.root_invocation,
-            &other_nonce.context_rule_ids,
-        )
-        .unwrap();
+        test_helpers::recompute_digests(&mut other_nonce);
         for changed in [
             other_nonce.clone(),
             other,

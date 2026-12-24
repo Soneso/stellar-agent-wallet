@@ -82,6 +82,7 @@ use stellar_agent_core::policy::v1::criteria::bundle_aggregate_cap::BundleAggreg
 use stellar_agent_core::policy::v1::criteria::bundle_per_period_cap::BundlePerPeriodCapCriterion;
 use stellar_agent_core::policy::v1::criteria::per_period_cap::Window;
 use stellar_agent_core::policy::v1::loader::{PolicyDocument, PolicyRule, RuleMatch, ScopeId};
+use stellar_agent_core::profile::receipt::ReceiptStore;
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
 use stellar_agent_smart_account::managers::rules::{
@@ -103,8 +104,8 @@ use stellar_xdr::{Limits, ReadXdr as _, ScString, ScVal};
 use zeroize::Zeroizing;
 
 use common::{
-    TESTNET_PASSPHRASE, TESTNET_RPC_URL, XLM_SAC_TESTNET, fund_via_friendbot,
-    upload_and_create_contract,
+    TESTNET_PASSPHRASE, TESTNET_RPC_URL, XLM_SAC_TESTNET, assert_change_is_address_v2,
+    fresh_signer, fund_via_friendbot, upload_and_create_contract,
 };
 
 // ── Network constants ─────────────────────────────────────────────────────────
@@ -140,26 +141,6 @@ const DUMMY_G_STRKEY_TO: &str = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 const HOST_SIDE_SECONDARY_RPC_URL: &str = "https://host-side-secondary-never-dialed.invalid";
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
-
-/// Generates a fresh ed25519 signer for testnet use.
-///
-/// Returns `(g_strkey, signer_box)`: the Stellar public-key strkey (`G...`)
-/// and the in-process signer implementation.
-fn fresh_signer() -> (String, Box<dyn stellar_agent_network::Signer + Send + Sync>) {
-    let signing_key = SigningKey::from_bytes(&{
-        let mut bytes = [0u8; 32];
-        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
-        bytes
-    });
-    let g_strkey = format!(
-        "{}",
-        stellar_strkey::ed25519::PublicKey(signing_key.verifying_key().to_bytes())
-    );
-    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(signing_key.to_bytes());
-    let signer: Box<dyn stellar_agent_network::Signer + Send + Sync> =
-        Box::new(stellar_agent_network::SoftwareSigningKey::new_from_zeroizing(seed));
-    (g_strkey, signer)
-}
 
 fn fresh_deployer_keypair() -> (
     String,
@@ -441,7 +422,7 @@ async fn h1_three_native_sac_symbol_calls_confirm() {
             primary_rpc_url: TESTNET_RPC_URL,
             secondary_rpc_url,
             network_passphrase: TESTNET_PASSPHRASE,
-            policy_engine,
+            policy_engine: Arc::clone(&policy_engine),
             profile: &profile,
             audit_writer: None,
             timeout: Duration::from_secs(TIMEOUT_SECS),
@@ -477,6 +458,23 @@ async fn h1_three_native_sac_symbol_calls_confirm() {
         "[h1] audit_degraded must be false when audit_writer is None"
     );
     assert_native_symbols("h1", &mc_result.inner_results);
+
+    // The result carries a redacted hash; the bundle's one receipt has it whole.
+    let [receipt] = <[_; 1]>::try_from(
+        ReceiptStore::open(policy_engine.profile_name())
+            .expect("the receipt store opens")
+            .all()
+            .expect("the receipt store reads"),
+    )
+    .expect("the bundle leaves one receipt");
+    stellar_agent_test_support::testnet_helpers::assert_submitted_address_v2(
+        TESTNET_RPC_URL,
+        &receipt.tx_hash,
+        &sa_strkey,
+        &[&signer_g],
+        TESTNET_PASSPHRASE,
+    )
+    .await;
 
     eprintln!(
         "[h1] PASS: 3 symbol calls confirmed at ledger {} (tx_hash prefix: {})",
@@ -692,6 +690,7 @@ async fn h5_bundle_under_a_rule_other_than_0_checks_its_signer_set() {
         .await
         .expect("the rule installs and records its version-2 state")
         .rule_id;
+    assert_change_is_address_v2(&signer_box, &sa_strkey).await;
     assert_ne!(
         rule_id, 0,
         "[h5] the installed rule is not the bootstrap rule"
@@ -769,6 +768,7 @@ async fn h5_bundle_under_a_rule_other_than_0_checks_its_signer_set() {
         )
         .await
         .expect("the out-of-band signer add confirms");
+    assert_change_is_address_v2(&signer_box, &sa_strkey).await;
     eprintln!("[h5] out-of-band signer added");
 
     // ── Step 5: the next bundle under the rule refuses ───────────────────────

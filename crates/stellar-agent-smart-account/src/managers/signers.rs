@@ -7378,7 +7378,7 @@ impl SignersManager {
     /// All invoked entrypoints (`add_signer`, `batch_add_signer`,
     /// `remove_signer`, `execute`) call
     /// `e.current_contract_address().require_auth()`, so `contract` is both
-    /// the target contract and the `SorobanCredentials::Address` auth address.
+    /// the target contract and the address of the signed credentials.
     /// `entrypoint` also serves as the observability `op_label`.
     ///
     /// Every call runs the pinned-hash drift check through this manager

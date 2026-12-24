@@ -1776,7 +1776,7 @@ pub enum SaError {
     ///   conversion overflow when the args vector exceeds `VecM`'s `u32`
     ///   capacity. Surfaces from
     ///   `managers/auth_entry.rs::root_contract_invocation`.
-    /// - `"signature_payload"`: `HashIdPreimage::SorobanAuthorization(...).to_xdr(Limits::none())`
+    /// - `"signature_payload"`: `HashIdPreimage::SorobanAuthorizationWithAddress(...).to_xdr(Limits::none())`
     ///   encode failure. Surfaces from
     ///   `managers/auth_entry.rs::compute_signature_payload`.
     /// - `"auth_payload"`: AuthPayload assembly failure: signer `public_key()`
@@ -1854,8 +1854,9 @@ pub enum SaError {
     ///
     /// `field` is `"signature_payload"` or `"auth_digest"` when
     /// `PartialSorobanAuthorizationEntry::validate` recomputes that digest
-    /// from the entry's network ID, nonce, expiration, root invocation and
-    /// context-rule IDs and the stored value differs, and `"network_id"` when
+    /// from the entry's smart account, network ID, nonce, expiration, root
+    /// invocation and context-rule IDs and the stored value differs, and
+    /// `"network_id"` when
     /// the entry's network ID differs from the network ID of the passphrase
     /// a signing function was given. It is `"checked_signing_rules"` when the
     /// entry's smart account, network ID or rule set differs from the one the

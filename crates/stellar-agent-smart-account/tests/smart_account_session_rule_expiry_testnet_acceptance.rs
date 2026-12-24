@@ -45,6 +45,9 @@
     reason = "test-only; panics and diagnostic output are acceptable in testnet acceptance tests"
 )]
 
+mod common;
+use common::{assert_change_is_address_v2, fresh_signer};
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -125,31 +128,6 @@ const REVOKE_WAIT_POLLS: u32 = REVOKE_HEADROOM_LEDGERS * 2;
 // `valid_until (== revocation_ledger) < latestLedger` → `RuleExpired` refusal.
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
-
-fn fresh_signer() -> (
-    String,
-    String,
-    Box<dyn stellar_agent_network::Signer + Send + Sync>,
-) {
-    let signing_key = SigningKey::from_bytes(&{
-        let mut bytes = [0u8; 32];
-        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
-        bytes
-    });
-    let verifying_key = signing_key.verifying_key();
-    let g_strkey = format!(
-        "{}",
-        stellar_strkey::ed25519::PublicKey(verifying_key.to_bytes())
-    );
-    let s_strkey = format!(
-        "{}",
-        stellar_strkey::ed25519::PrivateKey(signing_key.to_bytes()).as_unredacted()
-    );
-    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(signing_key.to_bytes());
-    let signer: Box<dyn stellar_agent_network::Signer + Send + Sync> =
-        Box::new(stellar_agent_network::SoftwareSigningKey::new_from_zeroizing(seed));
-    (g_strkey, s_strkey, signer)
-}
 
 fn fresh_deployer() -> (String, DeployerKeypair) {
     let signing_key = SigningKey::from_bytes(&{
@@ -330,7 +308,7 @@ fn rid() -> String {
 async fn h_1_revocation_audit_log_timeline() {
     stellar_agent_test_support::keyring_mock::install().expect("install the in-memory keyring");
     // ── Step 1: Fresh signer + fund ───────────────────────────────────────────
-    let (signer_g, _signer_s, signer_box) = fresh_signer();
+    let (signer_g, signer_box) = fresh_signer();
     fund_via_friendbot(&signer_g).await;
     eprintln!("signer funded: {}", &signer_g[..8]);
 
@@ -376,6 +354,7 @@ async fn h_1_revocation_audit_log_timeline() {
         )
         .await
         .expect("install_rule must succeed");
+    assert_change_is_address_v2(&signer_box, &sa_strkey).await;
 
     let rule_id = install_out.rule_id;
     eprintln!("session rule installed: rule_id = {rule_id}");
@@ -413,6 +392,7 @@ async fn h_1_revocation_audit_log_timeline() {
         )
         .await
         .expect("update_valid_until (revocation) must succeed");
+    assert_change_is_address_v2(&signer_box, &sa_strkey).await;
 
     eprintln!("revocation submitted successfully");
 
@@ -505,7 +485,7 @@ async fn h_1_revocation_audit_log_timeline() {
 async fn h_2_post_revocation_new_sign_refused() {
     stellar_agent_test_support::keyring_mock::install().expect("install the in-memory keyring");
     // ── Step 1: Fresh signer + fund ───────────────────────────────────────────
-    let (signer_g, _signer_s, signer_box) = fresh_signer();
+    let (signer_g, signer_box) = fresh_signer();
     fund_via_friendbot(&signer_g).await;
     eprintln!("signer funded: {}", &signer_g[..8]);
 
@@ -551,6 +531,7 @@ async fn h_2_post_revocation_new_sign_refused() {
         )
         .await
         .expect("install_rule must succeed");
+    assert_change_is_address_v2(&signer_box, &sa_strkey).await;
 
     let rule_id = install_out.rule_id;
     eprintln!("session rule installed: rule_id = {rule_id}");
@@ -582,6 +563,7 @@ async fn h_2_post_revocation_new_sign_refused() {
         )
         .await
         .expect("update_valid_until (revocation) must succeed");
+    assert_change_is_address_v2(&signer_box, &sa_strkey).await;
 
     eprintln!("revocation submitted; rule.valid_until = {revocation_ledger}");
 

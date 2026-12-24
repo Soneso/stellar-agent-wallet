@@ -45,6 +45,9 @@
     reason = "test-only; panics are acceptable in testnet acceptance tests"
 )]
 
+mod common;
+use common::{assert_change_is_address_v2, fresh_signer};
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -100,24 +103,6 @@ const TIMEOUT_SECS: u64 = 120;
 
 fn rid() -> String {
     Uuid::new_v4().to_string()
-}
-
-/// Generates a fresh ed25519 keypair and returns `(g_strkey, boxed_signer)`.
-fn fresh_signer() -> (String, Box<dyn Signer + Send + Sync>) {
-    let signing_key = SigningKey::from_bytes(&{
-        let mut bytes = [0u8; 32];
-        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
-        bytes
-    });
-    let verifying_key = signing_key.verifying_key();
-    let g_strkey = format!(
-        "{}",
-        stellar_strkey::ed25519::PublicKey(verifying_key.to_bytes())
-    );
-    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(signing_key.to_bytes());
-    let signer: Box<dyn Signer + Send + Sync> =
-        Box::new(SoftwareSigningKey::new_from_zeroizing(seed));
-    (g_strkey, signer)
 }
 
 /// Generates a fresh deployer keypair wrapped in `DeployerKeypair::SecretEnv`.
@@ -586,8 +571,8 @@ async fn q2_insufficient_signers_fails_before_rpc() {
 ///
 /// The OpenZeppelin smart-account contract's on-chain `__check_auth` enforces
 /// the 2-of-3 threshold at invocation time. The per-signer auth-entry XDR shape
-/// is `HashIdPreimage::SorobanAuthorization`
-/// (`HashIdPreimageSorobanAuthorization`) in `Stellar-transaction.x`.
+/// is `HashIdPreimage::SorobanAuthorizationWithAddress` in
+/// `Stellar-transaction.x`.
 ///
 /// # Acceptance
 ///
@@ -638,6 +623,7 @@ async fn q1_and_q3_two_of_three_quorum_invocation_accepted() {
         ContextRuleId::new(0), // bootstrap rule_id=0 authorises the install
     )
     .await;
+    assert_change_is_address_v2(&bootstrap, &sa_strkey).await;
 
     let rule_ids = vec![ContextRuleId::new(rule_id)];
 
@@ -665,8 +651,8 @@ async fn q1_and_q3_two_of_three_quorum_invocation_accepted() {
     // The OpenZeppelin threshold policy exposes
     // `get_threshold(context_rule_id: u32, smart_account: Address)`.
     //
-    // Per-signer auth-entry XDR shape: `HashIdPreimage::SorobanAuthorization`
-    // (`HashIdPreimageSorobanAuthorization`) in `Stellar-transaction.x`.
+    // Per-signer auth-entry XDR shape:
+    // `HashIdPreimage::SorobanAuthorizationWithAddress` in `Stellar-transaction.x`.
 
     let policy_addr =
         parse_c_strkey_to_smart_account(&policy_strkey).expect("policy C-strkey must parse");
@@ -738,4 +724,12 @@ async fn q1_and_q3_two_of_three_quorum_invocation_accepted() {
         "confirmed tx_hash must be non-empty"
     );
     assert!(confirmed.ledger > 0, "confirmed ledger must be > 0");
+    stellar_agent_test_support::testnet_helpers::assert_submitted_address_v2(
+        TESTNET_RPC_URL,
+        &confirmed.tx_hash,
+        &sa_strkey,
+        &[&signer1_g, &signer2_g],
+        TESTNET_PASSPHRASE,
+    )
+    .await;
 }

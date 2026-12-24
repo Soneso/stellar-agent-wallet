@@ -2342,8 +2342,10 @@ mod tests {
     }
 
     /// `handle_stale_pending` NOT_FOUND arm while `max_time` has not elapsed:
-    /// resubmits through `submit_with_retention_poll`, returns the confirmed
-    /// ledger, and finalizes the receipt as `Success`.
+    /// resubmits the caller's envelope unchanged through
+    /// `submit_with_retention_poll`, returns the confirmed ledger, and
+    /// finalizes the receipt as `Success`. The envelope carries an `Address`
+    /// entry, the form a new plan refuses.
     #[tokio::test]
     async fn handle_stale_pending_not_found_resubmits_via_retention_poll() {
         use serde_json::json;
@@ -2354,7 +2356,9 @@ mod tests {
         use wiremock::matchers::{body_partial_json, method, path};
         use wiremock::{Mock, MockServer};
 
-        let signed = SignedTestEnvelope::for_source([0x45; 32]);
+        let signed = SignedTestEnvelope::builder([0x45; 32])
+            .invoke_host_function(crate::signed_intent::test_helpers::address_form_invocation())
+            .build();
         let xdr = signed.envelope_xdr();
         let (_, envelope_hash) = decode_and_hash_envelope(xdr).unwrap();
         let (_dir, store) = open_temp_store();
@@ -2426,6 +2430,12 @@ mod tests {
         assert_eq!(
             store.get(&envelope_hash).unwrap().unwrap().status,
             ReceiptStatus::Success
+        );
+        let requests = stellar_agent_test_support::rpc_requests(&server).await;
+        assert_eq!(
+            stellar_agent_test_support::sent_envelopes(&requests).collect::<Vec<_>>(),
+            [xdr],
+            "the resubmission sends the caller's envelope once, unchanged"
         );
     }
 

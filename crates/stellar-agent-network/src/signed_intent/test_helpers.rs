@@ -157,13 +157,36 @@ pub fn fixture_entry(source: bool) -> stellar_xdr::SorobanAuthorizationEntry {
         .unwrap(),
     ));
     SorobanAuthorizationEntry {
-        credentials: SorobanCredentials::Address(SorobanAddressCredentials {
+        credentials: SorobanCredentials::AddressV2(SorobanAddressCredentials {
             address: ScAddress::Contract(ContractId(Hash([1; 32]))),
             nonce: 7,
             signature_expiration_ledger: 100,
             signature,
         }),
         root_invocation,
+    }
+}
+
+/// The fixture invocation with its smart-account entry in the `Address` form,
+/// as an envelope signed before the wallet signed `AddressV2` carries it.
+#[cfg(test)]
+pub(crate) fn address_form_invocation() -> stellar_xdr::InvokeHostFunctionOp {
+    use stellar_xdr::*;
+    let (_, envelope) = intent_fixture_kind(2);
+    let TransactionEnvelope::Tx(tx) = envelope else {
+        panic!("V1");
+    };
+    let OperationBody::InvokeHostFunction(op) = &tx.tx.operations[0].body else {
+        panic!("invoke");
+    };
+    let mut entry = op.auth[0].clone();
+    let SorobanCredentials::AddressV2(credentials) = entry.credentials else {
+        panic!("AddressV2");
+    };
+    entry.credentials = SorobanCredentials::Address(credentials);
+    InvokeHostFunctionOp {
+        host_function: op.host_function.clone(),
+        auth: vec![entry].try_into().unwrap(),
     }
 }
 

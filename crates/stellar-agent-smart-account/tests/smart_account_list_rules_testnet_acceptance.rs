@@ -44,6 +44,8 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 mod acceptance;
+mod common;
+use common::{assert_change_is_address_v2, fresh_signer};
 
 use stellar_agent_test_support::{cli_child, sandbox::StateSandbox};
 
@@ -53,6 +55,7 @@ use ed25519_dalek::SigningKey;
 use rand_core::OsRng;
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
+use stellar_agent_network::signing::test_doubles::CountingSigner;
 use stellar_agent_network::{Signer, SoftwareSigningKey};
 use stellar_agent_smart_account::deployment::{
     DeployerKeypair, DeploymentArgs, ResolvedFeePerOp, deploy_smart_account,
@@ -87,23 +90,6 @@ async fn fund_via_friendbot(g_strkey: &str) {
     stellar_agent_test_support::testnet_helpers::friendbot_fund(&url)
         .await
         .expect("Friendbot funds the account");
-}
-
-fn fresh_signer() -> (String, Box<dyn Signer + Send + Sync>) {
-    let signing_key = SigningKey::from_bytes(&{
-        let mut bytes = [0u8; 32];
-        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
-        bytes
-    });
-    let verifying_key = signing_key.verifying_key();
-    let g_strkey = format!(
-        "{}",
-        stellar_strkey::ed25519::PublicKey(verifying_key.to_bytes())
-    );
-    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(signing_key.to_bytes());
-    let signer: Box<dyn Signer + Send + Sync> =
-        Box::new(SoftwareSigningKey::new_from_zeroizing(seed));
-    (g_strkey, signer)
 }
 
 fn fresh_deployer_keypair() -> (String, DeployerKeypair) {
@@ -218,7 +204,7 @@ async fn install_rule_with_name(
     manager: &ContextRuleManager,
     smart_account: &stellar_xdr::ScAddress,
     signer_addr: &stellar_xdr::ScAddress,
-    signer: &(dyn Signer + Send + Sync),
+    signer: &CountingSigner,
     auth_rule_id: u32,
     name: &str,
 ) -> u32 {
@@ -242,7 +228,7 @@ async fn install_rule_with_name_and_valid_until(
     manager: &ContextRuleManager,
     smart_account: &stellar_xdr::ScAddress,
     signer_addr: &stellar_xdr::ScAddress,
-    signer: &(dyn Signer + Send + Sync),
+    signer: &CountingSigner,
     auth_rule_id: u32,
     name: &str,
     valid_until: Option<u32>,
@@ -271,6 +257,7 @@ async fn install_rule_with_name_and_valid_until(
         )
         .await
         .expect("install_rule must succeed on testnet");
+    assert_change_is_address_v2(signer, &smart_account.to_string()).await;
     out.rule_id
 }
 
@@ -368,6 +355,7 @@ async fn h1_list_rules_across_sparse_id_gap_on_testnet() {
         )
         .await
         .expect("delete_rule(1) must succeed on testnet");
+    assert_change_is_address_v2(&signer_box, &smart_account_strkey).await;
 
     eprintln!("deleted rule {rule_1_id}; sparse-ID gap created at ID {rule_1_id}");
 
@@ -678,6 +666,7 @@ async fn h3_cli_envelope_shape_on_testnet() {
         )
         .await
         .expect("delete_rule(1) must succeed on testnet");
+    assert_change_is_address_v2(&signer_box, &smart_account_strkey).await;
 
     eprintln!("deleted rule {rule_1_id}; sparse-ID gap created");
 

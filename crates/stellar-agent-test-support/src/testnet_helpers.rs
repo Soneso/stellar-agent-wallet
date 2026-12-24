@@ -35,6 +35,8 @@ use stellar_baselib::{
 use stellar_rpc_client::Client;
 use zeroize::Zeroizing;
 
+use crate::signed_auth::verified_smart_account_entry;
+
 const BASE_FEE: u32 = 100;
 
 /// Number of attempts for the `retry_rpc!` macro.
@@ -620,6 +622,57 @@ pub fn derive_contract_address(
         .map_err(|e| TestnetHelperError::new(format!("contract-id preimage encode: {e}")))?;
     let contract_id: [u8; 32] = Sha256::digest(&preimage_xdr).into();
     Ok(format!("{}", stellar_strkey::Contract(contract_id)))
+}
+
+/// Fetches the confirmed transaction with the hex hash `tx_hash` and asserts
+/// that the returned envelope has that hash and authorizes for the C-strkey
+/// `smart_account` with `AddressV2` entries that the G-strkeys `signers`
+/// signed, as [`verified_smart_account_entry`] checks them.
+///
+/// # Panics
+///
+/// Panics if a strkey or the hash does not parse, if the endpoint does not
+/// return the envelope of a successful transaction, or if one of the
+/// assertions fails.
+#[allow(
+    clippy::expect_used,
+    reason = "a live acceptance assertion; the panic names the failed step"
+)]
+pub async fn assert_submitted_address_v2(
+    rpc_url: &str,
+    tx_hash: &str,
+    smart_account: &str,
+    signers: &[&str],
+    network_passphrase: &str,
+) {
+    let requested: Hash = tx_hash.parse().expect("a hex transaction hash");
+    let envelope = Client::new(rpc_url)
+        .expect("RPC client")
+        .get_transaction_polling(&requested, None)
+        .await
+        .expect("the transaction is confirmed")
+        .envelope
+        .expect("a confirmed transaction retains its envelope");
+    let network_id = Sha256::digest(network_passphrase.as_bytes()).into();
+    assert_eq!(
+        Hash(envelope.hash(network_id).expect("the envelope hashes")),
+        requested,
+        "the endpoint returned another transaction"
+    );
+    let signer_keys: Vec<[u8; 32]> = signers
+        .iter()
+        .map(|signer| {
+            stellar_strkey::ed25519::PublicKey::from_string(signer)
+                .expect("an account strkey")
+                .0
+        })
+        .collect();
+    verified_smart_account_entry(
+        &envelope,
+        &contract_scaddress(smart_account).expect("a contract strkey"),
+        network_passphrase,
+        &signer_keys,
+    );
 }
 
 /// Parses a C-strkey into its `ScAddress::Contract`.
@@ -1436,6 +1489,13 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+    use crate::signed_auth::{address_v2_payload, rule_bound_digest};
+    use ed25519_dalek::Signer as _;
+    use stellar_baselib::xdr::{
+        Memo, MuxedAccount, Preconditions, ScMapEntry, SorobanAddressCredentials,
+        SorobanAuthorizedFunction, SorobanAuthorizedInvocation, Transaction, TransactionEnvelope,
+        TransactionExt, TransactionV1Envelope,
+    };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::task::{JoinHandle, JoinSet};
@@ -1609,6 +1669,178 @@ mod tests {
                 }
             }
         }
+    }
+
+    const PASSPHRASE: &str = "Test SDF Network ; September 2015";
+
+    /// The smart account that [`smart_account_envelope`] authorizes for.
+    fn smart_account() -> stellar_strkey::Contract {
+        stellar_strkey::Contract([0x57; 32])
+    }
+
+    /// The external signer of the smart account.
+    fn rule_signer() -> SigningKey {
+        SigningKey::from_bytes(&[0x61; 32])
+    }
+
+    /// A contract invocation at `sequence` that carries the smart account's
+    /// `AddressV2` entry, signed by [`rule_signer`].
+    fn smart_account_envelope(sequence: i64) -> TransactionEnvelope {
+        let call = InvokeContractArgs {
+            contract_address: ScAddress::Contract(ContractId(Hash([0x30; 32]))),
+            function_name: symbol("ping"),
+            args: VecM::default(),
+        };
+        let root_invocation = SorobanAuthorizedInvocation {
+            function: SorobanAuthorizedFunction::ContractFn(call.clone()),
+            sub_invocations: VecM::default(),
+        };
+        let mut credentials = SorobanAddressCredentials {
+            address: ScAddress::Contract(ContractId(Hash(smart_account().0))),
+            nonce: 7,
+            signature_expiration_ledger: 100,
+            signature: ScVal::Void,
+        };
+        let rule_ids = ScVal::Vec(Some(vec![ScVal::U32(0)].try_into().expect("rule IDs")));
+        let digest = rule_bound_digest(
+            address_v2_payload(PASSPHRASE, &credentials, &root_invocation),
+            &rule_ids,
+        );
+        let signer = ScMapEntry {
+            key: ScVal::Vec(Some(
+                vec![
+                    ScVal::Symbol(symbol("External")),
+                    ScVal::Address(ScAddress::Contract(ContractId(Hash([0xC1; 32])))),
+                    sc_bytes(rule_signer().verifying_key().as_bytes()),
+                ]
+                .try_into()
+                .expect("signer key"),
+            )),
+            val: sc_bytes(&rule_signer().sign(&digest).to_bytes()),
+        };
+        let fields = [
+            ("context_rule_ids", rule_ids),
+            (
+                "signers",
+                ScVal::Map(Some(vec![signer].try_into().expect("signers"))),
+            ),
+        ]
+        .map(|(name, val)| ScMapEntry {
+            key: ScVal::Symbol(symbol(name)),
+            val,
+        });
+        credentials.signature = ScVal::Map(Some(fields.to_vec().try_into().expect("payload")));
+        TransactionEnvelope::Tx(TransactionV1Envelope {
+            tx: Transaction {
+                source_account: MuxedAccount::Ed25519(Uint256([1; 32])),
+                fee: 100,
+                seq_num: SequenceNumber(sequence),
+                cond: Preconditions::None,
+                memo: Memo::None,
+                operations: vec![Operation {
+                    source_account: None,
+                    body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
+                        host_function: HostFunction::InvokeContract(call),
+                        auth: vec![SorobanAuthorizationEntry {
+                            credentials: SorobanCredentials::AddressV2(credentials),
+                            root_invocation,
+                        }]
+                        .try_into()
+                        .expect("one entry"),
+                    }),
+                }]
+                .try_into()
+                .expect("one operation"),
+                ext: TransactionExt::V0,
+            },
+            signatures: VecM::default(),
+        })
+    }
+
+    fn symbol(name: &str) -> ScSymbol {
+        ScSymbol::try_from(name).expect("a symbol")
+    }
+
+    fn sc_bytes(bytes: &[u8]) -> ScVal {
+        ScVal::Bytes(ScBytes(bytes.to_vec().try_into().expect("bytes")))
+    }
+
+    /// A loopback endpoint that answers one `getTransaction` with `envelope`
+    /// as a successful transaction.
+    async fn rpc_returning(envelope: &TransactionEnvelope) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        // A new client numbers its first request 0.
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":0,"result":{{"status":"SUCCESS","ledger":1,"latestLedger":1,"oldestLedger":1,"envelopeXdr":"{}"}}}}"#,
+            envelope
+                .to_xdr_base64(Limits::none())
+                .expect("envelope XDR")
+        );
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept request");
+            let mut request = Vec::new();
+            while !request.ends_with(b"}}") {
+                assert_ne!(
+                    socket.read_buf(&mut request).await.expect("read request"),
+                    0,
+                    "the request is complete"
+                );
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write response");
+        });
+        url
+    }
+
+    /// The envelope of another transaction is refused although its entry is
+    /// valid for the smart account and its signer.
+    #[tokio::test]
+    async fn a_fetched_envelope_of_another_transaction_is_refused() {
+        let requested = smart_account_envelope(1);
+        let other = smart_account_envelope(2);
+        let tx_hash = Hash(
+            requested
+                .hash(Sha256::digest(PASSPHRASE).into())
+                .expect("the envelope hashes"),
+        )
+        .to_string();
+        let signer = stellar_strkey::ed25519::PublicKey(rule_signer().verifying_key().to_bytes())
+            .to_string();
+        let check = |url: String| {
+            let (tx_hash, signer) = (tx_hash.clone(), signer.clone());
+            tokio::spawn(async move {
+                assert_submitted_address_v2(
+                    &url,
+                    &tx_hash,
+                    smart_account().to_string().as_str(),
+                    &[signer.as_str()],
+                    PASSPHRASE,
+                )
+                .await;
+            })
+        };
+
+        check(rpc_returning(&requested).await)
+            .await
+            .expect("the requested envelope passes");
+        let panic = check(rpc_returning(&other).await)
+            .await
+            .expect_err("another envelope is refused")
+            .into_panic();
+        let message = panic.downcast_ref::<String>().expect("a panic message");
+        assert!(
+            message.contains("the endpoint returned another transaction"),
+            "{message}"
+        );
     }
 
     /// Each request receives `response`.

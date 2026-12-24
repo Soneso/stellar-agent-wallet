@@ -311,7 +311,7 @@ scanner = [
   {suite = "crates/stellar-agent-smart-account/tests/acceptance/mod.rs", reads = ["../smart_account_caps_testnet_acceptance.rs", "../smart_account_list_rules_testnet_acceptance.rs", "../smart_account_session_rule_horizon_testnet_acceptance.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-smart-account/tests/smart-account-fixtures/adversarial/cross_rpc_consumer_audit.rs", reads = ["crates/stellar-agent-smart-account/src/managers/signers.rs", "crates/stellar-agent-smart-account/src/managers/verifiers.rs", "crates/stellar-agent-smart-account/src/timelock.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-smart-account/tests/smart-account-fixtures/adversarial/timelock_salt_collision.rs", reads = ["crates/stellar-agent-smart-account/src/timelock.rs"], allowlists = {}},
-  {suite = "crates/stellar-agent-soroban-auth/tests/preimage_construction_sites.rs", reads = ["crates/stellar-agent-mpp/src/reconcile.rs", "crates/stellar-agent-mpp/src/sponsored.rs", "crates/stellar-agent-smart-account/src/timelock_submit.rs", "crates/stellar-agent-x402/src/exact.rs"], allowlists = {ALLOWED_SITES = 4}},
+  {suite = "crates/stellar-agent-soroban-auth/tests/preimage_construction_sites.rs", reads = ["crates/stellar-agent-mpp/src/reconcile.rs", "crates/stellar-agent-mpp/src/sponsored.rs", "crates/stellar-agent-test-support/src/signed_auth.rs", "crates/stellar-agent-x402/src/exact.rs"], allowlists = {ALLOWED_SITES = 4}},
 ]
 
 # Module forms the checker does not resolve: an out-of-line mod inside an

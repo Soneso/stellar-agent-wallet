@@ -49,6 +49,7 @@ use stellar_agent_core::scval::scval_variant_name;
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
 use stellar_agent_network::StellarRpcClient;
 use stellar_agent_network::signing::Signer;
+use stellar_agent_soroban_auth::credentials_version;
 use stellar_baselib::account::Account as BaselibAccount;
 use stellar_baselib::transaction::TransactionBehavior;
 use stellar_baselib::transaction_builder::{TransactionBuilder, TransactionBuilderBehavior};
@@ -312,7 +313,7 @@ impl ContextRuleManagerConfig {
 ///    [`complete_authorization_entry`][crate::managers::auth_entry::complete_authorization_entry].
 ///    `Signer::sign_auth_digest` is
 ///    invoked once per call here, producing the on-chain canonical
-///    `AuthPayload` ScVal that goes into `SorobanCredentials::Address::signature`.
+///    `AuthPayload` ScVal that goes into `SorobanCredentials::AddressV2::signature`.
 /// 5. **Inject + envelope-sign** the prepared authorization entry into the
 ///    transaction's operation auth slot, then SEP-23-sign the source-account
 ///    envelope via `attach_signature`.
@@ -5469,8 +5470,8 @@ pub(crate) fn refusal_text(
 }
 
 /// The contracts whose `error` topics may confirm a displayed code: the
-/// invoked contract and the contract address of every `Address` credential of
-/// each `InvokeHostFunction` operation of a `Tx` envelope.
+/// invoked contract and the contract address of every `Address` and
+/// `AddressV2` credential of each `InvokeHostFunction` operation of a `Tx` envelope.
 ///
 /// The list holds each id once. Other address kinds, other envelope types,
 /// arguments and sub-invocations add no origin.
@@ -5494,7 +5495,7 @@ fn simulation_origins(envelope: &stellar_xdr::TransactionEnvelope) -> Vec<Contra
             add(&args.contract_address);
         }
         for entry in invoke.auth.iter() {
-            if let SorobanCredentials::Address(credentials) = &entry.credentials {
+            if let Some((_, credentials)) = credentials_version(&entry.credentials) {
                 add(&credentials.address);
             }
         }
@@ -13035,7 +13036,7 @@ mod tests {
         .0
     }
 
-    /// The signature expiration ledger of every address credential in `sent`.
+    /// The signature expiration ledger of every `AddressV2` credential in `sent`.
     fn signature_expirations(sent: &[stellar_xdr::TransactionEnvelope]) -> Vec<u32> {
         sent.iter()
             .flat_map(|envelope| {
@@ -13048,11 +13049,11 @@ mod tests {
                 invoke.auth.to_vec()
             })
             .filter_map(|entry| match entry.credentials {
-                SorobanCredentials::Address(credentials) => {
+                SorobanCredentials::AddressV2(credentials) => {
                     Some(credentials.signature_expiration_ledger)
                 }
                 SorobanCredentials::SourceAccount => None,
-                other => panic!("an address credential, got {other:?}"),
+                other => panic!("an AddressV2 credential, got {other:?}"),
             })
             .collect()
     }
@@ -14062,8 +14063,9 @@ pub(crate) mod event_reason_tests {
         );
     }
 
-    /// Origins are the invoked contract and the contract `Address`
-    /// credentials of the sent envelope.
+    /// Origins are the invoked contract and the contract `Address` and
+    /// `AddressV2` credentials of the sent envelope: the recorded and the
+    /// signed form.
     #[test]
     fn origins_come_from_the_sent_envelope() {
         let sac = address(SAC);
@@ -14074,6 +14076,11 @@ pub(crate) mod event_reason_tests {
                 sub_invocations: VecM::default(),
             },
         };
+        let mut signed_entry = address_entry(address(POLICY), &sac, vec![]);
+        let SorobanCredentials::Address(credentials) = signed_entry.credentials else {
+            panic!("an Address entry");
+        };
+        signed_entry.credentials = SorobanCredentials::AddressV2(credentials);
         let envelope = invoke_envelope(
             &sac,
             vec![],
@@ -14081,11 +14088,12 @@ pub(crate) mod event_reason_tests {
                 address_entry(address(SMART_ACCOUNT), &sac, vec![]),
                 address_entry(account(9), &sac, vec![]),
                 source_entry,
+                signed_entry,
             ],
         );
         assert_eq!(
             simulation_origins(&envelope),
-            vec![contract(SAC), contract(SMART_ACCOUNT)]
+            vec![contract(SAC), contract(SMART_ACCOUNT), contract(POLICY)]
         );
         let bump = tx_envelope(OperationBody::BumpSequence(stellar_xdr::BumpSequenceOp {
             bump_to: stellar_xdr::SequenceNumber(2),

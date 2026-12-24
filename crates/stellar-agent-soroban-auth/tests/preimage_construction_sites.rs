@@ -41,13 +41,11 @@ const OWNER_PREFIX: &str = "crates/stellar-agent-soroban-auth/src/";
 /// Production sites that name a variant form and the exact number of
 /// occurrences expected in the scanned region of each file.
 const ALLOWED_SITES: &[(&str, usize)] = &[
-    (
-        "crates/stellar-agent-smart-account/src/timelock_submit.rs",
-        1,
-    ),
     ("crates/stellar-agent-x402/src/exact.rs", 1),
     ("crates/stellar-agent-mpp/src/sponsored.rs", 1),
     ("crates/stellar-agent-mpp/src/reconcile.rs", 1),
+    // The test oracle computes the payload without the shared builder.
+    ("crates/stellar-agent-test-support/src/signed_auth.rs", 1),
 ];
 
 fn workspace_root() -> PathBuf {
