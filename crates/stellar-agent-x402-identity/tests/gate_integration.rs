@@ -565,6 +565,41 @@ async fn gate_abort_missing_web_auth_endpoint() {
     );
 }
 
+#[tokio::test]
+async fn gate_abort_web_auth_endpoint_with_userinfo() {
+    let mock_server = MockServer::start().await;
+    let toml_body =
+        r#"WEB_AUTH_ENDPOINT = "https://userinfo-marker:password-marker@auth.example.com/auth""#;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/stellar.toml"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/plain")
+                .set_body_string(toml_body),
+        )
+        .mount(&mock_server)
+        .await;
+
+    let mock_host = server_host_port(&mock_server);
+    let http = test_http_client();
+    let result = resolve_and_verify_counterparty_at(
+        &mock_host,
+        TESTNET_PASSPHRASE,
+        &mock_server.uri(),
+        &http,
+        None,
+    )
+    .await;
+
+    assert!(
+        matches!(result, Err(IdentityError::TomlFetchFailed { .. })),
+        "WEB_AUTH_ENDPOINT with userinfo must return TomlFetchFailed; got: {result:?}"
+    );
+    let requests = mock_server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1, "unexpected requests: {requests:?}");
+    assert_eq!(requests[0].url.path(), "/.well-known/stellar.toml");
+}
+
 /// Gate abort (full-gate via seam): stellar.toml has WEB_AUTH_ENDPOINT but
 /// no SIGNING_KEY → `SigningKeyMissing`.
 #[tokio::test]

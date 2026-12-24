@@ -150,7 +150,8 @@ pub struct MinimalSep1 {
 /// `HORIZON_URL`, `DIRECT_PAYMENT_SERVER` and `ANCHOR_QUOTE_SERVER`.
 /// These must parse as HTTPS URLs with a valid host.
 /// The parsed host must satisfy lowercase LDH validation; IPv4 loopback literals
-/// are also accepted in every build. URL or public-key failures return `TomlInvalid`.
+/// are also accepted in every build. A URL must not contain a username or password.
+/// URL or public-key failures return `TomlInvalid`.
 ///
 /// [`CounterpartyError::KindParseError`] covers both supported currency table forms.
 /// Present `kind`, `code` and `issuer` values must be strings.
@@ -361,6 +362,11 @@ fn validate_https_url(raw: &str, field: &str) -> Result<(), CounterpartyError> {
             detail: format!("{field}: must include a valid host"),
         });
     };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CounterpartyError::TomlInvalid {
+            detail: format!("{field}: must not contain a username or password"),
+        });
+    }
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         // The loopback exception supports local endpoints in every build.
         if ip.is_loopback() {
@@ -1275,6 +1281,52 @@ DIRECT_PAYMENT_SERVER = "https://payments.example.com"
 ANCHOR_QUOTE_SERVER = "https://quotes.example.com"
 "#;
         parse_minimal_sep1(body).unwrap();
+    }
+
+    #[test]
+    fn url_fields_with_userinfo_are_rejected() {
+        let fields = [
+            "FEDERATION_SERVER",
+            "WEB_AUTH_ENDPOINT",
+            "AUTH_SERVER",
+            "TRANSFER_SERVER",
+            "TRANSFER_SERVER_SEP0024",
+            "KYC_SERVER",
+            "WEB_AUTH_FOR_CONTRACTS_ENDPOINT",
+            "HORIZON_URL",
+            "DIRECT_PAYMENT_SERVER",
+            "ANCHOR_QUOTE_SERVER",
+        ];
+        let username = "userinfo-marker";
+        let password = "password-marker";
+        let urls = [
+            format!("https://{username}@auth.example.com/auth"),
+            format!("https://:{password}@auth.example.com/auth"),
+            format!("https://{username}:{password}@auth.example.com/auth"),
+            format!("https://{username}:{password}@127.0.0.1/auth"),
+        ];
+
+        for field in fields {
+            for url in &urls {
+                let body = format!("{field} = \"{url}\"");
+                let err = parse_minimal_sep1(&body).unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "counterparty stellar.toml parse failed: {field}: must not contain a username or password"
+                    ),
+                    "{field} with {url}"
+                );
+                assert!(
+                    !err.to_string().contains(username),
+                    "{field} leaked username"
+                );
+                assert!(
+                    !err.to_string().contains(password),
+                    "{field} leaked password"
+                );
+            }
+        }
     }
 
     #[test]

@@ -1,0 +1,1 @@
+- Refuse a `stellar.toml` URL that carries a username or password. Thanks to @KBVKarthik.
