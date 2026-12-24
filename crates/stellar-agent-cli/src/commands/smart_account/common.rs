@@ -42,6 +42,7 @@ use stellar_agent_smart_account::managers::rules::{
 };
 use stellar_agent_smart_account::managers::signers::{SignersManager, SignersManagerConfig};
 use stellar_agent_smart_account::signing::ledger_witness::checked_secondary_rpc_url;
+use stellar_agent_smart_account::timelock::TimelockScheduleError;
 use stellar_agent_smart_account::verifiers::VerifierRegistry;
 use uuid::Uuid;
 
@@ -705,25 +706,42 @@ pub(super) fn wrap_sa_error(err: &SaError) -> WalletError {
     sa_policy_denial(err).unwrap_or_else(|| smart_account_error(err))
 }
 
-/// Serializes a [`SaError`] into a `WalletError::SmartAccount` envelope and
-/// renders it to stdout.
+/// The error envelope a [`SaError`] is reported in.
 ///
 /// It keeps the typed `wire_code()` of the smart-account layer, and a
 /// submission whose outcome is unknown keeps its own code. Path redaction in
 /// the message field is performed via [`build_sa_error_envelope`].
-///
-/// Returns exit code `1`.
-pub(super) fn emit_sa_error(e: &SaError) -> i32 {
+fn sa_error_envelope(e: &SaError) -> Envelope<()> {
     // A submission whose outcome is unknown keeps its own code and carries the
     // transaction to reconcile, so the operator reads the same vocabulary a
     // classic verb gives them.
     if let Some(unresolved) = crate::commands::submission_record::unresolved_from_sa(e) {
-        render_json(&unresolved.envelope(crate::commands::submission_record::RECONCILE_VERB));
-        return 1;
+        return unresolved.envelope(crate::commands::submission_record::RECONCILE_VERB);
     }
-    let wallet_err = build_sa_error_envelope(e);
-    render_json(&Envelope::<()>::err(&wallet_err));
+    Envelope::err(&build_sa_error_envelope(e))
+}
+
+/// Renders the envelope of [`sa_error_envelope`] to stdout.
+///
+/// Returns exit code `1`.
+pub(super) fn emit_sa_error(e: &SaError) -> i32 {
+    render_json(&sa_error_envelope(e));
     1
+}
+
+/// The error envelope of a failed `timelock schedule`.
+///
+/// It is the envelope of [`sa_error_envelope`]. When the error carries the
+/// operation, `details` also holds its full ID and its salt under the names of
+/// the success output, because `execute` needs both if the transaction lands.
+pub(super) fn schedule_error_envelope(e: &TimelockScheduleError) -> Envelope<()> {
+    let mut envelope = sa_error_envelope(&e.error);
+    if let (Some(error), Some(operation)) = (&mut envelope.error, &e.operation) {
+        let details = error.details.get_or_insert_default();
+        details["operation_id_full_hex"] = operation.operation_id.to_hex().into();
+        details["salt"] = stellar_agent_core::hex::encode(&operation.salt).into();
+    }
+    envelope
 }
 
 /// Builds a typed wallet I/O error for operator-facing filesystem failures.

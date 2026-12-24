@@ -462,16 +462,10 @@ async fn reported(
     client: &StellarRpcClient,
     hash: &stellar_xdr::Hash,
 ) -> Result<stellar_agent_network::TransactionRecord, &'static str> {
-    let deadline = tokio::time::Instant::now() + REPORT_DEADLINE;
-    loop {
-        if let Ok(record) = tokio::time::timeout_at(deadline, client.get_transaction_raw(hash))
-            .await
-            .map_err(|_| "chain_unreported")?
-            && record.status() != "NOT_FOUND"
-        {
-            return Ok(record);
-        }
-        ensure(tokio::time::Instant::now() < deadline, "chain_unreported")?;
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
+    client
+        .await_transaction(hash, tokio::time::Instant::now() + REPORT_DEADLINE)
+        .await
+        .ok()
+        .filter(|record| record.status() != "NOT_FOUND")
+        .ok_or("chain_unreported")
 }

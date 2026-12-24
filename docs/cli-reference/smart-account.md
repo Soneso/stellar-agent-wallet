@@ -1073,6 +1073,7 @@ Record it immediately: the matching `execute` call requires it, and it cannot
 be recomputed later. `cancel` takes the operation ID from
 `operation_id_full_hex` instead.
 On success the envelope also carries `operation_id_full_hex`.
+Once a signed request has left the wallet, an error carries both values in `details`, because the operation can still land.
 
 Scheduling authorizes value: once the delay passes, anyone can execute the operation without a wallet signature. `schedule` is sized as an unvalued contract call under `stellar_smart_account_timelock_schedule`. A matched value rule without `allow_opaque_signing` refuses it with `policy.deny.unsizable_value_effect`.
 
