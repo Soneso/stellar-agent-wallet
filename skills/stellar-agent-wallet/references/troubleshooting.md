@@ -78,8 +78,6 @@ key names. Typed value events retain each leg's amount, asset, and redacted dest
   - `stellar_sep43_get_address` and `stellar_sep43_get_network` treat it as
     optional. They default to the profile chain and still validate a supplied
     value.
-  - `stellar_dex_quote` requires it but never matches it against the profile;
-    it selects the router from it.
 - Classic `amount` fields are decimal strings with an explicit unit, e.g.
   `"10 XLM"`, `"10.5 USDC"`. `stellar_pay` and `stellar_pay_commit` accept
   `amount_in_stroops`, a raw stroop integer string, in place of `amount`. DeFi

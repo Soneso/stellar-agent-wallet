@@ -531,7 +531,7 @@ can run first. `stellar_mpp_record_receipt`,
 `stellar_mpp_reconcile_transaction`, and `stellar_mpp_authorization_status`
 check the profile and read the MPP store without a policy verdict.
 `stellar_x402_parse_receipt` decodes caller-supplied text offline, with no policy verdict and no profile, keyring, or network access.
-`stellar_dex_quote` passes no gate and never compares its `chain_id` with the profile. It picks the Soroswap router from `chain_id` and reads through the profile's RPC endpoint. The gate
+`stellar_dex_quote` passes no gate. It reads through the profile's RPC endpoint. The gate
 looks up the tool's registry descriptor and calls
 `policy_engine.evaluate(...)`. The verdict is one of:
 
@@ -963,8 +963,7 @@ and refuses destructive ones. V1 evaluates signature-verified typed criteria,
 first-match default-deny.
 
 A tool that requires `chain_id` refuses any other chain with `invalid_params`
-before policy evaluation. `stellar_dex_quote` is the exception: it uses the
-supplied `chain_id` to select the router. Policy rules match on the profile's chain for
+before policy evaluation. Policy rules match on the profile's chain for
 evaluation and accounting, including gated tools without a `chain_id` argument.
 
 How a `RequireApproval` verdict is satisfied depends on the tool shape:
@@ -1176,8 +1175,7 @@ unknown and act on the server profile's chain. `stellar_toolset_invoke` accepts 
 forwards it to the routed tool. For `stellar_sep43_get_address` and
 `stellar_sep43_get_network` the `chain_id` is optional and defaults to the
 profile chain when omitted, but is still validated against the profile when
-supplied. `stellar_dex_quote` requires a `chain_id` but never matches it
-against the profile; it selects the router from it.
+supplied.
 
 The four classic MCP commits obtain a witness after their policy and fee checks
 and before the audit pre-flight. They then find the submission record, check the

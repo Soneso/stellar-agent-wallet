@@ -46,6 +46,10 @@
 
 #![allow(clippy::expect_used, clippy::panic, reason = "test-only")]
 
+use crate::source_scan::{
+    clean_source, collect_rs_files, is_ident_boundary, relative_path, strip_test_modules,
+};
+
 /// A clap field named `profile` that is permitted to carry a `default_value`,
 /// with the reason and the work that removes it.
 ///
@@ -267,9 +271,9 @@ fn clap_fields(
             continue;
         }
 
-        // Doc comments and blank lines sit inside an attribute block without
-        // ending it.
-        if trimmed.is_empty() || trimmed.starts_with("///") || trimmed.starts_with("//") {
+        // Blank lines, and the comments blanked to them, sit inside an
+        // attribute block without ending it.
+        if trimmed.is_empty() {
             continue;
         }
 
@@ -312,23 +316,21 @@ fn declares_profile_flag(raw_attrs: &str) -> bool {
 
 /// True for a struct-field declaration whose name is exactly `name`.
 fn is_field_declaration(trimmed: &str, name: &str) -> bool {
-    // A trailing line comment survives the cleaning pass as a bare `//`, which
-    // would otherwise hide the field-terminating comma.
-    let code = trimmed.split("//").next().unwrap_or(trimmed).trim_end();
-    let rest = code
+    let rest = trimmed
         .strip_prefix("pub ")
         .or_else(|| {
-            code.strip_prefix("pub(")?
+            trimmed
+                .strip_prefix("pub(")?
                 .split_once(") ")
                 .map(|(_, rest)| rest)
         })
-        .unwrap_or(code);
+        .unwrap_or(trimmed);
     let Some(after_name) = rest.strip_prefix(name).and_then(|r| r.strip_prefix(':')) else {
         return false;
     };
     // A declaration names a type and ends the field; requiring the trailing
     // comma keeps the shape unambiguous.
-    code.ends_with(',') && !after_name.trim().is_empty()
+    trimmed.ends_with(',') && !after_name.trim().is_empty()
 }
 
 #[test]
@@ -367,331 +369,6 @@ fn bracket_delta(line: &str) -> i32 {
         ']' => acc - 1,
         _ => acc,
     })
-}
-
-/// Recursively collects `.rs` files under `dir`.
-fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-    for entry in std::fs::read_dir(dir).expect("read_dir") {
-        let path = entry.expect("dir entry").path();
-        if path.is_dir() {
-            collect_rs_files(&path, out);
-        } else if path.extension().is_some_and(|e| e == "rs") {
-            out.push(path);
-        }
-    }
-}
-
-/// Renders `path` relative to `src_root` with forward slashes, so the allow-set
-/// suffixes match on every platform.
-fn relative_path(path: &std::path::Path, src_root: &std::path::Path) -> String {
-    path.strip_prefix(src_root)
-        .unwrap_or(path)
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-/// Blanks comment bodies and string / char / raw-string literal interiors,
-/// replacing each affected byte with a space and preserving newlines so line
-/// numbers are stable. After this pass every `{`/`}` and `[`/`]` is structural,
-/// so brace matching and attribute tracking are exact, and prose mentioning
-/// `default_value` cannot be mistaken for an attribute.
-///
-/// Mirrors `keyring_classification_discipline.rs`'s pass; kept per-file rather
-/// than shared because the two scans are independent gates.
-fn clean_source(src: &str) -> String {
-    let b = src.as_bytes();
-    let n = b.len();
-    let mut out = b.to_vec();
-    let blank = |out: &mut [u8], idx: usize| {
-        if out[idx] != b'\n' {
-            out[idx] = b' ';
-        }
-    };
-
-    let mut i = 0;
-    while i < n {
-        let c = b[i];
-
-        // Line comment. Doc comments are blanked to their `//` prefix, which is
-        // enough for the scan: the prefix keeps the line recognisable as a
-        // comment while its prose can no longer match an attribute token.
-        if c == b'/' && i + 1 < n && b[i + 1] == b'/' {
-            i += 2;
-            while i < n && b[i] != b'\n' {
-                out[i] = b' ';
-                i += 1;
-            }
-            continue;
-        }
-
-        // Block comment.
-        if c == b'/' && i + 1 < n && b[i + 1] == b'*' {
-            out[i] = b' ';
-            out[i + 1] = b' ';
-            i += 2;
-            while i < n {
-                if b[i] == b'*' && i + 1 < n && b[i + 1] == b'/' {
-                    out[i] = b' ';
-                    out[i + 1] = b' ';
-                    i += 2;
-                    break;
-                }
-                blank(&mut out, i);
-                i += 1;
-            }
-            continue;
-        }
-
-        // Raw string: r"..." / r#"..."# / br"..." / br#"..."#.
-        if (c == b'r' || c == b'b')
-            && is_ident_boundary(b, i)
-            && let Some(after) = try_blank_raw_string(&mut out, b, i)
-        {
-            i = after;
-            continue;
-        }
-
-        // Normal string literal.
-        if c == b'"' {
-            i += 1; // keep the opening quote
-            while i < n {
-                match b[i] {
-                    b'\\' => {
-                        out[i] = b' ';
-                        if i + 1 < n {
-                            blank(&mut out, i + 1);
-                        }
-                        i += 2;
-                    }
-                    b'"' => {
-                        i += 1; // keep the closing quote
-                        break;
-                    }
-                    _ => {
-                        blank(&mut out, i);
-                        i += 1;
-                    }
-                }
-            }
-            continue;
-        }
-
-        // Char literal or lifetime.
-        if c == b'\'' {
-            i = blank_char_or_skip_lifetime(&mut out, b, i);
-            continue;
-        }
-
-        i += 1;
-    }
-
-    String::from_utf8(out).expect("clean_source produced valid utf-8")
-}
-
-fn is_ident_byte(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_'
-}
-
-/// True when the byte at `i` begins a token (so `r`/`b` there could be a raw
-/// string prefix rather than the tail of an identifier).
-fn is_ident_boundary(b: &[u8], i: usize) -> bool {
-    i == 0 || !is_ident_byte(b[i - 1])
-}
-
-/// If `b[start..]` opens a raw string, blank its interior and return the index
-/// just past the closing delimiter; otherwise return `None`.
-fn try_blank_raw_string(out: &mut [u8], b: &[u8], start: usize) -> Option<usize> {
-    let n = b.len();
-    let mut j = start;
-    if b[j] == b'b' {
-        j += 1;
-    }
-    if j >= n || b[j] != b'r' {
-        return None;
-    }
-    j += 1;
-    let mut hashes = 0usize;
-    while j < n && b[j] == b'#' {
-        hashes += 1;
-        j += 1;
-    }
-    if j >= n || b[j] != b'"' {
-        return None;
-    }
-    j += 1; // past opening quote
-    while j < n {
-        if b[j] == b'"' {
-            let mut k = j + 1;
-            let mut cnt = 0usize;
-            while k < n && cnt < hashes && b[k] == b'#' {
-                k += 1;
-                cnt += 1;
-            }
-            if cnt == hashes {
-                return Some(k); // closing delimiter consumed
-            }
-        }
-        if b[j] != b'\n' {
-            out[j] = b' ';
-        }
-        j += 1;
-    }
-    Some(j)
-}
-
-/// Handles a `'` at `i`: blanks a char literal's interior and returns the index
-/// past it, or (for a lifetime / lone quote) returns `i + 1` leaving the
-/// following identifier as code.
-fn blank_char_or_skip_lifetime(out: &mut [u8], b: &[u8], i: usize) -> usize {
-    let n = b.len();
-    if i + 1 < n && b[i + 1] == b'\\' {
-        let mut j = i + 2;
-        while j < n && b[j] != b'\'' && b[j] != b'\n' {
-            j += 1;
-        }
-        if j < n && b[j] == b'\'' {
-            for k in (i + 1)..j {
-                if b[k] != b'\n' {
-                    out[k] = b' ';
-                }
-            }
-            return j + 1;
-        }
-        return i + 1;
-    }
-    if i + 2 < n && b[i + 2] == b'\'' {
-        out[i + 1] = b' ';
-        return i + 3;
-    }
-    i + 1
-}
-
-/// Blanks every `#[cfg(test)]` / `#[cfg(any(test, ...))]`-gated `mod` block
-/// (attributes through the brace-matched close), preserving newlines. The
-/// module may carry a visibility (`pub mod`, `pub(crate) mod`). Operates on
-/// already-cleaned source so brace matching is exact.
-fn strip_test_modules(cleaned: &str) -> String {
-    let bytes = cleaned.as_bytes();
-    let mut out = bytes.to_vec();
-
-    let line_starts: Vec<usize> = std::iter::once(0)
-        .chain(cleaned.match_indices('\n').map(|(idx, _)| idx + 1))
-        .collect();
-    let lines: Vec<&str> = cleaned.lines().collect();
-
-    for (li, line) in lines.iter().enumerate() {
-        if !declares_module(line) {
-            continue;
-        }
-        if !preceding_attrs_are_test_gated(&lines, li) {
-            continue;
-        }
-        let mod_line_start = line_starts[li];
-        let semi = find_from(bytes, mod_line_start, b';');
-        let Some(open) = find_from(bytes, mod_line_start, b'{') else {
-            continue;
-        };
-        if semi.is_some_and(|s| s < open) {
-            continue;
-        }
-        let Some(close) = matching_brace(bytes, open) else {
-            continue;
-        };
-        let block_start = line_starts[first_attr_line(&lines, li)];
-        for byte in out.iter_mut().take(close + 1).skip(block_start) {
-            if *byte != b'\n' {
-                *byte = b' ';
-            }
-        }
-    }
-
-    String::from_utf8(out).expect("strip_test_modules produced valid utf-8")
-}
-
-/// Walks upward from the `mod` line over contiguous attribute / blank lines and
-/// reports whether any attribute gates on `test`.
-/// Whether `line` opens a module declaration, with or without a visibility.
-fn declares_module(line: &str) -> bool {
-    let mut rest = line.trim_start();
-    if let Some(after) = rest.strip_prefix("pub") {
-        rest = after.trim_start();
-        if rest.starts_with('(') {
-            let Some(close) = rest.find(')') else {
-                return false;
-            };
-            rest = rest[close + 1..].trim_start();
-        }
-    }
-    rest.starts_with("mod ")
-}
-
-fn preceding_attrs_are_test_gated(lines: &[&str], mod_line: usize) -> bool {
-    let mut gated = false;
-    let mut li = mod_line;
-    while li > 0 {
-        let prev = lines[li - 1].trim();
-        if prev.is_empty() {
-            li -= 1;
-            continue;
-        }
-        if prev.starts_with("#[") || prev.starts_with("#!") {
-            if attr_gates_on_test(prev) {
-                gated = true;
-            }
-            li -= 1;
-            continue;
-        }
-        break;
-    }
-    gated
-}
-
-/// Index of the first contiguous attribute/blank line preceding the `mod` line.
-fn first_attr_line(lines: &[&str], mod_line: usize) -> usize {
-    let mut li = mod_line;
-    while li > 0 {
-        let prev = lines[li - 1].trim();
-        if prev.is_empty() || prev.starts_with("#[") || prev.starts_with("#!") {
-            li -= 1;
-        } else {
-            break;
-        }
-    }
-    li
-}
-
-/// True when a cfg attribute line has a bare `test` predicate token. String
-/// interiors are already blanked, so `feature = "test-helpers"` cannot match.
-fn attr_gates_on_test(attr: &str) -> bool {
-    if !attr.contains("cfg(") {
-        return false;
-    }
-    attr.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-        .any(|tok| tok == "test")
-}
-
-fn find_from(bytes: &[u8], from: usize, needle: u8) -> Option<usize> {
-    (from..bytes.len()).find(|&j| bytes[j] == needle)
-}
-
-/// Matches the brace opened at `open_idx` on cleaned source.
-fn matching_brace(bytes: &[u8], open_idx: usize) -> Option<usize> {
-    let mut depth = 0i32;
-    for (j, &byte) in bytes.iter().enumerate().skip(open_idx) {
-        match byte {
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(j);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 #[test]
@@ -799,9 +476,8 @@ fn every_endpoint_flag_uses_the_credential_free_parser() {
 }
 
 fn identifier_call(line: &str, needle: &str) -> bool {
-    line.match_indices(needle).any(|(i, _)| {
-        i == 0 || !line.as_bytes()[i - 1].is_ascii_alphanumeric() && line.as_bytes()[i - 1] != b'_'
-    })
+    line.match_indices(needle)
+        .any(|(i, _)| is_ident_boundary(line.as_bytes(), i))
 }
 
 /// Exact call census, not a control-flow proof. Private tokens and the

@@ -27,7 +27,9 @@
 
 #![allow(clippy::expect_used, clippy::panic, reason = "test-only")]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
+use crate::source_scan::collect_rs_files;
 
 /// Call forms that build or resolve a signing key.
 const SIGNER_CONSTRUCTORS: &[&str] = &[
@@ -132,17 +134,6 @@ const READ_VERBS: &[(&str, &str)] = &[
     ("commands/smart_account/rules.rs", "get_spending_limit_run"),
     ("commands/smart_account/signers.rs", "read_context"),
 ];
-
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(dir).expect("source directory reads") {
-        let path = entry.expect("directory entry").path();
-        if path.is_dir() {
-            collect_rs_files(&path, out);
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
-            out.push(path);
-        }
-    }
-}
 
 /// The production lines of a source file: up to the first top-level
 /// `#[cfg(test)]` line that gates a `mod`, without `//` comment lines.

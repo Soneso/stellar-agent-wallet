@@ -33,11 +33,7 @@ policy. See
   `XLM` refuses as ambiguous.
 - `chain_id`: every MCP tool listed here requires a `chain_id` argument
   carrying the CAIP-2 chain id (e.g. `stellar:testnet`), which must match the
-  loaded profile. `stellar_dex_quote` is the exception: it never matches its
-  `chain_id` against the profile and selects the router from it. Its router
-  lookup accepts `stellar:testnet`, `stellar:mainnet`, and `stellar:pubnet`.
-  The last two select the same router. It refuses any other CAIP-2 chain id
-  with JSON-RPC error -32602 and `dex.quote.unrecognised_network`.
+  loaded profile.
 - Default network: testnet (`stellar:testnet`). Friendbot funding is
   testnet-only.
 

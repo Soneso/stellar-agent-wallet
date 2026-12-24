@@ -175,8 +175,6 @@ one as an unknown field. The two SEP-43
 read tools make it optional; `stellar_toolset_invoke` accepts an optional `chain_id`
 it forwards to the routed tool. The five `stellar_mpp_*` tools reject a `chain_id`
 field as unknown and act on the chain of the server's profile.
-`stellar_dex_quote` requires a `chain_id` but never matches it against the
-profile; it selects the router from it and reads through the profile's RPC.
 
 ## 2. Reading account state
 
