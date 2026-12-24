@@ -147,8 +147,9 @@ enum SmartAccountSubcommand {
     ///   agree. Emits `SaSignerSetBaselinedV2` with no state row;
     ///   otherwise compares the row and reports `baseline`.
     /// - `smart-account signers refresh`: compares and records
-    ///   `SaSignerSetBaselinedV2`. A changed or incomparable set requires
-    ///   `--accept-divergence`. Reconciles an absent or unused verifier pin.
+    ///   `SaSignerSetBaselinedV2`. A changed or incomparable state requires
+    ///   `--accept-divergence`, after a comparison with the intended state.
+    ///   Reconciles an absent or unused verifier pin.
     /// - `smart-account signers add`: adds one signer and emits
     ///   `SaSignerAddedV2`. Accepts exactly one of `--signer-delegated`,
     ///   `--signer-ed25519`, `--signer-webauthn`, or `--signer-external`.

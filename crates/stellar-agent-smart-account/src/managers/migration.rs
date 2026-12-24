@@ -64,9 +64,10 @@
 //!
 //! A failure after a pair's removal was sent returns the add that completes
 //! the pair as [`MigrationSubmitResult::pending_add`]. Running that add with
-//! `smart-account signers add` completes the pair; when the removal's state
-//! row was not written, or its outcome is unknown, `smart-account signers
-//! refresh --accept-divergence` records the chain state first. A re-run of
+//! `smart-account signers add` completes the pair; when the audit log did not
+//! confirm the removal's rows, the chain changed after it, or its outcome is
+//! unknown, `smart-account signers refresh` records the chain state first. A
+//! re-run of
 //! `migrate-verifier` does not find a removed signer: the planner matches the
 //! signers the rule holds. It migrates the signers no pair has started. The
 //! dry-run envelope surfaces this hazard as a `warnings` field so the
@@ -366,25 +367,32 @@ pub struct SignerStepSubmitOutcome {
 ///
 /// - the removal confirmed and was recorded, and the add failed: the
 ///   `signers add` alone completes the pair;
-/// - the removal confirmed and its state row was not written
-///   (`sa.baseline_write_failed`), or the chain differs from the pair's
-///   newest state row (`sa.signer_set_diverged`): `signers refresh
-///   --accept-divergence` records the chain state, then the `signers add`
-///   completes the pair;
+/// - the removal confirmed, and a row of it was not confirmed by the audit
+///   log (`sa.baseline_write_failed`, `sa.pin_record_write_failed`) or the
+///   signers differ from the recorded state (`sa.signer_set_diverged`):
+///   `signers refresh`, then the `signers add`. The refresh drops the one
+///   verifier pin of a rule without an `External` signer, and the add pins the
+///   destination. A record with more than one verifier pin keeps its pins, and
+///   the rule needs a reinstall;
 /// - the removal's outcome is unknown (`remove_confirmed` false): once the
 ///   removal is confirmed on chain, the refresh then the `signers add`
 ///   complete the pair. A removal that is not found leaves the signer in
 ///   place, and a re-run of `migrate-verifier` migrates it;
 /// - the add's outcome is unknown (`add_tx_hash` set): once the add is
-///   confirmed, the refresh records the chain state. An add that is not
-///   found is completed with the `signers add`.
+///   confirmed, the refresh. An add that is not found is completed with the
+///   `signers add`.
 ///
-/// The rule's pin record names the destination verifier from the moment
-/// the removal was sent. Until the add lands, a signing under the rule
-/// refuses with `sa.verifier_hash_drift` for a source signer still on the
-/// rule. On a rule with remaining source signers, a re-run of
-/// `migrate-verifier` migrates them after the refresh or the wait, and the
-/// `signers add` runs last.
+/// The refresh runs without `--accept-divergence` in every case, because no
+/// error proves that the log misses the removal. When it refuses, the
+/// comparison of [`crate::error::signer_refresh_review`] decides.
+///
+/// The pair repoints the rule's pin record to the destination verifier once
+/// the removal was sent; `rules verify-pins` shows the record when that write
+/// failed. While the record names the destination and the add has not landed,
+/// a signing under the rule refuses with `sa.verifier_hash_drift` for a
+/// source signer still on the rule. On a rule with remaining source signers,
+/// a re-run of `migrate-verifier` migrates them after the refresh or the wait,
+/// and the `signers add` runs last.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingAddStep {
@@ -529,9 +537,10 @@ impl MigrationPlan {
     /// destination alone), `SaSignerAddedV2` and `SaVerifierMigrated`, in that
     /// order, under the rule's lock. A comparison that finds the chain changed
     /// and a confirmed step whose state is not the intended one write a
-    /// `SaSignerSetDiverged` row. The two state rows are required; the pins
-    /// row and `SaVerifierMigrated` are logged and skipped when the audit log
-    /// refuses them.
+    /// `SaSignerSetDiverged` row. The two state rows and the pins row are
+    /// required: a pair whose removal confirmed stops when one of the
+    /// removal's rows is refused. `SaVerifierMigrated` is logged and skipped
+    /// when the audit log refuses it.
     ///
     /// # Arguments
     ///
@@ -556,11 +565,13 @@ impl MigrationPlan {
     ///   preconditions; nothing is sent.
     /// - [`SaError::BaselineWriteFailed`]: a confirmed step's state was not
     ///   observed or not recorded.
+    /// - [`SaError::PinRecordWriteFailed`]: a confirmed removal's pin row was
+    ///   not written, or the pin record could not be read.
     /// - [`SaError::AuditLog`] / [`SaError::NetworkRpcDivergence`]: a
     ///   comparison met an audit-log integrity error or endpoints that
     ///   disagree.
     /// - [`SaError::PolicyHashDrift`] / [`SaError::PinnedPolicyAbsent`] /
-    ///   [`SaError::PinCheckUnavailable`]: the drift check of the migrating
+    ///   [`SaError::PolicyPinMissing`] / [`SaError::PinCheckUnavailable`]: the drift check of the migrating
     ///   rule refused a step before signing. The check skips the rule's
     ///   verifiers, so no verifier finding is returned.
     /// - [`SaError::SubmissionUnresolved`]: a step was sent and its outcome

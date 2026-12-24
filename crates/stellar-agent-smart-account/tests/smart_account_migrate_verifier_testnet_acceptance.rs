@@ -72,7 +72,9 @@ use sha2::{Digest as _, Sha256};
 use stellar_agent_core::audit_log::entry::AuditEntry;
 use stellar_agent_core::audit_log::schema::{EventKind, PinsUpdateReason, WasmHashPin};
 use stellar_agent_core::audit_log::signer_set::{SignerEntryV2, SignerIdentityV2};
-use stellar_agent_core::audit_log::test_helpers::verified_audit_entries;
+use stellar_agent_core::audit_log::test_helpers::{
+    assert_row_names_testnet_account, testnet_account_digest_hex, verified_audit_entries,
+};
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::constants::SIMULATE_SENTINEL_G;
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
@@ -2282,6 +2284,11 @@ async fn d3_migrate_verifier_on_chain_submit() {
         "one SaContextRulePinsUpdatedV2 row: the pair's repoint"
     );
     assert_eq!(pins_updated[0].request_id, submit_request_id);
+    assert_row_names_testnet_account(
+        &pins_updated[0],
+        &smart_account_strkey,
+        &testnet_account_digest_hex(&smart_account_strkey),
+    );
     match &pins_updated[0].event_kind {
         EventKind::SaContextRulePinsUpdatedV2 {
             pinned_verifier_wasm_hashes,

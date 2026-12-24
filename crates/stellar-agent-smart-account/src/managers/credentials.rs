@@ -600,7 +600,9 @@ pub enum CredentialsError {
     /// whose pin record holds policy pins while the rule has no policy on
     /// chain. It carries `SaError::PinnedVerifierAbsent` too, the refusal of
     /// a rule holding a live `External` signer whose pin record pins no
-    /// verifier, and `SaError::WasmPinIncomplete`, the refusal of a rule
+    /// verifier, `SaError::PolicyPinMissing`, the refusal of a rule holding a
+    /// live policy whose pin record pins no policy, and
+    /// `SaError::WasmPinIncomplete`, the refusal of a rule
     /// whose pin record holds eight-byte hash prefixes. It carries
     /// `SaError::NetworkRpcDivergence` when the RPCs disagree before the
     /// drift check runs, and `SaError::AuditLog` on an audit-log integrity
@@ -2178,6 +2180,7 @@ impl CredentialsManager {
             // request_id correlates the rows in the audit log.
             let override_acknowledged_at = stellar_agent_core::timefmt::current_iso8601_utc();
 
+            let account = sm.rule_account(smart_account);
             for &rule_id in &rule_ids {
                 if rule_id == 0 {
                     // Rule 0, the bootstrap rule, is exempt from the rule
@@ -2188,7 +2191,7 @@ impl CredentialsManager {
 
                 // Read audit-log-derived pinned hashes for this rule.
                 let pinned_hashes = match audit_reader
-                    .find_latest_context_rule_pinned_hashes(rule_id, &smart_account_redacted)
+                    .find_latest_context_rule_pinned_hashes(rule_id, &account)
                 {
                     Ok(Some(
                         stellar_agent_core::audit_log::reader::ContextRulePinRecord::Complete(ph),
@@ -2348,7 +2351,6 @@ impl CredentialsManager {
             smart_account,
             &sc_addr,
             &checked_rule_ids,
-            &smart_account_redacted,
             &divergence_request_id,
             budget,
         )
@@ -2730,9 +2732,9 @@ impl CredentialsManager {
 /// 2. the newest signer-set state row of each rule, with a deadline check
 ///    after each audit-log scan;
 /// 3. the pinned-hash drift check of each rule: its verifier and policy
-///    addresses, each live executable against the pin record and the
-///    policy-pin presence check, each read bounded by the deadline and each
-///    record scan followed by a deadline check;
+///    addresses, read from both endpoints, each live executable against the
+///    pin record and the policy-pin presence check, each read bounded by the
+///    deadline and each record scan followed by a deadline check;
 /// 4. the signer-set comparison of each rule through both endpoints.
 ///
 /// The locks are released when this function returns. One `wasm_hash_cache`
@@ -2751,7 +2753,6 @@ async fn check_passkey_rules(
     smart_account: &str,
     sc_addr: &stellar_xdr::ScAddress,
     rule_ids: &[u32],
-    smart_account_redacted: &str,
     request_id: &str,
     budget: PreSubmitBudget,
 ) -> Result<(), CredentialsError> {
@@ -2783,6 +2784,7 @@ async fn check_passkey_rules(
     }
 
     // Step 3: the pinned-hash drift checks.
+    let account = sm.rule_account(smart_account);
     let mut wasm_hash_cache: HashMap<Vec<u8>, crate::managers::signers::ObservedExecutable> =
         HashMap::new();
     for rule_id in guards.iter().map(RuleLockGuard::rule_id) {
@@ -2790,7 +2792,13 @@ async fn check_passkey_rules(
             budget,
             "pin_check",
             "auth_payload",
-            sm.fetch_verifier_and_policy_addresses(sc_addr.clone(), rule_id, None),
+            sm.fetch_verifier_and_policy_addresses(
+                sc_addr,
+                rule_id,
+                None,
+                account.smart_account_redacted(),
+                request_id,
+            ),
         )
         .await
         .and_then(|addresses| addresses)
@@ -2814,7 +2822,7 @@ async fn check_passkey_rules(
                     sm,
                     verifier_addr,
                     rule_id,
-                    smart_account_redacted,
+                    &account,
                     request_id,
                     &mut wasm_hash_cache,
                     crate::managers::verifiers::VerifierStatusGate::Refuse,
@@ -2834,7 +2842,7 @@ async fn check_passkey_rules(
                     sm,
                     policy_addr.clone(),
                     rule_id,
-                    smart_account_redacted,
+                    &account,
                     request_id,
                     &mut wasm_hash_cache,
                 ),
@@ -2849,7 +2857,7 @@ async fn check_passkey_rules(
         crate::managers::verifiers::verify_policy_pins_present(
             sm,
             rule_id,
-            smart_account_redacted,
+            &account,
             request_id,
             &policy_addrs,
         )
@@ -2886,6 +2894,7 @@ async fn check_passkey_rules(
 /// (infrastructure failures: `NetworkRpcDivergence`, `DeploymentFailed`,
 /// `MultiplePinnedHashesUnsupported`, `AuditLog`) emit no drift row. Neither
 /// do `PinnedVerifierAbsent` from `verify_pinned_verifier_against_chain`,
+/// `PolicyPinMissing` from `verify_pinned_policy_against_chain`,
 /// `PinnedPolicyAbsent` from `verify_policy_pins_present`, and
 /// `WasmPinIncomplete` from any reader of a pin record of eight-byte
 /// prefixes. Wrapping them in
@@ -2978,6 +2987,116 @@ fn unix_duration_to_ms(duration: Result<std::time::Duration, std::time::SystemTi
     duration.as_millis().min(u64::MAX as u128) as u64
 }
 
+/// Passkey fixtures shared by this module's tests and the integration tests.
+///
+/// The module compiles only in test builds and with the `test-helpers`
+/// feature.
+#[cfg(any(test, feature = "test-helpers"))]
+pub mod test_helpers {
+    #![allow(clippy::unwrap_used, reason = "test fixture invariants")]
+
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::Digest as _;
+    use stellar_agent_core::approval::store::PendingApprovalStore;
+    use stellar_agent_network::SignerDescriptor;
+    use tokio::sync::Mutex;
+
+    use super::{CredentialMetadata, CredentialsManager, RegistryFile, decode_validated_sec1};
+    use crate::managers::auth_entry::PartialSorobanAuthorizationEntry;
+    use crate::signing::gate::SigningGate;
+    use crate::signing::intent_test_helpers;
+
+    /// A manager of profile `default` and RP ID `localhost` whose registry is
+    /// under `dir/passkeys` and whose approval store is
+    /// `dir/approvals/default.toml`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the approval store cannot open.
+    #[must_use]
+    pub fn test_manager(dir: impl AsRef<Path>) -> CredentialsManager {
+        let dir = dir.as_ref();
+        let store = PendingApprovalStore::open(dir.join("approvals").join("default.toml")).unwrap();
+        CredentialsManager::new(
+            dir.join("passkeys"),
+            "default",
+            "localhost",
+            Some(Arc::new(Mutex::new(store))),
+        )
+    }
+
+    /// A USB credential for RP ID `localhost`.
+    #[must_use]
+    pub fn credential_metadata(
+        name: &str,
+        credential_id: &[u8],
+        public_key_sec1: &[u8],
+    ) -> CredentialMetadata {
+        CredentialMetadata {
+            credential_name: name.to_owned(),
+            credential_id_b64url: URL_SAFE_NO_PAD.encode(credential_id),
+            rp_id: "localhost".to_owned(),
+            transports: "usb".to_owned(),
+            registered_at_unix_ms: 1_700_000_000_000,
+            public_key_sec1_b64: URL_SAFE_NO_PAD.encode(public_key_sec1),
+        }
+    }
+
+    /// Makes `metadata` the only credential in the registry of `manager`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the registry cannot be written.
+    pub fn write_metadata(manager: &CredentialsManager, metadata: &CredentialMetadata) {
+        manager
+            .persist_registry(&RegistryFile {
+                credentials: vec![metadata.clone()],
+            })
+            .unwrap();
+    }
+
+    /// A gate admitting `partial` for the credential `metadata` as an
+    /// `External` signer on `verifier`; a gate that admits no signer when
+    /// `partial` is invalid.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `metadata` does not decode.
+    #[must_use]
+    pub fn passkey_gate(
+        partial: &PartialSorobanAuthorizationEntry,
+        metadata: &CredentialMetadata,
+        verifier: [u8; 32],
+    ) -> SigningGate {
+        if partial.validate().is_err() {
+            return intent_test_helpers::gate(vec![]);
+        }
+        let mut key_data =
+            decode_validated_sec1(&metadata.credential_name, &metadata.public_key_sec1_b64)
+                .unwrap()
+                .to_vec();
+        key_data.extend(
+            URL_SAFE_NO_PAD
+                .decode(&metadata.credential_id_b64url)
+                .unwrap(),
+        );
+        intent_test_helpers::partial_gate(
+            partial,
+            vec![SignerDescriptor::External {
+                verifier: stellar_strkey::Contract(verifier)
+                    .to_string()
+                    .as_str()
+                    .to_owned(),
+                key_data_sha256: sha2::Sha256::digest(key_data).into(),
+            }],
+            false,
+        )
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2991,6 +3110,7 @@ mod tests {
         reason = "test-only; panics acceptable in unit tests"
     )]
 
+    use super::test_helpers::{credential_metadata, passkey_gate, test_manager, write_metadata};
     use super::*;
 
     #[test]
@@ -3043,23 +3163,8 @@ mod tests {
 
     const TEST_RPC_URL: &str = "https://soroban-testnet.stellar.org";
 
-    /// Build a `CredentialsManager` backed by temporary directories.
-    ///
-    /// Includes an approval store so tests that call `prepare_registration`
-    /// and `poll_registration` work. Tests that only need read-only operations
-    /// can use `test_manager_readonly` instead.
-    fn test_manager(dir: &TempDir) -> CredentialsManager {
-        let approval_path = dir.path().join("approvals").join("default.toml");
-        std::fs::create_dir_all(approval_path.parent().unwrap()).unwrap();
-        let store =
-            PendingApprovalStore::open(approval_path).expect("test store must open in tempdir");
-        CredentialsManager::new(
-            dir.path().join("passkeys"),
-            "default",
-            "localhost",
-            Some(Arc::new(Mutex::new(store))),
-        )
-    }
+    /// The verifier a gate names for a rule 0 signature, which reads no rule.
+    const UNREAD_VERIFIER: [u8; 32] = [99; 32];
 
     /// Build a read-only `CredentialsManager` (no approval store).
     fn test_manager_readonly(dir: &TempDir) -> CredentialsManager {
@@ -3164,16 +3269,9 @@ mod tests {
 
     /// A `CredentialMetadata` fixture for testing (includes `public_key_sec1_b64`).
     fn make_metadata(name: &str) -> CredentialMetadata {
-        let mut pubkey = vec![0u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN];
+        let mut pubkey = [0u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN];
         pubkey[0] = SEC1_UNCOMPRESSED_POINT_PREFIX;
-        CredentialMetadata {
-            credential_name: name.to_owned(),
-            credential_id_b64url: URL_SAFE_NO_PAD.encode(b"test-credential-id-16b"),
-            rp_id: "localhost".to_owned(),
-            transports: "usb".to_owned(),
-            registered_at_unix_ms: 1_700_000_000_000,
-            public_key_sec1_b64: URL_SAFE_NO_PAD.encode(&pubkey),
-        }
+        credential_metadata(name, b"test-credential-id-16b", &pubkey)
     }
 
     // ── list ──────────────────────────────────────────────────────────────────
@@ -3843,7 +3941,7 @@ registered_at_unix_ms = 1700000000000
 
         let result = mgr
             .sign_with_passkey_rule(
-                &passkey_gate(&testnet_partial(&[0]), &metadata),
+                &passkey_gate(&testnet_partial(&[0]), &metadata, UNREAD_VERIFIER),
                 "entry-check",
                 &testnet_partial(&[0]),
                 sm,
@@ -3882,34 +3980,6 @@ registered_at_unix_ms = 1700000000000
         assert!(!format!("{events:?}").contains("credmarker7"), "{events:?}");
     }
 
-    fn passkey_gate(
-        partial: &crate::managers::auth_entry::PartialSorobanAuthorizationEntry,
-        metadata: &CredentialMetadata,
-    ) -> crate::signing::gate::SigningGate {
-        if partial.validate().is_err() {
-            return crate::signing::intent_test_helpers::gate(vec![]);
-        }
-        let mut key_data = decode_validated_sec1("entry-check", &metadata.public_key_sec1_b64)
-            .unwrap()
-            .to_vec();
-        key_data.extend(
-            URL_SAFE_NO_PAD
-                .decode(&metadata.credential_id_b64url)
-                .unwrap(),
-        );
-        crate::signing::intent_test_helpers::partial_gate(
-            partial,
-            vec![stellar_agent_network::SignerDescriptor::External {
-                verifier: stellar_strkey::Contract([99; 32])
-                    .to_string()
-                    .as_str()
-                    .to_owned(),
-                key_data_sha256: sha2::Sha256::digest(key_data).into(),
-            }],
-            false,
-        )
-    }
-
     /// Runs `sign_with_passkey_rule` for a registered credential with a valid
     /// public key, an approval store and the bootstrap rule, so a valid entry
     /// reaches the ceremony and times out. Returns the result, the number of
@@ -3932,7 +4002,7 @@ registered_at_unix_ms = 1700000000000
         let url_calls = AtomicUsize::new(0);
         let result = mgr
             .sign_with_passkey_rule(
-                &passkey_gate(partial, &make_metadata("entry-check")),
+                &passkey_gate(partial, &make_metadata("entry-check"), UNREAD_VERIFIER),
                 "entry-check",
                 partial,
                 sm,
@@ -3968,7 +4038,7 @@ registered_at_unix_ms = 1700000000000
             let (_writer, sm) = test_signers_manager_with_writer(&dir);
             let mut partial = testnet_partial(&[0]);
             let gate = if wrong_credential {
-                passkey_gate(&partial, &metadata)
+                passkey_gate(&partial, &metadata, UNREAD_VERIFIER)
             } else {
                 crate::signing::intent_test_helpers::gate(vec![])
             };
@@ -4735,8 +4805,9 @@ registered_at_unix_ms = 1700000000000
     /// A saved baseline for a rule absent on chain: the drift check's
     /// `get_context_rule` simulation refuses the rule with a diagnostic event
     /// log whose `fn_call` data renders the rule id, and neither the warning
-    /// nor the error holds the rule id. The one simulation request reaches
-    /// the endpoint and its refusal is the fixed `ContextRuleNotFound` class.
+    /// nor the error holds the rule id. One simulation request per endpoint
+    /// role reaches the server, and the refusal is the fixed
+    /// `ContextRuleNotFound` class.
     /// The logs are the wallet's own subscriber stack at the most verbose
     /// filter, which keeps the RPC transport's raw response logging out.
     #[test]
@@ -4848,7 +4919,11 @@ registered_at_unix_ms = 1700000000000
         let requests = server_runtime
             .block_on(server.received_requests())
             .expect("request recording is on");
-        assert_eq!(requests.len(), 1, "one simulation request");
+        assert_eq!(
+            requests.len(),
+            2,
+            "one simulation request per endpoint role"
+        );
         drop(server);
     }
 
@@ -4957,19 +5032,6 @@ registered_at_unix_ms = 1700000000000
             result_tag, "failure:verifier_diversification_required",
             "PasskeyAssertion.result must be 'failure:verifier_diversification_required'"
         );
-    }
-
-    /// Helper: write a `CredentialMetadata` fixture to the manager's registry.
-    ///
-    /// Calls the private `persist_registry` method (accessible in the same
-    /// module's test block) with a single-entry `RegistryFile`, guaranteeing
-    /// the on-disk format matches what `show()` expects.
-    fn write_metadata(mgr: &CredentialsManager, meta: &CredentialMetadata) {
-        let registry = RegistryFile {
-            credentials: vec![meta.clone()],
-        };
-        mgr.persist_registry(&registry)
-            .expect("write_metadata: persist_registry must succeed in tempdir");
     }
 
     // ── AuditWriterPoisonContext label + Display ───────────────────────────────
@@ -5304,6 +5366,31 @@ registered_at_unix_ms = 1700000000000
                 }
             ),
             "inner source must be PinnedPolicyAbsent: {source:?}"
+        );
+    }
+
+    /// A live policy the pin record does not pin writes no drift row: it
+    /// routes to `DriftCheckUnavailable` like the absent-policy refusal.
+    #[test]
+    fn drift_err_route_policy_pin_missing_routes_to_drift_check_unavailable() {
+        use stellar_agent_core::observability::RedactedStrkey;
+
+        let sa_err = crate::SaError::PolicyPinMissing {
+            rule_id: 4,
+            policy_redacted: RedactedStrkey::from_already_redacted("CBBBB...BBBBB"),
+            smart_account_redacted: RedactedStrkey::from_already_redacted("CAAAA...AAAAA"),
+            request_id: "req-id-policy-pin".to_owned(),
+        };
+        let result = drift_err_route(sa_err);
+        let CredentialsError::DriftCheckUnavailable { ref source } = result else {
+            panic!("PolicyPinMissing must route to DriftCheckUnavailable: {result:?}");
+        };
+        assert!(
+            matches!(
+                source.as_ref(),
+                crate::SaError::PolicyPinMissing { rule_id: 4, .. }
+            ),
+            "inner source must be PolicyPinMissing: {source:?}"
         );
     }
 

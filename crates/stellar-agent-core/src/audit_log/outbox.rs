@@ -6430,7 +6430,7 @@ mod tests {
         let before = outbox_bytes(&path);
 
         let mut writer = AuditWriter::open_for_reanchor(path.clone(), None, store.clone()).unwrap();
-        writer.set_appends_before_fault(Some(1));
+        writer.refuse_appends_for_test(1, usize::MAX);
         writer.drain_outbox().unwrap_err();
         assert_eq!(
             outbox_bytes(&path),
@@ -6440,7 +6440,7 @@ mod tests {
         assert_eq!(request_ids(&path), vec!["one"]);
 
         // The next drain appends all three again: delivery is at least once.
-        writer.set_appends_before_fault(None);
+        writer.refuse_appends_for_test(0, 0);
         assert_eq!(writer.drain_outbox().unwrap(), 3);
         assert_eq!(request_ids(&path), vec!["one", "one", "two", "three"]);
     }

@@ -1103,7 +1103,7 @@ impl WalletServer {
                        rule_lock. A deadline that elapses during the baseline read or the comparison uses \
                        that code at baseline_read or signer_set_compare. Pin refusals are \
                        sa.verifier_hash_drift, sa.policy_hash_drift, sa.pinned_policy_absent, \
-                       sa.pinned_verifier_absent, sa.wasm_pin_incomplete, and sa.pin_check_unavailable. \
+                       sa.policy_pin_missing, sa.pinned_verifier_absent, sa.wasm_pin_incomplete, and sa.pin_check_unavailable. \
                        A version 1 authorizing \
                        rule compares through its projection. Its own refusals are \
                        sa.threshold_policy_not_installed, sa.threshold_policy_identification_failed, and \
@@ -1112,7 +1112,10 @@ impl WalletServer {
                        recorded as the rule's signer-set baseline. The name, context, expiry, and other \
                        policy attachments are not compared. Otherwise the rule stays on chain without a \
                        baseline, and the tool returns sa.install_state_mismatch or \
-                       sa.baseline_write_failed with the transaction hash. Returns {rule_id, tx_hash}. \
+                       sa.baseline_write_failed with the transaction hash. \
+                       sa.pin_record_write_failed means the rule is installed and the audit log did \
+                       not confirm a row of its pin record: do not install it again, and have the operator run \
+                       smart-account rules verify-pins. Returns {rule_id, tx_hash}. \
                        destructive_hint=true; read_only_hint=false.",
         annotations(read_only_hint = false, destructive_hint = true)
     )]
@@ -1744,6 +1747,43 @@ mod tests {
             crate::tools::common::assert_business_envelope(&result).0,
             "network.mainnet_write_forbidden"
         );
+    }
+
+    /// A confirmed install whose created row was not written reaches the
+    /// caller as `sa.pin_record_write_failed` with the transaction hash and
+    /// the repair. The signed request appears in the message and the details
+    /// when the error carries one.
+    #[test]
+    fn rule_creation_pin_record_wire_error() {
+        let hash = "a".repeat(64);
+        let failed = || SaError::PinRecordWriteFailed {
+            rule_id: 5,
+            smart_account_redacted:
+                stellar_agent_core::observability::RedactedStrkey::from_already_redacted(
+                    "CAAAA...ZZZZZ",
+                ),
+            tx_hash: Some(hash.clone()),
+            reason: "audit-log write failed: disk full".to_owned(),
+            request_id: "req-pin".to_owned(),
+        };
+        for (error, signed) in [
+            (failed(), false),
+            (failed().after_signed_request(Some(456)), true),
+        ] {
+            let result = creation_error_result(RuleCreationError::Manager(error), "test").unwrap();
+            let (code, message, text) = crate::tools::common::assert_business_envelope(&result);
+            assert_eq!(code, "sa.pin_record_write_failed");
+            assert!(message.contains(&hash), "{message}");
+            assert!(message.contains("do not repeat it"), "{message}");
+            assert!(
+                message.contains(stellar_agent_smart_account::error::PIN_RECORD_REPAIR),
+                "{message}"
+            );
+            assert_eq!(message.contains("expiration ledger 456"), signed);
+            let reply: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let ledger = &reply["error"]["details"]["signature_expiration_ledger"];
+            assert_eq!(ledger.as_u64(), signed.then_some(456));
+        }
     }
 
     #[test]

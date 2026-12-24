@@ -4,8 +4,112 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use super::lock::AuditWriterLock;
+use super::schema::{EventKind, WasmHashPin};
+use super::signer_set::RuleAccount;
 use super::tip_anchor::CarrierRecord;
 use super::{AuditEntry, AuditWriter, verify_log};
+
+/// Two contract addresses with the same redacted form, `CAAAA...ABSC4`. The
+/// first is the all-zero contract.
+pub const COLLIDING_ACCOUNTS: [&str; 2] = [
+    "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+    "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIQEEAAAAAAAAAAAAAAAAAABSC4",
+];
+
+/// `smart_account` on testnet. A redacted form redacts to itself, so the
+/// account it names reads the rows without a digest that carry it.
+#[must_use]
+pub fn testnet_rule_account(smart_account: &str) -> RuleAccount {
+    let testnet = crate::profile::caip2::Caip2::Testnet;
+    RuleAccount::new(
+        testnet.network_passphrase(),
+        testnet.caip2_str(),
+        smart_account,
+    )
+}
+
+/// The created row of rule `rule_id` on `account`, pinning `verifiers` and no
+/// policy.
+#[must_use]
+pub fn context_rule_created_row(
+    account: &RuleAccount,
+    rule_id: u32,
+    verifiers: Vec<WasmHashPin>,
+) -> AuditEntry {
+    AuditEntry::new_sa_context_rule_created_v2(
+        account,
+        rule_id,
+        "default",
+        1,
+        0,
+        None,
+        "req-created",
+        verifiers,
+        vec![],
+        false,
+        false,
+        vec![],
+        vec![],
+    )
+}
+
+/// The account digest of `smart_account` on testnet as lowercase hex, computed
+/// from the documented preimage and not through `signer_set::account_digest`.
+#[must_use]
+pub fn testnet_account_digest_hex(smart_account: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::new()
+        .chain_update(&Sha256::digest(b"sa.account_id.v1")[..16])
+        .chain_update([0, 0, 0, 33])
+        .chain_update(b"Test SDF Network ; September 2015")
+        .chain_update(smart_account)
+        .finalize();
+    crate::hex::encode(&digest)
+}
+
+/// Asserts that the stored form of the context-rule row `entry` names
+/// `smart_account` on testnet: by its first and last five characters, by
+/// `account_digest_hex` and by the chain id.
+///
+/// # Panics
+///
+/// Panics if a field differs or the row does not serialize.
+#[expect(
+    clippy::expect_used,
+    reason = "a row that does not serialize is a test bug"
+)]
+pub fn assert_row_names_testnet_account(
+    entry: &AuditEntry,
+    smart_account: &str,
+    account_digest_hex: &str,
+) {
+    let row = serde_json::to_value(entry).expect("an audit row serializes");
+    let (first, last) = (
+        &smart_account[..5],
+        &smart_account[smart_account.len() - 5..],
+    );
+    assert_eq!(row["chain_id"], "stellar:testnet");
+    assert_eq!(row["smart_account"], format!("{first}...{last}"));
+    assert_eq!(row["account_digest"], account_digest_hex);
+}
+
+/// The context-rule row `entry` as a release without the account digest
+/// writes it.
+///
+/// # Panics
+///
+/// Panics if `entry` is not a row that carries an account digest optionally.
+#[must_use]
+#[expect(clippy::panic, reason = "a row of another kind is a test bug")]
+pub fn without_account_digest(mut entry: AuditEntry) -> AuditEntry {
+    match &mut entry.event_kind {
+        EventKind::SaContextRuleCreatedV2 { account_digest, .. }
+        | EventKind::SaContextRulePinsUpdatedV2 { account_digest, .. }
+        | EventKind::SaContextRuleDeleted { account_digest, .. } => *account_digest = None,
+        other => panic!("not a context-rule row with a digest: {other:?}"),
+    }
+    entry
+}
 
 /// Returns every row of the verified audit chain in chain order.
 ///

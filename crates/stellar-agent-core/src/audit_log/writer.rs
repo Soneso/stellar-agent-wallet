@@ -164,10 +164,33 @@ pub use super::rotation::{MAX_ROTATED_FILES, ROTATION_THRESHOLD_BYTES};
 #[cfg(test)]
 static FORCE_NEXT_ROTATION_CREATE_FAILURE_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-/// Test-only seam: the `appends_before_fault` value the next open of a path
-/// starts with, so a fault can reach the rows an open appends itself. One
-/// entry per path, so tests running in parallel on their own paths never take
-/// each other's value.
+/// Test-only fault seam of the appends: the next `allowed` appends succeed, the
+/// `refused` appends after them fail, and every later append succeeds.
+#[cfg(any(test, feature = "test-helpers"))]
+#[derive(Clone, Copy, Debug, Default)]
+struct AppendFault {
+    allowed: usize,
+    refused: usize,
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+impl AppendFault {
+    /// Counts one append and returns whether it is refused.
+    fn refuses_next(&mut self) -> bool {
+        if self.allowed > 0 {
+            self.allowed -= 1;
+            return false;
+        }
+        let refuses = self.refused > 0;
+        self.refused = self.refused.saturating_sub(1);
+        refuses
+    }
+}
+
+/// Test-only seam: the number of appends the next open of a path allows
+/// before every later one fails, so a fault can reach the rows an open appends
+/// itself. One entry per path, so tests running in parallel on their own paths
+/// never take each other's value.
 #[cfg(test)]
 static APPENDS_BEFORE_FAULT_AT_OPEN: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
 
@@ -440,10 +463,9 @@ pub struct AuditWriter {
     /// `sync_data` and the anchor write.
     #[cfg(test)]
     skip_tip_anchor_write: bool,
-    /// Test-only fault seam: the number of further appends allowed to succeed
-    /// before the next one fails, or `None` for no fault.
-    #[cfg(test)]
-    appends_before_fault: Option<usize>,
+    /// Test-only fault seam: which further appends are refused.
+    #[cfg(any(test, feature = "test-helpers"))]
+    append_fault: AppendFault,
     /// Test-only fault seam: fails the path-identity `stat` in
     /// [`Self::refuse_if_replaced`] with this I/O error kind.
     #[cfg(any(test, feature = "test-helpers"))]
@@ -488,7 +510,7 @@ pub struct AuditWriter {
     /// Test-only fault seam: the append's `write_all` completes and its
     /// `sync_data` reports failure, leaving a full line the writer's state does
     /// not account for.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-helpers"))]
     fail_sync_after_entry_write: bool,
     /// Test-only fault seam: the rotation handoff's `write_all` completes and
     /// its `sync_data` reports failure, leaving the handoff in the file and
@@ -1526,7 +1548,15 @@ impl AuditWriter {
         }
         let needs_rekey = entry_tags_in_force && scan.needs_rekey;
         #[cfg(test)]
-        let appends_before_fault = take_appends_before_fault_at_open(&path);
+        let append_fault =
+            take_appends_before_fault_at_open(&path).map_or_else(AppendFault::default, |allowed| {
+                AppendFault {
+                    allowed,
+                    refused: usize::MAX,
+                }
+            });
+        #[cfg(all(not(test), feature = "test-helpers"))]
+        let append_fault = AppendFault::default();
         #[cfg(test)]
         let fail_root_sidecar_repair = take_root_sidecar_fault_at_open(&path);
 
@@ -1589,8 +1619,8 @@ impl AuditWriter {
             fail_after_entry_before_sidecar: false,
             #[cfg(test)]
             skip_tip_anchor_write: false,
-            #[cfg(test)]
-            appends_before_fault,
+            #[cfg(any(test, feature = "test-helpers"))]
+            append_fault,
             #[cfg(any(test, feature = "test-helpers"))]
             fail_path_identity_check: None,
             #[cfg(test)]
@@ -1611,7 +1641,7 @@ impl AuditWriter {
             fail_root_sidecar_repair,
             #[cfg(test)]
             fail_replay_sync: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-helpers"))]
             fail_sync_after_entry_write: false,
             #[cfg(test)]
             fail_sync_after_handoff_write: false,
@@ -2952,14 +2982,11 @@ impl AuditWriter {
     /// The quarantine row of a re-anchor goes through this alone, so it lands
     /// in the same file as the entries it covers, whatever the file's size.
     fn prepare_append_checks(&mut self) -> Result<(), AppendRefusal> {
-        #[cfg(test)]
-        if let Some(remaining) = self.appends_before_fault.as_mut() {
-            if *remaining == 0 {
-                return Err(AppendRefusal::Other(WriterError::Io(io::Error::other(
-                    "test fault: append refused",
-                ))));
-            }
-            *remaining -= 1;
+        #[cfg(any(test, feature = "test-helpers"))]
+        if self.append_fault.refuses_next() {
+            return Err(AppendRefusal::Other(WriterError::Io(io::Error::other(
+                "test fault: append refused",
+            ))));
         }
         if let Some(archive_name) = &self.partial_rotation_archive {
             return Err(AppendRefusal::Other(WriterError::PartialRotation {
@@ -3072,7 +3099,7 @@ impl AuditWriter {
     fn write_durable_row(&mut self, line: &[u8], entry: &AuditEntry) -> Result<(), WriterError> {
         self.file.write_all(line)?;
         self.file.flush()?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-helpers"))]
         if self.fail_sync_after_entry_write {
             return Err(WriterError::Io(io::Error::other(
                 "test fault: sync_data failed after a full write",
@@ -3134,11 +3161,14 @@ impl AuditWriter {
         self.skip_prune_removal = stopped;
     }
 
-    /// Enables a test-only fault seam: `allowed` further appends succeed and
-    /// the next one fails with an I/O error. `None` disables it.
-    #[cfg(test)]
-    pub(crate) fn set_appends_before_fault(&mut self, allowed: Option<usize>) {
-        self.appends_before_fault = allowed;
+    /// For tests only: the next `allowed` appends succeed, the `refused`
+    /// appends after them fail with an I/O error and write nothing, and every
+    /// later append succeeds. `usize::MAX` refuses without end, and a
+    /// `refused` of 0 disables the fault.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn refuse_appends_for_test(&mut self, allowed: usize, refused: usize) {
+        self.append_fault = AppendFault { allowed, refused };
     }
 
     /// Enables a test-only fault seam for a crash between a drain's appends
@@ -3169,10 +3199,11 @@ impl AuditWriter {
         self.fail_replay_sync = enabled;
     }
 
-    /// Enables a test-only fault seam that fails an append's `sync_data` after
-    /// its `write_all` completed.
-    #[cfg(test)]
-    pub(crate) fn set_fail_sync_after_entry_write(&mut self, enabled: bool) {
+    /// For tests only: fails an append's `sync_data` after its `write_all`
+    /// completed, so the complete row stays behind the error.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn set_fail_sync_after_entry_write(&mut self, enabled: bool) {
         self.fail_sync_after_entry_write = enabled;
     }
 
@@ -8492,6 +8523,7 @@ mod tests {
     use crate::audit_log::entry::NewToolInvocation;
     use crate::audit_log::schema::PolicyDecision;
     use crate::audit_log::test_helpers::rotated_archives_newest_first;
+    use crate::audit_log::test_helpers::testnet_rule_account;
     use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
 
@@ -9684,6 +9716,38 @@ mod tests {
         );
     }
 
+    /// Both hash computations give a pin row or deletion of v0.2.0-alpha.2,
+    /// which has no account digest, the hash that release gave it: the row
+    /// after it names that hash.
+    #[test]
+    fn rows_without_an_account_digest_keep_their_hash() {
+        let rows: Vec<AuditEntry> =
+            include_str!("../../tests/fixtures/audit_log_v0_2_0_alpha2_pins/audit.jsonl")
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        assert_eq!(rows.len(), 5);
+        for pair in rows.windows(2) {
+            let (row, next) = (&pair[0], &pair[1]);
+            assert_eq!(
+                compute_entry_hash_streamed(row, &row.previous_entry_hash).unwrap(),
+                next.previous_entry_hash,
+                "{}",
+                row.request_id
+            );
+            assert_eq!(
+                super::super::chain::compute_entry_hash(
+                    &row.canonical_json_body().unwrap(),
+                    &row.previous_entry_hash
+                )
+                .unwrap(),
+                next.previous_entry_hash,
+                "{}",
+                row.request_id
+            );
+        }
+    }
+
     #[test]
     fn a_forged_prune_marker_refuses_the_keyed_acquisition() {
         let dir = TempDir::new().unwrap();
@@ -9704,9 +9768,11 @@ mod tests {
             )) if file == "audit.jsonl.pruned"
         ));
         let reader = super::super::reader::AuditReader::new(writer, Some(PRUNE_TEST_KEY));
-        assert!(matches!(reader.find_installed_context_rule_ids("account"),
+        assert!(
+            matches!(reader.find_installed_context_rule_ids(&testnet_rule_account("account")),
             Err(super::super::verify::VerifyError::HmacMismatch { file })
-                if file == "audit.jsonl.pruned"));
+                if file == "audit.jsonl.pruned")
+        );
     }
 
     #[test]
@@ -9768,7 +9834,7 @@ mod tests {
             let reader = super::super::reader::AuditReader::new(Arc::clone(&writer), key);
             assert!(
                 reader
-                    .find_installed_context_rule_ids("account")
+                    .find_installed_context_rule_ids(&testnet_rule_account("account"))
                     .unwrap()
                     .is_empty()
             );
@@ -13608,7 +13674,7 @@ mod tests {
         )
         .unwrap();
         // The repair row and the first queued row land; the second refuses.
-        writer.set_appends_before_fault(Some(2));
+        writer.refuse_appends_for_test(2, usize::MAX);
         let report = writer.reanchor().expect("the repair stands");
         drop(writer);
 
@@ -16744,7 +16810,7 @@ mod tests {
         let mut writer = open_keyed_anchored(&path, &store);
         assert!(!writer.entry_tags_in_force);
         assert!(!writer.verified_tip_facts().unwrap().entry_tags_in_force);
-        writer.set_appends_before_fault(None);
+        writer.refuse_appends_for_test(0, 0);
         let facts = writer.verified_tip_facts().unwrap();
         assert!(facts.entry_tags_in_force);
         assert_eq!(kinds(&path), ["audit_entry_tags_started"]);
@@ -16990,7 +17056,7 @@ mod tests {
     ) -> AuditWriter {
         arm_appends_before_fault_at_open(path, 0);
         let mut writer = open_keyed_anchored(path, store);
-        writer.set_appends_before_fault(None);
+        writer.refuse_appends_for_test(0, 0);
         writer.write_entry(make_entry()).unwrap();
         assert!(!writer.entry_tags_in_force);
         writer
@@ -17583,9 +17649,9 @@ mod tests {
 
             // A refused append writes nothing and changes no answer.
             let bytes = fs::read(&path).unwrap();
-            writer.set_appends_before_fault(Some(0));
+            writer.refuse_appends_for_test(0, usize::MAX);
             writer.write_entry(owed_row("e4")).unwrap_err();
-            writer.set_appends_before_fault(None);
+            writer.refuse_appends_for_test(0, 0);
             assert_eq!(fs::read(&path).unwrap(), bytes);
             assert_eq!(
                 try_value_action_settlement(&writer, "e4").unwrap(),

@@ -209,9 +209,9 @@ pub use schema::{
 };
 pub use signer_set::{
     BaselineReason, DOMAIN_SA_ACCOUNT_ID_V1, DOMAIN_SA_SIGNER_SET_V1, DOMAIN_SA_SIGNER_SET_V2,
-    ObservedSignerSet, SignerEntryV2, SignerIdentityV2, SignerPubkey, SignerSetSnapshotV2,
-    SignerSetStatePayload, SignerSetView, SignerSetViewPayload, ThresholdObservation,
-    account_digest, compute_signer_set_digest, compute_signer_set_digest_v2,
+    ObservedSignerSet, RuleAccount, SignerEntryV2, SignerIdentityV2, SignerPubkey,
+    SignerSetSnapshotV2, SignerSetStatePayload, SignerSetView, SignerSetViewPayload,
+    ThresholdObservation, account_digest, compute_signer_set_digest, compute_signer_set_digest_v2,
     format_digest_first8_last8, signer_pubkey_canonical_body,
 };
 pub use tip_anchor::{

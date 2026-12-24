@@ -2,6 +2,8 @@
 
 #[path = "core/audit_log_alpha9_signer_set_fixture.rs"]
 mod audit_log_alpha9_signer_set_fixture;
+#[path = "core/audit_log_v0_2_0_alpha2_pins_fixture.rs"]
+mod audit_log_v0_2_0_alpha2_pins_fixture;
 #[path = "core/ed25519_rfc8032_known_answers.rs"]
 mod ed25519_rfc8032_known_answers;
 #[path = "core/envelope_decode_authoritative_args.rs"]
@@ -28,6 +30,47 @@ mod profile_scan_id_bound_test;
 mod rejected_input;
 #[path = "core/subscriber_install_path.rs"]
 mod subscriber_install_path;
+
+/// Copies `files` of the audit log fixture `name` into a fresh directory.
+#[allow(clippy::unwrap_used, reason = "test fixture file I/O")]
+fn audit_fixture_copy(name: &str, files: &[&str]) -> tempfile::TempDir {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join(name);
+    let dir = tempfile::TempDir::new().unwrap();
+    for file in files {
+        std::fs::copy(source.join(file), dir.path().join(file)).unwrap();
+    }
+    dir
+}
+
+/// Asserts that every row of `files` in `dir` re-serializes to the bytes on
+/// disk, which the audit chain hashes, and returns the number of rows.
+#[allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "a row that does not parse fails the calling test"
+)]
+fn assert_rows_re_serialize_byte_identically(dir: &std::path::Path, files: &[&str]) -> usize {
+    let mut rows = 0;
+    for name in files {
+        let text = std::fs::read_to_string(dir.join(name)).unwrap();
+        for (index, line) in text.lines().enumerate() {
+            let entry: stellar_agent_core::audit_log::entry::AuditEntry =
+                serde_json::from_str(line)
+                    .unwrap_or_else(|e| panic!("{name}:{} does not parse: {e}", index + 1));
+            assert_eq!(
+                serde_json::to_string(&entry).unwrap(),
+                line,
+                "{name}:{} re-serializes differently",
+                index + 1
+            );
+            rows += 1;
+        }
+    }
+    rows
+}
 
 /// Signs `policy_body` with `key` over the BLAKE3 digest of its canonical bytes
 /// and appends a `[signature]` table for `owner_id`.

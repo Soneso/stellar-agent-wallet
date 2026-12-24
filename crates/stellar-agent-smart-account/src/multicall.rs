@@ -2309,7 +2309,8 @@ fn classify_submit_failure(sa_err: SaError) -> (Option<SubmitDeniedRow>, SaError
 /// - `"sa.submit_check_missing"` → `"build"` (programming-gate; fires before any I/O).
 /// - `"sa.horizon_exceeded"` / `"sa.rule_expired"` → `"policy_gate"`.
 /// - `"sa.verifier_hash_drift"` / `"sa.policy_hash_drift"` / `"sa.pinned_policy_absent"` /
-///   `"sa.pinned_verifier_absent"` / `"sa.wasm_pin_incomplete"` /
+///   `"sa.pinned_verifier_absent"` / `"sa.policy_pin_missing"` /
+///   `"sa.wasm_pin_incomplete"` /
 ///   `"sa.verifier_wasm_revoked"` / `"sa.verifier_wasm_retired"` /
 ///   `"sa.pin_check_unavailable"` → `"policy_gate"` (the pinned-hash drift
 ///   check and its verifier status gate).
@@ -2362,6 +2363,7 @@ fn map_sa_error_to_multicall_phase(err: &SaError) -> &'static str {
         | "sa.policy_hash_drift"
         | "sa.pinned_policy_absent"
         | "sa.pinned_verifier_absent"
+        | "sa.policy_pin_missing"
         | "sa.wasm_pin_incomplete"
         | "sa.verifier_wasm_revoked"
         | "sa.verifier_wasm_retired"
@@ -4526,6 +4528,16 @@ wasm_sha256 = "{drifted_sha}"
                 SaError::PinnedVerifierAbsent {
                     rule_id: 2,
                     verifier_redacted: redacted_z(),
+                    smart_account_redacted: redacted_z(),
+                    request_id: "req".to_owned(),
+                },
+                "policy_gate",
+            ),
+            (
+                "policy_pin_missing",
+                SaError::PolicyPinMissing {
+                    rule_id: 2,
+                    policy_redacted: redacted_z(),
                     smart_account_redacted: redacted_z(),
                     request_id: "req".to_owned(),
                 },

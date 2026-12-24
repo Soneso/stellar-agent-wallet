@@ -125,9 +125,62 @@ fn rule_id_or_none(rule_id: &Option<u32>) -> String {
     rule_id.map_or_else(|| "none".to_owned(), |rule_id| rule_id.to_string())
 }
 
+/// The check and the repair of a rule's pin record after a row of the record
+/// may be missing.
+///
+/// One text for every row. The check compares the chain with the record the
+/// audit log holds now, which can include a row whose write reported an
+/// error. It does not show whether an override row exists. The account is a
+/// placeholder because the errors hold it redacted.
+pub const PIN_RECORD_REPAIR: &str = "Run `stellar-agent smart-account rules verify-pins \
+     --account <C_STRKEY> --rule-id <ID>` with the profile and network of this call. If it \
+     reports `drift` or `no_pin`, review the intended code and reinstall the rule through \
+     another rule such as rule 0. If it reports `unavailable`, remove the cause that its code \
+     names, then run the check again";
+
+/// The comparison that precedes every `--accept-divergence`, up to the
+/// condition. It names everything a state row records.
+const CHAIN_STATE_COMPARISON: &str = "compare the signers, the threshold and the policies of \
+     the rule on the chain with the intended state. Only if they match";
+
+/// What to do when the `signers refresh` that records the chain state of a
+/// rule refuses.
+///
+/// A failed write can leave its complete row in the audit log, so no error
+/// proves that a confirmed change is missing there. A refusal therefore means
+/// either that the log misses the change or that the rule changed after it,
+/// and only a comparison with the intended state tells them apart. The
+/// message of [`SaError::SignerSetDiverged`] names the same comparison.
+#[must_use]
+pub fn signer_refresh_review() -> String {
+    format!(
+        "If signers refresh refuses with `sa.signer_set_diverged`, {CHAIN_STATE_COMPARISON}, \
+         repeat it with `--accept-divergence`"
+    )
+}
+
+/// Renders what a [`SaError::PinRecordWriteFailed`] leaves behind: the
+/// confirmed change when `tx_hash` is present, otherwise no transaction.
+fn pin_record_change_state(tx_hash: &Option<String>) -> &'static str {
+    match tx_hash {
+        Some(_) => "the change is on chain, do not repeat it",
+        None => "no transaction was submitted",
+    }
+}
+
+/// Renders [`PIN_RECORD_REPAIR`] as the end of a
+/// [`SaError::BaselineWriteFailed`] message after a confirmed change. Without
+/// a transaction hash no pin row was attempted, and nothing is added.
+fn confirmed_pin_record_repair(tx_hash: &Option<String>) -> String {
+    tx_hash
+        .as_deref()
+        .map_or_else(String::new, |_| format!(". {PIN_RECORD_REPAIR}"))
+}
+
 /// Renders [`SaError::InstallStateMismatch`]: the confirmed transaction, the
-/// failed check and the two ways to settle the unbaselined rule. A rule whose
-/// id could not be read is found with `rules list` first.
+/// failed check, the two ways to settle the unbaselined rule and
+/// [`PIN_RECORD_REPAIR`]. A rule whose id could not be read is found with
+/// `rules list` first.
 fn install_state_mismatch_message(
     rule_id: &Option<u32>,
     smart_account_redacted: &RedactedStrkey,
@@ -139,14 +192,15 @@ fn install_state_mismatch_message(
              observed rule {rule_id} does not match the authorized definition; the rule is not \
              baselined; inspect it with 'smart-account rules get --rule-id {rule_id}' and either \
              delete it with 'smart-account rules delete --rule-id {rule_id} --auth-rule-id 0' or \
-             accept it with 'smart-account signers refresh --rule-id {rule_id}'"
+             accept it with 'smart-account signers refresh --rule-id {rule_id}'. \
+             {PIN_RECORD_REPAIR}"
         ),
         None => format!(
             "install on {smart_account_redacted} confirmed in transaction {tx_hash} but the new \
              rule's id could not be read; the rule is not baselined; find it with \
              'smart-account rules list', then either delete it with \
              'smart-account rules delete --rule-id N --auth-rule-id 0' or accept it with \
-             'smart-account signers refresh --rule-id N'"
+             'smart-account signers refresh --rule-id N'. {PIN_RECORD_REPAIR}"
         ),
     }
 }
@@ -199,12 +253,13 @@ pub(crate) const BASELINE_WRITE_STAGE_WRITE: &str = "write";
 pub const BASELINE_WRITE_STAGES: [&str; 2] =
     [BASELINE_WRITE_STAGE_OBSERVE, BASELINE_WRITE_STAGE_WRITE];
 
-/// Byte cap of [`SaError::BaselineWriteFailed`]'s `reason`.
+/// Byte cap of the `reason` of [`SaError::BaselineWriteFailed`] and
+/// [`SaError::PinRecordWriteFailed`].
 pub const BASELINE_WRITE_REASON_MAX_BYTES: usize = 256;
 
 /// Builds the `reason` of a [`SaError::BaselineWriteFailed`] at stage
-/// `observe` from the error that stopped the observation: its wire code, a
-/// colon and its Display, capped at [`BASELINE_WRITE_REASON_MAX_BYTES`] bytes.
+/// `observe`, or of a [`SaError::PinRecordWriteFailed`] whose record could not
+/// be read, from the error that stopped the step: its wire code, a colon and its Display, capped at [`BASELINE_WRITE_REASON_MAX_BYTES`] bytes.
 pub(crate) fn baseline_observe_reason(inner: &SaError) -> String {
     truncate_to_byte_cap(
         &format!("{}: {inner}", inner.wire_code()),
@@ -213,7 +268,8 @@ pub(crate) fn baseline_observe_reason(inner: &SaError) -> String {
 }
 
 /// Caps a writer error's Display for [`SaError::BaselineWriteFailed`] at
-/// stage `write` to [`BASELINE_WRITE_REASON_MAX_BYTES`] bytes.
+/// stage `write` and for [`SaError::PinRecordWriteFailed`] to
+/// [`BASELINE_WRITE_REASON_MAX_BYTES`] bytes.
 pub(crate) fn baseline_write_reason(detail: &str) -> String {
     truncate_to_byte_cap(detail, BASELINE_WRITE_REASON_MAX_BYTES)
 }
@@ -444,8 +500,8 @@ pub enum SaError {
     /// or policy kind, which is not yet supported (single hash only).
     ///
     /// Fired at signing time by `verify_pinned_verifier_against_chain` or
-    /// `verify_pinned_policy_against_chain` when the audit-log pin record for
-    /// `(rule_id, smart_account_redacted)` contains more than one entry in the
+    /// `verify_pinned_policy_against_chain` when the audit-log pin record of
+    /// the rule contains more than one entry in the
     /// `pinned_verifier_wasm_hashes` or `pinned_policy_wasm_hashes` list.  Multi-hash rules can arise if a future install path creates
     /// multiple distinct verifier or policy addresses in a single rule.
     ///
@@ -550,6 +606,47 @@ pub enum SaError {
         request_id: String,
     },
 
+    /// The rule holds a live policy while its pin record pins no policy.
+    ///
+    /// Fired at signing time by the pinned-hash drift check, and reported as
+    /// a `drift` policy status by `verify_rule_wasm_pins`. A policy the record
+    /// does not pin would decide a signature with unchecked code, so the rule
+    /// is refused before anything is signed. The state arises from a policy
+    /// added through another client, from one the wallet added before it
+    /// pinned added policies, or from an added policy whose pin row was not
+    /// written ([`SaError::PinRecordWriteFailed`]). Removing the policy and
+    /// adding it again, both authorized under rule 0, pins it; so does a
+    /// reinstall of the rule. A simple-threshold policy that another client
+    /// attached also changes the recorded signer set, and its removal refuses
+    /// with [`SaError::SignerSetDiverged`] until a reviewed `signers refresh
+    /// --accept-divergence`. A rule without any pin record is not checked.
+    ///
+    /// # Forensic spine
+    ///
+    /// `smart_account_redacted` and `policy_redacted` MUST be passed through
+    /// `stellar_agent_core::observability::redact_strkey_first5_last5`
+    /// at the call site.
+    #[error(
+        "rule {rule_id} holds the live policy {policy_redacted} and its pin record pins no \
+         policy; review the policy's code, then remove the policy and add it again under rule 0, \
+         or reinstall the rule"
+    )]
+    #[serde(rename = "sa.policy_pin_missing")]
+    PolicyPinMissing {
+        /// Context-rule identifier whose record pins no policy.
+        rule_id: u32,
+        /// Redacted address of the live policy the record does not pin
+        /// (first-5-last-5 C-strkey).
+        policy_redacted: RedactedStrkey,
+        /// Redacted smart-account contract address (first-5-last-5 C-strkey).
+        ///
+        /// MUST be redacted at the call site via
+        /// `stellar_agent_core::observability::redact_strkey_first5_last5`.
+        smart_account_redacted: RedactedStrkey,
+        /// Per-request correlation identifier (UUIDv4).
+        request_id: String,
+    },
+
     /// The rule's selected pin record holds eight-byte hash prefixes, not
     /// full 32-byte hashes.
     ///
@@ -597,8 +694,9 @@ pub enum SaError {
     /// the check exceeding the pre-submit budget. Nothing is signed. The
     /// check's own refusals, [`SaError::VerifierHashDrift`],
     /// [`SaError::PolicyHashDrift`], [`SaError::PinnedPolicyAbsent`],
-    /// [`SaError::PinnedVerifierAbsent`] and [`SaError::WasmPinIncomplete`],
-    /// propagate as themselves and are never folded into this variant. The
+    /// [`SaError::PinnedVerifierAbsent`], [`SaError::PolicyPinMissing`] and
+    /// [`SaError::WasmPinIncomplete`], propagate as themselves and are never
+    /// folded into this variant. The
     /// signer-set steps that run beside the pin check propagate as themselves
     /// too: [`SaError::SignerSetMissingBaseline`],
     /// [`SaError::SignerSetDiverged`], [`SaError::NetworkRpcDivergence`] and
@@ -892,16 +990,17 @@ pub enum SaError {
     /// # Display
     ///
     /// Each side renders as `v{version} count={n} threshold={t|none}`, which
-    /// includes no signer identity. The message names the inspection command
-    /// and the command that accepts the current chain state.
+    /// includes no signer identity. The message names the inspection command,
+    /// and the command that accepts the chain state only under the comparison
+    /// that [`signer_refresh_review`] names.
     #[error(
         "signer-set diverged on rule {rule_id} \
          (sa={smart_account_redacted}, req={request_id}): \
          expected {expected}, observed {observed}{}; \
-         inspect with 'smart-account signers list --rule-id {rule_id}'; \
-         accept the current chain state with \
+         inspect with 'smart-account signers list --rule-id {rule_id}' and {}, run \
          'smart-account signers refresh --rule-id {rule_id} --accept-divergence'",
-        after_transaction_suffix(.tx_hash)
+        after_transaction_suffix(.tx_hash),
+        CHAIN_STATE_COMPARISON
     )]
     #[serde(rename = "sa.signer_set_diverged")]
     SignerSetDiverged {
@@ -1829,8 +1928,9 @@ pub enum SaError {
     /// `remove_policy` for any policy, and a migration pair's removal.
     /// `smart-account signers refresh
     /// --rule-id <N>` compares the chain with the version-1 baseline and, when
-    /// they match, records a version-2 baseline; a changed or incomparable set
-    /// needs `--accept-divergence` on that command.
+    /// they match, records a version-2 baseline. A changed or incomparable
+    /// state needs `--accept-divergence` on that command, after the
+    /// comparison that [`signer_refresh_review`] names.
     ///
     /// Wire code: `sa.signer_set_baseline_legacy`.
     ///
@@ -1852,7 +1952,7 @@ pub enum SaError {
         request_id: String,
     },
 
-    /// A signer-set state row was not written.
+    /// The audit log did not confirm a signer-set state row.
     ///
     /// `stage` is one of [`BASELINE_WRITE_STAGES`]:
     ///
@@ -1865,26 +1965,35 @@ pub enum SaError {
     ///
     /// `tx_hash` names the confirmed transaction for a signer mutation and is
     /// absent for the baseline writes of `signers list` and `signers refresh`,
-    /// which submit nothing. The audit log keeps the state it held before;
-    /// `smart-account signers refresh --rule-id <N> --accept-divergence`
-    /// records the current chain state. `reason` is the cause's wire code, a
+    /// which submit nothing. A write that failed can leave its complete row in
+    /// the audit log, so the log holds the state before or after the change.
+    /// `smart-account signers refresh --rule-id <N>` records the chain state,
+    /// or refuses when it differs from the log; the Display then asks for the
+    /// comparison of [`signer_refresh_review`]. `reason` is the cause's wire code, a
     /// colon and its Display, or the writer's error, capped at
     /// [`BASELINE_WRITE_REASON_MAX_BYTES`] bytes.
+    ///
+    /// With a transaction hash the Display ends with [`PIN_RECORD_REPAIR`]:
+    /// the same audit log may have refused a pin row of the change, which this
+    /// error does not report.
     ///
     /// Wire code: `sa.baseline_write_failed`.
     ///
     /// `smart_account_redacted` MUST be pre-redacted (first-5-last-5 C-strkey)
     /// at the call site.
     #[error(
-        "signer-set state of rule {rule_id} (sa={smart_account_redacted}, req={request_id}) \
-         was not recorded{}: {stage} failed: {reason}; \
-         record the current chain state with \
-         'smart-account signers refresh --rule-id {rule_id} --accept-divergence'",
-        after_transaction_suffix(.tx_hash)
+        "recording the signer-set state of rule {rule_id} (sa={smart_account_redacted}, \
+         req={request_id}) failed{} at stage {stage}: {reason}; \
+         record the chain state with \
+         'smart-account signers refresh --rule-id {rule_id}'. {}{}",
+        after_transaction_suffix(.tx_hash),
+        signer_refresh_review(),
+        confirmed_pin_record_repair(.tx_hash)
     )]
     #[serde(rename = "sa.baseline_write_failed")]
     BaselineWriteFailed {
-        /// Context-rule identifier whose state row was not written.
+        /// Context-rule identifier whose state row the audit log did not
+        /// confirm.
         rule_id: u32,
         /// Redacted smart-account contract address (first-5-last-5 C-strkey).
         smart_account_redacted: RedactedStrkey,
@@ -1900,6 +2009,54 @@ pub enum SaError {
         request_id: String,
     },
 
+    /// The audit log did not confirm a row of a rule's pin record. The row is
+    /// usually absent; a write that failed after the row reached the file
+    /// leaves it in place.
+    ///
+    /// The row is the `SaContextRuleCreated` row of an installed rule, a
+    /// `SaContextRulePinsUpdated` row, or an override row beside either. After
+    /// a verifier migration's removal it also reports a pin record that could
+    /// not be read and therefore was not repointed.
+    ///
+    /// `tx_hash` names the confirmed transaction: the change is on chain, and
+    /// a repeated call would apply it again. It is absent for
+    /// `signers refresh`, which submits nothing. `reason` is the writer's
+    /// error, or the wire code and Display of the read error, capped at
+    /// [`BASELINE_WRITE_REASON_MAX_BYTES`] bytes. The Display ends with
+    /// [`PIN_RECORD_REPAIR`].
+    ///
+    /// A call that also meets [`SaError::BaselineWriteFailed`],
+    /// [`SaError::InstallStateMismatch`], [`SaError::SignerSetDiverged`] or
+    /// [`SaError::SubmissionUnresolved`] returns that error instead, because
+    /// it says more about the chain.
+    ///
+    /// Wire code: `sa.pin_record_write_failed`.
+    ///
+    /// `smart_account_redacted` MUST be pre-redacted (first-5-last-5 C-strkey)
+    /// at the call site.
+    #[error(
+        "the audit log did not confirm a row of the pin record of rule {rule_id} \
+         (sa={smart_account_redacted}, req={request_id}){}: {reason}; {}. {}",
+        after_transaction_suffix(.tx_hash),
+        pin_record_change_state(.tx_hash),
+        PIN_RECORD_REPAIR
+    )]
+    #[serde(rename = "sa.pin_record_write_failed")]
+    PinRecordWriteFailed {
+        /// Context-rule identifier whose pin record can miss the row.
+        rule_id: u32,
+        /// Redacted smart-account contract address (first-5-last-5 C-strkey).
+        smart_account_redacted: RedactedStrkey,
+        /// Hash of the confirmed transaction; absent when nothing was
+        /// submitted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tx_hash: Option<String>,
+        /// The bounded error of the audit-log writer or of the record's read.
+        reason: String,
+        /// Per-request correlation identifier (UUIDv4).
+        request_id: String,
+    },
+
     /// A rule install confirmed, and the installed rule was not recorded as
     /// its signer-set baseline.
     ///
@@ -1909,7 +2066,9 @@ pub enum SaError {
     /// chain without a baseline, so every verb that compares it refuses with
     /// `sa.signer_set_missing_baseline`. The Display names the transaction
     /// and the two ways to settle the rule: delete it under rule 0, or
-    /// accept its observed state with `signers refresh`.
+    /// accept its observed state with `signers refresh`. It ends with
+    /// [`PIN_RECORD_REPAIR`]: without a rule id no pin row was written, and
+    /// with one the audit log may have refused it.
     ///
     /// Wire code: `sa.install_state_mismatch`.
     ///
@@ -3091,6 +3250,7 @@ impl SaError {
             Self::MultiplePinnedHashesUnsupported { .. } => "sa.multiple_pinned_hashes_unsupported",
             Self::PinnedPolicyAbsent { .. } => "sa.pinned_policy_absent",
             Self::PinnedVerifierAbsent { .. } => "sa.pinned_verifier_absent",
+            Self::PolicyPinMissing { .. } => "sa.policy_pin_missing",
             Self::WasmPinIncomplete { .. } => "sa.wasm_pin_incomplete",
             Self::PinCheckUnavailable { .. } => "sa.pin_check_unavailable",
             Self::VerifierMutable { .. } => "sa.verifier_mutable",
@@ -3182,6 +3342,7 @@ impl SaError {
             Self::SignerSetMissingBaseline { .. } => "sa.signer_set_missing_baseline",
             Self::SignerSetBaselineLegacy { .. } => "sa.signer_set_baseline_legacy",
             Self::BaselineWriteFailed { .. } => "sa.baseline_write_failed",
+            Self::PinRecordWriteFailed { .. } => "sa.pin_record_write_failed",
             Self::InstallStateMismatch { .. } => "sa.install_state_mismatch",
             Self::SignersManagerNotConfigured { .. } => "sa.signers_manager_not_configured",
             Self::ThresholdPolicyIdentificationFailed { .. } => {
@@ -3540,6 +3701,15 @@ mod tests {
                 },
             ),
             (
+                "sa.policy_pin_missing",
+                SaError::PolicyPinMissing {
+                    rule_id: 7,
+                    policy_redacted: RedactedStrkey::from_already_redacted("CBBBB...YYYYY"),
+                    smart_account_redacted: RedactedStrkey::from_already_redacted("CAAAA...ZZZZZ"),
+                    request_id: "test-req-policy-pin-001".to_owned(),
+                },
+            ),
+            (
                 "sa.wasm_pin_incomplete",
                 SaError::WasmPinIncomplete {
                     rule_id: 7,
@@ -3659,6 +3829,16 @@ mod tests {
                     stage: BASELINE_WRITE_STAGE_WRITE,
                     reason: "audit writer poisoned".to_owned(),
                     request_id: "test-req-bwf-001".to_owned(),
+                },
+            ),
+            (
+                "sa.pin_record_write_failed",
+                SaError::PinRecordWriteFailed {
+                    rule_id: 4,
+                    smart_account_redacted: RedactedStrkey::from_already_redacted("CAAAA...ZZZZZ"),
+                    tx_hash: None,
+                    reason: "audit writer poisoned".to_owned(),
+                    request_id: "test-req-prwf-001".to_owned(),
                 },
             ),
             (
@@ -4320,6 +4500,21 @@ mod tests {
                 ],
             ),
             (
+                "sa.policy_pin_missing",
+                SaError::PolicyPinMissing {
+                    rule_id: 77,
+                    policy_redacted: RedactedStrkey::from_already_redacted("CBBBB...YYYYY"),
+                    smart_account_redacted: RedactedStrkey::from_already_redacted("CAAAA...ZZZZZ"),
+                    request_id: "test-req-policy-pin-002".to_owned(),
+                },
+                &[
+                    "rule_id",
+                    "policy_redacted",
+                    "smart_account_redacted",
+                    "request_id",
+                ],
+            ),
+            (
                 "sa.wasm_pin_incomplete",
                 SaError::WasmPinIncomplete {
                     rule_id: 77,
@@ -4431,6 +4626,23 @@ mod tests {
                     "smart_account_redacted",
                     "tx_hash",
                     "stage",
+                    "reason",
+                    "request_id",
+                ],
+            ),
+            (
+                "sa.pin_record_write_failed",
+                SaError::PinRecordWriteFailed {
+                    rule_id: 4,
+                    smart_account_redacted: RedactedStrkey::from_already_redacted("CAAAA...ZZZZZ"),
+                    tx_hash: Some("ab".repeat(32)),
+                    reason: "audit writer poisoned".to_owned(),
+                    request_id: "test-req-prwf-001".to_owned(),
+                },
+                &[
+                    "rule_id",
+                    "smart_account_redacted",
+                    "tx_hash",
                     "reason",
                     "request_id",
                 ],
@@ -5049,6 +5261,24 @@ mod tests {
         );
     }
 
+    /// The missing-policy-pin refusal names the rule, the policy and both
+    /// repairs.
+    #[test]
+    fn policy_pin_missing_display_names_the_policy_and_the_repair() {
+        let err = SaError::PolicyPinMissing {
+            rule_id: 3,
+            policy_redacted: RedactedStrkey::from_already_redacted("CBBBB...YYYYY"),
+            smart_account_redacted: RedactedStrkey::from_already_redacted("CAAAA...ZZZZZ"),
+            request_id: "req".to_owned(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "rule 3 holds the live policy CBBBB...YYYYY and its pin record pins no policy; review \
+             the policy's code, then remove the policy and add it again under rule 0, or \
+             reinstall the rule"
+        );
+    }
+
     /// The incomplete-pin refusal names the rule, states that nothing was
     /// signed and names the recovery.
     #[test]
@@ -5209,6 +5439,12 @@ mod tests {
                 verifier_redacted: RedactedStrkey::from_already_redacted("CBBBB...YYYYY"),
                 smart_account_redacted: RedactedStrkey::from_already_redacted("CAAAA...ZZZZZ"),
                 request_id: "test-req-verifier-absent-003".to_owned(),
+            },
+            SaError::PolicyPinMissing {
+                rule_id: 88,
+                policy_redacted: RedactedStrkey::from_already_redacted("CBBBB...YYYYY"),
+                smart_account_redacted: RedactedStrkey::from_already_redacted("CAAAA...ZZZZZ"),
+                request_id: "test-req-policy-pin-003".to_owned(),
             },
             SaError::WasmPinIncomplete {
                 rule_id: 88,
@@ -5459,6 +5695,13 @@ mod tests {
                 reason: "network.rpc_divergence: views differ".to_owned(),
                 request_id: "test-req-bwf-002".to_owned(),
             },
+            SaError::PinRecordWriteFailed {
+                rule_id: 2,
+                smart_account_redacted: RedactedStrkey::from_already_redacted("CAAAA...ZZZZZ"),
+                tx_hash: Some("ef".repeat(32)),
+                reason: "audit writer poisoned".to_owned(),
+                request_id: "test-req-prwf-002".to_owned(),
+            },
             SaError::InstallStateMismatch {
                 rule_id: None,
                 smart_account_redacted: RedactedStrkey::from_already_redacted("CAAAA...ZZZZZ"),
@@ -5583,6 +5826,7 @@ mod tests {
             "sa.multiple_pinned_hashes_unsupported",
             "sa.pinned_policy_absent",
             "sa.pinned_verifier_absent",
+            "sa.policy_pin_missing",
             "sa.wasm_pin_incomplete",
             "sa.pin_check_unavailable",
             "sa.verifier_mutable",
@@ -5637,6 +5881,7 @@ mod tests {
             "sa.signer_set_missing_baseline",
             "sa.signer_set_baseline_legacy",
             "sa.baseline_write_failed",
+            "sa.pin_record_write_failed",
             "sa.install_state_mismatch",
             "sa.signers_manager_not_configured",
             "sa.threshold_policy_identification_failed",
@@ -5691,7 +5936,7 @@ mod tests {
             );
         }
 
-        assert_eq!(seen.len(), 84, "closed set must have exactly 84 wire codes");
+        assert_eq!(seen.len(), 86, "closed set must have exactly 86 wire codes");
     }
 
     /// Verifies the sub-code closed set is exhaustively matched by tests.
@@ -6057,18 +6302,14 @@ mod tests {
             "an absent transaction hash is omitted: {json}"
         );
         let message = err.to_string();
-        assert!(
-            message.contains("expected v1 count=3 threshold=2, observed v1 count=2 threshold=2;"),
-            "{message}"
-        );
-        assert!(!message.contains("after transaction"), "{message}");
-        assert!(
-            message.contains("'smart-account signers list --rule-id 7'"),
-            "{message}"
-        );
-        assert!(
-            message.contains("'smart-account signers refresh --rule-id 7 --accept-divergence'"),
-            "{message}"
+        assert_eq!(
+            message,
+            "signer-set diverged on rule 7 (sa=CAAAA...ZZZZZ, req=req-test-ssd): \
+             expected v1 count=3 threshold=2, observed v1 count=2 threshold=2; \
+             inspect with 'smart-account signers list --rule-id 7' and compare the signers, \
+             the threshold and the policies of the rule on the chain with the intended state. \
+             Only if they match, run \
+             'smart-account signers refresh --rule-id 7 --accept-divergence'"
         );
     }
 
@@ -6104,12 +6345,17 @@ mod tests {
             serde_json::Value::Null
         );
         let message = err.to_string();
-        assert!(
-            message.contains(&format!(
-                "expected v2 count=1 threshold=1, observed v2 count=1 threshold=none \
-                 after transaction {hash};"
-            )),
-            "{message}"
+        assert_eq!(
+            message,
+            format!(
+                "signer-set diverged on rule 2 (sa=CAAAA...ZZZZZ, req=req-test-ssd-v2): \
+                 expected v2 count=1 threshold=1, observed v2 count=1 threshold=none \
+                 after transaction {hash}; \
+                 inspect with 'smart-account signers list --rule-id 2' and compare the signers, \
+                 the threshold and the policies of the rule on the chain with the intended \
+                 state. Only if they match, run \
+                 'smart-account signers refresh --rule-id 2 --accept-divergence'"
+            )
         );
     }
 
@@ -6131,8 +6377,11 @@ mod tests {
     }
 
     /// `BaselineWriteFailed` names its stage, the transaction when present
-    /// and the refresh command that records the chain state; the hash is
-    /// omitted from the wire when absent.
+    /// and the refresh command without `--accept-divergence`, followed by the
+    /// comparison a refusal needs; the hash is omitted from the wire when
+    /// absent. After a confirmed transaction it ends with the check of the pin
+    /// record, whose row can be refused too. Without one no pin row was
+    /// attempted, and it names no check.
     #[test]
     fn baseline_write_failed_names_stage_transaction_and_recovery() {
         let failed = |tx_hash: Option<String>| SaError::BaselineWriteFailed {
@@ -6148,12 +6397,21 @@ mod tests {
         let message = with_hash.to_string();
         assert!(
             message.contains(&format!(
-                "was not recorded after transaction {hash}: write failed"
+                "failed after transaction {hash} at stage write: audit writer poisoned"
             )),
             "{message}"
         );
         assert!(
-            message.contains("'smart-account signers refresh --rule-id 5 --accept-divergence'"),
+            message.ends_with(
+                "'smart-account signers refresh --rule-id 5'. If signers refresh refuses with \
+                 `sa.signer_set_diverged`, compare the signers, the threshold and the policies \
+                 of the rule on the chain with the intended state. Only if they match, repeat \
+                 it with `--accept-divergence`. Run `stellar-agent smart-account rules \
+                 verify-pins --account <C_STRKEY> --rule-id <ID>` with the profile and network \
+                 of this call. If it reports `drift` or `no_pin`, review the intended code and \
+                 reinstall the rule through another rule such as rule 0. If it reports \
+                 `unavailable`, remove the cause that its code names, then run the check again"
+            ),
             "{message}"
         );
         assert_eq!(
@@ -6161,7 +6419,65 @@ mod tests {
             hash.as_str()
         );
         let without_hash = failed(None);
-        assert!(!without_hash.to_string().contains("after transaction"));
+        let message = without_hash.to_string();
+        assert!(!message.contains("after transaction"), "{message}");
+        assert!(
+            message.ends_with(
+                "'smart-account signers refresh --rule-id 5'. If signers refresh refuses with \
+                 `sa.signer_set_diverged`, compare the signers, the threshold and the policies \
+                 of the rule on the chain with the intended state. Only if they match, repeat \
+                 it with `--accept-divergence`"
+            ),
+            "{message}"
+        );
+        assert!(
+            serde_json::to_value(&without_hash).unwrap()["context"]
+                .get("tx_hash")
+                .is_none()
+        );
+    }
+
+    /// `PinRecordWriteFailed` names the transaction, says whether a change is
+    /// on chain, and ends with the one check and repair. The hash is omitted
+    /// from the wire when absent.
+    #[test]
+    fn pin_record_write_failed_names_the_change_and_the_check() {
+        let repair = "Run `stellar-agent smart-account rules verify-pins --account <C_STRKEY> \
+                      --rule-id <ID>` with the profile and network of this call. If it reports \
+                      `drift` or `no_pin`, review the intended code and reinstall the rule \
+                      through another rule such as rule 0. If it reports `unavailable`, remove \
+                      the cause that its code names, then run the check again";
+        assert_eq!(PIN_RECORD_REPAIR, repair);
+        let failed = |tx_hash: Option<String>| SaError::PinRecordWriteFailed {
+            rule_id: 5,
+            smart_account_redacted: RedactedStrkey::from_already_redacted("CAAAA...ZZZZZ"),
+            tx_hash,
+            reason: "audit-log write failed: disk full".to_owned(),
+            request_id: "req-prwf".to_owned(),
+        };
+        let hash = "cd".repeat(32);
+        let with_hash = failed(Some(hash.clone()));
+        assert_eq!(
+            with_hash.to_string(),
+            format!(
+                "the audit log did not confirm a row of the pin record of rule 5 \
+                 (sa=CAAAA...ZZZZZ, req=req-prwf) after transaction {hash}: audit-log write \
+                 failed: disk full; the change is on chain, do not repeat it. {repair}"
+            )
+        );
+        assert_eq!(
+            serde_json::to_value(&with_hash).unwrap()["context"]["tx_hash"],
+            hash.as_str()
+        );
+        let without_hash = failed(None);
+        assert_eq!(
+            without_hash.to_string(),
+            format!(
+                "the audit log did not confirm a row of the pin record of rule 5 \
+                 (sa=CAAAA...ZZZZZ, req=req-prwf): audit-log write failed: disk full; no \
+                 transaction was submitted. {repair}"
+            )
+        );
         assert!(
             serde_json::to_value(&without_hash).unwrap()["context"]
                 .get("tx_hash")
@@ -6362,7 +6678,7 @@ mod tests {
                  does not match the authorized definition; the rule is not baselined; inspect it \
                  with 'smart-account rules get --rule-id 4' and either delete it with \
                  'smart-account rules delete --rule-id 4 --auth-rule-id 0' or accept it with \
-                 'smart-account signers refresh --rule-id 4'"
+                 'smart-account signers refresh --rule-id 4'. {PIN_RECORD_REPAIR}"
             )
         );
         assert!(
@@ -6378,7 +6694,7 @@ mod tests {
                  could not be read; the rule is not baselined; find it with \
                  'smart-account rules list', then either delete it with \
                  'smart-account rules delete --rule-id N --auth-rule-id 0' or accept it with \
-                 'smart-account signers refresh --rule-id N'"
+                 'smart-account signers refresh --rule-id N'. {PIN_RECORD_REPAIR}"
             )
         );
         assert!(unread.contains("--rule-id N --auth-rule-id 0"), "{unread}");

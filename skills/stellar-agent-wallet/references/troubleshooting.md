@@ -1128,7 +1128,7 @@ sub-code. A rotation-spanning outage can require `audit reanchor` after restart.
 | Code | Meaning | Agent action |
 |---|---|---|
 | `validation.provider_attestation_invalid` | A provider record is missing, malformed, or disagrees with its endpoint or independence assertion. A credential reference or placement is malformed, names a wallet key's keyring entry, or meets an insecure endpoint, a URL with userinfo, or a repeated query parameter. A protected profile's secondary or oracle record names the primary's operator. | Correct the named field in the profile file. Protected profiles require a record for each configured secondary or oracle URL, and a `[providers.primary]` record. |
-| `network.rpc_divergence` | SEP-29 memo flag disagreement. | Re-simulate; report if persistent. |
+| `network.rpc_divergence` | The RPC endpoints disagree on a SEP-29 memo flag or a smart-account rule. | Re-simulate; report if persistent. |
 | `validation.address_invalid` | `{field} is not a valid Stellar account address (expected a G... or M... strkey)`. The message names the argument or check. | Correct the named argument. |
 | `validation.asset_invalid` | `{field} is not a valid asset descriptor`. The message names the argument or check. | Supply a supported asset descriptor. |
 | `validation.profile_not_found` | ``the requested profile was not found in the wallet configuration; `stellar-agent profile list` shows the profiles``. | List profiles and select the intended one. |

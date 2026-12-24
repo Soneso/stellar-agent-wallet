@@ -106,7 +106,7 @@ use rand_core::OsRng;
 use sha2::{Digest as _, Sha256};
 use stellar_agent_core::audit_log::entry::AuditEntry;
 use stellar_agent_core::audit_log::schema::{ContractKind, EventKind, WasmHashPin};
-use stellar_agent_core::audit_log::test_helpers::verified_audit_entries;
+use stellar_agent_core::audit_log::test_helpers::{testnet_rule_account, verified_audit_entries};
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
@@ -153,7 +153,6 @@ use zeroize::Zeroizing;
 const TESTNET_RPC_URL: &str = "https://soroban-testnet.stellar.org";
 const TESTNET_FRIENDBOT_URL: &str = "https://friendbot.stellar.org";
 const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
-const CHAIN_ID: &str = "stellar:testnet";
 const FEE_STROOPS: u32 = 1_000_000;
 const TIMEOUT_SECS: u64 = 120;
 
@@ -881,20 +880,18 @@ async fn p3_policy_hash_drift_detection_at_signing_time() {
     //
     // `find_latest_context_rule_pinned_hashes` picks the most-recent matching
     // row, so this fabricated row shadows the real install-time pin row.
-    let smart_account_redacted = redact_strkey_first5_last5(&sa_strkey);
     {
         let mut writer = audit_writer.lock().expect("audit writer lock for inject");
         // Construct a fake SaContextRuleCreatedV2 with zero-sentinel pinned hash.
         // `write_entry` sets `previous_entry_hash` automatically from the writer's
         // current chain-tip; the manually-constructed zero value is overwritten.
         let fake_entry = AuditEntry::new_sa_context_rule_created_v2(
-            &smart_account_redacted,
+            &testnet_rule_account(&sa_strkey),
             rule_id,
             "default",
             1, // signers_count
             1, // policies_count
             None,
-            CHAIN_ID,
             rid(),
             vec![],                             // no verifier hashes (Delegated signer only)
             vec![WasmHashPin::new([0x00; 32])], // wrong policy hash (zero sentinel)
@@ -1123,7 +1120,6 @@ async fn p4_unknown_verifier_override_real_hash_stored_drift_regression() {
     // The install-time `SaContextRuleCreatedV2` row carries the real pinned hash
     // (already allowlist-checked by `pin_referenced_contracts`).  This is what
     // The real hash is read from the install-time pin row here.
-    let smart_account_redacted = redact_strkey_first5_last5(&sa_strkey);
     let install_entries = verified_audit_entries(&audit_writer);
     let install_pin_row = install_entries
         .iter()
@@ -1175,13 +1171,12 @@ async fn p4_unknown_verifier_override_real_hash_stored_drift_regression() {
             .lock()
             .expect("audit writer lock for real-hash inject");
         let fake_entry = AuditEntry::new_sa_context_rule_created_v2(
-            &smart_account_redacted,
+            &testnet_rule_account(&sa_strkey),
             rule_id,
             "default",
             1, // signers_count
             1, // policies_count
             None,
-            CHAIN_ID,
             rid(),
             vec![],          // no verifier hashes (Delegated signer only)
             vec![real_hash], // REAL hash (not a zero sentinel)
@@ -1248,13 +1243,12 @@ async fn p4_unknown_verifier_override_real_hash_stored_drift_regression() {
             .lock()
             .expect("audit writer lock for zero-sentinel inject");
         let bug_entry = AuditEntry::new_sa_context_rule_created_v2(
-            &smart_account_redacted,
+            &testnet_rule_account(&sa_strkey),
             rule_id,
             "default",
             1, // signers_count
             1, // policies_count
             None,
-            CHAIN_ID,
             rid(),
             vec![],
             vec![WasmHashPin::new([0x00; 32])], // zero sentinel (bug scenario)
@@ -1348,7 +1342,7 @@ async fn p4_unknown_verifier_override_real_hash_stored_drift_regression() {
 /// 3. Refresh the signer-set baseline (so `verify_signer_set_against_chain`
 ///    passes in the signing pre-flight).
 /// 4. Inject a `SaContextRuleCreatedV2` row into the audit log with **two** distinct
-///    policy hash entries for the same `(rule_id, smart_account_redacted)`.  This
+///    policy hash entries for the same rule.  This
 ///    simulates a multi-hash rule beyond the single-hash scope.
 /// 5. Call `sign_with_passkey_rule` with the rule_id.  The signing pre-flight
 ///    calls `verify_pinned_policy_against_chain`, which reads the two hashes from
@@ -1450,19 +1444,17 @@ async fn p5_drift_check_infra_failure_routes_to_drift_check_unavailable_not_drif
     // `MultiplePinnedHashesUnsupported` guard, returning
     // `SaError::MultiplePinnedHashesUnsupported` (an infra failure, not drift).
     // `drift_err_route()` maps it to `CredentialsError::DriftCheckUnavailable`.
-    let smart_account_redacted = redact_strkey_first5_last5(&sa_strkey);
     {
         let mut writer = audit_writer
             .lock()
             .expect("audit writer lock for multi-hash inject");
         let fake_entry = AuditEntry::new_sa_context_rule_created_v2(
-            &smart_account_redacted,
+            &testnet_rule_account(&sa_strkey),
             rule_id,
             "default",
             1, // signers_count
             1, // policies_count
             None,
-            CHAIN_ID,
             rid(),
             vec![], // no verifier hashes (Delegated signer only)
             vec![

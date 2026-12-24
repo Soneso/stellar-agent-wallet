@@ -44,8 +44,8 @@ use wiremock::{
 
 use super::combined_rpc_responder::JsonRpcResultResponder;
 use super::rpc_mock_helpers::{
-    ZERO_CONTRACT_REDACTED, assert_refusal_holds_no_marker, build_ledger_entries_contract_instance,
-    manager_one_url, mcp_error_envelope, tmp_audit_writer, wallet_traced,
+    assert_refusal_holds_no_marker, build_ledger_entries_contract_instance, manager_one_url,
+    mcp_error_envelope, tmp_audit_writer, wallet_traced, zero_account,
 };
 
 // ── Address helpers ───────────────────────────────────────────────────────────
@@ -85,13 +85,12 @@ async fn verifier_wasm_hash_drift_detected_and_audit_row_emitted() {
     let request_id = Uuid::new_v4().to_string();
 
     let fake_entry = AuditEntry::new_sa_context_rule_created_v2(
-        ZERO_CONTRACT_REDACTED,
+        &zero_account(),
         rule_id,
         "default",
         1,
         0,
         None,
-        "stellar:testnet",
         &request_id,
         vec![fake_pinned],
         vec![],
@@ -114,7 +113,7 @@ async fn verifier_wasm_hash_drift_detected_and_audit_row_emitted() {
         &manager,
         verifier.clone(),
         rule_id,
-        ZERO_CONTRACT_REDACTED,
+        &zero_account(),
         &request_id,
         &mut cache,
     )
@@ -170,13 +169,12 @@ fn a_pinned_revoked_verifier_refuses_after_the_pin_matches() {
         .lock()
         .unwrap()
         .write_entry(AuditEntry::new_sa_context_rule_created_v2(
-            ZERO_CONTRACT_REDACTED,
+            &zero_account(),
             1,
             "default",
             1,
             0,
             None,
-            "stellar:testnet",
             "revoked-pin",
             vec![WasmHashPin::new(revoked)],
             vec![],
@@ -201,7 +199,7 @@ fn a_pinned_revoked_verifier_refuses_after_the_pin_matches() {
                 &manager,
                 verifier_addr(),
                 1,
-                ZERO_CONTRACT_REDACTED,
+                &zero_account(),
                 "revoked-pin",
                 &mut HashMap::new(),
             )
@@ -264,13 +262,12 @@ fn the_drift_refusal_holds_no_observed_hash_and_the_drift_row_keeps_it() {
         .lock()
         .unwrap()
         .write_entry(AuditEntry::new_sa_context_rule_created_v2(
-            ZERO_CONTRACT_REDACTED,
+            &zero_account(),
             1,
             "default",
             1,
             0,
             None,
-            "stellar:testnet",
             "req-drift-forms",
             vec![pinned],
             vec![],
@@ -296,7 +293,7 @@ fn the_drift_refusal_holds_no_observed_hash_and_the_drift_row_keeps_it() {
                 &manager,
                 verifier_addr(),
                 1,
-                ZERO_CONTRACT_REDACTED,
+                &zero_account(),
                 "req-drift-forms",
                 &mut HashMap::new(),
             )
@@ -382,13 +379,12 @@ async fn check_against(
         .lock()
         .unwrap()
         .write_entry(AuditEntry::new_sa_context_rule_created_v2(
-            ZERO_CONTRACT_REDACTED,
+            &zero_account(),
             1,
             "default",
             1,
             0,
             None,
-            "stellar:testnet",
             "twin-pin",
             vec![WasmHashPin::new(pinned)],
             vec![],
@@ -402,7 +398,7 @@ async fn check_against(
         &manager,
         verifier_addr(),
         1,
-        ZERO_CONTRACT_REDACTED,
+        &zero_account(),
         "twin-pin",
         &mut HashMap::new(),
     )

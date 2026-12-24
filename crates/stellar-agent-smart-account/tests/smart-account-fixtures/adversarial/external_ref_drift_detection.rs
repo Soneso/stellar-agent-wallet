@@ -28,9 +28,9 @@ use stellar_xdr::{AccountId, ContractId, Hash, PublicKey, ScAddress, ScString, U
 use uuid::Uuid;
 
 use super::rpc_mock_helpers::{
-    KNOWN_WASM_HASH, SOURCE_G, ZERO_CONTRACT_REDACTED, account_entry_xdr, account_key_xdr,
+    KNOWN_WASM_HASH, SOURCE_G, account_entry_xdr, account_key_xdr,
     build_context_rule_external_signers_xdr, build_context_rule_scval_xdr, build_simulate_response,
-    manager_one_url, signer_set_n_of_n, tmp_audit_writer,
+    manager_one_url, signer_set_n_of_n, tmp_audit_writer, zero_account,
 };
 
 // ── Fixture values ────────────────────────────────────────────────────────────
@@ -128,13 +128,12 @@ async fn check(
         Kind::Policy => (vec![], vec![], vec![pinned], vec![pinned_ref]),
     };
     let created = AuditEntry::new_sa_context_rule_created_v2(
-        ZERO_CONTRACT_REDACTED,
+        &zero_account(),
         RULE_ID,
         "default",
         1,
         u32::from(kind == Kind::Policy),
         None,
-        "stellar:testnet",
         &request_id,
         verifier_hashes,
         policy_hashes,
@@ -156,7 +155,7 @@ async fn check(
                 &manager,
                 contract_addr(),
                 RULE_ID,
-                ZERO_CONTRACT_REDACTED,
+                &zero_account(),
                 &request_id,
                 &mut cache,
             )
@@ -167,7 +166,7 @@ async fn check(
                 &manager,
                 contract_addr(),
                 RULE_ID,
-                ZERO_CONTRACT_REDACTED,
+                &zero_account(),
                 &request_id,
                 &mut cache,
             )
@@ -565,13 +564,12 @@ async fn verify_pins_report(
         .lock()
         .expect("audit writer")
         .write_entry(AuditEntry::new_sa_context_rule_created_v2(
-            ZERO_CONTRACT_REDACTED,
+            &zero_account(),
             RULE_ID,
             "default",
             1,
             u32::from(kind == Kind::Policy),
             None,
-            "stellar:testnet",
             "req-created",
             verifier_hashes,
             policy_hashes,

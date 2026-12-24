@@ -468,10 +468,10 @@ pub fn executable_refs_or_empty<T>(refs: Vec<Option<T>>) -> Vec<Option<T>> {
 ///
 /// Carried by [`EventKind::SaContextRulePinsUpdatedV2`], the row the wallet
 /// writes, and by [`EventKind::SaContextRulePinsUpdated`]. The pin record of
-/// a rule is the newest `SaContextRuleCreatedV2`, `SaContextRulePinsUpdatedV2`,
-/// `SaContextRuleCreated` or `SaContextRulePinsUpdated` row for it, selected
-/// across both versions; a version 1 row that holds hashes is an incomplete
-/// record. This reason records which wallet verb wrote an update row.
+/// a rule is one `SaContextRuleCreatedV2`, `SaContextRulePinsUpdatedV2`,
+/// `SaContextRuleCreated` or `SaContextRulePinsUpdated` row, selected as
+/// `AuditReader::find_latest_context_rule_pinned_hashes` documents; a
+/// version 1 row that holds hashes is an incomplete record. This reason records which wallet verb wrote an update row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum PinsUpdateReason {
@@ -1230,8 +1230,8 @@ pub enum EventKind {
     ///
     /// Emitted by `ContextRuleManager::install_rule` after a successful
     /// on-chain `add_context_rule` invocation. The signing-time drift check
-    /// reads the newest pin row of either version for
-    /// `(rule_id, smart_account)` as the rule's pin record.
+    /// reads the rule's pin record from the newest pin row with the caller's
+    /// `account_digest`, and only without such a row from one that has none.
     ///
     /// # Field redaction
     ///
@@ -1240,8 +1240,9 @@ pub enum EventKind {
     ///
     /// # Required fields
     ///
-    /// Every field except `valid_until` is required on the wire, empty lists
-    /// and `false` flags included: a row missing one fails deserialization.
+    /// Every field except `valid_until` and `account_digest` is required on
+    /// the wire, empty lists and `false` flags included: a row missing one
+    /// fails deserialization.
     SaContextRuleCreatedV2 {
         /// Smart-account C-strkey, redacted first-5-last-5.
         smart_account: String,
@@ -1279,6 +1280,20 @@ pub enum EventKind {
         /// `pinned_policy_wasm_hashes`, with the shape of
         /// `pinned_verifier_executable_refs`.
         pinned_policy_executable_refs: Vec<Option<ExecutableRefPin>>,
+        /// The account digest (`signer_set::account_digest`) of the network
+        /// passphrase and the full smart-account C-strkey, as 64 lowercase
+        /// hex characters. The wallet always writes it, and readers match a row
+        /// that has it on it alone. A row of an earlier release has none and
+        /// is matched on `smart_account` and the entry's `chain_id`. It is a
+        /// pin record only while the log holds no pin row of the rule with the
+        /// caller's digest. The absent field is left out, so such a row keeps
+        /// its bytes.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "super::signer_set::hex32::option"
+        )]
+        account_digest: Option<[u8; 32]>,
     },
 
     /// A pinned context rule's pin record, version 1, rewritten after a
@@ -1286,9 +1301,9 @@ pub enum EventKind {
     ///
     /// Its pin lists hold the first eight bytes (16 lowercase hex characters)
     /// of each pinned hash. No production code writes this row: mutations write
-    /// [`EventKind::SaContextRulePinsUpdatedV2`]. The reader selects the newest
-    /// pin row across both version-1 and version-2 variants for
-    /// `(rule_id, smart_account)`. A selected version-1 record holding any hash
+    /// [`EventKind::SaContextRulePinsUpdatedV2`]. The reader selects this row
+    /// only while the log holds no pin row of the rule with the caller's
+    /// `account_digest`. A selected version-1 record holding any hash
     /// is incomplete and refuses signing. Its serialization is unchanged, and
     /// each row carries both first-8 lists, their aligned executable-reference
     /// lists, the override flags, and `reason`.
@@ -1355,8 +1370,9 @@ pub enum EventKind {
     ///
     /// # Required fields
     ///
-    /// Every field is required on the wire, empty lists and `false` flags
-    /// included: a row missing one fails deserialization.
+    /// Every field except `account_digest` is required on the wire, empty
+    /// lists and `false` flags included: a row missing one fails
+    /// deserialization.
     SaContextRulePinsUpdatedV2 {
         /// Smart-account C-strkey, redacted first-5-last-5.
         smart_account: String,
@@ -1382,6 +1398,16 @@ pub enum EventKind {
         pinned_policy_executable_refs: Vec<Option<ExecutableRefPin>>,
         /// The wallet mutation that wrote this record.
         reason: PinsUpdateReason,
+        /// The account digest (`signer_set::account_digest`) of the network
+        /// passphrase and the full smart-account C-strkey, as 64 lowercase
+        /// hex characters. Optional and matched as the
+        /// `SaContextRuleCreatedV2` field of the same name.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "super::signer_set::hex32::option"
+        )]
+        account_digest: Option<[u8; 32]>,
     },
 
     /// Smart-account context-rule deletion event.
@@ -1389,11 +1415,24 @@ pub enum EventKind {
     /// Emitted by `ContextRuleManager::delete_rule` after a successful on-chain
     /// `delete_context_rule` invocation.
     ///
+    /// A deletion with an account digest removes the rule's rows with that
+    /// digest, and the rows without one that name the same redacted account
+    /// and chain. A deletion without a digest removes only rows without one.
     SaContextRuleDeleted {
         /// Smart-account C-strkey, redacted first-5-last-5.
         smart_account: String,
         /// Public on-chain rule identifier (non-sensitive).
         rule_id: u32,
+        /// The account digest (`signer_set::account_digest`) of the network
+        /// passphrase and the full smart-account C-strkey, as 64 lowercase
+        /// hex characters. Optional as the
+        /// `SaContextRuleCreatedV2` field of the same name.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "super::signer_set::hex32::option"
+        )]
+        account_digest: Option<[u8; 32]>,
     },
 
     /// Smart-account context-rule name-update event.
@@ -4862,6 +4901,7 @@ mod tests {
             pinned_policy_executable_refs: vec![Some(full_executable_ref_pin_fixture(
                 b"policy", twin,
             ))],
+            account_digest: None,
         }
     }
 
@@ -4877,6 +4917,7 @@ mod tests {
             pinned_verifier_executable_refs: vec![],
             pinned_policy_executable_refs: vec![],
             reason: PinsUpdateReason::SignerAdded,
+            account_digest: None,
         }
     }
 
@@ -4919,6 +4960,48 @@ mod tests {
             "{updated}"
         );
         assert!(updated.contains("\"reason\":\"signer_added\""), "{updated}");
+    }
+
+    /// The account digest of the three context-rule rows is a missing key when
+    /// absent and 64 lowercase hex characters when present; every other
+    /// spelling fails deserialization, so each row has one stored form.
+    #[test]
+    fn context_rule_rows_store_the_account_digest_in_one_form() {
+        let deleted = EventKind::SaContextRuleDeleted {
+            smart_account: "CDABC...XYZ12".to_owned(),
+            rule_id: 6,
+            account_digest: None,
+        };
+        for mut ev in [created_v2_fixture(), pins_updated_v2_fixture(), deleted] {
+            let absent = assert_round_trips_byte_identically(&ev);
+            assert!(!absent.contains("account_digest"), "{absent}");
+
+            let (EventKind::SaContextRuleCreatedV2 { account_digest, .. }
+            | EventKind::SaContextRulePinsUpdatedV2 { account_digest, .. }
+            | EventKind::SaContextRuleDeleted { account_digest, .. }) = &mut ev
+            else {
+                unreachable!("the three rows carry the field");
+            };
+            *account_digest = Some([0xab; 32]);
+            let present = assert_round_trips_byte_identically(&ev);
+            assert!(
+                present.contains(&format!("\"account_digest\":\"{}\"", "ab".repeat(32))),
+                "{present}"
+            );
+
+            for refused in [
+                serde_json::Value::Null,
+                "AB".repeat(32).into(),
+                "ab".repeat(31).into(),
+            ] {
+                let mut value = serde_json::to_value(&ev).unwrap();
+                value["account_digest"] = refused.clone();
+                assert!(
+                    serde_json::from_value::<EventKind>(value).is_err(),
+                    "a row holding {refused} must fail deserialization"
+                );
+            }
+        }
     }
 
     /// A version-2 pin row without one of its required fields, or holding a
@@ -5555,6 +5638,7 @@ mod tests {
         let ev = EventKind::SaContextRuleDeleted {
             smart_account: "CDABC...XYZ12".to_owned(),
             rule_id: 42,
+            account_digest: None,
         };
         let s = serde_json::to_string(&ev).unwrap();
         let back: EventKind = serde_json::from_str(&s).unwrap();

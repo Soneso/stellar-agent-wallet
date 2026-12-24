@@ -34,7 +34,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use stellar_agent_core::audit_log::entry::AuditEntry;
-use stellar_agent_core::audit_log::signer_set::{BaselineReason, ObservedSignerSet, SignerPubkey};
+use stellar_agent_core::audit_log::signer_set::{
+    BaselineReason, ObservedSignerSet, RuleAccount, SignerPubkey,
+};
+use stellar_agent_core::audit_log::test_helpers::{COLLIDING_ACCOUNTS, testnet_rule_account};
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::observability::RedactedStrkey;
 use stellar_agent_smart_account::managers::signers::{SignersManager, SignersManagerConfig};
@@ -1210,6 +1213,11 @@ pub fn write_baseline(
 /// `stellar_strkey::Contract([0u8; 32]).to_string()` → `CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4`
 /// redacted to first-5 / last-5: `CAAAA...ABSC4`.
 pub const ZERO_CONTRACT_REDACTED: &str = "CAAAA...ABSC4";
+
+/// The zero contract address as the pin rows of the test managers name it.
+pub fn zero_account() -> RuleAccount {
+    testnet_rule_account(COLLIDING_ACCOUNTS[0])
+}
 
 pub async fn assert_sent_request(
     server: &wiremock::MockServer,

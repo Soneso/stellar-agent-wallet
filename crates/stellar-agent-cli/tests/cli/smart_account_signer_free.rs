@@ -529,8 +529,8 @@ fn assert_outcome(home: &Path, verb: Verb, run: &Run) {
     let data = &run.envelope["data"];
     let baseline_reason = match verb {
         Verb::VerifyPins => {
-            assert_eq!(data["verifier_pin_status"], "no_contracts", "{data}");
-            assert_eq!(data["policy_pin_status"], "no_contracts", "{data}");
+            assert_eq!(data["verifier_pin_status"], "no_pin", "{data}");
+            assert_eq!(data["policy_pin_status"], "no_pin", "{data}");
             None
         }
         Verb::SignersList => {

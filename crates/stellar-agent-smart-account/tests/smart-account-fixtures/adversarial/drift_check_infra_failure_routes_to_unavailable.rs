@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use stellar_agent_core::audit_log::entry::AuditEntry;
 use stellar_agent_core::audit_log::schema::{EventKind, WasmHashPin};
-use stellar_agent_core::audit_log::test_helpers::verified_audit_entries;
+use stellar_agent_core::audit_log::test_helpers::{testnet_rule_account, verified_audit_entries};
 use stellar_agent_core::constants::SIMULATE_SENTINEL_G;
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
@@ -151,13 +151,12 @@ async fn sign_with_live_policy(
     let pinned_policy = WasmHashPin::new(KNOWN_WASM_HASH);
     {
         let entry = AuditEntry::new_sa_context_rule_created_v2(
-            &smart_account_redacted,
+            &testnet_rule_account(&smart_account_strkey),
             RULE_ID,
             "default",
             1,
             1,
             None,
-            "stellar:testnet",
             uuid::Uuid::new_v4().to_string(),
             vec![],
             vec![pinned_policy],
@@ -177,8 +176,8 @@ async fn sign_with_live_policy(
         build_context_rule_scval_xdr(RULE_ID, &signer_set, std::slice::from_ref(&policy));
     let context_rule_response = build_simulate_response(&context_rule_xdr);
 
-    // The drift check reads the rule from the primary, then the policy's
-    // instance from each endpoint. The comparison's reads would follow; a
+    // The drift check reads the rule, then the policy's instance, from each
+    // endpoint. The comparison's reads would follow; a
     // refusal ends the check first. A ledger read past the first per endpoint
     // fails the responder's range assertion.
     let primary = MockServer::start().await;

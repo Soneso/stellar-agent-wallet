@@ -11,8 +11,8 @@
 //! - [`RefreshArgs`], `smart-account signers refresh`: compares the chain with
 //!   the baseline and writes a new `SaSignerSetBaselinedV2` row (programmatic
 //!   re-anchor after intentional out-of-band mutation, and the one-time upgrade
-//!   of a version 1 baseline); a changed or incomparable set needs
-//!   `--accept-divergence`.
+//!   of a version 1 baseline); a changed or incomparable state needs
+//!   `--accept-divergence`, after a comparison with the intended state.
 //! - [`AddArgs`], `smart-account signers add`: adds one signer via OZ
 //!   `add_signer` and emits `SaSignerAddedV2`. Four signer-source flags are exclusive:
 //!   - `--signer-delegated <G-strkey>`: ed25519 delegated signer.
@@ -71,11 +71,13 @@
 //! - `sa.signer_set_baseline_legacy`: `SaError::SignerSetBaselineLegacy`
 //! - `sa.signer_set_diverged`: `SaError::SignerSetDiverged`
 //! - `sa.baseline_write_failed`: `SaError::BaselineWriteFailed`
+//! - `sa.pin_record_write_failed`: `SaError::PinRecordWriteFailed`
 //! - `sa.threshold_policy_not_installed`: `SaError::ThresholdPolicyNotInstalled`
 //! - `sa.threshold_policy_identification_failed`: `SaError::ThresholdPolicyIdentificationFailed`
 //! - `sa.threshold_read_failed`: `SaError::ThresholdReadFailed`
 //! - `sa.pinned_verifier_absent`: `SaError::PinnedVerifierAbsent`
 //! - `sa.pinned_policy_absent`: `SaError::PinnedPolicyAbsent`
+//! - `sa.policy_pin_missing`: `SaError::PolicyPinMissing`
 //! - `sa.wasm_pin_incomplete`: `SaError::WasmPinIncomplete`
 //! - `sa.verifier_hash_drift`: `SaError::VerifierHashDrift`
 //! - `sa.policy_hash_drift`: `SaError::PolicyHashDrift`
@@ -171,7 +173,9 @@ enum SignersSubcommand {
 
     /// Compare and record a fresh `SaSignerSetBaselinedV2` audit row.
     ///
-    /// A changed or incomparable set requires `--accept-divergence`.
+    /// A changed or incomparable state requires `--accept-divergence`. Before
+    /// that, compare the signers, the threshold and the policies of the rule
+    /// on the chain with the intended state.
     /// Upgrades version 1 state and reconciles the pin record: pins a live
     /// unpinned verifier, or drops the sole verifier pin when the rule has
     /// no `External` signer.
@@ -520,7 +524,9 @@ struct RefreshArgs {
     /// Record the chain state even when it differs from the rule's audit-log
     /// baseline, or when a version 1 baseline cannot be compared with it.
     /// Without this flag such a refresh writes the divergence row (for a
-    /// differing set) and refuses with `sa.signer_set_diverged`.
+    /// differing set) and refuses with `sa.signer_set_diverged`. Use it only
+    /// after the signers, the threshold and the policies of the rule on the
+    /// chain match the intended state.
     #[arg(long)]
     accept_divergence: bool,
 
@@ -3310,6 +3316,7 @@ mod tests {
     #[serial_test::serial]
     async fn add_and_batch_add_pass_pin_overrides_to_the_manager() {
         use stellar_agent_core::audit_log::AuditEntry;
+        use stellar_agent_core::audit_log::test_helpers::testnet_rule_account;
         use stellar_agent_core::profile::schema::Profile;
         use stellar_agent_test_support::{StellarAgentHomeGuard, keyring_mock};
 
@@ -3400,13 +3407,12 @@ mod tests {
             .lock()
             .unwrap()
             .write_entry(AuditEntry::new_sa_context_rule_created_v2(
-                redact_strkey_first5_last5(ACCOUNT),
+                &testnet_rule_account(ACCOUNT),
                 1,
                 "default",
                 1,
                 0,
                 None,
-                "stellar:testnet",
                 "pins",
                 vec![],
                 vec![],

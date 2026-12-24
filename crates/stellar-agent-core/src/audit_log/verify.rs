@@ -2464,6 +2464,7 @@ mod tests {
                 unknown_override: false,
                 pinned_verifier_executable_refs: vec![],
                 pinned_policy_executable_refs: vec![],
+                account_digest: None,
             },
             EventKind::SaContextRulePinsUpdatedV2 {
                 smart_account: "CDABC...12345".to_owned(),
@@ -2475,10 +2476,12 @@ mod tests {
                 pinned_verifier_executable_refs: vec![],
                 pinned_policy_executable_refs: vec![],
                 reason: PinsUpdateReason::SignerAdded,
+                account_digest: None,
             },
             EventKind::SaContextRuleDeleted {
                 smart_account: "CDABC...12345".to_owned(),
                 rule_id: 1,
+                account_digest: None,
             },
             EventKind::PasskeyRegistered {
                 credential_name: "test-passkey".to_owned(),

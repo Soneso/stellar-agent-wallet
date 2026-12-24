@@ -35,8 +35,8 @@ use wiremock::{
 
 use super::combined_rpc_responder::JsonRpcResultResponder;
 use super::rpc_mock_helpers::{
-    UNKNOWN_WASM_HASH, ZERO_CONTRACT_REDACTED, build_ledger_entries_contract_instance,
-    manager_two_url, tmp_audit_writer,
+    UNKNOWN_WASM_HASH, build_ledger_entries_contract_instance, manager_two_url, tmp_audit_writer,
+    zero_account,
 };
 
 // ── Address helpers ───────────────────────────────────────────────────────────
@@ -91,13 +91,12 @@ async fn rpc_suppression_fires_divergence_before_drift_check() {
     let request_id = Uuid::new_v4().to_string();
 
     let fake_entry = AuditEntry::new_sa_context_rule_created_v2(
-        ZERO_CONTRACT_REDACTED,
+        &zero_account(),
         rule_id,
         "default",
         1,
         0,
         None,
-        "stellar:testnet",
         &request_id,
         vec![pinned],
         vec![],
@@ -120,7 +119,7 @@ async fn rpc_suppression_fires_divergence_before_drift_check() {
         &manager,
         verifier,
         rule_id,
-        ZERO_CONTRACT_REDACTED,
+        &zero_account(),
         &request_id,
         &mut cache,
     )

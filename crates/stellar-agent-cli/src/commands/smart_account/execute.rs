@@ -46,9 +46,8 @@
 //! compared with the verifier pin, and each live policy with the policy pins.
 //! All 32 bytes of the live code hash must equal the pinned hash. A CAP-85
 //! external reference must also match its pinned owner, tag, and full
-//! resolved hash. An empty policy-pin list
-//! checks no policy code, so pins do not detect a policyless rule gaining a
-//! policy outside the wallet. During a `migrate-verifier` pair, the migrating
+//! resolved hash. A rule with a live policy whose record pins no policy
+//! refuses with `sa.policy_pin_missing`. During a `migrate-verifier` pair, the migrating
 //! rule skips its verifier pin check. Drift refuses with
 //! `sa.verifier_hash_drift` / `sa.policy_hash_drift`, and a check that cannot
 //! run refuses with `sa.pin_check_unavailable`. A rule whose record holds
@@ -75,6 +74,7 @@
 //! - `sa.verifier_hash_drift`: `SaError::VerifierHashDrift`
 //! - `sa.policy_hash_drift`: `SaError::PolicyHashDrift`
 //! - `sa.pinned_policy_absent`: `SaError::PinnedPolicyAbsent`
+//! - `sa.policy_pin_missing`: `SaError::PolicyPinMissing`
 //! - `sa.pinned_verifier_absent`: `SaError::PinnedVerifierAbsent`
 //! - `sa.wasm_pin_incomplete`: `SaError::WasmPinIncomplete`
 //! - `sa.pin_check_unavailable`: `SaError::PinCheckUnavailable`

@@ -90,6 +90,7 @@ use crate::signing::ledger_witness::{
     ResolvedKeySigner, WitnessRequest, WitnessedLedgerBound, checked_secondary_rpc_url,
     witness_signing_ledger,
 };
+use stellar_agent_core::audit_log::signer_set::RuleAccount;
 use stellar_agent_network::{
     AuthSubject, IntentSubject, SignedIntentPlan, SignerDescriptor, SigningAdmission,
     SigningPayload,
@@ -214,10 +215,11 @@ pub struct Ed25519RuleSigner<'a> {
 /// 2. reads the rule's newest signer-set state row from the audit log of
 ///    `signers_manager`, with no RPC;
 /// 3. runs the pinned-hash drift check: it fetches the rule's verifier and
-///    policy addresses from chain through [`SignersManager`], then compares
-///    each live executable against the rule's pin record, the newest
-///    `SaContextRuleCreated` or `SaContextRulePinsUpdated` row. One per-call
-///    cache of observed executables is shared across the rules, so a
+///    policy addresses from chain through both endpoints of
+///    `signers_manager`, which must agree on the rule, then compares each
+///    live executable against the rule's pin record, the row that
+///    `AuditReader::find_latest_context_rule_pinned_hashes` selects. One
+///    per-call cache of observed executables is shared across the rules, so a
 ///    contract referenced by several rules is fetched once;
 /// 4. compares the rule's signer set, observed through both endpoints of
 ///    `signers_manager`, with the state row.
@@ -242,21 +244,23 @@ pub struct Ed25519RuleSigner<'a> {
 /// - a rule with no policy on chain whose pin record holds policy pins
 ///   refuses with [`SaError::PinnedPolicyAbsent`]. A rule with a live
 ///   `External` signer whose pin record pins no verifier refuses with
-///   [`SaError::PinnedVerifierAbsent`]. A rule whose pin record holds
-///   eight-byte hash prefixes refuses with [`SaError::WasmPinIncomplete`].
+///   [`SaError::PinnedVerifierAbsent`], and one with a live policy whose pin
+///   record pins no policy with [`SaError::PolicyPinMissing`]. A rule whose
+///   pin record holds eight-byte hash prefixes refuses with
+///   [`SaError::WasmPinIncomplete`].
 ///   None of them writes a drift row;
 /// - any other failure of the address fetch or of a check (RPC failure or
 ///   divergence, audit-log integrity error, a record with more than one
 ///   verifier or policy pin, an unpinnable instance, the pre-submit budget
 ///   elapsing) refuses with [`SaError::PinCheckUnavailable`] carrying the
 ///   inner error's wire code;
-/// - a rule without a pin record passes the check; a rule with no
-///   `External` signer passes its verifier half, and a rule with no policy
-///   and no policy pin passes its policy half;
+/// - a rule without a pin record passes the check once both endpoints agree
+///   on the rule; a rule with no `External` signer passes its verifier half,
+///   and a rule with no policy and no policy pin passes its policy half;
 /// - a signer set that differs from the state row refuses with
 ///   [`SaError::SignerSetDiverged`] and writes a `SaSignerSetDiverged` row
-///   carrying `request_id`; endpoints that disagree refuse with
-///   [`SaError::NetworkRpcDivergence`]; a version-1 row the observation
+///   carrying `request_id`; endpoints that disagree in this comparison refuse
+///   with [`SaError::NetworkRpcDivergence`]; a version-1 row the observation
 ///   cannot be projected onto refuses with the projection's error.
 ///
 /// The signer-set refusals propagate as themselves and are never folded
@@ -2685,7 +2689,8 @@ async fn run_rule_checks(
 ///
 /// - [`SaError::VerifierHashDrift`] / [`SaError::PolicyHashDrift`] /
 ///   [`SaError::PinnedPolicyAbsent`] / [`SaError::PinnedVerifierAbsent`] /
-///   [`SaError::WasmPinIncomplete`] unchanged from the check.
+///   [`SaError::PolicyPinMissing`] / [`SaError::WasmPinIncomplete`] unchanged
+///   from the check.
 /// - [`SaError::VerifierWasmRevoked`] / [`SaError::VerifierWasmRetired`]
 ///   unchanged from the status gate, with no drift row.
 /// - [`SaError::PinCheckUnavailable`] for every other failure, including the
@@ -2698,7 +2703,9 @@ async fn run_pin_check(
     smart_account: &ScAddress,
     budget: PreSubmitBudget,
 ) -> Result<CheckedSigningRules, SaError> {
-    let smart_account_redacted = redact_strkey_first5_last5(&scaddress_to_strkey(smart_account)?);
+    let account = pin_check
+        .signers_manager
+        .rule_account(&scaddress_to_strkey(smart_account)?);
     let mut cache = HashMap::new();
     for &rule_id in rule_ids {
         if rule_id == 0 {
@@ -2712,7 +2719,7 @@ async fn run_pin_check(
                 pin_check,
                 smart_account,
                 rule_id,
-                &smart_account_redacted,
+                &account,
                 &mut cache,
                 budget,
             ),
@@ -2725,6 +2732,7 @@ async fn run_pin_check(
                 | SaError::PolicyHashDrift { .. }
                 | SaError::PinnedPolicyAbsent { .. }
                 | SaError::PinnedVerifierAbsent { .. }
+                | SaError::PolicyPinMissing { .. }
                 | SaError::WasmPinIncomplete { .. }
                 | SaError::VerifierWasmRevoked { .. }
                 | SaError::VerifierWasmRetired { .. }),
@@ -2735,14 +2743,14 @@ async fn run_pin_check(
         };
         tracing::warn!(
             rule_id,
-            smart_account = %smart_account_redacted,
+            smart_account = %account.smart_account_redacted(),
             error_code = inner.wire_code(),
             "pinned-hash drift check could not run; refusing before signing"
         );
         return Err(SaError::PinCheckUnavailable {
             rule_id,
             smart_account_redacted: RedactedStrkey::from_already_redacted(
-                smart_account_redacted.as_str(),
+                account.smart_account_redacted(),
             ),
             reason: pin_check_reason(&inner),
             request_id: pin_check.request_id.to_owned(),
@@ -2769,13 +2777,19 @@ async fn check_rule_pins(
     pin_check: &PinCheck<'_>,
     smart_account: &ScAddress,
     rule_id: u32,
-    smart_account_redacted: &str,
+    account: &RuleAccount,
     cache: &mut HashMap<Vec<u8>, crate::managers::signers::ObservedExecutable>,
     budget: PreSubmitBudget,
 ) -> Result<(), SaError> {
     let manager = pin_check.signers_manager;
     let (verifier_addrs, policy_addrs) = manager
-        .fetch_verifier_and_policy_addresses(smart_account.clone(), rule_id, None)
+        .fetch_verifier_and_policy_addresses(
+            smart_account,
+            rule_id,
+            None,
+            account.smart_account_redacted(),
+            pin_check.request_id,
+        )
         .await?;
     if pin_check.migrating_rule.map(|rule| rule.rule_id()) == Some(rule_id) {
         tracing::debug!(
@@ -2788,7 +2802,7 @@ async fn check_rule_pins(
                 manager,
                 verifier_addr,
                 rule_id,
-                smart_account_redacted,
+                account,
                 pin_check.request_id,
                 cache,
                 crate::managers::verifiers::VerifierStatusGate::Refuse,
@@ -2802,7 +2816,7 @@ async fn check_rule_pins(
             manager,
             policy_addr.clone(),
             rule_id,
-            smart_account_redacted,
+            account,
             pin_check.request_id,
             cache,
         )
@@ -2812,7 +2826,7 @@ async fn check_rule_pins(
     verify_policy_pins_present(
         manager,
         rule_id,
-        smart_account_redacted,
+        account,
         pin_check.request_id,
         &policy_addrs,
     )?;

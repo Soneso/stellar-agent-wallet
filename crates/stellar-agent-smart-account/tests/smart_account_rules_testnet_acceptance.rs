@@ -78,7 +78,10 @@ use stellar_agent_core::audit_log::schema::{
     EventKind, PinsUpdateReason, SaInvocationResult, WasmHashPin,
 };
 use stellar_agent_core::audit_log::signer_set::BaselineReason;
-use stellar_agent_core::audit_log::test_helpers::{verified_audit_entries, verified_audit_lines};
+use stellar_agent_core::audit_log::test_helpers::{
+    assert_row_names_testnet_account, testnet_account_digest_hex, testnet_rule_account,
+    verified_audit_entries, verified_audit_lines,
+};
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
 use stellar_agent_network::{Signer, SoftwareSigningKey};
@@ -450,6 +453,18 @@ async fn full_metadata_only_lifecycle_on_testnet() {
         )
         .await
         .expect("delete_rule must succeed");
+    let deleted_rows: Vec<AuditEntry> = verified_audit_entries(&audit_arc)
+        .into_iter()
+        .filter(|e| {
+            matches!(e.event_kind, EventKind::SaContextRuleDeleted { rule_id: rid, .. } if rid == rule_id)
+        })
+        .collect();
+    assert_eq!(deleted_rows.len(), 1, "one SaContextRuleDeleted row");
+    assert_row_names_testnet_account(
+        &deleted_rows[0],
+        &smart_account_strkey,
+        &testnet_account_digest_hex(&smart_account_strkey),
+    );
 
     // ── get_rules_count post-delete = 1 ─────────────────────────────────
     let count_after_delete = manager
@@ -1035,23 +1050,27 @@ async fn e3_self_authorized_rename_through_the_production_manager_shape() {
 
     let entries = verified_audit_entries(&audit_arc);
 
-    let (created_smart_account, created_verifier_pins, created_policy_pins) = entries
+    let (created, created_verifier_pins, created_policy_pins) = entries
         .iter()
         .find_map(|e| match &e.event_kind {
             EventKind::SaContextRuleCreatedV2 {
-                smart_account,
                 rule_id: rid,
                 pinned_verifier_wasm_hashes,
                 pinned_policy_wasm_hashes,
                 ..
             } if *rid == rule_id => Some((
-                smart_account.clone(),
+                e,
                 pinned_verifier_wasm_hashes.clone(),
                 pinned_policy_wasm_hashes.clone(),
             )),
             _ => None,
         })
         .expect("install_rule must write SaContextRuleCreatedV2 for the rule");
+    assert_row_names_testnet_account(
+        created,
+        &smart_account_strkey,
+        &testnet_account_digest_hex(&smart_account_strkey),
+    );
     // The pin is the full hash.
     let deployed_policy_hash =
         WasmHashPin::parse(&policy.policy_wasm_sha256).expect("deployed hash is 64 hex");
@@ -1100,10 +1119,9 @@ async fn e3_self_authorized_rename_through_the_production_manager_shape() {
         .lock()
         .expect("audit writer lock")
         .write_entry(AuditEntry::new_sa_context_rule_pins_updated_v2(
-            created_smart_account,
+            &testnet_rule_account(&smart_account_strkey),
             rule_id,
             PinsUpdateReason::PolicyAdded,
-            CHAIN_ID,
             rid(),
             created_verifier_pins,
             vec![wrong_policy_hash],

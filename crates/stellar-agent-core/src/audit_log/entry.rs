@@ -55,6 +55,7 @@ use super::schema::{
     ContractKind, EventKind, ExecutableRefPin, KeyPurpose, PinsUpdateReason, PolicyDecision,
     PresenceAudit, ValueLegRecord, VerifierAdvisoryKind, WasmHashPin, executable_refs_or_empty,
 };
+use super::signer_set::RuleAccount;
 use crate::error::ValidationError;
 use crate::observability::RedactedStrkey;
 use crate::redact_first5_last5;
@@ -633,9 +634,8 @@ impl AuditEntry {
     ///
     /// # Redaction
     ///
-    /// `smart_account` MUST be pre-redacted at the call site to first-5-last-5
-    /// form via `redact_strkey_first5_last5`. The constructor does NOT redact
-    /// internally. `rule_id`, `signers_count`, `policies_count` are
+    /// The row names `account` by its redacted form and its digest, never by
+    /// the full strkey. `rule_id`, `signers_count`, `policies_count` are
     /// non-sensitive on-chain identifiers.
     #[must_use]
     #[allow(
@@ -643,13 +643,12 @@ impl AuditEntry {
         reason = "irreducible audit-field set; mirrors new_sa_signer_set_baselined shape"
     )]
     pub fn new_sa_context_rule_created_v2(
-        smart_account: impl Into<String>,
+        account: &RuleAccount,
         rule_id: u32,
         context_type: impl Into<String>,
         signers_count: u32,
         policies_count: u32,
         valid_until: Option<u32>,
-        chain_id: impl IntoOptionalChainId,
         request_id: impl Into<String>,
         pinned_verifier_wasm_hashes: Vec<WasmHashPin>,
         pinned_policy_wasm_hashes: Vec<WasmHashPin>,
@@ -660,10 +659,10 @@ impl AuditEntry {
     ) -> Self {
         Self::allowed_row(
             "sa.context_rule_created",
-            chain_id,
+            Some(account.chain_id.clone()),
             request_id,
             EventKind::SaContextRuleCreatedV2 {
-                smart_account: smart_account.into(),
+                smart_account: account.smart_account_redacted.clone(),
                 rule_id,
                 context_type: context_type.into(),
                 signers_count,
@@ -679,6 +678,7 @@ impl AuditEntry {
                 pinned_policy_executable_refs: executable_refs_or_empty(
                     pinned_policy_executable_refs,
                 ),
+                account_digest: Some(account.account_digest),
             },
         )
     }
@@ -689,26 +689,24 @@ impl AuditEntry {
     /// `signers batch-add`, `signers refresh` and `rules add-policy` /
     /// `rules remove-policy` after a wallet mutation changed the live
     /// verifier or policy set of a rule that already has a complete pin
-    /// record. The row carries the rule's whole pin record with full hashes;
-    /// the drift check reads the newest pin row as the record.
+    /// record. The row carries the rule's whole pin record with full hashes.
     ///
     /// The executable-reference lists are aligned by position with the hash
     /// lists; a list whose entries are all `None` is recorded as empty.
     ///
     /// # Redaction
     ///
-    /// `smart_account` MUST be pre-redacted at the call site to first-5-last-5
-    /// form via `redact_strkey_first5_last5`.
+    /// The row names `account` by its redacted form and its digest, never by
+    /// the full strkey.
     #[must_use]
     #[allow(
         clippy::too_many_arguments,
         reason = "irreducible audit-field set; mirrors new_sa_context_rule_created_v2"
     )]
     pub fn new_sa_context_rule_pins_updated_v2(
-        smart_account: impl Into<String>,
+        account: &RuleAccount,
         rule_id: u32,
         reason: PinsUpdateReason,
-        chain_id: impl IntoOptionalChainId,
         request_id: impl Into<String>,
         pinned_verifier_wasm_hashes: Vec<WasmHashPin>,
         pinned_policy_wasm_hashes: Vec<WasmHashPin>,
@@ -719,10 +717,10 @@ impl AuditEntry {
     ) -> Self {
         Self::allowed_row(
             "sa.context_rule_pins_updated",
-            chain_id,
+            Some(account.chain_id.clone()),
             request_id,
             EventKind::SaContextRulePinsUpdatedV2 {
-                smart_account: smart_account.into(),
+                smart_account: account.smart_account_redacted.clone(),
                 rule_id,
                 pinned_verifier_wasm_hashes,
                 pinned_policy_wasm_hashes,
@@ -735,6 +733,7 @@ impl AuditEntry {
                     pinned_policy_executable_refs,
                 ),
                 reason,
+                account_digest: Some(account.account_digest),
             },
         )
     }
@@ -869,34 +868,24 @@ impl AuditEntry {
     ///
     /// # Redaction
     ///
-    /// `smart_account` MUST be pre-redacted at the call site to first-5-last-5
-    /// form via `redact_strkey_first5_last5`. `rule_id` is non-sensitive.
+    /// The row names `account` by its redacted form and its digest, never by
+    /// the full strkey. `rule_id` is non-sensitive.
     #[must_use]
     pub fn new_sa_context_rule_deleted(
-        smart_account: impl Into<String>,
+        account: &RuleAccount,
         rule_id: u32,
-        chain_id: impl IntoOptionalChainId,
         request_id: impl Into<String>,
     ) -> Self {
-        Self {
-            ts: current_iso8601_utc(),
-            tool: "sa.context_rule_deleted".to_owned(),
-            chain_id: chain_id.into_optional_chain_id(),
-            arg_keys: vec![],
-            arg_keys_truncated: None,
-            truncated: false,
-            envelope_hash: None,
-            nonce_id: None,
-            policy_decision: PolicyDecision::Allow,
-            decision_reason: None,
-            request_id: request_id.into(),
-            event_kind: EventKind::SaContextRuleDeleted {
-                smart_account: smart_account.into(),
+        Self::allowed_row(
+            "sa.context_rule_deleted",
+            Some(account.chain_id.clone()),
+            request_id,
+            EventKind::SaContextRuleDeleted {
+                smart_account: account.smart_account_redacted.clone(),
                 rule_id,
+                account_digest: Some(account.account_digest),
             },
-            previous_entry_hash: String::new(),
-            entry_tag: None,
-        }
+        )
     }
 
     /// Constructs a `SaContextRuleNameUpdated` audit entry.
@@ -4819,11 +4808,12 @@ mod tests {
         );
         fix_kat_ts(&mut sa_context_rule_created);
 
-        let mut sa_context_rule_deleted = AuditEntry::new_sa_context_rule_deleted(
-            "CDABC...12345",
-            42,
-            "stellar:testnet",
-            "req-kat-rule-delete",
+        let mut sa_context_rule_deleted = crate::audit_log::test_helpers::without_account_digest(
+            AuditEntry::new_sa_context_rule_deleted(
+                &crate::audit_log::test_helpers::testnet_rule_account("CDABC...12345"),
+                42,
+                "req-kat-rule-delete",
+            ),
         );
         fix_kat_ts(&mut sa_context_rule_deleted);
 
@@ -8292,12 +8282,36 @@ mod tests {
         assert_eq!(back.request_id, "req-pins-updated");
     }
 
+    /// The published account digest of [`VECTOR_ACCOUNT`] on testnet.
+    const VECTOR_ACCOUNT_DIGEST: &str =
+        "bd188dc1cf49dca11c897fd86800c78d77c30d72d212bffa8031fa950cc49407";
+
+    #[test]
+    fn a_deletion_names_its_account_by_the_published_digest() {
+        use crate::audit_log::test_helpers::{
+            assert_row_names_testnet_account, testnet_account_digest_hex, testnet_rule_account,
+        };
+        let account = testnet_rule_account(VECTOR_ACCOUNT);
+        let deleted = AuditEntry::new_sa_context_rule_deleted(&account, 3, "req-deleted");
+        assert_eq!(deleted.tool, "sa.context_rule_deleted");
+        assert_row_names_testnet_account(&deleted, VECTOR_ACCOUNT, VECTOR_ACCOUNT_DIGEST);
+        // The digest the acceptance tests expect for an account without a
+        // published one.
+        assert_eq!(
+            testnet_account_digest_hex(VECTOR_ACCOUNT),
+            VECTOR_ACCOUNT_DIGEST
+        );
+    }
+
     /// The version-2 constructors keep every byte of every pinned hash and
     /// reference pin: two hashes sharing their first eight bytes stay
     /// distinct through construction, serialization and parsing.
     #[test]
     fn version_2_pin_constructors_keep_all_32_bytes() {
         use crate::audit_log::schema::WasmHashPin;
+        use crate::audit_log::test_helpers::{
+            assert_row_names_testnet_account, testnet_rule_account,
+        };
         use stellar_xdr::{ContractId, Hash, ScAddress, ScString};
 
         let pinned = [0x42u8; 32];
@@ -8310,14 +8324,14 @@ mod tests {
         )
         .expect("pin builds");
 
+        let account = testnet_rule_account(VECTOR_ACCOUNT);
         let created = AuditEntry::new_sa_context_rule_created_v2(
-            "CDABC...12345",
+            &account,
             3u32,
             "default",
             2u32,
             1u32,
             None,
-            "stellar:testnet",
             "req-crc-v2",
             vec![WasmHashPin::new(pinned), WasmHashPin::new(twin)],
             vec![WasmHashPin::new(twin)],
@@ -8329,6 +8343,7 @@ mod tests {
         assert_eq!(created.tool, "sa.context_rule_created");
         let back: AuditEntry =
             serde_json::from_str(&serde_json::to_string(&created).unwrap()).unwrap();
+        assert_row_names_testnet_account(&back, VECTOR_ACCOUNT, VECTOR_ACCOUNT_DIGEST);
         let EventKind::SaContextRuleCreatedV2 {
             pinned_verifier_wasm_hashes,
             pinned_policy_wasm_hashes,
@@ -8354,10 +8369,9 @@ mod tests {
         assert!(*mutable_override);
 
         let updated = AuditEntry::new_sa_context_rule_pins_updated_v2(
-            "CDABC...12345",
+            &account,
             3u32,
             PinsUpdateReason::PolicyRemoved,
-            "stellar:testnet",
             "req-pins-v2",
             vec![WasmHashPin::new(twin)],
             vec![],
@@ -8370,6 +8384,7 @@ mod tests {
         assert_eq!(updated.request_id, "req-pins-v2");
         let back: AuditEntry =
             serde_json::from_str(&serde_json::to_string(&updated).unwrap()).unwrap();
+        assert_row_names_testnet_account(&back, VECTOR_ACCOUNT, VECTOR_ACCOUNT_DIGEST);
         let EventKind::SaContextRulePinsUpdatedV2 {
             pinned_verifier_wasm_hashes,
             pinned_verifier_executable_refs,

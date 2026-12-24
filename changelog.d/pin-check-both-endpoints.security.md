@@ -1,0 +1,1 @@
+- The pinned-hash drift check reads the verifiers and policies of a rule from both RPC endpoints and refuses when they disagree, before a signature and in `smart-account rules verify-pins`. The list came from the primary endpoint alone, so one false answer could hide a contract whose code had changed.
