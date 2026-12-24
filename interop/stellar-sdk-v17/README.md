@@ -10,6 +10,9 @@ Pins:
 - Node `24.5.0`
 - pnpm `10.33.0`
 
+A pnpm override raises `axios` from the SDK's pin of 1.20.0 to 1.22.0, which
+fixes GHSA-6746-99mh-37fc and GHSA-26pv-57r2-4g6r.
+
 The SDK is Apache-2.0 licensed as declared in its package manifest. The fixtures and the live driver use only public SDK exports.
 
 Contents:

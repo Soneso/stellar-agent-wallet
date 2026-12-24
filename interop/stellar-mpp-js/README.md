@@ -49,7 +49,10 @@ environment, and the check compares its whole content, provenance included.
 
 The harness uses a pnpm override for `ws` 8.23.1 because `viem` 2.57.2 pins
 `ws` 8.21.0; 8.23.0 is the first release with the security fix.
-`@stellar/stellar-sdk@16.4.1` pins `axios` 1.20.0 and does not depend on `toml`.
+It uses a pnpm override for `axios` 1.22.0 because `@stellar/stellar-sdk@16.4.1`
+pins `axios` 1.20.0; 1.21.0 is the first release with the fix for
+GHSA-6746-99mh-37fc, and 1.22.0 adds the fix for GHSA-26pv-57r2-4g6r.
+`@stellar/stellar-sdk@16.4.1` does not depend on `toml`.
 
 The upstream packages are MIT or Apache-2.0 licensed as declared in their package
 manifests. The fixture is generated solely through their public
