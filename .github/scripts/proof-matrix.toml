@@ -2860,7 +2860,7 @@ not_applicable = "This claim covers the admitted toolset payment path."
 [[claim]]
 id = "approval.contract_recipient_refused"
 family = "approval"
-statement = "a payment to a C contract recipient refuses with validation.contract_payment_unavailable, or validation.contract_payment_memo_unsupported for every memo form; a single contract transfer envelope refuses with validation.contract_payment_invalid without a valid asset, otherwise with validation.contract_payment_memo_unsupported when it carries a memo, validation.contract_payment_unavailable once proven for the asset, and validation.contract_payment_invalid when not proven; both refuse before any account read, approval, grant, nonce, signing or request"
+statement = "a payment verb or tool refuses a W recipient without a memo with validation.contract_payment_unavailable, a C recipient with any memo form with validation.contract_payment_memo_unsupported, and, where it takes an envelope, a contract call that is not the verified payment of its asset with validation.contract_payment_invalid; each refuses before any request, with no approval or grant stored and no signer key read"
 applies = ["prepare", "commit", "verb"]
 
 [[cell]]
@@ -2886,7 +2886,7 @@ not_applicable = "These tools take no payment recipient; their destination, if a
 [[claim]]
 id = "approval.contract_recipient_mainnet_first"
 family = "approval"
-statement = "on mainnet, an unadmitted or stale server and a refused mainnet mode answer a C contract recipient with their mainnet refusal, before the contract payment refusal"
+statement = "the mainnet refusal precedes the contract payment refusal: an unadmitted or stale server answers a commit to a W recipient and a commit with a transfer envelope that carries a memo, and the CLI answers a payment to a W recipient under a mainnet flag that does not match the profile or in a mainnet sign-only mode"
 applies = ["commit", "verb"]
 builds = "feature-on"
 
@@ -2895,6 +2895,7 @@ claim = "approval.contract_recipient_mainnet_first"
 rows = ["mcp.pay_commit", "mcp.toolset_pay_commit"]
 tests = [
   { package = "stellar-agent-mcp", target = "lib", name = "tools::toolsets_mainnet_tests::mainnet_refusals_precede_the_contract_payment_refusal", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::toolsets_mainnet_tests::mainnet_refusals_precede_the_muxed_contract_payment_refusal", builds = "feature-on" },
 ]
 
 [[cell]]

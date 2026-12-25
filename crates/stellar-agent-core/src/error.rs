@@ -1158,7 +1158,7 @@ pub enum ValidationError {
         /// The field name, never its rejected value.
         field: &'static str,
     },
-    /// A closed refusal from offline contract payment validation.
+    /// A closed refusal of a contract payment.
     #[error(transparent)]
     SacPayment(#[from] crate::sac_payment::SacPaymentError),
 

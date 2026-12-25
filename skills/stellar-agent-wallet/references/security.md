@@ -378,7 +378,7 @@ operator approves it out-of-band:
 stellar-agent approve --id <nonce> --profile <name>
 ```
 
-`approve` renders a wallet-controlled summary (the destination G- or M-strkey and asset
+`approve` renders a wallet-controlled summary (the destination G-, M- or C-strkey and asset
 are validated on deserialize so a hostile entry cannot inject terminal content).
 On standard testnet the operator confirms at the terminal, and the command records an
 HMAC-SHA256 attestation. On protected profiles consent also needs a fresh WebAuthn

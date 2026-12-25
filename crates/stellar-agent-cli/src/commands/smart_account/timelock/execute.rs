@@ -248,6 +248,7 @@ pub(super) async fn run(args: &ExecuteArgs) -> i32 {
             effects: None,
             audit: Some(std::sync::Arc::clone(&audit_writer)),
             now_ms,
+            sac_payment: None,
         },
     ) {
         Ok(recorder) => recorder,

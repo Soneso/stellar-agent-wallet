@@ -166,6 +166,7 @@ impl WalletServer {
                 approval_dir: None,
                 now_ms,
                 provenance: None,
+                sac_payment: None,
             },
             Some(&sequence_floor_hook),
         )
@@ -225,6 +226,8 @@ pub(super) struct CommitRecord<'a> {
     /// The provenance of the governing protected decision, which the pending
     /// audit row records; `None` on standard testnet.
     pub(super) provenance: Option<stellar_agent_core::protected::decision::ProtectedProvenance>,
+    /// The contract payment of the envelope being sent, when it is one.
+    pub(super) sac_payment: Option<stellar_agent_core::sac_payment::VerifiedSacPayment>,
 }
 
 /// Builds the recorder for one submission.
@@ -283,6 +286,7 @@ pub(super) fn build_recorder<'a>(
             provenance: None,
             pre_exposure_ledger: None,
             observation: None,
+            sac_payment: record.sac_payment,
         },
         receipts,
         Some(sizing),
@@ -515,7 +519,12 @@ where
             tombstone,
             sequence_floor: floor,
             deferred_approval: restricted,
+            sac_payment: record.sac_payment,
         };
+        let contract = prepared
+            .sac_payment
+            .as_ref()
+            .map(stellar_agent_core::sac_payment::VerifiedSacPayment::context);
         let request = stellar_agent_network::checked::resolve::TxSignRequest {
             context: guard.context(),
             consumer,
@@ -531,7 +540,7 @@ where
             store: &prepared.window,
             operation: operation.map(stellar_agent_network::operation_entry::next_attempt_link),
             restriction,
-            sac_payment_context: None,
+            sac_payment_context: contract,
         };
         if let Some(consume) = consume {
             consume(request.restriction.as_ref()).await?;
@@ -1051,6 +1060,7 @@ mod tests {
                     approval_dir: None,
                     now_ms: now,
                     provenance: None,
+                    sac_payment: None,
                 },
                 None,
             );
@@ -1449,6 +1459,7 @@ mod tests {
                 approval_dir: None,
                 now_ms: 0,
                 provenance: None,
+                sac_payment: None,
             },
             None,
         )
@@ -1485,6 +1496,7 @@ mod tests {
                 approval_dir: None,
                 now_ms: 0,
                 provenance: None,
+                sac_payment: None,
             },
             None,
         )
@@ -1520,6 +1532,7 @@ mod tests {
                 approval_dir: Some(dir.path().to_path_buf()),
                 now_ms: 0,
                 provenance: None,
+                sac_payment: None,
             },
             None,
         )
@@ -1654,6 +1667,7 @@ mod tests {
                         .then(|| f.server.resolve_approval_dir().unwrap()),
                     now_ms: stellar_agent_core::timefmt::now_unix_ms().unwrap(),
                     provenance: Some(decision.provenance()),
+                    sac_payment: None,
                 },
                 None,
                 None,
@@ -1783,6 +1797,7 @@ mod tests {
             approval_dir: None,
             now_ms: stellar_agent_core::timefmt::now_unix_ms().unwrap(),
             provenance: Some(decision.provenance()),
+            sac_payment: None,
         };
         let (capture, _capture_guard) =
             stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent"));
@@ -1848,12 +1863,18 @@ mod tests {
         ApprovalAbove,
     }
 
+    /// The C address the policy of a contract payment on
+    /// [`protected_testnet_server`] admits, with the total cap [`CONTRACT_FEE_CAP`].
+    const CONTRACT_RECIPIENT: stellar_strkey::Contract = stellar_strkey::Contract([2; 32]);
+    const CONTRACT_FEE_CAP: u32 = 100_000;
+
     /// The server, its policy fixture, its RPC double, an unsigned payment of
     /// 17 stroops, and the source sequence the double answers.
     async fn protected_testnet_server(
         name: &str,
         tools: &[&str],
         payment_rule: PaymentRule,
+        contract_payment: bool,
     ) -> (
         crate::server::WalletServer,
         stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture,
@@ -1864,6 +1885,7 @@ mod tests {
         use crate::tools::common::tests::classic_floor_fixture::{ACCOUNT_SEQUENCE, FloorRpc};
         use stellar_agent_core::approval::protected_fixtures::{
             ALLOWED_DESTINATION, ENDPOINT_HOST, ORACLE_HOST, ProtectedConsentFixture,
+            with_contract_payments,
         };
         use stellar_agent_core::profile::{caip2::Caip2, name::ProfileNameSource};
         const SEED: [u8; 32] = [8; 32];
@@ -1929,7 +1951,12 @@ mod tests {
                 format!("[[rules]]{rule}\n")
             })
             .collect();
-        fixture.write_signed(&format!("{header}{rules}"));
+        let body = format!("{header}{rules}");
+        fixture.write_signed(&if contract_payment {
+            with_contract_payments(&body, &CONTRACT_RECIPIENT.to_string(), CONTRACT_FEE_CAP)
+        } else {
+            body
+        });
         fixture.enroll_agent(SEED);
         for key in [
             &fixture.profile().audit_log_hash_chain_key_id,
@@ -2008,7 +2035,8 @@ mod tests {
         const NAME: &str = "mcp-testnet-write";
         let now_ms = stellar_agent_network::clock::now_ms().unwrap();
         let (server, _fixture, rpc, envelope, _) =
-            protected_testnet_server(NAME, &["stellar_pay_commit"], PaymentRule::Allow).await;
+            protected_testnet_server(NAME, &["stellar_pay_commit"], PaymentRule::Allow, false)
+                .await;
         let evidence = server.write_evidence().unwrap();
         let xdr = envelope.envelope_xdr();
         let operation = server
@@ -2080,6 +2108,7 @@ mod tests {
                     approval_dir: None,
                     now_ms,
                     provenance: Some(decision.provenance()),
+                    sac_payment: None,
                 },
                 None,
                 None,
@@ -2133,6 +2162,7 @@ mod tests {
                 } else {
                     PaymentRule::AllowAboveFloor
                 },
+                false,
             )
             .await;
             let attestation = &fixture.profile().attestation_key_id;
@@ -2448,7 +2478,8 @@ mod tests {
                 let prepared_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
                 let clock = FrozenInstant::at(prepared_ms);
                 let (server, fixture, rpc, envelope, source_sequence) =
-                    protected_testnet_server("operator", &[tool, &commit], payment_rule).await;
+                    protected_testnet_server("operator", &[tool, &commit], payment_rule, false)
+                        .await;
                 let case = classic_case(tool, &envelope);
                 let prepared = prepare_classic(&server, tool, &case.args).await;
                 let data = &prepared["data"];
@@ -2544,6 +2575,136 @@ mod tests {
                     1,
                     "{context}"
                 );
+            }
+        }
+    }
+
+    /// A protected testnet payment to a C address signs the approved
+    /// transaction with only another sequence and deadline. After the
+    /// preparation the primary reports other fees, and no route simulates or
+    /// asks for fee statistics again, also when the wallet chose the fee.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn contract_payment_signs_the_approved_bytes() {
+        use crate::tools::common::tests::{
+            FrozenInstant, attest_with,
+            classic_floor_fixture::{ACCOUNT_SEQUENCE, SAC_RESOURCE_FEE},
+        };
+        use crate::tools::mainnet_entry_refusal_tests::call_direct;
+        use crate::tools::x402_create_payment::approval_tests::value;
+        use stellar_agent_core::approval::{ApprovalKind, PendingApprovalStore};
+        use stellar_agent_test_support::{
+            rpc_requests, sent_envelopes, xdr_fixtures::sac_payment_answer,
+        };
+        use stellar_xdr::{Limits, Preconditions, ReadXdr as _, TransactionEnvelope};
+
+        let transaction = |xdr: &str| {
+            let TransactionEnvelope::Tx(envelope) =
+                TransactionEnvelope::from_xdr_base64(xdr, Limits::none()).unwrap()
+            else {
+                panic!("a V1 envelope");
+            };
+            envelope
+        };
+        for fee in [None, Some("auto"), Some("200")] {
+            for by_envelope in [false, true] {
+                let context = format!("fee {fee:?}, envelope {by_envelope}");
+                stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test("operator");
+                let prepared_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+                let clock = FrozenInstant::at(prepared_ms);
+                let (server, fixture, rpc, envelope, source_sequence) = protected_testnet_server(
+                    "operator",
+                    &["stellar_pay", "stellar_pay_commit"],
+                    PaymentRule::RequireApproval,
+                    true,
+                )
+                .await;
+                let mut args = payment_args(&envelope);
+                args["destination"] = CONTRACT_RECIPIENT.to_string().as_str().into();
+                args["business_id"] = "contract-approved-bytes".into();
+                if let Some(fee) = fee {
+                    args["fee"] = fee.into();
+                }
+                let prepared = value(&call_direct(&server, "stellar_pay", args.clone()).await);
+                assert_eq!(prepared["ok"], true, "{context}: {prepared}");
+                let data = &prepared["data"];
+                let approved_xdr = data["envelope_xdr"].as_str().unwrap();
+                let approved = transaction(approved_xdr);
+                let bid = if fee == Some("200") { 200 } else { 100 };
+                assert_eq!(approved.tx.fee, SAC_RESOURCE_FEE + bid, "{context}");
+                let summary = &data["approval"]["summary"];
+                for (field, stroops) in [
+                    ("simulated_fee_stroops", SAC_RESOURCE_FEE + bid),
+                    ("inclusion_bid_stroops", bid),
+                    ("resource_fee_stroops", SAC_RESOURCE_FEE),
+                    ("total_fee_cap_stroops", CONTRACT_FEE_CAP),
+                ] {
+                    assert_eq!(summary[field], stroops.to_string(), "{context}: {field}");
+                }
+                let nonce = data["approval"]["approval_nonce"].as_str().unwrap();
+                let entry = PendingApprovalStore::open(fixture.store_path())
+                    .unwrap()
+                    .get(nonce)
+                    .unwrap()
+                    .clone();
+                let ApprovalKind::PaymentSimulated {
+                    envelope_xdr_b64, ..
+                } = &entry.kind
+                else {
+                    panic!("{context}: a payment approval");
+                };
+                assert_eq!(envelope_xdr_b64, approved_xdr, "{context}: stored entry");
+                args["approval_nonce"] = nonce.into();
+                args["approval_attestation"] =
+                    attest_with(&server, &entry, "operator", "stellar:testnet", true).into();
+                let mut committed_ms = prepared_ms;
+                if by_envelope {
+                    for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
+                        args[field] = data[field].clone();
+                    }
+                } else {
+                    committed_ms += 200_000;
+                    clock.set(committed_ms);
+                    source_sequence.fetch_add(5, std::sync::atomic::Ordering::SeqCst);
+                }
+                wiremock::Mock::given(|request: &wiremock::Request| {
+                    let body: serde_json::Value = request.body_json().unwrap();
+                    body["method"] == "simulateTransaction" || body["method"] == "getFeeStats"
+                })
+                .respond_with(|request: &wiremock::Request| {
+                    let body: serde_json::Value = request.body_json().unwrap();
+                    let result = sac_payment_answer(
+                        body["method"].as_str().unwrap(),
+                        &body,
+                        SAC_RESOURCE_FEE + 1,
+                        2000,
+                    );
+                    wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "jsonrpc": "2.0", "id": body["id"], "result": result
+                    }))
+                })
+                .with_priority(1)
+                .expect(0)
+                .named("a new simulation or new fee statistics after the approval")
+                .mount(&rpc)
+                .await;
+
+                let answer = value(&call_direct(&server, "stellar_pay_commit", args).await);
+                assert_eq!(answer["ok"], true, "{context}: {answer}");
+                let requests = rpc_requests(&rpc).await;
+                let sent: Vec<_> = sent_envelopes(&requests).collect();
+                assert_eq!(sent.len(), 1, "{context}");
+                let sent = transaction(sent[0]);
+                assert_eq!(sent.signatures.len(), 1, "{context}");
+                let mut expected = approved.tx;
+                expected.seq_num.0 = ACCOUNT_SEQUENCE + if by_envelope { 1 } else { 6 };
+                let Preconditions::Time(bounds) = &mut expected.cond else {
+                    panic!("{context}: time bounds");
+                };
+                bounds.max_time.0 = committed_ms / 1_000 + 120;
+                assert_eq!(sent.tx, expected, "{context}");
             }
         }
     }

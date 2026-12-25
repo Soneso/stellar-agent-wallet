@@ -812,7 +812,7 @@ async fn begin_attempt_commits_sending_before_the_signature() {
 
 /// The first attempt of the record under `business_id` in `state`, and
 /// the authorization that attempt links, when both exist.
-fn attempt_and_intent(state: &Value, business_id: &str) -> Option<(Value, Value)> {
+pub(super) fn attempt_and_intent(state: &Value, business_id: &str) -> Option<(Value, Value)> {
     let record = state["operations"]["records"]
         .as_array()?
         .iter()
@@ -1246,7 +1246,6 @@ async fn compacted_run(
     ClassicRun,
     std::sync::Arc<stellar_agent_network::clock::TestClockGuard>,
 ) {
-    use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
     let id = business_id.to_owned();
     let run = ClassicRun::with(
         tool,
@@ -1268,6 +1267,19 @@ async fn compacted_run(
             bounds.max_time.0 -= 1;
         }
     });
+    compact(run).await
+}
+
+/// Ends the commit of `run` as `not_sent` before any send, and holds the clock
+/// past the terminal retention. The guard holds the clock.
+async fn compact(
+    run: ClassicRun,
+) -> (
+    ClassicRun,
+    std::sync::Arc<stellar_agent_network::clock::TestClockGuard>,
+) {
+    use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
+    let tool = run.tool;
     let business_id = run.args["business_id"].as_str().unwrap().to_owned();
     let business_id = business_id.as_str();
     // Advance the authorization clock during the pre-sign oracle observation
@@ -1535,6 +1547,60 @@ async fn a_commit_retried_under_a_tombstone_of_an_explicit_fee_replays() {
         assert_eq!(run.control.methods(), BEFORE_LOOKUP, "{tool:?}");
         assert_eq!(Effects::of(&run.f), before, "{tool:?}");
     }
+}
+
+/// A contract payment retried with its prepared envelope under its tombstone
+/// answers with the stored operation, for a preparation without a fee and for
+/// one with an explicit fee. The bid is the envelope's fee less the resource
+/// fee, so the total alone matches neither.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(clock)]
+#[serial_test::serial]
+async fn a_contract_commit_retried_under_its_tombstone_replays() {
+    for fee in [None, Some("137")] {
+        let run = super::canonical_commit_tests::contract_run(fee).await;
+        let (run, _clock) = compact(run).await;
+        let before = Effects::of(&run.f);
+        let result = run.commit().await;
+        assert_eq!(result["data"]["status"], "replayed", "{fee:?}: {result}");
+        assert_eq!(
+            result["data"]["operation"]["state"], "not_sent",
+            "{fee:?}: {result}"
+        );
+        assert_eq!(run.control.methods(), BEFORE_LOOKUP, "{fee:?}");
+        assert_eq!(Effects::of(&run.f), before, "{fee:?}");
+    }
+}
+
+/// The envelope of a contract payment supplies no fee to a commit for a G
+/// address. Its bid equals the explicit fee of the compacted classic payment,
+/// and the call names every other term of that payment, yet it conflicts.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(clock)]
+#[serial_test::serial]
+async fn a_contract_envelope_matches_no_classic_tombstone() {
+    use stellar_agent_core::{approval, profile::caip2::Caip2, sac_payment::SacPaymentContext};
+    use stellar_xdr::WriteXdr as _;
+    let run = ClassicRun::with(
+        Tool::Pay,
+        |raw| raw,
+        |_| {},
+        |args| args["fee"] = json!("137"),
+    )
+    .await;
+    let (run, _clock) = compact(run).await;
+    let context = SacPaymentContext::new(Caip2::Mainnet, approval::IntentAsset::Native).unwrap();
+    let mut transfer = approval::fixtures::sac_transfer(&context);
+    transfer.tx.fee = 500_137;
+    let mut args = run.args.clone();
+    args["envelope_xdr"] = json!(
+        stellar_xdr::TransactionEnvelope::Tx(transfer)
+            .to_xdr_base64(stellar_xdr::Limits::none())
+            .unwrap()
+    );
+    assert_closed_payment(&run.commit_with(args).await);
 }
 
 /// The identities a commit's envelope carries are those of its tool's kind

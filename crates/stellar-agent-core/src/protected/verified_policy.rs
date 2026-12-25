@@ -198,6 +198,23 @@ impl VerifiedPolicy {
         }
     }
 
+    /// [`Self::for_test`] without rules, for a check that reads no policy fact.
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[must_use]
+    pub fn empty_for_test() -> Self {
+        use crate::policy::v1::{PolicyDocument, ScopeId};
+        let document = PolicyDocument {
+            version: 1,
+            scope: ScopeId::AllProfiles,
+            rules: Vec::new(),
+            signature: None,
+        };
+        Self::for_test(
+            [0; 32],
+            Arc::new(PolicyEngineV1::new(document, "empty".to_owned())),
+        )
+    }
+
     /// This policy's provenance and mainnet section over `engine`, for
     /// fixtures whose rules the mainnet validator does not admit.
     #[cfg(any(test, feature = "test-helpers"))]

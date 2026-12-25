@@ -9,6 +9,7 @@ use stellar_xdr::*;
 
 use crate::approval::IntentAsset;
 use crate::asset_id::{CanonicalAsset, ClassicAssetPayload, pack_classic_asset};
+use crate::envelope_decode::{EnvelopeReadError, read_envelope};
 use crate::error::{ValidationError, WalletError};
 use crate::profile::caip2::Caip2;
 
@@ -82,8 +83,10 @@ impl std::fmt::Display for SacPaymentContext {
 /// Closed, safe contract-payment refusal reasons.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SacPaymentError {
-    /// This payment surface cannot execute contract payments.
-    #[error("Contract payments are not available on this payment surface.")]
+    /// The recipient is a W muxed contract address.
+    #[error(
+        "Payments to a W muxed contract address are not supported. Pay the C contract address."
+    )]
     Unavailable,
     /// A SourceAccount witness is unavailable.
     #[error("A contract payment SourceAccount witness is not available.")]
@@ -103,9 +106,7 @@ pub enum SacPaymentError {
         key_sha256: [u8; 32],
     },
     /// The network forbids a memo on this invocation.
-    #[error(
-        "The network rejects a memo on a contract invocation. Use a W address to carry an id on a network at protocol 30 or later. W payments are not available in this implementation."
-    )]
+    #[error("The network rejects a memo on a contract invocation. Remove the memo.")]
     MemoUnsupported,
     /// The active policy must consent to a total fee cap.
     #[error("A signed total contract transfer fee cap is required.")]
@@ -302,12 +303,14 @@ impl VerifiedSacPayment {
     }
 
     /// The full C recipient.
-    pub(crate) fn destination(&self) -> String {
+    #[must_use]
+    pub fn destination(&self) -> String {
         format!("{}", stellar_strkey::Contract(self.recipient.0.0))
     }
 
     /// The transfer amount in stroops.
-    pub(crate) fn amount_stroops(&self) -> i64 {
+    #[must_use]
+    pub fn amount_stroops(&self) -> i64 {
         self.amount
     }
 
@@ -321,7 +324,8 @@ impl VerifiedSacPayment {
 }
 
 /// Whether `text` is a canonical C contract strkey.
-pub(crate) fn is_canonical_contract(text: &str) -> bool {
+#[must_use]
+pub fn is_canonical_contract(text: &str) -> bool {
     stellar_strkey::Contract::from_string(text).is_ok_and(|key| format!("{key}") == text)
 }
 
@@ -365,57 +369,61 @@ fn transfer_parts(tx: &Transaction) -> Option<TransferParts<'_>> {
     Some((op, host, invoke, payer, recipient, amount))
 }
 
-/// Whether the envelope is a v1 transaction with exactly one
-/// `transfer(Account, Contract, I128)` invocation of any contract.
+/// Refuses a payment request to a canonical W muxed contract, and one to a
+/// canonical C contract that carries a memo.
 ///
-/// A payment surface evaluates every such envelope as a payment.
-pub(crate) fn is_transfer_shaped(envelope_xdr: &str) -> bool {
-    matches!(
-        crate::envelope_decode::read_envelope(envelope_xdr),
-        Ok(TransactionEnvelope::Tx(envelope)) if transfer_parts(&envelope.tx).is_some()
-    )
-}
-
-/// Refuses a payment request whose destination is a canonical C contract or W
-/// muxed contract.
-///
-/// No payment surface executes a contract payment. Other destinations pass,
-/// and their own checks still apply.
+/// Other destinations pass, and their own checks still apply.
 ///
 /// # Errors
 /// `validation.contract_payment_memo_unsupported` when `memo` is set,
 /// otherwise `validation.contract_payment_unavailable`.
 pub fn refuse_contract_destination(destination: &str, memo: bool) -> Result<(), SacPaymentError> {
-    if !is_canonical_contract(destination) && !is_canonical_muxed_contract(destination) {
-        return Ok(());
+    let muxed = is_canonical_muxed_contract(destination);
+    if memo && (muxed || is_canonical_contract(destination)) {
+        return Err(SacPaymentError::MemoUnsupported);
     }
-    Err(if memo {
-        SacPaymentError::MemoUnsupported
-    } else {
-        SacPaymentError::Unavailable
-    })
+    if muxed {
+        return Err(SacPaymentError::Unavailable);
+    }
+    Ok(())
 }
 
-/// Refuses an envelope a payment surface evaluates as a contract transfer.
+/// Classifies an envelope a payment surface receives by its contract calls.
 ///
-/// An envelope that is not one `transfer(Account, Contract, I128)`
-/// invocation passes. Such a transfer never falls back to opaque signing: it
-/// refuses with the verifier's reason, or once proven for `context`, with
-/// `Unavailable`.
+/// An envelope with an `InvokeHostFunction` operation, also one in a v0
+/// transaction or inside a fee bump, passes only as one verified transfer for
+/// `context`. Every other envelope gives `None`, and so does text that is not
+/// readable XDR, which the signer refuses under the same decode limits.
 ///
 /// # Errors
-/// The closed reason of [`verify_sac_payment`],
-/// `validation.contract_payment_invalid` without a context, and
-/// `validation.contract_payment_unavailable` for a verified transfer.
-pub fn refuse_contract_transfer(
+/// `validation.contract_payment_memo_unsupported` for one transfer with a
+/// memo. `validation.contract_payment_invalid` for every other contract call,
+/// for any contract call without a context, and for an envelope above the
+/// input limit.
+pub fn verify_contract_call(
     envelope_xdr: &str,
     context: Option<&SacPaymentContext>,
-) -> Result<(), SacPaymentError> {
-    if !is_transfer_shaped(envelope_xdr) {
-        return Ok(());
+) -> Result<Option<VerifiedSacPayment>, SacPaymentError> {
+    let envelope = match read_envelope(envelope_xdr) {
+        Ok(envelope) => envelope,
+        Err(EnvelopeReadError::InputTooLong) => return Err(SacPaymentError::Invalid),
+        Err(EnvelopeReadError::Xdr(_)) => return Ok(None),
+    };
+    let operations = match &envelope {
+        TransactionEnvelope::TxV0(v0) => &v0.tx.operations,
+        TransactionEnvelope::Tx(v1) => &v1.tx.operations,
+        TransactionEnvelope::TxFeeBump(bump) => {
+            let FeeBumpTransactionInnerTx::Tx(inner) = &bump.tx.inner_tx;
+            &inner.tx.operations
+        }
+    };
+    if !operations
+        .iter()
+        .any(|op| matches!(op.body, OperationBody::InvokeHostFunction(_)))
+    {
+        return Ok(None);
     }
-    verify(envelope_xdr, context.ok_or(SacPaymentError::Invalid)?)?;
-    Err(SacPaymentError::Unavailable)
+    verify(envelope, context.ok_or(SacPaymentError::Invalid)?).map(Some)
 }
 
 /// Proves a single classic-asset transfer from a G payer to a C recipient.
@@ -430,24 +438,23 @@ pub fn verify_sac_payment(
     envelope_xdr: &str,
     context: &SacPaymentContext,
 ) -> Result<VerifiedSacPayment, WalletError> {
-    Ok(verify(envelope_xdr, context)?)
+    let envelope = read_envelope(envelope_xdr).map_err(|_| SacPaymentError::Invalid)?;
+    Ok(verify(envelope, context)?)
 }
 
 fn verify(
-    envelope_xdr: &str,
+    envelope: TransactionEnvelope,
     context: &SacPaymentContext,
 ) -> Result<VerifiedSacPayment, SacPaymentError> {
-    let TransactionEnvelope::Tx(envelope) = crate::envelope_decode::read_envelope(envelope_xdr)
-        .map_err(|_| SacPaymentError::Invalid)?
-    else {
+    let TransactionEnvelope::Tx(envelope) = envelope else {
         return Err(SacPaymentError::Invalid);
     };
     let tx = envelope.tx;
+    let (op, host, invoke, payer, recipient, amount) =
+        transfer_parts(&tx).ok_or(SacPaymentError::Invalid)?;
     if tx.memo != Memo::None {
         return Err(SacPaymentError::MemoUnsupported);
     }
-    let (op, host, invoke, payer, recipient, amount) =
-        transfer_parts(&tx).ok_or(SacPaymentError::Invalid)?;
     let AccountId(PublicKey::PublicKeyTypeEd25519(payer_key)) = payer;
     if tx.source_account != MuxedAccount::Ed25519(payer_key.clone()) {
         return Err(SacPaymentError::Invalid);

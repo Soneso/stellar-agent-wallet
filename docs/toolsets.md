@@ -294,9 +294,12 @@ resolver, never the ungated path. The gated resolver enforces, in order:
    `toolset.gated_missing_envelope`. The caller's `asset` and its `amount` or
    `amount_in_stroops` are then validated; an invalid or missing value refuses
    before any approval is queued.
-2. The handler decodes `envelope_xdr` and requires one payment to a G or M
-   destination; another envelope refuses with `simulation.divergence`. It then
-   loads the profile's attestation key and the installation's pin key.
+2. The handler decodes `envelope_xdr` and requires one payment to a G, M or C
+   destination. A payment to a C address with a memo refuses with
+   `validation.contract_payment_memo_unsupported`, another contract call with
+   `validation.contract_payment_invalid`, and any other envelope with
+   `simulation.divergence`. The handler then loads the profile's
+   attestation key and the installation's pin key.
 3. The pin record verifies under the installation's pin key, and the on-disk
    `TOOLSET.md` matches the digest it records.
 4. The four-part check against the gated matrix: the toolset declares `sign-payment`,
@@ -424,19 +427,14 @@ authorization leaves the operation authorized and unsent. Retries and repeats
 then refuse `network.protected_authorization_refused` and send nothing until the
 authorization expires.
 
-A payment action to a C contract or W muxed contract recipient refuses before
-the outer gate, the
-first-invoke grant, and any approval, nonce, or request. Its code is
-`validation.contract_payment_unavailable`, or
-`validation.contract_payment_memo_unsupported` when a memo is present. A
-`stellar_pay_commit` envelope holding one `transfer(Account, Contract, I128)`
-invocation is a payment. Without a valid `asset` argument it refuses with
-`validation.contract_payment_invalid`. Otherwise it refuses with
-`validation.contract_payment_memo_unsupported` when it carries a memo,
-`validation.contract_payment_unavailable` once proven for `asset`, and
-`validation.contract_payment_invalid` when not proven. On mainnet the
-admission, freshness, and chain refusals of the payment action come first; the
-contract refusal follows them.
+A C destination is paid through the asset's contract. An envelope with any
+other contract call is refused with `validation.contract_payment_invalid`, a
+memo with `validation.contract_payment_memo_unsupported`, and a W address with
+`validation.contract_payment_unavailable`.
+These refusals come before the outer gate, the first-invoke grant, and any
+approval, nonce, or request. On mainnet the admission, freshness, and chain
+refusals of the payment action come first. A grant for a C recipient names the
+complete C address. A grant for a G or M recipient never covers it.
 
 ### Grant and installation locks
 

@@ -763,9 +763,8 @@ pub struct TxSignRequest<'a, C: CheckedChain = Mainnet> {
     /// end. The minted authorization owns it until submission starts;
     /// submission retains it until it returns.
     pub restriction: Option<super::restriction::ToolsetRestriction>,
-    /// The asset and network a contract transfer envelope is proven for.
-    /// Such an envelope refuses before any request: verified with
-    /// `validation.contract_payment_unavailable`, otherwise with its closed
+    /// The asset and network a contract payment envelope is proven for. Every
+    /// other contract call refuses before any request with its closed
     /// contract payment reason. It carries no authority.
     pub sac_payment_context: Option<&'a stellar_agent_core::sac_payment::SacPaymentContext>,
 }
@@ -1321,7 +1320,7 @@ mod checks {
             witness::{ApprovalDisposition, ApprovalFacts, ApprovalWitness},
         },
         cross_check::{
-            CrossCheckRequirement, CrossCheckSkip, CrossCheckValue, ThresholdSet,
+            CrossCheckRequirement, CrossCheckSkip, CrossCheckValue, ThresholdSet, WitnessEntry,
             cross_check_requirement_for_requirements,
         },
         error::{NetworkError, WalletError, WitnessUnavailableReason},
@@ -1332,6 +1331,7 @@ mod checks {
         },
         profile::{caip2::Caip2, schema::same_provider_host},
         protected::{enablement::normalize_endpoint_host, verified_policy::ProtectionsBody},
+        sac_payment::SacPaymentError,
     };
 
     pub(super) fn descriptor<C: CheckedChain>(
@@ -1514,6 +1514,7 @@ mod checks {
         body: &ProtectionsBody,
         value: CrossCheckValue<'_>,
         memo: bool,
+        contract: bool,
         content: [u8; 32],
         witness: Option<&CrossCheckWitness>,
     ) -> Result<(), CheckedAuthorizationError> {
@@ -1536,7 +1537,12 @@ mod checks {
                 _ => P::WitnessOracleMissing,
             })
         })?;
+        let unavailable =
+            CheckedAuthorizationError::ContractPayment(SacPaymentError::WitnessUnavailable);
         match requirement {
+            CrossCheckRequirement::Required if witness.is_none() && contract => {
+                return Err(unavailable);
+            }
             CrossCheckRequirement::Required => require(witness.is_some(), P::WitnessRequired)?,
             CrossCheckRequirement::Skipped(CrossCheckSkip::NoThresholdForAsset) => {
                 return Err(refused(P::WitnessThresholdMissing));
@@ -1547,6 +1553,14 @@ mod checks {
             CrossCheckRequirement::NotRequired => {}
         }
         if let Some(witness) = witness {
+            // A contract payment needs the payer's account and the simulation.
+            if contract
+                && ![WitnessEntry::SourceAccount, WitnessEntry::SorobanSimulation]
+                    .iter()
+                    .all(|kind| witness.kinds().contains(kind))
+            {
+                return Err(unavailable);
+            }
             require(witness.subject() == Some(content), P::WitnessSubject)?;
             require(
                 !same_provider_host(witness.authority(), context.authority()),
@@ -1941,7 +1955,9 @@ mod enabled {
         approval::{store::governing_ttl_ms, subject::approval_subject_classic},
         asset_id::CanonicalAsset,
         cross_check::CrossCheckValue,
-        envelope_decode::{MemoKind, decode_authoritative_args, payment_memo_shape},
+        envelope_decode::{
+            MemoKind, decode_authoritative_args, decode_pay_args_with_context, payment_memo_shape,
+        },
         error::{FeeSource, NetworkError},
         policy::{
             Evaluation, PolicyEngine, PolicyEvaluationInputs, PolicyEvaluationSnapshot,
@@ -2126,7 +2142,7 @@ mod enabled {
         let Some(link) = req.operation else {
             return Ok(None);
         };
-        let (slot, predecessor, execution_end_ms) =
+        let (slot, retained, predecessor, execution_end_ms) =
             OperationStatus::new(req.store, req.context.profile())
                 .intent_for_resolution(link.operation_id)
                 .map_err(crate::checked::refusal::store_error)?;
@@ -2153,16 +2169,19 @@ mod enabled {
             req.unsigned_envelope_xdr,
             &CanonicalCheck {
                 intent: &intent,
+                policy: req.policy,
+                retained_envelope: retained.as_deref(),
                 fee_cap_stroops: fee_cap,
                 now_ms,
                 claim_entry: claim_entry.as_ref(),
             },
         )
-        .map_err(|refusal| {
-            refused(match refusal {
-                CanonicalRefusal::Mismatch(_) => P::IntentDivergence,
-                _ => P::IntentMismatch,
-            })
+        .map_err(|refusal| match refusal {
+            CanonicalRefusal::Mismatch(_) => refused(P::IntentDivergence),
+            CanonicalRefusal::ContractPayment(reason) => {
+                CheckedAuthorizationError::ContractPayment(reason)
+            }
+            _ => refused(P::IntentMismatch),
         })?;
         Ok(Some(CanonicalResolution {
             digest: *matched.digest.as_bytes(),
@@ -2196,19 +2215,21 @@ mod enabled {
             TransactionEnvelope::TxFeeBump(_) => return Err(refused(P::FeeBumpRefused)),
             _ => return Err(refused(P::EnvelopeShape)),
         };
-        if decoder_tool == "stellar_pay_commit" {
-            stellar_agent_core::sac_payment::refuse_contract_transfer(
-                req.unsigned_envelope_xdr,
-                req.sac_payment_context,
-            )
-            .map_err(CheckedAuthorizationError::ContractPayment)?;
+        let args = if decoder_tool == "stellar_pay_commit" {
+            decode_pay_args_with_context(req.unsigned_envelope_xdr, req.sac_payment_context)
+                .map_err(CheckedAuthorizationError::ContractPayment)?
+        } else {
+            decode_authoritative_args(req.unsigned_envelope_xdr, decoder_tool)
         }
-        let args = decode_authoritative_args(req.unsigned_envelope_xdr, decoder_tool).map_err(
-            |error| {
-                *detail = Some(error.to_string());
-                refused(P::EnvelopeShape)
-            },
-        )?;
+        .map_err(|error| {
+            *detail = Some(error.to_string());
+            refused(P::EnvelopeShape)
+        })?;
+        // The decoder above admits a contract call only as one verified payment.
+        let contract = matches!(
+            tx.tx.operations.first().map(|operation| &operation.body),
+            Some(OperationBody::InvokeHostFunction(_))
+        );
         require(tx.signatures.is_empty(), P::EnvelopePreSigned)?;
         let chain_deadline = check_classic_deadline(&tx.tx.cond, now).map_err(refused)?;
         let chain_deadline_ms = chain_deadline
@@ -2231,13 +2252,16 @@ mod enabled {
             req.signer.public_key(),
         )?;
         let source = &identity.source;
-        crate::fees::check_classic_fee_cap_signed(
-            tx.tx.fee,
-            FeeSource::Envelope,
-            req.context.profile(),
-            Some(body.classic_max_fee_per_op_stroops),
-        )
-        .map_err(|_| refused(P::FeeAboveCap))?;
+        // The canonical match checks a contract payment's total fee instead.
+        if !contract {
+            crate::fees::check_classic_fee_cap_signed(
+                tx.tx.fee,
+                FeeSource::Envelope,
+                req.context.profile(),
+                Some(body.classic_max_fee_per_op_stroops),
+            )
+            .map_err(|_| refused(P::FeeAboveCap))?;
+        }
         let requested = match (
             decoder_tool,
             args["asset_code"].as_str(),
@@ -2259,6 +2283,7 @@ mod enabled {
             now,
         )
         .await?;
+        require(!contract || canonical.is_some(), P::IntentMismatch)?;
         let descriptor = descriptor(req.context, policy_tool);
         let engine = req.policy.engine();
         let mut floor_tools = vec![descriptor.clone()];
@@ -2342,17 +2367,26 @@ mod enabled {
                     asset,
                     base_units: amount,
                 });
-        let memo = if matches!(
-            identity.consumer,
-            CheckedConsumer::CliPay | CheckedConsumer::McpPay
-        ) {
+        let memo = if !contract
+            && matches!(
+                identity.consumer,
+                CheckedConsumer::CliPay | CheckedConsumer::McpPay
+            ) {
             let shape = payment_memo_shape(req.unsigned_envelope_xdr, decoder_tool)
                 .map_err(|_| refused(P::EnvelopeShape))?;
             shape.memo == MemoKind::None && !shape.destination_muxed
         } else {
             false
         };
-        witness(req.context, body, cross_value, memo, tx_hash, req.witness)?;
+        witness(
+            req.context,
+            body,
+            cross_value,
+            memo,
+            contract,
+            tx_hash,
+            req.witness,
+        )?;
         if let Some(resolution) = &canonical {
             crate::checked::canonical::require_witnessed_claim(&resolution.intent, req.witness)
                 .map_err(|error| {
@@ -2662,6 +2696,7 @@ mod enabled {
                     asset: &canonical,
                     base_units: amount,
                 },
+                false,
                 false,
                 digest,
                 req.witness,
@@ -3727,7 +3762,7 @@ mod tests {
     envelope_case!(operation_source_refuses, "operation_source", SourceAccount);
     envelope_case!(fee_above_cap_refuses, "fee", FeeAboveCap);
 
-    /// A contract transfer for a payment consumer refuses with its closed
+    /// An unproven contract call for a payment consumer refuses with its closed
     /// reason before the endpoint, a record, a hold, or the signer, and the
     /// reason keeps its wire code through both error adapters. A trustline
     /// consumer keeps its shape refusal for the same envelope.
@@ -3750,11 +3785,6 @@ mod tests {
         let approval = f.approval(&f.envelope, f.now, 600_000);
         let authority = f.approval_authority(&approval);
         for (sac_context, consumer, expected) in [
-            (
-                Some(&native),
-                CheckedConsumer::CliPay,
-                CheckedAuthorizationError::ContractPayment(SacPaymentError::Unavailable),
-            ),
             (
                 None,
                 CheckedConsumer::McpPay,

@@ -76,6 +76,7 @@ mod tests {
                     &trustline_envelope(envelope, *b"USD\0", b""),
                     ClassicCliConsumer::Trustline,
                     500,
+                    None,
                 )
                 .unwrap();
             }
@@ -86,6 +87,7 @@ mod tests {
                 .unwrap(),
             consumer,
             500,
+            None,
         )
         .unwrap()
     }

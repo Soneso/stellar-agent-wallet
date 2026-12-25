@@ -1788,6 +1788,174 @@ async fn a_same_nonce_successor_admits_after_a_checked_non_inclusion() {
     }
 }
 
+/// A run that prepared a payment to a contract address, with `fee` when one is
+/// given, under rules that allow it. Its commit waits one second for an outcome.
+/// The double answers at once, so a longer wait gives no other outcome.
+pub(super) async fn contract_run(fee: Option<&str>) -> ClassicRun {
+    let contract = format!("{}", stellar_strkey::Contract([2; 32]));
+    let mut run = ClassicRun::build(
+        Tool::Pay,
+        None,
+        |raw| {
+            stellar_agent_core::approval::protected_fixtures::with_contract_payments(
+                &raw, &contract, 100_000,
+            )
+        },
+        |profile| profile.submit_timeout_seconds = Some(1),
+        |_| {},
+    )
+    .await;
+    for control in [&run.control, &run.oracle_control] {
+        control
+            .sac_resource_fee
+            .store(40_000, std::sync::atomic::Ordering::SeqCst);
+    }
+    run.args = Tool::Pay.prepare_args(&run.f);
+    run.args["destination"] = contract.into();
+    run.args["fee"] = json!(fee);
+    let prepared = wire(&Tool::Pay.prepare(&run.f.server, &run.args).await);
+    assert_eq!(prepared["ok"], true, "{prepared}");
+    for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
+        run.args[field] = prepared["data"][field].clone();
+    }
+    run
+}
+
+/// A contract payment whose answer is lost is sent once. After a restart, two
+/// retries that wait at the entry probe together answer with the open attempt.
+/// The recovery pass then commits a non-inclusion that no receipt
+/// acknowledges, because the receipt directory is read-only, and two such
+/// retries refuse. Once the receipt is written, the non-inclusion admits one
+/// successor, which sends after the acknowledgement is stored. The sends are
+/// counted over the whole test.
+///
+/// Unix only: the failed write comes from `ReadOnlyDir`.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(clock)]
+#[serial_test::serial]
+async fn contract_payment_lost_response_blocks_a_successor() {
+    use super::operation_replay_tests::attempt_and_intent;
+    use std::sync::atomic::Ordering;
+    let _wall = frozen_wallet_clock(stellar_agent_core::timefmt::now_unix_ms().unwrap());
+    let mut run = contract_run(None).await;
+    let contract = run.args["destination"].clone();
+    for control in [&run.control, &run.oracle_control] {
+        control.transaction_unknown.store(true, Ordering::SeqCst);
+        control.ledger_history.store(true, Ordering::SeqCst);
+    }
+    run.control.clear();
+    // `ClassicRun::commit_with` clears the counts, so every commit goes to the
+    // server directly.
+    let commit = async |run: &ClassicRun| {
+        wire(
+            &Tool::Pay
+                .commit(&run.f.server, nonce_free(run))
+                .await
+                .unwrap(),
+        )
+    };
+    let sends = |run: &ClassicRun| run.control.count("sendTransaction");
+    let lost = commit(&run).await;
+    assert_eq!(lost["error"]["code"], "submission.tx_timeout", "{lost}");
+    assert_eq!(sends(&run), 1, "the first send");
+
+    let retry_twice = async |run: &ClassicRun| {
+        // The double answers one request at a time, so a hook that waits for the
+        // second probe would keep it out. The first answer is due in an hour,
+        // and the second probe moves the clock of the double's runtime there.
+        const HELD_MS: u64 = 3_600_000;
+        let probes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let arrived = std::sync::Arc::clone(&probes);
+        let control = std::sync::Arc::clone(&run.control);
+        run.control.on_request(move |method| {
+            if method != "getNetwork" {
+                return;
+            }
+            match arrived.fetch_add(1, Ordering::SeqCst) {
+                0 => control.network_delay_ms.store(HELD_MS, Ordering::SeqCst),
+                1 => {
+                    control.network_delay_ms.store(0, Ordering::SeqCst);
+                    tokio::spawn(async {
+                        tokio::time::pause();
+                        tokio::time::advance(std::time::Duration::from_millis(HELD_MS)).await;
+                        tokio::time::resume();
+                    });
+                }
+                _ => {}
+            }
+        });
+        let (one, two) = tokio::join!(commit(run), commit(run));
+        *run.control.on_request.lock().unwrap() = None;
+        assert!(probes.load(Ordering::SeqCst) >= 2, "{one} {two}");
+        assert_eq!(sends(run), 1, "{one} {two}");
+        [one, two]
+    };
+    run.restart().unwrap();
+    for retry in retry_twice(&run).await {
+        assert_eq!(retry["data"]["status"], "replayed", "{retry}");
+        assert_eq!(retry["data"]["destination"], contract, "{retry}");
+    }
+    let open = stored_record(&run);
+    assert_eq!(open["state"], "sent_outcome_unknown", "{open}");
+
+    let max_time = open["attempts"][0]["exposure"]["identity"]["classic"]["max_time"]
+        .as_u64()
+        .unwrap();
+    let _clock = move_authorization_clock(&run, (max_time + 7) * 1_000);
+    let receipts = super::common::tests::mainnet::ReadOnlyDir::new(
+        &stellar_agent_core::profile::receipt::default_receipts_dir().unwrap(),
+    );
+    let other = wire(
+        &Tool::Pay
+            .prepare(&run.f.server, &Tool::Pay.prepare_args(&run.f))
+            .await,
+    );
+    let decided = stored_record(&run);
+    assert_eq!(decided["state"], "not_included", "{decided} {other}");
+    // The decision names the field only once a receipt acknowledges it.
+    let acknowledged = |attempt: &Value| {
+        attempt["decision"]
+            .as_object()
+            .unwrap_or_else(|| panic!("a decision: {attempt}"))
+            .get("projected")
+            .cloned()
+    };
+    assert_eq!(acknowledged(&decided["attempts"][0]), None, "{decided}");
+    for retry in retry_twice(&run).await {
+        assert_eq!(retry["error"]["code"], "recovery.retry_refused", "{retry}");
+    }
+    assert_eq!(
+        acknowledged(&stored_record(&run)["attempts"][0]),
+        None,
+        "a retry acknowledges nothing"
+    );
+    assert_eq!(view(&run).attempts, 1);
+
+    drop(receipts);
+    let successor = commit(&run).await;
+    assert_eq!(
+        successor["error"]["code"], "submission.tx_timeout",
+        "{successor}"
+    );
+    assert_eq!(sends(&run), 2, "{successor}");
+    let at_send = run.control.state_at_send.lock().unwrap()[1].clone();
+    let business_id = run.args["business_id"].as_str().unwrap();
+    let (attempt, _) = attempt_and_intent(&at_send, business_id).unwrap();
+    assert_eq!(
+        acknowledged(&attempt),
+        Some(true.into()),
+        "the acknowledgement is stored before the successor sends"
+    );
+    assert_eq!(
+        acknowledged(&stored_record(&run)["attempts"][0]),
+        Some(true.into()),
+        "the acknowledgement outlives the successor's timeout"
+    );
+    assert_eq!(view(&run).attempts, 2);
+}
+
 /// The negative rows of the same-nonce successor. Both endpoints answer the
 /// transaction as not found. With the mainnet clock 2 seconds before the
 /// first attempt's deadline, the recovery pass does not select the attempt:

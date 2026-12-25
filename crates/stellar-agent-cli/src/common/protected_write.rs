@@ -38,6 +38,7 @@ use stellar_agent_core::profile::Profile;
 use stellar_agent_core::profile::caip2::Caip2;
 use stellar_agent_core::profile::name::ResolvedProfileName;
 use stellar_agent_core::protected::oracle::require_protected_oracle;
+use stellar_agent_core::sac_payment::VerifiedSacPayment;
 use stellar_agent_network::checked::audit_readiness::audit_readiness;
 use stellar_agent_network::checked::resolve::{
     InvalidationStage, TxSignRequest, invalidate_unconsumed, resolve_canonical_tx_sign,
@@ -50,7 +51,7 @@ use stellar_agent_network::keyring::{EnrolledRole, enrolled_signer};
 use stellar_agent_network::operation_entry::preparation::RebuildInputs;
 use stellar_agent_network::operation_entry::{
     CanonicalRebuild, CanonicalRebuildRequest, begin_canonical_attempt, begin_classic_attempt,
-    next_attempt_link, preparation_intent, rebuild_canonical,
+    next_attempt_link, operation_payment_context, preparation_intent, rebuild_canonical,
 };
 use stellar_agent_network::operational::OperationalReport;
 use stellar_agent_network::payment::ConsentRecheck;
@@ -272,6 +273,11 @@ impl ProtectedSubmitted {
         self.rebuilt
             .as_ref()
             .map_or(stored, |rebuilt| rebuilt.fee_per_op_stroops)
+    }
+
+    /// The contract payment of the signed envelope. Only a rebuild signs one.
+    pub(crate) fn sac_payment(&self) -> Option<&VerifiedSacPayment> {
+        self.rebuilt.as_ref()?.sac_payment.as_ref()
     }
 
     /// The oracle outcome bound to the signed envelope: the rebuild's, else
@@ -500,9 +506,15 @@ where
 
     // Both decisions require a valid summary. Approval rules present it
     // during the passkey ceremony, whose store closes before recorder use.
-    let summary = ProtectedWriteSummary::from_envelope(unsigned_xdr, consumer, effective_cap)
-        .map_err(|e| Envelope::<()>::err(&e))?
-        .with_ledger(ledger);
+    let contract = operation_payment_context(operation);
+    let summary = ProtectedWriteSummary::from_envelope(
+        unsigned_xdr,
+        consumer,
+        effective_cap,
+        contract.as_ref(),
+    )
+    .map_err(|e| Envelope::<()>::err(&e))?
+    .with_ledger(ledger);
     let store_path = approval_store_dir()
         .map_err(|e| Envelope::<()>::err(&e))?
         .join(format!("{name}.toml"));
@@ -536,6 +548,7 @@ where
                 client,
                 deadline: stellar_agent_network::operational::readiness_deadline(),
                 intent: handle.intent(),
+                retained_envelope: handle.envelope_xdr(),
                 fee_choice: inputs.fee_choice,
                 default_fee_per_op_stroops: inputs.default_fee_per_op_stroops,
                 default_fee_source: inputs.default_fee_source.clone(),
@@ -611,6 +624,9 @@ where
         &readiness,
         cross_check_witness,
         &authority,
+        rebuilt
+            .as_ref()
+            .and_then(|rebuilt| rebuilt.sac_payment.clone()),
     )
     .map_err(|e| refused(context, PipelineStep::RecorderPreparation, &e, verb, None))?;
 
@@ -631,7 +647,7 @@ where
         store: &window_store,
         operation: Some(next_attempt_link(operation)),
         restriction: None,
-        sac_payment_context: None,
+        sac_payment_context: contract.as_ref(),
     };
     let resolver_refused = |e: CheckedAuthorizationError| {
         refused(

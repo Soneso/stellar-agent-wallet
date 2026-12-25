@@ -7,13 +7,14 @@
 //! oracle's error text is read for its presence only and never rendered.
 
 use super::{SorobanWitnessInputs, inputs::invalid_observation, unavailable};
+use crate::sac_payment::{PreparedSacPayment, SacSimulationData, check_sac_simulation};
 use crate::simulated_resources::decode_simulation_results;
 use stellar_agent_core::{
     cross_check::{WitnessEntry, WitnessField},
     error::{NetworkError, WalletError, WitnessUnavailableReason as Reason},
 };
 use stellar_rpc_client::SimulateTransactionResponse;
-use stellar_xdr::{ScVal, SorobanAuthorizationEntry, SorobanCredentials};
+use stellar_xdr::{ScVal, SorobanAuthorizationEntry, SorobanCredentials, TransactionExt};
 
 /// Ledgers the oracle's simulation ledger may trail the primary's.
 ///
@@ -123,13 +124,65 @@ pub(super) fn compare(
     )
 }
 
+/// Compares the oracle's simulation of a contract payment with the approved
+/// transaction `payment` holds.
+///
+/// 1. The answer passes [`check_sac_simulation`] for the payment's own call,
+///    which includes its `SourceAccount` authorization.
+/// 2. Its footprint and its restoration indices are the approved ones, in
+///    order. Its resource limits are not compared, because the fee cap bounds
+///    the loss and endpoints on different ledgers report other limits.
+/// 3. Its resource fee, the greater of the encoded and the reported one, lies
+///    in `1..=` the cap less the approved bid.
+///
+/// # Errors
+/// `simulation.divergence` naming the Soroban simulation and
+/// [`WitnessField::SimulationResult`] or [`WitnessField::ResourceFee`].
+pub(super) fn compare_source_simulation(
+    payment: &PreparedSacPayment,
+    oracle: &SimulateTransactionResponse,
+) -> Result<SacSimulationData, WalletError> {
+    let answer = check_sac_simulation(oracle, payment.payment.invoke())
+        .map_err(|_| divergence(WitnessField::SimulationResult))?;
+    let data = answer.transaction_data();
+    let same_entries = matches!(
+        &payment.payment.transaction().ext,
+        TransactionExt::V1(approved)
+            if approved.resources.footprint == data.resources.footprint && approved.ext == data.ext
+    );
+    if !same_entries {
+        return Err(divergence(WitnessField::SimulationResult));
+    }
+    let limit = payment
+        .cap_stroops
+        .checked_sub(payment.fee.inclusion_bid_stroops)
+        .ok_or_else(|| divergence(WitnessField::ResourceFee))?;
+    if !(1..=limit).contains(&answer.resource_stroops()) {
+        return Err(divergence(WitnessField::ResourceFee));
+    }
+    Ok(answer)
+}
+
+/// Refuses an oracle whose ledger trails the primary's by more than two
+/// ledgers. An oracle ahead of the primary passes.
+///
+/// # Errors
+/// `simulation.divergence` naming the Soroban simulation and
+/// [`WitnessField::LedgerSkew`].
+pub(super) fn check_ledger_lag(primary_ledger: u32, oracle_ledger: u32) -> Result<(), WalletError> {
+    if oracle_ledger.saturating_add(MAX_ORACLE_LAG_LEDGERS) < primary_ledger {
+        return Err(divergence(WitnessField::LedgerSkew));
+    }
+    Ok(())
+}
+
 /// Compares the oracle's ledger with the primary's simulation ledger and the
 /// signature expiration ledger derived from it, and refuses at the first
 /// disagreement.
 ///
-/// 1. `oracle_ledger` trails `primary_ledger` by at most two ledgers. An
-///    oracle ahead of the primary is bounded by check 2 alone: a retried
-///    answer arrives several ledgers after the primary's simulation.
+/// 1. [`check_ledger_lag`]. An oracle ahead of the primary is bounded by
+///    check 2 alone: a retried answer arrives several ledgers after the
+///    primary's simulation.
 /// 2. `oracle_ledger` lies before `expiration_ledger`.
 ///
 /// A primary that reports an inflated ledger fails check 1, so the signed
@@ -143,9 +196,7 @@ pub(super) fn compare_ledger(
     oracle_ledger: u32,
     expiration_ledger: u32,
 ) -> Result<(), WalletError> {
-    if oracle_ledger.saturating_add(MAX_ORACLE_LAG_LEDGERS) < primary_ledger {
-        return Err(divergence(WitnessField::LedgerSkew));
-    }
+    check_ledger_lag(primary_ledger, oracle_ledger)?;
     if oracle_ledger >= expiration_ledger {
         return Err(divergence(WitnessField::Expiration));
     }
@@ -174,8 +225,7 @@ pub(crate) mod tests {
         AccountId, ContractId, Hash, HostFunction, InvokeContractArgs, InvokeHostFunctionOp,
         Limits, Memo, MuxedAccount, Operation, OperationBody, Preconditions, PublicKey, ScAddress,
         ScSymbol, SequenceNumber, SorobanAddressCredentials, SorobanAuthorizedFunction,
-        SorobanAuthorizedInvocation, Transaction, TransactionExt, TransactionV1Envelope, Uint256,
-        VecM, WriteXdr,
+        SorobanAuthorizedInvocation, Transaction, TransactionV1Envelope, Uint256, VecM, WriteXdr,
     };
     use wiremock::matchers::{body_partial_json, method};
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -993,7 +1043,8 @@ pub(crate) mod tests {
 
     // ── Digest ───────────────────────────────────────────────────────────────
 
-    fn framed(out: &mut Vec<u8>, bytes: &[u8]) {
+    /// Appends `bytes` after their length as a big-endian `u32`.
+    pub(in crate::cross_check) fn framed(out: &mut Vec<u8>, bytes: &[u8]) {
         out.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_be_bytes());
         out.extend_from_slice(bytes);
     }

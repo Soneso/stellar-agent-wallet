@@ -448,7 +448,7 @@ payment arguments in `stellar_pay` and `stellar_pay_commit`. Copy
 `nonce`, `expires_at_unix_ms`, and `envelope_xdr` unchanged from the simulation
 response; replace the example expiry with its returned integer. The commit call
 signs and submits the payment. Its result carries `destination`, the complete
-G or M address the sent envelope pays, including the full muxed ID. When policy requires operator approval, the
+G, M or C address the sent envelope pays, including the full muxed ID. When policy requires operator approval, the
 simulation response carries `approval_nonce` in its `approval` object. The
 operator runs `stellar-agent approve --id <approval_nonce> --profile <name>` as
 the same local user as the server. The commit request then carries that nonce
@@ -474,11 +474,12 @@ rebuild the envelope from that intent with a fresh sequence and deadline, so
 `nonce`, `expires_at_unix_ms` and `envelope_xdr` are optional there and a
 commit after a server restart still proceeds. The rebuild pays the fee per
 operation of the envelope the preparation returned; a fee above the current
-caps refuses as it would on the presented envelope. The commit's other
+caps refuses as it would on the presented envelope. For a C address, the commit
+keeps the prepared transaction and changes only its sequence and deadline. The commit's other
 arguments must name the stored intent, or it refuses with
 `operation.business_id_conflict`, also after the operation ran. For a payment
-these are the source, the destination as supplied (a G account, or an M
-address with its ID), the asset, the amount and the memo. A payment through a
+these are the source, the destination as supplied (a G account, an M
+address with its ID, or a C address), the asset, the amount and the memo. A payment through a
 toolset, a commit of an operation recorded with its exact envelope, and every
 commit on standard testnet require all three fields; an omitted one answers the
 tool's fixed argument refusal.
@@ -488,10 +489,12 @@ sign a fresh candidate from the stored intent under the exact grant.
 A retried protected preparation, and a commit of an operation recorded with its
 exact envelope, use the retained envelope, including the original sequence.
 On resume, the four classic preparation tools use the stored fee for the cap, policy and balance checks.
-Fee selection still runs and supplies the percentile label of every tool but `stellar_claim`. A selection error
-still refuses the call. A high automatic bid alone cannot block a lower stored fee.
+Except for a payment to a C address, fee selection still runs, and a selection error still refuses the call.
+It supplies the percentile label of every tool but `stellar_claim`.
+A high automatic bid alone cannot block a lower stored fee.
 After `auto`, an explicit fee equal to the effective cap resumes at the stored
 fee with the label `explicit`. Any other explicit fee conflicts with that ID.
+For a C address, every explicit fee after `auto` conflicts.
 If the stored fee exceeds the cap, let the record's window end, then prepare
 under a new `business_id` with a fee within the cap.
 Before issuing approval or a nonce, the server checks the fee of the envelope
@@ -876,7 +879,7 @@ it just before their probe. The following reads are outside that deadline:
 
 | Prepare | Reads outside the shared deadline |
 | --- | --- |
-| `stellar_pay` | Destination account, fee selection, and SEP-29 memo requirement. |
+| `stellar_pay` | Destination account, fee selection, and SEP-29 memo requirement. For a C address: fee selection, the asset contract, and the simulation. |
 | `stellar_create_account` | Fee selection. |
 | `stellar_claim` | Claimable-balance entry, fee selection, and separate source trustline check. |
 | `stellar_trustline` | Fee selection. The issuer and the requested trustline share the source-account deadline. |
@@ -975,6 +978,7 @@ Claim checks the cap after policy, claimant, predicate and trustline checks.
 The message names where
 the fee came from: an auto-selected fee and its percentile, an explicit
 `fee` argument, the profile's `classic_fee_per_op_stroops`, the built-in default, or the envelope.
+The total contract transfer cap replaces this cap for a payment to a C address.
 On protected profiles, a missing required cap returns `validation.classic_fee_cap_required`.
 Resolver fee failures become `network.protected_authorization_refused`.
 
@@ -1028,9 +1032,9 @@ How a `RequireApproval` verdict is satisfied depends on the tool shape:
   is reported as `approval.revoked`. A verified approval whose queued consent
   row has no exact Delivered evidence is reported there as
   `approval.consent_undelivered`. On standard testnet, an entry whose stored
-  payment destination is not a canonical G account or M address, or whose
-  payment recovery binding is inconsistent, is reported as
-  `approval.entry_inconsistent`.
+  payment destination is not a canonical G or M address (classic payment) or C
+  address (contract payment), or whose payment recovery binding is inconsistent,
+  is reported as `approval.entry_inconsistent`.
 - One-shot signing verbs sign in a single call. If the policy returns
   `RequireApproval` for one of these tools, the call is refused fail-closed with
   `policy.approval_required_unsupported`; the wallet never signs without a
@@ -1259,23 +1263,25 @@ For `stellar_pay` and `stellar_pay_commit`:
 | `amount` | Use `"10 XLM"` for native or the exact, case-sensitive asset code for issued assets, such as `"10.5 USDC"` with `USDC:<issuer>`. |
 | `amount_in_stroops` | Raw base units without a unit label; mutually exclusive with `amount`. |
 
-A C contract or W muxed contract destination refuses with
-`validation.contract_payment_unavailable` before any request, approval, or
-nonce; with a memo it refuses with `validation.contract_payment_memo_unsupported`. A commit envelope holding one
-`transfer(Account, Contract, I128)` invocation is a payment, not an unknown
-envelope. Without a valid `asset` argument it refuses with
-`validation.contract_payment_invalid`. Otherwise it refuses with
-`validation.contract_payment_memo_unsupported` when it carries a memo, with
-the unavailable code once proven for `asset` on the server's network, and with
-`validation.contract_payment_invalid` when not proven. On mainnet,
-direct and toolset payments check admission and freshness before contract refusals.
+A C destination is paid through the asset's contract. An envelope with any
+other contract call is refused with `validation.contract_payment_invalid`, a
+memo with `validation.contract_payment_memo_unsupported`, and a W address with
+`validation.contract_payment_unavailable`.
+These refusals come before any account read, approval, or nonce. On mainnet,
+direct and toolset payments check admission and freshness first.
 Without `mainnet-write`, both steps return `network.mainnet_write_forbidden` at entry on mainnet.
+
+For a C destination, `fee` is the inclusion bid, and the total contract
+transfer cap limits the whole fee. The simulated fee is that total. The
+approval summary also shows the bid, the resource fee and the cap. A commit
+signs the prepared resource data. If a ledger entry it needs is archived or
+restored in the meantime, the payment fails, and you prepare a new operation.
 The SEP-43 transaction tools keep their own policy decision for such an
 envelope.
 
 | Tool | Purpose | Gating |
 | --- | --- | --- |
-| `stellar_pay` | Simulate a payment: build the Payment envelope, run the SEP-29 memo-required check, mint a single-use nonce. | No signing; no submission. Not annotated read-only (mints the single-use nonce the commit step consumes). |
+| `stellar_pay` | Simulate a payment: build the payment envelope, run the SEP-29 memo-required check for a G address, mint a single-use nonce. | No signing; no submission. Not annotated read-only (mints the single-use nonce the commit step consumes). |
 | `stellar_pay_commit` | Re-check the envelope, verify the nonce, sign from the keyring, submit. Protected commits of stored intent rebuild the signing envelope. Direct commits need no nonce; toolset commits verify the original invocation proof and retain the grant lease. | Signs and submits. Two-phase verb; approval spine. |
 | `stellar_create_account` | Simulate account creation: build the CreateAccount envelope, mint a single-use nonce. | No signing; no submission. Not annotated read-only (mints the single-use nonce the commit step consumes). |
 | `stellar_create_account_commit` | Re-check the envelope, verify the nonce, sign, submit. A protected commit of an intent stored under `business_id` rebuilds the envelope from that intent without the nonce. | Signs and submits. Two-phase verb; approval spine. |
@@ -1443,7 +1449,7 @@ A replay is a success result:
       "error_code": null
     },
     "next": "wait",
-    "destination": "<complete G or M destination>"
+    "destination": "<complete G, M or C destination>"
   }
 }
 ```

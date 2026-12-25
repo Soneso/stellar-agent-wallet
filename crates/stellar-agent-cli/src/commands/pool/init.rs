@@ -625,6 +625,7 @@ async fn initialize(
         audit: Some(audit.clone()),
         now_ms: stellar_agent_core::timefmt::now_unix_ms()
             .map_err(|error| unavailable(error.to_string()))?,
+        sac_payment: None,
     })?
     .with_witness(cross_check.witness());
     let recorder = InitRecorder {

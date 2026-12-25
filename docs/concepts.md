@@ -114,7 +114,8 @@ and evaluate the decoded fields before signing or broadcasting.
 An envelope that the decoder cannot classify into a sized shape follows the
 opaque-signing posture. Under a matched value rule, it refuses with
 `policy.deny.unsizable_value_effect` unless that rule sets
-`allow_opaque_signing = true`. `accounts create`'s Friendbot mode debits no
+`allow_opaque_signing = true`. That setting never permits an envelope with a
+contract call on `pay` or `claim`. `accounts create`'s Friendbot mode debits no
 wallet-held funds and needs no policy gate.
 
 `pay`, `claim`, and `accounts create` accept `--profile`. When neither

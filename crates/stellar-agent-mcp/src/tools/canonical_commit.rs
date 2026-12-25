@@ -13,6 +13,7 @@
 
 use rmcp::model::CallToolResult;
 use stellar_agent_core::approval::ClassicIntent;
+use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
 use stellar_agent_network::policy_state::{BusinessId, OperationHandle};
 
 use crate::server::{ClassicWriteGuard, WalletServer};
@@ -30,10 +31,13 @@ pub(super) struct CanonicalTarget {
 }
 
 /// Checks the clipped toolset candidate before any lease or nonce use.
+/// A contract payment is compared with the `retained` envelope of its record.
 pub(super) fn check_toolset_candidate(
     envelope: &str,
     intent: &ClassicIntent,
     fee_cap: u32,
+    policy: &VerifiedPolicy,
+    retained: Option<&str>,
 ) -> Result<(), CallToolResult> {
     use stellar_agent_network::checked::canonical::{
         CanonicalCheck, CanonicalRefusal, match_envelope,
@@ -47,11 +51,14 @@ pub(super) fn check_toolset_candidate(
             fee_cap_stroops: fee_cap,
             now_ms,
             claim_entry: None,
+            policy,
+            retained_envelope: retained,
         },
     )
     .map(|_| ())
     .map_err(|error| {
         let precondition = match error {
+            CanonicalRefusal::ContractPayment(reason) => return ledger_err_result(&reason.into()),
             CanonicalRefusal::Deadline(reason) => reason,
             _ => stellar_agent_network::checked::CheckedPrecondition::IntentDivergence,
         };
@@ -154,6 +161,7 @@ mod tests {
                 profile_fee_cap: None,
                 fee_choice: ClassicFeeChoice::ProfileDefault,
                 memo: MemoFact::None,
+                contract_fee_cap: None,
             },
             IntentPayload::Pay {
                 destination,
@@ -173,6 +181,16 @@ mod tests {
         (intent, envelope)
     }
 
+    fn checked(envelope: &str, intent: &ClassicIntent) -> Result<(), CallToolResult> {
+        check_toolset_candidate(
+            envelope,
+            intent,
+            500,
+            &VerifiedPolicy::empty_for_test(),
+            None,
+        )
+    }
+
     #[test]
     #[serial_test::serial(clock)]
     fn toolset_candidate_accepts_the_clipped_margin_plus_one_ms() {
@@ -180,7 +198,7 @@ mod tests {
         let maximum = stellar_agent_network::operation_entry::canonical_max_time_s(NOW, 1_031_001);
         let (intent, envelope) = candidate(maximum);
         assert_eq!(maximum * 1000 - NOW, 30_001);
-        assert!(check_toolset_candidate(&envelope, &intent, 500).is_ok());
+        assert!(checked(&envelope, &intent).is_ok());
     }
 
     #[test]
@@ -188,7 +206,7 @@ mod tests {
     fn toolset_candidate_clock_failure_is_a_business_refusal() {
         let (intent, envelope) = candidate(1_120);
         let _clock = stellar_agent_network::clock::set_clock_error_for_test();
-        let result = check_toolset_candidate(&envelope, &intent, 500).unwrap_err();
+        let result = checked(&envelope, &intent).unwrap_err();
         assert_eq!(
             crate::tools::common::assert_business_envelope(&result).0,
             "wallet.clock_error"
@@ -208,7 +226,7 @@ mod tests {
         let _subscriber = tracing::subscriber::set_default(subscriber);
         tracing::callsite::rebuild_interest_cache();
         let (intent, envelope) = candidate(1_031);
-        let result = check_toolset_candidate(&envelope, &intent, 500).unwrap_err();
+        let result = checked(&envelope, &intent).unwrap_err();
         assert_eq!(
             crate::tools::common::assert_business_envelope(&result).0,
             "network.protected_authorization_refused"
@@ -227,7 +245,7 @@ mod tests {
         };
         let _clock = stellar_agent_network::clock::set_now_ms_for_test(NOW);
         let (intent, envelope) = candidate(1_120);
-        assert!(check_toolset_candidate(&envelope, &intent, 500).is_ok());
+        assert!(checked(&envelope, &intent).is_ok());
         for field in ["fee", "source", "amount", "destination", "memo"] {
             let mut changed =
                 TransactionEnvelope::from_xdr_base64(&envelope, Limits::none()).unwrap();
@@ -250,7 +268,7 @@ mod tests {
                 }
             }
             let changed = changed.to_xdr_base64(Limits::none()).unwrap();
-            let result = check_toolset_candidate(&changed, &intent, 500).unwrap_err();
+            let result = checked(&changed, &intent).unwrap_err();
             assert_eq!(
                 crate::tools::common::assert_business_envelope(&result).0,
                 "simulation.divergence",

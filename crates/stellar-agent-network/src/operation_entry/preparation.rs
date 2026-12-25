@@ -3,16 +3,21 @@
 use super::*;
 use crate::{
     CheckedChain, CheckedWriteContext,
+    checked::canonical::same_except_schedule,
     cross_check::ClassicInputs,
     fees::{classic_fee_source, default_classic_fee},
     policy_state::OperationTool,
     policy_view::ProtectedVerdict,
+    sac_payment::decode_transaction,
     submission_flow::accounting_audit_writer,
 };
 use stellar_agent_core::audit_log::PolicyDecision;
 use stellar_agent_core::{
-    cross_check::ThresholdSet, error::FeeSource, profile::loader::ProfileOrigin,
+    cross_check::ThresholdSet,
+    error::{FeeSource, NetworkError},
+    profile::loader::ProfileOrigin,
 };
+use stellar_xdr::Preconditions;
 
 /// Serializes inbox orphan cleanup and durable record opening across producers.
 /// The guard precedes the inbox, audit writer and window locks. Consent paths
@@ -150,6 +155,7 @@ impl Preparation {
                     policy_digest: *intent.base().policy_digest(),
                     signed_fee_cap: None,
                     profile_fee_cap: None,
+                    contract_fee_cap: Some(intent.base().fee_bound_stroops()),
                     fee_choice: ClassicFeeChoice::Explicit(intent.base().fee_bound_stroops()),
                     memo: intent.base().memo().clone(),
                 },
@@ -208,6 +214,16 @@ impl Preparation {
             };
             if let Some(slot) = slot {
                 canonical_slot_intent(&slot, &admitted(intent)).map_err(|_| conflict())?;
+            }
+            // The bid and the total do not show another opener's footprint,
+            // allocation or restoration.
+            if let OpenedEntry::Resume(handle) = &opened
+                && matches!(intent.payload(), IntentPayload::ContractPay { .. })
+                && !handle
+                    .envelope_xdr()
+                    .is_some_and(|winner| same_except_schedule(winner, envelope))
+            {
+                return Err(NetworkError::IntentDivergence.into());
             }
         }
         Ok(opened)
@@ -401,19 +417,25 @@ pub struct ClassicOperation {
 }
 
 impl ClassicOperation {
-    /// Only envelope records keep their transaction for the witness and signing.
+    /// The envelope this run continues with. An envelope record keeps its whole
+    /// transaction, and a contract payment all but the sequence and deadline.
     pub fn stored_envelope(&self) -> Option<&str> {
         self.resume
             .as_ref()
-            .filter(|handle| handle.intent().kind() == SlotKind::Envelope)
+            .filter(|handle| {
+                handle.intent().kind() == SlotKind::Envelope
+                    || operation_payment_context(handle).is_some()
+            })
             .and_then(OperationHandle::envelope_xdr)
     }
 
     /// The fee and its source for policy and the cap before confirmation.
     /// Each classic verb builds one operation, so the total is also the per-op fee.
+    /// A contract payment takes its fee from [`PreparedSacPayment`] instead.
     ///
     /// # Errors
-    /// Returns a decode error if the selected envelope has no usable fee.
+    /// Returns a decode error if the selected envelope has no usable fee, and
+    /// refuses a contract call.
     pub fn selected_fee(
         &self,
         built: &str,
@@ -426,7 +448,7 @@ impl ClassicOperation {
                 classic_fee_source(self.base.fee_choice, default_classic_fee(profile).1),
             ),
         };
-        Ok((envelope_facts(envelope)?.total_fee_stroops, source))
+        Ok((envelope_facts(envelope, None)?.total_fee_stroops, source))
     }
 }
 
@@ -452,6 +474,7 @@ pub struct Signing {
     handle: OperationHandle,
     built: String,
     fee_per_op_stroops: u32,
+    sac_payment: Option<Box<PreparedSacPayment>>,
 }
 
 impl Signing {
@@ -464,6 +487,12 @@ impl Signing {
     /// envelope an envelope record signs.
     pub fn stored(&self) -> &str {
         self.handle.envelope_xdr().unwrap_or_default()
+    }
+
+    /// The contract payment of [`Self::checked`]: the record's stored
+    /// transaction at the sequence and deadline of the envelope the run built.
+    pub fn sac_payment(&self) -> Option<&PreparedSacPayment> {
+        self.sac_payment.as_deref()
     }
 
     /// The fee per operation of the stored envelope.
@@ -519,7 +548,8 @@ pub enum Bound {
 }
 
 /// Binds `operation` with [`bind_envelope`] and reads the envelope the
-/// record holds.
+/// record holds. The stored transaction of a contract payment takes the
+/// sequence and deadline of the envelope the run built.
 ///
 /// # Errors
 ///
@@ -545,11 +575,32 @@ pub fn bind_signing(
         BoundEnvelope::Sign(handle) => handle,
         BoundEnvelope::Replay(view) => return Ok(Bound::Replay(view)),
     };
-    let fee_per_op_stroops = signing_envelope(&handle)?.1;
+    let (stored, fee_per_op_stroops) = signing_envelope(&handle)?;
+    let mut built = staging.built.to_owned();
+    let mut sac_payment = None;
+    if operation_payment_context(&handle).is_some() {
+        let profile = context.profile();
+        let intent = preparation_intent(&handle, profile, staging.policy)?.ok_or_else(conflict)?;
+        let own = decode_transaction(&built)?.tx;
+        let Preconditions::Time(bounds) = &own.cond else {
+            return Err(SacPaymentError::Invalid.into());
+        };
+        let payment = resequence_sac_payment(
+            &intent,
+            profile.protection_requirements(),
+            Some(staging.policy),
+            stored,
+            own.seq_num.0,
+            bounds.max_time.0,
+        )?;
+        built.clone_from(&payment.envelope_xdr);
+        sac_payment = Some(Box::new(payment));
+    }
     Ok(Bound::Sign(Signing {
         handle,
-        built: staging.built.to_owned(),
+        built,
         fee_per_op_stroops,
+        sac_payment,
     }))
 }
 
@@ -611,7 +662,7 @@ fn signing_envelope(handle: &OperationHandle) -> Result<(&str, u32), WalletError
             detail: "a classic operation record holds no envelope".to_owned(),
         })
     })?;
-    let facts = envelope_facts(xdr)?;
+    let facts = envelope_facts(xdr, operation_payment_context(handle).as_ref())?;
     Ok((xdr, facts.fee_per_op_stroops))
 }
 

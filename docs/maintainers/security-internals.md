@@ -10,7 +10,7 @@ This document describes the cryptographic primitives behind the Stellar Agent Wa
 
 The CLI and MCP server share attestation, audit, nonce, policy, and auth-digest primitives. The unlock window protects CLI `--secret-env` seeds. MCP signs through keyring handles without `Wallet::unlock`. Testnet is the default. Mainnet operation admission depends on build configuration and installation setup. Policy evaluation, sealed authorization, signing checks, and submit checks are independent boundaries. The wallet's own signing paths sign mainnet payloads only under mainnet authorization. The library signers enforce it too: every `Signer`, the public keyring handle included, signs a mainnet transaction or Soroban authorization payload only under a mainnet authorization. Raw payload constructors refuse mainnet; checked transaction and Soroban payload constructors bind their authorization's actual chain (`AuthorizedSorobanAuthPayload<C>`, with `MainnetSorobanAuthPayload` as its mainnet alias). Public authorized Soroban wrapper signing works for Testnet in both builds and for Mainnet with `mainnet-write`. Code running as the same OS user with access to a keyring entry can read its seed directly. The keyring entry is the custody boundary. Ordinary submission refuses the declared mainnet passphrase or known mainnet host before RPC. Authorized consumers bind each action to its endpoint, signer, policy, authority, audit state, and window reservation. CLI Allow uses policy authority without a passkey ceremony. CLI RequireApproval uses verified passkey consent. Both retain setup, signed policy minimums, and sealed authorization.
 
-## Offline contract payment API
+## Contract payment API
 
 The network crate's `contract_transfer_fee_cap_for_requirements` selects a full transaction
 bound from verified signed metadata, with a standard-testnet default.
@@ -20,21 +20,47 @@ Protected profiles refuse missing signed metadata with `validation.contract_tran
 See [contract fee bounds](contract-payment-fees.md) for signatures, authority,
 reporting, and the default's measurement basis.
 
-`stellar_agent_core::sac_payment` provides offline inspection of a classic
-asset transfer from an unmuxed G source to a C recipient. These primitives
-grant no execution or signing authority. Offline approval records retain the
-context needed to verify the envelope again when they are displayed or used.
+`stellar_agent_core::sac_payment` inspects a classic asset transfer from an
+unmuxed G source to a C recipient. These primitives grant no execution or
+signing authority. Approval records retain the context needed to verify the
+envelope again when they are displayed or used.
 
-Every payment surface refuses a contract payment before any account read,
-approval, grant, nonce, hold, signer, or request. A canonical C or W destination
-argument refuses through `refuse_contract_destination`. An envelope holding
-one `transfer(Account, Contract, I128)` invocation refuses through
-`refuse_contract_transfer`. The covered entries are MCP preparation, commit,
-the paired commit evaluation, both toolset payment actions, CLI full and
-build-only payments, CLI staged signing and submission, and the mainnet
-resolver for payment consumers. Mainnet mode and feature refusals keep their
-precedence. A staged transfer never reaches the opaque-signing posture. The
-SEP-43 transaction tools keep their own policy decision for the same envelope.
+`verify_contract_call` classifies every envelope a pay or claim route receives,
+before any account read, approval, grant, nonce, hold, signer, or request. An
+envelope with a contract call passes only as one verified transfer for the
+asset argument. A claim passes no context, so every contract call refuses.
+`contract_intake` applies this rule to the envelope first and then
+`refuse_contract_destination` to the destination. `allow_opaque_signing` and an
+allow-all policy are not asked. Mainnet mode, admission and feature refusals
+keep their precedence. The SEP-43 transaction tools keep their own policy
+decision for the same envelope.
+
+Contract payments use one owner for each step:
+
+| Step | Owner |
+|---|---|
+| Bid, resource fee, total and cap | `check_sac_payment`, which verifies the transfer, compares it with the intent and validates the data under the smaller of the current cap and the intent bound |
+| Fresh preparation | `build_sac_payment` |
+| Approved envelope at another sequence and deadline | `resequence_sac_payment` |
+| Presented envelope | `rebuild_sac_payment` |
+| Payer balance and required trustline | `check_payment_spendable`, `payer_line` |
+| Second endpoint | `classic_witness`, which compares the payer's entries and a recording simulation |
+| Authorized transaction | `match_envelope`, which calls `check_sac_payment` and then `same_except_schedule` with the retained envelope |
+
+A protected contract signature requires a canonical record that holds the
+approved envelope. The signed transaction differs from it only in sequence and
+maximum time. The simulation that supplies the resource data runs during
+preparation, on the primary endpoint only. After the approval the primary
+endpoint simulates nothing, and the route selects no fee.
+
+The final transaction binds the second endpoint's evidence. When a comparison is
+required, the oracle runs its own simulation of the transfer. It must report the
+approved footprint and restoration indices in order. Its resource fee must
+lie between 1 and the cap less the approved bid. Its resource limits are not
+compared. Neither oracle answer may trail the primary endpoint's readiness
+ledger by more than two ledgers. An oracle ahead of that ledger passes. Without
+a required comparison, outdated approved data can reach the network and cost the
+fee, at most the cap.
 
 | Interface | Contract |
 |---|---|
@@ -46,17 +72,17 @@ SEP-43 transaction tools keep their own policy decision for the same envelope.
 | `VerifiedSacPayment::policy_args(&self) -> serde_json::Value` | Returns full C destination, classic asset, decimal amount, numeric sequence and total fee, and the absent memo. |
 | `VerifiedSacPayment::summary(&self) -> ClassicSummary` | Returns `SacTransfer` with the full recipient and available inclusion and resource fee components. |
 | `VerifiedSacPayment::intent_payload(&self, explicit_inclusion_bid_stroops: Option<u32>) -> IntentPayload` | Returns `ContractPay`; an absent bid differs from an explicit zero. |
-| `envelope_decode::decode_pay_args_with_context(envelope_xdr: &str, context: Option<&SacPaymentContext>) -> Result<serde_json::Value, WalletError>` | Proves contextual transfers. A single transfer with Account, Contract and I128 arguments refuses without context, including custom tokens. Other envelopes use classic payment decoding. |
-| `PendingApproval::new_sac_payment_pending(envelope_xdr: String, context: SacPaymentContext, process_uid: String, ttl_ms: u64) -> Result<PendingApproval, WalletError>` | Builds an offline approval with verified summary facts. Zero lifetime and expiry overflow refuse. |
+| `envelope_decode::decode_pay_args_with_context(envelope_xdr: &str, context: Option<&SacPaymentContext>) -> Result<Result<serde_json::Value, EnvelopeDecodeError>, SacPaymentError>` | Takes the facts of a contract payment from `verify_contract_call`, whose refusals are the outer error. Other envelopes use classic payment decoding, whose failure is the inner error. |
+| `PendingApproval::new_sac_payment_pending(envelope_xdr: String, context: SacPaymentContext, process_uid: String, ttl_ms: u64) -> Result<PendingApproval, WalletError>` | Builds an approval with verified summary facts. Zero lifetime and expiry overflow refuse. |
 | `operation_entry::contract_pay_base(chain: Caip2, source: &str, policy_digest: [u8; 32], memo: MemoFact, cap: ContractTransferFeeCap) -> Result<IntentBase, WalletError>` | The network library binds the supplied total cap in the canonical base. |
 | `operation_entry::contract_pay_identity(intent: &ClassicIntent) -> Result<[u8; 32], WalletError>` | Returns the canonical digest for `ContractPay`; other payload kinds refuse. |
 | `ContractTransferFeeCap { stroops: u32, signed: bool }` | Supplies one total bound. The flag describes provenance and cannot establish signed-policy authority. |
 | `ContractTransferFeeLimits { total: ContractTransferFeeCap }` | Holds the single supplied bound. |
 | `validate_sac_payment_data(payment: &VerifiedSacPayment, explicit_inclusion_bid_stroops: Option<u32>, limits: ContractTransferFeeLimits) -> Result<SacTransferFee, WalletError>` | Checks forward key allowances, restoration indices and fee arithmetic without simulation evidence. |
 | `SacTransferFee { total_stroops: u32, inclusion_bid_stroops: u32, resource_stroops: u32 }` | Returns the checked decomposition of the envelope fee. |
-| `refuse_contract_destination(destination: &str, memo: bool) -> Result<(), SacPaymentError>` | Refuses a canonical C or W destination: `MemoUnsupported` with a memo, otherwise `Unavailable`. Other text passes to its own checks. |
-| `refuse_contract_transfer(envelope_xdr: &str, context: Option<&SacPaymentContext>) -> Result<(), SacPaymentError>` | Passes envelopes that are not one transfer invocation. Otherwise returns the verifier's reason, `Invalid` without context, or `Unavailable` once verified. |
-| `TxSignRequest<'a>::sac_payment_context: Option<&'a SacPaymentContext>` | Proves a contract transfer for a payment consumer before the endpoint probe. `CheckedAuthorizationError::ContractPayment` keeps the closed code through the wallet and signing-path errors. Current callers pass `None`. |
+| `refuse_contract_destination(destination: &str, memo: bool) -> Result<(), SacPaymentError>` | Refuses a canonical W destination with `Unavailable`, and a canonical C or W destination that carries a memo with `MemoUnsupported`. Other text passes to its own checks. |
+| `verify_contract_call(envelope_xdr: &str, context: Option<&SacPaymentContext>) -> Result<Option<VerifiedSacPayment>, SacPaymentError>` | Returns the payment of an envelope that is exactly one verified transfer, and `None` for an envelope without a contract call or for unreadable XDR. Refuses one transfer with a memo with `MemoUnsupported`. Refuses every other contract call, any contract call without context, and an oversized envelope with `Invalid`. |
+| `TxSignRequest<'a>::sac_payment_context: Option<&'a SacPaymentContext>` | Proves a contract transfer for a payment consumer before the endpoint probe. `CheckedAuthorizationError::ContractPayment` keeps the closed code through the wallet and signing-path errors. The pay routes pass the context of the asset argument. |
 
 `VerifiedSacPayment` has private construction and no deserializer. It accepts
 signed envelopes for inspection without authenticating their signatures.
@@ -107,12 +133,13 @@ Compatibility covers existing G/M records read by this reader.
 Approval JSON, local and remote pages, and CLI summaries show the full C
 recipient. Available resource and inclusion fees accompany the total fee.
 An intent supplies its total bound. `PendingApprovalView::sac_payment` checks
-the retained entry against that intent and the current verified policy digest.
+the retained entry against that intent and the current verified policy. The
+consent refuses an entry whose chain, bid, footprint or total no longer fits the
+intent and the current cap.
 It displays the smaller intent and policy cap, with `signed_policy` or
 `testnet_default` provenance. An envelope-only record supplies no cap or origin.
-The mainnet transaction confirmation entry requires a
-classic envelope because the payment verb refuses a contract recipient before
-confirmation. These offline primitives do not enable contract execution.
+The CLI confirmation and the MCP approval show the bid, resource fee, total and
+cap from the same verified summary and fee parts.
 
 Policy evaluation sees a Payment value leg. A G-only deny list does not list
 a C recipient; a mixed G/C list can. C recipients supply no account home-domain
@@ -146,7 +173,7 @@ balance, after the index order and range checks and before the footprint check.
 
 Every non-None memo receives this fixed refusal:
 
-> The network rejects a memo on a contract invocation. Use a W address to carry an id on a network at protocol 30 or later. W payments are not available in this implementation.
+> The network rejects a memo on a contract invocation. Remove the memo.
 
 The memo rule follows supplied protocol facts identifying `stellar-core`
 v29.0.0 and v30.0.0, `src/transactions/TransactionFrame.cpp`,
@@ -1872,7 +1899,7 @@ The submit layer's check covers the bytes it sends, but the values in those byte
 
 - CLI `pay` and `claim` in every stage that reads, sponsored `accounts create`, `trustline`, and `pool init` build one `StellarRpcClient` per run. Its endpoint check runs immediately before the first request whose answer feeds a signature or a policy decision, and the send goes through it.
 - The MCP prepare tools `stellar_pay`, `stellar_create_account`, `stellar_trustline`, and `stellar_claim` refuse mainnet profiles at entry in builds without `mainnet-write`. They return `network.mainnet_write_forbidden` before endpoint requests, key access, or state writes. On testnet and in builds with `mainnet-write`, they check their client before its first read. The commit tools check the client they submit with before the sequence read, so the check is the first request on it.
-- `--sign-only` checks only when it decodes the envelope and reads the accounts its gate needs. An envelope it cannot decode is signed with no request. A `pay` envelope holding one `transfer(Account, Contract, I128)` invocation is refused instead, before any request. Without a valid `ASSET` the code is `validation.contract_payment_invalid`. Otherwise it is `validation.contract_payment_memo_unsupported` for an envelope memo, `validation.contract_payment_unavailable` once proven for `ASSET`, and `validation.contract_payment_invalid` when not proven.
+- `--sign-only` checks only when it decodes the envelope and reads the accounts its gate needs. An envelope it cannot decode is signed with no request. A `pay` or `claim` envelope with a contract call that is not the verified payment is refused instead, before any request, with `validation.contract_payment_invalid`, or with `validation.contract_payment_memo_unsupported` for a transfer with a memo.
 - A `pool init` resume makes no request when the profile already holds the pool or the checkpoint records its completion. Every other resume checks before its first read, whether or not it sends.
 
 Checks that need no request keep their place ahead of the endpoint check: argument, keyring, and profile validation, envelope decoding, the structural mainnet refusal, and the relayer refusal. The `pool init` audit pre-flight and the forced approval of a toolset-gated MCP pay commit without approval fields need no request either and come first. The payment asset and amount are validated before any request on the full CLI `pay` pipeline, on `stellar_pay`, and on every `stellar_pay_commit` route. On the full CLI `pay` pipeline, `--fee` is checked after the reconcile.
@@ -1987,6 +2014,8 @@ Payment observations cover the source account and destination presence, home
 domain, and flags. They also cover the SEP-29 flag when read and the source
 trustline for an issued send asset. Staged payments use the decoded envelope.
 They read the SEP-29 flag only for a memo-less envelope paying a plain G account.
+For a C address they cover the source account, the trustline the payer needs, and
+a simulation of the transfer.
 
 A full claim compares the source account and the complete claimable-balance
 record. For an issued asset, it also compares the source trustline.
@@ -2058,6 +2087,7 @@ CLI `pay` and `claim` check the cap in the full pipeline, `--build-only`,
 in the full pipeline. MCP pay, create-account, trustline, and
 claim check it in both prepare and commit. CLI sponsored `accounts create`,
 `trustline`, and every sending `pool init` path also check the cap.
+The total contract transfer cap replaces this cap for a payment to a C address.
 Opaque, fee-bump, and multi-operation staged envelopes remain outside this
 coverage. The SEP-43 transaction tools check a wallet-paid fee in their
 effects gate.
@@ -3053,7 +3083,7 @@ A compacted canonical claim lacks the asset and amount needed to compare its int
 It refuses with `operation.business_id_conflict` and directs the caller to `stellar_transaction_status`.
 A compacted canonical account creation compares the supplied envelope's identity with the retained digest, and the caller's terms with that envelope.
 Without an envelope, or on a difference, it refuses with the same code and direction.
-A payment also reads the destination's base account for the policy's identity
+A payment to a G or M address also reads the destination's base account for the policy's identity
 criteria and the oracle witness, with the memo requirement and the source
 trustline. The route builds through `build_canonical_provisional` using its
 catch-up source view, then clips through `finalize_canonical` and obtains

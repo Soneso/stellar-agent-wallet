@@ -3585,7 +3585,8 @@ fn record_destinations(record: &WireOperation) -> PaymentDestinations {
         IntentSlot::Canonical { intent, .. } => {
             match serde_json::from_value::<ClassicIntent>(intent.clone()) {
                 Ok(intent) => match intent.payload() {
-                    IntentPayload::Pay { destination, .. } => {
+                    IntentPayload::Pay { destination, .. }
+                    | IntentPayload::ContractPay { destination, .. } => {
                         PaymentDestinations::Single(destination.clone())
                     }
                     _ => PaymentDestinations::None,
@@ -3593,13 +3594,25 @@ fn record_destinations(record: &WireOperation) -> PaymentDestinations {
                 Err(_) => PaymentDestinations::None,
             }
         }
-        IntentSlot::Envelope { .. } => record.envelope_xdr.as_deref().map_or(
-            PaymentDestinations::None,
-            crate::operation_entry::envelope_result_destinations,
-        ),
+        IntentSlot::Envelope { .. } => record
+            .envelope_xdr
+            .as_deref()
+            .map_or(PaymentDestinations::None, |envelope| {
+                crate::operation_entry::envelope_result_destinations(envelope, None)
+            }),
         IntentSlot::X402 { .. } => PaymentDestinations::None,
     }
 }
+
+/// The retained slot, the retained envelope, the latest attempt's
+/// authorization and the record's execution end once an authority stands, for
+/// resolver inspection.
+pub(crate) type ResolutionFacts = (
+    IntentSlot,
+    Option<String>,
+    Option<AuthorizationId>,
+    Option<u64>,
+);
 
 impl OperationView {
     fn of_record(record: &WireOperation) -> Self {
@@ -7440,13 +7453,11 @@ impl<'a> OperationStatus<'a> {
         Ok(())
     }
 
-    /// The retained slot, the latest attempt's authorization and the
-    /// record's execution end once an authority stands, for resolver
-    /// inspection.
+    /// The [`ResolutionFacts`] of the record `id`.
     pub(crate) fn intent_for_resolution(
         &self,
         id: OperationId,
-    ) -> Result<(IntentSlot, Option<AuthorizationId>, Option<u64>), WindowStoreError> {
+    ) -> Result<ResolutionFacts, WindowStoreError> {
         let wire = self
             .read()?
             .ok_or_else(|| invalid("the operation is absent"))?;
@@ -7456,6 +7467,7 @@ impl<'a> OperationStatus<'a> {
             .ok_or_else(|| invalid("the operation is absent"))?;
         Ok((
             record.intent.clone(),
+            record.envelope_xdr.clone(),
             record
                 .current_attempt()
                 .map(|attempt| attempt.authorization_id),
@@ -19169,7 +19181,7 @@ pub(crate) mod tests {
             crate::submit::destination_tests::payment(to)
         }
 
-        fn canonical_pay(destination: &str) -> IntentSlot {
+        fn canonical_slot(payload: IntentPayload) -> IntentSlot {
             let intent = ClassicIntent::new(
                 IntentBase::new(
                     Caip2::Mainnet.to_string(),
@@ -19179,11 +19191,7 @@ pub(crate) mod tests {
                     MemoFact::None,
                 )
                 .unwrap(),
-                IntentPayload::Pay {
-                    destination: destination.to_owned(),
-                    asset: IntentAsset::Native,
-                    amount_stroops: 10,
-                },
+                payload,
             )
             .unwrap();
             IntentSlot::Canonical {
@@ -19253,11 +19261,33 @@ pub(crate) mod tests {
             let _storage_home =
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
             let mut fx = Fx::new();
-            let canonical = open_pay(&mut fx, "canonical", canonical_pay(M_MAX), None);
-            assert!(fx.record(canonical.id()).envelope_xdr.is_none());
-            let replay = replay_json(&view_of(&fx, &fx.store, "canonical"));
-            assert_eq!(replay["destination"], M_MAX, "{replay}");
-            assert!(replay.get("destinations").is_none(), "{replay}");
+            let contract = format!("{}", stellar_strkey::Contract([2; 32]));
+            let classic = IntentPayload::Pay {
+                destination: M_MAX.to_owned(),
+                asset: IntentAsset::Native,
+                amount_stroops: 10,
+            };
+            let through_contract = IntentPayload::ContractPay {
+                destination: contract.clone(),
+                asset: IntentAsset::Native,
+                amount_stroops: 10,
+                explicit_inclusion_bid_stroops: None,
+            };
+            for (id, payload, destination) in [
+                ("canonical", classic, M_MAX),
+                ("contract", through_contract, contract.as_str()),
+            ] {
+                let canonical = open_pay(&mut fx, id, canonical_slot(payload), None);
+                assert!(fx.record(canonical.id()).envelope_xdr.is_none());
+                let view = view_of(&fx, &fx.store, id);
+                assert_eq!(
+                    view.destinations,
+                    PaymentDestinations::Single(destination.to_owned())
+                );
+                let replay = replay_json(&view);
+                assert_eq!(replay["destination"], destination, "{replay}");
+                assert!(replay.get("destinations").is_none(), "{replay}");
+            }
 
             open_pay(
                 &mut fx,

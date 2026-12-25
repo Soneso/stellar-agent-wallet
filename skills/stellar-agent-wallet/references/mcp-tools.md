@@ -519,8 +519,9 @@ only to report a live rejection after the proof has failed. There a
 revoked approval returns `approval.revoked`, and a verified approval whose
 queued consent row has no exact Delivered evidence returns
 `approval.consent_undelivered`. On standard testnet, an entry whose stored payment
-destination is not a canonical G account or M address, or whose payment
-recovery binding is inconsistent, returns `approval.entry_inconsistent`.
+destination is not a canonical G or M address (classic payment) or C address
+(contract payment), or whose payment recovery binding is inconsistent, returns
+`approval.entry_inconsistent`.
 `stellar_approval_status` takes `approval_id` and reports one approval's
 retained state. It consumes nothing and grants no signing authority.
 If recording fails after authorization consumption, the wallet keeps the
@@ -682,8 +683,8 @@ requests, key access, or state writes.
 
 | Tool | Purpose | Gating |
 | --- | --- | --- |
-| `stellar_pay` | Build a Payment envelope, run the SEP-29 memo-required check, mint a single-use nonce. | No signing; no submission. Mints the nonce the commit step consumes. An approval block includes `profile` and `chain_id`. Mainnet checks admission and freshness first. A C contract or W muxed contract destination refuses with `validation.contract_payment_unavailable`, or `validation.contract_payment_memo_unsupported` with any memo argument, before any request, approval or nonce. |
-| `stellar_pay_commit` | Re-check the envelope, verify the nonce, sign from the keyring, submit. | Signs and submits. Two-phase; approval spine. On mainnet admission and freshness precede asset and amount parsing. Contract transfer envelopes refuse before C or W destinations. The destination codes match `stellar_pay`. The envelope refuses with `validation.contract_payment_invalid` without a valid `asset`. Otherwise it refuses with `validation.contract_payment_memo_unsupported` for an envelope memo, `validation.contract_payment_unavailable` once proven, and `validation.contract_payment_invalid` when not proven. Both refuse before any decode, request or nonce use. |
+| `stellar_pay` | Build a payment envelope, run the SEP-29 memo-required check for a G address, mint a single-use nonce. | No signing; no submission. Mints the nonce the commit step consumes. An approval block includes `profile` and `chain_id`. Mainnet checks admission and freshness first. A C destination is paid through the asset's contract, and `fee` is then the inclusion bid under the total contract transfer cap. A memo with a C address refuses with `validation.contract_payment_memo_unsupported`, and a W address with `validation.contract_payment_unavailable`, before any request, approval or nonce. |
+| `stellar_pay_commit` | Re-check the envelope, verify the nonce, sign from the keyring, submit. | Signs and submits. Two-phase; approval spine. On mainnet admission and freshness precede asset and amount parsing. The destination codes match `stellar_pay`. An envelope with any contract call other than the verified transfer to the C destination refuses with `validation.contract_payment_invalid`, or with `validation.contract_payment_memo_unsupported` when it carries a memo. Both refuse before any request or nonce use. |
 | `stellar_create_account` | Build the CreateAccount envelope, mint a single-use nonce. | No signing; no submission. Mints the nonce the commit step consumes. An approval block includes `profile` and `chain_id`. |
 | `stellar_create_account_commit` | Re-check the envelope, verify the nonce, sign, submit. | Signs and submits. Two-phase; approval spine. |
 | `stellar_balances` | Fetch native XLM balance and optional trustline balances. | Read-only. |
@@ -703,8 +704,9 @@ stored operation and does no new work. Its `data` holds `status: "replayed"`,
 `business_id`, `operation` (`id`, `state`, `tx_hash`, `ledger`, `error_code`)
 and `next` (`none`, `wait`, `approve` or `retry`). An eligible waiting record
 returns its stored envelope. On a retry, the four classic preparation tools check the stored fee against
-the current cap and use that fee for policy and balance checks. A fresh bid
-still supplies the selection label of every tool but `stellar_claim` and can fail during selection.
+the current cap and use that fee for policy and balance checks. Except for a
+payment to a C address, a fresh bid is still selected, which can fail. It
+supplies the selection label of every tool but `stellar_claim`.
 If the stored fee exceeds the cap, let the record's window end, then prepare
 under a new `business_id` with a fee within the cap.
 A preparation retried before its retained approval interval starts leaves the inbox unchanged.
@@ -733,7 +735,7 @@ id is validated and echoed, and no record exists.
 | --- | --- | --- | --- |
 | `chain_id` | string | yes | CAIP-2; must match profile. |
 | `source` | string | yes | G-strkey of the funding account. |
-| `destination` | string | yes | G-strkey or M-strkey of the recipient. |
+| `destination` | string | yes | G, M or C address of the recipient. |
 | `amount` | string | one of amount/stroops | Use `"10 XLM"` for native or the exact, case-sensitive asset code for issued assets, such as `"10.5 USDC"` with `USDC:<issuer>`. |
 | `amount_in_stroops` | decimal string | one of amount/stroops | Raw stroops, no unit; mutually exclusive with `amount`; rejected if negative, malformed, or > i64::MAX. |
 | `asset` | string | yes | `"native"`/`"XLM"` or `"CODE:GISSUER"`. |
@@ -792,9 +794,12 @@ is signed or sent; on protected profiles they require a signed cap even when the
 profile sets one. A protected commit of a stored intent checks
 the fee of the envelope its preparation returned. A fee above the cap returns
 `fees.percentile_exceeds_cap`, and the message names the fee's source. On
-protected profiles, a missing required cap returns `validation.classic_fee_cap_required`. `stellar_pay_commit` also
-witnesses the source trustline of an issued send asset, and refuses a failed
-destination read with that read's own code.
+protected profiles, a missing required cap returns `validation.classic_fee_cap_required`.
+The total contract transfer cap replaces this cap for a payment to a C address.
+`stellar_pay_commit` also
+witnesses the source trustline of an issued send asset. A payment to a C address
+from the asset's issuer has no such trustline. For a G or M address the commit
+refuses a failed destination read with that read's own code.
 
 ### stellar_create_account / stellar_create_account_commit arguments
 

@@ -1323,6 +1323,7 @@ pub(crate) mod tests {
                 "tx_hash": "ab".repeat(32), "ledger": 7, "signer_kind": "keyring",
             }))
             .unwrap(),
+            sac_payment: None,
         }
     }
 

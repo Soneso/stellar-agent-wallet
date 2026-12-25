@@ -13,6 +13,7 @@ use stellar_agent_core::policy::ToolValueKind;
 use stellar_agent_core::policy::v1::{ValueClass, ValueEffects};
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_core::protected::decision::ProtectedProvenance;
+use stellar_agent_core::sac_payment::VerifiedSacPayment;
 use stellar_agent_defi::adapter::{DefiAdapter, DefiAdapterCtx};
 use stellar_agent_defi::dispatch::{GateOutcome, dispatch_gate};
 use stellar_agent_network::checked::audit_readiness::AuditReadiness;
@@ -156,6 +157,7 @@ impl DefiOperation<'_> {
             effects: Some(&self.effects),
             audit: Some(audit),
             now_ms,
+            sac_payment: None,
         })
         .map_err(|e| error_envelope(&e, "", verb))?;
         ctx.submission_recorder = Some(&recorder);
@@ -234,7 +236,8 @@ pub(super) fn no_value_admission(
 /// authorization at [`PreparedRecorder::bind_authorized`], never from
 /// a rebuilt engine. The audit writer is the one `readiness` verified. The
 /// confirmation entry the approval `authority` names is tombstoned when the
-/// submission settles.
+/// submission settles. `sac_payment` is the contract payment of the envelope
+/// being signed, when it is one.
 ///
 /// # Errors
 ///
@@ -254,6 +257,7 @@ pub(crate) fn prepare_checked_recorder<'a>(
     readiness: &AuditReadiness,
     witness: Option<&'a CrossCheckWitness>,
     authority: &ProtectedAuthority<'_>,
+    sac_payment: Option<VerifiedSacPayment>,
 ) -> Result<PreparedRecorder<'a>, WalletError> {
     let profile_name = context.profile_name().to_owned();
     let receipts = open_receipts(&profile_name)?;
@@ -289,6 +293,7 @@ pub(crate) fn prepare_checked_recorder<'a>(
         witness,
         sequence_floor: None,
         deferred_approval: false,
+        sac_payment,
     })
 }
 
@@ -1412,6 +1417,7 @@ mod tests {
             envelope.envelope_xdr(),
             ClassicCliConsumer::Pay,
             500,
+            None,
         )
         .unwrap();
         let _presence = crate::common::presence::driver::install(
@@ -1468,6 +1474,7 @@ mod tests {
                 &readiness,
                 None,
                 &authority,
+                None,
             )
             .unwrap();
             assert_eq!(
@@ -1572,6 +1579,7 @@ mod tests {
             unvalued: None,
             audit: None,
             now_ms: 1_900_000_000_000,
+            sac_payment: None,
         }) else {
             panic!("the malformed leg refuses")
         };
@@ -1626,6 +1634,7 @@ mod tests {
             envelope.envelope_xdr(),
             ClassicCliConsumer::Pay,
             500,
+            None,
         )
         .unwrap();
         let decision = ProtectedDecision::for_test(
@@ -1667,6 +1676,7 @@ mod tests {
             &readiness,
             None,
             &authority,
+            None,
         )
         .map(|prepared| prepared.legs);
         (legs, fixture)

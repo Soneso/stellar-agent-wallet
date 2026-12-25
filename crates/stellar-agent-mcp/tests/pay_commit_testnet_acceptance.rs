@@ -454,13 +454,13 @@ fn per_tx_cap_document(tools: &[&str]) -> PolicyDocument {
     }
 }
 
-/// A `stellar_pay` self-payment under a `PolicyEngineV1` `per_tx_cap` rule
-/// (rather than the `Noop` engine the happy-path test above uses) commits and
-/// submits on the live testnet ledger, and the confirmed commit's
-/// `value_action_pending` audit row carries a `legs` entry whose content ,
-/// `action`, `amount`, `asset`, and the redacted `destination` — equals
-/// exactly the values submitted on-chain, proving the row is built from the
-/// same `ValueEffects` the V1 engine sized rather than a placeholder or
+/// A `stellar_pay` self-payment and a payment to a contract address, under a
+/// `PolicyEngineV1` `per_tx_cap` rule (rather than the `Noop` engine the
+/// happy-path test above uses), commit and submit on the live testnet ledger.
+/// Each confirmed commit's `value_action_pending` audit row carries a `legs`
+/// entry whose `action`, `amount`, `asset` and redacted `destination` equal the
+/// values submitted on-chain, which proves that the row is built from the same
+/// `ValueEffects` the V1 engine sized rather than from a placeholder or a
 /// re-derived value.
 #[tokio::test]
 #[serial]
@@ -495,119 +495,127 @@ async fn pay_v1_engine_commit_records_matching_leg_content_on_testnet() {
     let doc = per_tx_cap_document(&["stellar_pay", "stellar_pay_commit"]);
     server.set_policy_engine_for_test(Arc::new(PolicyEngineV1::new(doc, g_strkey.clone())));
 
-    // ── Simulate ───────────────────────────────────────────────────────────
-    let sim = server
-        .call_stellar_pay(StellarPayArgs {
-            chain_id: TESTNET_CHAIN_ID.to_owned(),
-            source: g_strkey.clone(),
-            destination: g_strkey.clone(),
-            amount: Some(serde_json::from_str(r#""1 XLM""#).expect("amount")),
-            amount_in_stroops: None,
-            asset: "native".to_owned(),
-            memo_text: None,
-            memo_id: None,
-            memo_hash_hex: None,
-            memo_return_hex: None,
-            classic_base: Some(FEE_STROOPS.to_string()),
-            business_id: None,
-        })
-        .await
-        .expect("simulate must not error");
-    let sim_json = result_json(&sim);
-    assert!(
-        sim_json["ok"].as_bool().unwrap_or(false),
-        "simulate under an allowing V1 per_tx_cap rule must be ok: {sim_json}"
-    );
-    let envelope_xdr = sim_json["data"]["envelope_xdr"]
-        .as_str()
-        .expect("simulate must surface envelope_xdr")
-        .to_owned();
-    let nonce = sim_json["data"]["nonce"]
-        .as_str()
-        .expect("simulate must surface nonce")
-        .to_owned();
-    let expires_at_unix_ms = sim_json["data"]["expires_at_unix_ms"]
-        .as_u64()
-        .expect("simulate must surface expires_at_unix_ms");
+    let contract = stellar_strkey::Contract([2; 32]).to_string();
+    for destination in [g_strkey.clone(), contract.as_str().to_owned()] {
+        // ── Simulate ───────────────────────────────────────────────────────────
+        let sim = server
+            .call_stellar_pay(StellarPayArgs {
+                chain_id: TESTNET_CHAIN_ID.to_owned(),
+                source: g_strkey.clone(),
+                destination: destination.clone(),
+                amount: Some(serde_json::from_str(r#""1 XLM""#).expect("amount")),
+                amount_in_stroops: None,
+                asset: "native".to_owned(),
+                memo_text: None,
+                memo_id: None,
+                memo_hash_hex: None,
+                memo_return_hex: None,
+                classic_base: Some(FEE_STROOPS.to_string()),
+                business_id: None,
+            })
+            .await
+            .expect("simulate must not error");
+        let sim_json = result_json(&sim);
+        assert!(
+            sim_json["ok"].as_bool().unwrap_or(false),
+            "simulate under an allowing V1 per_tx_cap rule must be ok: {sim_json}"
+        );
+        let envelope_xdr = sim_json["data"]["envelope_xdr"]
+            .as_str()
+            .expect("simulate must surface envelope_xdr")
+            .to_owned();
+        let nonce = sim_json["data"]["nonce"]
+            .as_str()
+            .expect("simulate must surface nonce")
+            .to_owned();
+        let expires_at_unix_ms = sim_json["data"]["expires_at_unix_ms"]
+            .as_u64()
+            .expect("simulate must surface expires_at_unix_ms");
 
-    // ── Commit ─────────────────────────────────────────────────────────────
-    let commit = server
-        .call_stellar_pay_commit(StellarPayCommitArgs {
-            chain_id: TESTNET_CHAIN_ID.to_owned(),
-            source: g_strkey.clone(),
-            destination: g_strkey.clone(),
-            amount: Some(serde_json::from_str(r#""1 XLM""#).expect("amount")),
-            amount_in_stroops: None,
-            asset: "native".to_owned(),
-            memo_text: None,
-            memo_id: None,
-            memo_hash_hex: None,
-            memo_return_hex: None,
-            nonce: Some(nonce),
-            expires_at_unix_ms: Some(expires_at_unix_ms),
-            envelope_xdr: Some(envelope_xdr),
-            approval_nonce: None,
-            approval_attestation: None,
-            business_id: None,
-        })
-        .await
-        .expect("commit must pass the gate and submit on-chain");
-    let commit_json = result_json(&commit);
-    assert!(
-        commit_json["ok"].as_bool().unwrap_or(false),
-        "commit under an allowing V1 per_tx_cap rule must be ok (submitted on-chain): \
+        // ── Commit ─────────────────────────────────────────────────────────────
+        let commit = server
+            .call_stellar_pay_commit(StellarPayCommitArgs {
+                chain_id: TESTNET_CHAIN_ID.to_owned(),
+                source: g_strkey.clone(),
+                destination: destination.clone(),
+                amount: Some(serde_json::from_str(r#""1 XLM""#).expect("amount")),
+                amount_in_stroops: None,
+                asset: "native".to_owned(),
+                memo_text: None,
+                memo_id: None,
+                memo_hash_hex: None,
+                memo_return_hex: None,
+                nonce: Some(nonce),
+                expires_at_unix_ms: Some(expires_at_unix_ms),
+                envelope_xdr: Some(envelope_xdr),
+                approval_nonce: None,
+                approval_attestation: None,
+                business_id: None,
+            })
+            .await
+            .expect("commit must pass the gate and submit on-chain");
+        let commit_json = result_json(&commit);
+        assert!(
+            commit_json["ok"].as_bool().unwrap_or(false),
+            "commit under an allowing V1 per_tx_cap rule must be ok (submitted on-chain): \
          {commit_json}"
-    );
-    assert!(
-        commit_json["data"]["tx_hash"].as_str().is_some(),
-        "commit must report an on-chain tx_hash: {commit_json}"
-    );
+        );
+        assert!(
+            commit_json["data"]["tx_hash"].as_str().is_some(),
+            "commit must report an on-chain tx_hash: {commit_json}"
+        );
 
-    // ── The value_action_pending row's leg content matches the submitted
-    // values ─────────────────────────────────────────────────────────────────
-    let audit_rows: Vec<serde_json::Value> = std::io::BufRead::lines(std::io::BufReader::new(
-        std::fs::File::open(audit_dir.path().join("audit.jsonl")).expect("audit log after commit"),
-    ))
-    .map(|line| serde_json::from_str(&line.expect("audit line")).expect("audit JSON row"))
-    .collect();
-    assert!(
-        audit_rows
+        // ── The value_action_pending row's leg content matches the submitted
+        // values ─────────────────────────────────────────────────────────────────
+        let audit_rows: Vec<serde_json::Value> = std::io::BufRead::lines(std::io::BufReader::new(
+            std::fs::File::open(audit_dir.path().join("audit.jsonl"))
+                .expect("audit log after commit"),
+        ))
+        .map(|line| serde_json::from_str(&line.expect("audit line")).expect("audit JSON row"))
+        .collect();
+        assert!(
+            audit_rows
+                .iter()
+                .all(|row| row["kind"] != "value_action_submitted")
+        );
+        let row = audit_rows
             .iter()
-            .all(|row| row["kind"] != "value_action_submitted")
-    );
-    let row = audit_rows
-        .iter()
-        .find(|row| row["kind"] == "value_action_pending" && row["tool"] == "stellar_pay_commit")
-        .unwrap_or_else(|| panic!("commit must record a value_action_pending row: {audit_rows:?}"));
+            .rfind(|row| {
+                row["kind"] == "value_action_pending" && row["tool"] == "stellar_pay_commit"
+            })
+            .unwrap_or_else(|| {
+                panic!("commit must record a value_action_pending row: {audit_rows:?}")
+            });
 
-    let legs = row["legs"]
-        .as_array()
-        .expect("value_action_pending row must carry a legs array");
-    assert_eq!(
-        legs.len(),
-        1,
-        "a single-leg native self-payment must record exactly one leg: {row}"
-    );
-    let leg = &legs[0];
-    assert_eq!(
-        leg["action"], "payment",
-        "the leg action must be the payment kind the V1 engine sized: {leg}"
-    );
-    assert_eq!(
-        leg["amount"].as_str(),
-        Some(PAYMENT_STROOPS.to_string().as_str()),
-        "the leg amount must equal the submitted payment amount: {leg}"
-    );
-    assert_eq!(
-        leg["asset"].as_str(),
-        Some("native"),
-        "the leg asset must equal the submitted native asset: {leg}"
-    );
-    assert_eq!(
-        leg["destination_redacted"].as_str(),
-        Some(redact_strkey_first5_last5(&g_strkey).as_str()),
-        "the leg destination must be the redacted form of the submitted destination: {leg}"
-    );
+        let legs = row["legs"]
+            .as_array()
+            .expect("value_action_pending row must carry a legs array");
+        assert_eq!(
+            legs.len(),
+            1,
+            "a single-leg native payment must record exactly one leg: {row}"
+        );
+        let leg = &legs[0];
+        assert_eq!(
+            leg["action"], "payment",
+            "the leg action must be the payment kind the V1 engine sized: {leg}"
+        );
+        assert_eq!(
+            leg["amount"].as_str(),
+            Some(PAYMENT_STROOPS.to_string().as_str()),
+            "the leg amount must equal the submitted payment amount: {leg}"
+        );
+        assert_eq!(
+            leg["asset"].as_str(),
+            Some("native"),
+            "the leg asset must equal the submitted native asset: {leg}"
+        );
+        assert_eq!(
+            leg["destination_redacted"].as_str(),
+            Some(redact_strkey_first5_last5(&destination).as_str()),
+            "the leg destination must be the redacted form of the submitted destination: {leg}"
+        );
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

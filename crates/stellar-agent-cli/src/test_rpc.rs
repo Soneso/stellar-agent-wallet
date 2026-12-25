@@ -232,7 +232,7 @@ use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::policy_state::RecoveryInclusion;
 use stellar_agent_test_support::signed_envelope::{get_network_result, send_transaction_hash_hex};
 use stellar_agent_test_support::xdr_fixtures::{
-    account_entry_xdr_with_seq, account_ledger_key_xdr,
+    account_entry_xdr_with_seq, account_ledger_key_xdr, sac_payment_answer,
 };
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -251,7 +251,11 @@ pub(crate) const ACCOUNT_SEQUENCE: i64 = 100;
 /// returned; `None` keeps the endpoint's answer.
 pub(crate) type Script = Arc<dyn Fn(&str, usize, &Value) -> Option<Value> + Send + Sync>;
 
-/// A mocked endpoint for the classic value verbs.
+/// The resource fee [`ClassicRpc`] simulates for a payment to a contract.
+pub(crate) const RESOURCE_FEE: u32 = 40_000;
+
+/// A mocked endpoint for the classic value verbs, which also runs the asset
+/// contract of a payment to a contract address.
 #[derive(Clone)]
 pub(crate) struct ClassicRpc {
     network: Arc<Mutex<String>>,
@@ -431,14 +435,12 @@ impl ClassicRpc {
 
     /// Answers `getLedgerEntries` at the readiness ledger 2000, as an
     /// endpoint whose account reads cover its readiness report does.
-    #[cfg(feature = "mainnet-write")]
     pub(crate) fn entries_at_readiness_ledger(self) -> Self {
         self.report_entries_ledger(2000);
         self
     }
 
     /// Answers every later `getLedgerEntries` at `ledger`.
-    #[cfg(feature = "mainnet-write")]
     pub(crate) fn report_entries_ledger(&self, ledger: u32) {
         self.entries_ledger
             .store(ledger, std::sync::atomic::Ordering::SeqCst);
@@ -525,6 +527,7 @@ impl Respond for ClassicRpc {
             .script
             .as_ref()
             .and_then(|script| script(method_name, index, &body))
+            .or_else(|| sac_payment_answer(method_name, &body, RESOURCE_FEE, LEDGER_RANGE[1]))
         {
             return ResponseTemplate::new(200)
                 .set_body_json(json!({ "jsonrpc": "2.0", "id": body["id"], "result": result }))

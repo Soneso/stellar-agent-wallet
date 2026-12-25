@@ -187,6 +187,7 @@ use crate::common::signer_ceremony::{
 };
 use crate::common::{ResolvedProfileName, resolve_profile_name};
 use stellar_agent_core::profile::receipt::{DestinationFields, PaymentDestinations};
+use stellar_agent_network::operation_entry::envelope_result_destinations;
 use stellar_agent_network::policy_state::OperationView;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -367,19 +368,16 @@ pub(crate) struct PayArgs {
     #[arg(long = "profile", value_name = "NAME")]
     pub(crate) profile: Option<String>,
 
-    /// Destination G account or M address. An M address keeps its mux ID in
-    /// the payment. The full payment and `--build-only` refuse a canonical C
-    /// contract or W muxed contract destination after the protected mode and
-    /// mainnet feature refusals:
-    /// `validation.contract_payment_memo_unsupported`
-    /// with a memo flag, otherwise `validation.contract_payment_unavailable`.
-    /// `--sign-only` and `--submit-only` skip this check, and the supplied
-    /// envelope decides. An envelope holding one contract transfer refuses
-    /// with `validation.contract_payment_invalid` for an invalid `ASSET`.
-    /// Otherwise it refuses with `validation.contract_payment_memo_unsupported`
-    /// when it carries a memo, `validation.contract_payment_unavailable` once
-    /// proven for `ASSET`, and `validation.contract_payment_invalid` when not
-    /// proven.
+    /// Destination G, M or C address. A C address takes no memo. A W address is
+    /// refused.
+    ///
+    /// An M address keeps its mux ID in the payment. A C address is paid through
+    /// the asset's contract. A W address refuses with
+    /// `validation.contract_payment_unavailable`, and a memo with
+    /// `validation.contract_payment_memo_unsupported`. `--sign-only` and
+    /// `--submit-only` refuse an envelope with any other contract call with
+    /// `validation.contract_payment_invalid`. The protected mode and mainnet
+    /// feature refusals come first.
     #[arg(value_name = "DESTINATION")]
     destination: String,
 
@@ -411,7 +409,8 @@ pub(crate) struct PayArgs {
     #[arg(long = "memo-return", value_name = "64_HEX", group = "memo_group")]
     memo_return_hex: Option<String>,
 
-    /// Classic fee per operation: `<stroops>`, `auto`, or `auto:pNN`.
+    /// Classic fee per operation: `<stroops>`, `auto`, or `auto:pNN`. For a C
+    /// address this is the inclusion bid.
     ///
     /// Defaults to the profile's `classic_fee_per_op_stroops`, then 100 stroops.
     #[arg(long, value_name = "STROOPS|auto[:pNN]")]
@@ -635,7 +634,10 @@ pub(crate) async fn run_admitted(
 impl PayArgs {
     fn result(&self, mode: Mode<&str>, payment: PaymentResult) -> PayResult {
         PayResult {
-            destinations: result_fields(&payment.envelope_xdr),
+            destinations: DestinationFields(envelope_result_destinations(
+                &payment.envelope_xdr,
+                payment.sac_payment.as_ref(),
+            )),
             envelope_xdr: payment.envelope_xdr,
             tx_hash: payment.submitted.as_ref().map(|s| s.tx_hash.clone()),
             ledger: payment.submitted.map(|s| s.ledger),
@@ -918,13 +920,6 @@ fn print_success(envelope: &Envelope<PayResult>, format: OutputFormat) {
     }
 }
 
-/// The result members of the payment operations `envelope_xdr` holds.
-fn result_fields(envelope_xdr: &str) -> DestinationFields {
-    DestinationFields(
-        stellar_agent_network::operation_entry::envelope_result_destinations(envelope_xdr),
-    )
-}
-
 /// The table lines of a result's destinations, escaped for the terminal.
 fn destination_lines(destinations: &DestinationFields) -> Vec<String> {
     match &destinations.0 {
@@ -1061,6 +1056,7 @@ where
                 Ok(PaymentResult {
                     fee: Some(fee),
                     cross_check: Some(submitted.cross_check(prepared.cross_check).clone()),
+                    sac_payment: submitted.sac_payment().cloned(),
                     envelope_xdr: submitted.signed_xdr,
                     submitted: Some(submitted.result),
                 })
@@ -1182,6 +1178,181 @@ pub(crate) mod tests {
         }
     }
 
+    /// A protected testnet profile `name` whose agent key is `seed`, the key of
+    /// `source`. Its signed policy is the fixture's, changed by `edit`.
+    #[cfg(feature = "testnet-acceptance")]
+    fn consent_fixture(
+        name: &str,
+        seed: [u8; 32],
+        source: &str,
+        edit: impl FnOnce(String) -> String,
+    ) -> stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture {
+        let fixture =
+            stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::with_chain_profile(
+                name,
+                stellar_agent_core::profile::caip2::Caip2::Testnet,
+                |profile| profile.mcp_signer_default.account = source.to_owned(),
+            );
+        let authenticator = stellar_agent_test_support::webauthn::fixture_authenticator();
+        fixture.write_signed(&edit(fixture.policy_body(2, &[&authenticator])));
+        let chain_key = &fixture.profile().audit_log_hash_chain_key_id;
+        stellar_agent_network::keyring::rotate_keyring_secret_32(
+            &chain_key.service,
+            &chain_key.account,
+        )
+        .unwrap();
+        fixture.enroll_agent(seed);
+        fixture
+    }
+
+    /// Approves the approval `nonce` of the profile `name` in a separate run.
+    #[cfg(feature = "testnet-acceptance")]
+    async fn approve(name: &str, nonce: &str) {
+        let approved = crate::commands::approve::run::run(crate::commands::approve::run::RunArgs {
+            id: Some(nonce.to_owned()),
+            profile: Some(name.to_owned()),
+            yes: false,
+            open_by_operator: false,
+        })
+        .await;
+        assert_eq!(approved, 0, "{:?}", crate::test_rpc::last_rendered());
+    }
+
+    /// A contract payment signs the approved transaction with only its sequence
+    /// and deadline changed, although the endpoint then reports other fees. After
+    /// the approval no simulation and no fee statistics are read. The consent
+    /// shows the fee parts and the total cap.
+    #[cfg(feature = "testnet-acceptance")]
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn contract_payment_signs_the_approved_bytes() {
+        use crate::common::presence::driver;
+        use crate::common::protected_confirm::{clear_shown_summaries, shown_summaries};
+        use crate::common::protected_write::set_test_routes;
+        use crate::test_rpc::{ClassicRpc, RESOURCE_FEE, last_rendered, methods, sent_envelopes};
+        use stellar_agent_core::approval::protected_fixtures::{
+            ENDPOINT_HOST, ORACLE_HOST, with_contract_payments,
+        };
+        use stellar_agent_core::approval::{ApprovalKind, PendingApprovalStore};
+        use stellar_agent_core::error::ApprovalFailure;
+        use stellar_agent_test_support::xdr_fixtures::sac_payment_answer;
+        use stellar_xdr::{Preconditions, TransactionEnvelope};
+        const SEED: [u8; 32] = [8; 32];
+        const FEE_CAP: u32 = 100_000;
+
+        let source = stellar_agent_test_support::SignedTestEnvelope::for_source(SEED)
+            .source()
+            .to_owned();
+        let contract = format!("{}", stellar_strkey::Contract([2; 32]));
+        let transaction = |xdr: &str| {
+            let TransactionEnvelope::Tx(envelope) = crate::test_rpc::bounds::decode(xdr) else {
+                panic!("a V1 envelope");
+            };
+            envelope
+        };
+        for (name, fee, bid) in [
+            ("cli-contract-default", None, 100),
+            ("cli-contract-auto", Some("auto"), 100),
+            ("cli-contract-explicit", Some("200"), 200),
+        ] {
+            let fixture = consent_fixture(name, SEED, &source, |body| {
+                with_contract_payments(&body, &contract, FEE_CAP)
+            });
+            let profile = fixture.profile();
+            let prepared_ms = stellar_agent_network::clock::now_ms().unwrap();
+            let clock = crate::test_rpc::PinnedClock::new(prepared_ms);
+            let approved = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let later = std::sync::Arc::clone(&approved);
+            let rpc = ClassicRpc::testnet(&[&source]).with_script(move |method, _, body| {
+                (later.load(std::sync::atomic::Ordering::SeqCst)
+                    && matches!(method, "simulateTransaction" | "getFeeStats"))
+                .then(|| sac_payment_answer(method, body, RESOURCE_FEE + 1, 2000))
+                .flatten()
+            });
+            let primary = rpc.serve().await;
+            let oracle = ClassicRpc::testnet(&[&source]).serve().await;
+            let _routes = set_test_routes(&[
+                (ENDPOINT_HOST, &primary.uri()),
+                (ORACLE_HOST, &oracle.uri()),
+            ]);
+            let mut args = minimal_args();
+            args.profile = Some(name.to_owned());
+            args.business_id = Some(name.to_owned());
+            args.source = Some(source.clone());
+            args.destination = contract.clone();
+            args.amount = "0.0000017 XLM".to_owned();
+            args.fee = fee.map(str::to_owned);
+            args.network = None;
+            args.rpc_url = None;
+            let pay = async || {
+                let code = run_with_dependencies(&args, |_| Ok(profile.clone()), || Ok(())).await;
+                (code, last_rendered())
+            };
+            let canceled = driver::install(Box::new(|_| {
+                Err(WalletError::Approval(ApprovalFailure::PresenceCanceled))
+            }));
+            let (_, refused) = pay().await;
+            assert_eq!(
+                refused["error"]["code"], "approval.presence_canceled",
+                "{name}: {refused}"
+            );
+            drop(canceled);
+            let store = PendingApprovalStore::open(fixture.store_path()).unwrap();
+            let [waiting] = &store.snapshot(0)[..] else {
+                panic!("{name}: one approval");
+            };
+            let nonce = waiting.approval_nonce.clone();
+            let ApprovalKind::PaymentSimulated {
+                envelope_xdr_b64, ..
+            } = &store.get(&nonce).unwrap().kind
+            else {
+                panic!("{name}: a payment approval");
+            };
+            let prepared = transaction(envelope_xdr_b64);
+            drop(store);
+
+            let _presence = driver::install(driver::fixture_credential());
+            clear_shown_summaries();
+            approve(name, &nonce).await;
+            let shown = shown_summaries().concat();
+            for line in [
+                format!("Inclusion fee: {bid} stroops"),
+                format!("Resource fee: {RESOURCE_FEE} stroops"),
+                format!("Simulated fee: {} stroops", RESOURCE_FEE + bid),
+                format!("Fee at most: {FEE_CAP} stroops"),
+            ] {
+                assert!(shown.contains(&line), "{name}: {line} in {shown}");
+            }
+
+            approved.store(true, std::sync::atomic::Ordering::SeqCst);
+            rpc.advance_sequence(&source, 5);
+            let resumed_ms = prepared_ms + 200_000;
+            clock.hand.set(resumed_ms);
+            let read = methods(&primary).await.len();
+            let (code, paid) = pay().await;
+            assert_eq!(code, 0, "{name}: {paid}");
+            assert_eq!(driver::ceremonies().len(), 1, "{name}: one consent");
+            let after = methods(&primary).await.split_off(read);
+            assert!(
+                !after
+                    .iter()
+                    .any(|method| matches!(&**method, "simulateTransaction" | "getFeeStats")),
+                "{name}: {after:?}"
+            );
+            let sent = sent_envelopes(&primary).await;
+            assert_eq!(sent.len(), 1, "{name}");
+            let sent = transaction(&sent[0]);
+            let mut expected = prepared.tx;
+            expected.seq_num.0 += 5;
+            let Preconditions::Time(bounds) = &mut expected.cond else {
+                panic!("{name}: time bounds");
+            };
+            bounds.max_time.0 = resumed_ms / 1_000 + 120;
+            assert_eq!(sent.tx, expected, "{name}");
+        }
+    }
+
     /// A protected testnet payment refuses without consent and sends once after a
     /// separate `approve`. Every changed fact fails the proof.
     #[cfg(feature = "testnet-acceptance")]
@@ -1201,7 +1372,7 @@ pub(crate) mod tests {
         use serde_json::{Value, json};
         use std::sync::{Arc, Mutex};
         use stellar_agent_core::approval::protected_fixtures::{
-            ALLOWED_DESTINATION, ENDPOINT_HOST, ORACLE_HOST, ProtectedConsentFixture,
+            ALLOWED_DESTINATION, ENDPOINT_HOST, ORACLE_HOST,
         };
         use stellar_agent_core::approval::{IntentAsset, IntentPayload, MemoFact};
         use stellar_agent_core::audit_log::entry::NewToolInvocation;
@@ -1209,7 +1380,6 @@ pub(crate) mod tests {
         use stellar_agent_core::audit_log::test_helpers::verified_audit_entries_from_path;
         use stellar_agent_core::audit_log::{AuditEntry, EventKind, PolicyDecision};
         use stellar_agent_core::error::ApprovalFailure;
-        use stellar_agent_core::profile::caip2::Caip2;
         use stellar_agent_core::profile::receipt::ReceiptStore;
         use stellar_agent_network::operation_entry::{IntentBaseFacts, classic_intent};
         use stellar_agent_network::{ClassicFeeChoice, StellarRpcClient};
@@ -1225,24 +1395,10 @@ pub(crate) mod tests {
         let identities = stellar_agent_test_support::SignedTestEnvelope::builder(SEED).build();
         let (source, destination) = (identities.source(), identities.destination());
         let name = "cli-testnet-pay";
-        let fixture =
-            ProtectedConsentFixture::with_chain_profile(name, Caip2::Testnet, |profile| {
-                profile.mcp_signer_default.account = source.to_owned();
-            });
-        let authenticator = stellar_agent_test_support::webauthn::fixture_authenticator();
-        fixture.write_signed(
-            &fixture
-                .policy_body(2, &[&authenticator])
-                .replace(ALLOWED_DESTINATION, destination),
-        );
+        let fixture = consent_fixture(name, SEED, source, |body| {
+            body.replace(ALLOWED_DESTINATION, destination)
+        });
         let profile = fixture.profile();
-        let chain_key = &profile.audit_log_hash_chain_key_id;
-        stellar_agent_network::keyring::rotate_keyring_secret_32(
-            &chain_key.service,
-            &chain_key.account,
-        )
-        .unwrap();
-        fixture.enroll_agent(SEED);
 
         // Both endpoints report one chain: the sent envelope lands at once.
         let sent = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -1420,14 +1576,7 @@ pub(crate) mod tests {
         assert_eq!(failed_field(name), "payment");
 
         let _presence = driver::install(driver::fixture_credential());
-        let approved = crate::commands::approve::run::run(crate::commands::approve::run::RunArgs {
-            id: Some(parked.nonce.clone()),
-            profile: Some(name.to_owned()),
-            yes: false,
-            open_by_operator: false,
-        })
-        .await;
-        assert_eq!(approved, 0, "{:?}", last_rendered());
+        approve(name, &parked.nonce).await;
         assert_eq!(
             parked_payment(name, profile, &expected).unwrap_err(),
             "approval_not_waiting"
@@ -1635,7 +1784,7 @@ pub(crate) mod tests {
 
         // The walk stops at the first mismatch. Start each append from the same valid chain.
         let anchors = stellar_agent_network::keyring::KeyringTipAnchorStore::shared(
-            chain_key,
+            &profile.audit_log_hash_chain_key_id,
             &profile.audit_log_path,
         );
         let restore = crate::common::approval_fixture::audit_restore(
@@ -2049,6 +2198,7 @@ pub(crate) mod tests {
                 profile,
                 args.payment().build_inputs(asset, amount)?,
                 None,
+                (None, None),
             )
             .await
     }
@@ -2096,6 +2246,7 @@ pub(crate) mod tests {
                 &profile,
                 args.payment().build_inputs(asset.clone(), amount).unwrap(),
                 None,
+                (None, None),
             )
             .await
             .unwrap();
@@ -2108,6 +2259,7 @@ pub(crate) mod tests {
                 &profile,
                 args.payment().build_inputs(asset.clone(), amount).unwrap(),
                 None,
+                (None, None),
             )
             .await
             .unwrap();
@@ -2150,6 +2302,7 @@ pub(crate) mod tests {
                             .build_inputs(asset.clone(), amount)
                             .unwrap(),
                         None,
+                        (None, None),
                     )
                     .await
                     .unwrap();
@@ -2161,6 +2314,7 @@ pub(crate) mod tests {
                         &profile,
                         variant.payment().build_inputs(asset, amount).unwrap(),
                         None,
+                        (None, None),
                     )
                     .await
                     .unwrap();
@@ -2197,6 +2351,7 @@ pub(crate) mod tests {
                 &profile,
                 args.payment().build_inputs(asset, amount).unwrap(),
                 None,
+                (None, None),
             )
             .await
             .err()
@@ -2911,13 +3066,13 @@ pub(crate) mod tests {
         .build();
         profile.rpc_url = primary.uri();
         let context = NetworkContext::from_profile(&profile);
-        let client = checked_client(&context, profile.protection_requirements())
+        let (client, _) = checked_client(&context, profile.protection_requirements())
             .await
             .unwrap();
         let (asset, amount) = args.payment().parse_asset_and_amount().unwrap();
         let inputs = args.payment().build_inputs(asset, amount).unwrap();
         args.payment()
-            .build_unsigned_envelope(&client, &context, &profile, inputs, None)
+            .build_unsigned_envelope(&client, &context, &profile, inputs, None, (None, None))
             .await
             .expect("context endpoint builds");
         let methods = crate::test_rpc::methods(&primary).await;
@@ -3867,7 +4022,7 @@ pub(crate) mod tests {
     ) -> PolicyEngineV1 {
         let rule = PolicyRule {
             r#match: RuleMatch {
-                tool: "stellar_pay_commit".to_owned(),
+                tool: "*".to_owned(),
                 chain: "*".to_owned(),
             },
             criteria: vec![Box::new(criterion)],
@@ -4579,7 +4734,10 @@ pub(crate) mod tests {
     async fn evaluate_staged_pay_policy(
         context: &NetworkContext,
         args: &PayArgs,
-        xdr: &str,
+        supplied: (
+            &str,
+            Option<&stellar_agent_core::sac_payment::VerifiedSacPayment>,
+        ),
         profile: &Profile,
         name: &str,
     ) -> Result<(), i32> {
@@ -4591,7 +4749,7 @@ pub(crate) mod tests {
                 .supplied(
                     &loaded,
                     None,
-                    xdr,
+                    supplied,
                     stellar_agent_network::payment::Request::Pay(&args.payment()),
                     dispatch_pay_gate,
                 )
@@ -4602,6 +4760,75 @@ pub(crate) mod tests {
             print_error(&payment_error(error, "pay"), args.output);
             1
         })
+    }
+
+    /// A verified contract payment passes the policy stage only for the asset
+    /// the request names. Another asset refuses before any request, and so does
+    /// a claim, which names none.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn a_staged_contract_payment_keeps_the_requested_asset() {
+        use stellar_agent_core::approval::{ApprovalKind, IntentAsset, fixtures};
+        use stellar_agent_core::profile::caip2::Caip2;
+        let _isolated = crate::test_rpc::zero_config();
+        let approval = fixtures::sac_payment_pending(Caip2::Testnet, IntentAsset::Native);
+        let ApprovalKind::PaymentSimulated {
+            envelope_xdr_b64: xdr,
+            sac_payment_context: Some(context),
+            ..
+        } = &approval.kind
+        else {
+            panic!("a contract payment approval");
+        };
+        let payment = stellar_agent_core::sac_payment::verify_sac_payment(xdr, context).unwrap();
+        let payer = payment.summary().source;
+        let endpoint = crate::test_rpc::ClassicRpc::testnet(&[&payer]);
+        let sequence = payment.transaction().seq_num.0 - 1;
+        endpoint.advance_sequence(&payer, sequence - crate::test_rpc::ACCOUNT_SEQUENCE);
+        let rpc = endpoint.serve().await;
+        let name = "pay-staged-asset";
+        let mut profile =
+            Profile::builder_testnet_named(name, "signer", SOURCE_G, "nonce", name).build();
+        profile.policy.engine = PolicyEngineKind::Noop;
+        profile.rpc_url = rpc.uri();
+        let mut args = minimal_args();
+        args.destination = payment.destination();
+        args.asset = format!("USD:{SOURCE_G}");
+        let claim = crate::commands::claim::tests::staged_policy_result(
+            &profile,
+            name,
+            (xdr, Some(&payment)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            claim.error.unwrap().code,
+            "validation.contract_payment_invalid"
+        );
+        for refused in [true, false] {
+            let result = evaluate_staged_pay_policy(
+                &NetworkContext::from_profile(&profile),
+                &args,
+                (xdr, Some(&payment)),
+                &profile,
+                name,
+            )
+            .await;
+            assert_eq!(result.is_err(), refused, "{}", args.asset);
+            assert_eq!(
+                crate::test_rpc::methods(&rpc).await.is_empty(),
+                refused,
+                "{}",
+                args.asset
+            );
+            if refused {
+                assert_eq!(
+                    crate::test_rpc::last_rendered()["error"]["code"],
+                    "validation.contract_payment_invalid"
+                );
+            }
+            args.asset = "XLM".to_owned();
+        }
     }
 
     /// An unsigned payment envelope from `signer`, built against an endpoint
@@ -4796,7 +5023,9 @@ pub(crate) mod tests {
 
     /// The base64 testnet transfer of one stroop of `asset` from the G account
     /// of key `[1; 32]` to the C contract of key `[2; 32]`.
-    fn contract_transfer_b64(asset: stellar_agent_core::approval::IntentAsset) -> String {
+    pub(in crate::commands) fn contract_transfer_b64(
+        asset: stellar_agent_core::approval::IntentAsset,
+    ) -> String {
         use stellar_xdr::WriteXdr as _;
         let context = stellar_agent_core::sac_payment::SacPaymentContext::new(
             stellar_agent_core::profile::caip2::Caip2::Testnet,
@@ -4810,37 +5039,97 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    /// Every stage refuses a C recipient with its fixed code before the
-    /// keyring, any client, or any request. A staged transfer is a payment,
-    /// never an opaque envelope: it refuses under the opaque allowance an
-    /// unclassifiable envelope signs under. An invalid asset keeps its code,
-    /// and mainnet refusals precede the contract refusal as they precede a G.
+    /// Runs the staged `request` under a policy that allows every payment and
+    /// opaque signing. Returns the refusal code, the gate entries and the
+    /// signers it asked for.
+    pub(in crate::commands) async fn opaque_staged_refusal(
+        flags: &PaymentFlags<'_>,
+        request: stellar_agent_network::payment::Request<'_>,
+    ) -> (String, usize, usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static GATES: AtomicUsize = AtomicUsize::new(0);
+        GATES.store(0, Ordering::SeqCst);
+        let profile = staged_test_profile();
+        let signers = std::cell::Cell::new(0);
+        let result = flags
+            .session(
+                &NetworkContext::from_profile(&profile),
+                &profile,
+                "alice",
+                ProfileOrigin::Persisted,
+            )
+            .run(
+                request,
+                || Ok(()),
+                || {
+                    Ok::<_, crate::commands::policy_engine::EngineLoadError>(
+                        crate::commands::policy_engine::LoadedPolicyEngine {
+                            engine: Arc::new(staged_policy_engine(
+                                PerTxCapCriterion::new("native".to_owned(), i128::MAX),
+                                true,
+                            )),
+                            verified: None,
+                        },
+                    )
+                },
+                |engine, profile, names, decoded, reserves, identity| {
+                    GATES.fetch_add(1, Ordering::SeqCst);
+                    dispatch_pay_gate(engine, profile, names, decoded, reserves, identity)
+                },
+                async || {
+                    signers.set(signers.get() + 1);
+                    payment_signer(flags, &profile, "alice", "pay-commit").await
+                },
+                async || panic!("a standard profile takes no protected route"),
+            )
+            .await;
+        let error = result
+            .map(|_| None)
+            .map_err(|error| payment_error(error, "pay"));
+        (
+            envelope_code(&error).to_owned(),
+            GATES.load(Ordering::SeqCst),
+            signers.get(),
+        )
+    }
+
+    /// Every stage refuses a C recipient with a memo and an envelope with an
+    /// unverified contract call. It refuses with the fixed code before the
+    /// keyring, any client, or any request, and before a policy that allows
+    /// opaque signing is asked. An invalid asset keeps its code, and the
+    /// refusals of a mainnet flag and a mainnet profile precede that of a W.
+    ///
+    /// A verified transfer passes the stages: `--sign-only` signs it once, and
+    /// `--submit-only` sends the given text without a signer.
     #[tokio::test]
     #[serial_test::serial]
     async fn contract_recipients_refuse_on_every_cli_stage() {
-        use crate::test_rpc::{ClassicRpc, last_rendered, methods};
+        use crate::test_rpc::{
+            ClassicRpc, last_rendered, methods, sent_envelopes, signers_resolved_by,
+        };
         use stellar_agent_core::approval::IntentAsset;
-        const UNAVAILABLE: &str = "validation.contract_payment_unavailable";
+        const MEMO: &str = "validation.contract_payment_memo_unsupported";
+        const INVALID: &str = "validation.contract_payment_invalid";
+        const MUXED: &str = "validation.contract_payment_unavailable";
+        type Loader =
+            fn(&str) -> Result<Profile, stellar_agent_core::profile::loader::ProfileLoadError>;
         let _isolation = zero_config();
         let signer = EnvSigner::new([0x65; 32], "PAY_CONTRACT_RECIPIENT_SK");
         let server = ClassicRpc::testnet(&[&signer.g, DEST_G]).serve().await;
         let contract = format!("{}", stellar_strkey::Contract([2; 32]));
-        let issuer = stellar_strkey::ed25519::PublicKey([7; 32]).to_string();
+        let muxed = stellar_agent_test_support::xdr_fixtures::muxed_contract_address().to_string();
         let usd = IntentAsset::Issued {
             code: "USD".to_owned(),
-            issuer: issuer.to_string(),
+            issuer: format!("{}", stellar_strkey::ed25519::PublicKey([7; 32])),
         };
         let keyring = std::cell::Cell::new(0);
-        let run = async |args: PayArgs| {
-            let (code, built) = crate::test_rpc::clients_built_by(run_with_dependencies(
-                &args,
-                absent_profile_file,
-                || {
+        let run = async |args: PayArgs, load: Loader| {
+            let (code, built) =
+                crate::test_rpc::clients_built_by(run_with_dependencies(&args, load, || {
                     keyring.set(keyring.get() + 1);
                     Ok(())
-                },
-            ))
-            .await;
+                }))
+                .await;
             let rendered = last_rendered();
             assert_eq!(
                 (code, built),
@@ -4860,10 +5149,16 @@ pub(crate) mod tests {
         };
         /// A case name, its change to the request, and the expected code.
         type Case<'a> = (&'a str, &'a dyn Fn(&mut PayArgs), &'a str);
-        const MEMO: &str = "validation.contract_payment_memo_unsupported";
-        let cases: [Case<'_>; 12] = [
-            ("full", &|_| {}, UNAVAILABLE),
-            ("build", &|a| a.build_only = true, UNAVAILABLE),
+        let cases: [Case<'_>; 10] = [
+            ("W", &|a| a.destination = muxed.clone(), MUXED),
+            (
+                "W with a memo",
+                &|a| {
+                    a.destination = muxed.clone();
+                    a.memo_id = Some(1);
+                },
+                MEMO,
+            ),
             (
                 "text memo",
                 &|a| a.memo_text = Some("note".to_owned()),
@@ -4889,31 +5184,14 @@ pub(crate) mod tests {
                 "validation.asset_invalid",
             ),
             (
-                "sign native",
-                &|a| a.sign_only = Some(contract_transfer_b64(IntentAsset::Native)),
-                UNAVAILABLE,
-            ),
-            (
-                "submit issued",
-                &|a| {
-                    a.asset = format!("USD:{issuer}");
-                    a.amount = "1 USD".to_owned();
-                    a.submit_only = Some(contract_transfer_b64(usd.clone()));
-                },
-                UNAVAILABLE,
-            ),
-            (
                 "sign wrong asset",
                 &|a| a.sign_only = Some(contract_transfer_b64(usd.clone())),
-                "validation.contract_payment_invalid",
+                INVALID,
             ),
             (
-                "sign G argument",
-                &|a| {
-                    a.destination = DEST_G.to_owned();
-                    a.sign_only = Some(contract_transfer_b64(IntentAsset::Native));
-                },
-                UNAVAILABLE,
+                "submit wrong asset",
+                &|a| a.submit_only = Some(contract_transfer_b64(usd.clone())),
+                INVALID,
             ),
             (
                 "sign unparsed asset",
@@ -4921,28 +5199,312 @@ pub(crate) mod tests {
                     a.asset = "USD:BAD".to_owned();
                     a.sign_only = Some(contract_transfer_b64(IntentAsset::Native));
                 },
-                "validation.contract_payment_invalid",
+                INVALID,
             ),
         ];
         for (case, change, expected) in cases {
-            assert_eq!(run(request(change)).await, expected, "{case}");
+            let args = request(change);
+            if args.sign_only.is_some() || args.submit_only.is_some() {
+                assert_eq!(
+                    opaque_staged_refusal(
+                        &args.flags(),
+                        stellar_agent_network::payment::Request::Pay(&args.payment())
+                    )
+                    .await,
+                    (expected.to_owned(), 0, 0),
+                    "{case}: no gate entry and no signer"
+                );
+            }
+            assert_eq!(run(args, absent_profile_file).await, expected, "{case}");
             assert_eq!(keyring.get(), 0, "{case} refuses before the keyring");
         }
         assert!(methods(&server).await.is_empty(), "no request");
 
-        for stage in [&(|_: &mut PayArgs| {}) as &dyn Fn(&mut PayArgs), &|a| {
-            a.sign_only = Some(contract_transfer_b64(IntentAsset::Native))
-        }] {
-            let mainnet = |destination: &str| {
-                request(&|a: &mut PayArgs| {
-                    a.network = Some(TargetNetwork::Mainnet);
-                    a.destination = destination.to_owned();
-                    stage(a);
-                })
+        let mainnet_profile: Loader = |name| {
+            Ok(Profile::builder_mainnet_named(
+                name,
+                "https://rpc.example.invalid",
+                "s",
+                "a",
+                "n",
+                "a",
+            )
+            .with_noop_engine()
+            .build())
+        };
+        let sign_only = |a: &mut PayArgs| {
+            a.sign_only = Some(contract_transfer_b64(IntentAsset::Native));
+        };
+        let mainnet: [(Loader, Case<'_>); 3] = [
+            (
+                absent_profile_file,
+                (
+                    "mainnet flag",
+                    &|a| a.network = Some(TargetNetwork::Mainnet),
+                    "profile.network_flag_mismatch",
+                ),
+            ),
+            (
+                absent_profile_file,
+                (
+                    "mainnet flag and sign-only",
+                    &|a| {
+                        a.network = Some(TargetNetwork::Mainnet);
+                        sign_only(a);
+                    },
+                    "profile.network_flag_mismatch",
+                ),
+            ),
+            (
+                mainnet_profile,
+                (
+                    "mainnet profile and sign-only",
+                    &|a| {
+                        a.profile = Some("contract-recipient".to_owned());
+                        sign_only(a);
+                    },
+                    "network.mainnet_write_forbidden",
+                ),
+            ),
+        ];
+        for (load, (case, change, expected)) in mainnet {
+            let args = request(&|a| {
+                a.destination = muxed.clone();
+                change(a);
+            });
+            assert_eq!(run(args, load).await, expected, "{case}");
+        }
+
+        let stage = async |change: &dyn Fn(&mut PayArgs)| {
+            let args = request(change);
+            let (code, signers) =
+                signers_resolved_by(run_with_dependencies(&args, absent_profile_file, || Ok(())))
+                    .await;
+            (code, last_rendered(), signers)
+        };
+        let xdr = |rendered: &serde_json::Value| {
+            rendered["data"]["envelope_xdr"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let (code, built, signers) = stage(&|a| a.build_only = true).await;
+        assert_eq!((code, signers), (0, 0), "{built}");
+        let unsigned = xdr(&built);
+        let (code, signed, signers) = stage(&|a| a.sign_only = Some(unsigned.clone())).await;
+        assert_eq!((code, signers), (0, 1), "{signed}");
+        let signed = xdr(&signed);
+        let (code, again, signers) = stage(&|a| a.sign_only = Some(signed.clone())).await;
+        assert_eq!((code, signers), (1, 0), "{again}");
+        assert_eq!(again["error"]["code"], INVALID, "a second signature");
+        // The transport receives the text of the caller, not a new encoding.
+        let (code, sent, signers) = stage(&|a| a.submit_only = Some(signed.clone())).await;
+        assert_eq!((code, signers), (0, 0), "{sent}");
+        assert_eq!(sent_envelopes(&server).await, [signed]);
+    }
+
+    /// A standard testnet payment to a C address simulates once, signs once and
+    /// sends once, and records the full C destination. It reads the payer and
+    /// the asset contract, and never the destination. A denying policy, a fee
+    /// above the cap and too little balance refuse before the signer.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn standard_contract_payment_prepares_and_commits_once() {
+        use crate::test_rpc::{
+            ClassicRpc, RESOURCE_FEE, install_signed_policy, last_rendered, methods,
+            sent_envelopes, signers_resolved_by, trustline_xdr, witness_profile,
+        };
+        use stellar_agent_core::profile::receipt::{PaymentDestinations, ReceiptStore};
+        let _isolation = zero_config();
+        let signer = EnvSigner::new([0x66; 32], "PAY_CONTRACT_STANDARD_SK");
+        let contract = format!("{}", stellar_strkey::Contract([2; 32]));
+        let issuer = format!("{}", stellar_strkey::ed25519::PublicKey([7; 32]));
+        let (line_key, line) = trustline_xdr(&signer.g, "USD", &issuer, 100_000_000, i64::MAX, 1);
+        // Every case names its own profile, which owns its audit log and key.
+        let audit = tempfile::tempdir().unwrap();
+        let run = async |name: &str, rpc: &MockServer, profile: &Profile, args: &PayArgs| {
+            let (code, signers) = signers_resolved_by(run_loaded(
+                args,
+                &ResolvedProfileName::from_flag(name),
+                profile,
+                ProfileOrigin::Persisted,
+                || Ok(()),
+            ))
+            .await;
+            let sent = sent_envelopes(rpc).await.len();
+            (code, last_rendered(), signers, sent)
+        };
+        for (asset, amount, fee, bid) in [
+            ("XLM", "1 XLM", None, 100),
+            ("XLM", "2 XLM", Some("auto"), 100),
+            ("XLM", "3 XLM", Some("0"), 0),
+            (&format!("USD:{issuer}") as &str, "4 USD", None, 100),
+        ] {
+            let rpc = ClassicRpc::testnet(&[&signer.g])
+                .with_entry(line_key.clone(), line.clone())
+                .serve()
+                .await;
+            let name = &format!(
+                "pay-contract-{}",
+                amount.replace(' ', "-").to_ascii_lowercase()
+            );
+            let profile = witness_profile(name, &rpc.uri(), None, &audit.path().join(name));
+            let mut args = signed_payment_args(&signer, &rpc.uri());
+            args.destination = contract.clone();
+            args.asset = asset.to_owned();
+            args.amount = amount.to_owned();
+            args.fee = fee.map(str::to_owned);
+            let (code, paid, signers, sent) = run(name, &rpc, &profile, &args).await;
+            assert_eq!((code, signers, sent), (0, 1, 1), "{amount}: {paid}");
+            assert_eq!(paid["data"]["destination"], contract, "{amount}");
+            assert_eq!(
+                paid["data"]["selected_fee_per_op_stroops"],
+                bid.to_string(),
+                "{amount}"
+            );
+            let mut expected = vec!["getNetwork", "getHealth", "getLedgers", "getLedgerEntries"];
+            expected.extend(fee.filter(|fee| *fee == "auto").map(|_| "getFeeStats"));
+            expected.extend(["getLedgerEntries", "simulateTransaction"]);
+            // The witness inputs hold the trustline as its own observation.
+            expected.extend((asset != "XLM").then_some("getLedgerEntries"));
+            // The submission reads the payer's signers.
+            expected.extend(["getNetwork", "getLedgerEntries"]);
+            expected.extend(["sendTransaction", "getTransaction"]);
+            assert_eq!(methods(&rpc).await, expected, "{amount}");
+            let envelope = &sent_envelopes(&rpc).await[0];
+            let asset = stellar_agent_network::Asset::parse(asset).unwrap();
+            let context = stellar_agent_network::payment::contract_context(
+                stellar_agent_core::profile::caip2::Caip2::Testnet,
+                Some(&asset),
+            )
+            .unwrap();
+            let payment =
+                stellar_agent_core::sac_payment::verify_sac_payment(envelope, &context).unwrap();
+            assert_eq!(payment.destination(), contract);
+            assert_eq!(payment.summary().fee_stroops, RESOURCE_FEE + bid);
+            let receipt = ReceiptStore::open(name)
+                .unwrap()
+                .find_by_tx_hash(paid["data"]["tx_hash"].as_str().unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                receipt.destinations,
+                PaymentDestinations::Single(contract.clone())
+            );
+        }
+
+        /// A case name, its changes to the profile and the arguments, and the code.
+        type Case<'a> = (
+            &'a str,
+            &'a dyn Fn(&str, &mut Profile, &mut PayArgs),
+            &'a str,
+        );
+        let cases: [Case<'_>; 3] = [
+            (
+                "denying policy",
+                &|name, profile, _| {
+                    profile.policy.engine = PolicyEngineKind::V1;
+                    let body = format!(
+                        "version = 1\nscope = \"profile:{name}\"\n[[rules]]\nmatch = {{ tool = \"stellar_pay\", chain = \"*\" }}\ncriteria = []\ndecision = \"deny\"\n"
+                    );
+                    install_signed_policy(profile, name, &body);
+                },
+                "policy.deny.explicit_rule_deny",
+            ),
+            (
+                "total above the cap",
+                &|_, _, args| args.fee = Some("960001".to_owned()),
+                "validation.contract_transfer_fee_exceeded",
+            ),
+            (
+                "too little balance",
+                &|_, _, args| args.amount = "9999 XLM".to_owned(),
+                "ledger.insufficient_balance",
+            ),
+        ];
+        for (case, change, expected) in cases {
+            let rpc = ClassicRpc::testnet(&[&signer.g]).serve().await;
+            let name = &format!("pay-contract-{}", case.replace(' ', "-"));
+            let mut profile = witness_profile(name, &rpc.uri(), None, &audit.path().join(name));
+            let mut args = signed_payment_args(&signer, &rpc.uri());
+            args.destination = contract.clone();
+            change(name, &mut profile, &mut args);
+            let (code, refused, signers, sent) = run(name, &rpc, &profile, &args).await;
+            assert_eq!((code, signers, sent), (1, 0, 0), "{case}: {refused}");
+            assert_eq!(refused["error"]["code"], expected, "{case}: {refused}");
+        }
+    }
+
+    /// The issuer of an asset pays it to a C address without a trustline, on both
+    /// surfaces and with a compared second endpoint. Neither endpoint is asked
+    /// for one.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn contract_issuer_needs_no_trustline() {
+        use crate::common::classic_rows::{commit_args, commit_prepared, prepare, rpc_requests};
+        use crate::test_rpc::{ClassicRpc, last_rendered, methods, thresholds, witness_profile};
+        const SEED: [u8; 32] = [0x67; 32];
+        let _isolation = zero_config();
+        let signer = EnvSigner::new(SEED, "PAY_CONTRACT_ISSUER_SK");
+        let contract = format!("{}", stellar_strkey::Contract([2; 32]));
+        let asset = format!("USD:{}", signer.g);
+        let line = stellar_agent_test_support::xdr_fixtures::trustline_ledger_key_xdr(
+            &signer.g, "USD", &signer.g,
+        );
+        for name in ["contract-issuer-cli", "contract-issuer-mcp"] {
+            let audit = tempfile::tempdir().unwrap();
+            let endpoint = ClassicRpc::testnet(&[&signer.g]).entries_at_readiness_ledger();
+            let primary = endpoint.serve().await;
+            let oracle = endpoint.fresh().serve().await;
+            let mut profile =
+                witness_profile(name, &primary.uri(), Some(&oracle.uri()), audit.path());
+            profile.cross_check_thresholds = thresholds(&asset, 1);
+            let paid = if name.ends_with("cli") {
+                let mut args = signed_payment_args(&signer, &primary.uri());
+                args.destination = contract.clone();
+                args.asset = asset.clone();
+                args.amount = "1 USD".to_owned();
+                run_loaded(
+                    &args,
+                    &ResolvedProfileName::from_flag(name),
+                    &profile,
+                    ProfileOrigin::Persisted,
+                    || Ok(()),
+                )
+                .await;
+                last_rendered()
+            } else {
+                crate::common::identity_fixture::enroll_signer_seed(name, &mut profile, SEED);
+                let nonce = &profile.mcp_nonce_key_alias;
+                stellar_agent_network::keyring::rotate_keyring_secret_32(
+                    &nonce.service,
+                    &nonce.account,
+                )
+                .unwrap();
+                let server = stellar_agent_mcp::server::WalletServer::new(profile).unwrap();
+                let args = serde_json::json!({
+                    "chain_id": "stellar:testnet",
+                    "source": signer.g,
+                    "destination": contract,
+                    "asset": asset,
+                    "amount": "1 USD",
+                });
+                let prepared = prepare(&server, "stellar_pay", &args).await;
+                assert_eq!(prepared["ok"], true, "{name}: {prepared}");
+                commit_prepared(&server, "stellar_pay", commit_args(args, &prepared["data"])).await
             };
-            let g_code = run(mainnet(DEST_G)).await;
-            assert_eq!(run(mainnet(&contract)).await, g_code, "mainnet precedence");
-            assert_ne!(g_code, UNAVAILABLE);
+            assert_eq!(paid["ok"], true, "{name}: {paid}");
+            assert!(
+                methods(&oracle)
+                    .await
+                    .contains(&"simulateTransaction".to_owned()),
+                "{name}: the second endpoint is compared"
+            );
+            for endpoint in [&primary, &oracle] {
+                for request in rpc_requests(endpoint).await {
+                    assert!(!request.to_string().contains(&line), "{name}: {request}");
+                }
+            }
         }
     }
 
@@ -6310,7 +6872,7 @@ pub(crate) mod tests {
         let result = evaluate_staged_pay_policy(
             &NetworkContext::from_profile(&profile),
             &minimal_args(),
-            "unused",
+            ("unused", None),
             &profile,
             "operator",
         )
@@ -7426,9 +7988,8 @@ pub(crate) mod tests {
             assert_eq!(facts["memo_id"], "0");
         }
 
-        /// An enabled mainnet profile refuses a C recipient in full mode with
-        /// its fixed code before the keyring, any confirmation, record, or
-        /// request, and a memo gets the memo code.
+        /// An enabled mainnet profile refuses a C recipient with a memo in full
+        /// mode before the keyring, any confirmation, record, or request.
         #[tokio::test]
         #[serial_test::serial]
         async fn mainnet_contract_recipient_refuses_before_the_keyring() {
@@ -7436,25 +7997,22 @@ pub(crate) mod tests {
                 .rules(vec![pay_rule("allow", "")])
                 .build()
                 .await;
-            const MEMO: &str = "validation.contract_payment_memo_unsupported";
-            for (form, code) in [
-                ("none", "validation.contract_payment_unavailable"),
-                ("text", MEMO),
-                ("id", MEMO),
-                ("hash", MEMO),
-                ("return", MEMO),
-            ] {
+            for form in ["text", "id", "hash", "return"] {
                 let mut args = protected_args(&fixture);
                 args.destination = format!("{}", stellar_strkey::Contract([2; 32]));
                 match form {
                     "text" => args.memo_text = Some("note".to_owned()),
                     "id" => args.memo_id = Some(4),
                     "hash" => args.memo_hash_hex = Some("ab".repeat(32)),
-                    "return" => args.memo_return_hex = Some("cd".repeat(32)),
-                    _ => {}
+                    _ => args.memo_return_hex = Some("cd".repeat(32)),
                 }
                 let refused = run(&fixture, &args).await;
-                assert_refused_before_confirmation(&fixture, &refused, code).await;
+                assert_refused_before_confirmation(
+                    &fixture,
+                    &refused,
+                    "validation.contract_payment_memo_unsupported",
+                )
+                .await;
                 assert_eq!(fixture.initializer_calls(), 0, "no keyring access");
             }
         }
@@ -11155,7 +11713,7 @@ pub(crate) mod tests {
                 .unwrap_or_else(|| panic!("{}", run.envelope));
             assert_eq!(
                 i64::from(
-                    stellar_agent_network::operation_entry::envelope_facts(xdr)
+                    stellar_agent_network::operation_entry::envelope_facts(xdr, None)
                         .unwrap()
                         .total_fee_stroops
                 ),
@@ -11332,7 +11890,7 @@ pub(crate) mod tests {
                     let result = evaluate_staged_pay_policy(
                         &NetworkContext::from_profile(&profile),
                         &args,
-                        &pay_envelope_b64(10_000_000),
+                        (&pay_envelope_b64(10_000_000), None),
                         &profile,
                         name,
                     )
@@ -11388,7 +11946,7 @@ pub(crate) mod tests {
         let result = evaluate_staged_pay_policy(
             &NetworkContext::from_profile(&profile),
             &args,
-            &pay_envelope_b64(10_000_000),
+            (&pay_envelope_b64(10_000_000), None),
             &profile,
             name,
         )
@@ -11561,7 +12119,7 @@ pub(crate) mod tests {
                 let staged = evaluate_staged_pay_policy(
                     &NetworkContext::from_profile(&profile),
                     &args,
-                    &pay_envelope_b64(10_000_000),
+                    (&pay_envelope_b64(10_000_000), None),
                     &profile,
                     name,
                 )
@@ -11669,7 +12227,7 @@ pub(crate) mod tests {
         let result = evaluate_staged_pay_policy(
             &NetworkContext::from_profile(&profile),
             &args,
-            &pay_envelope_b64(10_000_000),
+            (&pay_envelope_b64(10_000_000), None),
             &profile,
             name,
         )

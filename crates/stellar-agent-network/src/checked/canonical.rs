@@ -6,6 +6,8 @@
 //! [`match_envelope`] reconstructs the payload and memo from the decoded
 //! XDR, takes the chain, policy digest and fee bound from the stored intent,
 //! and requires the digest of the result to equal the stored intent's digest.
+//! An envelope of a contract payment must also be the transaction the record
+//! retains, with another sequence and deadline at most.
 //! Claim construction and rebuilds use the record owned by a successful bound
 //! witness. Resolution checks that record and an additional primary reread.
 
@@ -13,14 +15,18 @@ use stellar_agent_core::approval::{
     ClassicIntent, IntentAsset, IntentBase, IntentDigest, IntentPayload, MemoFact,
 };
 use stellar_agent_core::envelope_decode::MAX_ENVELOPE_BASE64_LEN;
+use stellar_agent_core::error::{ValidationError, WalletError};
+use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
+use stellar_agent_core::sac_payment::SacPaymentError;
 use stellar_xdr::{
     Asset, ChangeTrustAsset, ClaimableBalanceEntry, ClaimableBalanceId, Memo, MuxedAccount,
-    OperationBody, ReadXdr as _, TransactionEnvelope, TransactionExt,
+    OperationBody, Preconditions, ReadXdr as _, TransactionEnvelope, TransactionExt,
 };
 
 use super::CheckedPrecondition;
 use super::resolve::check_classic_deadline;
 use crate::operation_entry::{account_strkey, memo_fact, muxed_strkey};
+use crate::sac_payment::{check_sac_payment, decode_transaction};
 
 /// The fact a canonical use refuses on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +67,9 @@ pub enum CanonicalPart {
     Memo,
     /// The fee per operation.
     Fee,
+    /// The retained transaction of a contract payment, apart from its
+    /// sequence and deadline.
+    Retained,
 }
 
 impl CanonicalPart {
@@ -84,12 +93,13 @@ impl CanonicalPart {
             Self::ClaimFacts => "claimable balance facts",
             Self::Memo => "memo",
             Self::Fee => "fee",
+            Self::Retained => "retained transaction",
         }
     }
 }
 
 /// A refused use of a canonical intent. Messages carry no input text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CanonicalRefusal {
     /// The record binds no canonical intent.
     #[error("the operation record binds no canonical intent")]
@@ -106,14 +116,22 @@ pub enum CanonicalRefusal {
     /// The deadline fails the mainnet deadline check.
     #[error("the envelope deadline is refused: {0}")]
     Deadline(CheckedPrecondition),
+    /// The envelope or its fee is refused as a contract payment.
+    #[error("{0}")]
+    ContractPayment(SacPaymentError),
 }
 
 /// What [`match_envelope`] checks an envelope against.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct CanonicalCheck<'a> {
     /// The stored intent, validated against its slot.
     pub intent: &'a ClassicIntent,
-    /// The current effective classic fee cap per operation.
+    /// The verified policy in force, which sets a contract payment's total cap.
+    pub policy: &'a VerifiedPolicy,
+    /// The envelope the record retains, which a contract payment signs again.
+    pub retained_envelope: Option<&'a str>,
+    /// The current effective classic fee cap per operation. A contract
+    /// payment does not read it.
     pub fee_cap_stroops: u32,
     /// The check time in Unix milliseconds.
     pub now_ms: u64,
@@ -129,7 +147,7 @@ pub struct CanonicalMatch {
     pub(crate) digest: IntentDigest,
     /// The envelope's sequence number.
     pub(crate) sequence: i64,
-    /// The fee per operation in stroops.
+    /// The fee per operation in stroops; the total fee of a contract payment.
     pub(crate) fee_stroops: u32,
     /// The deadline in Unix seconds.
     pub(crate) max_time_s: u64,
@@ -149,10 +167,16 @@ pub struct CanonicalMatch {
 /// [`check_classic_deadline`] at `check.now_ms`. The intent reconstructed
 /// from its memo and operation must hash to the stored intent's digest.
 ///
+/// An envelope of a contract payment intent carries Soroban data instead.
+/// [`check_sac_payment`] proves its facts and its total fee under
+/// `check.policy`, and it must equal `check.retained_envelope` apart from its
+/// sequence and deadline.
+///
 /// # Errors
 ///
-/// [`CanonicalRefusal::Mismatch`] naming the first refused fact, and
-/// [`CanonicalRefusal::Deadline`] with the deadline check's precondition.
+/// [`CanonicalRefusal::Mismatch`] naming the first refused fact,
+/// [`CanonicalRefusal::Deadline`] with the deadline check's precondition, and
+/// [`CanonicalRefusal::ContractPayment`] with a contract payment's reason.
 pub fn match_envelope(
     unsigned_envelope_b64: &str,
     check: &CanonicalCheck<'_>,
@@ -175,7 +199,11 @@ pub fn match_envelope(
     };
     require(envelope.signatures.is_empty(), Part::Signatures)?;
     let tx = envelope.tx;
-    require(matches!(tx.ext, TransactionExt::V0), Part::Extension)?;
+    let contract = matches!(stored.payload(), IntentPayload::ContractPay { .. });
+    require(
+        contract || matches!(tx.ext, TransactionExt::V0),
+        Part::Extension,
+    )?;
     let MuxedAccount::Ed25519(source_key) = &tx.source_account else {
         return Err(mismatch(Part::Source));
     };
@@ -191,6 +219,38 @@ pub fn match_envelope(
             .is_none_or(|account| account == &MuxedAccount::Ed25519(source_key.clone())),
         Part::OperationSource,
     )?;
+    if contract {
+        let max_time_s =
+            check_classic_deadline(&tx.cond, check.now_ms).map_err(CanonicalRefusal::Deadline)?;
+        let requirements = check
+            .policy
+            .checked_requirements()
+            .ok_or(mismatch(Part::Policy))?;
+        let payment = check_sac_payment(
+            unsigned_envelope_b64,
+            stored,
+            requirements,
+            Some(check.policy),
+        )
+        .map_err(|error| {
+            CanonicalRefusal::ContractPayment(match error {
+                WalletError::Validation(ValidationError::SacPayment(reason)) => reason,
+                _ => SacPaymentError::Invalid,
+            })
+        })?;
+        require(
+            check
+                .retained_envelope
+                .is_some_and(|retained| same_except_schedule(retained, unsigned_envelope_b64)),
+            Part::Retained,
+        )?;
+        return Ok(CanonicalMatch {
+            digest: stored.digest(),
+            sequence: tx.seq_num.0,
+            fee_stroops: payment.fee.total_stroops,
+            max_time_s,
+        });
+    }
     require(tx.fee <= stored.base().fee_bound_stroops(), Part::Fee)?;
     require(tx.fee <= check.fee_cap_stroops, Part::Fee)?;
     let max_time_s =
@@ -220,6 +280,23 @@ pub fn match_envelope(
         fee_stroops: tx.fee,
         max_time_s,
     })
+}
+
+/// Whether two contract payment envelopes hold one transaction apart from its
+/// sequence and its maximum time.
+pub(crate) fn same_except_schedule(retained: &str, candidate: &str) -> bool {
+    let (Ok(mut retained), Ok(candidate)) =
+        (decode_transaction(retained), decode_transaction(candidate))
+    else {
+        return false;
+    };
+    retained.tx.seq_num = candidate.tx.seq_num.clone();
+    if let (Preconditions::Time(ours), Preconditions::Time(theirs)) =
+        (&mut retained.tx.cond, &candidate.tx.cond)
+    {
+        ours.max_time = theirs.max_time.clone();
+    }
+    retained == candidate
 }
 
 fn mismatch(part: CanonicalPart) -> CanonicalRefusal {

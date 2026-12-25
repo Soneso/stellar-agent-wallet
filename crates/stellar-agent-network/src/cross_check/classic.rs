@@ -61,6 +61,7 @@ impl ClassicInputs {
         let mut out = Vec::new();
         let source = match self {
             Self::Pay(v) => &v.source,
+            Self::ContractPay(v) => &v.source,
             Self::CreateAccount(v) => &v.source,
             Self::Trustline(v) => &v.source,
             Self::Claim(v) => &v.source,
@@ -96,6 +97,11 @@ impl ClassicInputs {
                         value: Observed::Memo(required),
                     });
                 }
+                if let Some(t) = &v.trustline {
+                    out.push(trustline_observation(t)?);
+                }
+            }
+            Self::ContractPay(v) => {
                 if let Some(t) = &v.trustline {
                     out.push(trustline_observation(t)?);
                 }
@@ -1246,7 +1252,7 @@ mod tests {
     #[test]
     fn witness_digest_known_answer() {
         let inputs: ClassicInputs = CreateAccountWitnessInputs { source: source(7) }.into();
-        let digest = digest::inputs_digest(&inputs.observations().unwrap()).unwrap();
+        let digest = digest::inputs_digest(&inputs.observations().unwrap(), None).unwrap();
         assert_eq!(
             crate::submit::bytes_to_hex(&digest),
             "4599cc6feafbb83a1786f61d603f4e2d5358f4ecf8b4fbe9d74e20de3fc17f91"
@@ -1258,7 +1264,7 @@ mod tests {
     /// module documentation, computed outside the crate.
     #[test]
     fn witness_digest_payment_known_answer() {
-        let digest = digest::inputs_digest(&pay().observations().unwrap()).unwrap();
+        let digest = digest::inputs_digest(&pay().observations().unwrap(), None).unwrap();
         assert_eq!(
             crate::submit::bytes_to_hex(&digest),
             "208b05ecf07b830903869e9bb6d77acf0d9d241d02284a9bae131b415432d06f"
@@ -1269,7 +1275,7 @@ mod tests {
     fn witness_digest_changes_for_each_account_field() {
         let inputs: ClassicInputs = CreateAccountWitnessInputs { source: source(7) }.into();
         let observations = inputs.observations().unwrap();
-        let base = digest::inputs_digest(&observations).unwrap();
+        let base = digest::inputs_digest(&observations, None).unwrap();
         for field in 0..9 {
             let mut changed = observations.clone();
             let Observed::Account(value) = &mut changed[0].value else {
@@ -1288,7 +1294,7 @@ mod tests {
             }
             assert_ne!(
                 base,
-                digest::inputs_digest(&changed).unwrap(),
+                digest::inputs_digest(&changed, None).unwrap(),
                 "field {field}"
             );
         }
@@ -1719,7 +1725,7 @@ mod tests {
         .into();
         observations.extend(pool_inputs.observations().unwrap());
         observations.sort_by_key(|o| o.kind);
-        let base = digest::inputs_digest(&observations).unwrap();
+        let base = digest::inputs_digest(&observations, None).unwrap();
         let mut changes = Vec::new();
         for (index, observation) in observations.iter().enumerate() {
             let mut changed = observations.clone();
@@ -1813,7 +1819,7 @@ mod tests {
         for (i, changed) in changes.iter().enumerate() {
             assert_ne!(
                 base,
-                digest::inputs_digest(changed).unwrap(),
+                digest::inputs_digest(changed, None).unwrap(),
                 "mutation {i}"
             );
         }

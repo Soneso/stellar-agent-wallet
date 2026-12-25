@@ -1498,6 +1498,127 @@ async fn classic_mint_header_anchor_and_lineage_bind_rebuilt_bytes() {
     assert_eq!(mainnet, stellar_agent_core::build_info::MAINNET_WRITE);
 }
 
+/// A contract payment signs under the total cap of its policy and its intent,
+/// also above the classic cap per operation. It needs its asset context, a
+/// canonical record that retains the transaction, and a witness that holds the
+/// payer's account and the simulation.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(clock)]
+#[serial_test::serial]
+async fn canonical_contract_payment_resolves_under_its_total_cap() {
+    use crate::cross_check::CrossCheckWitness;
+    use crate::operation_entry::next_attempt_link;
+    use stellar_agent_core::approval::{ClassicIntent, IntentAsset, IntentBase, MemoFact};
+    use stellar_agent_core::cross_check::WitnessEntry;
+    use stellar_agent_core::sac_payment::{SacPaymentContext, SacPaymentError};
+    use stellar_xdr::{Limits, ReadXdr as _, TransactionEnvelope, TransactionExt, WriteXdr};
+    const TOTAL: u32 = CONTRACT_RESOURCE_FEE + 100;
+    let mut case = ClassicCase::new_with(
+        "contract-cap",
+        Caip2::Testnet,
+        CheckedConsumer::CliPay,
+        |f| Ok(checked(f)),
+        ClassicCaseOptions {
+            contract_cap: Some(TOTAL),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let classic_cap = case
+        .policy
+        .protections()
+        .unwrap()
+        .classic_max_fee_per_op_stroops;
+    assert!(TOTAL > classic_cap);
+    let context = SacPaymentContext::new(Caip2::Testnet, IntentAsset::Native).unwrap();
+    let handle = case.open("contract-cap");
+    let request = |operation| {
+        let mut request = case.request(operation);
+        request.sac_payment_context = Some(&context);
+        request
+    };
+    let link = || Some(next_attempt_link(&handle));
+    drop(resolve_canonical_tx_sign(request(link())).await.unwrap());
+
+    let divergence = CheckedAuthorizationError::Refused(P::IntentDivergence);
+    let refused = async |request| resolve_canonical_tx_sign(request).await.unwrap_err();
+    assert_eq!(
+        resolve_tx_sign(request(None)).await.unwrap_err(),
+        CheckedAuthorizationError::Refused(P::IntentMismatch),
+        "no canonical record"
+    );
+    let mut unproven = request(link());
+    unproven.sac_payment_context = None;
+    assert_eq!(
+        refused(unproven).await,
+        CheckedAuthorizationError::ContractPayment(SacPaymentError::Invalid),
+        "no asset context"
+    );
+    // The fee split of the changed transaction stays valid on its own.
+    let TransactionEnvelope::Tx(mut changed) =
+        TransactionEnvelope::from_xdr_base64(&case.rebuilt.unsigned_envelope_b64, Limits::none())
+            .unwrap()
+    else {
+        panic!("a V1 envelope")
+    };
+    let TransactionExt::V1(data) = &mut changed.tx.ext else {
+        panic!("Soroban data")
+    };
+    data.resources.instructions += 1;
+    let changed =
+        WriteXdr::to_xdr_base64(&TransactionEnvelope::Tx(changed), Limits::none()).unwrap();
+    let mut other = request(link());
+    other.unsigned_envelope_xdr = &changed;
+    assert_eq!(refused(other).await, divergence, "another allocation");
+    let one_kind = [WitnessEntry::SourceAccount, WitnessEntry::SorobanSimulation].map(|kind| {
+        CrossCheckWitness::for_crate_tests(
+            "https://oracle.example.invalid",
+            100,
+            [3; 32],
+            vec![kind],
+        )
+    });
+    for witness in one_kind.iter().map(Some).chain([None]) {
+        let mut incomplete = request(link());
+        incomplete.witness = witness;
+        assert_eq!(
+            refused(incomplete).await,
+            CheckedAuthorizationError::ContractPayment(SacPaymentError::WitnessUnavailable),
+            "{:?} only",
+            witness.map(CrossCheckWitness::kinds)
+        );
+    }
+
+    // An intent that consented to less than the total keeps the contract code.
+    let base = case.intent.base();
+    let lower = ClassicIntent::new(
+        IntentBase::new(
+            base.chain_id().into(),
+            base.source().into(),
+            case.policy.digest(),
+            TOTAL - 1,
+            MemoFact::None,
+        )
+        .unwrap(),
+        case.intent.payload().clone(),
+    )
+    .unwrap();
+    case.slot = crate::policy_state::IntentSlot::Canonical {
+        intent_digest: *lower.digest().as_bytes(),
+        intent: serde_json::to_value(&lower).unwrap(),
+    };
+    let handle = case.open("contract-bound");
+    let mut above = case.request(Some(next_attempt_link(&handle)));
+    above.sac_payment_context = Some(&context);
+    assert_eq!(
+        resolve_canonical_tx_sign(above).await.unwrap_err(),
+        CheckedAuthorizationError::ContractPayment(SacPaymentError::FeeExceeded),
+        "a total above the intent's bound"
+    );
+}
+
 /// Runs every header, anchor, lineage and inspection case on `chain`, and
 /// returns whether the chain's context could be built.
 async fn header_anchor_cases<C: CheckedChain + Send + Sync>(
@@ -1729,9 +1850,13 @@ async fn header_anchor_cases<C: CheckedChain + Send + Sync>(
     let status = crate::policy_state::OperationStatus::new(&case.store, case.f.profile());
     let image = stored();
     case._clock.set(case.now + 86_400_000);
-    let (slot, predecessor, execution_end) =
+    let (slot, envelope, predecessor, execution_end) =
         status.intent_for_resolution(muxed_handle.id()).unwrap();
     assert_eq!(slot, case.slot);
+    assert_eq!(
+        envelope.as_deref(),
+        Some(case.rebuilt.unsigned_envelope_b64.as_str())
+    );
     assert_eq!(predecessor, None);
     assert_eq!(execution_end, None);
     assert_eq!(stored(), image, "inspection writes nothing");
@@ -2057,9 +2182,19 @@ struct ClassicCaseOptions {
     require_approval: bool,
     witness_optional: bool,
     zero_ledger: bool,
+    /// The signed total fee cap of a payment to a C address.
+    contract_cap: Option<u32>,
     #[cfg(feature = "test-hooks")]
     failing_anchor: bool,
 }
+
+/// The resource fee both endpoints of a [`ClassicCase`] simulate for a payment
+/// to a contract.
+const CONTRACT_RESOURCE_FEE: u32 = 40_000;
+
+/// The amount a [`ClassicCase`] pays to a contract: the signed threshold,
+/// which requires the witness without a memo check.
+const CONTRACT_AMOUNT: i64 = 10_000_000_000;
 
 impl From<Option<i64>> for ClassicCaseOptions {
     fn from(oracle_claim_amount: Option<i64>) -> Self {
@@ -2271,6 +2406,7 @@ impl<C: CheckedChain> ClassicCase<C> {
             require_approval,
             witness_optional,
             zero_ledger,
+            contract_cap,
             #[cfg(feature = "test-hooks")]
             failing_anchor,
         } = options.into();
@@ -2388,7 +2524,16 @@ impl<C: CheckedChain> ClassicCase<C> {
                 &format!("\"USD:{}\"", destination.destination()),
             );
         }
-        let pay_destination = if muxed {
+        let pay_destination = if let Some(cap) = contract_cap {
+            let contract = stellar_strkey::Contract([2; 32]).to_string();
+            body = body
+                .replace("\"G_ACCOUNT\"", "\"C_ACCOUNT\"")
+                .replace("max_stroops = \"100\"", "max_stroops = \"10000000000\"")
+                .replace("max_stroops = \"200\"", "max_stroops = \"10000000000\"")
+                .replace(destination.destination(), contract.as_str());
+            body.insert_str(0, &format!("contract_transfer_max_fee_stroops = {cap}\n"));
+            contract.as_str().to_owned()
+        } else if muxed {
             stellar_strkey::ed25519::MuxedAccount {
                 ed25519: stellar_strkey::ed25519::PublicKey::from_string(destination.destination())
                     .unwrap()
@@ -2474,7 +2619,10 @@ impl<C: CheckedChain> ClassicCase<C> {
             wiremock::Mock::given(wiremock::matchers::method("POST"))
                 .respond_with(move |request: &wiremock::Request| {
                     let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-                    let result = match body["method"].as_str().unwrap() {
+                    let rpc_method = body["method"].as_str().unwrap();
+                    let contract = stellar_agent_test_support::xdr_fixtures::sac_payment_answer(rpc_method, &body, CONTRACT_RESOURCE_FEE, 100);
+                    let result = match rpc_method {
+                        _ if contract.is_some() => contract.unwrap(),
                         "getNetwork" => stellar_agent_test_support::signed_envelope::get_network_result(chain.network_passphrase()),
                         "getHealth" => serde_json::json!({"status":"healthy", "latestLedger":100, "oldestLedger":1, "ledgerRetentionWindow":99}),
                         "getLedgers" => serde_json::json!({"latestLedger":100, "latestLedgerCloseTime":(now/1000).to_string(), "oldestLedger":1, "oldestLedgerCloseTime":1, "cursor":"100", "ledgers":[]}),
@@ -2509,7 +2657,43 @@ impl<C: CheckedChain> ClassicCase<C> {
             )
             .unwrap()
         });
+        let mut retained = None;
         let (payload, inputs, kind, operation_tool): (_, ClassicInputs, _, _) = match consumer {
+            CliPay | McpPay if contract_cap.is_some() => {
+                let bid = crate::fees::ClassicFeeChoice::Explicit(100);
+                let intent = crate::payment::Transfer {
+                    destination: &pay_destination,
+                    amount: stellar_agent_core::amount::StellarAmount::from_stroops(
+                        CONTRACT_AMOUNT,
+                    ),
+                    asset: &crate::Asset::Native,
+                    memo: &stellar_xdr::Memo::None,
+                    policy: Some(&policy),
+                }
+                .contract_intent(f.profile(), source.source(), bid)?;
+                let payment = crate::sac_payment::build_sac_payment(
+                    &client,
+                    f.profile(),
+                    Some(&policy),
+                    &intent,
+                    bid,
+                    account.sequence_number,
+                )
+                .await?;
+                retained = Some(payment.envelope_xdr.clone());
+                (
+                    payment.intent.payload().clone(),
+                    SacPayWitnessInputs {
+                        source: observation,
+                        trustline,
+                        payment,
+                        primary_ledger: 100,
+                    }
+                    .into(),
+                    OperationKind::Pay,
+                    OperationTool::CliPay,
+                )
+            }
             CliPay | McpPay => (
                 IntentPayload::Pay {
                     destination: pay_destination,
@@ -2589,7 +2773,7 @@ impl<C: CheckedChain> ClassicCase<C> {
                 chain.caip2_str().into(),
                 source.source().into(),
                 policy.digest(),
-                500,
+                contract_cap.unwrap_or(500),
                 MemoFact::None,
             )
             .unwrap(),
@@ -2627,14 +2811,18 @@ impl<C: CheckedChain> ClassicCase<C> {
                 thresholds: &thresholds,
                 tool: tools.policy_tool,
                 authority_end_ms: now + 90_000,
+                retained_envelope: retained.as_deref(),
             },
         )
         .await?;
-        let args = stellar_agent_core::envelope_decode::decode_authoritative_args(
-            &rebuilt.unsigned_envelope_b64,
-            tools.decoder_tool,
-        )
-        .unwrap();
+        let args = match &rebuilt.sac_payment {
+            Some(payment) => payment.policy_args(),
+            None => stellar_agent_core::envelope_decode::decode_authoritative_args(
+                &rebuilt.unsigned_envelope_b64,
+                tools.decoder_tool,
+            )
+            .unwrap(),
+        };
         let store = PersistedWindowStore::at_path(f.home().join("classic-window"));
         crate::keyring::load_or_mint_secret_32(&f.profile().policy_window_state_key_id).unwrap();
         let (now, approval) = if require_approval {

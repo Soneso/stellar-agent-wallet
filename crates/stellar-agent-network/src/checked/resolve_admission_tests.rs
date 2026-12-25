@@ -866,7 +866,16 @@ fn resolver_witness_thresholds_remain_required_on_protected_testnet() {
         asset: &CanonicalAsset::Native,
         base_units: amount,
     };
-    witness(&context, body, value(9_999_999_999), false, [1; 32], None).unwrap();
+    witness(
+        &context,
+        body,
+        value(9_999_999_999),
+        false,
+        false,
+        [1; 32],
+        None,
+    )
+    .unwrap();
     for (value, memo) in [
         (value(10_000_000_000), false),
         (value(10_000_000_001), false),
@@ -874,7 +883,7 @@ fn resolver_witness_thresholds_remain_required_on_protected_testnet() {
         (CrossCheckValue::Unvalued, false),
     ] {
         refused(
-            witness(&context, body, value, memo, [1; 32], None),
+            witness(&context, body, value, memo, false, [1; 32], None),
             P::WitnessRequired,
         );
     }
@@ -893,6 +902,7 @@ fn resolver_witness_thresholds_remain_required_on_protected_testnet() {
                     base_units: 1,
                 },
                 memo,
+                false,
                 [1; 32],
                 None,
             ),
@@ -916,7 +926,15 @@ fn resolver_witness_thresholds_remain_required_on_protected_testnet() {
     )
     .unwrap();
     refused(
-        witness(&context, body, value(10_000_000_000), false, [1; 32], None),
+        witness(
+            &context,
+            body,
+            value(10_000_000_000),
+            false,
+            false,
+            [1; 32],
+            None,
+        ),
         P::WitnessOracleMissing,
     );
     refused(
@@ -928,6 +946,7 @@ fn resolver_witness_thresholds_remain_required_on_protected_testnet() {
                 base_units: 1,
             },
             true,
+            false,
             [1; 32],
             None,
         ),
@@ -1094,26 +1113,26 @@ async fn resolver_witness_requires_subject_and_signed_independent_oracle() {
             panic!("required bound witness")
         };
         refused(
-            witness(&context, body, value, false, [99; 32], Some(&proof)),
+            witness(&context, body, value, false, false, [99; 32], Some(&proof)),
             P::WitnessSubject,
         );
         if chain.is_mainnet() {
             refused(
-                witness(&context, body, value, false, content, Some(&proof)),
+                witness(&context, body, value, false, false, content, Some(&proof)),
                 P::WitnessSubject,
             );
         } else if oracle_host == "rpc.example.invalid" {
             refused(
-                witness(&context, body, value, false, content, Some(&proof)),
+                witness(&context, body, value, false, false, content, Some(&proof)),
                 P::WitnessSameHost,
             );
         } else if oracle_host == "unsigned.example.invalid" {
             refused(
-                witness(&context, body, value, false, content, Some(&proof)),
+                witness(&context, body, value, false, false, content, Some(&proof)),
                 P::WitnessOracleUnbound,
             );
         } else {
-            witness(&context, body, value, false, content, Some(&proof)).unwrap();
+            witness(&context, body, value, false, false, content, Some(&proof)).unwrap();
         }
     }
 }
@@ -1332,6 +1351,7 @@ fn resolver_asset_thresholds_use_the_actual_network() {
                     base_units: amount,
                 },
                 false,
+                false,
                 [1; 32],
                 None,
             );
@@ -1358,6 +1378,7 @@ fn resolver_asset_thresholds_use_the_actual_network() {
                     base_units: 10_000_000_000,
                 },
                 false,
+                false,
                 [1; 32],
                 None,
             ),
@@ -1378,6 +1399,7 @@ fn resolver_asset_thresholds_use_the_actual_network() {
                     base_units: 10_000_000_000,
                 },
                 true,
+                false,
                 [1; 32],
                 None,
             ),

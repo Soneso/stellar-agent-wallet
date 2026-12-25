@@ -1652,7 +1652,8 @@ async fn public_refreshed_toolset_fee_cap_drop_signs_nothing() {
         assert_eq!(prepared["ok"], true, "{prepared}");
         assert_eq!(
             stellar_agent_network::operation_entry::envelope_facts(
-                prepared["data"]["envelope_xdr"].as_str().unwrap()
+                prepared["data"]["envelope_xdr"].as_str().unwrap(),
+                None,
             )
             .unwrap()
             .fee_per_op_stroops,
@@ -1936,7 +1937,7 @@ async fn public_toolset_preparation_retains_approved_intent_across_routes() {
         assert_eq!(result["ok"], true, "{result}");
         let sent = run.control.sent();
         assert_eq!(sent.len(), 1);
-        let facts = stellar_agent_network::operation_entry::envelope_facts(&sent[0]).unwrap();
+        let facts = stellar_agent_network::operation_entry::envelope_facts(&sent[0], None).unwrap();
         let decoded = stellar_agent_core::envelope_decode::decode_authoritative_args(
             &sent[0],
             "stellar_pay_commit",
@@ -2745,62 +2746,82 @@ clock_case!(
     15
 );
 
-/// On an admitted mainnet profile both toolset payment actions refuse a C
-/// recipient after admission and before the outer gate, any approval, record,
-/// nonce read, or send.
+/// On an admitted mainnet profile both toolset payment actions pay a C
+/// recipient: the commit takes the preparation's proof, sends the prepared
+/// transaction once under the signed total cap, and records the C address.
+/// The classic cap of the same policy lies below the total.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(clock)]
 #[serial_test::serial]
-async fn public_contract_payment_refuses_after_mainnet_admission() {
-    use stellar_xdr::WriteXdr as _;
-    let run = Run::new_enforced("allow", "allow", &["propose-transaction", "sign-payment"]).await;
-    let mut args = Tool::Pay.prepare_args(&run.f);
-    args["destination"] = format!("{}", stellar_strkey::Contract([2; 32])).into();
-    let context = stellar_agent_core::sac_payment::SacPaymentContext::new(
-        stellar_agent_core::profile::caip2::Caip2::Mainnet,
-        stellar_agent_core::approval::IntentAsset::Native,
+async fn public_contract_payment_commits_after_mainnet_admission() {
+    use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
+    const RESOURCE_FEE: u32 = 40_000;
+    let contract = format!("{}", stellar_strkey::Contract([2; 32]));
+    let run = Run::with_policy_enforced(
+        "allow",
+        "allow",
+        &["propose-transaction", "sign-payment"],
+        |raw| {
+            stellar_agent_core::approval::protected_fixtures::with_contract_payments(
+                &raw,
+                &contract,
+                2 * RESOURCE_FEE,
+            )
+        },
     )
-    .unwrap();
-    let mut commit = args.clone();
-    commit["envelope_xdr"] = stellar_xdr::TransactionEnvelope::Tx(
-        stellar_agent_core::approval::fixtures::sac_transfer(&context),
-    )
-    .to_xdr_base64(stellar_xdr::Limits::none())
-    .unwrap()
-    .into();
-    commit["nonce"] = "A".repeat(64).into();
-    commit["expires_at_unix_ms"] = 9_999_999_999_u64.into();
-    let nonce_reads = run.f.nonce_reads.load(Ordering::SeqCst);
-    for (action, presented) in [("stellar_pay", args), ("stellar_pay_commit", commit)] {
-        let code = match run
-            .f
-            .server
-            .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
-                toolset: TOOLSET.to_owned(),
-                action: action.to_owned(),
-                chain_id: Some("stellar:mainnet".to_owned()),
-                args: presented,
-            })
-            .await
-        {
-            Ok(result) => wire(&result)["error"]["code"].to_string(),
-            Err(error) => format!("protocol error: {}", error.message),
-        };
-        assert_eq!(
-            code, "\"validation.contract_payment_unavailable\"",
-            "{action}"
-        );
+    .await;
+    for control in [&run.control, &run.oracle_control] {
+        control
+            .sac_resource_fee
+            .store(RESOURCE_FEE, Ordering::SeqCst);
     }
-    assert!(run.pending().is_empty(), "nothing is queued");
-    assert!(run.control.sent().is_empty(), "nothing is sent");
-    assert!(authorizations(&run.f).is_empty(), "no authorization");
-    assert_eq!(run.f.nonce_reads.load(Ordering::SeqCst), nonce_reads);
+    run.grant(&contract);
+    let mut args = Tool::Pay.prepare_args(&run.f);
+    args["destination"] = contract.clone().into();
+    let prepared = run.prepare_route(&args, true).await;
+    assert_eq!(prepared["ok"], true, "{prepared}");
+    assert_eq!(
+        prepared["data"]["simulation"]["fee_stroops"],
+        (RESOURCE_FEE + 100).to_string()
+    );
+    // The arguments of a G address do not match the prepared envelope.
+    let mut account = run.commit_args(args.clone(), &prepared);
+    account["destination"] = DESTINATIONS[0].0.into();
+    let reads = run.control.methods().len() + run.oracle_control.methods().len();
+    let refused = run.commit_route(account, true).await;
+    assert_eq!(
+        refused["error"]["code"], "validation.contract_payment_invalid",
+        "{refused}"
+    );
+    assert_eq!(
+        run.control.methods().len() + run.oracle_control.methods().len(),
+        reads,
+        "no request"
+    );
+    let committed = run
+        .commit_route(run.commit_args(args.clone(), &prepared), true)
+        .await;
+    assert_eq!(committed["ok"], true, "{committed}");
+    assert_eq!(committed["data"]["destination"], contract);
+    assert_eq!(run.control.count("simulateTransaction"), 1);
+    let sent = run.control.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 1);
+    let id = BusinessId::parse(args["business_id"].as_str().unwrap()).unwrap();
+    let view = OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile())
+        .view(&id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        view.destinations,
+        stellar_agent_core::profile::receipt::PaymentDestinations::Single(contract)
+    );
 }
 
 /// A mainnet server that is not admitted, or whose admission is stale,
-/// answers a C recipient with its mainnet refusal, not the contract code, on
-/// the toolset route and on direct commit.
+/// answers a contract call that no intake accepts with its mainnet refusal, not
+/// the contract code, on the toolset route and on direct commit.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(clock)]
@@ -2812,11 +2833,11 @@ async fn mainnet_refusals_precede_the_contract_payment_refusal() {
         stellar_agent_core::approval::IntentAsset::Native,
     )
     .unwrap();
-    let envelope = stellar_xdr::TransactionEnvelope::Tx(
-        stellar_agent_core::approval::fixtures::sac_transfer(&context),
-    )
-    .to_xdr_base64(stellar_xdr::Limits::none())
-    .unwrap();
+    let mut transfer = stellar_agent_core::approval::fixtures::sac_transfer(&context);
+    transfer.tx.memo = stellar_xdr::Memo::Id(1);
+    let envelope = stellar_xdr::TransactionEnvelope::Tx(transfer)
+        .to_xdr_base64(stellar_xdr::Limits::none())
+        .unwrap();
     for (case, expected) in [
         (
             "not admitted",

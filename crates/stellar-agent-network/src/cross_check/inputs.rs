@@ -1,6 +1,7 @@
 //! Observations supplied by each classic transaction path.
 
 use crate::account::{AccountFlagsView, AccountView, project_trustline_entry};
+use crate::sac_payment::PreparedSacPayment;
 use stellar_agent_core::{
     asset_id::CanonicalAsset,
     error::{ProtocolError, WalletError},
@@ -187,6 +188,19 @@ pub struct PayWitnessInputs {
     pub trustline: Option<TrustlineObservation>,
 }
 
+/// Contract payment observations used before signing.
+#[derive(Debug, Clone)]
+pub struct SacPayWitnessInputs {
+    /// The payer, which is the transaction source.
+    pub source: AccountObservation,
+    /// The payer's trustline; `None` for XLM and for the asset's issuer.
+    pub trustline: Option<TrustlineObservation>,
+    /// The payment to sign, with its bid and its total fee cap.
+    pub payment: PreparedSacPayment,
+    /// The ledger of the primary's readiness report.
+    pub primary_ledger: u32,
+}
+
 /// Account creation observations used before signing.
 #[derive(Debug, Clone)]
 pub struct CreateAccountWitnessInputs {
@@ -228,6 +242,8 @@ pub struct PoolInitWitnessInputs {
 pub enum ClassicInputs {
     /// Payment.
     Pay(PayWitnessInputs),
+    /// Payment to a contract address.
+    ContractPay(Box<SacPayWitnessInputs>),
     /// Account creation.
     CreateAccount(CreateAccountWitnessInputs),
     /// Trustline change.
@@ -249,6 +265,12 @@ from_inputs! {
     PayWitnessInputs => Pay, CreateAccountWitnessInputs => CreateAccount,
     TrustlineWitnessInputs => Trustline, ClaimWitnessInputs => Claim,
     PoolInitWitnessInputs => PoolInit,
+}
+
+impl From<SacPayWitnessInputs> for ClassicInputs {
+    fn from(value: SacPayWitnessInputs) -> Self {
+        Self::ContractPay(Box::new(value))
+    }
 }
 
 impl ClassicInputs {

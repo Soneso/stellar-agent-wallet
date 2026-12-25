@@ -261,9 +261,12 @@ resolver, never the ungated path. The gated resolver enforces, in order:
 1. A call without `args.envelope_xdr` refuses with `toolset.gated_missing_envelope`.
    The caller's `asset` and its `amount` or `amount_in_stroops` are then
    validated; an invalid or missing value refuses before any approval is queued.
-2. The handler decodes `envelope_xdr` and requires one payment to a G or M
-   destination; another envelope refuses with `simulation.divergence`. It then
-   loads the profile's attestation key and the installation's pin key.
+2. The handler decodes `envelope_xdr` and requires one payment to a G, M or C
+   destination. A payment to a C address with a memo refuses with
+   `validation.contract_payment_memo_unsupported`, another contract call with
+   `validation.contract_payment_invalid`, and any other envelope with
+   `simulation.divergence`. The handler then loads the profile's
+   attestation key and the installation's pin key.
 3. The pin record verifies, and the on-disk `TOOLSET.md` matches its digest.
 4. The four-part check against the gated matrix: the toolset declares
    `sign-payment`, the action maps to the gated `stellar_pay_commit` constant,

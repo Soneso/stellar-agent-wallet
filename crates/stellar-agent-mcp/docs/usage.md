@@ -242,12 +242,12 @@ reason, or `not_required` with reason `below_threshold`.
 
 ## stellar_pay
 
-A simulation checks SEP-29, builds or reuses a Payment envelope for XLM or an issued asset and mints a single-use nonce. Pass `envelope_xdr`, `nonce`, and `expires_at_unix_ms` unmodified to `stellar_pay_commit`.
+A simulation checks SEP-29 for a G address, builds or reuses a payment envelope for XLM or an issued asset and mints a single-use nonce. Pass `envelope_xdr`, `nonce`, and `expires_at_unix_ms` unmodified to `stellar_pay_commit`.
 
 **Arguments:**
 - `chain_id` (string, required): CAIP-2 chain identifier.
 - `source` (string, required): G-strkey of the source (funding) account.
-- `destination` (string, required): G-strkey or M-strkey of the recipient account.
+- `destination` (string, required): G, M or C address of the recipient.
 - `amount` (string, optional): Amount with unit suffix, e.g. `"10 XLM"`. Mutually exclusive with
   `amount_in_stroops`.
 - `amount_in_stroops` (string, optional): Raw positive stroop integer as a decimal string, e.g. `"10000000"`. Mutually exclusive with `amount`.
@@ -257,27 +257,25 @@ A simulation checks SEP-29, builds or reuses a Payment envelope for XLM or an is
 - `memo_hash_hex` (string, optional): 32-byte hash memo as 64 hex chars. Mutually exclusive.
 - `memo_return_hex` (string, optional): 32-byte return memo as 64 hex chars. Mutually exclusive.
 - `fee` (string, optional): Classic fee per operation: `<stroops>`, `auto`, or `auto:pNN`.
-- `business_id` (string, required on a protected profile): 1 to 64 printable ASCII characters without a space, naming this value operation. A matching protected retry returns status or resumes with the stored fee for cap, policy and balance checks. The current bid supplies the selection label. Standard testnet validates and echoes a supplied id.
+- `business_id` (string, required on a protected profile): 1 to 64 printable ASCII characters without a space, naming this value operation. A matching protected retry returns status or resumes with the stored fee for cap, policy and balance checks. Except for a payment to a C address, a fresh bid is still selected for the selection label. Standard testnet validates and echoes a supplied id.
 
 A simulation returns `{envelope_xdr, nonce, expires_at_unix_ms, simulation, operational}`. A replay returns the stored operation and its status.
 
-A C contract or W muxed contract `destination` refuses with `validation.contract_payment_unavailable`
-("Contract payments are not available on this payment surface."), or with
-`validation.contract_payment_memo_unsupported` when any memo argument is set,
-before any request, approval, or nonce. `stellar_pay_commit` applies the same
-refusal, and a commit envelope holding one `transfer(Account, Contract, I128)`
-invocation refuses first. Without a valid `asset` its code is
-`validation.contract_payment_invalid`. Otherwise it is
-`validation.contract_payment_memo_unsupported` when the envelope carries a
-memo, `validation.contract_payment_unavailable` once proven for `asset`, and
-`validation.contract_payment_invalid` when not proven. On mainnet both steps check admission
-and freshness before parsing the asset and amount or checking the contract.
+A C destination is paid through the asset's contract. An envelope with any
+other contract call is refused with `validation.contract_payment_invalid`, a
+memo with `validation.contract_payment_memo_unsupported`, and a W address with
+`validation.contract_payment_unavailable`.
+`stellar_pay_commit` applies the same rule and refuses an envelope before the
+destination. These refusals come before any account read, approval, or nonce. On
+mainnet both steps check admission and freshness first. For a C destination,
+`fee` is the inclusion bid, and the total contract transfer cap limits the whole
+fee.
 Without `mainnet-write`, both refuse mainnet at entry with
 `network.mainnet_write_forbidden`.
 
 **Annotations:** `readOnlyHint=false`, `destructiveHint=false`.
 
-**SEP-29:** If the destination's `config.memo_required` data entry is set to `"1"` and no memo is provided, returns `validation.memo_required`.
+**SEP-29:** If a G destination's `config.memo_required` data entry is set to `"1"` and no memo is provided, returns `validation.memo_required`.
 
 **Memo binding:** A version 2 policy's `memo_binding` criterion can require an exact memo kind and value for a destination and its muxed addresses. This tool evaluates the parsed memo argument, and the commit evaluates the memo encoded in the envelope. A missing or different memo refuses `policy.deny.memo_binding_mismatch`.
 
@@ -286,7 +284,7 @@ Without `mainnet-write`, both refuse mainnet at entry with
 `fees.percentile_exceeds_cap`; the message names an auto-selected fee and its
 percentile, an explicit `fee` argument, the profile's
 `classic_fee_per_op_stroops`, the built-in default, or the retained envelope. A mainnet action without an effective cap returns
-`validation.classic_fee_cap_required`.
+`validation.classic_fee_cap_required`. The total contract transfer cap replaces this cap for a payment to a C address.
 
 ## stellar_pay_commit
 
@@ -303,7 +301,7 @@ Canonical commits obtain one witness over the final rebuilt envelope, and exact-
 **Arguments:**
 - `chain_id` (string, required): CAIP-2 chain identifier.
 - `source` (string, required): G-strkey of the source account.
-- `destination` (string, required): G-strkey or M-strkey of the recipient account.
+- `destination` (string, required): G, M or C address of the recipient.
 - `amount` (string, optional): Amount with unit suffix (same as simulate). Mutually exclusive with
   `amount_in_stroops`.
 - `amount_in_stroops` (string, optional): Raw positive stroop integer as a decimal string (same as
@@ -317,7 +315,7 @@ Canonical commits obtain one witness over the final rebuilt envelope, and exact-
 - `approval_nonce` (string, optional): Approval nonce from the simulate step's `approval` block. Required, with `approval_attestation`, when the simulate step reported that approval is required.
 - `approval_attestation` (string, optional): URL-safe base64 attestation that `stellar-agent approve` writes after the operator confirms.
 
-**Returns:** `{tx_hash, ledger, cross_check, destination}` on success, plus `business_id` when the call names one. `destination` is the complete G or M address the sent envelope pays.
+**Returns:** `{tx_hash, ledger, cross_check, destination}` on success, plus `business_id` when the call names one. `destination` is the complete G, M or C address the sent envelope pays.
 
 **Annotations:** `readOnlyHint=false`, `destructiveHint=true`.
 

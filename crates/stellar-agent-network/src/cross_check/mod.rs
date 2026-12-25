@@ -6,6 +6,8 @@ mod classic;
 mod digest;
 pub mod inputs;
 mod soroban;
+#[cfg(test)]
+pub(crate) use bound::tests::{contract_inputs, contract_payment, envelope_of, testnet_profile};
 pub use bound::{
     BoundSorobanInputs, BoundSorobanOutcome, obtain_classic_witness_bound,
     obtain_soroban_witness_bound, obtain_soroban_witness_bound_with_ledger,
@@ -266,9 +268,6 @@ impl CrossCheckWitness {
         crate::submit::bytes_to_hex(&self.inputs_digest)
     }
     /// Distinct entry kinds covered by the comparison.
-    ///
-    /// Available under `test` or the `test-helpers` feature only.
-    #[cfg(any(test, feature = "test-helpers"))]
     #[must_use]
     pub fn kinds(&self) -> &[WitnessEntry] {
         &self.kinds
@@ -715,14 +714,53 @@ async fn classic_witness(
     let keys = classic::keys(&observations);
     let client = &oracle.client;
     let keys = keys.as_slice();
-    let answer = read_with_identity(&oracle, context, timing, tool, subject.is_some(), || {
-        client.witness_ledger_entries(keys)
-    })
+    let contract = match inputs {
+        ClassicInputs::ContractPay(v) => {
+            Some((v, crate::sac_payment::recording_envelope(&v.payment)?))
+        }
+        _ => None,
+    };
+    let recording = contract.as_ref().map(|(_, envelope)| envelope);
+    let (answer, simulation) = read_with_identity(
+        &oracle,
+        context,
+        timing,
+        tool,
+        subject.is_some(),
+        || async {
+            let answer = client.witness_ledger_entries(keys).await?;
+            let simulation = match recording {
+                Some(envelope) => Some(client.witness_simulate(envelope).await?),
+                None => None,
+            };
+            Ok((answer, simulation))
+        },
+    )
     .await?;
-    let ledger = classic::compare_answer(&observations, keys, answer, &oracle.authority)?;
+    let mut ledger = classic::compare_answer(&observations, keys, answer, &oracle.authority)?;
     let mut kinds: Vec<_> = observations.iter().map(|o| o.kind).collect();
     kinds.dedup();
-    let inputs_digest = digest::inputs_digest(&observations)?;
+    let inputs_digest = if let (Some((v, envelope)), Some(simulation)) = (&contract, &simulation) {
+        let data = soroban::compare_source_simulation(&v.payment, simulation)?;
+        for oracle_ledger in [ledger, simulation.latest_ledger] {
+            soroban::check_ledger_lag(v.primary_ledger, oracle_ledger)?;
+        }
+        let digest = digest::inputs_digest(
+            &observations,
+            Some(&digest::SacAnswer {
+                envelope,
+                data: data.transaction_data(),
+                entries_ledger: ledger,
+                simulation_ledger: simulation.latest_ledger,
+            }),
+        )?;
+        kinds.push(WitnessEntry::SorobanSimulation);
+        // The older of the two reads bounds the submission's oracle ledger.
+        ledger = ledger.min(simulation.latest_ledger);
+        digest
+    } else {
+        digest::inputs_digest(&observations, None)?
+    };
     Ok(CrossCheckOutcome::Passed(CrossCheckWitness {
         authority: oracle.authority,
         oracle_ledger: ledger,

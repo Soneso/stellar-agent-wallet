@@ -184,13 +184,26 @@ pub(crate) mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
+        clippy::panic,
         reason = "test-only; panics acceptable in unit tests"
     )]
 
     use std::collections::HashMap;
     use std::sync::Mutex;
 
+    use stellar_agent_core::StellarAmount;
+    use stellar_agent_core::profile::schema::Profile;
+    use stellar_agent_test_support::sandbox::StateSandbox;
+    use stellar_agent_test_support::xdr_fixtures::sac_payment_answer;
+    use stellar_agent_test_support::{
+        SignedTestEnvelope, StellarAgentHomeGuard, rpc_request_count,
+    };
+    use stellar_xdr::{Limits, Memo, ReadXdr as _, TransactionEnvelope, WriteXdr as _};
+
     use super::*;
+    use crate::payment::{
+        Mode, Operation, PayPreparation, Payment, PaymentSimulation, PreparationError, Transfer,
+    };
 
     /// In-memory [`SequenceFloorHook`] for tests: a plain `HashMap` behind a
     /// `std::sync::Mutex`, matching the "brief, non-blocking lock" discipline
@@ -262,6 +275,197 @@ pub(crate) mod tests {
     }
 
     const TEST_ADDRESS: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
+
+    /// The payer of the library tests below, and a ready endpoint that serves it
+    /// at sequence 41 and runs a payment to a contract address.
+    async fn contract_endpoint() -> (SignedTestEnvelope, wiremock::MockServer) {
+        fn answer(request: &wiremock::Request) -> Option<serde_json::Value> {
+            let body = request.body_json::<serde_json::Value>().ok()?;
+            let method = body["method"].as_str()?;
+            let result = sac_payment_answer(method, &body, 40_000, 100)?;
+            Some(serde_json::json!({"jsonrpc": "2.0", "id": body["id"], "result": result}))
+        }
+        let payer = SignedTestEnvelope::builder([1; 32]).build();
+        let rpc = wiremock::MockServer::start().await;
+        crate::operation_entry::tests::serve_chain(&payer, &rpc, None, 41, "healthy").await;
+        wiremock::Mock::given(|request: &wiremock::Request| answer(request).is_some())
+            .respond_with(|request: &wiremock::Request| {
+                wiremock::ResponseTemplate::new(200).set_body_json(answer(request))
+            })
+            .with_priority(1)
+            .mount(&rpc)
+            .await;
+        (payer, rpc)
+    }
+
+    /// A standard testnet profile whose endpoint is `rpc`.
+    fn profile_for(rpc: &wiremock::MockServer) -> Profile {
+        let mut profile = Profile::builder_testnet("s", "a", "n", "a").build();
+        profile.rpc_url = rpc.uri();
+        profile
+    }
+
+    /// Prepares `pay` from `payer`, whose record holds the envelope `winner`
+    /// makes of the prepared one. Returns the prepared envelope beside it.
+    async fn prepare(
+        payer: &str,
+        rpc: &wiremock::MockServer,
+        pay: Transfer<'_>,
+        winner: impl FnOnce(&str) -> Option<String>,
+    ) -> Result<(String, PaymentSimulation), PreparationError> {
+        let profile = profile_for(rpc);
+        PayPreparation::<PreparationError> {
+            profile: &profile,
+            context: &crate::NetworkContext::from_profile(&profile),
+            source: payer,
+            operation: Operation::Pay(pay),
+        }
+        .prepare(
+            &StellarRpcClient::new(&rpc.uri()).unwrap(),
+            crate::operational::readiness_deadline(),
+            &FakeHook::new(),
+            None,
+            None,
+            ("fee", None),
+            |_, _, _| Ok(((), None)),
+            std::future::ready(Ok(None)),
+            async |_, _| Ok(()),
+            async |(), _, _, _, _| Ok(((), None)),
+            |_, xdr| {
+                let winner = winner(&xdr);
+                Ok((xdr, winner))
+            },
+        )
+        .await
+        .map(|(own, (), simulation)| (own, simulation))
+    }
+
+    /// The library functions a payment builds with refuse a contract address
+    /// with a memo, also for a caller that runs none of the surface checks. An
+    /// empty or malformed memo refuses as present, before any request. A
+    /// contract intent refuses every other destination.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn payment_library_functions_refuse_a_contract_memo() {
+        const MEMO: &str = "validation.contract_payment_memo_unsupported";
+        let sandbox = StateSandbox::new().unwrap();
+        let _home = StellarAgentHomeGuard::new(sandbox.path());
+        let (payer, rpc) = contract_endpoint().await;
+        let profile = profile_for(&rpc);
+        let context = crate::NetworkContext::from_profile(&profile);
+        let client = StellarRpcClient::new(&rpc.uri()).unwrap();
+        let contract = format!("{}", stellar_strkey::Contract([2; 32]));
+        let amount = StellarAmount::from_stroops(10);
+        let plain = Payment {
+            mode: Mode::Build,
+            business_id: None,
+            source: Some(payer.source()),
+            destination: &contract,
+            amount: "0.000001 XLM",
+            asset: "native",
+            fee: None,
+            memo_text: None,
+            memo_id: None,
+            memo_hash_hex: None,
+            memo_return_hex: None,
+        };
+        for payment in [
+            Payment {
+                memo_id: Some(7),
+                ..plain
+            },
+            Payment {
+                memo_text: Some(""),
+                ..plain
+            },
+            Payment {
+                memo_hash_hex: Some("not hex"),
+                ..plain
+            },
+        ] {
+            let inputs = payment.build_inputs(Asset::Native, amount);
+            assert_eq!(inputs.err().unwrap().code(), MEMO, "inputs");
+            let built = payment
+                .build_unsigned_envelope(
+                    &client,
+                    &context,
+                    &profile,
+                    plain.build_inputs(Asset::Native, amount).unwrap(),
+                    None,
+                    (None, None),
+                )
+                .await;
+            assert_eq!(built.err().unwrap().code(), MEMO, "build");
+        }
+        assert!(
+            rpc.received_requests().await.unwrap().is_empty(),
+            "a memo refuses before the source is read"
+        );
+
+        let transfer = |destination, memo| Transfer {
+            destination,
+            amount,
+            asset: &Asset::Native,
+            memo,
+            policy: None,
+        };
+        let intent = transfer(payer.destination(), &Memo::None).contract_intent(
+            &profile,
+            payer.source(),
+            crate::ClassicFeeChoice::ProfileDefault,
+        );
+        assert_eq!(
+            intent.unwrap_err().code(),
+            "validation.contract_payment_invalid",
+            "a G address"
+        );
+        let memo = transfer(&contract, &Memo::Id(7));
+        let prepared = prepare(payer.source(), &rpc, memo, |_| None).await;
+        let Err(PreparationError::Ledger(refusal)) = prepared else {
+            panic!("a preparation with a memo refuses");
+        };
+        assert_eq!(refusal.code(), MEMO, "prepare");
+        assert_eq!(rpc_request_count(&rpc, "simulateTransaction").await, 0);
+    }
+
+    /// When another call stored the record first, a contract payment returns
+    /// the sequence and the bytes of the stored envelope, not of its own.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn a_contract_preparation_returns_the_stored_winner() {
+        let sandbox = StateSandbox::new().unwrap();
+        let _home = StellarAgentHomeGuard::new(sandbox.path());
+        let (payer, rpc) = contract_endpoint().await;
+        let contract = format!("{}", stellar_strkey::Contract([2; 32]));
+        let pay = Transfer {
+            destination: &contract,
+            amount: StellarAmount::from_stroops(10),
+            asset: &Asset::Native,
+            memo: &Memo::None,
+            policy: None,
+        };
+        let later = |own: &str| {
+            let Ok(TransactionEnvelope::Tx(mut envelope)) =
+                TransactionEnvelope::from_xdr_base64(own, Limits::none())
+            else {
+                panic!("a V1 envelope");
+            };
+            assert_eq!(envelope.tx.seq_num.0, 42, "the payer's next sequence");
+            envelope.tx.seq_num.0 = 47;
+            TransactionEnvelope::Tx(envelope)
+                .to_xdr_base64(Limits::none())
+                .unwrap()
+        };
+        let (own, simulation) = prepare(payer.source(), &rpc, pay, |own| Some(later(own)))
+            .await
+            .unwrap();
+        assert_eq!(simulation.facts.source_sequence, 46);
+        let returned = simulation.sac_payment.unwrap();
+        assert_eq!(returned.envelope_xdr, later(&own));
+        assert_eq!(returned.payment.transaction().seq_num.0, 47);
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn no_hook_skips_catchup() {

@@ -57,6 +57,7 @@ async fn consumed_preparation_binding_cases(cases: &[&'static str]) {
             profile_fee_cap: None,
             fee_choice: stellar_agent_network::fees::ClassicFeeChoice::ProfileDefault,
             memo: MemoFact::None,
+            contract_fee_cap: None,
         },
         IntentPayload::Pay {
             destination: f.envelope.destination().into(),

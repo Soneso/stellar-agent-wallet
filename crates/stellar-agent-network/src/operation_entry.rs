@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use stellar_agent_core::approval::{
     AttestationBinding, ClassicIntent, IntentAsset, IntentBase, IntentPayload, MemoFact,
-    PendingApproval, PendingApprovalStore, VerifiedConsentPublication, load_attestation_key,
+    PendingApproval, PendingApprovalStore, PendingApprovalView, VerifiedConsentPublication,
+    load_attestation_key,
     subject::length_prefixed,
     verify_consent_publication,
     witness::{
@@ -33,7 +34,10 @@ use stellar_agent_core::profile::receipt::{DestinationFields, PaymentDestination
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_core::profile::{name::profile_name_for_approval, owner_key::OwnerKeyContext};
 use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
-use stellar_agent_core::sac_payment::{ContractTransferFeeCap, SacPaymentError};
+use stellar_agent_core::sac_payment::{
+    ContractTransferFeeCap, SacPaymentContext, SacPaymentError, VerifiedSacPayment,
+    verify_contract_call,
+};
 use stellar_xdr::{Limits, Memo, ReadXdr as _, TransactionEnvelope};
 
 use crate::checked::CheckedAuthorizationError;
@@ -51,6 +55,7 @@ use crate::policy_state::{
     OperationStatus, OperationView, PendingApprovalFacts, PersistedWindowStore, SlotKind,
     WindowStoreError, WireApproval,
 };
+use crate::sac_payment::{PreparedSacPayment, resequence_sac_payment};
 use crate::submission_record::{AuditWriterHandle, OperationAttempt};
 
 mod approval_reuse;
@@ -77,6 +82,10 @@ pub struct IntentBaseFacts<'a> {
     pub signed_fee_cap: Option<u32>,
     /// The profile's classic fee cap per operation, when it sets one.
     pub profile_fee_cap: Option<u32>,
+    /// The cap on the whole fee of a contract payment. `None` on a protected
+    /// profile whose signed policy sets no such cap. Only a contract payment
+    /// reads it.
+    pub contract_fee_cap: Option<u32>,
     /// The caller's fee choice.
     pub fee_choice: ClassicFeeChoice,
     /// The memo.
@@ -85,23 +94,31 @@ pub struct IntentBaseFacts<'a> {
 
 impl<'a> IntentBaseFacts<'a> {
     /// The facts of a request under `policy` from `profile`: the policy's
-    /// digest and signed fee cap, and the profile's fee cap.
+    /// digest and signed fee caps, and the profile's fee cap. Without a policy
+    /// the digest is all zero, the value the approval view compares.
     #[must_use]
-    pub fn new(
+    pub fn new<'p>(
         profile: &Profile,
         source: &'a str,
-        policy: &VerifiedPolicy,
+        policy: impl Into<Option<&'p VerifiedPolicy>>,
         fee_choice: ClassicFeeChoice,
         memo: MemoFact,
     ) -> Self {
+        let policy = policy.into();
         Self {
             chain_id: profile.chain_id.caip2_str(),
             source,
-            policy_digest: policy.digest(),
+            policy_digest: policy.map_or([0; 32], VerifiedPolicy::digest),
             signed_fee_cap: policy
-                .protections()
+                .and_then(VerifiedPolicy::protections)
                 .map(|body| body.classic_max_fee_per_op_stroops),
             profile_fee_cap: profile.classic_max_fee_per_op_stroops,
+            contract_fee_cap: crate::fees::contract_transfer_fee_cap_for_requirements(
+                profile.protection_requirements(),
+                policy,
+            )
+            .ok()
+            .map(|cap| cap.stroops),
             fee_choice,
             memo,
         }
@@ -133,28 +150,44 @@ pub fn fee_bound(
 /// The canonical intent of one classic request.
 ///
 /// The policy digest is [`VerifiedPolicy::digest`]; the fee bound follows
-/// [`fee_bound`]. Two requests with the same facts give the same digest
-/// whatever sequence, time bound or exact fee their envelopes carry.
+/// [`fee_bound`], and that of a contract payment is `contract_fee_cap`. Two
+/// requests with the same facts give the same digest whatever sequence, time
+/// bound or exact fee their envelopes carry.
 ///
 /// # Errors
 ///
 /// `validation.classic_fee_cap_required` from [`fee_bound`],
-/// `validation.contract_payment_unavailable` for a contract payment, whose
-/// bound is [`contract_pay_base`]'s total cap, and `internal.unexpected_state`
-/// for facts the argument checks before this call admit but the intent refuses.
+/// `validation.contract_transfer_fee_cap_required` for a contract payment
+/// without a total fee cap, and `internal.unexpected_state` for facts the
+/// argument checks before this call admit but the intent refuses.
 pub fn classic_intent(
     base: IntentBaseFacts<'_>,
     payload: IntentPayload,
 ) -> Result<ClassicIntent, WalletError> {
-    if matches!(payload, IntentPayload::ContractPay { .. }) {
-        return Err(SacPaymentError::Unavailable.into());
-    }
-    let bound = fee_bound(base.profile_fee_cap, base.signed_fee_cap, base.fee_choice)?;
     let unexpected = |error: stellar_agent_core::approval::IntentError| {
         WalletError::Internal(InternalError::UnexpectedState {
             detail: format!("the request facts form no canonical intent: {error}"),
         })
     };
+    if matches!(payload, IntentPayload::ContractPay { .. }) {
+        let stroops = base
+            .contract_fee_cap
+            .ok_or(SacPaymentError::FeeConsentRequired)?;
+        let base = contract_pay_base(
+            base.chain_id
+                .parse()
+                .map_err(|_| SacPaymentError::Invalid)?,
+            base.source,
+            base.policy_digest,
+            base.memo,
+            ContractTransferFeeCap {
+                stroops,
+                signed: false,
+            },
+        )?;
+        return ClassicIntent::new(base, payload).map_err(unexpected);
+    }
+    let bound = fee_bound(base.profile_fee_cap, base.signed_fee_cap, base.fee_choice)?;
     let base = IntentBase::new(
         base.chain_id.to_owned(),
         base.source.to_owned(),
@@ -446,11 +479,21 @@ pub struct EnvelopeFacts {
 
 /// The [`EnvelopeFacts`] of a stored single-transaction envelope.
 ///
+/// The fee per operation of a contract payment is its inclusion bid, taken
+/// from the transfer verified for `context`.
+///
 /// # Errors
 ///
 /// `internal.unexpected_state` for text that is not a transaction envelope
-/// with at least one operation.
-pub fn envelope_facts(unsigned_envelope_b64: &str) -> Result<EnvelopeFacts, WalletError> {
+/// with at least one operation, and the refusals of [`verify_contract_call`]
+/// for a contract call other than one verified transfer.
+pub fn envelope_facts(
+    unsigned_envelope_b64: &str,
+    context: Option<&SacPaymentContext>,
+) -> Result<EnvelopeFacts, WalletError> {
+    if let Some(payment) = verify_contract_call(unsigned_envelope_b64, context)? {
+        return contract_envelope_facts(&payment);
+    }
     let TransactionEnvelope::Tx(envelope) = decode_envelope(unsigned_envelope_b64)? else {
         return Err(unexpected_envelope("it is not a transaction envelope"));
     };
@@ -465,16 +508,53 @@ pub fn envelope_facts(unsigned_envelope_b64: &str) -> Result<EnvelopeFacts, Wall
     })
 }
 
-/// Refuses an account sequence with no successor, the envelope's sequence.
-fn require_sequence_successor(sequence: i64) -> Result<(), WalletError> {
-    if sequence.checked_add(1).is_none() {
-        return Err(WalletError::Protocol(
-            stellar_agent_core::error::ProtocolError::XdrCodecFailed {
-                detail: "the source account's sequence has no successor".to_owned(),
-            },
-        ));
-    }
-    Ok(())
+/// The [`EnvelopeFacts`] of a verified contract payment.
+///
+/// # Errors
+///
+/// `validation.contract_payment_invalid` for a payment without a fee split.
+pub fn contract_envelope_facts(payment: &VerifiedSacPayment) -> Result<EnvelopeFacts, WalletError> {
+    use stellar_agent_core::envelope_decode::ClassicOperation;
+    let summary = payment.summary();
+    let ClassicOperation::SacTransfer {
+        inclusion_fee_stroops: Some(bid),
+        ..
+    } = summary.operation
+    else {
+        return Err(SacPaymentError::Invalid.into());
+    };
+    Ok(EnvelopeFacts {
+        source_sequence: summary.seq_num.saturating_sub(1),
+        fee_per_op_stroops: bid,
+        total_fee_stroops: summary.fee_stroops,
+    })
+}
+
+/// The contract payment context of the operation `handle` holds, from its
+/// stored intent; `None` for every other operation.
+#[must_use]
+pub fn operation_payment_context(handle: &OperationHandle) -> Option<SacPaymentContext> {
+    let IntentSlot::Canonical { intent, .. } = handle.intent() else {
+        return None;
+    };
+    let intent: ClassicIntent = serde_json::from_value(intent.clone()).ok()?;
+    let IntentPayload::ContractPay { asset, .. } = intent.payload() else {
+        return None;
+    };
+    SacPaymentContext::new(intent.base().chain_id().parse().ok()?, asset.clone()).ok()
+}
+
+/// The successor of an account sequence, which is the envelope's sequence.
+///
+/// # Errors
+///
+/// `protocol.xdr_codec_failed` for a sequence with no successor.
+pub fn require_sequence_successor(sequence: i64) -> Result<i64, WalletError> {
+    sequence.checked_add(1).ok_or_else(|| {
+        WalletError::Protocol(stellar_agent_core::error::ProtocolError::XdrCodecFailed {
+            detail: "the source account's sequence has no successor".to_owned(),
+        })
+    })
 }
 
 /// The unsigned envelope of `intent` on `network_passphrase`: the next
@@ -484,8 +564,8 @@ fn require_sequence_successor(sequence: i64) -> Result<(), WalletError> {
 /// # Errors
 ///
 /// - `protocol.xdr_codec_failed` for a `sequence` with no successor.
-/// - `validation.contract_payment_unavailable` for a contract payment, which
-///   no classic operation builds.
+/// - `validation.contract_payment_invalid` for a contract payment, which
+///   [`crate::sac_payment`] builds and no classic operation does.
 /// - The builder's refusals.
 pub fn intent_envelope(
     intent: &ClassicIntent,
@@ -533,7 +613,7 @@ pub fn intent_envelope(
         )?,
         IntentPayload::Claim { balance_id, .. } => builder
             .claim_claimable_balance(balance_id.strip_prefix("00000000").unwrap_or(balance_id))?,
-        IntentPayload::ContractPay { .. } => return Err(SacPaymentError::Unavailable.into()),
+        IntentPayload::ContractPay { .. } => return Err(SacPaymentError::Invalid.into()),
     };
     builder.memo(&builder_memo(base.memo())?)?;
     builder.with_time_bounds(0, max_time_s);
@@ -577,6 +657,7 @@ pub fn intent_envelope(
 ///     let _ = finalize_canonical(network, request, candidate, u64::MAX);
 /// }
 /// ```
+#[derive(Clone)]
 pub struct CanonicalRebuildRequest<'a> {
     /// The verified policy for the checked profile and actual chain.
     pub policy: &'a VerifiedPolicy,
@@ -586,6 +667,10 @@ pub struct CanonicalRebuildRequest<'a> {
     pub deadline: tokio::time::Instant,
     /// The retained slot, validated before any rebuild reads.
     pub intent: &'a IntentSlot,
+    /// The envelope the record retains. A contract payment signs its
+    /// transaction with a new sequence and deadline; every other operation
+    /// builds a new envelope and does not read it.
+    pub retained_envelope: Option<&'a str>,
     /// The caller's fee choice.
     pub fee_choice: ClassicFeeChoice,
     /// The fee per operation a [`ClassicFeeChoice::ProfileDefault`] gives.
@@ -601,7 +686,8 @@ pub struct CanonicalRebuildRequest<'a> {
     /// [`FeeSource::ProfileDefault`]: stellar_agent_core::error::FeeSource::ProfileDefault
     /// [`FeeSource::Envelope`]: stellar_agent_core::error::FeeSource::Envelope
     pub default_fee_source: stellar_agent_core::error::FeeSource,
-    /// The current effective classic fee cap per operation.
+    /// The current effective classic fee cap per operation. A contract
+    /// payment does not read it.
     pub fee_cap_stroops: u32,
     /// The oracle observations of the operation; the fresh source read
     /// replaces their source observation.
@@ -625,8 +711,11 @@ pub struct CanonicalRebuild {
     pub unsigned_envelope_b64: String,
     /// The source account read after the readiness check.
     pub account: crate::account::AccountView,
-    /// The fee per operation in stroops.
+    /// The fee per operation in stroops; the inclusion bid of a contract
+    /// payment.
     pub fee_per_op_stroops: u32,
+    /// The verified contract payment of `unsigned_envelope_b64`, when it is one.
+    pub sac_payment: Option<VerifiedSacPayment>,
     /// The deadline in Unix seconds.
     pub max_time_s: u64,
     /// The oracle outcome bound to the rebuilt envelope.
@@ -652,7 +741,9 @@ pub fn canonical_max_time_s(now_ms: u64, authority_end_ms: u64) -> u64 {
 ///
 /// The reads run in order: the readiness check, the source account, the fee
 /// statistics when the choice is a percentile, then the oracle check bound
-/// to the rebuilt envelope. The envelope takes the account's next sequence,
+/// to the rebuilt envelope. A contract payment reads its payer's trustline
+/// where it needs one, no fee statistics, and keeps the transaction data and
+/// the total fee of the retained envelope. The envelope takes the account's next sequence,
 /// the chosen fee, and a deadline at the earlier of
 /// [`PROTECTED_CLASSIC_DEADLINE_SECONDS`] after the authorization clock and the last
 /// whole second before the request's `authority_end_ms`, so the transaction
@@ -681,8 +772,16 @@ pub async fn rebuild_canonical<C: crate::CheckedChain>(
         crate::account::fetch_account(request.client, intent.base().source(), &[]),
     )
     .await?;
-    let provisional = build_canonical_provisional(context, request, account, report).await?;
-    finalize_canonical(context, request, provisional, request.authority_end_ms).await
+    let mut request = request.clone();
+    if let crate::cross_check::ClassicInputs::ContractPay(inputs) = &mut request.witness_inputs {
+        inputs.trustline = crate::operational::read_within_readiness_deadline(
+            request.deadline,
+            crate::payment::contract_trustline(request.client, &inputs.payment),
+        )
+        .await?;
+    }
+    let provisional = build_canonical_provisional(context, &request, account, report).await?;
+    finalize_canonical(context, &request, provisional, request.authority_end_ms).await
 }
 
 /// A canonical candidate before its final deadline and witness are selected.
@@ -696,6 +795,7 @@ pub struct CanonicalProvisional<C: crate::CheckedChain> {
     fee_per_op_stroops: u32,
     max_time_s: u64,
     unsigned_envelope_b64: String,
+    sac_payment: Option<PreparedSacPayment>,
     report: crate::operational::OperationalReport,
 }
 
@@ -746,21 +846,73 @@ pub(crate) fn checked_rebuild_intent<C: crate::CheckedChain>(
 /// Builds a provisional canonical candidate using the caller's fresh account.
 /// The caller obtains readiness before reading that account. This stage validates
 /// the retained identity, selects the fee once, and obtains no witness.
+/// A contract payment takes the retained envelope with the new sequence and
+/// deadline. It selects no fee and simulates nothing.
 ///
 /// # Errors
 /// Refuses a foreign stored intent, source observation, absent signed cap,
-/// excessive fee, exhausted sequence or infeasible deadline.
+/// excessive fee, exhausted sequence or infeasible deadline, and returns the
+/// refusals of [`resequence_sac_payment`].
 pub async fn build_canonical_provisional<C: crate::CheckedChain>(
     context: &crate::CheckedWriteContext<C>,
     request: &CanonicalRebuildRequest<'_>,
     account: crate::account::AccountView,
     report: crate::operational::OperationalReport,
 ) -> Result<CanonicalProvisional<C>, WalletError> {
-    use stellar_agent_core::error::DerivedFee;
     let intent = checked_rebuild_intent(context, request.policy, request.intent)?;
     if account.account_id != intent.base().source() {
         return Err(stellar_agent_core::error::NetworkError::IntentDivergence.into());
     }
+    let classic_fee = if matches!(intent.payload(), IntentPayload::ContractPay { .. }) {
+        None
+    } else {
+        let fee = provisional_fee(context, request, &intent).await?;
+        require_sequence_successor(account.sequence_number)?;
+        Some(fee)
+    };
+    let now = crate::clock::now_ms()?;
+    let max_time_s = canonical_max_time_s(now, request.authority_end_ms);
+    canonical_candidate_timing(max_time_s, now, request.authority_end_ms)?;
+    let (fee_per_op_stroops, unsigned_envelope_b64, sac_payment) = match classic_fee {
+        Some(fee) => {
+            let envelope = intent_envelope(
+                &intent,
+                context.network_passphrase(),
+                account.sequence_number,
+                fee,
+                max_time_s,
+            )?;
+            (fee, envelope, None)
+        }
+        None => {
+            let payment = retained_payment(context, request, &intent, &account, max_time_s)?;
+            (
+                payment.fee.inclusion_bid_stroops,
+                payment.envelope_xdr.clone(),
+                Some(payment),
+            )
+        }
+    };
+    Ok(CanonicalProvisional {
+        chain: context.chain_marker(),
+        profile: context.profile().clone(),
+        intent,
+        account,
+        fee_per_op_stroops,
+        max_time_s,
+        unsigned_envelope_b64,
+        sac_payment,
+        report,
+    })
+}
+
+/// The fee per operation of a classic candidate, selected once within every cap.
+async fn provisional_fee<C: crate::CheckedChain>(
+    context: &crate::CheckedWriteContext<C>,
+    request: &CanonicalRebuildRequest<'_>,
+    intent: &ClassicIntent,
+) -> Result<u32, WalletError> {
+    use stellar_agent_core::error::DerivedFee;
     let signed = request
         .policy
         .protections()
@@ -791,27 +943,26 @@ pub async fn build_canonical_provisional<C: crate::CheckedChain>(
             fee_source,
         }));
     }
-    require_sequence_successor(account.sequence_number)?;
-    let now = crate::clock::now_ms()?;
-    let max_time_s = canonical_max_time_s(now, request.authority_end_ms);
-    canonical_candidate_timing(max_time_s, now, request.authority_end_ms)?;
-    let unsigned_envelope_b64 = intent_envelope(
-        &intent,
-        context.network_passphrase(),
-        account.sequence_number,
-        fee,
-        max_time_s,
-    )?;
-    Ok(CanonicalProvisional {
-        chain: context.chain_marker(),
-        profile: context.profile().clone(),
+    Ok(fee)
+}
+
+/// The retained contract payment after the sequence of `account`, valid
+/// through `max_time_s`.
+fn retained_payment<C: crate::CheckedChain>(
+    context: &crate::CheckedWriteContext<C>,
+    request: &CanonicalRebuildRequest<'_>,
+    intent: &ClassicIntent,
+    account: &crate::account::AccountView,
+    max_time_s: u64,
+) -> Result<PreparedSacPayment, WalletError> {
+    resequence_sac_payment(
         intent,
-        account,
-        fee_per_op_stroops: fee,
+        context.profile().protection_requirements(),
+        Some(request.policy),
+        request.retained_envelope.ok_or(SacPaymentError::Invalid)?,
+        require_sequence_successor(account.sequence_number)?,
         max_time_s,
-        unsigned_envelope_b64,
-        report,
-    })
+    )
 }
 
 /// Checks only a rebuilt candidate's timing against its captured authority.
@@ -868,6 +1019,7 @@ pub async fn finalize_canonical<C: crate::CheckedChain>(
         fee_per_op_stroops: fee,
         max_time_s,
         unsigned_envelope_b64: mut envelope,
+        sac_payment: mut contract,
         report,
         ..
     } = provisional;
@@ -875,13 +1027,18 @@ pub async fn finalize_canonical<C: crate::CheckedChain>(
     let max_time_s = max_time_s.min(authority_end_ms.saturating_sub(1) / 1000);
     canonical_candidate_timing(max_time_s, crate::clock::now_ms()?, authority_end_ms)?;
     if max_time_s != provisional_max_time_s {
-        envelope = intent_envelope(
-            &intent,
-            context.network_passphrase(),
-            account.sequence_number,
-            fee,
-            max_time_s,
-        )?;
+        if let Some(payment) = &mut contract {
+            *payment = retained_payment(context, request, &intent, &account, max_time_s)?;
+            envelope.clone_from(&payment.envelope_xdr);
+        } else {
+            envelope = intent_envelope(
+                &intent,
+                context.network_passphrase(),
+                account.sequence_number,
+                fee,
+                max_time_s,
+            )?;
+        }
     }
     let mut inputs = request.witness_inputs.clone();
     let source = AccountObservation::from_view(&account)?;
@@ -890,6 +1047,11 @@ pub async fn finalize_canonical<C: crate::CheckedChain>(
         ClassicInputs::CreateAccount(inputs) => inputs.source = source,
         ClassicInputs::Trustline(inputs) => inputs.source = source,
         ClassicInputs::Claim(inputs) => inputs.source = source,
+        ClassicInputs::ContractPay(inputs) => {
+            inputs.source = source;
+            inputs.payment = contract.clone().ok_or(SacPaymentError::Invalid)?;
+            inputs.primary_ledger = report.latest_ledger;
+        }
         ClassicInputs::PoolInit(_) => {
             return Err(unexpected_envelope("pool creation has no canonical intent"));
         }
@@ -899,6 +1061,11 @@ pub async fn finalize_canonical<C: crate::CheckedChain>(
     let issued;
     let value = match intent.payload() {
         IntentPayload::Pay {
+            asset,
+            amount_stroops,
+            ..
+        }
+        | IntentPayload::ContractPay {
             asset,
             amount_stroops,
             ..
@@ -921,7 +1088,6 @@ pub async fn finalize_canonical<C: crate::CheckedChain>(
             base_units: i128::from(*starting_balance_stroops),
         },
         IntentPayload::Trustline { .. } | IntentPayload::Claim { .. } => CrossCheckValue::Unvalued,
-        IntentPayload::ContractPay { .. } => return Err(SacPaymentError::Unavailable.into()),
     };
     let cross_check = crate::cross_check::obtain_classic_witness_bound(
         context.profile(),
@@ -939,6 +1105,7 @@ pub async fn finalize_canonical<C: crate::CheckedChain>(
         unsigned_envelope_b64: envelope,
         account,
         fee_per_op_stroops: fee,
+        sac_payment: contract.map(|prepared| prepared.payment),
         max_time_s,
         cross_check,
         report,
@@ -964,10 +1131,17 @@ fn result_destinations(envelope: &TransactionEnvelope) -> PaymentDestinations {
     }
 }
 
-/// The payment destinations of base64 envelope XDR (`Single`, `PerOperation`,
+/// The payment destinations a result shows: the recipient of the contract
+/// `payment`, or else those of base64 envelope XDR (`Single`, `PerOperation`,
 /// or `None`); returns `None` for bytes that do not decode.
 #[must_use]
-pub fn envelope_result_destinations(envelope_b64: &str) -> PaymentDestinations {
+pub fn envelope_result_destinations(
+    envelope_b64: &str,
+    payment: Option<&VerifiedSacPayment>,
+) -> PaymentDestinations {
+    if let Some(payment) = payment {
+        return PaymentDestinations::from_sac_payment(payment);
+    }
     decode_envelope(envelope_b64).map_or(PaymentDestinations::None, |envelope| {
         result_destinations(&envelope)
     })
@@ -1064,7 +1238,8 @@ pub fn commit_identities(
 }
 
 /// The digests [`operation_identity`] gives a request under each reading of its
-/// fee: the cap bound, then `fee` per operation as an explicit choice.
+/// fee: the cap bound, then `fee` per operation as an explicit choice. A
+/// contract payment reads `fee` as its inclusion bid and names it in the payload.
 ///
 /// A reading [`operation_identity`] refuses gives no digest.
 #[must_use]
@@ -1080,7 +1255,15 @@ pub fn identity_readings(
         .chain(fee.map(ClassicFeeChoice::Explicit))
         .filter_map(|choice| {
             let base = IntentBaseFacts::new(profile, source, policy, choice, memo.clone());
-            operation_identity(base, identity.clone()).ok()
+            let mut identity = identity.clone();
+            if let IdentityFacts::Intent(IntentPayload::ContractPay {
+                explicit_inclusion_bid_stroops: bid,
+                ..
+            }) = &mut identity
+            {
+                *bid = choice.explicit();
+            }
+            operation_identity(base, identity).ok()
         })
         .collect()
 }
@@ -1692,9 +1875,11 @@ pub fn consent_completion(
 
 /// Resolves consent intent under the current policy and the original envelope's source.
 /// The durable nonce and operation links of `entry` are authenticated before its intent is returned.
+/// The intent of a contract payment must also give its consent view under the current policy.
 ///
 /// # Errors
-/// Returns inconsistent-entry and authenticated intent lookup refusals.
+/// Returns inconsistent-entry and authenticated intent lookup refusals, and
+/// for a contract payment the refusals of [`PendingApprovalView::sac_payment`].
 pub fn consent_intent(
     store: &PersistedWindowStore,
     profile: &Profile,
@@ -1702,7 +1887,7 @@ pub fn consent_intent(
     policy: &VerifiedPolicy,
 ) -> Result<Option<ClassicIntent>, WalletError> {
     let summary = stellar_agent_core::approval::classic_entry_summary(&entry.kind).transpose()?;
-    intent_for_consent(
+    let intent = intent_for_consent(
         store,
         profile,
         entry,
@@ -1713,7 +1898,19 @@ pub fn consent_intent(
                 .map_or("", |summary| summary.source.as_str()),
             policy_digest: policy.digest(),
         },
-    )
+    )?;
+    if let Some(intent) = &intent
+        && matches!(intent.payload(), IntentPayload::ContractPay { .. })
+    {
+        PendingApprovalView::sac_payment(
+            profile.protection_requirements(),
+            entry,
+            intent,
+            Some(policy),
+            crate::clock::now_ms()?,
+        )?;
+    }
+    Ok(intent)
 }
 
 /// [`consent_completion`] for a strict consent: the sink and queued
@@ -3489,7 +3686,9 @@ pub(crate) mod tests {
                         intent: &intent,
                         now_ms: now,
                         fee_cap_stroops: 300,
-                        claim_entry: Some(&entry)
+                        claim_entry: Some(&entry),
+                        policy: &VerifiedPolicy::empty_for_test(),
+                        retained_envelope: None,
                     }
                 )
                 .unwrap()
@@ -3677,13 +3876,14 @@ pub(crate) mod tests {
                             thresholds: &thresholds,
                             tool: "stellar_claim",
                             authority_end_ms: u64::MAX,
+                            retained_envelope: None,
                         },
                     )
                     .await;
                     if case == "same" {
                         let rebuilt = result.unwrap();
                         assert_eq!(
-                            envelope_facts(&rebuilt.unsigned_envelope_b64)
+                            envelope_facts(&rebuilt.unsigned_envelope_b64, None)
                                 .unwrap()
                                 .source_sequence,
                             next_sequence
@@ -3768,6 +3968,7 @@ pub(crate) mod tests {
                 profile_fee_cap: Some(500),
                 fee_choice: ClassicFeeChoice::Explicit(100),
                 memo: MemoFact::None,
+                contract_fee_cap: None,
             },
             payload,
         )
@@ -4085,6 +4286,7 @@ pub(crate) mod tests {
             profile_fee_cap: Some(500),
             fee_choice: ClassicFeeChoice::ProfileDefault,
             memo,
+            contract_fee_cap: None,
         }
     }
 
@@ -4121,8 +4323,9 @@ pub(crate) mod tests {
     }
 
     /// A contract payment's base binds the total cap and its identity is the
-    /// canonical digest; the classic helpers refuse to build one. The digest
-    /// literal is the core contract intent vector.
+    /// canonical digest. The request facts build the same intent only with
+    /// that cap, and the classic rebuild refuses it. The digest literal is
+    /// the core contract intent vector.
     #[test]
     fn b1_contract_pay_base_and_identity() {
         let source = "GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H";
@@ -4162,15 +4365,72 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(contract_pay_identity(&classic).unwrap_err().code(), invalid);
-        let unavailable = "validation.contract_payment_unavailable";
-        let classic_build = classic_intent(base([0x11; 32], MemoFact::None), payload);
+        let facts = |contract_fee_cap| IntentBaseFacts {
+            chain_id: "stellar:testnet",
+            source,
+            contract_fee_cap,
+            ..base([0x11; 32], MemoFact::None)
+        };
         assert_eq!(
-            classic_build.unwrap_err().code(),
-            unavailable,
-            "classic intent"
+            classic_intent(facts(None), payload.clone())
+                .unwrap_err()
+                .code(),
+            "validation.contract_transfer_fee_cap_required",
+            "request facts without a total cap"
+        );
+        assert_eq!(
+            classic_intent(facts(Some(cap.stroops)), payload).unwrap(),
+            intent
         );
         let rebuild = intent_envelope(&intent, "Test SDF Network ; September 2015", 1, 100, 0);
-        assert_eq!(rebuild.unwrap_err().code(), unavailable, "classic rebuild");
+        assert_eq!(rebuild.unwrap_err().code(), invalid, "classic rebuild");
+    }
+
+    /// The inclusion bid a caller names is part of a contract payment's
+    /// identity, also at zero and at the default bid. Its envelope shows the bid
+    /// alone, so a retry matches the reading without a named bid or the reading
+    /// that names the envelope's bid.
+    #[test]
+    #[serial_test::serial]
+    fn a_named_inclusion_bid_is_part_of_the_payment_identity() {
+        use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let profile = Profile::builder_testnet_named("bid", "s", "a", "n", "a").build();
+        let policy = VerifiedPolicy::empty_for_test();
+        let source = "GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H";
+        let identity = |fee| {
+            let payload = crate::payment::payment_payload(
+                "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ",
+                &crate::Asset::Native,
+                stellar_agent_core::StellarAmount::from_stroops(1),
+                fee,
+            );
+            let base = IntentBaseFacts::new(&profile, source, &policy, fee, MemoFact::None);
+            (
+                operation_identity(base, IdentityFacts::Intent(payload.clone())).unwrap(),
+                payload,
+            )
+        };
+        let bids = [None, Some(0), Some(100)];
+        let choice = |bid: Option<u32>| {
+            bid.map_or(ClassicFeeChoice::ProfileDefault, ClassicFeeChoice::Explicit)
+        };
+        let [(absent, payload), (zero, _), (equal, _)] = bids.map(|bid| identity(choice(bid)));
+        assert_ne!(absent, zero);
+        assert_ne!(absent, equal);
+        assert_ne!(zero, equal);
+        assert_eq!(
+            identity_readings(
+                &profile,
+                &policy,
+                source,
+                &MemoFact::None,
+                &IdentityFacts::Intent(payload),
+                Some(100)
+            ),
+            [absent, equal]
+        );
     }
 
     /// Two builds of the same facts at different times and sequences give
@@ -4738,12 +4998,15 @@ pub(crate) mod tests {
         assert_eq!(result_destinations(&fee_bump), listed);
 
         let text = mixed.to_xdr_base64(Limits::none()).unwrap();
-        assert_eq!(envelope_result_destinations(&text), listed);
+        assert_eq!(envelope_result_destinations(&text, None), listed);
         assert_eq!(
-            envelope_result_destinations("not an envelope"),
+            envelope_result_destinations("not an envelope", None),
             PaymentDestinations::None
         );
-        assert_eq!(envelope_result_destinations(""), PaymentDestinations::None);
+        assert_eq!(
+            envelope_result_destinations("", None),
+            PaymentDestinations::None
+        );
     }
 
     /// A canonical slot read back from the authenticated store yields its
@@ -4960,11 +5223,11 @@ pub(crate) mod tests {
     }
 
     /// Mounts a ready primary endpoint serving the source at `sequence`, and
-    /// an oracle serving the same account.
-    async fn serve_chain(
+    /// the `oracle`, when there is one, serving the same account.
+    pub(crate) async fn serve_chain(
         f: &stellar_agent_test_support::signed_envelope::SignedTestEnvelope,
         primary: &wiremock::MockServer,
-        oracle: &wiremock::MockServer,
+        oracle: Option<&wiremock::MockServer>,
         sequence: i64,
         health: &str,
     ) {
@@ -4972,8 +5235,10 @@ pub(crate) mod tests {
         use wiremock::Mock;
         use wiremock::matchers::{body_partial_json, method};
         let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1000;
-        primary.reset().await;
-        oracle.reset().await;
+        let servers = [Some(primary), oracle];
+        for server in servers.into_iter().flatten() {
+            server.reset().await;
+        }
         let answers = [
             (
                 "getHealth",
@@ -4993,7 +5258,7 @@ pub(crate) mod tests {
             ("getLedgerEntries", source_at(f, sequence)),
         ];
         for (rpc, answer) in answers {
-            for server in [primary, oracle] {
+            for server in servers.into_iter().flatten() {
                 Mock::given(method("POST"))
                     .and(body_partial_json(json!({ "method": rpc })))
                     .respond_with(EchoIdResponder::new(answer.clone()))
@@ -5090,6 +5355,7 @@ pub(crate) mod tests {
                 profile_fee_cap: None,
                 fee_choice: ClassicFeeChoice::ProfileDefault,
                 memo: MemoFact::None,
+                contract_fee_cap: None,
             },
             IntentPayload::Pay {
                 destination: source.destination().to_owned(),
@@ -5130,6 +5396,7 @@ pub(crate) mod tests {
                     thresholds: &thresholds,
                     tool: "stellar_pay",
                     authority_end_ms,
+                    retained_envelope: None,
                 };
                 let context = &context;
                 async move { rebuild_canonical(context, &request).await }
@@ -5158,14 +5425,17 @@ pub(crate) mod tests {
         };
         let now_ms = crate::clock::now_ms().unwrap();
         let clock = crate::clock::set_now_ms_for_test(now_ms);
+        let policy = VerifiedPolicy::empty_for_test();
         let check = CanonicalCheck {
             intent: &intent,
             fee_cap_stroops: 500,
             now_ms,
             claim_entry: None,
+            policy: &policy,
+            retained_envelope: None,
         };
 
-        serve_chain(&source, &primary, &oracle, 1, "healthy").await;
+        serve_chain(&source, &primary, Some(&oracle), 1, "healthy").await;
         let first = rebuild(ClassicFeeChoice::ProfileDefault).await.unwrap();
         assert_eq!(
             methods(&primary).await,
@@ -5199,7 +5469,7 @@ pub(crate) mod tests {
             (whole_s * 1000, whole_s - 1),
             (whole_s * 1000 + 500, whole_s),
         ] {
-            serve_chain(&source, &primary, &oracle, 1, "healthy").await;
+            serve_chain(&source, &primary, Some(&oracle), 1, "healthy").await;
             let bounded = rebuild_until(ClassicFeeChoice::ProfileDefault, end_ms)
                 .await
                 .unwrap();
@@ -5213,7 +5483,7 @@ pub(crate) mod tests {
             );
         }
 
-        serve_chain(&source, &primary, &oracle, 5, "healthy").await;
+        serve_chain(&source, &primary, Some(&oracle), 5, "healthy").await;
         let second = rebuild(ClassicFeeChoice::ProfileDefault).await.unwrap();
         assert_eq!(second.account.sequence_number, 5);
         assert_eq!(
@@ -5226,13 +5496,13 @@ pub(crate) mod tests {
         assert_eq!(subject(&second), tx_hash(&second.unsigned_envelope_b64));
         assert_ne!(subject(&second), subject(&first));
 
-        serve_chain(&source, &primary, &oracle, 5, "unhealthy").await;
+        serve_chain(&source, &primary, Some(&oracle), 5, "unhealthy").await;
         let refused = rebuild(ClassicFeeChoice::ProfileDefault).await.unwrap_err();
         assert_eq!(refused.code(), "network.endpoint_not_ready");
         assert_eq!(methods(&primary).await, ["getHealth"]);
         assert!(methods(&oracle).await.is_empty());
 
-        serve_chain(&source, &primary, &oracle, 5, "healthy").await;
+        serve_chain(&source, &primary, Some(&oracle), 5, "healthy").await;
         let above = rebuild(ClassicFeeChoice::Explicit(501)).await.unwrap_err();
         assert_eq!(above.code(), "fees.percentile_exceeds_cap");
         assert_eq!(refused_source(above), (None, FeeSource::Explicit));
@@ -5243,7 +5513,7 @@ pub(crate) mod tests {
             (FeeSource::CommandDefault, Some(501)),
             (FeeSource::ProfileDefault, None),
         ] {
-            serve_chain(&source, &primary, &oracle, 5, "healthy").await;
+            serve_chain(&source, &primary, Some(&oracle), 5, "healthy").await;
             let refused = rebuild_with(
                 ClassicFeeChoice::ProfileDefault,
                 u64::MAX,
@@ -5259,7 +5529,7 @@ pub(crate) mod tests {
         for selected in [240_u32, 500, 501] {
             use stellar_agent_test_support::EchoIdResponder;
             use wiremock::{Mock, matchers::body_partial_json};
-            serve_chain(&source, &primary, &oracle, 5, "healthy").await;
+            serve_chain(&source, &primary, Some(&oracle), 5, "healthy").await;
             let mut distribution = json!({"transactionCount": "1", "ledgerCount": 1});
             for key in [
                 "min", "max", "mode", "p10", "p20", "p30", "p40", "p50", "p60", "p70", "p80",
@@ -5306,17 +5576,17 @@ pub(crate) mod tests {
                 assert!(methods(&oracle).await.is_empty());
             }
         }
-        serve_chain(&source, &primary, &oracle, i64::MAX, "healthy").await;
+        serve_chain(&source, &primary, Some(&oracle), i64::MAX, "healthy").await;
         let exhausted = rebuild(ClassicFeeChoice::ProfileDefault).await.unwrap_err();
         assert_eq!(exhausted.code(), "protocol.xdr_codec_failed");
         assert!(methods(&oracle).await.is_empty());
 
         drop(clock);
         let clock = crate::clock::set_clock_error_for_test();
-        serve_chain(&source, &primary, &oracle, 5, "healthy").await;
+        serve_chain(&source, &primary, Some(&oracle), 5, "healthy").await;
         let unread = rebuild(ClassicFeeChoice::ProfileDefault).await.unwrap_err();
         assert_eq!(unread.code(), "wallet.clock_error");
-        serve_chain(&source, &primary, &oracle, i64::MAX, "healthy").await;
+        serve_chain(&source, &primary, Some(&oracle), i64::MAX, "healthy").await;
         let exhausted = rebuild(ClassicFeeChoice::ProfileDefault).await.unwrap_err();
         assert_eq!(exhausted.code(), "protocol.xdr_codec_failed");
         drop(clock);
@@ -5422,7 +5692,7 @@ pub(crate) mod tests {
                 serve_chain(
                     &source,
                     &primary,
-                    &oracle,
+                    Some(&oracle),
                     17,
                     if readiness_failure {
                         "unhealthy"
@@ -5479,6 +5749,7 @@ pub(crate) mod tests {
                     thresholds: &thresholds,
                     tool: "stellar_pay",
                     authority_end_ms: now + 90_000,
+                    retained_envelope: None,
                 };
                 let result = rebuild_canonical(&context, &request).await;
                 let calls = methods(&primary).await;
@@ -5510,6 +5781,8 @@ pub(crate) mod tests {
                                 fee_cap_stroops: 500,
                                 now_ms: now,
                                 claim_entry: None,
+                                policy: &VerifiedPolicy::empty_for_test(),
+                                retained_envelope: None,
                             },
                         )
                         .unwrap();
@@ -5683,6 +5956,7 @@ pub(crate) mod tests {
             thresholds: &thresholds,
             tool: "stellar_pay",
             authority_end_ms: u64::MAX,
+            retained_envelope: None,
         };
         let provisional =
             build_canonical_provisional(&context, &request, account.clone(), report.clone())
@@ -5696,7 +5970,7 @@ pub(crate) mod tests {
             provisional.account().requested_trustlines,
             account.requested_trustlines
         );
-        let facts = envelope_facts(provisional.unsigned_envelope_b64()).unwrap();
+        let facts = envelope_facts(provisional.unsigned_envelope_b64(), None).unwrap();
         assert_eq!(facts.source_sequence, 17);
         assert_eq!(facts.fee_per_op_stroops, 100);
         assert_eq!(provisional.intent.digest(), intent.digest());
@@ -5818,7 +6092,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap_or_else(|error| panic!("{payload:?}: {error:?}"));
                 assert_eq!(built.intent.digest(), staged.digest(), "{payload:?}");
-                let facts = envelope_facts(built.unsigned_envelope_b64()).unwrap();
+                let facts = envelope_facts(built.unsigned_envelope_b64(), None).unwrap();
                 assert_eq!(facts.source_sequence, 17, "{payload:?}");
                 assert_eq!(facts.fee_per_op_stroops, 100, "{payload:?}");
                 crate::checked::canonical::match_envelope(
@@ -5828,6 +6102,8 @@ pub(crate) mod tests {
                         fee_cap_stroops: 500,
                         now_ms: now,
                         claim_entry: entry.as_ref(),
+                        policy: &VerifiedPolicy::empty_for_test(),
+                        retained_envelope: None,
                     },
                 )
                 .unwrap_or_else(|error| panic!("{payload:?}: {error:?}"));

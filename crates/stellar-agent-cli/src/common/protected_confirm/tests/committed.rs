@@ -290,7 +290,8 @@ async fn committed_check_decides_at_the_evidence_floor() {
 async fn consented_entry_without_a_record_refuses_not_found() {
     let (fixture, context, envelope) = confirmation_fixture("committed-no-record");
     let summary =
-        ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
+        ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None)
+            .unwrap();
     let entry = summary.pending("1000".into(), 600_000).unwrap();
     let (pending, _) = fixture.consent(&entry);
     drop(pending);

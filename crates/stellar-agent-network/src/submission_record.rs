@@ -3546,6 +3546,7 @@ mod tests {
                 }),
                 sequence_floor: Some(&floor),
                 deferred_approval: true,
+                sac_payment: None,
             };
             let authorization =
                 transaction_authorization(context, store, request, minted, audit, present);
@@ -6288,6 +6289,7 @@ mod tests {
                         provenance: Some(test_provenance()),
                         pre_exposure_ledger: None,
                         observation: None,
+                        sac_payment: None,
                     },
                     receipts,
                     None,
