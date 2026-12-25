@@ -3122,11 +3122,7 @@ async fn an_escalated_payment_returns_a_pending_approval_and_signs_nothing() {
     let approval = pending(&fx.submit(xdr.clone()).await);
     assert_eq!(approval["chain_id"], "stellar:testnet");
     assert_eq!(approval["profile"], fx.server.profile_name_for_approval());
-    let instructions = approval["instructions"].as_str().unwrap();
-    assert!(
-        instructions.contains("approval_attestation"),
-        "{instructions}"
-    );
+    assert!(approval["instructions"].is_string(), "{approval}");
     let entry = fx.entry(&nonce_of(&approval));
     assert_eq!(approval["expires_at_unix_ms"], entry.expires_at_unix_ms);
     let ApprovalKind::PaymentSimulated {

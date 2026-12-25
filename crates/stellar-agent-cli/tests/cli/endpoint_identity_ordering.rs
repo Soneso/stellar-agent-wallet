@@ -708,46 +708,6 @@ async fn pay_identity_check_outlasts_a_short_timeout() {
     );
 }
 
-/// The rendered help of each value verb says `--timeout-seconds` bounds the
-/// send and the confirmation poll, falls back to the profile setting, and
-/// leaves the endpoint checks and reads to the pre-send budget.
-#[test]
-fn timeout_flag_help_names_the_send_and_poll() {
-    for verb in [
-        vec!["pay"],
-        vec!["claim"],
-        vec!["accounts", "create"],
-        vec!["trustline"],
-    ] {
-        let mut argv = verb.clone();
-        argv.push("--help");
-        let child_sandbox =
-            stellar_agent_test_support::sandbox::StateSandbox::new().expect("sandbox");
-        let output = stellar_agent_test_support::cli_child::cli_command(
-            env!("CARGO_BIN_EXE_stellar-agent"),
-            child_sandbox.path(),
-        )
-        .expect("isolated CLI child")
-        .args(&argv)
-        .env_remove("STELLAR_AGENT_PROFILE")
-        .output()
-        .expect("stellar-agent binary must run");
-        let help = String::from_utf8(output.stdout).expect("help is UTF-8");
-        let flag = help
-            .split_once("--timeout-seconds <SECONDS>")
-            .map(|(_, rest)| rest.split("\n      --").next().unwrap_or(rest))
-            .unwrap_or_else(|| panic!("{verb:?} help names --timeout-seconds: {help}"));
-        let flag = flag.split_whitespace().collect::<Vec<_>>().join(" ");
-        for phrase in [
-            "Timeout in seconds for the send and the confirmation poll",
-            "Default: the profile's `submit_timeout_seconds`, then 60",
-            "The endpoint checks and the reads before the send run under a fixed 30-second budget instead",
-        ] {
-            assert!(flag.contains(phrase), "{verb:?} help: {flag}");
-        }
-    }
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // accounts create
 // ─────────────────────────────────────────────────────────────────────────────

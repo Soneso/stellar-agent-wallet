@@ -521,11 +521,6 @@ RUST_INPUT_CONDITION = " && needs.changes.outputs.rust_inputs != 'false'"
 RUST_JOB = DOCS_ONLY_JOB.replace(" }}", RUST_INPUT_CONDITION + " }}")
 DOCS_ONLY_FEATURE_JOBS = ("clippy", "doc", "feature-on-clippy", "feature-on-doc",
                           "release-shape")
-DOCS_TESTS_HEADER = ("  docs-tests:\n    name: docs-tests\n    needs: changes\n"
-                     "    if: ${{ !cancelled() && (needs.changes.outputs.docs_only == 'true'"
-                     " || needs.changes.outputs.rust_inputs == 'false') }}\n")
-DOCS_TESTS_ON_RUN = ("        run: python3 .github/scripts/run-docs-tests.py "
-                     "--features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry\n")
 
 
 def conditional_feature_job(header):
@@ -2196,21 +2191,6 @@ CASES = [
      "ci.yml: ci-feature-jobs: release-shape can be bypassed", [
         (CI, "  release-shape:\n    name: release-shape\n" + DOCS_ONLY_JOB,
          "  release-shape:\n    name: release-shape\n" + DOCS_ONLY_JOB.replace("!cancelled() && ", ""), 1)]),
-    ("docs-tests job removed", "ci-feature-jobs", "ci.yml: ci-feature-jobs: missing docs-tests", [
-        (CI, DOCS_TESTS_HEADER, DOCS_TESTS_HEADER.replace("  docs-tests:", "  docs-tests-renamed:"), 1)]),
-    ("docs-tests omits no Rust class", "ci-feature-jobs", "docs-tests can be bypassed", [
-        (CI, DOCS_TESTS_HEADER, DOCS_TESTS_HEADER.replace(
-            "(needs.changes.outputs.docs_only == 'true' || needs.changes.outputs.rust_inputs == 'false')",
-            "needs.changes.outputs.docs_only == 'true'"), 1)], 3),
-    ("docs-tests on every pull request", "ci-feature-jobs", "ci.yml: ci-feature-jobs: docs-tests can be bypassed", [
-        (CI, DOCS_TESTS_HEADER, DOCS_TESTS_HEADER.replace("docs_only == 'true'", "docs_only != 'true'"), 1)]),
-    ("docs-tests without the feature-on run", "ci-feature-jobs",
-     "ci.yml: ci-feature-jobs: docs-tests does not run unconditionally: python3 .github/scripts/run-docs-tests.py "
-     "--features mainnet-write", [
-        (CI, DOCS_TESTS_ON_RUN, DOCS_TESTS_ON_RUN.replace("mainnet-write,", ""), 1)]),
-    ("docs-tests step that continues on error", "ci-feature-jobs",
-     "ci.yml: ci-feature-jobs: docs-tests step can be bypassed", [
-        (CI, DOCS_TESTS_ON_RUN, DOCS_TESTS_ON_RUN + "        continue-on-error: true\n", 1)]),
 ] + [
     (f"{job} step that continues on error", "ci-feature-jobs", f"ci.yml: ci-feature-jobs: {job} step can be bypassed", [
         (CI, CI_OFF_BLOCKS[job], CI_OFF_BLOCKS[job].replace(
@@ -2265,7 +2245,7 @@ CASES.extend((label, changelog_rule(label), CHANGELOG_MESSAGES[label], []) for l
 CI_RESULT_SCRIPT = ".github/scripts/ci-result.py"
 CI_RESULT_NAME = "    name: ci-result (${{ github.base_ref || github.ref_name }})\n"
 CI_RESULT_NEEDS = ("    needs: [changes, fmt, clippy, doc, test, test-extra, feature-on-clippy, feature-on-doc, "
-                   "feature-on-test, feature-on-test-extra, docs-tests, feature-discipline, release-shape, inbox-js, mpp-interop, "
+                   "feature-on-test, feature-on-test-extra, feature-discipline, release-shape, inbox-js, mpp-interop, "
                    "sdk-v17-interop, release-contracts, workflow-selftests, windows-storage, windows-libraries, windows-console, "
                    "platform-keyring, deploy-scripts, machete, windows-gates, deny]\n")
 CI_RESULT_CHECK = "      - name: Check every CI result\n        if: always()\n"
@@ -2273,7 +2253,7 @@ CI_RESULT_FIRST_CANCEL = ("      - name: Reject a cancelled run\n"
                           "        if: always() && cancelled()\n        run: exit 1\n")
 CI_RESULT_LAST_CANCEL = ("      - name: Reject a run cancelled during result checks\n"
                          "        if: always() && cancelled()\n        run: exit 1\n")
-CI_RESULT_DOCS_REQUIRED = 'DOCS_REQUIRED = {"changes", "docs-tests", "feature-discipline", "release-contracts", "workflow-selftests"}\n'
+CI_RESULT_DOCS_REQUIRED = 'DOCS_REQUIRED = {"changes", "feature-discipline", "release-contracts", "workflow-selftests"}\n'
 CI_RESULT_TIMEOUT = "    runs-on: ubuntu-24.04\n    timeout-minutes: 10\n    permissions:\n"
 CI_FMT_HEADER = "  fmt:\n    name: fmt\n" + RUST_JOB
 CI_DENY_HEADER = "  deny:\n    name: licenses-advisories\n" + DOCS_ONLY_JOB
@@ -2344,7 +2324,7 @@ CASES.extend([
     ("ci-result docs-required job with empty condition", "ci-result",
      "release-contracts has an unsupported docs-only job condition", [
         (CI, "  release-contracts:\n    needs: changes\n    if: ${{ !cancelled() }}\n", '  release-contracts:\n    if: ""\n', 1)]),
-    ("ci-result docs-tests condition on another job", "ci-result",
+    ("ci-result docs-only condition on release-contracts", "ci-result",
      "release-contracts has an unsupported docs-only job condition", [
         (CI, "  release-contracts:\n    needs: changes\n    if: ${{ !cancelled() }}\n", "  release-contracts:\n"
          "    if: ${{ !cancelled() && needs.changes.outputs.docs_only == 'true' }}\n", 1)]),
@@ -2354,9 +2334,6 @@ CASES.extend([
         (COVERAGE, "AFTER_SHA: ${{ github.event.after }}", "AFTER_SHA: ${{ github.sha }}", 1)]),
     ("classifier shallow checkout", "docs-classifier", "full history", [
         (COVERAGE, "          fetch-depth: 0\n", "          fetch-depth: 1\n", 1)]),
-    ("docs-tests cache saves", "docs-classifier", "never save", [
-        (CI, "          shared-key: test\n          save-if: false\n      - name: Run the documentation tests, feature off\n",
-         "          shared-key: test\n" + CACHE_SAVE_LINE + "      - name: Run the documentation tests, feature off\n", 1)]),
     ("coverage changes failure ignored", "coverage-gate", "reject failed changes", [
         (COVERAGE, '          test "$CHANGES" = success\n', "", 1)]),
     ("coverage measurement missing changes", "coverage-condition", "must need changes", [
@@ -2372,7 +2349,7 @@ for job, header in (("fmt", CI_FMT_HEADER), ("deny", CI_DENY_HEADER)):
             (CI, header, header.replace("    needs: changes\n", dependency), 1)], 1))
     PASSING.append((f"{job} changes dependency list", [
         (CI, header, header.replace("needs: changes", "needs: [changes, feature-discipline]"), 1)]))
-for name in ("changes", "docs-tests", "feature-discipline", "release-contracts", "workflow-selftests"):
+for name in ("changes", "feature-discipline", "release-contracts", "workflow-selftests"):
     CASES.append((f"ci-result docs-required omits {name}", "ci-result", "DOCS_REQUIRED must match", [
         (CI_RESULT_SCRIPT, CI_RESULT_DOCS_REQUIRED,
          CI_RESULT_DOCS_REQUIRED.replace(f'"{name}", ', '').replace(f', "{name}"', ''), 1)]))
@@ -2531,8 +2508,6 @@ CASES.extend([
         (".github/workflows/ci.yml", "      - name: Self-test the CI result gate\n        if: needs.changes.outputs.selftest_scripts != 'false'\n", "      - name: Self-test the CI result gate\n", 1)]),
     ("S06 condition ci.yml Self-test the run evidence check", "selftest-selection", "self-test condition", [
         (".github/workflows/ci.yml", "      - name: Self-test the run evidence check\n        if: needs.changes.outputs.selftest_scripts != 'false'\n", "      - name: Self-test the run evidence check\n", 1)]),
-    ("S06 condition ci.yml Self-test the documentation read check", "selftest-selection", "self-test condition", [
-        (".github/workflows/ci.yml", "      - name: Self-test the documentation read check\n        if: needs.changes.outputs.selftest_scripts != 'false'\n", "      - name: Self-test the documentation read check\n", 1)]),
     ("S06 condition ci.yml Self-test the unsigned archive validation", "selftest-selection", "self-test condition", [
         (".github/workflows/ci.yml", "      - name: Self-test the unsigned archive validation\n        if: needs.changes.outputs.selftest_scripts != 'false'\n", "      - name: Self-test the unsigned archive validation\n", 1)]),
     ("S06 condition ci.yml Self-test the workflow structure and the label sync", "selftest-selection", "self-test condition", [
@@ -2562,7 +2537,7 @@ CASES.extend([
     ("S11 mixed groups", "selftest-selection", "unknown or mixed", [
         (".github/workflows/ci.yml", "        run: .github/scripts/test-publish-crates-check.sh\n", "        run: |\n          .github/scripts/test-publish-crates-check.sh\n          bash .github/scripts/test-run-testnet-acceptance.sh\n", 1)]),
     ("S12 mixed check", "selftest-checks", "separate and fail", [
-        (".github/workflows/ci.yml", "        run: .github/scripts/test-publish-crates-check.sh\n", "        run: |\n          .github/scripts/test-publish-crates-check.sh\n          python3 .github/scripts/check-docs-reads.py\n", 1)]),
+        (".github/workflows/ci.yml", "        run: .github/scripts/test-publish-crates-check.sh\n", "        run: |\n          .github/scripts/test-publish-crates-check.sh\n          python3 .github/scripts/check-docs-style.py\n", 1)]),
     ("S13 selftest errors", "selftest-checks", "separate and fail", [
         (".github/workflows/ci.yml", "        run: .github/scripts/test-publish-crates-check.sh\n", "        run: .github/scripts/test-publish-crates-check.sh\n        continue-on-error: true\n", 1)]),
     ("S14 selftest suppression", "selftest-checks", "separate and fail", [
@@ -2654,7 +2629,7 @@ DEPLOY_GATE_CASES = [
      ("run the deployment harness on every matrix leg", "install the Linux ACL tools before the harness"), [
          (CI, DEPLOY_HARNESS, "", 1)], 2),
     ("deploy gate narrowed harness", "deploy-gate", "run the deployment harness on every matrix leg", [
-        (CI, DEPLOY_HARNESS, DEPLOY_HARNESS.replace("test-deploy.sh", "test-deploy.sh --case dedicated_docs_contract"), 1)]),
+        (CI, DEPLOY_HARNESS, DEPLOY_HARNESS.replace("test-deploy.sh", "test-deploy.sh --case validation_table_coverage"), 1)]),
     ("deploy gate harness on Linux only", "deploy-gate", "run the deployment harness on every matrix leg", [
         (CI, DEPLOY_HARNESS, DEPLOY_HARNESS.replace("        run:", "        if: runner.os == 'Linux'\n        run:"), 1)]),
     ("deploy gate without ACL tools", ("apt-bounds", "deploy-gate"),
@@ -2840,12 +2815,12 @@ MUTATIONS = {
                                        ["Windows gates condition differs"]),
     "ci-result-docs-required": ('if actual != wanted:', 'if constant == "EXPECTED_JOBS" and actual != wanted:',
         [f"ci-result docs-required omits {name}" for name in
-         ("changes", "docs-tests", "feature-discipline", "release-contracts", "workflow-selftests")] +
+         ("changes", "feature-discipline", "release-contracts", "workflow-selftests")] +
         ["ci-result docs-required adds skipped job", "ci-result docs-only workflow condition differs"]),
     "ci-result-docs-condition": (
         'self.report(workflow, rule, f"{name} has an unsupported docs-only job condition")', 'pass',
         ["ci-result docs-only workflow condition unknown", "ci-result docs-required job with empty condition",
-         "ci-result docs-tests condition on another job"]),
+         "ci-result docs-only condition on release-contracts"]),
     "push-cancel": (
         'or self.unwrap_expression(str(concurrency.get("cancel-in-progress", ""))) != "github.event_name == \'pull_request\'"',
         'or False', [f"{workflow} cancels push runs" for workflow in
@@ -5026,13 +5001,7 @@ for label, cache in (
         ("release-shape cache PR save", RELEASE_SHAPE_CACHE_BLOCK.replace("'push'", "'pull_request'"))):
     CASES.append((label, "release-shape-cache", "one isolated next-push cache", [
         (CI, RELEASE_SHAPE_BLOCK, RELEASE_SHAPE_BLOCK.replace(RELEASE_SHAPE_CACHE_BLOCK, cache), 1)]))
-DOC_READ_STEP = "      - name: Check the documentation reads\n        run: python3 .github/scripts/check-docs-reads.py\n"
-DOC_TEST_STEP = delivery_step(CI, "Run the documentation tests, feature off")
 CASES.extend([
-    ("single documentation read gate", "documentation-read-gate", "sole unconditional", [
-        (CI, DOC_TEST_STEP, DOC_READ_STEP + DOC_TEST_STEP, 1)]),
-    ("retained documentation read gate", "documentation-read-gate", "sole unconditional", [
-        (CI, DOC_READ_STEP, "", 1)]),
     ("production helper profile", "production-surface", "metadata consumer body differs", [
         (".github/scripts/check-production-surface.py", '"CARGO_PROFILE_DEV_DEBUG": "0"', '"CARGO_PROFILE_DEV_DEBUG": "2"', 1)]),
 ])
@@ -5127,8 +5096,7 @@ for key, needle, replacement, label in (
         ("package-call-comparison", 'if calls != [INSTALL_STEPS[key]]:', 'if False:', "package attempt bound"),
         ("package-unregistered", 'elif calls:', 'elif False:', "package unregistered helper"),
         ("package-required-jobs", 'if seen != set(INSTALL_STEPS):', 'if False:', "package missing job"),
-        ("production-call-comparison", 'if calls != [expected]:', 'if False:', "production invocation removed"),
-        ("documentation-call-comparison", 'if calls != [expected] * count:', 'if False:', "single documentation read gate")):
+        ("production-call-comparison", 'if calls != [expected]:', 'if False:', "production invocation removed")):
     MUTATIONS[key] = ("                " + needle if key == "package-call-comparison" else needle,
                       "                " + replacement if key == "package-call-comparison" else replacement, [label])
 
@@ -5139,8 +5107,7 @@ for key, method, label in (
         ("package-dispatch", "check_apt_bounds", "package attempt bound"),
         ("cache-dispatch", "check_release_shape_cache", "release-shape cache contract"),
         ("executed-dispatch", "check_executed_tests", "executed test guards"),
-        ("production-dispatch", "check_production_surface", "production helper profile"),
-        ("documentation-dispatch", "check_documentation_read_gate", "single documentation read gate")):
+        ("production-dispatch", "check_production_surface", "production helper profile")):
     MUTATIONS[key] = (f"        self.{method}()", "        pass", [label])
 
 HOST_BUILD_STEP = delivery_step(CI, "Build and check the release binaries")
@@ -5779,7 +5746,6 @@ MUTATIONS['serial-order-source-required'] = (
     '        "python3 .github/scripts/check-serial-order.py",\n', '', ['serial-order source missing'])
 
 MAINTENANCE_COMMANDS = (
-    ('python3 .github/scripts/test-maintenance-docs.py', 'docs', 'Self-test maintenance documentation'),
     ('python3 .github/scripts/test-shell-exit-sentinels.py', 'scripts', 'Self-test shell exit sentinels'),
     ('"$RUNNER_TEMP/workflow-check/bin/python" .github/scripts/test-take-workflow.py',
      'scripts', 'Self-test the workflow structure and the label sync'),

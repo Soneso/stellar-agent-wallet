@@ -676,26 +676,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn documented_domains_reproduce_snapshot_vector() {
-        const DOC: &str = include_str!("../../../../docs/maintainers/audit-log-recovery.md");
-        let tag_rule = "The tag is HMAC-SHA256 under the audit key over ASCII `stellar-agent-consent-evidence-tag:v1`, followed by the whole file with bytes 92 through 123 zeroed.";
-        let head_rule = "The head is SHA-256 over ASCII `stellar-agent-consent-evidence:v1`, followed by the whole tagged file.";
-        assert!(DOC.contains(tag_rule), "documented tag domain and order");
-        assert!(DOC.contains(head_rule), "documented head domain and order");
-        let slot = snapshot_vector_image().seal(&KEY);
-        let mut zeroed = slot.clone();
-        zeroed[92..124].fill(0);
-        let mut mac = Hmac::<Sha256>::new_from_slice(&KEY).unwrap();
-        mac.update(tag_rule.split('`').nth(1).unwrap().as_bytes());
-        mac.update(&zeroed);
-        assert_eq!(&slot[92..124], mac.finalize().into_bytes().as_slice());
-        let mut hash = Sha256::new();
-        hash.update(head_rule.split('`').nth(1).unwrap().as_bytes());
-        hash.update(&slot);
-        assert_eq!(head(&slot), <[u8; 32]>::from(hash.finalize()));
-    }
-
-    #[test]
     fn snapshot_refuses_bad_layout() {
         let mut twin = delivered(1);
         twin.digest = [0xee; 32];

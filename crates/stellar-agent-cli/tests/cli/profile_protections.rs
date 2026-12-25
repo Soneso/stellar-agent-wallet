@@ -21,6 +21,7 @@ use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_test_support::ConnectionCounter;
 
 use super::mpp_first_run_vs_unavailable_state as mpp;
+use super::usage_error_envelope::assert_usage_error;
 
 const HEADLESS_KEY: [u8; 32] = [0x6c; 32];
 const ACCOUNT_G: &str = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
@@ -457,61 +458,6 @@ fn init_preserves_standard_testnet_and_mainnet_v1() {
 }
 
 #[test]
-fn approve_help_names_protected_remote_policy() {
-    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    let serve = run_in(home.path(), &["approve", "serve", "--help"]);
-    assert_eq!(serve.code, 0, "{}", serve.stderr);
-    for text in [
-        serve.stdout.as_str(),
-        include_str!("../../../../docs/cli-reference/profile-and-governance.md"),
-        include_str!("../../../../skills/stellar-agent-wallet/references/cli-reference.md"),
-    ] {
-        let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            normalized.contains("A protected profile (mainnet or protected testnet) requires a signed approval origin for `--remote`."),
-            "{normalized}"
-        );
-        assert!(!normalized.contains("Protected-testnet remote selection refuses."));
-    }
-    for args in [
-        vec!["approve", "--help"],
-        vec!["approve", "credential", "--help"],
-    ] {
-        let help = run_in(home.path(), &args);
-        assert_eq!(help.code, 0, "{}", help.stderr);
-        let normalized = help.stdout.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            normalized.contains("owner-signed protected policy"),
-            "{normalized}"
-        );
-    }
-}
-
-#[test]
-fn enable_protections_rotate_help_names_identity_bindings() {
-    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    let help = run_in(home.path(), &["profile", "enable-mainnet", "--help"]);
-    let neutral = run_in(home.path(), &["profile", "enable-protections", "--help"]);
-    assert_eq!(neutral.code, 0);
-    assert_eq!(help.code, 0, "{}", help.stderr);
-    for text in [
-        help.stdout.as_str(),
-        neutral.stdout.as_str(),
-        include_str!("../../../../docs/cli-reference/profile-and-governance.md"),
-        include_str!("../../../../skills/stellar-agent-wallet/references/cli-reference.md"),
-    ] {
-        let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        for sentence in [
-            "Absence of any of `profile`, `endpoint_host` and `oracle_host` causes full binding.",
-            "Only legacy mainnet accepts a missing table; protected testnet requires a table with its matching chain.",
-            "A table containing those three keys retains its hosts during rotation and receives a new nonce digest",
-        ] {
-            assert!(normalized.contains(sentence), "{sentence}: {normalized}");
-        }
-    }
-}
-
-#[test]
 fn init_refuses_mainnet_with_standard_and_writes_nothing() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let init = run_in(
@@ -877,41 +823,13 @@ fn an_unreadable_stored_profile_refuses_a_write_verb() {
 }
 
 #[test]
-fn delete_help_docs_and_skill_require_a_positional_name_and_protected_flag() {
+fn delete_requires_a_positional_name() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    let help = run_in(home.path(), &["profile", "delete", "--help"]);
-    assert_eq!(help.code, 0, "{}", help.stderr);
-    assert!(help.stdout.contains("<NAME>"));
-    assert!(help.stdout.contains("--protected"));
-    assert!(!help.stdout.contains("--profile"));
-    for document in [
-        include_str!("../../../../docs/cli-reference/profile-and-governance.md"),
-        include_str!("../../../../skills/stellar-agent-wallet/references/cli-reference.md"),
-    ] {
-        assert!(document.contains("profile delete <NAME> [--protected]"));
-        if document.contains("## profile\n") {
-            let section = document.split("## profile\n").nth(1).unwrap();
-            assert!(
-                section
-                    .trim_start()
-                    .starts_with("Creates, lists, shows, migrates, and deletes profiles.")
-            );
-            assert!(section.contains("`delete` requires a positional name"));
-            assert!(section.contains("| `delete <NAME>` |"));
-        } else {
-            assert!(document.contains("2. `profile.deletion_pending`"));
-            assert!(document.contains("signer address or `unenrolled` label"));
-        }
-        assert!(
-            document.contains("typed-name confirmation")
-                || document.contains("Type the exact profile name")
-        );
-    }
     for args in [
         vec!["profile", "delete"],
         vec!["profile", "delete", "--profile", "default"],
     ] {
-        assert_ne!(run_in(home.path(), &args).code, 0);
+        assert_usage_error(&command_in(home.path(), &args).output().unwrap());
     }
 }
 

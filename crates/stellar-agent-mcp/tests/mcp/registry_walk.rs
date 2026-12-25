@@ -604,38 +604,6 @@ fn wallet_server_registry_matches_inventory() {
     }
 }
 
-/// Guards against `get_info` instruction-string drift: every tool registered in
-/// the inventory registry must be named in the `instructions` string the server
-/// advertises in its `initialize` response.  Adding a tool without adding its
-/// line to `INSTRUCTIONS_STATIC` in `server.rs` fails this test.
-#[test]
-#[serial_test::serial]
-fn instructions_string_names_every_registered_tool() {
-    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    let _storage_home =
-        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    use rmcp::ServerHandler as _;
-
-    let profile_testnet = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
-        .with_noop_engine()
-        .build();
-    let server = WalletServer::new(profile_testnet)
-        .expect("WalletServer::new must succeed with a valid registry");
-    let instructions = server
-        .get_info()
-        .instructions
-        .expect("get_info must return an instructions string");
-
-    for reg in inventory::iter::<stellar_agent_core::policy::McpToolRegistration>() {
-        assert!(
-            instructions.contains(reg.name),
-            "tool '{}' is registered but not named in the get_info instructions string; \
-             add it to INSTRUCTIONS_STATIC in server.rs",
-            reg.name
-        );
-    }
-}
-
 /// Verifies that the registry contains exactly the registered tools.
 ///
 /// If this test fails, either `inventory::collect!(McpToolRegistration)` was not

@@ -1509,6 +1509,22 @@ fn deletion_defers_startup_advisory_and_never_resolves_a_profile_flag() {
     let _ = result;
 }
 
+#[test]
+fn the_protected_flag_parses_beside_the_positional_name() {
+    use clap::Parser as _;
+    for (flags, protected) in [(&[][..], false), (&["--protected"][..], true)] {
+        let argv = ["stellar-agent", "profile", "delete", "default"];
+        let cli = crate::Cli::try_parse_from(argv.iter().chain(flags)).unwrap();
+        let crate::Commands::Profile(profile) = cli.command else {
+            panic!("the arguments name a profile command");
+        };
+        let crate::commands::profile::ProfileSubcommand::Delete(args) = profile.subcommand else {
+            panic!("the arguments name the deletion");
+        };
+        assert_eq!((args.name.as_str(), args.protected), ("default", protected));
+    }
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn carrier_read_errors_and_excessive_generations_refuse_without_mutations() {

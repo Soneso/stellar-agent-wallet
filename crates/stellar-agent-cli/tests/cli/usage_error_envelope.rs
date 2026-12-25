@@ -39,7 +39,7 @@ fn run(args: &[&str]) -> Output {
 /// Asserts `output` is a usage refusal: exit `1`, empty stderr, and stdout
 /// holding exactly one `validation.usage_error` envelope. Returns the
 /// envelope's message.
-fn assert_usage_error(output: &Output) -> String {
+pub(super) fn assert_usage_error(output: &Output) -> String {
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert_eq!(

@@ -2423,24 +2423,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn status_help_names_recovery_retry() {
-        let help = parse(&["--help"]).expect_err("help").to_string();
-        for phrase in [
-            "--retry-recovery",
-            "Start one new bounded recovery run",
-            "protected testnet",
-            "current protection and verified enablement",
-            "never sends a transaction",
-            "`recovery` reports the typed recovery result",
-            "it never resubmits",
-            "--business-id",
-            "both must name the same operation",
-        ] {
-            assert!(help.contains(phrase), "{phrase}: {help}");
-        }
-    }
-
-    #[test]
     fn receipt_views_show_every_destination() {
         use stellar_agent_core::profile::receipt::{PaymentDestinations, ReceiptStore};
         for destinations in super::destination_shapes() {

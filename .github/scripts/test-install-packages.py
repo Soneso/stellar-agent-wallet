@@ -94,7 +94,7 @@ if name == "timeout":
         self.assertEqual(calls[-1][-5:], list(packages))
 
     def test_workflow_bounds(self):
-        expected = {"ci.yml": 12, "coverage.yml": 2, "release.yml": 1,
+        expected = {"ci.yml": 11, "coverage.yml": 2, "release.yml": 1,
                     "release-rehearsal.yml": 2, "publish.yml": 2, "testnet.yml": 8}
         for filename, count in expected.items():
             with self.subTest(workflow=filename):

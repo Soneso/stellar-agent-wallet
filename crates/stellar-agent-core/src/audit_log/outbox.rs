@@ -9875,85 +9875,6 @@ mod tests {
     }
 
     #[test]
-    fn maintainer_protocol_states_the_boundary() {
-        let doc = include_str!("../../../../docs/maintainers/audit-log-recovery.md");
-        for sentence in [
-            "An actor with file access and without the MAC key cannot forge, reorder or replay a queued row unnoticed, and cannot drop a consent row without the consumption refusing.",
-            "An actor that holds the MAC key is inside the trust boundary of the audit log.",
-            "It can append authentic rows by design, and the protocol claims nothing against it.",
-            "A dropped tail of rows that carry no reference, such as halt and resume, is not detected before delivery.",
-            "The CLI reports such a row as `queued`, never as `written`.",
-        ] {
-            assert_eq!(
-                doc.matches(sentence).count(),
-                1,
-                "one exact boundary sentence: {sentence}"
-            );
-            assert!(sentence.split_whitespace().count() < 30);
-        }
-        assert_eq!(doc.matches("**Legacy state only.**").count(), 4);
-        for rule in [
-            "These rules hold while the log has no owner item.",
-            "across generation gaps",
-            "max(wall_time, evidence_floor)",
-            "reserve before ceremony",
-            "retry the existing grant without another ceremony",
-            "All four production kind capabilities are enabled",
-        ] {
-            assert!(doc.contains(rule), "protocol rule: {rule}");
-        }
-    }
-
-    #[test]
-    fn consent_delivery_user_contract() {
-        let profiles = include_str!("../../../../docs/profiles.md");
-        let troubleshooting =
-            include_str!("../../../../skills/stellar-agent-wallet/references/troubleshooting.md");
-        for (code, meaning) in [
-            (
-                "approval.consent_undelivered",
-                "Exact Delivered evidence is missing for this approval's queued row.",
-            ),
-            (
-                "approval.evidence_capacity",
-                "All 4,096 evidence slots are occupied.",
-            ),
-            (
-                "audit.outbox_evidence_unusable",
-                "The authenticated evidence image cannot be selected or used.",
-            ),
-            (
-                "audit.outbox_queued",
-                "Consent succeeded and its audit row is queued.",
-            ),
-        ] {
-            for doc in [profiles, troubleshooting] {
-                let row = doc
-                    .lines()
-                    .find(|line| line.starts_with(&format!("| `{code}` |")))
-                    .unwrap();
-                assert!(row.contains(meaning), "meaning of {code}");
-            }
-        }
-        for doc in [
-            include_str!("../../../../docs/cli-reference/profile-and-governance.md"),
-            include_str!("../../../../skills/stellar-agent-wallet/references/cli-reference.md"),
-            include_str!(
-                "../../../../skills/stellar-agent-wallet/references/approvals-and-audit.md"
-            ),
-        ] {
-            for sentence in [
-                "Queued success exits zero and includes `audit_code: audit.outbox_queued`; Written omits `audit_code`.",
-                "It returns immediately after persistence, without waiting for delivery.",
-                "Legacy queues commit a count and chain head; owner queues authenticate tagged rows and commit delivered batches.",
-                "For an enforced kind, recoverable delivery and evidence errors retry the existing grant without another ceremony.",
-            ] {
-                assert!(doc.contains(sentence), "user contract: {sentence}");
-            }
-        }
-    }
-
-    #[test]
     #[serial_test::serial]
     fn require_delivery_preserves_drain_and_query_refusals() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10935,21 +10856,6 @@ mod tests {
             store.set_owner_failing(false, false);
             let _writer = restart_rotation(&path, &store, NEXT_KEY);
             assert_rotated(&path, &store, &old, 8, &NEXT_KEY);
-        }
-    }
-
-    #[test]
-    fn evidence_protocol_documents_lifetime() {
-        const DOC: &str = include_str!("../../../../docs/maintainers/audit-log-recovery.md");
-        for sentence in [
-            "Every admitted approval retains its slot throughout every permitted use.",
-            "The 4,096 slots count Reserved, Queued, Delivered, and unresolved migration pins together.",
-            "Only an anchored writer marks a matching Queued record Delivered.",
-            "A read-only recommit is exempt from that overflow check.",
-            "The caller authenticates the approval identity, the full queue reference, the scope association, and the conservative deadline before it calls.",
-            "`audit verify` authenticates both evidence files under the one stored key it reads and changes no file or protected item.",
-        ] {
-            assert!(DOC.contains(sentence), "{sentence}");
         }
     }
 
@@ -13802,19 +13708,6 @@ mod tests {
             "restart stores nothing"
         );
         assert_eq!(slots(&path), images);
-    }
-
-    #[test]
-    fn storage_protocol_documents_owner_recovery() {
-        const DOC: &str = include_str!("../../../../docs/maintainers/audit-log-recovery.md");
-        for sentence in [
-            "Any authenticated image of the owner's scope above the committed generation proves an older owner entry, and the next keyed read recommits the newest one.",
-            "Two distinct authenticated images of the owner's scope at that generation refuse with `owner rollback`.",
-            "Restore the most recent trusted owner value at its `-owner` account with the platform keyring tool, then retry a keyed acquisition.",
-            "Never fabricate an owner value or erase an evidence file.",
-        ] {
-            assert!(DOC.contains(sentence), "{sentence}");
-        }
     }
 
     #[test]

@@ -1,8 +1,10 @@
-"""Documentation paths shared by the change classifier and read checker."""
+"""The documentation path rule of classify-docs-only.py."""
 
 
-def is_documentation(path):
-    """Whether one repository-relative path is a documentation path."""
+def is_docs_only_path(path):
+    """Whether one repository-relative path qualifies for docs-only CI."""
+    if path == ".github/PULL_REQUEST_TEMPLATE.md":
+        return True
     if not path.endswith(".md"):
         return False
     parts = path.split("/")
@@ -15,8 +17,3 @@ def is_documentation(path):
     if parts[0] == "changelog.d":
         return len(parts) == 2
     return parts[:2] == ["skills", "stellar-agent-wallet"] and len(parts) > 2
-
-
-def is_docs_only_path(path):
-    """Whether a path qualifies for docs-only CI, including the PR template."""
-    return path == ".github/PULL_REQUEST_TEMPLATE.md" or is_documentation(path)
