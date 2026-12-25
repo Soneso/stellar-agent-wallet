@@ -43,7 +43,10 @@ impl ConsentRecording for TestConsents {
         Ok(())
     }
 
-    fn precheck(&self, _: &PendingApproval) -> Result<(), WalletError> {
+    fn precheck(
+        &self,
+        _: &PendingApproval,
+    ) -> Result<Option<stellar_agent_core::audit_log::EvidenceReservation>, WalletError> {
         panic!("ordinary testnet consent does not precheck protected records")
     }
 

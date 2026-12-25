@@ -282,15 +282,15 @@ Three more rows record the entry tags:
 
 ## 8. The audit outbox
 
-`stellar-agent approve --id` writes its `approval_attested` row before it persists the approval. When a running MCP server or `approve serve` inbox holds the audit writer, the command cannot append to the log itself. It queues the row in the audit outbox, and the running process appends it. `stellar-agent profile halt` and `stellar-agent profile resume` queue their `profile_halted` and `profile_resumed` rows the same way.
+`stellar-agent approve --id` writes its `approval_attested` row before it persists the approval. When a running MCP server holds the audit writer, the command cannot append to the log itself. It queues the row in the audit outbox, and the server appends it. An `approve serve` inbox acquires the log for each decision and queues its approval and rejection rows the same way. `stellar-agent profile halt` and `stellar-agent profile resume` queue their `profile_halted` and `profile_resumed` rows the same way.
 
 **Files beside the log.**
 
 | File | Purpose |
 | --- | --- |
-| `<log>.outbox` | Queued rows: JSON lines, mode `0600`. A line holds an audit entry, a tagged row `{"k":"row",...}`, or a generation line `{"k":"gen",...}`. Each entry carries the timestamp of the consent, halt, or resume it records. |
+| `<log>.outbox` | Queued rows: JSON lines, mode `0600`. A line holds an audit entry, a tagged row `{"k":"row",...}`, or a generation line `{"k":"gen",...}`. Each entry carries the timestamp of the consent, rejection, halt, or resume it records. |
 | `<log>.outbox.lock` | Held by every append and every drain while it touches the outbox. Waited on for up to 2 s, then `audit.outbox_busy`. |
-| `<log>.drain.lock` | Held for its whole life by every writer that drains: the MCP server, `approve serve`, and every keyed CLI verb. `approve --id` reads it once to tell a draining holder from one that does not drain. |
+| `<log>.drain.lock` | Held for its whole life by every writer that drains: in the MCP server, in every keyed CLI verb, and in `approve serve` during one decision. `approve --id` and each inbox decision read it once to tell a draining holder from one that does not drain. |
 
 **Legacy state only.** **Keyring commitment.** These rules hold while the log has no owner item.
 The audit key's service stores the queue's count and SHA-256 chain head for each outbox generation. Below, `<tip-account>` stands for `<audit-account>-tip-<path-digest>`.
@@ -303,7 +303,7 @@ A keyed append writes a tagged row and neither reads nor stores a commitment.
 
 **Legacy state only.** **Drain order.** A draining writer checks the commitment, appends committed rows, stores zero state, then truncates the outbox.
 Section 8.6 describes owner-state drains, including the validated tagged generation-zero suffix beyond a raw committed legacy prefix.
-Only operator rows (`approval_attested`, `approval_attested_remote`, `profile_halted`, `profile_resumed`) drain; other committed kinds refuse with `audit.outbox_unusable` (section 8.1).
+Only operator rows (`approval_attested`, `approval_attested_remote`, `approval_rejected`, `approval_rejected_remote`, `profile_halted`, `profile_resumed`) drain; other committed kinds refuse with `audit.outbox_unusable` (section 8.1).
 **Drain points for both states.** Drains run:
 
 - when it opens, right after the tip-anchor check;
@@ -311,7 +311,7 @@ Only operator rows (`approval_attested`, `approval_attested_remote`, `profile_ha
 - before each row of its own;
 - when the MCP server exits on client EOF, on SIGINT or SIGTERM on Unix, or on Ctrl-C, Ctrl-Break, or console close on Windows, for cached keyed writers except those marked for eviction.
 
-A command that consumes an approval acquires the writer after it reads the approval and before it loads a signing key. A queued consent row is therefore in the log before the key is touched. `audit reanchor` drains after its repair rows. The repair writer never drains when it opens, and its reporting form never drains.
+A command that consumes an approval acquires the writer after it reads the approval and before it loads a signing key. A queued consent row is therefore in the log before the key is touched, unless the drain defers its batch; a protected consumption then refuses. `audit reanchor` drains after its repair rows. The repair writer never drains when it opens, and its reporting form never drains.
 
 **Legacy state only.** **Delivery.** A crash between commitment reset and truncation leaves zero state and complete lines whose rows end the log.
 The next drain recognizes that batch, truncates the outbox, and appends nothing.

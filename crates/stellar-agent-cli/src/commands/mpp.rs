@@ -456,8 +456,8 @@ async fn commit_cli(
     }
     // The approval has been read. Acquiring the keyed writer drains the audit
     // outbox at open, so a consent row `stellar-agent approve` queued for this
-    // charge is in the log before the signing key loads. Fail closed: no
-    // drain, no signing.
+    // charge is in the log before the signing key loads, unless the drain
+    // defers the batch. Fail closed: a refused drain stops the signing.
     if let Err(error) = drain_consent_rows_before_signing(profile, profile_name) {
         return render_wallet_error(&error);
     }

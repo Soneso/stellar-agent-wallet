@@ -1145,6 +1145,10 @@ fn workspace_audit_acquisition_discipline_holds() {
             "open_unregistered",
             vec!["crates/stellar-agent-cli/src/main.rs".to_owned()],
         ),
+        (
+            "open_keyed_unregistered",
+            vec!["crates/stellar-agent-cli/src/common/consent.rs".to_owned()],
+        ),
     ] {
         let mut files_calling: Vec<String> = all_calls
             .iter()

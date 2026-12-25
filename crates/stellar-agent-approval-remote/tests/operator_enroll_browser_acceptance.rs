@@ -1125,9 +1125,9 @@ async fn cross_port_cookie_does_not_authorize_decision() {
         store_path.clone(),
         KeyringEntryRef::new(service, "default"),
         OwnerKeyContext::for_profile_name("cross-port-test"),
-        Arc::new(StdMutex::new(
+        stellar_agent_approval_ui::decision::shared_writer(Arc::new(StdMutex::new(
             AuditWriter::open(audit_path.clone(), None).expect("audit writer"),
-        )),
+        ))),
         None,
     )
     .with_consent_recording(Arc::new(consent_record::TestConsents::new(

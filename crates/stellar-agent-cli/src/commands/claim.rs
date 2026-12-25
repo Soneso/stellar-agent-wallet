@@ -4712,7 +4712,7 @@ decision = "allow"
                     fixture.name,
                     &profile,
                 ),
-                audit,
+                stellar_agent_approval_ui::decision::shared_writer(audit),
                 None,
             )
             .with_presence_authority(PresenceApprovalAuthority::for_profile(fixture.name).unwrap());

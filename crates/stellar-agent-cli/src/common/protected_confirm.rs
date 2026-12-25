@@ -9,7 +9,7 @@
 //! is consent.
 
 use super::business_entry::approval_step;
-use super::consent::{OperatorRowSink, acquire_operator_row_sink, consent_outbox};
+use super::consent::{WriterHold, acquire_operator_row_sink, consent_outbox};
 use super::presence::acquire_presence;
 use std::io::Write;
 use std::path::Path;
@@ -18,8 +18,8 @@ use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::{
     approval::{
         ApprovalContext, ApprovalKind, AttestationBinding, ClassicIntent, ConsentAudit,
-        DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, PendingApproval, PendingApprovalStore,
-        PresenceApprovalAuthority, VerifiedPresence,
+        DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, OperatorRowSink, PendingApproval,
+        PendingApprovalStore, PresenceApprovalAuthority, VerifiedPresence,
         attest::{attest_protected_confirmation_admitted_with_row, record_error},
         error::ApprovalError,
         load_attestation_key, open_with_retry,
@@ -558,7 +558,11 @@ pub(crate) async fn confirm_protected_write(
         &profile.attestation_key_id,
         &OwnerKeyContext::for_profile(name, profile),
     )?;
-    drop(acquire_operator_row_sink(profile, name)?);
+    drop(acquire_operator_row_sink(
+        profile,
+        name,
+        WriterHold::Process,
+    )?);
     let mut reservation = None;
     let facts = pending_approval_facts(
         &entry,
@@ -655,7 +659,7 @@ fn start_integrated(
             outbox,
         )
     };
-    let admitted = (|| match acquire_operator_row_sink(profile, name)? {
+    let admitted = (|| match acquire_operator_row_sink(profile, name, WriterHold::Process)? {
         OperatorRowSink::Writer(writer) => {
             let mut guard = writer.lock().map_err(|_| {
                 WalletError::from(ValidationError::AuditWriterOpenFailed {
@@ -1168,7 +1172,8 @@ fn persist_confirmation(
         &profile.attestation_key_id,
         &OwnerKeyContext::for_profile(name, profile),
     )?;
-    let sink = acquire_operator_row_sink(profile, name)?;
+    let sink = acquire_operator_row_sink(profile, name, WriterHold::Process)?
+        .with_evidence_reservation(reservation);
     let binding = AttestationBinding::new(name, context.chain().caip2_str());
     let attest = |pending: &mut PendingApprovalStore, audit, presence| {
         attest_protected_confirmation_admitted_with_row(
@@ -1194,10 +1199,6 @@ fn persist_confirmation(
             ConsentRow::Written
         }
         OperatorRowSink::Outbox(outbox) => {
-            let outbox = match reservation {
-                Some(reservation) => outbox.with_evidence_reservation(reservation),
-                None => outbox,
-            };
             attest(&mut pending, ConsentAudit::Outbox(&outbox), presence)?
                 .map(ConsentRow::Queued)
                 .ok_or_else(|| {

@@ -1267,7 +1267,9 @@ mod presence_tests {
                 fixture.name(),
                 fixture.profile(),
             ),
-            std::sync::Arc::new(StdMutex::new(fixture.audit_writer())),
+            stellar_agent_approval_ui::decision::shared_writer(std::sync::Arc::new(StdMutex::new(
+                fixture.audit_writer(),
+            ))),
             None,
         );
         let config = RemoteServeConfig::new(

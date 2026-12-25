@@ -296,7 +296,7 @@ async fn canonical_routes_share_stored_intent_and_recover() {
         let path = h.fixture.store_path();
         let entry = h.entry.clone();
         let name = h.fixture.name().to_owned();
-        let writer = h.context.audit_writer.clone();
+        let writer = h.context.writer_for_test();
         crate::decision::wait_hook::install(move || {
             let binding = stellar_agent_core::approval::AttestationBinding::new(
                 &name,
@@ -415,7 +415,7 @@ async fn canonical_routes_share_stored_intent_and_recover() {
                         &h.fixture.binding(),
                         stellar_agent_core::approval::Surface::Cli,
                         stellar_agent_core::approval::ConsentAudit::Writer(
-                            &mut h.context.audit_writer.lock().unwrap(),
+                            &mut h.context.writer_for_test().lock().unwrap(),
                         ),
                         stellar_agent_core::approval::ConsentAuthorization::Presence {
                             presence,

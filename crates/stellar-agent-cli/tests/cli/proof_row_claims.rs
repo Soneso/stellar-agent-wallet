@@ -1547,7 +1547,6 @@ impl ServerChild {
     /// Starts the server for `home`'s profile and completes the MCP
     /// initialization handshake.
     fn start(home: &RowHome) -> Self {
-        use std::io::BufRead as _;
         use std::process::Stdio;
         let mut child = home
             .home
@@ -1558,16 +1557,7 @@ impl ServerChild {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let (sender, lines) = std::sync::mpsc::channel();
-        let stdout = child.stdout.take().unwrap();
-        std::thread::spawn(move || {
-            for line in std::io::BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                if sender.send(line).is_err() {
-                    break;
-                }
-            }
-        });
+        let lines = stdout_lines(&mut child);
         let stderr = Arc::new(std::sync::Mutex::new(String::new()));
         let sink = Arc::clone(&stderr);
         let mut pipe = child.stderr.take().unwrap();
@@ -1661,12 +1651,124 @@ impl ServerChild {
     }
 }
 
+/// The lines `child` writes to its standard output.
+fn stdout_lines(child: &mut std::process::Child) -> std::sync::mpsc::Receiver<String> {
+    use std::io::BufRead as _;
+    let (sender, lines) = std::sync::mpsc::channel();
+    let stdout = child.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    lines
+}
+
+/// A `stellar-agent approve serve` child of a row's home and the browser
+/// session of its operator. Dropping it ends the child.
+struct InboxChild {
+    child: std::process::Child,
+    _lines: std::sync::mpsc::Receiver<String>,
+    addr: std::net::SocketAddr,
+    cookie: String,
+    proof: String,
+}
+
+impl Drop for InboxChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl InboxChild {
+    /// Starts the inbox for `home`'s profile and opens its bootstrap page.
+    async fn start(home: &RowHome) -> Self {
+        use stellar_agent_approval_ui::operator_enroll::test_support::{island, request};
+        let mut child = home
+            .home
+            .command(&["approve", "serve", "--no-open", "--profile", &home.name])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let lines = stdout_lines(&mut child);
+        let mut inbox = Self {
+            child,
+            _lines: lines,
+            addr: ([127, 0, 0, 1], 0).into(),
+            cookie: String::new(),
+            proof: String::new(),
+        };
+        let printed = inbox
+            ._lines
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the inbox starts within a minute");
+        let url = printed
+            .strip_prefix("Approval inbox: http://")
+            .unwrap_or_else(|| panic!("the inbox refuses to start: {printed}"));
+        let (authority, path) = url.split_once('/').unwrap();
+        let port = authority.rsplit_once(':').unwrap().1.parse().unwrap();
+        inbox.addr.set_port(port);
+        let page = request(inbox.addr, "GET", &format!("/{path}"), &[], None)
+            .await
+            .unwrap();
+        assert_eq!(page.status, 200, "{}", page.body);
+        let cookie = page.set_cookie.as_deref().unwrap();
+        inbox.cookie = cookie.split(';').next().unwrap().to_owned();
+        inbox.proof = island(&page.body, "session-bootstrap-data").unwrap()["proof"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        inbox
+    }
+
+    /// Loads the page of the approval `nonce` and sends its `action`, with
+    /// the CSRF value and the view digest of the page.
+    async fn decide(&self, nonce: &str, action: &str) -> Value {
+        use stellar_agent_approval_ui::operator_enroll::test_support::{island, request};
+        let path = format!("/approval/{nonce}");
+        let cookie = ("cookie", self.cookie.as_str());
+        let page = request(self.addr, "GET", &path, &[cookie], None)
+            .await
+            .unwrap();
+        let data = island(&page.body, "approval-data")
+            .unwrap_or_else(|| panic!("no approval page: {} {}", page.status, page.body));
+        let origin = format!("http://localhost:{}", self.addr.port());
+        let reply = request(
+            self.addr,
+            "POST",
+            &format!("{path}/{action}"),
+            &[
+                cookie,
+                ("origin", &origin),
+                ("x-stellar-approval-csrf", data["csrf"].as_str().unwrap()),
+                ("x-session-proof", &self.proof),
+                ("content-type", "application/json"),
+            ],
+            Some(&json!({"view_digest": data["view_digest"]}).to_string()),
+        )
+        .await
+        .unwrap();
+        reply.json()
+    }
+}
+
 /// One MCP row's approval, stored by its preparation through a server child
 /// that holds the profile's audit writer.
 struct StoredApproval {
     home: RowHome,
     server: Option<ServerChild>,
+    row: Row,
     nonce: String,
+    /// The preparation's arguments and the data of its answer.
+    prepared: (Value, Value),
+    /// The ledger of a classic row.
+    ledger: Option<ClassicRows>,
     _rpc: MockServer,
 }
 
@@ -1675,17 +1777,14 @@ impl StoredApproval {
     /// server's audit writer with a message signature, and runs the row's
     /// preparation, which stores a pending approval.
     async fn new(row: Row, case: &str) -> Self {
-        let rpc = if row.is_classic() {
-            ClassicRows::new(Answer::Missing).serve().await
-        } else {
-            X402Endpoint::new(signer().public(), false).serve().await
+        let ledger = row.is_classic().then(|| ClassicRows::new(Answer::Missing));
+        let rpc = match &ledger {
+            Some(ledger) => ledger.serve().await,
+            None => X402Endpoint::new(signer().public(), false).serve().await,
         };
         let home = RowHome::provision_with(&row.profile(case), &rpc.uri(), &row.approval_rules());
         let mut server = ServerChild::start(&home);
-        let signed = server.call(
-            "stellar_sep43_sign_message",
-            &json!({"chain_id": "stellar:testnet", "message": "hello"}),
-        );
+        let signed = sign_message(&mut server);
         assert_eq!(signed["ok"], true, "{}: {signed}", row.id());
         let (tool, args) = row.preparation(signer().public());
         let prepared = server.call(tool, &args);
@@ -1696,9 +1795,24 @@ impl StoredApproval {
         Self {
             home,
             server: Some(server),
+            row,
             nonce,
+            prepared: (args, prepared["data"].clone()),
+            ledger,
             _rpc: rpc,
         }
+    }
+
+    /// Commits the classic row through the server with `attestation`, on a
+    /// ledger that applies the transaction.
+    fn commit(&mut self, attestation: &str) -> Value {
+        self.ledger.as_ref().unwrap().confirm();
+        let (args, data) = &self.prepared;
+        let mut commit = commit_args(args.clone(), data);
+        commit["approval_nonce"] = json!(self.nonce);
+        commit["approval_attestation"] = json!(attestation);
+        let tool = format!("{}_commit", preparation_tool(self.row));
+        self.server.as_mut().unwrap().call(&tool, &commit)
     }
 
     /// `stellar_approval_status` of the approval, through the server.
@@ -1717,14 +1831,13 @@ impl StoredApproval {
 
     /// The bytes of the profile's approval inbox.
     fn inbox(&self) -> Vec<u8> {
-        std::fs::read(
-            self.home
-                .home
-                .path()
-                .join("approvals")
-                .join(format!("{}.toml", self.home.name)),
-        )
-        .unwrap()
+        std::fs::read(self.inbox_path()).unwrap()
+    }
+
+    /// The file of the profile's approval inbox.
+    fn inbox_path(&self) -> std::path::PathBuf {
+        let file = format!("approvals/{}.toml", self.home.name);
+        self.home.home.path().join(file)
     }
 
     /// Approves the approval through `stellar-agent approve`, the operator's
@@ -1755,21 +1868,21 @@ impl StoredApproval {
             .pending
     }
 
-    /// The `approval_attested` rows of the profile's log for this approval.
-    fn attested_rows(&self) -> usize {
-        let prefix = &self.nonce[..8];
-        std::fs::read_to_string(self.log_path())
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|row| {
-                row["kind"] == "approval_attested"
-                    && row
-                        .as_object()
-                        .is_some_and(|fields| fields.values().any(|v| v == prefix))
-            })
+    /// The rows of `kind` in the profile's log for this approval.
+    fn rows_of(&self, kind: &str) -> usize {
+        let rows = self.home.home.audit_rows(&self.home.name, kind);
+        rows.iter()
+            .filter(|row| row["nonce_prefix"] == self.nonce[..8])
             .count()
     }
+}
+
+/// Signs a message through `server`, which opens the audit writer for it.
+fn sign_message(server: &mut ServerChild) -> Value {
+    server.call(
+        "stellar_sep43_sign_message",
+        &json!({"chain_id": "stellar:testnet", "message": "hello"}),
+    )
 }
 
 /// `view` without its per-call request id.
@@ -1884,7 +1997,7 @@ async fn every_mcp_row_queues_its_approval_row_until_the_server_exit_drain() {
             let _ = approval.shut_down();
             continue;
         }
-        let (queued, attested) = (approval.queued(), approval.attested_rows());
+        let (queued, attested) = (approval.queued(), approval.rows_of("approval_attested"));
         if (queued, attested) != (1, 0) {
             failures.push(format!(
                 "{}: after approve, queued {queued} and logged {attested}",
@@ -1892,7 +2005,7 @@ async fn every_mcp_row_queues_its_approval_row_until_the_server_exit_drain() {
             ));
         }
         let (status, stderr) = approval.shut_down();
-        let (queued, attested) = (approval.queued(), approval.attested_rows());
+        let (queued, attested) = (approval.queued(), approval.rows_of("approval_attested"));
         if !status.success() || (queued, attested) != (0, 1) {
             failures.push(format!(
                 "{}: after the exit, {status}, queued {queued} and logged {attested}; {stderr}",
@@ -1901,6 +2014,156 @@ async fn every_mcp_row_queues_its_approval_row_until_the_server_exit_drain() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A payment approval of a running server, approved in an inbox started
+/// beside it, with the inbox and its answer. The approval row is queued.
+async fn approved_beside_the_server(case: &str) -> (StoredApproval, InboxChild, Value) {
+    let approval = StoredApproval::new(Row::McpPayCommit, case).await;
+    let inbox = InboxChild::start(&approval.home).await;
+    let approved = inbox.decide(&approval.nonce, "approve").await;
+    assert_eq!(approved["status"], "attested", "{approved}");
+    assert_eq!(
+        (approval.queued(), approval.rows_of("approval_attested")),
+        (1, 0)
+    );
+    (approval, inbox, approved)
+}
+
+/// An inbox started while the server process holds the audit writer queues
+/// its approval row, and the server's next payment commits with that
+/// approval and delivers the row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn an_inbox_approval_beside_the_server_commits_there() {
+    let (mut approval, _inbox, approved) = approved_beside_the_server("inbox-beside").await;
+    let committed = approval.commit(approved["attestation"].as_str().unwrap());
+    assert_eq!(committed["ok"], true, "{committed}");
+    assert_eq!(approval.ledger.as_ref().unwrap().sends(), 1, "{committed}");
+    assert_eq!(
+        (approval.queued(), approval.rows_of("approval_attested")),
+        (0, 1)
+    );
+    let (status, stderr) = approval.shut_down();
+    assert!(status.success(), "{status}: {stderr}");
+}
+
+/// An inbox holds the log only while it decides. After the server stops, the
+/// inbox writes its second approval row directly, and a new server signs while
+/// this inbox and one started without a server still run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_new_server_signs_beside_an_inbox_that_wrote_its_row() {
+    let (mut approval, inbox, _) = approved_beside_the_server("inbox-direct").await;
+    let mut second = prepare_args(Row::McpPayCommit, signer().public());
+    second["amount_in_stroops"] = json!("20000000");
+    let prepared = approval
+        .server
+        .as_mut()
+        .unwrap()
+        .call("stellar_pay", &second);
+    approval.nonce = prepared["data"]["approval"]["approval_nonce"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (status, stderr) = approval.shut_down();
+    assert!(status.success(), "{status}: {stderr}");
+    let _idle = InboxChild::start(&approval.home).await;
+
+    let approved = inbox.decide(&approval.nonce, "approve").await;
+    assert_eq!(approved["status"], "attested", "{approved}");
+    assert_eq!(
+        (approval.queued(), approval.rows_of("approval_attested")),
+        (0, 1)
+    );
+
+    let mut server = ServerChild::start(&approval.home);
+    let signed = sign_message(&mut server);
+    assert_eq!(signed["ok"], true, "{signed}");
+    let _ = server.shut_down();
+}
+
+/// Requires that the rejection of `approval` beside its server refuses the
+/// commit, and that the server's exit delivers its one row of `kind`.
+fn assert_rejected_beside_the_server(mut approval: StoredApproval, kind: &str) {
+    use base64::Engine as _;
+    assert_eq!((approval.queued(), approval.rows_of(kind)), (1, 0));
+    let attestation = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x5a; 32]);
+    let refused = approval.commit(&attestation);
+    assert_eq!(
+        refused["error"]["code"], "policy.approval_rejected",
+        "{refused}"
+    );
+    assert_eq!(approval.ledger.as_ref().unwrap().sends(), 0, "{refused}");
+    let (status, stderr) = approval.shut_down();
+    assert!(status.success(), "{status}: {stderr}");
+    assert_eq!(
+        (approval.queued(), approval.rows_of(kind)),
+        (0, 1),
+        "{stderr}"
+    );
+}
+
+/// A reject in an inbox beside the server queues an `approval_rejected` row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn an_inbox_reject_beside_the_server_reaches_the_log() {
+    let approval = StoredApproval::new(Row::McpPayCommit, "inbox-reject").await;
+    let inbox = InboxChild::start(&approval.home).await;
+    let rejected = inbox.decide(&approval.nonce, "reject").await;
+    assert_eq!(rejected["status"], "rejected", "{rejected}");
+    assert_rejected_beside_the_server(approval, "approval_rejected");
+}
+
+/// A reject by a remote operator beside the server queues an
+/// `approval_rejected_remote` row. The decision runs in this process, with
+/// the operator's verified identity in place of a passkey ceremony.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_remote_reject_beside_the_server_reaches_the_log() {
+    use stellar_agent_approval_ui::decision::{
+        Decision, DecisionContext, Outcome, apply_decision, remote_fixture,
+    };
+    use stellar_agent_core::approval::{ApprovalContext, OperatorRowSink, RemoteApprovalAuthority};
+    use stellar_agent_core::audit_log::BindingCheck;
+    use stellar_agent_network::policy_state::approvals::consent_evidence_outbox;
+
+    let approval = StoredApproval::new(Row::McpPayCommit, "remote-reject").await;
+    let name = approval.home.name.clone();
+    let in_process = approval.home.enter();
+    let credential = remote_fixture::credential_id(1);
+    let mut profile = approval.home.home.load_profile(&name);
+    remote_fixture::allow(
+        &name,
+        &mut profile,
+        &approval.home.home.path().join("profiles"),
+        std::slice::from_ref(&credential),
+    );
+    let authority = RemoteApprovalAuthority::for_profile(&name).unwrap();
+    remote_fixture::enroll(authority.credentials_path(), &credential);
+
+    let (sink_profile, sink_name) = (profile.clone(), name.clone());
+    let context = DecisionContext::new(
+        ApprovalContext::from_profile(&name, &profile),
+        approval.inbox_path(),
+        profile.attestation_key_id.clone(),
+        stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile(&name, &profile),
+        Arc::new(move || {
+            consent_evidence_outbox(&sink_profile, &sink_name, BindingCheck::Enforce)
+                .map(OperatorRowSink::Outbox)
+        }),
+        None,
+    );
+    let outcome = apply_decision(
+        &context,
+        Decision::Reject {
+            nonce: approval.nonce.clone(),
+        },
+        remote_fixture::requester(authority, &credential, &approval.nonce),
+    );
+    assert_eq!(outcome, Outcome::Rejected);
+    drop(in_process);
+    assert_rejected_beside_the_server(approval, "approval_rejected_remote");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

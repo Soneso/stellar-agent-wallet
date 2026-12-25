@@ -22,7 +22,8 @@ mod tests {
     fn fill_scope(context: &stellar_agent_network::MainnetWriteContext) {
         let profile = context.profile();
         let name = context.profile_name();
-        let OperatorRowSink::Writer(writer) = acquire_operator_row_sink(profile, name).unwrap()
+        let OperatorRowSink::Writer(writer) =
+            acquire_operator_row_sink(profile, name, WriterHold::Process).unwrap()
         else {
             panic!("writer")
         };
@@ -607,9 +608,12 @@ mod tests {
         let _enabled = enabled(&context, ApprovedKind::Payment);
         let _presence = driver::install(driver::fixture_credential());
         let handle = prepared_operation(&context, "locks", &envelope);
-        let OperatorRowSink::Writer(writer) =
-            acquire_operator_row_sink(context.profile(), context.profile_name()).unwrap()
-        else {
+        let OperatorRowSink::Writer(writer) = acquire_operator_row_sink(
+            context.profile(),
+            context.profile_name(),
+            WriterHold::Process,
+        )
+        .unwrap() else {
             panic!("writer")
         };
         let mut commits = 0;

@@ -2364,7 +2364,9 @@ async fn browser_origin_requires_both_trust_and_signed_admission() {
         fixture.store_path(),
         profile.attestation_key_id.clone(),
         OwnerKeyContext::for_profile(fixture.name(), profile),
-        Arc::new(Mutex::new(fixture.audit_writer())),
+        stellar_agent_approval_ui::decision::shared_writer(Arc::new(Mutex::new(
+            fixture.audit_writer(),
+        ))),
         None,
     )
     .with_presence_authority(fixture.authority());

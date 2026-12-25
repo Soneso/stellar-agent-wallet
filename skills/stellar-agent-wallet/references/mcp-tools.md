@@ -623,7 +623,8 @@ BEFORE the signer is loaded or anything is submitted, refusing
 approval and before it loads the signing key. Each acquisition also drains
 the rows `stellar-agent approve`, `profile halt`, and `profile resume` queued
 while the server held the audit writer, so they are in the log before the key
-loads. The SEP-43 and SEP-53 sign-only tools (`stellar_sep43_sign_transaction`,
+loads, unless the drain defers the batch; a protected consumption then refuses.
+The SEP-43 and SEP-53 sign-only tools (`stellar_sep43_sign_transaction`,
 `stellar_sep43_sign_auth_entry`, `stellar_sep43_sign_message`, and
 `stellar_sep53_sign_message`) run the same pre-flight. Each records an
 `opaque_payload_signed` audit row when the signature is produced (redacted

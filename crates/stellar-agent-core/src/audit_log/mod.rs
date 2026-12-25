@@ -105,8 +105,8 @@
 //!
 //! # Audit outbox
 //!
-//! Operator consent, halt, and resume rows that cannot take the writer because
-//! a draining writer in another process holds it queue in
+//! Operator consent, rejection, halt, and resume rows that cannot take the
+//! writer because a draining writer in another process holds it queue in
 //! `<audit_log_path>.outbox` instead ([`outbox`](crate::audit_log::outbox)).
 //! Draining writers hold `<audit_log_path>.drain.lock` for their life. Checked
 //! anchored opens ([`AuditWriter::open_with_tip_anchor`]) and key-rotation

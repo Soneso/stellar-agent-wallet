@@ -61,8 +61,11 @@ impl stellar_agent_approval_ui::decision::ConsentRecording for NoDurableRecords 
     fn precheck(
         &self,
         _: &stellar_agent_core::approval::PendingApproval,
-    ) -> Result<(), stellar_agent_core::error::WalletError> {
-        Ok(())
+    ) -> Result<
+        Option<stellar_agent_core::audit_log::EvidenceReservation>,
+        stellar_agent_core::error::WalletError,
+    > {
+        Ok(None)
     }
 
     fn publishes(&self, _: stellar_agent_core::approval::witness::ApprovedKind) -> bool {
@@ -262,7 +265,9 @@ async fn presence_page_drives_real_webauthn() {
             fixture.name(),
             fixture.profile(),
         ),
-        Arc::new(Mutex::new(fixture.audit_writer())),
+        stellar_agent_approval_ui::decision::shared_writer(Arc::new(Mutex::new(
+            fixture.audit_writer(),
+        ))),
         None,
     )
     .with_presence_authority(fixture.authority())
@@ -489,7 +494,9 @@ async fn signed_listener(
             fixture.name(),
             profile,
         ),
-        Arc::new(Mutex::new(fixture.audit_writer())),
+        stellar_agent_approval_ui::decision::shared_writer(Arc::new(Mutex::new(
+            fixture.audit_writer(),
+        ))),
         None,
     )
     .with_presence_authority(fixture.authority())
@@ -609,7 +616,9 @@ async fn signed_origin_browser_consent_and_foreign_origin_refusal() {
             fixture.name(),
             fixture.profile(),
         ),
-        Arc::new(Mutex::new(fixture.audit_writer())),
+        stellar_agent_approval_ui::decision::shared_writer(Arc::new(Mutex::new(
+            fixture.audit_writer(),
+        ))),
         None,
     )
     .with_presence_authority(fixture.authority())

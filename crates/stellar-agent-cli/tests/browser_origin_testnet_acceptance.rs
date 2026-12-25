@@ -587,8 +587,11 @@ impl stellar_agent_approval_ui::decision::ConsentRecording for NoDurableControl 
     fn precheck(
         &self,
         _: &stellar_agent_core::approval::PendingApproval,
-    ) -> Result<(), stellar_agent_core::WalletError> {
-        Ok(())
+    ) -> Result<
+        Option<stellar_agent_core::audit_log::EvidenceReservation>,
+        stellar_agent_core::WalletError,
+    > {
+        Ok(None)
     }
     fn publishes(&self, _: stellar_agent_core::approval::witness::ApprovedKind) -> bool {
         false
@@ -1563,7 +1566,9 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     control_profile.store_path(),
                     loaded_profile.attestation_key_id.clone(),
                     OwnerKeyContext::for_profile(control_profile.name(), loaded_profile),
-                    Arc::new(StdMutex::new(control_profile.audit_writer()?)),
+                    stellar_agent_approval_ui::decision::shared_writer(Arc::new(StdMutex::new(
+                        control_profile.audit_writer()?,
+                    ))),
                     None,
                 )
                 .with_presence_authority(control_profile.authority()?)

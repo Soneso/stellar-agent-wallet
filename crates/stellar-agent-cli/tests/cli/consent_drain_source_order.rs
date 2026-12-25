@@ -3,7 +3,8 @@
 //!
 //! The acquisition drains consent rows `stellar-agent approve` queued while
 //! this process held the writer, so the row is in the log before the key is
-//! touched. The mainnet write path orders its steps the same way: the
+//! touched, unless the drain defers the batch; a protected consumption then
+//! refuses. The mainnet write path orders its steps the same way: the
 //! confirmation, then the drain, then the readiness proof, the recorder and
 //! the mint, and the signer only after the mint.
 

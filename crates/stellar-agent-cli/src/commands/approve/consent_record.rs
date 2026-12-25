@@ -2,6 +2,7 @@
 
 use stellar_agent_approval_ui::decision::{ConsentRecording, ConsentRowSource, VerifiedConsent};
 use stellar_agent_core::approval::witness::ApprovedKind;
+use stellar_agent_core::audit_log::EvidenceReservation;
 use stellar_agent_core::error::WalletError;
 use stellar_agent_core::profile::Profile;
 use stellar_agent_network::operation_entry::{
@@ -27,14 +28,14 @@ impl DurableConsents {
 }
 
 impl DurableConsents {
-    /// The precheck of `entry`. With `skip_committed`, a record that already
-    /// holds consent ends it before the reacquisition, as the CLI recovery
-    /// does.
+    /// The precheck of `entry`, with the reservation of a published kind. With
+    /// `skip_committed`, a record that already holds consent ends it before the
+    /// reacquisition, as the CLI recovery does.
     fn check(
         &self,
         entry: &stellar_agent_core::approval::PendingApproval,
         skip_committed: bool,
-    ) -> Result<(), WalletError> {
+    ) -> Result<Option<EvidenceReservation>, WalletError> {
         let record =
             stellar_agent_network::policy_state::ApprovalStatus::new(&self.store, &self.profile)
                 .find_by_nonce(&entry.approval_nonce)
@@ -45,19 +46,17 @@ impl DurableConsents {
                     })
                 })?
                 .record;
-        if skip_committed && record.consent.is_some() {
-            return Ok(());
+        if (skip_committed && record.consent.is_some()) || !self.publishes(record.kind) {
+            return Ok(None);
         }
-        if self.publishes(record.kind) {
-            ConsentAdmission::reacquire(
-                &self.store,
-                &self.profile,
-                record.operation_id,
-                &record.facts(),
-                &crate::common::consent::consent_outbox(&self.profile, &self.name)?,
-            )?;
-        }
-        Ok(())
+        ConsentAdmission::reacquire(
+            &self.store,
+            &self.profile,
+            record.operation_id,
+            &record.facts(),
+            &crate::common::consent::consent_outbox(&self.profile, &self.name)?,
+        )
+        .map(Some)
     }
 }
 
@@ -93,7 +92,7 @@ impl ConsentRecording for DurableConsents {
     fn precheck(
         &self,
         entry: &stellar_agent_core::approval::PendingApproval,
-    ) -> Result<(), WalletError> {
+    ) -> Result<Option<EvidenceReservation>, WalletError> {
         self.check(entry, false)
     }
 
@@ -103,7 +102,7 @@ impl ConsentRecording for DurableConsents {
         &self,
         entry: &stellar_agent_core::approval::PendingApproval,
     ) -> Result<(), WalletError> {
-        self.check(entry, true)
+        self.check(entry, true).map(drop)
     }
 
     /// Publication follows the profile's effective protection requirements.
@@ -157,7 +156,7 @@ mod tests {
 
     use serde_json::{Value, json};
     use stellar_agent_approval_ui::decision::{
-        Decision, Outcome, RequestIdentity, RevocationAccess, apply_decision,
+        Decision, Outcome, RequestIdentity, RevocationAccess, apply_decision, presence_approve,
     };
     use stellar_agent_core::approval::witness::ApprovedKind;
     use stellar_agent_core::approval::{
@@ -337,6 +336,35 @@ mod tests {
         }
     }
 
+    /// An approve beside a draining holder queues its row with the evidence
+    /// reservation of its record, so the drain proves the exact delivery that
+    /// the committed consent names.
+    #[tokio::test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn an_approve_beside_a_draining_holder_reserves_its_delivery() {
+        let mut f = Fixture::new();
+        let _published = publish(&mut f, true).await;
+        let mut holder = f.keyed_writer();
+        let outcome = presence_approve(&f.serving_context(), &f.core, &f.entry);
+        assert!(matches!(outcome, Outcome::Attested { .. }), "{outcome:?}");
+        assert_eq!(attested_rows(&f), 0, "the row waits for the holder");
+        let record = f.view().record;
+        let consent = record.consent.unwrap();
+        assert_eq!(consent.delivery, Some(ConsentDeliveryV1::queued(record.id)));
+        let reference = consent.payload.unwrap().outbox_row.unwrap();
+        crate::common::approval_fixture::assert_last_queued_row(&f.core.audit_path(), &reference);
+        assert_eq!(holder.drain_outbox().unwrap(), 1);
+        assert_eq!(attested_rows(&f), 1);
+        assert!(
+            holder
+                .outbox_evidence()
+                .unwrap()
+                .unwrap()
+                .contains_delivered(&record.id, &reference)
+        );
+    }
+
     /// The window file's bytes.
     fn window(f: &Fixture) -> Vec<u8> {
         std::fs::read(f.store.path()).unwrap()
@@ -389,17 +417,7 @@ mod tests {
     /// Approves `entry` through the context `serve` installs, under a fresh
     /// verified presence, as the loopback inbox's assertion route does.
     fn approve(f: &Fixture, entry: &PendingApproval) -> Outcome {
-        let context = f.context();
-        apply_decision(
-            &context,
-            Decision::Approve {
-                nonce: entry.approval_nonce.clone(),
-                shown_view_digest: Some(
-                    approval_view_digest(entry, &context.context.binding()).unwrap(),
-                ),
-            },
-            RequestIdentity::Presence(f.core.presence(entry, &f.core.current_policy())),
-        )
+        presence_approve(&f.context(), &f.core, entry)
     }
 
     /// The approval rows naming `f`'s entry in its audit log.
@@ -606,7 +624,7 @@ mod tests {
                 let access = super::super::revoke::DurableRevocations::new(
                     f.core.name(),
                     f.core.profile(),
-                    context.audit_writer.clone(),
+                    context.row_sink.clone(),
                 );
                 assert_eq!(attested_rows(&f), 0);
                 let revoked =
@@ -656,7 +674,7 @@ mod tests {
                 ApprovedKind::Payment,
             );
             let context = f.context();
-            let audit_writer = context.audit_writer.clone();
+            let row_sink = context.row_sink.clone();
             let (listener, browser) = Browser::start_with_context(&f, false, context).await;
             let (options, csrf) = challenge(&browser, &f.entry.approval_nonce).await;
             let mut profile = f.core.profile().clone();
@@ -672,11 +690,8 @@ mod tests {
                 )
                 .unwrap();
             }
-            let access = super::super::revoke::DurableRevocations::new(
-                f.core.name(),
-                &profile,
-                audit_writer,
-            );
+            let access =
+                super::super::revoke::DurableRevocations::new(f.core.name(), &profile, row_sink);
             let before = f.view().record;
             let revoked =
                 RevocationAccess::revoke(&access, &f.entry.approval_nonce, Surface::Cli, None)

@@ -211,7 +211,7 @@ async fn canonical_recovery_keeps_signed_clocks() {
             let presence = fixture.intent_presence(&entry, &policy, &intent);
             let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
             let OperatorRowSink::Writer(writer) =
-                acquire_operator_row_sink(fixture.profile(), fixture.name()).unwrap()
+                acquire_operator_row_sink(fixture.profile(), fixture.name(), WriterHold::Process).unwrap()
             else {
                 panic!("fixture writer")
             };
@@ -870,7 +870,7 @@ async fn revoke_after_waiting_expiry_stops_the_recovered_consent() {
     let presence = fixture.intent_presence(&entry, &policy, &intent);
     let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
     let OperatorRowSink::Writer(writer) =
-        acquire_operator_row_sink(fixture.profile(), fixture.name()).unwrap()
+        acquire_operator_row_sink(fixture.profile(), fixture.name(), WriterHold::Process).unwrap()
     else {
         panic!("fixture writer")
     };
@@ -1008,7 +1008,7 @@ fn integrated_cli_releases_writer_before_inbox_and_guard_before_return() {
         300_000,
     );
     let OperatorRowSink::Writer(writer) =
-        acquire_operator_row_sink(context.profile(), context.profile_name()).unwrap()
+        acquire_operator_row_sink(context.profile(), context.profile_name(), WriterHold::Process).unwrap()
     else {
         panic!("writer");
     };
@@ -1109,7 +1109,7 @@ fn consent_inbox_holder_can_acquire_writer_before_cli_presentation() {
         300_000,
     );
     let OperatorRowSink::Writer(writer) =
-        acquire_operator_row_sink(context.profile(), context.profile_name()).unwrap()
+        acquire_operator_row_sink(context.profile(), context.profile_name(), WriterHold::Process).unwrap()
     else {
         panic!("writer")
     };
@@ -1477,7 +1477,7 @@ fn assert_outbox_refuses_before_reacquisition(expired: bool) {
         .insert(entry.clone(), entry.created_at_unix_ms)
         .unwrap();
     assert!(matches!(
-        acquire_operator_row_sink(context.profile(), context.profile_name()).unwrap(),
+        acquire_operator_row_sink(context.profile(), context.profile_name(), WriterHold::Process).unwrap(),
         OperatorRowSink::Outbox(_)
     ));
     if !expired {
@@ -2124,7 +2124,7 @@ fn cli_outbox_live_winner_reaches_presentation_after_consent_progress() {
     open_store(&fixture.store_path()).unwrap()
         .insert(winner.clone(), winner.created_at_unix_ms).unwrap();
     let OperatorRowSink::Outbox(outbox) =
-        acquire_operator_row_sink(context.profile(), context.profile_name()).unwrap()
+        acquire_operator_row_sink(context.profile(), context.profile_name(), WriterHold::Process).unwrap()
     else { panic!("the held writer selects the outbox") };
     let before = std::fs::read(fixture.store_path()).unwrap();
     let result = with_consent_inbox(

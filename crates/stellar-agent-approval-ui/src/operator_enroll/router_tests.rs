@@ -30,6 +30,7 @@ use stellar_agent_core::approval::operator_credentials::{
 };
 
 use crate::auth::{AuthState, OpaqueToken, SESSION_IDLE_TIMEOUT, SessionClock, SessionPurpose};
+use crate::decision::remote_fixture::credential_id;
 
 use super::confirmation::StagedEnrollment;
 use super::registration::{CHALLENGE_BYTES, REGISTRATION_CHALLENGE_TTL};
@@ -317,10 +318,6 @@ fn extract_csrf(html: &str) -> String {
         .to_owned()
 }
 
-fn valid_credential_id_b64(seed: u8) -> String {
-    URL_SAFE_NO_PAD.encode([seed; 16])
-}
-
 fn valid_pubkey_b64(seed: u8) -> String {
     URL_SAFE_NO_PAD.encode(registrar(seed).public_key_sec1())
 }
@@ -346,7 +343,7 @@ fn valid_body(seed: u8, challenge: &[u8; CHALLENGE_BYTES]) -> serde_json::Value 
 /// that carries no ceremony.
 fn metadata_only_body(seed: u8) -> serde_json::Value {
     json!({
-        "credential_id_b64url": valid_credential_id_b64(seed),
+        "credential_id_b64url": credential_id(seed),
         "public_key_sec1_b64": valid_pubkey_b64(seed),
         "label": "laptop",
         "sign_count": 3,
@@ -866,7 +863,7 @@ async fn verified_registration_stages_without_persisting() {
         .unwrap();
     let listed = store.list().unwrap();
     assert_eq!(listed, vec![persisted]);
-    assert_eq!(listed[0].credential_id_b64url, valid_credential_id_b64(20));
+    assert_eq!(listed[0].credential_id_b64url, credential_id(20));
     assert_eq!(listed[0].public_key_sec1_b64, valid_pubkey_b64(20));
     assert_eq!(listed[0].rp_id, "localhost");
     assert_eq!(listed[0].label, "laptop");
@@ -965,7 +962,7 @@ async fn registration_challenge_expires_and_is_single_use() {
 #[tokio::test]
 async fn post_duplicate_credential_id_is_refused_without_consuming_the_latch() {
     let mut h = Harness::seeded(OperatorApprovalCredential {
-        credential_id_b64url: valid_credential_id_b64(60),
+        credential_id_b64url: credential_id(60),
         public_key_sec1_b64: valid_pubkey_b64(60),
         rp_id: "localhost".to_owned(),
         label: "existing".to_owned(),
@@ -1048,7 +1045,7 @@ async fn second_successful_shape_post_after_completion_is_refused() {
         .unwrap()
         .persist(&store)
         .unwrap();
-    assert_eq!(persisted.credential_id_b64url, valid_credential_id_b64(40));
+    assert_eq!(persisted.credential_id_b64url, credential_id(40));
     assert_eq!(store.list().unwrap().len(), 1);
 }
 
