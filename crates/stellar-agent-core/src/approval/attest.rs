@@ -48,11 +48,14 @@
 //! wait on the keyring. Every consumer rechecks the entry's expiry and
 //! the current policy at consumption.
 
+use std::sync::{Arc, Mutex, MutexGuard};
+
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use keyring_core::Entry as KeyringEntry;
 use zeroize::Zeroizing;
 
+use crate::audit_log::EvidenceReservation;
 use crate::audit_log::entry::AuditEntry;
 use crate::audit_log::outbox::{AuditOutbox, OutboxRowRef, PreparedOutboxAppend};
 use crate::audit_log::writer::{
@@ -547,16 +550,25 @@ pub enum ConsentAudit<'a> {
     Writer(&'a mut AuditWriter),
     /// Queue the row in the audit outbox, for the draining writer in another
     /// process that holds the log. That writer appends it before any process
-    /// loads a signing key for the approved action.
+    /// loads a signing key for the approved action, unless its drain defers
+    /// the batch; a protected consumer then refuses.
     Outbox(&'a AuditOutbox),
 }
 
 impl ConsentAudit<'_> {
-    fn prepare(&mut self) -> Result<PreparedConsentAudit<'_>, WriterError> {
+    /// Completes every wait of one row before the caller checks its
+    /// authorization and deadlines: the writer's drain and rotation, or the
+    /// outbox lock and its admission.
+    ///
+    /// # Errors
+    /// The refusals of [`AuditWriter::prepare_entry`], and for the outbox
+    /// those of [`AuditOutbox::append`] that precede its first write.
+    pub fn prepare(&mut self) -> Result<PreparedConsentAudit<'_>, WriterError> {
         match self {
-            Self::Writer(writer) => writer.prepare_entry().map(PreparedConsentAudit::Writer),
-            Self::Outbox(outbox) => outbox.prepare_append().map(PreparedConsentAudit::Outbox),
+            Self::Writer(writer) => writer.prepare_entry().map(PreparedSink::Writer),
+            Self::Outbox(outbox) => outbox.prepare_append().map(PreparedSink::Outbox),
         }
+        .map(PreparedConsentAudit)
     }
 
     fn write<const STRICT: bool>(
@@ -573,24 +585,87 @@ impl ConsentAudit<'_> {
     }
 }
 
-/// A consent sink with its pre-row waits complete.
-enum PreparedConsentAudit<'a> {
+/// A consent sink with its pre-row waits complete. Dropping it writes no row.
+pub struct PreparedConsentAudit<'a>(PreparedSink<'a>);
+
+enum PreparedSink<'a> {
     Writer(PreparedAuditEntry<'a>),
     Outbox(PreparedOutboxAppend<'a>),
 }
 
 impl PreparedConsentAudit<'_> {
+    /// Writes `entry` as an ordinary row, durable in the log or in its outbox.
+    ///
+    /// # Errors
+    /// The refusals of [`PreparedAuditEntry::write`], and for the outbox those
+    /// of [`AuditOutbox::append`].
+    pub fn write(self, entry: AuditEntry) -> Result<(), WriterError> {
+        self.write_row(entry, false).map(drop)
+    }
+
     /// Writes `entry` and names the sink arm that accepted it.
-    fn write(self, entry: AuditEntry, strict: bool) -> Result<WrittenConsentRow, WriterError> {
-        match self {
-            Self::Writer(writer) if strict => writer
+    fn write_row(self, entry: AuditEntry, strict: bool) -> Result<WrittenConsentRow, WriterError> {
+        match self.0 {
+            PreparedSink::Writer(writer) if strict => writer
                 .write_anchored(entry)
                 .map(|()| WrittenConsentRow::Anchored),
-            Self::Writer(writer) => writer.write(entry).map(|()| WrittenConsentRow::Unsealed),
-            Self::Outbox(append) if strict => {
+            PreparedSink::Writer(writer) => {
+                writer.write(entry).map(|()| WrittenConsentRow::Unsealed)
+            }
+            PreparedSink::Outbox(append) if strict => {
                 append.append_queued(&entry).map(WrittenConsentRow::Queued)
             }
-            Self::Outbox(append) => append.append(&entry).map(|()| WrittenConsentRow::Unsealed),
+            PreparedSink::Outbox(append) => {
+                append.append(&entry).map(|()| WrittenConsentRow::Unsealed)
+            }
+        }
+    }
+}
+
+/// The sink an operator row is written through: the consent row of
+/// `approve --id` and of the mainnet confirmation, the decision rows of the
+/// approval inbox, and the halt and resume rows of `profile halt` and
+/// `profile resume`.
+#[cfg_attr(
+    windows,
+    allow(
+        clippy::large_enum_variant,
+        reason = "a command holds one value, so the size of the smaller variant costs nothing"
+    )
+)]
+pub enum OperatorRowSink {
+    /// This process holds the keyed writer.
+    Writer(Arc<Mutex<AuditWriter>>),
+    /// A draining writer in another process holds the log.
+    Outbox(AuditOutbox),
+}
+
+/// Acquires the [`OperatorRowSink`] of one decision.
+pub type OperatorRowSinkSource =
+    Arc<dyn Fn() -> Result<OperatorRowSink, WalletError> + Send + Sync>;
+
+impl OperatorRowSink {
+    /// Attaches `reservation` to a queued consent row, whose delivery it
+    /// proves. A direct row is its own evidence and needs none.
+    #[must_use]
+    pub fn with_evidence_reservation(self, reservation: Option<EvidenceReservation>) -> Self {
+        match (self, reservation) {
+            (Self::Outbox(outbox), Some(reservation)) => {
+                Self::Outbox(outbox.with_evidence_reservation(reservation))
+            }
+            (sink, _) => sink,
+        }
+    }
+
+    /// The sink as a [`ConsentAudit`], with a writer's mutex held in `guard`.
+    /// `None` for a poisoned mutex, which may guard a writer left mid-append.
+    pub fn audit<'g, 's: 'g>(
+        &'s self,
+        guard: &'g mut Option<MutexGuard<'s, AuditWriter>>,
+    ) -> Option<ConsentAudit<'g>> {
+        match self {
+            Self::Writer(writer) => Some(ConsentAudit::Writer(guard.insert(writer.lock().ok()?))),
+            Self::Outbox(outbox) => Some(ConsentAudit::Outbox(outbox)),
         }
     }
 }
@@ -1716,7 +1791,7 @@ fn attest_presence<const STRICT: bool>(
                 binding.chain_id,
                 super::presence::presence_audit(&stored, &parts.receipt),
             );
-            let written = audit.write(row, STRICT).map_err(|e| {
+            let written = audit.write_row(row, STRICT).map_err(|e| {
                 tracing::warn!(
                     error = %e,
                     approval_kind = current.kind.kind_name(),

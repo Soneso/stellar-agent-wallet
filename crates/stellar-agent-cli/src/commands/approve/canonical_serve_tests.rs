@@ -78,11 +78,10 @@ fn canonical_installed_provider_and_completion_use_authenticated_records() {
                 std::time::Instant::now(),
             )
             .unwrap();
-            let crate::common::consent::OperatorRowSink::Writer(writer) =
-                crate::common::consent::acquire_operator_row_sink(
+            let stellar_agent_core::approval::OperatorRowSink::Writer(writer) =
+                acquire_operator_row_sink(
                     fixture.profile(),
-                    fixture.name(),
-                )
+                    fixture.name(), WriterHold::Process)
                 .unwrap()
             else {
                 panic!("fixture writer")
@@ -96,7 +95,7 @@ fn canonical_installed_provider_and_completion_use_authenticated_records() {
                         fixture.name(),
                         fixture.profile(),
                     ),
-                    writer,
+                    stellar_agent_approval_ui::decision::shared_writer(writer),
                     None,
                 )
                 .with_presence_authority(fixture.authority()),

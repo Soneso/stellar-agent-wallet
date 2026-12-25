@@ -79,13 +79,12 @@ use serde::Serialize;
 use stellar_agent_core::amount::StellarAmount;
 use stellar_agent_core::approval::view::{PACKAGE_SHASUM_DISPLAY_LEN, format_trustline_limit};
 use stellar_agent_core::approval::{
-    ApprovalContext, ApprovalKind, ApproverIdentity, AttestedApprover, ConsentAudit,
-    ConsentAuthorization, ContextRuleProposalSnapshot, DEFAULT_RETRY_ATTEMPTS,
-    DEFAULT_RETRY_BACKOFF, PendingApproval, PendingApprovalStore, PresenceApprovalAuthority,
-    RuleProposalContextType, RuleProposalSignerKind, Surface, ToolsetGrantRequest,
-    attest::attest_and_persist_with_row, classic_entry_summary, load_and_validate_entry,
-    load_attestation_key, open_with_retry, presence_consent_subject, process_uid_for_attestation,
-    try_decode_spending_limit_params,
+    ApprovalContext, ApprovalKind, ApproverIdentity, AttestedApprover, ConsentAuthorization,
+    ContextRuleProposalSnapshot, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, OperatorRowSink,
+    PendingApproval, PendingApprovalStore, PresenceApprovalAuthority, RuleProposalContextType,
+    RuleProposalSignerKind, Surface, ToolsetGrantRequest, attest::attest_and_persist_with_row,
+    classic_entry_summary, load_and_validate_entry, load_attestation_key, open_with_retry,
+    presence_consent_subject, process_uid_for_attestation, try_decode_spending_limit_params,
 };
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::envelope_decode::ClassicOperation;
@@ -101,7 +100,7 @@ use stellar_agent_network::policy_state::{
 };
 
 use super::common::approval_store_path;
-use crate::common::consent::{OperatorRowSink, acquire_operator_row_sink};
+use crate::common::consent::{WriterHold, acquire_operator_row_sink};
 use crate::common::presence::{OpenMode, acquire_presence_with_mode};
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::{render, resolve_profile_name};
@@ -819,7 +818,8 @@ enum ConsentRowOutcome {
     Written,
     /// Queued in the audit outbox for the draining writer of another process,
     /// which appends it before any process loads a signing key for the
-    /// approved action.
+    /// approved action, unless the drain defers the batch; a protected
+    /// consumption then refuses.
     Queued,
 }
 
@@ -903,33 +903,22 @@ fn record_consent(
         .map(|_grant| ())
         .map_err(|e| e.to_string())
     };
-    let sink = match (
-        acquire_operator_row_sink(profile, profile_name)?,
-        reservation,
-    ) {
-        (OperatorRowSink::Outbox(outbox), Some(reservation)) => {
-            OperatorRowSink::Outbox(outbox.with_evidence_reservation(reservation))
-        }
-        (sink, _) => sink,
+    let sink = acquire_operator_row_sink(profile, profile_name, WriterHold::Process)?
+        .with_evidence_reservation(reservation);
+    let outcome = match &sink {
+        OperatorRowSink::Writer(_) => ConsentRowOutcome::Written,
+        OperatorRowSink::Outbox(_) => ConsentRowOutcome::Queued,
     };
-    let mut guard;
-    let (audit, outcome) = match &sink {
-        OperatorRowSink::Writer(writer) => {
-            guard = writer.lock().map_err(|_| {
-                tracing::error!(
-                    event_kind = "approval_attested",
-                    "approve: audit writer mutex poisoned; refusing the approval"
-                );
-                WalletError::Validation(ValidationError::AuditWriterOpenFailed {
-                    profile: profile_name.to_owned(),
-                })
-            })?;
-            (ConsentAudit::Writer(&mut guard), ConsentRowOutcome::Written)
-        }
-        OperatorRowSink::Outbox(outbox) => {
-            (ConsentAudit::Outbox(outbox), ConsentRowOutcome::Queued)
-        }
-    };
+    let mut guard = None;
+    let audit = sink.audit(&mut guard).ok_or_else(|| {
+        tracing::error!(
+            event_kind = "approval_attested",
+            "approve: audit writer mutex poisoned; refusing the approval"
+        );
+        WalletError::Validation(ValidationError::AuditWriterOpenFailed {
+            profile: profile_name.to_owned(),
+        })
+    })?;
     stellar_agent_approval_ui::decision::check_consent_origin(
         context,
         store,
@@ -1683,7 +1672,7 @@ mod tests {
     use keyring_core::Entry as KeyringEntry;
     use serial_test::serial;
     use stellar_agent_core::approval::{
-        ApprovalKind, DEFAULT_TTL_MS, PendingApproval, PendingApprovalStore,
+        ApprovalKind, ConsentAudit, DEFAULT_TTL_MS, PendingApproval, PendingApprovalStore,
         attestation::compute_attestation_v4, decode_sha256_hex, fixtures,
         process_uid_for_attestation,
     };
@@ -2507,21 +2496,10 @@ mod tests {
                     .outbox_row
                     .expect("queued reference stays in the durable record");
                 assert_eq!(payload.row_provenance, None);
-                let bytes = std::fs::read(stellar_agent_core::audit_log::outbox_path(
+                crate::common::approval_fixture::assert_last_queued_row(
                     &fixture.audit_path(),
-                ))
-                .unwrap();
-                let line = bytes
-                    .split(|byte| *byte == b'\n')
-                    .rfind(|line| !line.is_empty())
-                    .unwrap();
-                let (_, digest) =
-                    stellar_agent_core::audit_log::outbox::test_seam::delivered_row_digest(line)
-                        .unwrap();
-                let row: serde_json::Value = serde_json::from_slice(line).unwrap();
-                assert_eq!(*reference.digest(), digest);
-                assert_eq!(reference.generation(), row["g"].as_u64().unwrap());
-                assert_eq!(reference.sequence(), row["s"].as_u64().unwrap());
+                    &reference,
+                );
                 assert!(consent_rows(fixture.profile()).is_empty());
                 assert_eq!(inspect_outbox(&fixture.audit_path()).unwrap().pending, 1);
                 if integrated {
@@ -4366,24 +4344,10 @@ mod tests {
         .unwrap();
         let reference =
             reference.expect("the producer boundary retains the actual append reference");
-        let queue = std::fs::read(stellar_agent_core::audit_log::outbox_path(
+        crate::common::approval_fixture::assert_last_queued_row(
             &profile.audit_log_path,
-        ))
-        .unwrap();
-        let line = queue
-            .split(|byte| *byte == b'\n')
-            .rfind(|line| !line.is_empty())
-            .unwrap();
-        let (_, digest) =
-            stellar_agent_core::audit_log::outbox::test_seam::delivered_row_digest(line).unwrap();
-        assert_eq!(
-            *reference.digest(),
-            digest,
-            "the exact queued digest is returned"
+            &reference,
         );
-        let wire: serde_json::Value = serde_json::from_slice(line).unwrap();
-        assert_eq!(reference.generation(), wire["g"].as_u64().unwrap());
-        assert_eq!(reference.sequence(), wire["s"].as_u64().unwrap());
         assert_eq!(audit, ConsentRowOutcome::Queued);
         assert!(attestation.is_some(), "the approval is persisted");
         assert_eq!(inspect_outbox(&profile.audit_log_path).unwrap().pending, 1);
@@ -4466,15 +4430,9 @@ mod tests {
         assert_eq!(inspect_outbox(&profile.audit_log_path).unwrap().pending, 1);
     }
 
-    #[test]
-    #[serial]
-    fn beside_a_writer_that_does_not_drain_the_approval_is_refused() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        keyring_mock::install().unwrap();
-        let dir = TempDir::new().unwrap();
-        let profile = consent_profile("approve-locked", &dir, true);
+    /// Opens `profile`'s log as an older version does: the holder keeps the
+    /// sidecar lock and leaves the drain lock free.
+    fn holder_that_does_not_drain(profile: &Profile) -> AuditWriter {
         std::fs::create_dir_all(profile.audit_log_path.parent().unwrap()).unwrap();
         stellar_agent_core::audit_log::test_helpers::enroll_carriers(
             &profile.audit_log_path,
@@ -4484,7 +4442,50 @@ mod tests {
             ),
         )
         .unwrap();
-        let _older = AuditWriter::open(profile.audit_log_path.clone(), None).unwrap();
+        AuditWriter::open(profile.audit_log_path.clone(), None).unwrap()
+    }
+
+    /// An inbox beside a writer that does not drain refuses to start: no
+    /// decision could write its row.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn beside_a_writer_that_does_not_drain_the_inbox_refuses_to_start() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        keyring_mock::install().unwrap();
+        let dir = TempDir::new().unwrap();
+        let name = "serve-locked";
+        let profile = consent_profile(name, &dir, true);
+        stellar_agent_core::profile::loader::save(name, &profile).unwrap();
+        let _older = holder_that_does_not_drain(&profile);
+        crate::common::render::take_rendered_for_test();
+        let args = Harness::try_parse_from(["approve", "serve", "--no-open", "--profile", name])
+            .unwrap()
+            .approve;
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            super::super::dispatch(args),
+        )
+        .await
+        .expect("the inbox does not start");
+        let rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(code, 1, "{rendered:?}");
+        assert_eq!(rendered.len(), 1);
+        let error = &rendered[0]["error"];
+        assert_eq!(error["code"], "audit.chain_key_unavailable");
+        assert!(error.to_string().contains("audit.writer_locked"), "{error}");
+    }
+
+    #[test]
+    #[serial]
+    fn beside_a_writer_that_does_not_drain_the_approval_is_refused() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().unwrap();
+        let dir = TempDir::new().unwrap();
+        let profile = consent_profile("approve-locked", &dir, true);
+        let _older = holder_that_does_not_drain(&profile);
 
         let (mut store, entry) = pending_store(&dir);
         let err = approve_in_process("approve-locked", &profile, &mut store, &entry).unwrap_err();

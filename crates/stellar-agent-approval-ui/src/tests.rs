@@ -108,7 +108,7 @@ impl Harness {
             store_path.clone(),
             KeyringEntryRef::new(svc, "default"),
             stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile_name("ui-test"),
-            audit_writer,
+            crate::decision::shared_writer(audit_writer),
             Some(grant_path),
         )
         .with_consent_recording(Arc::new(RecordingConsent::default()));
@@ -248,6 +248,7 @@ pub(crate) struct RecordingConsent {
     pub(crate) on_origin_read: Option<Box<dyn Fn(usize) + Send + Sync>>,
     pub(crate) publish: std::sync::atomic::AtomicBool,
     pub(crate) published: StdMutex<Vec<bool>>,
+    pub(crate) on_complete: Option<Box<dyn Fn() + Send + Sync>>,
 }
 impl RecordingConsent {
     pub(crate) fn calls(&self) -> Vec<CompletionCall> {
@@ -289,7 +290,13 @@ impl crate::decision::ConsentRecording for RecordingConsent {
             .load(std::sync::atomic::Ordering::SeqCst))
     }
 
-    fn precheck(&self, _: &PendingApproval) -> Result<(), stellar_agent_core::error::WalletError> {
+    fn precheck(
+        &self,
+        _: &PendingApproval,
+    ) -> Result<
+        Option<stellar_agent_core::audit_log::EvidenceReservation>,
+        stellar_agent_core::error::WalletError,
+    > {
         if self
             .missing_record
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -300,7 +307,7 @@ impl crate::decision::ConsentRecording for RecordingConsent {
                 },
             ));
         }
-        Ok(())
+        Ok(None)
     }
 
     fn publishes(&self, _: stellar_agent_core::approval::witness::ApprovedKind) -> bool {
@@ -312,6 +319,9 @@ impl crate::decision::ConsentRecording for RecordingConsent {
         consent: crate::decision::VerifiedConsent,
         row: crate::decision::ConsentRowSource,
     ) -> Result<(), stellar_agent_core::error::WalletError> {
+        if let Some(on_complete) = &self.on_complete {
+            on_complete();
+        }
         self.published
             .lock()
             .unwrap()
@@ -1348,7 +1358,7 @@ fn config_for(
         store_path,
         KeyringEntryRef::new("stellar-agent-attestation-ui-bind", "default"),
         stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile_name("ui-test"),
-        audit_writer,
+        crate::decision::shared_writer(audit_writer),
         None,
     );
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
@@ -1507,7 +1517,7 @@ async fn the_mainnet_inbox_binds_both_families() {
             fixture.name(),
             fixture.profile(),
         ),
-        Arc::new(StdMutex::new(fixture.audit_writer())),
+        crate::decision::shared_writer(Arc::new(StdMutex::new(fixture.audit_writer()))),
         None,
     )
     .with_presence_authority(fixture.authority());
@@ -2167,7 +2177,7 @@ async fn approve_with_unseeded_keyring_returns_unavailable_status() {
         store_path.clone(),
         KeyringEntryRef::new("stellar-agent-attestation-ui-router-unseeded", "default"),
         stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile_name("ui-test"),
-        audit_writer,
+        crate::decision::shared_writer(audit_writer),
         Some(dir.path().join("grants.toml")),
     )
     .with_consent_recording(Arc::new(RecordingConsent::default()));

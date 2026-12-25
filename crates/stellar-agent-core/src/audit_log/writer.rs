@@ -1670,7 +1670,8 @@ impl AuditWriter {
             let anchored_count = writer.entry_count;
             // Drain point: at open, after anchor reconciliation and before
             // any row of the writer's own, so a queued consent row enters
-            // the log before the opener can act on the approval it records.
+            // the log before the opener can act on the approval it records,
+            // unless the drain defers the batch.
             writer.drain_then_record_adoption(reconciled.outcome, anchored_count)?;
             writer.start_entry_tags_if_due(reconciled);
             // The anchor proved the file, so entries in it that fail under the
@@ -7286,7 +7287,8 @@ pub enum WriterError {
     /// row.
     ///
     /// The outbox carries only `approval_attested`,
-    /// `approval_attested_remote`, `profile_halted`, and `profile_resumed`
+    /// `approval_attested_remote`, `approval_rejected`,
+    /// `approval_rejected_remote`, `profile_halted`, and `profile_resumed`
     /// rows; any other kind there was not queued by the wallet. The drain
     /// refused and left the outbox unchanged. Recovery is in
     /// `docs/maintainers/audit-log-recovery.md`.
@@ -8090,9 +8092,8 @@ impl AuditWriterRegistry {
     ///
     /// A cache hit is reconciled before the handle is returned; a cache miss is
     /// reconciled by [`AuditWriter::open`] and is not checked twice, since the
-    /// open just proved it. The check belongs here rather than in each caller
-    /// because the registry is the only way a keyed writer is reached: a caller
-    /// that forgot the check would append to a log this process has not proved
+    /// open just proved it. An open outside the registry proves it the same way.
+    /// The check belongs here rather than in each caller: a caller that forgot the check would append to a log this process has not proved
     /// still contains the tip it anchored, and the row that proves an
     /// authorization would be the row a rollback silently swallowed.
     ///
@@ -8152,9 +8153,9 @@ impl AuditWriterRegistry {
     ///
     /// The MCP server calls this when it exits: on client EOF, on SIGINT, on
     /// SIGTERM on Unix, and on Ctrl-Break and console close on Windows. An
-    /// operator row queued by `profile halt`, `profile resume`,
-    /// or `approve --id` while the server held the writer then reaches the log
-    /// before the process ends. Until a draining writer runs, `audit verify`
+    /// operator row queued by `profile halt`, `profile resume`, `approve --id`
+    /// or the approval inbox while the server held the writer then reaches the
+    /// log before the process ends. Until a draining writer runs, `audit verify`
     /// reports such a row as `outbox_pending`, and a halted profile may see no
     /// further keyed command for a long time.
     ///

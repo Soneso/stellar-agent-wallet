@@ -682,7 +682,8 @@ fn authorization_id_hash(authorization_id: &str) -> String {
 ///   [`BindingCheck::CheckOnly`] for a synthesized one.
 ///
 /// The caller drains the audit outbox before the call, so that a queued consent
-/// row is in the log before the signing key is used.
+/// row is in the log before the signing key is used, unless the drain defers
+/// the batch.
 ///
 /// # Errors
 ///

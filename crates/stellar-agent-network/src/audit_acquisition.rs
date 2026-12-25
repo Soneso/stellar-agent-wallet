@@ -12,8 +12,9 @@
 //! closed whenever the audit chain-root key cannot load, the profile's audit
 //! binding changed, or the writer registry refuses. Only [`for_origin`] (for a
 //! synthesized CLI profile), [`best_effort`], and [`open_unregistered`] can
-//! return without a keyed registry writer, and all three still refuse a
-//! changed audit binding.
+//! return without a keyed writer, and all three still refuse a changed audit
+//! binding. [`open_keyed_unregistered`] returns a keyed writer that no registry
+//! holds.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -37,7 +38,8 @@ pub enum KeyedAcquireError {
     KeyUnavailable(WalletError),
     /// The profile differs from its recorded audit binding.
     BindingChanged(WalletError),
-    /// The writer registry refused with this error.
+    /// The writer registry, an open outside it, or the probe of the outbox
+    /// drain lock refused with this error.
     Writer(WriterError),
 }
 
@@ -134,6 +136,26 @@ pub fn open_keyed(
     access: KeyedAuditAccess,
 ) -> Result<Arc<Mutex<AuditWriter>>, KeyedAcquireError> {
     AuditWriterRegistry::get_or_open_keyed(profile_name, &profile.audit_log_path, access)
+        .map_err(KeyedAcquireError::Writer)
+}
+
+/// Opens a keyed [`AuditWriter`] of its own at `&profile.audit_log_path`,
+/// outside [`AuditWriterRegistry`], so dropping the handle releases the log.
+///
+/// The open reconciles the tip anchor and drains the audit outbox, as
+/// [`open_keyed`] does. The signature is that of [`open_keyed`]; without a
+/// registry the profile name selects nothing.
+///
+/// # Errors
+///
+/// Returns [`KeyedAcquireError::Writer`] when [`AuditWriter::open`] refuses.
+pub fn open_keyed_unregistered(
+    profile: &Profile,
+    _profile_name: &str,
+    access: KeyedAuditAccess,
+) -> Result<Arc<Mutex<AuditWriter>>, KeyedAcquireError> {
+    AuditWriter::open(profile.audit_log_path.clone(), Some(access))
+        .map(|writer| Arc::new(Mutex::new(writer)))
         .map_err(KeyedAcquireError::Writer)
 }
 

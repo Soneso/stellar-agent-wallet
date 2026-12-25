@@ -49,18 +49,20 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 
 use clap::{Args, ValueEnum};
 
 use stellar_agent_approval_ui::{
     DecisionContext, ServeConfig, ServeHandle, ServeStartError, start_serve,
 };
+use stellar_agent_core::approval::OperatorRowSinkSource;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{InternalError, WalletError};
 use stellar_agent_network::keyring::init_platform_keyring_store;
 
 use crate::commands::profile::policy_check::guard_consent_operator_open;
-use crate::commands::smart_account::common::open_audit_writer;
+use crate::common::consent::{WriterHold, acquire_operator_row_sink};
 use crate::common::presence::OpenMode;
 use crate::common::private_open;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
@@ -192,17 +194,16 @@ pub(super) async fn run(args: ServeArgs) -> i32 {
         return 1;
     }
 
-    let (audit_writer, _audit_path) = match open_audit_writer(
-        &profile,
-        crate::common::profile_access::ProfileOrigin::Persisted,
-        &resolved_profile.name,
-    ) {
-        Ok(opened) => opened,
-        Err(e) => {
-            render_json(&Envelope::<()>::err(&e));
-            return 1;
-        }
+    let row_sink: OperatorRowSinkSource = {
+        let (profile, name) = (profile.clone(), profile_name.clone());
+        Arc::new(move || acquire_operator_row_sink(&profile, &name, WriterHold::Decision))
     };
+    // A log that no decision could write to stops the start, not the first
+    // decision. The sink goes at once: the inbox holds none while it waits.
+    if let Err(e) = row_sink() {
+        render_json(&Envelope::<()>::err(&e));
+        return 1;
+    }
 
     let mut context = install_durable_access(
         DecisionContext::new(
@@ -213,7 +214,7 @@ pub(super) async fn run(args: ServeArgs) -> i32 {
                 &profile_name,
                 &profile,
             ),
-            audit_writer,
+            row_sink,
             None,
         ),
         &profile_name,
@@ -313,8 +314,7 @@ pub(super) fn install_durable_access(
     name: &str,
     profile: &stellar_agent_core::profile::Profile,
 ) -> DecisionContext {
-    let access =
-        super::revoke::DurableRevocations::new(name, profile, context.audit_writer.clone());
+    let access = super::revoke::DurableRevocations::new(name, profile, context.row_sink.clone());
     let intents = crate::common::presence::StoredIntents::new(&context.store_path, name);
     context
         .with_intent_lookup(std::sync::Arc::new(intents))
@@ -638,6 +638,7 @@ pub(crate) mod tests {
     )]
 
     use super::*;
+    use crate::commands::smart_account::common::open_audit_writer;
     use clap::Parser;
 
     #[cfg(feature = "mainnet-write")]
@@ -710,7 +711,7 @@ pub(crate) mod tests {
     /// A started inbox server on a temporary store, with its bootstrap URL
     /// and token.
     async fn start_test_inbox(dir: &tempfile::TempDir) -> (ServeHandle, String, String) {
-        use std::sync::{Arc, Mutex};
+        use std::sync::Mutex;
 
         use stellar_agent_core::audit_log::writer::AuditWriter;
         use stellar_agent_core::profile::schema::{KeyringEntryRef, Profile};
@@ -721,9 +722,9 @@ pub(crate) mod tests {
             dir.path().join("serve-test.toml"),
             KeyringEntryRef::new("svc", "default"),
             stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile_name("serve-test"),
-            Arc::new(Mutex::new(
+            stellar_agent_approval_ui::decision::shared_writer(Arc::new(Mutex::new(
                 AuditWriter::open(dir.path().join("audit.jsonl"), None).unwrap(),
-            )),
+            ))),
             None,
         );
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
@@ -800,7 +801,7 @@ pub(crate) mod tests {
     }
 
     async fn operator_inbox() {
-        use std::sync::{Arc, Mutex};
+        use std::sync::Mutex;
         use stellar_agent_approval_ui::presence::test_support::PresenceClient;
         use stellar_agent_core::approval::{
             PendingApprovalStore, protected_fixtures::ProtectedConsentFixture,
@@ -828,13 +829,13 @@ pub(crate) mod tests {
                 "main",
                 fixture.profile(),
             ),
-            Arc::new(Mutex::new(
+            stellar_agent_approval_ui::decision::shared_writer(Arc::new(Mutex::new(
                 stellar_agent_core::audit_log::writer::AuditWriter::open(
                     fixture.audit_path(),
                     None,
                 )
                 .unwrap(),
-            )),
+            ))),
             None,
         )
         .with_presence_authority(fixture.authority())

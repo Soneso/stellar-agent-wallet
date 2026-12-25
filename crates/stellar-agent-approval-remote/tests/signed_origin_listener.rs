@@ -51,8 +51,14 @@ impl stellar_agent_approval_ui::decision::ConsentRecording for NoDurableRecords 
         Ok(false)
     }
 
-    fn precheck(&self, _: &PendingApproval) -> Result<(), stellar_agent_core::error::WalletError> {
-        Ok(())
+    fn precheck(
+        &self,
+        _: &PendingApproval,
+    ) -> Result<
+        Option<stellar_agent_core::audit_log::EvidenceReservation>,
+        stellar_agent_core::error::WalletError,
+    > {
+        Ok(None)
     }
 
     fn publishes(&self, _: stellar_agent_core::approval::witness::ApprovedKind) -> bool {
@@ -207,9 +213,11 @@ impl Fixture {
                 self.fixture.name(),
                 profile,
             ),
-            self.audit
-                .clone()
-                .unwrap_or_else(|| Arc::new(Mutex::new(self.fixture.audit_writer()))),
+            stellar_agent_approval_ui::decision::shared_writer(
+                self.audit
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(Mutex::new(self.fixture.audit_writer()))),
+            ),
             None,
         )
         .with_consent_recording(Arc::new(NoDurableRecords));
@@ -1381,7 +1389,7 @@ async fn protected_remote_transport_uses_signed_authority() {
                 decision.store_path,
                 decision.attestation_key_entry_ref,
                 decision.owner,
-                decision.audit_writer,
+                decision.row_sink,
                 None,
             )
             .with_presence_authority(f.fixture.authority());

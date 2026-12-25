@@ -294,6 +294,26 @@ pub(crate) fn keyed_writer(
     .unwrap()
 }
 
+/// Requires that `reference` names the last row of the outbox of `log` by its
+/// generation, sequence and digest.
+#[allow(dead_code, reason = "only the unit tests of the binary call this")]
+pub(crate) fn assert_last_queued_row(
+    log: &std::path::Path,
+    reference: &stellar_agent_core::audit_log::OutboxRowRef,
+) {
+    let queue = std::fs::read(stellar_agent_core::audit_log::outbox_path(log)).unwrap();
+    let line = queue
+        .split(|byte| *byte == b'\n')
+        .rfind(|line| !line.is_empty())
+        .unwrap();
+    let (_, digest) =
+        stellar_agent_core::audit_log::outbox::test_seam::delivered_row_digest(line).unwrap();
+    let row: serde_json::Value = serde_json::from_slice(line).unwrap();
+    assert_eq!(*reference.digest(), digest);
+    assert_eq!(reference.generation(), row["g"].as_u64().unwrap());
+    assert_eq!(reference.sequence(), row["s"].as_u64().unwrap());
+}
+
 /// Gives `profile` the keyed audit log and initialized consent evidence that
 /// mainnet enablement and the first integrated request leave behind. The
 /// writer is dropped before the call returns, so a child process can open

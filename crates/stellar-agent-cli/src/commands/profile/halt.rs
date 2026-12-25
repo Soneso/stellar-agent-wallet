@@ -80,6 +80,7 @@
 
 use clap::{ArgGroup, Args};
 use serde::Serialize;
+use stellar_agent_core::approval::OperatorRowSink;
 use stellar_agent_core::audit_log::AuditEntry;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::{IoSource, ValidationError, WalletError};
@@ -93,7 +94,7 @@ use stellar_agent_network::keyring::init_platform_keyring_store;
 use uuid::Uuid;
 
 use super::{key_ops::validate_nonblank_reason, profile_target};
-use crate::common::consent::{OperatorRowSink, acquire_operator_row_sink};
+use crate::common::consent::{WriterHold, acquire_operator_row_sink};
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::render::{print_table_error, render_json, sanitize_for_table};
 
@@ -436,7 +437,7 @@ fn print_resumed(name: &str, was_halted: bool, audit_row: AuditRowOutcome, forma
 /// process, or the outbox of the draining writer that holds the log.
 fn operator_row_sink(profile: &Profile, name: &str) -> Result<OperatorRowSink, WalletError> {
     init_platform_keyring_store()?;
-    acquire_operator_row_sink(profile, name)
+    acquire_operator_row_sink(profile, name, WriterHold::Process)
 }
 
 /// Appends `entry` through `sink`.

@@ -1,12 +1,13 @@
-//! The shared sink for the operator rows the CLI writes: the consent rows of
-//! the approval surfaces, and the halt and resume rows of `profile halt` and
-//! `profile resume`.
+//! The shared sink for the operator rows the CLI writes: the consent and
+//! rejection rows of the approval surfaces, and the halt and resume rows of
+//! `profile halt` and `profile resume`.
 
-use std::sync::{Arc, Mutex};
-use stellar_agent_core::approval::{DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF};
+use std::sync::Arc;
+use stellar_agent_core::approval::{
+    DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, OperatorRowSink,
+};
 use stellar_agent_core::audit_log::{
-    AuditOutbox, BindingCheck, KeyedAuditAccess, drain_lock_is_held,
-    writer::{AuditWriter, WriterError},
+    AuditOutbox, BindingCheck, KeyedAuditAccess, drain_lock_is_held, writer::WriterError,
 };
 use stellar_agent_core::{error::WalletError, profile::schema::Profile};
 use stellar_agent_network::audit_acquisition::KeyedAcquireError;
@@ -39,21 +40,14 @@ pub(crate) fn publication_completion(
     completion
 }
 
-/// The sink an operator row is written through: the consent row of
-/// `approve --id` and of the mainnet confirmation, and the halt and resume
-/// rows of `profile halt` and `profile resume`.
-#[cfg_attr(
-    windows,
-    allow(
-        clippy::large_enum_variant,
-        reason = "a command holds one value, so the size of the smaller variant costs nothing"
-    )
-)]
-pub(crate) enum OperatorRowSink {
-    /// This process holds the keyed writer.
-    Writer(Arc<Mutex<AuditWriter>>),
-    /// A draining writer in another process holds the log.
-    Outbox(AuditOutbox),
+/// How long a writer that [`acquire_operator_row_sink`] opens holds the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriterHold {
+    /// The registry keeps the writer until this process exits.
+    Process,
+    /// The writer goes with the returned sink. A long-running inbox takes one
+    /// per decision, so another process can write between two decisions.
+    Decision,
 }
 
 /// Returns `true` when an acquisition failure is contention for the writer's
@@ -68,16 +62,18 @@ fn is_sidecar_contention(error: &KeyedAcquireError) -> bool {
 
 /// Acquires the sink for an operator row.
 ///
-/// The keyed writer is acquired through the registry, which drains any queued
-/// rows at open. Sidecar contention is retried with the approval store's
+/// The keyed writer is acquired through the registry, or for
+/// [`WriterHold::Decision`] opened outside it, and either open drains any
+/// queued rows. Sidecar contention is retried with the approval store's
 /// bounded retry, since a CLI command's startup advisory holds the lock
 /// briefly. Still locked, a probe of the drain lock through the carrier record
 /// decides. The probe try-locks once. If it acquires the lock, it compares the
 /// held identity with the carrier record before releasing it. Contention
 /// returns a held result without a record check. Held means a draining writer
-/// owns the log, such as a running MCP server, and the row is queued. Free means the holder does not drain, and the row is refused
-/// with `audit.writer_locked`. A free drain lock file that is not the recorded
-/// one refuses with its carrier code instead.
+/// owns the log, such as a running MCP server, and the row is queued. Free
+/// means the holder does not drain, and the row is refused with
+/// `audit.writer_locked`. A free drain lock file that is not the recorded one
+/// refuses with its carrier code instead.
 ///
 /// # Errors
 ///
@@ -86,6 +82,7 @@ fn is_sidecar_contention(error: &KeyedAcquireError) -> bool {
 pub(crate) fn acquire_operator_row_sink(
     profile: &Profile,
     profile_name: &str,
+    hold: WriterHold,
 ) -> Result<OperatorRowSink, WalletError> {
     let access = stellar_agent_network::audit_acquisition::keyed_access(
         profile,
@@ -98,11 +95,21 @@ pub(crate) fn acquire_operator_row_sink(
     let mut attempt = 0_u32;
     let contention = loop {
         attempt += 1;
-        match stellar_agent_network::audit_acquisition::open_keyed(
-            profile,
-            profile_name,
-            KeyedAuditAccess::new(key.clone(), Arc::clone(&anchor)).with_binding_history(history),
-        ) {
+        let access =
+            KeyedAuditAccess::new(key.clone(), Arc::clone(&anchor)).with_binding_history(history);
+        let opened = match hold {
+            WriterHold::Process => {
+                stellar_agent_network::audit_acquisition::open_keyed(profile, profile_name, access)
+            }
+            WriterHold::Decision => {
+                stellar_agent_network::audit_acquisition::open_keyed_unregistered(
+                    profile,
+                    profile_name,
+                    access,
+                )
+            }
+        };
+        match opened {
             Ok(writer) => return Ok(OperatorRowSink::Writer(writer)),
             Err(error) if is_sidecar_contention(&error) => {
                 if attempt >= DEFAULT_RETRY_ATTEMPTS {
@@ -132,7 +139,7 @@ pub(crate) fn acquire_operator_row_sink(
 
 #[cfg(test)]
 mod tests {
-    use stellar_agent_core::audit_log::AuditWriterRegistry;
+    use stellar_agent_core::audit_log::{AuditWriter, AuditWriterRegistry};
 
     use super::*;
 
@@ -220,7 +227,7 @@ mod tests {
         )
         .unwrap();
         let mut holder = AuditWriter::open(profile.audit_log_path.clone(), Some(access)).unwrap();
-        let sink = acquire_operator_row_sink(&profile, "queued-key").unwrap();
+        let sink = acquire_operator_row_sink(&profile, "queued-key", WriterHold::Process).unwrap();
         let OperatorRowSink::Outbox(outbox) = sink else {
             panic!("the draining holder selects the outbox")
         };
@@ -295,7 +302,8 @@ mod tests {
         let commitment = store.load_outbox_state(1).unwrap();
         for id in ["first", "second"] {
             let OperatorRowSink::Outbox(outbox) =
-                acquire_operator_row_sink(&profile, "contended-suffix").unwrap()
+                acquire_operator_row_sink(&profile, "contended-suffix", WriterHold::Process)
+                    .unwrap()
             else {
                 panic!("the draining holder selects the outbox")
             };
@@ -360,7 +368,8 @@ mod tests {
         .append(&AuditEntry::new_profile_resumed("fixture", true, "queued"))
         .unwrap();
         assert_eq!(store.load_outbox_owner_state(1).unwrap(), None);
-        let sink = acquire_operator_row_sink(&profile, "standalone-holder").unwrap();
+        let sink =
+            acquire_operator_row_sink(&profile, "standalone-holder", WriterHold::Process).unwrap();
         let OperatorRowSink::Writer(writer) = sink else {
             panic!("a free log selects this process's writer")
         };
@@ -454,9 +463,10 @@ mod tests {
         .with_noop_engine()
         .build();
         unminted.audit_log_path = dir.path().join("unminted.jsonl");
-        let unminted_err = acquire_operator_row_sink(&unminted, "sink-unminted")
-            .err()
-            .unwrap();
+        let unminted_err =
+            acquire_operator_row_sink(&unminted, "sink-unminted", WriterHold::Process)
+                .err()
+                .unwrap();
         assert_eq!(unminted_err.code(), "audit.chain_key_unavailable");
         assert!(matches!(
             unminted_err,
@@ -472,9 +482,10 @@ mod tests {
             .store(&binding)
             .unwrap();
         repointed.audit_log_path = dir.path().join("repointed.jsonl");
-        let binding_err = acquire_operator_row_sink(&repointed, "sink-binding")
-            .err()
-            .unwrap();
+        let binding_err =
+            acquire_operator_row_sink(&repointed, "sink-binding", WriterHold::Process)
+                .err()
+                .unwrap();
         assert_eq!(binding_err.code(), "audit.log_binding_changed");
 
         // 3. Non-contention writer error (directory at log path) returns immediately
@@ -482,9 +493,10 @@ mod tests {
         let mut bad_path = keyed_profile("sink-non-contention", &dir);
         bad_path.audit_log_path = dir.path().join("is-a-dir");
         std::fs::create_dir(&bad_path.audit_log_path).unwrap();
-        let writer_err = acquire_operator_row_sink(&bad_path, "sink-non-contention")
-            .err()
-            .unwrap();
+        let writer_err =
+            acquire_operator_row_sink(&bad_path, "sink-non-contention", WriterHold::Process)
+                .err()
+                .unwrap();
         assert_eq!(writer_err.code(), "audit.chain_key_unavailable");
         assert!(matches!(
             writer_err,
@@ -509,7 +521,7 @@ mod tests {
         let name = "sink-records-binding";
         let profile = keyed_profile(name, &dir);
 
-        let sink = acquire_operator_row_sink(&profile, name).unwrap();
+        let sink = acquire_operator_row_sink(&profile, name, WriterHold::Process).unwrap();
         assert!(matches!(sink, OperatorRowSink::Writer(_)));
         assert_eq!(
             stellar_agent_network::keyring::KeyringAuditBindingStore::for_profile(name)

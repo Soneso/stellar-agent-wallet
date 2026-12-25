@@ -469,7 +469,7 @@ async fn start_remote_serve_for_profile(
             &profile_name,
             profile,
         ),
-        audit_writer,
+        stellar_agent_approval_ui::decision::shared_writer(audit_writer),
         None,
     )
     .with_consent_recording(Arc::new(consent_record::TestConsents::new(

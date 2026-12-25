@@ -1367,7 +1367,8 @@ impl WalletServer {
             // Acquiring the keyed writer
             // drains the outbox at open or on the cache hit, so a consent row
             // `stellar-agent approve` queued for this proposal is in the log before
-            // the key is touched. Fail closed: no drain, no signing.
+            // the key is touched, unless the drain defers the batch. Fail closed:
+            // a refused drain stops the signing.
             if let Err(err) = crate::tools::value_audit::require_value_audit_writer(
                 &self.profile,
                 &self.profile_name_for_approval(),

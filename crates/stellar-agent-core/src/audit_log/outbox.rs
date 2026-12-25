@@ -1,10 +1,11 @@
 //! The audit outbox: operator rows queued beside the log while a draining
 //! writer in another process holds the log's sidecar lock.
 //!
-//! The rows queued here are the consent rows of `stellar-agent approve` and
-//! the halt and resume rows of `stellar-agent profile halt` and
-//! `stellar-agent profile resume`, each queued while a running MCP server or
-//! `approve serve` inbox holds the log.
+//! The rows queued here are the consent rows of `stellar-agent approve`, the
+//! approval and rejection rows of the `approve serve` inbox, and the halt and
+//! resume rows of `stellar-agent profile halt` and
+//! `stellar-agent profile resume`, each queued while a running MCP server
+//! holds the log.
 //!
 //! # Files
 //!
@@ -32,9 +33,9 @@
 //! acquisition of the permission stores. The outbox lock waits for up to
 //! [`OUTBOX_LOCK_WAIT`] in 20 ms steps and then refuses with
 //! [`WriterError::OutboxBusy`], whose detail is `audit.outbox_busy`. Every
-//! writer open takes the writer's sidecar lock with one `try_lock`; only
-//! `stellar-agent approve --id` retries it, within the approval store's retry
-//! bound. A draining writer then takes the drain lock with a short bounded
+//! writer open takes the writer's sidecar lock with one `try_lock`; only the
+//! acquisition for an operator row retries it, within the approval store's
+//! retry bound. A draining writer then takes the drain lock with a short bounded
 //! retry. Neither lock is waited on indefinitely, so no cycle of waiters can
 //! form.
 //!
@@ -190,11 +191,11 @@
 //! every complete line strictly, appends each entry to the log, stores the
 //! zero state, and truncates the outbox to zero. A complete line that does
 //! not parse, or that holds a row other than an operator row
-//! (`approval_attested`, `approval_attested_remote`, `profile_halted`,
-//! `profile_resumed`), refuses the drain with `audit.outbox_unusable` and
-//! leaves the file unchanged. A refused append also leaves the file
-//! unchanged, and the entries appended before it are appended again by the
-//! next drain.
+//! (`approval_attested`, `approval_attested_remote`, `approval_rejected`,
+//! `approval_rejected_remote`, `profile_halted`, `profile_resumed`), refuses
+//! the drain with `audit.outbox_unusable` and leaves the file unchanged. A
+//! refused append also leaves the file unchanged, and the entries appended
+//! before it are appended again by the next drain.
 //!
 //! # Delivery and its limits
 //!
@@ -742,13 +743,16 @@ fn decode_raw(line: &[u8], number: usize) -> Result<AuditEntry, WriterError> {
 /// Whether `entry` is an operator row, the only kinds the outbox carries.
 ///
 /// The CLI queues exactly these when a draining writer in another process
-/// holds the log: the attested approval, local or remote, and the halt and
-/// resume rows of `profile halt` and `profile resume`.
+/// holds the log: the attested approval and the rejection, each local or
+/// remote, and the halt and resume rows of `profile halt` and
+/// `profile resume`.
 fn is_operator_row(entry: &AuditEntry) -> bool {
     matches!(
         entry.event_kind,
         EventKind::ApprovalAttested { .. }
             | EventKind::ApprovalAttestedRemote { .. }
+            | EventKind::ApprovalRejected { .. }
+            | EventKind::ApprovalRejectedRemote { .. }
             | EventKind::ProfileHalted { .. }
             | EventKind::ProfileResumed { .. }
     )

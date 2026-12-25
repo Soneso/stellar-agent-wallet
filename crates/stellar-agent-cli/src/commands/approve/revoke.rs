@@ -1,12 +1,10 @@
 //! Revocation of existing authenticated approval records by inbox nonce.
 
-use std::sync::{Arc, Mutex};
-
 use clap::Args;
 use stellar_agent_approval_ui::decision::{RevocationAccess, RevocationFailure, RevocationView};
 use stellar_agent_core::WalletError;
-use stellar_agent_core::approval::Surface;
-use stellar_agent_core::audit_log::{AuditEntry, AuditWriter, BindingCheck};
+use stellar_agent_core::approval::{OperatorRowSink, OperatorRowSinkSource, Surface};
+use stellar_agent_core::audit_log::{AuditEntry, BindingCheck};
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::policy::state_lock::WindowStoreLock;
 use stellar_agent_core::profile::{Profile, name::profile_name_for_approval};
@@ -158,16 +156,17 @@ impl OperationAudit for NoOperationRows {
 pub(super) struct DurableRevocations {
     store: PersistedWindowStore,
     profile: Profile,
-    writer: Option<Arc<Mutex<AuditWriter>>>,
+    /// The inbox's sink of one decision; `None` in `approve revoke`.
+    row_sink: Option<OperatorRowSinkSource>,
     name: String,
 }
 
 impl DurableRevocations {
-    pub(super) fn new(name: &str, profile: &Profile, writer: Arc<Mutex<AuditWriter>>) -> Self {
+    pub(super) fn new(name: &str, profile: &Profile, row_sink: OperatorRowSinkSource) -> Self {
         Self {
             store: PersistedWindowStore::for_profile(name),
             profile: profile.clone(),
-            writer: Some(writer),
+            row_sink: Some(row_sink),
             name: name.to_owned(),
         }
     }
@@ -193,8 +192,13 @@ impl RevocationCalls for &DurableRevocations {
     }
 
     fn append(&mut self, entry: AuditEntry) -> Result<(), ()> {
-        let writer = match &self.writer {
-            Some(writer) => writer.clone(),
+        let writer = match &self.row_sink {
+            Some(row_sink) => match row_sink().map_err(|_| ())? {
+                OperatorRowSink::Writer(writer) => writer,
+                // The outbox accepts the row, but its drain refuses the kind
+                // and with it every later payment.
+                OperatorRowSink::Outbox(_) => return Err(()),
+            },
             None => {
                 open_audit_writer(&self.profile, ProfileOrigin::Persisted, &self.name)
                     .map_err(|_| ())?
@@ -343,7 +347,7 @@ pub(crate) fn run(args: &RevokeArgs) -> i32 {
     let access = DurableRevocations {
         store: PersistedWindowStore::for_profile(&resolved.name),
         profile,
-        writer: None,
+        row_sink: None,
         name: resolved.name,
     };
     print_result(
@@ -361,6 +365,8 @@ pub(super) mod tests {
         reason = "test assertions"
     )]
 
+    use std::sync::{Arc, Mutex};
+
     use super::*;
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
     use clap::Parser;
@@ -372,6 +378,7 @@ pub(super) mod tests {
         subject::{SubjectKind, approval_subject_classic},
         witness::{ApprovalExpectation, ApprovedKind, verify_approval},
     };
+    use stellar_agent_core::audit_log::AuditWriter;
     use stellar_agent_network::checked::{
         CheckedConsumer, CheckedPrecondition, digest::BindingFacts,
     };
@@ -616,10 +623,24 @@ pub(super) mod tests {
             DurableRevocations::new(
                 self.core.name(),
                 self.core.profile(),
-                Arc::new(Mutex::new(self.core.audit_writer())),
+                stellar_agent_approval_ui::decision::shared_writer(Arc::new(Mutex::new(
+                    self.core.audit_writer(),
+                ))),
             )
         }
         fn base_context(&self) -> stellar_agent_approval_ui::DecisionContext {
+            self.context_over(stellar_agent_approval_ui::decision::shared_writer(
+                Arc::new(Mutex::new(if self.keyed {
+                    self.keyed_writer()
+                } else {
+                    self.core.audit_writer()
+                })),
+            ))
+        }
+        fn context_over(
+            &self,
+            row_sink: OperatorRowSinkSource,
+        ) -> stellar_agent_approval_ui::DecisionContext {
             stellar_agent_approval_ui::DecisionContext::new(
                 ApprovalContext::from_profile(self.core.name(), self.core.profile()),
                 self.core.store_path(),
@@ -628,14 +649,25 @@ pub(super) mod tests {
                     self.core.name(),
                     self.core.profile(),
                 ),
-                Arc::new(Mutex::new(if self.keyed {
-                    self.keyed_writer()
-                } else {
-                    self.core.audit_writer()
-                })),
+                row_sink,
                 None,
             )
             .with_presence_authority(self.core.authority())
+        }
+        /// The context of a served inbox: every decision acquires its sink as
+        /// `approve serve` does.
+        pub(in crate::commands::approve) fn serving_context(
+            &self,
+        ) -> stellar_agent_approval_ui::DecisionContext {
+            use crate::common::consent::{WriterHold, acquire_operator_row_sink};
+            let (profile, name) = (self.core.profile().clone(), self.core.name().to_owned());
+            super::super::serve::install_durable_access(
+                self.context_over(Arc::new(move || {
+                    acquire_operator_row_sink(&profile, &name, WriterHold::Decision)
+                })),
+                self.core.name(),
+                self.core.profile(),
+            )
         }
         pub(in crate::commands::approve) fn context(
             &self,
@@ -658,7 +690,7 @@ pub(super) mod tests {
                 inner: DurableRevocations::new(
                     self.core.name(),
                     self.core.profile(),
-                    context.audit_writer.clone(),
+                    context.row_sink.clone(),
                 ),
                 calls: std::sync::atomic::AtomicUsize::new(0),
             });
@@ -867,7 +899,7 @@ pub(super) mod tests {
         let access = DurableRevocations {
             store: PersistedWindowStore::for_profile(f.core.name()),
             profile: f.core.profile().clone(),
-            writer: None,
+            row_sink: None,
             name: f.core.name().to_owned(),
         };
         assert_eq!(
@@ -1022,8 +1054,13 @@ pub(super) mod tests {
                     &profile.policy_window_state_key_id,
                 )
                 .unwrap();
-                let revocations =
-                    DurableRevocations::new(&name, &profile, Arc::new(Mutex::new(writer)));
+                let revocations = DurableRevocations::new(
+                    &name,
+                    &profile,
+                    stellar_agent_approval_ui::decision::shared_writer(Arc::new(Mutex::new(
+                        writer,
+                    ))),
+                );
                 let view = revocations
                     .revoke_held(&f.entry.approval_nonce, Surface::Cli, None, &lock)
                     .unwrap();
@@ -2393,6 +2430,60 @@ pub(super) mod tests {
             ));
             listener.shutdown().await;
         }
+    }
+
+    /// The inbox's revocation of the fixture's entry in `context`.
+    fn revoke_in(
+        f: &Fixture,
+        context: &stellar_agent_approval_ui::DecisionContext,
+    ) -> stellar_agent_approval_ui::decision::Outcome {
+        use stellar_agent_approval_ui::decision::{Decision, RequestIdentity, apply_decision};
+        let nonce = f.entry.approval_nonce.clone();
+        apply_decision(context, Decision::Revoke { nonce }, RequestIdentity::Local)
+    }
+
+    /// A revocation holds the log only while it writes its row: another
+    /// writer opens it afterwards while the inbox stays open.
+    #[tokio::test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn another_writer_opens_the_log_after_an_inbox_revocation() {
+        use stellar_agent_approval_ui::decision::Outcome;
+        let f = Fixture::new();
+        mint_audit_key(f.core.name()).await;
+        let context = f.serving_context();
+        let outcome = revoke_in(&f, &context);
+        assert!(matches!(outcome, Outcome::Revocation(_)), "{outcome:?}");
+        assert_eq!(f.view().record.state, ApprovalState::Revoked);
+        drop(f.keyed_writer());
+        let log = std::fs::read_to_string(f.core.audit_path()).unwrap();
+        assert_eq!(log.matches("\"approval_revoked\"").count(), 1);
+    }
+
+    /// Beside a draining holder a revocation takes effect and queues no row,
+    /// because the drain refuses its kind: the holder drains as before.
+    #[tokio::test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn a_revocation_beside_a_draining_holder_leaves_its_outbox() {
+        use stellar_agent_approval_ui::decision::Outcome;
+        let f = Fixture::new();
+        mint_audit_key(f.core.name()).await;
+        let mut holder = f.keyed_writer();
+        let outbox =
+            crate::common::consent::consent_outbox(f.core.profile(), f.core.name()).unwrap();
+        outbox
+            .append(&AuditEntry::new_profile_resumed("fixture", true, "queued"))
+            .unwrap();
+        let before = std::fs::read(outbox.path()).unwrap();
+        let outcome = revoke_in(&f, &f.serving_context());
+        let Outcome::RevocationRefused(error) = outcome else {
+            panic!("the row is not appended: {outcome:?}")
+        };
+        assert_eq!(error.code, "audit.append_failed");
+        assert_eq!(f.view().record.state, ApprovalState::Revoked);
+        assert_eq!(std::fs::read(outbox.path()).unwrap(), before);
+        assert_eq!(holder.drain_outbox().unwrap(), 1);
     }
 
     /// Revokes through the listener that `serve::run` starts and installs.

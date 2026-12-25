@@ -386,9 +386,9 @@ impl WalletServer {
         // The approval has been read. Acquiring the keyed writer drains the
         // audit outbox at open or on the cache hit, so a consent row
         // `stellar-agent approve` queued for this charge is in the log before
-        // the signing key loads. Fail closed: no drain, no signing. It follows
-        // the profile, nonce, dispatch, and approval checks, so their codes
-        // keep precedence.
+        // the signing key loads, unless the drain defers the batch. Fail
+        // closed: a refused drain stops the signing. It follows the profile,
+        // nonce, dispatch, and approval checks, so their codes keep precedence.
         if let Err(error) = crate::tools::value_audit::require_value_audit_writer(
             &self.profile,
             &profile_name,

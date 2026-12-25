@@ -1153,7 +1153,8 @@ carry no reference, such as halt and resume rows, is not detected before
 delivery. A protected commit whose queued consent row was not delivered refuses
 with `approval.consent_undelivered`. A consent row `stellar-agent approve` queued while this
 server held the writer enters the log there. A commit that consumes an approval
-therefore has its consent row in the log before the signing key loads.
+therefore has its consent row in the log before the signing key loads, unless
+the drain defers the batch; a protected commit then refuses.
 
 Acquiring the writer also proves the audit log still contains the chain tip its
 keyring-held anchor names. This check runs on every acquisition, including

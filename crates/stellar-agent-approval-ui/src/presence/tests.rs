@@ -119,7 +119,7 @@ impl Harness {
                 fixture.name(),
                 fixture.profile(),
             ),
-            Arc::new(Mutex::new(fixture.audit_writer())),
+            crate::decision::shared_writer(Arc::new(Mutex::new(fixture.audit_writer()))),
             None,
         )
         .with_presence_authority(fixture.authority())
@@ -1492,7 +1492,7 @@ async fn retained_testnet_detail_suppresses_the_consent_blob() {
         original.store_path.clone(),
         original.attestation_key_entry_ref.clone(),
         original.owner.clone(),
-        original.audit_writer.clone(),
+        original.row_sink.clone(),
         None,
     )
     .with_consent_recording(h.consent.clone());
