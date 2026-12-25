@@ -52,8 +52,8 @@
 //! and the send use that same client. The full pipeline and `--build-only`
 //! check after the balance id and the source parse, before the entry read.
 //! `--submit-only` checks before the reservation reconcile. `--sign-only`
-//! checks before the account read of an envelope it can decode, and signs an
-//! envelope it cannot decode without any request. A refusal there carries no
+//! checks before the account read of an envelope it can decode, and makes no
+//! request for an envelope it cannot decode. A refusal there carries no
 //! preview. The submit layer checks the sending client again before the send.
 //!
 //! # Signer model
@@ -93,13 +93,14 @@
 //! # Fee cap and cross-check witness
 //!
 //! Full and build modes cap the fee before checking affordability. Decoded
-//! staged claims cap the supplied fee. Opaque transactions skip both the
-//! fee check and witness. Full claims compare the source, complete balance
-//! entry and any issued trustline. Decoded staged claims compare the source.
-//! A protected full claim checks audit readiness before the witness. Ordinary
-//! signing and submission check it afterward. The recorder is ready before
-//! full signing and carries the witness into the pending row. Build-only
-//! needs neither a witness nor an audit writer.
+//! staged claims cap the supplied fee. Opaque transactions skip both the fee
+//! cap and witness; the network minimums hold for them too. Full claims
+//! compare the source, complete balance entry and any issued trustline.
+//! Decoded staged claims compare the source. A protected full claim checks
+//! audit readiness before the witness. Ordinary signing and submission check
+//! it afterward. The recorder is ready before full signing and carries the
+//! witness into the pending row. Build-only needs neither a witness nor an
+//! audit writer.
 //!
 //! # Audit pre-flight (fail-closed for a persisted profile; fail-open for the
 //! synthesized zero-config profile)
@@ -3883,6 +3884,36 @@ decision = "allow"
                 run.envelope["data"]["cross_check"],
                 serde_json::json!({"status": "skipped", "reason": "oracle_not_configured"})
             );
+        }
+
+        /// An envelope with a fee below the network minimum is refused before
+        /// a signature, a request and a receipt.
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn staged_envelopes_below_the_minimum_fee_are_refused() {
+            let _isolation = zero_config();
+            let audit = tempfile::tempdir().unwrap();
+            let claimant = EnvSigner::new([0xbe; 32], "CLAIM_STAGED_MINIMUM_SK");
+            let primary = native_ledger(&claimant.g, 100_000_000).serve().await;
+            let profile = profile_for(&claimant, &primary, None, &audit);
+            let low_fee = claim_envelope(g_to_muxed(&claimant.g), 99);
+            let signed_low_fee = signed(&low_fee, [0xbe; 32]).await;
+
+            for run in [
+                sign_only(&claimant, &primary, &profile, low_fee).await,
+                submit_only(&claimant, &primary, &profile, signed_low_fee).await,
+            ] {
+                assert_refused(&run, "validation.amount_malformed", &primary).await;
+                assert_eq!(
+                    run.envelope["error"]["message"],
+                    "the envelope's inclusion fee is below the minimum of 100 stroops"
+                );
+            }
+            assert!(methods(&primary).await.is_empty(), "no request");
+            let receipts = stellar_agent_core::profile::receipt::ReceiptStore::open(
+                &profile_name_for(&claimant),
+            );
+            assert!(receipts.unwrap().all().unwrap().is_empty(), "no receipt");
         }
 
         #[tokio::test]

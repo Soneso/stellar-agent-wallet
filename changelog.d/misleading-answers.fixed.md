@@ -1,0 +1,5 @@
+- An approval page that was opened before its payment request was rejected or used answers Approve with the state of the request instead of `unavailable`.
+- `stellar-agent counterparty warm-up` prints `ok:false` with an `error` when a domain could not be refreshed. It printed `ok:true` and exited `1` before.
+- A `fee` that an MCP payment tool cannot read or that is below the minimum is refused under the name of the argument `fee` instead of `--fee`, and the CLI message names it the same way. The MCP error also carries `data.code`, except for a fee below the minimum to a C address, which answers `ok:false` as before.
+- The approval inbox reads the approval store for its notices 500 ms after its start, so it rarely competes with the first page of the owner. On a busy machine that page could answer `store_busy`.
+- The documentation of `counterparty refresh` names the content type that the server has to answer with, and the documentation of approvals names `audit.chain_key_unavailable` for a held audit writer.

@@ -1547,17 +1547,11 @@ fn apply_approve(
         Ok(e) => e,
         Err(e) => {
             if !is_already_attested(&e) {
-                // Validation answers only these three outcomes; every other
-                // failure is unavailable.
-                return match entry_outcome(&e) {
-                    outcome @ (Outcome::UserMismatch | Outcome::Expired | Outcome::NotFound) => {
-                        outcome
-                    }
-                    _ => {
-                        tracing::warn!(error = %e, "approve: entry validation failed");
-                        Outcome::Unavailable
-                    }
-                };
+                let outcome = entry_outcome(&e);
+                if outcome == Outcome::Unavailable {
+                    tracing::warn!(error = %e, "approve: entry validation failed");
+                }
+                return outcome;
             }
             if ctx.context.requirements().is_protected() {
                 // A repeated approve of a value entry completes the
@@ -2046,6 +2040,7 @@ mod tests {
     use serial_test::serial;
     use stellar_agent_core::approval::attestation::{compute_attestation_v4, verify_attestation};
     use stellar_agent_core::approval::operator_credentials::OperatorApprovalCredentialStore;
+    use stellar_agent_core::approval::store::{ConsumedOutcome, PaymentRecoveryContext};
     use stellar_agent_core::approval::{
         DEFAULT_TTL_MS, PendingApproval, PendingApprovalStore, decode_sha256_hex, fixtures,
         process_uid_for_attestation,
@@ -3170,6 +3165,82 @@ mod tests {
             RequestIdentity::Local,
         );
         assert_eq!(outcome, Outcome::AlreadyResolved { attestation: None });
+    }
+
+    /// A page opened before the request was resolved answers the entry's
+    /// outcome when the entry has a payment recovery binding.
+    #[test]
+    #[serial]
+    fn approve_after_a_bound_payment_was_resolved_names_the_outcome() {
+        type Resolve = fn(&DecisionContext, &str);
+        let resolved = Outcome::AlreadyResolved { attestation: None };
+        let cases: [(&str, Resolve, Outcome); 3] = [
+            (
+                "bound-rejected",
+                |ctx, nonce| {
+                    let nonce = nonce.to_owned();
+                    let reject = Decision::Reject { nonce };
+                    assert_eq!(
+                        apply_decision(ctx, reject, RequestIdentity::Local),
+                        Outcome::Rejected
+                    );
+                },
+                resolved.clone(),
+            ),
+            (
+                "bound-consumed",
+                |ctx, nonce| {
+                    let mut store = PendingApprovalStore::open(ctx.store_path.clone()).unwrap();
+                    assert!(
+                        store
+                            .consume(nonce, &"ab".repeat(32), ConsumedOutcome::Confirmed)
+                            .unwrap()
+                    );
+                },
+                resolved,
+            ),
+            (
+                "bound-payload-missing",
+                |ctx, _| {
+                    let body = std::fs::read_to_string(&ctx.store_path).unwrap();
+                    let bindings = body.find("[[payment_recovery]]").unwrap();
+                    std::fs::write(&ctx.store_path, &body[bindings..]).unwrap();
+                },
+                Outcome::Inconsistent,
+            ),
+        ];
+        let policy_fixture = ProtectedConsentFixture::new("bound-payment");
+        let policy = policy_fixture.current_policy();
+        for (tag, resolve, expected) in cases {
+            let fx = fixture(tag);
+            let entry = payment_entry(DEFAULT_TTL_MS);
+            let nonce = entry.approval_nonce.clone();
+            let created = entry.created_at_unix_ms;
+            let mut store = PendingApprovalStore::open(fx.ctx.store_path.clone()).unwrap();
+            store
+                .bind_payment(
+                    PaymentRecoveryContext {
+                        profile: &fx.ctx.context.profile_name,
+                        chain: Caip2::Testnet,
+                        requirements: fx.ctx.context.requirements(),
+                        policy: &policy,
+                        operation: None,
+                    },
+                    entry,
+                    created,
+                )
+                .unwrap();
+            drop(store);
+            let shown = approve_shown(&fx.ctx, nonce.clone());
+
+            resolve(&fx.ctx, &nonce);
+
+            assert_eq!(
+                apply_decision(&fx.ctx, shown, RequestIdentity::Local),
+                expected,
+                "{tag}"
+            );
+        }
     }
 
     #[test]

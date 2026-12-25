@@ -45,8 +45,8 @@
 //! and the send use that same client. The full pipeline and `--submit-only`
 //! check before the reservation reconcile, and `--build-only` before the fee
 //! and sequence reads. `--sign-only` checks before the account reads of an
-//! envelope it can decode, and signs an envelope it cannot decode without any
-//! request. The submit layer checks the sending client again before the send.
+//! envelope it can decode, and makes no request for an envelope it cannot
+//! decode. The submit layer checks the sending client again before the send.
 //!
 //! # Secret-material policy
 //!
@@ -5018,22 +5018,26 @@ pub(crate) mod tests {
         );
     }
 
-    /// The base64 testnet transfer of one stroop of `asset` from the G account
-    /// of key `[1; 32]` to the C contract of key `[2; 32]`.
-    pub(in crate::commands) fn contract_transfer_b64(
+    /// The testnet transfer of one stroop of `asset` from the G account of key
+    /// `[1; 32]` to the C contract of key `[2; 32]`.
+    fn contract_transfer(
         asset: stellar_agent_core::approval::IntentAsset,
-    ) -> String {
-        use stellar_xdr::WriteXdr as _;
+    ) -> TransactionV1Envelope {
         let context = stellar_agent_core::sac_payment::SacPaymentContext::new(
             stellar_agent_core::profile::caip2::Caip2::Testnet,
             asset,
         )
         .unwrap();
-        stellar_xdr::TransactionEnvelope::Tx(stellar_agent_core::approval::fixtures::sac_transfer(
-            &context,
-        ))
-        .to_xdr_base64(stellar_xdr::Limits::none())
-        .unwrap()
+        stellar_agent_core::approval::fixtures::sac_transfer(&context)
+    }
+
+    /// [`contract_transfer`] of `asset` as base64 XDR.
+    pub(in crate::commands) fn contract_transfer_b64(
+        asset: stellar_agent_core::approval::IntentAsset,
+    ) -> String {
+        TransactionEnvelope::Tx(contract_transfer(asset))
+            .to_xdr_base64(Limits::none())
+            .unwrap()
     }
 
     /// Runs the staged `request` under a policy that allows every payment and
@@ -5096,6 +5100,11 @@ pub(crate) mod tests {
     /// opaque signing is asked. An invalid asset keeps its code, and the
     /// refusals of a mainnet flag and a mainnet profile precede that of a W.
     ///
+    /// A fee below the network minimum refuses before the keyring too, also in
+    /// an opaque envelope. The refusals of a protected profile, of a W in the
+    /// envelope and of a signed contract call precede it; the refusal of an
+    /// invalid footprint follows it.
+    ///
     /// A verified transfer passes the stages: `--sign-only` signs it once, and
     /// `--submit-only` sends the given text without a signer.
     #[tokio::test]
@@ -5105,9 +5114,11 @@ pub(crate) mod tests {
             ClassicRpc, last_rendered, methods, sent_envelopes, signers_resolved_by,
         };
         use stellar_agent_core::approval::IntentAsset;
+        use stellar_xdr::{LedgerKey, LedgerKeyAccount};
         const MEMO: &str = "validation.contract_payment_memo_unsupported";
         const INVALID: &str = "validation.contract_payment_invalid";
         const MUXED: &str = "validation.contract_payment_unavailable";
+        const LOW_FEE: &str = "validation.amount_malformed";
         type Loader =
             fn(&str) -> Result<Profile, stellar_agent_core::profile::loader::ProfileLoadError>;
         let _isolation = zero_config();
@@ -5144,9 +5155,18 @@ pub(crate) mod tests {
             change(&mut args);
             args
         };
+        // A verified transfer with an inclusion fee of 99 stroops and `fault`.
+        let low_fee_transfer = |fault: fn(&mut TransactionV1Envelope)| {
+            let mut transfer = contract_transfer(IntentAsset::Native);
+            transfer.tx.fee -= 1;
+            fault(&mut transfer);
+            TransactionEnvelope::Tx(transfer)
+                .to_xdr_base64(Limits::none())
+                .unwrap()
+        };
         /// A case name, its change to the request, and the expected code.
         type Case<'a> = (&'a str, &'a dyn Fn(&mut PayArgs), &'a str);
-        let cases: [Case<'_>; 10] = [
+        let cases: [Case<'_>; 14] = [
             ("W", &|a| a.destination = muxed.clone(), MUXED),
             (
                 "W with a memo",
@@ -5198,6 +5218,53 @@ pub(crate) mod tests {
                 },
                 INVALID,
             ),
+            (
+                "low fee and W in the envelope",
+                // The fixture has a fee of 0.
+                &|a| {
+                    a.sign_only =
+                        Some(stellar_agent_test_support::xdr_fixtures::muxed_contract_envelope());
+                },
+                "protocol.xdr_codec_failed",
+            ),
+            (
+                "low fee and signed contract call",
+                &|a| {
+                    a.sign_only = Some(low_fee_transfer(|transfer| {
+                        transfer.signatures = vec![Default::default()].try_into().unwrap();
+                    }));
+                },
+                INVALID,
+            ),
+            (
+                "low fee and invalid footprint",
+                &|a| {
+                    a.sign_only = Some(low_fee_transfer(|transfer| {
+                        let TransactionExt::V1(data) = &mut transfer.tx.ext else {
+                            panic!("the fixture holds resource data");
+                        };
+                        // An account other than the payer has no part in the transfer.
+                        data.resources.footprint.read_only =
+                            vec![LedgerKey::Account(LedgerKeyAccount {
+                                account_id: g_to_account_id(DEST_G),
+                            })]
+                            .try_into()
+                            .unwrap();
+                    }));
+                },
+                LOW_FEE,
+            ),
+            (
+                "low fee in an opaque envelope",
+                &|a| {
+                    let inflation = Operation {
+                        source_account: None,
+                        body: OperationBody::Inflation,
+                    };
+                    a.sign_only = Some(build_envelope_b64_with_fee(SOURCE_G, inflation, 99));
+                },
+                LOW_FEE,
+            ),
         ];
         for (case, change, expected) in cases {
             let args = request(change);
@@ -5229,10 +5296,17 @@ pub(crate) mod tests {
             .with_noop_engine()
             .build())
         };
+        let protected_profile: Loader = |_| {
+            Ok(crate::test_rpc::bounds::profile(
+                true,
+                SOURCE_G,
+                "https://rpc.example",
+            ))
+        };
         let sign_only = |a: &mut PayArgs| {
             a.sign_only = Some(contract_transfer_b64(IntentAsset::Native));
         };
-        let mainnet: [(Loader, Case<'_>); 3] = [
+        let profiles: [(Loader, Case<'_>); 4] = [
             (
                 absent_profile_file,
                 (
@@ -5263,13 +5337,25 @@ pub(crate) mod tests {
                     "network.mainnet_write_forbidden",
                 ),
             ),
+            (
+                protected_profile,
+                (
+                    "protected profile and low fee",
+                    &|a| {
+                        a.profile = Some("bounds".to_owned());
+                        a.sign_only = Some(pay_envelope_b64_with_fee(1, 99));
+                    },
+                    "profile.protected_writes_unavailable",
+                ),
+            ),
         ];
-        for (load, (case, change, expected)) in mainnet {
+        for (load, (case, change, expected)) in profiles {
             let args = request(&|a| {
                 a.destination = muxed.clone();
                 change(a);
             });
             assert_eq!(run(args, load).await, expected, "{case}");
+            assert_eq!(keyring.get(), 0, "{case} refuses before the keyring");
         }
 
         let stage = async |change: &dyn Fn(&mut PayArgs)| {
@@ -6520,6 +6606,53 @@ pub(crate) mod tests {
                 run.envelope["data"]["cross_check"],
                 serde_json::json!({"status": "skipped", "reason": "oracle_not_configured"})
             );
+        }
+
+        /// An envelope below a network minimum is refused before a signature,
+        /// a request and a receipt.
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn staged_envelopes_below_the_network_minimums_are_refused() {
+            let _isolation = zero_config();
+            let audit = tempfile::tempdir().unwrap();
+            let signer = EnvSigner::new([0x9e; 32], "PAY_STAGED_MINIMUM_SK");
+            let primary = ClassicRpc::testnet(&[&signer.g, DEST_G]).serve().await;
+            let profile = profile_for(&signer, &primary, None, &audit);
+            let staged = |amount, fee| {
+                envelope(
+                    plain(&signer.g),
+                    payment(plain(DEST_G), XdrAsset::Native, amount),
+                    Memo::None,
+                    fee,
+                )
+            };
+            let low_fee = staged(10_000_000, 99);
+            let signed_low_fee = signed(&low_fee, [0x9e; 32]).await;
+            let fee_text = "the envelope's inclusion fee is below the minimum of 100 stroops";
+            let amount_text = "the envelope's payment amount is below the minimum of 1 stroops";
+
+            for (run, text) in [
+                (
+                    sign_only(&signer, &primary, &profile, low_fee).await,
+                    fee_text,
+                ),
+                (
+                    submit_only(&signer, &primary, &profile, signed_low_fee).await,
+                    fee_text,
+                ),
+                (
+                    sign_only(&signer, &primary, &profile, staged(0, 100)).await,
+                    amount_text,
+                ),
+            ] {
+                assert_refused(&run, "validation.amount_malformed", &primary).await;
+                assert_eq!(run.envelope["error"]["message"], text);
+            }
+            assert!(methods(&primary).await.is_empty(), "no request");
+            let receipts = stellar_agent_core::profile::receipt::ReceiptStore::open(
+                &crate::test_rpc::profile_name_for(&signer),
+            );
+            assert!(receipts.unwrap().all().unwrap().is_empty(), "no receipt");
         }
 
         #[tokio::test]

@@ -349,6 +349,11 @@ A version 2 policy's `memo_binding` criterion can also require an exact memo kin
   unless it issued the asset. The fee cap follows. For a C address the order is:
   total cap present, amount and trustline, simulation, total within the cap,
   policy, amount with the total fee.
+- Network minimums: `--sign-only` and `--submit-only` refuse an envelope whose fee or payment amount no ledger accepts.
+  The refusal is `validation.amount_malformed`, before the keyring, the policy and any request.
+  The fee without the resource fee is at least 100 stroops for each operation, and a fee bump counts as one more operation.
+  The fee per operation of a fee bump is also at least that of its inner transaction.
+  Each amount of a payment and of a path payment is at least 1 stroop.
 - Fee cap: After the policy gate, every stage checks the per-operation fee
   against the effective signed/profile `classic_max_fee_per_op_stroops`. The full pipeline and
   `--build-only` check the fee they selected: auto-selected with `--fee
@@ -511,10 +516,13 @@ before reservation or submission.
   An envelope with a contract call refuses with
   `validation.contract_payment_invalid` before the policy. Other
   fee bumps, multiple operations and other operation kinds follow opaque policy
-  without claim guards, a decoded fee check or a source witness.
+  without claim guards, the fee cap or a source witness. The network minimums
+  hold for them too.
 - Timing: The predicate is evaluated against the local clock; on-chain
   validation uses the apply-ledger close time, so a claim previewed near a
   time-bound boundary can still fail on submit.
+- Network minimums: `--sign-only` and `--submit-only` refuse an envelope below
+  the minimums listed for [`pay`](#stellar-agent-pay-destination-amount-asset-flags) with `validation.amount_malformed`.
 - Fee cap: After policy, the command checks each recognized claim fee
   against the effective signed/profile `classic_max_fee_per_op_stroops`.
   Full and build modes check the cap after the trustline guard, then check
@@ -767,7 +775,7 @@ stellar-agent counterparty list --profile default
 
 ### `stellar-agent counterparty refresh <HOME_DOMAIN> [flags]`
 
-Force-fetches `https://<home-domain>/.well-known/stellar.toml`, HMAC-protects the body, and writes it to the cache atomically. A keyring that cannot open is refused with its `auth.*` code before the fetch. After fetch and parse succeed, refresh reads the selected keyring entry and creates a key only if that entry is missing. A later cache-write failure leaves a newly created key stored.
+Force-fetches `https://<home-domain>/.well-known/stellar.toml`, HMAC-protects the body, and writes it to the cache atomically. The server has to answer with a content type of `text/*`; any other type refuses with `counterparty.fetch_failed`. A keyring that cannot open is refused with its `auth.*` code before the fetch. After fetch and parse succeed, refresh reads the selected keyring entry and creates a key only if that entry is missing. A later cache-write failure leaves a newly created key stored.
 
 On success, `data` holds `profile`, `home_domain`, the new binding's `fetched_at` and `expires_at` in RFC 3339 UTC, and `cached`, which is always `true`.
 
@@ -783,7 +791,7 @@ If refusal persists, stop cache writers and investigate the nonempty lock file b
 | `--profile <NAME>` | Profile whose cache to update | optional | `STELLAR_AGENT_PROFILE`, else `default` |
 
 ```bash
-stellar-agent counterparty refresh circle.com --profile default
+stellar-agent counterparty refresh testanchor.stellar.org --profile default
 ```
 
 ### `stellar-agent counterparty evict <HOME_DOMAIN> [flags]`
@@ -801,7 +809,7 @@ stellar-agent counterparty evict circle.com --profile alice
 
 ### `stellar-agent counterparty warm-up [flags]`
 
-Refreshes domain names from policy allowlist entries marked `HOME_DOMAIN` and prints a per-domain summary. Stellar strkeys and values containing `:` are skipped. Other malformed domain values fail refresh. A keyring that cannot open is refused with its `auth.*` code before any fetch. Exits `1` if any refresh fails. Each candidate uses the refresh operation described above.
+Refreshes domain names from policy allowlist entries marked `HOME_DOMAIN` and prints a per-domain summary. Stellar strkeys and values containing `:` are skipped. Other malformed domain values fail refresh. A keyring that cannot open is refused with its `auth.*` code before any fetch. If any refresh fails, the command exits `1` and prints `ok:false` with `data`. The `error` then holds the code of the first failed domain and the count of failed domains. Each candidate uses the refresh operation described above.
 
 | Flag | Meaning | Required | Default |
 |---|---|---|---|

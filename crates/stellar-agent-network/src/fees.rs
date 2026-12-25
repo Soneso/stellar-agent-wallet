@@ -278,7 +278,7 @@ pub struct ClassicFeeSelection {
 pub const BUILT_IN_DEFAULT_LABEL: &str = "built_in_default";
 
 /// The argument a refused fee choice names; the rejected text never appears.
-pub(crate) const FEE_FIELD: &str = "--fee";
+pub(crate) const FEE_FIELD: &str = "fee";
 
 /// The profile field a refused default fee names.
 pub const PROFILE_FEE_FIELD: &str = "classic_fee_per_op_stroops";

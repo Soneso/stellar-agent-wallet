@@ -28,7 +28,7 @@ use crate::common::{render, resolve_profile_name};
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(super) struct RefreshArgs {
-    /// The home domain to refresh (e.g. `circle.com`).
+    /// The home domain to refresh (e.g. `testanchor.stellar.org`).
     ///
     /// Must be lowercase LDH ASCII (letters, digits, hyphens, and dots), 1 to
     /// 255 bytes, with each label 1 to 63 bytes. No leading or trailing dot, and

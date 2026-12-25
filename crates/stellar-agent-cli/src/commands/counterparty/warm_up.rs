@@ -58,16 +58,29 @@ struct WarmUpData {
     entries: Vec<WarmUpEntry>,
 }
 
-fn warm_up_envelope(profile: &str, entries: Vec<WarmUpEntry>) -> Envelope<WarmUpData> {
+/// Prints the envelope for `entries` and returns the exit code.
+fn report(profile: &str, entries: Vec<WarmUpEntry>) -> i32 {
+    let total = entries.len();
     let refreshed = entries.iter().filter(|entry| entry.ok).count();
-    let failed = entries.len().saturating_sub(refreshed);
-    Envelope::ok(WarmUpData {
+    let failed = total.saturating_sub(refreshed);
+    let first_code = entries.iter().find_map(|entry| entry.error_code.clone());
+    let mut envelope = Envelope::ok(WarmUpData {
         profile: profile.to_owned(),
-        total: entries.len(),
+        total,
         refreshed,
         failed,
         entries,
-    })
+    });
+    if let Some(code) = first_code {
+        envelope.ok = false;
+        envelope.error = Envelope::err_raw(
+            code,
+            format!("{failed} of {total} home domains could not be refreshed"),
+        )
+        .error;
+    }
+    render::render_json(&envelope);
+    i32::from(!envelope.ok)
 }
 
 // The typed `load_signed_policy` + `CounterpartyAllowlistCriterion` path is
@@ -226,9 +239,7 @@ pub(super) async fn run(args: &WarmUpArgs) -> i32 {
             }
         }
     }
-    let failed = entries.iter().any(|entry| !entry.ok);
-    render::render_json(&warm_up_envelope(&profile_name, entries));
-    if failed { 1 } else { 0 }
+    report(&profile_name, entries)
 }
 
 #[cfg(test)]
@@ -264,24 +275,95 @@ criteria = [
         assert_eq!(domains, vec!["circle.com", "stellar.org"]);
     }
 
+    /// Runs [`report`] for the profile `alice` and returns the exit code and
+    /// the printed envelope.
+    fn reported(entries: Vec<WarmUpEntry>) -> (i32, serde_json::Value) {
+        render::take_rendered_for_test();
+        let code = report("alice", entries);
+        (code, crate::test_rpc::last_rendered())
+    }
+
+    fn refreshed(home_domain: &str) -> WarmUpEntry {
+        WarmUpEntry {
+            home_domain: home_domain.to_owned(),
+            ok: true,
+            fetched_at: Some("2026-04-30T12:34:56Z".to_owned()),
+            expires_at: Some("2026-04-30T13:34:56Z".to_owned()),
+            error_code: None,
+        }
+    }
+
+    fn failed(home_domain: &str, code: &str) -> WarmUpEntry {
+        WarmUpEntry {
+            home_domain: home_domain.to_owned(),
+            ok: false,
+            fetched_at: None,
+            expires_at: None,
+            error_code: Some(code.to_owned()),
+        }
+    }
+
     #[test]
-    fn warm_up_envelope_shape() {
-        let env = warm_up_envelope(
-            "alice",
-            vec![WarmUpEntry {
-                home_domain: "circle.com".to_owned(),
-                ok: true,
-                fetched_at: Some("2026-04-30T12:34:56Z".to_owned()),
-                expires_at: Some("2026-04-30T13:34:56Z".to_owned()),
-                error_code: None,
-            }],
+    fn a_warm_up_without_a_failure_is_ok() {
+        for (entries, total) in [(vec![], 0), (vec![refreshed("circle.com")], 1)] {
+            let (code, envelope) = reported(entries);
+            assert_eq!(code, 0, "{envelope}");
+            assert_eq!(envelope["ok"], true);
+            assert!(envelope.get("error").is_none(), "{envelope}");
+            assert_eq!(envelope["data"]["profile"], "alice");
+            assert_eq!(envelope["data"]["total"], total);
+            assert_eq!(envelope["data"]["refreshed"], total);
+            assert_eq!(envelope["data"]["failed"], 0);
+        }
+    }
+
+    #[test]
+    fn a_failed_refresh_fails_the_warm_up_with_the_first_code() {
+        let (code, envelope) = reported(vec![
+            refreshed("a.example"),
+            failed("b.example", "counterparty.fetch_failed"),
+            failed("c.example", "counterparty.toml_invalid"),
+        ]);
+
+        assert_eq!(code, 1, "{envelope}");
+        assert_eq!(envelope["ok"], false);
+        assert_eq!(
+            envelope["error"],
+            serde_json::json!({
+                "code": "counterparty.fetch_failed",
+                "message": "2 of 3 home domains could not be refreshed",
+            })
         );
-        assert!(env.ok);
-        let data = env.data.unwrap();
-        assert_eq!(data.profile, "alice");
-        assert_eq!(data.total, 1);
-        assert_eq!(data.refreshed, 1);
-        assert_eq!(data.failed, 0);
+        let data = &envelope["data"];
+        assert_eq!(data["total"], 3);
+        assert_eq!(data["refreshed"], 1);
+        assert_eq!(data["failed"], 2);
+        assert_eq!(
+            data["entries"],
+            serde_json::json!([
+                {
+                    "home_domain": "a.example",
+                    "ok": true,
+                    "fetched_at": "2026-04-30T12:34:56Z",
+                    "expires_at": "2026-04-30T13:34:56Z",
+                    "error_code": null,
+                },
+                {
+                    "home_domain": "b.example",
+                    "ok": false,
+                    "fetched_at": null,
+                    "expires_at": null,
+                    "error_code": "counterparty.fetch_failed",
+                },
+                {
+                    "home_domain": "c.example",
+                    "ok": false,
+                    "fetched_at": null,
+                    "expires_at": null,
+                    "error_code": "counterparty.toml_invalid",
+                },
+            ])
+        );
     }
 
     #[test]

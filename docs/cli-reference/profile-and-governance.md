@@ -1602,7 +1602,7 @@ It opens the local passkey page, or prints the signed-origin approval link to st
 On a protected profile, a payment, claim, trustline, or x402 approval without an authenticated durable record refuses with `approval.not_found`.
 A revoked, spent, or expired durable record refuses with `approval.revoked`, `approval.consumed`, or `approval.expired`.
 
-The `approval_attested` audit row is written, or queued, before the approval is persisted. When an MCP server holds that profile's audit writer, the row is queued in the audit outbox. The running process appends it to the log before any process loads a signing key for the approved action, unless the drain defers the batch; a protected consumption then refuses. The envelope's `audit` field says which happened: `"written"` or `"queued"`. The command refuses, persists nothing, and exits `1` when the writer is held by a process that does not drain the outbox (`audit.writer_locked`). It does the same on any other audit failure. Examples are a missing audit key, a rolled-back log (`audit.tip_anchor_mismatch`), and a busy outbox (`audit.outbox_busy`).
+The `approval_attested` audit row is written, or queued, before the approval is persisted. When an MCP server holds that profile's audit writer, the row is queued in the audit outbox. The running process appends it to the log before any process loads a signing key for the approved action, unless the drain defers the batch; a protected consumption then refuses. The envelope's `audit` field says which happened: `"written"` or `"queued"`. The command refuses, persists nothing, and exits `1` when the writer is held by a process that does not drain the outbox (`audit.chain_key_unavailable` with the sub-code `audit.writer_locked` in its message). It does the same on any other audit failure. Examples are a missing audit key, a rolled-back log (`audit.tip_anchor_mismatch`), and a busy outbox (`audit.outbox_busy`).
 On a protected profile, a value approval commits its durable consent before it reports success.
 A rerun commits an attested entry's open consent, then reports `approval.already_attested`.
 
@@ -1821,7 +1821,8 @@ writer, the inbox queues the row in the audit outbox, and the server appends it
 to the log. A decision whose row can be neither written nor queued is refused
 with `unavailable`, and the entry stays pending. `approve serve` refuses to
 start, with exit code `1`, while a process that does not drain the outbox holds
-the audit writer (`audit.writer_locked`).
+the audit writer (`audit.chain_key_unavailable` with the sub-code
+`audit.writer_locked` in its message).
 
 The outbox takes no revocation row. A revocation in the inbox while a running
 MCP server holds the audit writer takes effect and answers

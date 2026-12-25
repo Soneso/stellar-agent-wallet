@@ -389,7 +389,7 @@ fn parse_fee_choice_invalid_text_returns_amount_malformed() {
         matches!(
             err,
             WalletError::Validation(ValidationError::AmountMalformed { ref field })
-                if field == "--fee"
+                if field == "fee"
         ),
         "AmountMalformed must name the fee argument; got: {err:?}"
     );
@@ -423,7 +423,7 @@ fn parse_fee_choice_auto_unknown_percentile_returns_amount_malformed() {
         matches!(
             err,
             WalletError::Validation(ValidationError::AmountMalformed { ref field })
-                if field == "--fee"
+                if field == "fee"
         ),
         "AmountMalformed must name the fee argument; got: {err:?}"
     );
@@ -502,7 +502,7 @@ async fn resolve_refuses_a_named_fee_below_the_minimum() {
         (
             DEFAULT_FEE,
             ClassicFeeChoice::Explicit(99),
-            Err("--fee is below the minimum of 100 stroops"),
+            Err("fee is below the minimum of 100 stroops"),
         ),
         (DEFAULT_FEE, ClassicFeeChoice::Explicit(100), Ok(100)),
         (

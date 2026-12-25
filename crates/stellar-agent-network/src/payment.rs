@@ -17,6 +17,7 @@ use stellar_agent_core::{
     payment_accounts::PaymentAccount,
     policy::{
         PolicyEngine,
+        transaction_effects::check_network_minimums,
         v1::{AccountIdentityView, AccountReservesView, OpaqueReason, ValueEffects},
     },
     profile::{
@@ -1885,6 +1886,7 @@ impl PaymentSession<'_> {
                     {
                         return Err(WalletError::from(SacPaymentError::Invalid).into());
                     }
+                    check_network_minimums(xdr).map_err(WalletError::from)?;
                     init()?;
                     let mut ready = None;
                     let send = if matches!(mode, Mode::Submit(_)) {

@@ -1750,7 +1750,7 @@ fn assert_refused_on_the_fee(code: i32, envelope: &Value) {
         "the run refuses on the fee: {envelope}"
     );
     let message = envelope["error"]["message"].as_str().unwrap();
-    assert!(message.contains("--fee"), "{message}");
+    assert!(message.starts_with("fee could not be parsed"), "{message}");
     assert!(
         !message.contains("not-a-fee"),
         "the refusal names the argument, never the rejected value: {message}"

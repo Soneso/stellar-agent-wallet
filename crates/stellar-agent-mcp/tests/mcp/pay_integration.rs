@@ -1629,25 +1629,48 @@ async fn simulate_fee_explicit_above_profile_cap_fails() {
     );
 }
 
+/// An unreadable fee and a fee below the minimum are protocol errors with
+/// `data.code`. For a C address the minimum belongs to the preparation of the
+/// contract payment, whose refusal is an `ok:false` envelope.
 #[tokio::test]
 #[serial]
-async fn simulate_fee_below_the_minimum_names_the_code_and_the_minimum() {
+async fn a_refused_simulate_fee_names_the_argument_and_the_code() {
     let _data_root = crate::common::isolated_data_root();
     keyring_mock::install().unwrap();
     let seed = [0x58_u8; 32];
     let endpoint = round_trip_endpoint(seed, crate::common::EndpointNetwork::testnet()).await;
     let server = WalletServer::new(testnet_profile_with_rpc(&endpoint.uri())).unwrap();
-    let error = server
-        .call_stellar_pay(StellarPayArgs {
-            classic_base: Some("99".to_owned()),
-            ..pay_args(&gstrkey_for_seed(seed), "1000000000")
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(
-        error.message,
-        "invalid fee: validation.amount_malformed: --fee is below the minimum of 100 stroops"
-    );
+    let contract = stellar_strkey::Contract([2; 32]).to_string();
+    let simulate = async |destination: &str, fee: &str| {
+        server
+            .call_stellar_pay(StellarPayArgs {
+                destination: destination.to_owned(),
+                classic_base: Some(fee.to_owned()),
+                ..pay_args(&gstrkey_for_seed(seed), "1000000000")
+            })
+            .await
+    };
+    let below = "fee is below the minimum of 100 stroops";
+    let unreadable = "fee could not be parsed as a valid amount";
+    for (destination, fee, text) in [
+        (DEST_G, "99", below),
+        (DEST_G, "abc", unreadable),
+        (contract.as_str(), "abc", unreadable),
+    ] {
+        let error = simulate(destination, fee).await.unwrap_err();
+        assert_eq!(
+            error.message,
+            format!("invalid fee: validation.amount_malformed: {text}")
+        );
+        assert_eq!(
+            error.data,
+            Some(serde_json::json!({ "code": "validation.amount_malformed" }))
+        );
+    }
+    let refused = simulate(&contract, "99").await.unwrap();
+    let (code, message, _text) = crate::common::assert_business_envelope(&refused);
+    assert_eq!(code, "validation.amount_malformed");
+    assert_eq!(message, below);
 }
 
 /// An auto-selected fee above the cap names the percentile it was selected
