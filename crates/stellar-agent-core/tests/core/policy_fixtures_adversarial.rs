@@ -543,7 +543,8 @@ fn run_case(case_path: &Path) -> Result<(), String> {
             .unwrap();
         let args =
             stellar_agent_core::envelope_decode::decode_pay_args_with_context(&xdr, Some(context))
-                .map_err(|error| error.code().to_owned())?;
+                .map_err(|error| error.code().to_owned())?
+                .map_err(|error| error.to_string())?;
         assert!(
             matches!(
                 derive_value_class("stellar_pay_commit", &args),

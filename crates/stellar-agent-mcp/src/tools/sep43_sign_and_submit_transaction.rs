@@ -294,6 +294,7 @@ impl WalletServer {
                 approval_dir: self.resolve_approval_dir().ok(),
                 now_ms,
                 provenance: None,
+                sac_payment: None,
             },
             None,
         ) {

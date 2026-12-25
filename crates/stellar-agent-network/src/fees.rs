@@ -229,6 +229,30 @@ pub enum ClassicFeeChoice {
     Auto(FeePercentile),
 }
 
+impl ClassicFeeChoice {
+    /// The fee the caller named, which an intent of a contract payment keeps.
+    #[must_use]
+    pub fn explicit(self) -> Option<u32> {
+        match self {
+            Self::Explicit(fee) => Some(fee),
+            Self::ProfileDefault | Self::Auto(_) => None,
+        }
+    }
+
+    /// The selection label of this choice, whose default comes from
+    /// `default_source`.
+    pub(crate) fn label(self, default_source: &FeeSource) -> &'static str {
+        match self {
+            Self::ProfileDefault => match default_source {
+                FeeSource::ProfileDefault => "profile_default",
+                _ => BUILT_IN_DEFAULT_LABEL,
+            },
+            Self::Explicit(_) => "explicit",
+            Self::Auto(percentile) => percentile.label(),
+        }
+    }
+}
+
 /// Resolved classic fee selection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClassicFeeSelection {
@@ -297,33 +321,23 @@ pub async fn resolve_classic_fee_selection(
     (default_per_op_stroops, default_source): (u32, FeeSource),
     choice: ClassicFeeChoice,
 ) -> Result<ClassicFeeSelection, WalletError> {
-    match choice {
-        ClassicFeeChoice::ProfileDefault => Ok(ClassicFeeSelection {
-            per_op_stroops: default_per_op_stroops,
-            selected_fee_percentile: match default_source {
-                FeeSource::ProfileDefault => "profile_default",
-                _ => BUILT_IN_DEFAULT_LABEL,
-            }
-            .to_owned(),
-        }),
-        ClassicFeeChoice::Explicit(per_op_stroops) => Ok(ClassicFeeSelection {
-            per_op_stroops,
-            selected_fee_percentile: "explicit".to_owned(),
-        }),
+    let per_op_stroops = match choice {
+        ClassicFeeChoice::ProfileDefault => default_per_op_stroops,
+        ClassicFeeChoice::Explicit(per_op_stroops) => per_op_stroops,
         ClassicFeeChoice::Auto(percentile) => {
             let stats = fetch_fee_stats(client).await?;
             let selected = percentile.select(&stats.inclusion_fee);
-            let per_op_stroops = u32::try_from(selected).map_err(|_| {
+            u32::try_from(selected).map_err(|_| {
                 WalletError::Validation(ValidationError::AmountOutOfRange {
                     field: "the selected percentile fee".into(),
                 })
-            })?;
-            Ok(ClassicFeeSelection {
-                per_op_stroops,
-                selected_fee_percentile: percentile.label().to_owned(),
-            })
+            })?
         }
-    }
+    };
+    Ok(ClassicFeeSelection {
+        per_op_stroops,
+        selected_fee_percentile: choice.label(&default_source).to_owned(),
+    })
 }
 
 /// Names the source of the per-operation fee a parsed choice resolves to,

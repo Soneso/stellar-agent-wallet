@@ -5,8 +5,36 @@ use stellar_agent_core::approval::{
     ClassicIntent,
     view::{IntentPayloadView, IntentView},
 };
+use stellar_agent_core::envelope_decode::{ClassicOperation, ClassicSummary};
 
-pub(crate) fn write(intent: &ClassicIntent, output: &mut impl Write) -> std::io::Result<()> {
+/// The labeled fee parts of a contract payment `summary`: the total, the
+/// inclusion fee and the resource fee. Every other operation has none.
+pub(crate) fn contract_fee_parts(summary: &ClassicSummary) -> Vec<(&'static str, String)> {
+    let ClassicOperation::SacTransfer {
+        inclusion_fee_stroops,
+        resource_fee_stroops,
+        ..
+    } = &summary.operation
+    else {
+        return Vec::new();
+    };
+    let part = |fee: &Option<u32>| {
+        fee.map_or_else(|| "unknown".to_owned(), |fee| format!("{fee} stroops"))
+    };
+    vec![
+        ("Simulated fee", part(&Some(summary.fee_stroops))),
+        ("Inclusion fee", part(inclusion_fee_stroops)),
+        ("Resource fee", part(resource_fee_stroops)),
+    ]
+}
+
+/// Writes the lasting facts of `intent`. `envelope` is the summary of the
+/// envelope presented with it, which adds the fee parts of a contract payment.
+pub(crate) fn write(
+    intent: &ClassicIntent,
+    envelope: Option<&ClassicSummary>,
+    output: &mut impl Write,
+) -> std::io::Result<()> {
     use super::render::escape_for_terminal as esc;
     let view = IntentView::new(intent);
     writeln!(
@@ -68,16 +96,22 @@ pub(crate) fn write(intent: &ClassicIntent, output: &mut impl Write) -> std::io:
             asset,
             amount_stroops,
             explicit_inclusion_bid_stroops,
-        } => writeln!(
-            output,
-            "Action: Contract payment\nDestination: {}\nAsset: {}\nAmount: {amount_stroops} stroops\nInclusion bid: {}",
-            esc(destination),
-            esc(asset),
-            explicit_inclusion_bid_stroops.map_or_else(
-                || "chosen by the wallet".to_owned(),
-                |bid| format!("{bid} stroops")
-            ),
-        ),
+        } => {
+            writeln!(
+                output,
+                "Action: Contract payment\nDestination: {}\nAsset: {}\nAmount: {amount_stroops} stroops\nInclusion bid: {}",
+                esc(destination),
+                esc(asset),
+                explicit_inclusion_bid_stroops.map_or_else(
+                    || "chosen by the wallet".to_owned(),
+                    |bid| format!("{bid} stroops")
+                ),
+            )?;
+            for (label, fee) in envelope.map(contract_fee_parts).unwrap_or_default() {
+                writeln!(output, "{label}: {fee}")?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -115,7 +149,7 @@ mod tests {
             )
             .unwrap();
             let mut out = Vec::new();
-            super::write(&intent, &mut out).unwrap();
+            super::write(&intent, None, &mut out).unwrap();
             let text = String::from_utf8(out).unwrap();
             assert!(
                 text.contains("Action: Claim\nBalance ID (ledger entry): B"),

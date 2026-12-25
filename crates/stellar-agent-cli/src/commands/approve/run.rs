@@ -475,7 +475,8 @@ async fn approve_with_presence(
     let intent = crate::common::presence::stored_intent(entry, &context.profile_name, &current)?;
     if let Some(intent) = intent.as_ref() {
         let mut rendered = Vec::new();
-        if crate::common::intent_summary::write(intent, &mut rendered).is_ok() {
+        let envelope = classic_entry_summary(&entry.kind).and_then(Result::ok);
+        if crate::common::intent_summary::write(intent, envelope.as_ref(), &mut rendered).is_ok() {
             let _ = crate::common::protected_confirm::show_summary(&rendered);
         }
     } else {
@@ -1317,27 +1318,23 @@ pub(super) fn write_summary(
                     destination,
                     asset,
                     amount_stroops,
-                    inclusion_fee_stroops,
-                    resource_fee_stroops,
+                    ..
                 } => {
-                    let part = |fee: &Option<u32>| {
-                        fee.map_or_else(|| "unknown".to_owned(), |fee| format!("{fee} stroops"))
-                    };
+                    let fees: String = crate::common::intent_summary::contract_fee_parts(&summary)
+                        .into_iter()
+                        .map(|(label, fee)| format!("  {:<19}{fee}\n", format!("{label}:")))
+                        .collect();
                     format!(
                         "  Kind:              contract payment\n  \
                          To:                {to}\n  \
                          Amount:            {amount}\n  \
                          Asset:             {asset}\n  \
-                         Memo:              {memo}\n  \
-                         Simulated fee:     {fee} stroops\n  \
-                         Inclusion fee:     {inclusion}\n  \
-                         Resource fee:      {resource}\n  \
+                         Memo:              {memo}\n\
+                         {fees}  \
                          Simulated seq num: {seq}",
                         to = esc(destination),
                         amount = stroop_amount(*amount_stroops, asset),
                         asset = esc(asset),
-                        inclusion = part(inclusion_fee_stroops),
-                        resource = part(resource_fee_stroops),
                     )
                 }
                 other => format!(

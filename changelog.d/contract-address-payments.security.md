@@ -1,0 +1,1 @@
+- `pay` and `claim` sign or send an envelope with a contract call only if it is exactly one verified payment. `allow_opaque_signing` and an allow-all policy no longer permit any other contract call on these routes, and `claim --sign-only` and `claim --submit-only` refuse every contract call.

@@ -325,9 +325,9 @@ Sends a payment from a source account to a destination, enforcing SEP-29 memo-re
 
 A version 2 policy's `memo_binding` criterion can also require an exact memo kind and value for a destination and its muxed addresses. The full pipeline and `--build-only` evaluate the parsed memo flag; `--sign-only` and `--submit-only` evaluate the memo encoded in the envelope. A missing or different memo refuses `policy.deny.memo_binding_mismatch`.
 
-- Contract recipients: A C contract or W muxed contract destination refuses `validation.contract_payment_unavailable` in the full pipeline and `--build-only`, or `validation.contract_payment_memo_unsupported` with a memo flag. The refusal comes after the protected mode and mainnet feature refusals and before the keyring and any request. A `--sign-only` or `--submit-only` envelope holding one `transfer(Account, Contract, I128)` invocation is a payment, never an opaque envelope. These stages skip the destination check, and the envelope decides, also under `allow_opaque_signing = true`. Without a valid `ASSET` it refuses with `validation.contract_payment_invalid`. Otherwise it refuses with `validation.contract_payment_memo_unsupported` when it carries a memo, `validation.contract_payment_unavailable` once proven for `ASSET` on the selected network, and `validation.contract_payment_invalid` when not proven.
+- Contract recipients: A C destination is paid through the asset's contract, in XLM or a classic issued asset. An envelope with any other contract call is refused with `validation.contract_payment_invalid`, a memo with `validation.contract_payment_memo_unsupported`, and a W address with `validation.contract_payment_unavailable`. The refusal comes after the protected mode and mainnet feature refusals and before the keyring and any request. `--sign-only` requires a contract envelope without signatures. `--submit-only` sends the given text unchanged.
 - Signing: By default the command builds, signs, and submits in one invocation. Three staged flags split the pipeline: `--build-only` emits the unsigned envelope XDR and exits (no signing); `--sign-only <XDR>` signs a prebuilt envelope and emits signed XDR; `--submit-only <XDR>` submits a pre-signed envelope. The stage flags are mutually exclusive, and every protected profile refuses them. `--submit-only` requires an envelope that is already signed: handing it the unsigned XDR that `--build-only` emitted is refused with `network.envelope_unsigned` before anything is sent.
-- Policy: After the envelope is built and before signing (in both the full pipeline and `--build-only`), the amount/asset/destination are evaluated against `--profile`'s policy engine. The rule matches the `stellar_pay` tool name. On standard testnet, when policy supplies value effects, `pay` reloads the signed policy before recording a full or `--submit-only` payment. A changed policy digest stops the payment with `submission.record_unavailable` before reservation or submission. The full command has already signed. Review the current policy before retrying. When no profile was named and no `default.toml` exists, an in-memory `Noop`-engine testnet profile is synthesized. So the command works without an authored profile file until an operator opts into `policy.engine = "v1"`. A profile named through `--profile` or `STELLAR_AGENT_PROFILE` whose file does not exist is refused (`profile.load_failed`). A profile file whose owner-key coordinate names a different profile is refused (`profile.name_mismatch`). The staged `--sign-only` and `--submit-only` flows are gated too. Each decodes the supplied envelope through the same decoder the MCP `stellar_pay_commit` path uses. It evaluates the decoded amount/asset/destination before signing (`--sign-only`) or before broadcasting (`--submit-only`). For `--submit-only`, the envelope arrives pre-signed, but broadcasting still spends funds. An envelope the decoder cannot classify into a sized shape follows the opaque-signing posture: under a matched value rule it denies `policy.deny.unsizable_value_effect` unless the rule sets `allow_opaque_signing = true`. The staged flows match policy rules under the `stellar_pay_commit` tool name (the same name the MCP commit phase matches). A ruleset that names only `stellar_pay` default-denies them, so author rules for both names, or `tool = "*"`, for uniform behavior. Under `policy.engine = "noop"`, the staged flows are ungated on a standard testnet profile. On a protected testnet profile, all three stages refuse with `profile.protected_writes_unavailable` before the policy. Every stage that reads from the endpoint checks its identity first, on the client that later reads and sends. An `--rpc-url` pointing at a different network than `--network` is therefore refused before the policy gate and before the audit-key pre-flight. See [Endpoint identity before the first read](index.md#endpoint-identity-before-the-first-read).
+- Policy: After the envelope is built and before signing (in both the full pipeline and `--build-only`), the amount/asset/destination are evaluated against `--profile`'s policy engine. The rule matches the `stellar_pay` tool name. On standard testnet, when policy supplies value effects, `pay` reloads the signed policy before recording a full or `--submit-only` payment. A changed policy digest stops the payment with `submission.record_unavailable` before reservation or submission. The full command has already signed. Review the current policy before retrying. When no profile was named and no `default.toml` exists, an in-memory `Noop`-engine testnet profile is synthesized. So the command works without an authored profile file until an operator opts into `policy.engine = "v1"`. A profile named through `--profile` or `STELLAR_AGENT_PROFILE` whose file does not exist is refused (`profile.load_failed`). A profile file whose owner-key coordinate names a different profile is refused (`profile.name_mismatch`). The staged `--sign-only` and `--submit-only` flows are gated too. Each decodes the supplied envelope through the same decoder the MCP `stellar_pay_commit` path uses. It evaluates the decoded amount/asset/destination before signing (`--sign-only`) or before broadcasting (`--submit-only`). For `--submit-only`, the envelope arrives pre-signed, but broadcasting still spends funds. An envelope the decoder cannot classify into a sized shape follows the opaque-signing posture: under a matched value rule it denies `policy.deny.unsizable_value_effect` unless the rule sets `allow_opaque_signing = true`. `allow_opaque_signing` never permits an envelope with a contract call on `pay` or `claim`. The staged flows match policy rules under the `stellar_pay_commit` tool name (the same name the MCP commit phase matches). A ruleset that names only `stellar_pay` default-denies them, so author rules for both names, or `tool = "*"`, for uniform behavior. Under `policy.engine = "noop"`, the staged flows are ungated on a standard testnet profile. On a protected testnet profile, all three stages refuse with `profile.protected_writes_unavailable` before the policy. Every stage that reads from the endpoint checks its identity first, on the client that later reads and sends. An `--rpc-url` pointing at a different network than `--network` is therefore refused before the policy gate and before the audit-key pre-flight. See [Endpoint identity before the first read](index.md#endpoint-identity-before-the-first-read).
 - Network: Default builds enable the `mainnet-write` feature, and builds
   with `--no-default-features` omit it. Only feature-enabled builds admit configured mainnet writes in
   full mode. Staged modes refuse with `network.mainnet_write_forbidden`.
@@ -346,21 +346,29 @@ A version 2 policy's `memo_binding` criterion can also require an exact memo kin
   the message names the fee's source and the remedy. A protected profile reaches
   this check only in the full pipeline. Without the required cap it refuses with
   `validation.classic_fee_cap_required`. An envelope the decoder cannot classify
-  is not checked.
+  is not checked. For a C address, `--fee` is the inclusion bid, and the total
+  contract transfer cap limits the whole fee. The classic cap does not apply. A
+  higher total refuses with `validation.contract_transfer_fee_exceeded`, and a
+  protected profile without a signed total cap refuses with
+  `validation.contract_transfer_fee_cap_required`.
 - Cross-check witness: The full pipeline, `--sign-only`, and `--submit-only`
   obtain a cross-check witness after the fee check and before the audit
   pre-flight, the signer, and the send. The oracle (`oracle_provider_url`)
-  re-reads the source account, the destination, the SEP-29 flag when it was
-  read, and the source's trustline for an issued send asset. The witness is
-  valued on the source debit leg: the send amount of a payment or strict-send
-  path payment, the send maximum of a strict-receive path payment. A
+  re-reads the source account and the source's trustline for an issued send
+  asset. For a G or M address it also re-reads the destination, and the SEP-29
+  flag when it was read. The witness is valued on the source debit leg:
+  the send amount of a payment or strict-send path payment, the send maximum of a strict-receive path payment. A
   disagreement exits 1 with `simulation.divergence`, or `network.rpc_divergence`
   for the SEP-29 flag. An oracle that cannot be built, identified, or read
   refuses with `network.witness_unavailable`. A credential refusal keeps
   `network.rpc_credential_refused`. On standard testnet without an oracle the
   stage continues and reports the skip. The staged stages witness the entries
   they re-read for the decoded envelope; a muxed source or destination is
-  witnessed on its G account. `--build-only` obtains no witness.
+  witnessed on its G account. `--build-only` obtains no witness. For a C
+  address the oracle reads the source account and simulates the same transfer.
+  It also reads the source's trustline, except for XLM and for an asset the
+  source issues. The simulated footprint must equal the signed one, and the
+  resource fee must fit the total cap.
 - SEP-29: The full pipeline and `--build-only` read the destination's
   `config.memo_required` entry when no memo flag is given and the destination
   is a G account. A destination that requires a memo refuses with
@@ -373,15 +381,14 @@ A version 2 policy's `memo_binding` criterion can also require an exact memo kin
   return memo, and a muxed destination, read nothing.
 - Destination read: Only an absent destination account counts as absent. Any
   other failed destination read refuses with the read's own code.
-- Muxed destinations: `<DESTINATION>` is a G or M account. The payment
+- Muxed destinations: `<DESTINATION>` is a G, M or C address. The payment
   keeps an M address with its key and mux id, including id 0. Account, trustline,
   and identity reads use its G base account. The payment carries the mux id,
   and the recipient interprets it. SEP-29 lookup is skipped for M destinations
   in every stage. An explicit
   memo is sent as given, and a signed `memo_binding` on the G base still applies.
-  The mux id is never a transaction memo. C and W addresses are not classic
-  payment destinations and are refused. Account creation and asset issuers take
-  only a G account. No wallet command builds an M or W address: encode one
+  The mux id is never a transaction memo. A W address is refused.
+  Account creation and asset issuers take only a G account. No wallet command builds an M or W address: encode one
   outside the wallet as a SEP-23 strkey of the G account or C contract and a
   64-bit id.
 - Output: Success echoes a supplied id in `data.business_id`, including on
@@ -394,7 +401,7 @@ A version 2 policy's `memo_binding` criterion can also require an exact memo kin
 - Result destinations: Every stage decodes the destinations from the
   envelope it outputs, signs, or sends, never from `<DESTINATION>`. When all
   payment operations pay one destination, `data.destination` holds that
-  complete G or M address. When they differ, `data.destinations` lists
+  complete G, M or C address. When they differ, `data.destinations` lists
   `{"operation": n, "destination": "..."}` for each payment operation in
   order. An envelope without a payment operation carries neither member and
   still signs and sends. `--output table` prints `Destination: <address>`, or
@@ -409,7 +416,7 @@ Argument groups (enforced by the parser):
 
 | Flag / arg | Meaning | Required | Default |
 |---|---|---|---|
-| `<DESTINATION>` (positional) | Destination account G-strkey or M-strkey | yes | none |
+| `<DESTINATION>` (positional) | Destination G, M or C address | yes | none |
 | `<AMOUNT>` (positional) | Use `"10 XLM"` for native or the exact, case-sensitive asset code for issued assets, such as `"10.5 USDC"` with `USDC:<issuer>` (raw stroop strings rejected). | yes | none |
 | `[ASSET]` (positional) | `native`, `XLM`, or `CODE:ISSUER_GSTRKEY` | optional | `native` |
 | `--profile <NAME>` | Profile to evaluate operator policy against | optional | `STELLAR_AGENT_PROFILE`, else `default` |
@@ -424,7 +431,7 @@ Argument groups (enforced by the parser):
 | `--build-only` | Emit the unsigned envelope XDR and exit | stage group | `false` |
 | `--sign-only <BASE64_XDR>` | Sign the given XDR, emit signed XDR | stage group | none |
 | `--submit-only <BASE64_XDR>` | Submit the given signed XDR | stage group | none |
-| `--fee <STROOPS\|auto[:pNN]>` | Classic per-op fee | optional | profile `classic_fee_per_op_stroops`, else 100 |
+| `--fee <STROOPS\|auto[:pNN]>` | Classic per-op fee; for a C address the inclusion bid | optional | profile `classic_fee_per_op_stroops`, else 100 |
 | `--business-id <ID>` | Business id naming the operation; see [Mainnet actions](#mainnet-actions) | protected profiles | none |
 | `--network <NETWORK>` | Must match the profile chain | optional | profile chain |
 | `--timeout-seconds <SECONDS>` | Send and confirmation poll timeout | optional | profile `submit_timeout_seconds`, else `60` |
@@ -439,7 +446,7 @@ Text excludes control characters, invisible formatting characters such as joiner
 Other non-ASCII text is accepted within the byte limit.
 IDs are unsigned 64-bit decimal integers from 0 to 18446744073709551615.
 Hash and return-hash values require exactly 64 hexadecimal characters encoding 32 bytes.
-Memo parsing treats empty text as no memo; supplying `--memo-text ""` to a C/W contract destination still returns `validation.contract_payment_memo_unsupported`. CLI memo flags remain mutually exclusive even when `--memo-text` is empty.
+Memo parsing treats empty text as no memo; supplying `--memo-text ""` to a C or W destination still returns `validation.contract_payment_memo_unsupported`. CLI memo flags remain mutually exclusive even when `--memo-text` is empty.
 
 Example: send 10 XLM with a text memo. Run this line on its own, paste the source-account seed when prompted, and press Enter:
 
@@ -489,7 +496,9 @@ before reservation or submission.
 - Full and build modes evaluate `stellar_claim`. Sign and submit evaluate
   `stellar_claim_commit` using the supplied envelope. In either case,
   `balance_id` and `balance_id_hex72` name the same canonical ID for a decoded claim.
-  Fee bumps, multiple operations and other operation kinds follow opaque policy
+  An envelope with a contract call refuses with
+  `validation.contract_payment_invalid` before the policy. Other
+  fee bumps, multiple operations and other operation kinds follow opaque policy
   without claim guards, a decoded fee check or a source witness.
 - Timing: The predicate is evaluated against the local clock; on-chain
   validation uses the apply-ledger close time, so a claim previewed near a
@@ -827,7 +836,7 @@ On standard testnet a pending receipt holds the duplicate check. On mainnet and 
 
 ### `stellar-agent tx status [<HASH>] [flags]`
 
-A receipt records `destination` when all payments share one M address.
+A receipt records `destination` when all payments share one M address, or for a payment to a C address.
 Differing destinations with at least one M address appear in `destinations`, with each payment's zero-based operation index and complete G or M address.
 Other receipts omit both fields. Authenticated recovery preserves this display provenance, which authorizes no retry or release.
 

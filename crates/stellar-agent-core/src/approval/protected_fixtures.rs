@@ -146,6 +146,18 @@ pub fn policy_body_for(
     policy_body_with_origin(name, endpoint_host, sequence, credentials, None)
 }
 
+/// The unsigned policy `body` with the signed total cap `max_fee_stroops` for
+/// contract transfers and with `recipient`, a C address, on every recipient
+/// list of G accounts.
+#[must_use]
+pub fn with_contract_payments(body: &str, recipient: &str, max_fee_stroops: u32) -> String {
+    let body = body.replace(
+        "kinds = [\"G_ACCOUNT\"], allowlist = [",
+        &format!("kinds = [\"G_ACCOUNT\", \"C_ACCOUNT\"], allowlist = [\"{recipient}\", "),
+    );
+    format!("contract_transfer_max_fee_stroops = {max_fee_stroops}\n{body}")
+}
+
 /// [`policy_body_for`] with `approval_origin` and
 /// `approval_cert_spki_sha256` set to `origin` and its pin when given.
 #[must_use]

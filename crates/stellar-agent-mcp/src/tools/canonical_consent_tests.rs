@@ -126,7 +126,7 @@ async fn unstaged_canonical_resume_refuses_unexpected_state() {
         )
         .unwrap();
     assert_eq!(resumed.xdr, stored);
-    assert!(resumed.stored.is_some());
+    assert!(resumed.stored);
     let different = server
         .prepared_envelope(
             Some(&operation),
@@ -386,6 +386,7 @@ fn published_direct_selects_canonical_payment() {
         profile_name: &name,
         request: &request,
         queue: PaymentQueue::Direct(operation),
+        contract: None,
     };
     let original = make(now).build(Some(&intent)).unwrap();
     let path = server

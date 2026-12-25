@@ -25,6 +25,12 @@
 //! expiration ledger, and a `Void` signature, so the digest names what was
 //! simulated and not what the endpoint chose. The primary's simulation ledger
 //! ends the payload as a u32.
+//!
+//! A contract payment digests its ledger observations and then the oracle's
+//! answers: the ledger of the entry read as a u32, the simulation tag, the
+//! length-prefixed SHA-256 of the recording envelope's XDR, the
+//! length-prefixed XDR of the oracle's transaction data, and the oracle's
+//! simulation ledger as a u32.
 
 use super::{
     classic::{Observation, Observed},
@@ -34,7 +40,8 @@ use crate::account::AccountFlagsView;
 use sha2::{Digest, Sha256};
 use stellar_agent_core::{cross_check::WitnessEntry, error::WalletError};
 use stellar_xdr::{
-    Limits, ScVal, SorobanAuthorizationEntry, SorobanCredentials, TransactionEnvelope, WriteXdr,
+    Limits, ScVal, SorobanAuthorizationEntry, SorobanCredentials, SorobanTransactionData,
+    TransactionEnvelope, WriteXdr,
 };
 
 /// Domain prefix of every witness digest.
@@ -59,7 +66,18 @@ fn flags(out: &mut Vec<u8>, value: &Option<AccountFlagsView>) {
     }
 }
 
-pub(super) fn inputs_digest(observations: &[Observation]) -> Result<[u8; 32], WalletError> {
+/// The oracle's answers for one contract payment.
+pub(super) struct SacAnswer<'a> {
+    pub(super) envelope: &'a TransactionEnvelope,
+    pub(super) data: &'a SorobanTransactionData,
+    pub(super) entries_ledger: u32,
+    pub(super) simulation_ledger: u32,
+}
+
+pub(super) fn inputs_digest(
+    observations: &[Observation],
+    answer: Option<&SacAnswer<'_>>,
+) -> Result<[u8; 32], WalletError> {
     let mut out = PREFIX.to_vec();
     for observation in observations {
         out.push(observation.kind as u8);
@@ -117,7 +135,31 @@ pub(super) fn inputs_digest(observations: &[Observation]) -> Result<[u8; 32], Wa
             Observed::Absent => out.push(0),
         }
     }
+    if let Some(answer) = answer {
+        out.extend_from_slice(&answer.entries_ledger.to_be_bytes());
+        simulated_envelope(&mut out, answer.envelope)?;
+        bytes(
+            &mut out,
+            &answer
+                .data
+                .to_xdr(Limits::none())
+                .map_err(|_| invalid_observation())?,
+        )?;
+        out.extend_from_slice(&answer.simulation_ledger.to_be_bytes());
+    }
     Ok(Sha256::digest(out).into())
+}
+
+/// The simulation tag and the digest of the simulated envelope.
+fn simulated_envelope(
+    out: &mut Vec<u8>,
+    envelope: &TransactionEnvelope,
+) -> Result<(), WalletError> {
+    out.push(WitnessEntry::SorobanSimulation as u8);
+    let xdr = envelope
+        .to_xdr(Limits::none())
+        .map_err(|_| invalid_observation())?;
+    bytes(out, &Sha256::digest(xdr))
 }
 
 /// Digests one Soroban simulation: the unsigned envelope, the primary's
@@ -128,11 +170,7 @@ pub(super) fn soroban_inputs_digest(
     primary_ledger: u32,
 ) -> Result<[u8; 32], WalletError> {
     let mut out = PREFIX.to_vec();
-    out.push(WitnessEntry::SorobanSimulation as u8);
-    let envelope_xdr = envelope
-        .to_xdr(Limits::none())
-        .map_err(|_| invalid_observation())?;
-    bytes(&mut out, &Sha256::digest(envelope_xdr))?;
+    simulated_envelope(&mut out, envelope)?;
     for entry in primary_auth {
         let mut entry = entry.clone();
         if let SorobanCredentials::Address(credentials) = &mut entry.credentials {

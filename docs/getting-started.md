@@ -628,7 +628,10 @@ Policy versions 1 and 2 also accept the optional root
 `contract_transfer_max_fee_stroops`. Generated mainnet presets set it to
 1,000,000 stroops. Enablement and rotation preserve explicit values and insert
 the default when absent. Sign the rewritten policy to establish consent.
-This field does not enable contract payments; see [contract fee bounds](maintainers/contract-payment-fees.md).
+This cap limits the total fee of a payment to a contract address. Protected
+profiles require it in the signed policy. On a standard profile, the profile
+file also decides whether a second endpoint is compared.
+See [contract fee bounds](maintainers/contract-payment-fees.md).
 The SEP-43 transaction tools apply it to the full fee of a transaction that carries a resource fee.
 
 Balance reads are allowed, and testnet payments are allowed up to 100 XLM per day.
@@ -691,8 +694,8 @@ Review it before you sign it with `profile sign-policy`:
   `profile policy add-counterparty --profile <NAME> --recipient <ADDRESS>`
   on the draft for each recipient; it edits every payment rule's list. On a
   signed policy, the same command adds a recipient later and signs the change
-  after a seed prompt. CLI `pay` and MCP `stellar_pay` accept only G or M
-  destinations and refuse a `C...` or `W...` recipient.
+  after a seed prompt. CLI `pay` and MCP `stellar_pay` accept G, M,
+  and C destinations and refuse a `W...` recipient.
 - Unlisted recipients: with `--unlisted-budget yes`, an api preset pays
   recipients outside the list from one budget per rolling day, shared by
   CLI `pay` and the MCP payment tools. Beyond the budget, mainnet CLI `pay`
@@ -856,8 +859,7 @@ Signer source (one of the following, mutually exclusive):
 
 Other common flags:
 
-- `<DESTINATION>` (positional), destination account G-strkey or M-strkey
-  (required).
+- `<DESTINATION>` (positional), destination G, M or C address (required).
 - `<AMOUNT>` (positional), `"10 XLM"` for native or the exact, case-sensitive
   asset code for issued assets, such as `"10.5 USDC"` with `USDC:<issuer>`.
 - `[ASSET]` (positional), `native`, `XLM`, or `CODE:ISSUER_GSTRKEY`; defaults to
@@ -865,7 +867,8 @@ Other common flags:
 - `--source <G_STRKEY>`: source account; required for signing.
 - `--memo-text <STRING>` / `--memo-id <U64>` / `--memo-hash <64_HEX>` /
   `--memo-return <64_HEX>`: mutually exclusive memo options.
-- `--fee <STROOPS|auto[:pNN]>`: classic fee per operation.
+- `--fee <STROOPS|auto[:pNN]>`: classic fee per operation; for a C address, the
+  inclusion bid.
 - `--timeout-seconds <SECONDS>`: the send and confirmation timeout; defaults
   to the profile's `submit_timeout_seconds`, then 60 seconds.
 - `--rpc-url <URL>`: overrides a standard-testnet profile's endpoint; refused on

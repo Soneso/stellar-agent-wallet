@@ -596,6 +596,110 @@ pub fn sac_instance_ledger_entries_json(contract_address: &str) -> String {
     )
 }
 
+/// The `result` an endpoint gives to the two requests a payment through an
+/// asset contract adds: the read of the contract instance, and the simulation
+/// of its `transfer` call at `resource_fee`. Both answers report
+/// `latest_ledger`. Every other request gives `None`.
+///
+/// # Panics
+///
+/// Panics if a simulated envelope is not one contract invocation, or if XDR
+/// encoding fails.
+#[must_use]
+pub fn sac_payment_answer(
+    rpc_method: &str,
+    body: &serde_json::Value,
+    resource_fee: u32,
+    latest_ledger: u32,
+) -> Option<serde_json::Value> {
+    use stellar_xdr::{
+        ContractDataDurability, HostFunction, LedgerFootprint, LedgerKey, LedgerKeyContractData,
+        Limits, OperationBody, ReadXdr, ScAddress, ScVal, SorobanAuthorizationEntry,
+        SorobanAuthorizedFunction, SorobanAuthorizedInvocation, SorobanCredentials,
+        SorobanResources, SorobanTransactionData, SorobanTransactionDataExt, TransactionEnvelope,
+        VecM, WriteXdr,
+    };
+    fn xdr(value: &impl WriteXdr) -> String {
+        value
+            .to_xdr_base64(Limits::none())
+            .unwrap_or_else(|err| panic!("XDR encoding failed: {err}"))
+    }
+    match rpc_method {
+        "getLedgerEntries" => {
+            let key = body["params"]["keys"][0].as_str()?;
+            let Ok(LedgerKey::ContractData(LedgerKeyContractData {
+                contract: ScAddress::Contract(contract),
+                key: ScVal::LedgerKeyContractInstance,
+                ..
+            })) = LedgerKey::from_xdr_base64(key, Limits::none())
+            else {
+                return None;
+            };
+            let address = stellar_strkey::Contract(contract.0.0).to_string();
+            Some(serde_json::json!({
+                "entries": [ledger_entry_from_response_json(
+                    &sac_instance_ledger_entries_json(address.as_str())
+                )],
+                "latestLedger": latest_ledger,
+            }))
+        }
+        "simulateTransaction" => {
+            let envelope = TransactionEnvelope::from_xdr_base64(
+                body["params"]["transaction"].as_str()?,
+                Limits::none(),
+            );
+            let Ok(TransactionEnvelope::Tx(envelope)) = envelope else {
+                panic!("the simulated envelope is not a V1 transaction");
+            };
+            let Some(OperationBody::InvokeHostFunction(host)) =
+                envelope.tx.operations.first().map(|op| &op.body)
+            else {
+                panic!("the simulated envelope invokes no host function");
+            };
+            let HostFunction::InvokeContract(invoke) = &host.host_function else {
+                panic!("the simulated envelope invokes no contract");
+            };
+            let data_key = |key| {
+                bounded(vec![LedgerKey::ContractData(LedgerKeyContractData {
+                    contract: invoke.contract_address.clone(),
+                    key,
+                    durability: ContractDataDurability::Persistent,
+                })])
+            };
+            let data = SorobanTransactionData {
+                ext: SorobanTransactionDataExt::V0,
+                resources: SorobanResources {
+                    footprint: LedgerFootprint {
+                        read_only: data_key(ScVal::LedgerKeyContractInstance),
+                        read_write: data_key(sc_vec(vec![
+                            sc_symbol("Balance"),
+                            invoke.args[1].clone(),
+                        ])),
+                    },
+                    instructions: 1_000_000,
+                    disk_read_bytes: 1_000,
+                    write_bytes: 1_000,
+                },
+                resource_fee: i64::from(resource_fee),
+            };
+            let authorization = SorobanAuthorizationEntry {
+                credentials: SorobanCredentials::SourceAccount,
+                root_invocation: SorobanAuthorizedInvocation {
+                    function: SorobanAuthorizedFunction::ContractFn(invoke.clone()),
+                    sub_invocations: VecM::default(),
+                },
+            };
+            Some(serde_json::json!({
+                "latestLedger": latest_ledger,
+                "minResourceFee": resource_fee.to_string(),
+                "transactionData": xdr(&data),
+                "results": [{ "xdr": xdr(&ScVal::Void), "auth": [xdr(&authorization)] }],
+            }))
+        }
+        _ => None,
+    }
+}
+
 /// Builds a JSON-RPC `getLedgerEntries` response body containing a single
 /// `ContractData` entry for a contract instance whose executable is a CAP-85
 /// external reference (`ContractExecutable::ExternalRef`).

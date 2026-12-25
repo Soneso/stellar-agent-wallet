@@ -38,9 +38,9 @@ MPP is separate from the wallet's x402 v2 support. x402 accepts an x402
 Payment challenge bound to the request context and returns an HTTP or native MCP
 Payment credential. Neither path sends the merchant request.
 
-The classic payment tools are separate from both. CLI `pay`, the MCP payment
-tools, and the toolset payment actions refuse a C contract or W muxed
-contract recipient. The refusal codes are in
+The classic payment tools are separate from both. You can pay a G, M or C
+address. A C address receives XLM or a classic issued asset. A memo with a C
+address, and any W address, is refused. The refusal codes are in
 [CLI reference: pay](cli-reference/stellar-ops.md#stellar-agent-pay-destination-amount-asset-flags)
 and [MCP: payments and accounts](mcp.md#payments-and-accounts).
 

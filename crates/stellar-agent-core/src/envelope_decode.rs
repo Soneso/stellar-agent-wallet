@@ -608,17 +608,17 @@ pub fn decode_authoritative_args(
     Ok(args)
 }
 
-/// Typed decoded fields of a classic `stellar_pay_commit` envelope paired with
-/// its authoritative policy-evaluation JSON arguments.
+/// Typed decoded fields of a classic or contract `stellar_pay_commit` envelope
+/// paired with its authoritative policy-evaluation JSON arguments.
 #[derive(Debug, Clone)]
 pub struct DecodedPayEnvelope {
     /// Authoritative JSON arguments for policy evaluation.
     pub args: serde_json::Value,
     /// Decoded transaction source G-strkey.
     pub source: String,
-    /// Decoded destination display strkey (G or M address).
+    /// Decoded destination display strkey (G, M or C address).
     pub destination: String,
-    /// Decoded send-side asset descriptor (`"native"` or `"CODE:ISSUER"`).
+    /// Decoded send-side asset descriptor (`"XLM"` or `"CODE:ISSUER"`).
     pub asset: String,
     /// Decoded send-side debit amount in stroops.
     pub amount_stroops: i64,
@@ -629,13 +629,41 @@ pub struct DecodedPayEnvelope {
 /// Decodes a `stellar_pay_commit` envelope into typed fields and authoritative
 /// policy arguments.
 ///
+/// [`crate::sac_payment::verify_contract_call`] classifies the envelope for
+/// `context`. The facts of a contract transfer come from the payment it
+/// proves. Every other envelope decodes as [`decode_authoritative_args`]
+/// decodes it.
+///
 /// # Errors
 ///
-/// Returns the same [`EnvelopeDecodeError`] variants as
-/// [`decode_authoritative_args`].
+/// The outer error is a refused contract call, which no caller may treat as an
+/// undecodable envelope. The inner error is one of
+/// [`decode_authoritative_args`] for any other envelope.
 pub fn decode_pay_envelope(
     envelope_xdr_b64: &str,
-) -> Result<DecodedPayEnvelope, EnvelopeDecodeError> {
+    context: Option<&crate::sac_payment::SacPaymentContext>,
+) -> Result<Result<DecodedPayEnvelope, EnvelopeDecodeError>, crate::sac_payment::SacPaymentError> {
+    if let Some(payment) = crate::sac_payment::verify_contract_call(envelope_xdr_b64, context)? {
+        return Ok(Ok(DecodedPayEnvelope::from(&payment)));
+    }
+    Ok(decode_classic_pay(envelope_xdr_b64))
+}
+
+impl From<&crate::sac_payment::VerifiedSacPayment> for DecodedPayEnvelope {
+    fn from(payment: &crate::sac_payment::VerifiedSacPayment) -> Self {
+        let summary = payment.summary();
+        Self {
+            args: payment.policy_args(),
+            source: summary.source,
+            destination: payment.destination(),
+            asset: payment.asset_text(),
+            amount_stroops: payment.amount_stroops(),
+            total_fee_stroops: summary.fee_stroops,
+        }
+    }
+}
+
+fn decode_classic_pay(envelope_xdr_b64: &str) -> Result<DecodedPayEnvelope, EnvelopeDecodeError> {
     let (tx, op, source_strkey) = decode_single_operation(envelope_xdr_b64)?;
     let mut decoded = decode_pay_fields(
         tx.fee,
@@ -681,36 +709,17 @@ pub fn decode_claim_envelope(
     })
 }
 
-/// Decodes the authoritative `stellar_pay_commit` facts of a classic or
-/// contract payment envelope.
-///
-/// With a context, the envelope must be the contract transfer that
-/// [`crate::sac_payment::verify_sac_payment`] proves for it, and the facts
-/// are [`VerifiedSacPayment::policy_args`](crate::sac_payment::VerifiedSacPayment::policy_args).
-/// Without one, a single `transfer(Account, Contract, I128)` invocation is
-/// still a payment and refuses; any other envelope decodes as
-/// [`decode_authoritative_args`] decodes it.
+/// Decodes the authoritative `stellar_pay_commit` policy facts of a classic or
+/// contract payment envelope, as [`decode_pay_envelope`] decodes them.
 ///
 /// # Errors
 ///
-/// The closed contract payment reasons of the verifier,
-/// `validation.contract_payment_invalid` for a transfer without a context,
-/// and `protocol.xdr_codec_failed` for a classic envelope that does not decode.
+/// The two errors of [`decode_pay_envelope`].
 pub fn decode_pay_args_with_context(
     envelope_xdr: &str,
     context: Option<&crate::sac_payment::SacPaymentContext>,
-) -> Result<serde_json::Value, crate::error::WalletError> {
-    if let Some(context) = context {
-        return Ok(crate::sac_payment::verify_sac_payment(envelope_xdr, context)?.policy_args());
-    }
-    if crate::sac_payment::is_transfer_shaped(envelope_xdr) {
-        return Err(crate::sac_payment::SacPaymentError::Invalid.into());
-    }
-    decode_authoritative_args(envelope_xdr, "stellar_pay_commit").map_err(|error| {
-        crate::error::WalletError::Protocol(crate::error::ProtocolError::XdrCodecFailed {
-            detail: error.to_string(),
-        })
-    })
+) -> Result<Result<serde_json::Value, EnvelopeDecodeError>, crate::sac_payment::SacPaymentError> {
+    decode_pay_envelope(envelope_xdr, context).map(|decoded| decoded.map(|decoded| decoded.args))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1696,7 +1705,7 @@ mod tests {
         assert!(result.get("memo_hash").is_none());
         assert!(result.get("memo_return").is_none());
 
-        let decoded = decode_pay_envelope(&xdr_b64).unwrap();
+        let decoded = decode_pay_envelope(&xdr_b64, None).unwrap().unwrap();
         assert_eq!(decoded.args, result);
         assert_eq!(decoded.source, SOURCE_G);
         assert_eq!(decoded.destination, DEST_G);

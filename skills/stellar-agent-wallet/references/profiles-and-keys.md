@@ -328,6 +328,7 @@ CLI `pay` and `claim` check the cap in the full pipeline, `--build-only`,
 in the full pipeline. MCP pay, create-account, trustline, and
 claim check it in both prepare and commit. CLI sponsored `accounts create`,
 `trustline`, and every sending `pool init` path also check the cap.
+The total contract transfer cap replaces this cap for a payment to a C address.
 Opaque, fee-bump, and multi-operation staged envelopes are outside this
 coverage. The two SEP-43 transaction tools check the fee the wallet account
 pays, rounded up per operation, against the classic cap.
@@ -1075,7 +1076,9 @@ as an integer from 0 through 4294967295. Zero permits no positive transaction fe
 Presets and enablement insert 1,000,000 stroops when absent; rotation preserves
 explicit values. The rewritten policy requires renewed owner signing.
 The cap covers inclusion, resources, and restoration as one total.
-It does not enable contract payments or add a G/M-only policy minimum.
+It limits the total fee of a payment to a contract address. Protected profiles
+require it in the signed policy. On a standard profile, the profile file also
+decides whether a second endpoint is compared. G/M payments do not need it.
 It also bounds the full fee of SEP-43 transactions that carry a resource fee.
 
 Spending summaries and unsigned `profile policy-check` return

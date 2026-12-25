@@ -222,8 +222,8 @@ pub enum ApprovalError {
     /// The record stays stored unchanged. [`super::attest::record_error`] maps
     /// this to `approval.entry_inconsistent`.
     #[error(
-        "approval record {nonce_redacted} names a payment destination that is not a canonical \
-         G account or M address"
+        "the payment destination of approval record {nonce_redacted} must be a canonical G or M \
+         address for a classic payment, a C address for a contract payment"
     )]
     DestinationRefused {
         /// Redacted approval nonce (first-5-last-5 characters, or the full

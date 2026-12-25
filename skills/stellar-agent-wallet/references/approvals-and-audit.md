@@ -646,8 +646,9 @@ returns `approval.consent_undelivered`.
 
 On standard testnet, a live consumed approval returns
 `policy.approval_consumed`. An entry whose stored payment destination is not a
-canonical G account or M address, or whose payment recovery binding is
-inconsistent, returns `approval.entry_inconsistent`.
+canonical G or M address (classic payment) or C address (contract payment), or
+whose payment recovery binding is inconsistent, returns
+`approval.entry_inconsistent`.
 
 Every other failure,
 such as an expired, missing, or forged approval, returns

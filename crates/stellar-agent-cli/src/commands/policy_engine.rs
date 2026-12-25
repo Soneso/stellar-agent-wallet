@@ -50,7 +50,7 @@ use std::sync::Arc;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{WalletError, WalletStateError};
 use stellar_agent_core::policy::v1::{
-    AccountIdentityView, AccountReservesView, CounterpartyCacheView, PolicyEngineV1,
+    AccountIdentityView, AccountReservesView, CounterpartyCacheView,
 };
 use stellar_agent_core::policy::{Decision, PolicyEngine, ToolValueKind, policy_now_ms};
 use stellar_agent_core::protected::decision::{
@@ -129,7 +129,7 @@ impl std::fmt::Display for EngineLoadError {
 /// policy-window-state FILE, and nothing else; see [`load_v1_policy_engine`].
 ///
 /// - [`PolicyEngineKind::Noop`] returns the authorized Noop engine.
-/// - [`PolicyEngineKind::V1`] → [`load_v1_policy_engine`], shared through `Arc`.
+/// - [`PolicyEngineKind::V1`] → the engine of [`load_v1_policy_engine`]'s policy.
 /// - Any failure for `V1` → `Err(human-readable message)`. The caller MUST
 ///   refuse the value-moving operation (render the error, exit non-zero).
 ///   It MUST NOT fall back to a permissive engine.
@@ -180,18 +180,17 @@ pub(super) fn load_policy_engine(
         )
         .map(|built| LoadedPolicyEngine {
             engine: built.engine,
-            v1: None,
+            verified: None,
         })
         .map_err(|error| EngineLoadError {
             code: common_build_error_code(&error, "policy.engine_unavailable"),
             message: format!("{error}; {verb} refuses (fail closed)"),
         }),
         PolicyEngineKind::V1 => {
-            let v1 = load_v1_policy_engine(verb, profile, requested_profile_name)?;
-            let engine: Arc<dyn PolicyEngine> = Arc::clone(&v1) as Arc<dyn PolicyEngine>;
+            let verified = load_v1_policy_engine(verb, profile, requested_profile_name)?;
             Ok(LoadedPolicyEngine {
-                engine,
-                v1: Some(v1),
+                engine: verified.engine(),
+                verified: Some(verified),
             })
         }
         _ => Err(
@@ -267,7 +266,7 @@ pub(super) fn load_v1_policy_engine(
     verb: &str,
     profile: &stellar_agent_core::profile::schema::Profile,
     requested_profile_name: &str,
-) -> Result<Arc<PolicyEngineV1>, EngineLoadError> {
+) -> Result<VerifiedPolicy, EngineLoadError> {
     let owner = resolve_owner_key(verb, profile)?;
 
     // The CLI selects no profile for installation verification, so no profile
@@ -297,16 +296,12 @@ pub(super) fn load_v1_policy_engine(
             message: build_error_message(error, verb, &owner.policy_path),
         }
     })?;
-    built
-        .verified
-        .map(|verified| verified.engine())
-        .ok_or_else(|| {
-            format!(
-                "policy.engine is 'v1' but no verified policy was built; {verb} refuses \
-                 (fail closed)"
-            )
-            .into()
-        })
+    built.verified.ok_or_else(|| {
+        format!(
+            "policy.engine is 'v1' but no verified policy was built; {verb} refuses (fail closed)"
+        )
+        .into()
+    })
 }
 
 /// The owner public key a V1 engine verifies its signed policy under, and
@@ -1071,7 +1066,7 @@ pub(super) fn evaluate_value_moving_policy_with_value(
 /// Mirrors the MCP `stellar_sep43_sign_transaction` / `stellar_sep43_sign_auth_entry`
 /// opaque-signing posture exactly: builds a [`stellar_agent_core::policy::ToolDescriptor`] with
 /// `value_kind: ToolValueKind::OpaqueSign` (NOT `MovesValue`, because
-/// [`PolicyEngineV1`]'s population guard debug-asserts a `MovesValue`
+/// `PolicyEngineV1`'s population guard debug-asserts a `MovesValue`
 /// descriptor always carries a resolved [`stellar_agent_core::policy::v1::ValueClass::Value`],
 /// so an opaque call must use the `OpaqueSign` tool-kind instead) and
 /// evaluates through [`PolicyEngine::evaluate_with_value_full`] with
@@ -1137,6 +1132,7 @@ mod tests {
         reason = "test-only fixture construction"
     )]
 
+    use stellar_agent_core::policy::v1::PolicyEngineV1;
     use stellar_agent_core::profile::schema::{PolicyEngineKind, Profile};
 
     use super::*;
@@ -3042,6 +3038,7 @@ decision = "allow"
             unvalued: Some(stellar_agent_core::policy::v1::OpaqueReason::UnvaluedContractCall),
             audit: None,
             now_ms: stellar_agent_core::timefmt::now_unix_ms().unwrap(),
+            sac_payment: None,
         }
     }
 

@@ -24,7 +24,7 @@ use stellar_agent_network::checked::CheckedConsumer;
 use stellar_agent_network::fees::ClassicFeeChoice;
 use stellar_agent_network::operation_entry::{
     self, ApprovalAttempt, ClassicEntry, CommitEntry, CommitPreview, ConsentAdmission,
-    EnvelopeFacts, IdentityFacts, IntentBaseFacts, OpenedEntry, Preparation,
+    IdentityFacts, IntentBaseFacts, OpenedEntry, Preparation,
 };
 use stellar_agent_network::policy_state::{
     ApprovalRecorder, ApprovalStatus, ApprovalView, BusinessId, OperationHandle, OperationId,
@@ -60,7 +60,7 @@ enum ClassicPreparation {
 }
 
 /// The source, fee choice and memo of a canonical preparation, with the
-/// digest and signed fee cap of the policy its admission verified.
+/// digest and fee caps of the policy its admission verified.
 #[derive(Debug)]
 struct CanonicalBase {
     source: String,
@@ -68,6 +68,7 @@ struct CanonicalBase {
     memo: stellar_agent_core::approval::MemoFact,
     policy_digest: [u8; 32],
     signed_fee_cap: Option<u32>,
+    contract_fee_cap: Option<u32>,
 }
 
 /// The envelope, protocol nonce and nonce expiry a classic commit presents,
@@ -98,9 +99,9 @@ pub(super) enum CommitRoute<'a, 'g> {
 pub(super) struct PreparedEnvelope {
     /// The unsigned envelope in base64.
     pub(super) xdr: String,
-    /// The facts read from a stored envelope; `None` for the envelope the
-    /// call just built, whose facts the call computed itself.
-    pub(super) stored: Option<EnvelopeFacts>,
+    /// Whether the envelope is the one a record holds instead of the one the
+    /// call just built.
+    pub(super) stored: bool,
     /// The retained operation's waiting deadline, when an operation exists.
     pub(super) waiting_end: Option<u64>,
     /// The ID of the winning retained operation.
@@ -1028,6 +1029,7 @@ impl WalletServer {
             memo,
             policy_digest: base.policy_digest,
             signed_fee_cap: base.signed_fee_cap,
+            contract_fee_cap: base.contract_fee_cap,
         };
         let entry = self
             .operation_step(|recorder| {
@@ -1074,6 +1076,7 @@ impl WalletServer {
             policy_digest: canonical.policy_digest,
             signed_fee_cap: canonical.signed_fee_cap,
             profile_fee_cap: profile.classic_max_fee_per_op_stroops,
+            contract_fee_cap: canonical.contract_fee_cap,
             fee_choice: canonical.fee_choice,
             memo: canonical.memo.clone(),
         };
@@ -1094,11 +1097,10 @@ impl WalletServer {
     /// The envelope a classic preparation under `operation` returns.
     ///
     /// `candidate` is the stored envelope of a waiting record or the envelope
-    /// the call just built. A stored envelope returns with the facts read from
-    /// it, and a built one returns once the record that binds it is open. A
-    /// record another call opened between the lookup and this open answers as
-    /// the lookup would have. Without an operation `candidate` returns as it
-    /// is.
+    /// the call just built. A stored envelope returns marked as stored, and a
+    /// built one returns once the record that binds it is open. A record
+    /// another call opened between the lookup and this open answers as the
+    /// lookup would have. Without an operation `candidate` returns as it is.
     ///
     /// # Errors
     ///
@@ -1116,29 +1118,25 @@ impl WalletServer {
         let Some(operation) = operation else {
             return Ok(PreparedEnvelope {
                 xdr: candidate,
-                stored: None,
+                stored: false,
                 waiting_end: None,
                 operation_id: None,
                 handle: None,
             });
         };
-        let stored = |xdr: &str, handle: &OperationHandle| {
-            operation_entry::envelope_facts(xdr)
-                .map(|facts| PreparedEnvelope {
-                    xdr: xdr.to_owned(),
-                    stored: Some(facts),
-                    waiting_end: Some(handle.waiting_expires_at_ms()),
-                    operation_id: Some(*handle.id().as_bytes()),
-                    handle: Some(handle.clone()),
-                })
-                .map_err(|error| refusal(&error))
+        let envelope = |xdr: String, stored, handle: OperationHandle| PreparedEnvelope {
+            xdr,
+            stored,
+            waiting_end: Some(handle.waiting_expires_at_ms()),
+            operation_id: Some(*handle.id().as_bytes()),
+            handle: Some(handle),
         };
         if let Some(handle) = &operation.resume
             && handle.envelope_xdr() == Some(candidate.as_str())
             && (handle.intent().kind() == SlotKind::Envelope
                 || matches!(operation.preparation, ClassicPreparation::Staged(_)))
         {
-            return stored(&candidate, handle);
+            return Ok(envelope(candidate, true, handle.clone()));
         }
         // An operation without its binding opens no record, so no envelope
         // returns for it.
@@ -1159,16 +1157,12 @@ impl WalletServer {
             )
         })?;
         match entry {
-            OpenedEntry::Resume(handle) => match handle.envelope_xdr() {
-                Some(opened) if opened != candidate => stored(opened, &handle),
-                _ => Ok(PreparedEnvelope {
-                    xdr: candidate,
-                    stored: None,
-                    waiting_end: Some(handle.waiting_expires_at_ms()),
-                    operation_id: Some(*handle.id().as_bytes()),
-                    handle: Some(handle),
-                }),
-            },
+            OpenedEntry::Resume(handle) => {
+                let opened = handle.envelope_xdr().filter(|xdr| *xdr != candidate);
+                let stored = opened.is_some();
+                let xdr = opened.map_or(candidate, str::to_owned);
+                Ok(envelope(xdr, stored, handle))
+            }
             OpenedEntry::Replay(view) => Err(replay_result(&view)),
         }
     }

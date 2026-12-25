@@ -19,6 +19,9 @@ use std::{collections::HashMap, sync::Arc};
 use rmcp::ErrorData;
 use serde_json::Value;
 use stellar_agent_core::classic_address::require_account_id;
+use stellar_agent_core::envelope_decode::{
+    EnvelopeDecodeError, decode_authoritative_args, decode_pay_args_with_context,
+};
 use stellar_agent_core::error::{WalletError, WalletStateError};
 use stellar_agent_core::observability::redact_strkey_first5_last5 as redact_account_id_value;
 use stellar_agent_core::payment_accounts::PaymentAccount;
@@ -32,6 +35,7 @@ use stellar_agent_core::protected::decision::{
     EvaluationScope, ProtectedDecision, ProtectedEvaluationRequest, ProtectedRefusal,
     evaluate_protected_in_snapshot,
 };
+use stellar_agent_core::sac_payment::{SacPaymentContext, is_canonical_contract};
 use stellar_agent_core::wallet::WalletLifecycleError;
 use stellar_agent_nonce::{
     Nonce, NonceError, NonceMint, NonceVerifyHmacOnlyRequest, ReplayWindow, ToolCatalogue,
@@ -600,27 +604,49 @@ pub(super) fn validate_g_strkey(value: &str, field_label: &str) -> Result<(), Er
     Ok(())
 }
 
-/// Validates a payment destination as a `G...` or `M...` strkey, naming
-/// `field_label` in the refusal.
-///
-/// The returned address keeps the input string and its mux ID; ledger reads
-/// use its base account.
+/// Validates a payment destination as a `G...`, `M...` or `C...` strkey,
+/// naming `field_label` in the refusal.
 ///
 /// # Errors
 ///
 /// Returns `rmcp::ErrorData::invalid_params` for any other input. The refusal
-/// carries the [`validate_g_strkey`] text and states that an M-strkey is also
-/// accepted. The input itself never appears in the refusal.
+/// carries the [`validate_g_strkey`] text and states that an M-strkey and a
+/// C-strkey are also accepted. The input itself never appears in the refusal.
 pub(super) fn validate_payment_destination(
     value: &str,
     field_label: &'static str,
-) -> Result<PaymentAccount, ErrorData> {
-    PaymentAccount::parse(value).map_err(|_| {
+) -> Result<(), ErrorData> {
+    if is_canonical_contract(value) {
+        return Ok(());
+    }
+    PaymentAccount::parse(value).map(drop).map_err(|_| {
         let detail = validate_g_strkey(value, field_label)
             .err()
             .map_or_else(String::new, |err| err.message.into_owned());
-        ErrorData::invalid_params(format!("{detail}; an M-strkey is also accepted"), None)
+        ErrorData::invalid_params(
+            format!("{detail}; an M-strkey or C-strkey is also accepted"),
+            None,
+        )
     })
+}
+
+/// Decodes the authoritative arguments of a commit of `tool`. A payment to a
+/// contract address decodes only as the verified transfer of `contract`.
+///
+/// # Errors
+///
+/// The outer error is the business refusal of a contract call, which ends the
+/// call on every profile. The inner error is an envelope that does not decode.
+pub(super) fn decode_commit_args(
+    envelope_xdr: &str,
+    tool: &'static str,
+    contract: Option<&SacPaymentContext>,
+) -> Result<Result<Value, EnvelopeDecodeError>, rmcp::model::CallToolResult> {
+    if tool == "stellar_pay_commit" {
+        return decode_pay_args_with_context(envelope_xdr, contract)
+            .map_err(|refusal| ledger_err_result(&refusal.into()));
+    }
+    Ok(decode_authoritative_args(envelope_xdr, tool))
 }
 
 /// The text of an asset refusal at the MCP boundary: `"<prefix>: <code>"`,
@@ -810,7 +836,7 @@ impl<'a> ClassicCommit<'a> {
         source: &'a str,
         envelope: &str,
     ) -> Result<Self, rmcp::model::CallToolResult> {
-        let facts = stellar_agent_network::operation_entry::envelope_facts(envelope)
+        let facts = stellar_agent_network::operation_entry::envelope_facts(envelope, None)
             .map_err(|error| ledger_err_result(&error))?;
         Ok(Self {
             bounds: CommitBounds::Replay,
@@ -855,14 +881,20 @@ impl<'a> ClassicCommit<'a> {
     ) -> Result<String, rmcp::model::CallToolResult> {
         let rebuilt = builder.build().map_err(commit_path_error_result)?;
         if rebuilt != envelope_xdr {
-            return Err(business_error_result(
-                "simulation.divergence",
-                "re-built envelope does not match presented envelope_xdr; \
-                 re-simulate to obtain a fresh envelope",
-            ));
+            return Err(stale_envelope_result());
         }
         Ok(rebuilt)
     }
+}
+
+/// The refusal of a presented envelope the account's sequence or the caller's
+/// terms no longer give.
+pub(super) fn stale_envelope_result() -> rmcp::model::CallToolResult {
+    business_error_result(
+        "simulation.divergence",
+        "re-built envelope does not match presented envelope_xdr; \
+         re-simulate to obtain a fresh envelope",
+    )
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2456,14 +2488,16 @@ pub(super) fn payment_recovery_wire_error(
 }
 
 /// Returns the wire error for a pending approval whose stored payment
-/// destination is not a canonical G account or M address.
+/// destination is not the address its record requires: a G or M address for a
+/// classic payment, a C address for a contract payment.
 ///
 /// The entry stays stored; no attestation over it admits a send.
 fn approval_inconsistent_error() -> rmcp::model::CallToolResult {
     business_error_result(
         "approval.entry_inconsistent",
-        "this pending approval names a payment destination that is not a canonical G account \
-         or M address; simulate the action again to request a fresh approval",
+        "this pending approval does not name the destination it requires: a canonical G or M \
+         address for a classic payment, a C address for a contract payment; simulate the action \
+         again to request a fresh approval",
     )
 }
 
@@ -3377,36 +3411,36 @@ impl WalletServer {
 
     /// Evaluates the paired commit before an admitted preparation persists approval.
     /// Protected policy uses the tighter evaluated lifetime and refuses undecodable or denied actions.
+    /// A contract call other than the verified payment of `contract` refuses on every profile.
+    /// The commit's decoded arguments return with the outcome.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the paired commit binds the preparation's envelope, asset and views"
+    )]
     pub(super) async fn paired_commit_outcome(
         &self,
         outcome: DispatchOutcome,
         envelope_xdr: &str,
+        contract: Option<&SacPaymentContext>,
         commit_tool: &'static str,
         chain_id: &str,
         account_view: Option<&dyn stellar_agent_core::policy::v1::AccountReservesView>,
         identity_view: Option<&dyn stellar_agent_core::policy::v1::AccountIdentityView>,
-    ) -> Result<DispatchOutcome, ToolError> {
+    ) -> Result<(DispatchOutcome, Result<Value, EnvelopeDecodeError>), ToolError> {
         let protected = self.protected();
+        let mut decoded = decode_commit_args(envelope_xdr, commit_tool, contract)?;
+        if let Ok(args) = &mut decoded {
+            args["chain_id"] = Value::String(chain_id.to_owned());
+        }
         if !protected && !matches!(outcome, DispatchOutcome::Allow(_)) {
-            return Ok(outcome);
+            return Ok((outcome, decoded));
         }
-        // A contract transfer carries no asset context here, so it refuses
-        // terminally rather than keeping the preparation's outcome.
-        if commit_tool == "stellar_pay_commit"
-            && let Err(reason) =
-                stellar_agent_core::sac_payment::refuse_contract_transfer(envelope_xdr, None)
-        {
-            return Err(ToolError::Business(ledger_err_result(&reason.into())));
-        }
-        let mut commit_args = match stellar_agent_core::envelope_decode::decode_authoritative_args(
-            envelope_xdr,
-            commit_tool,
-        ) {
+        let commit_args = match &decoded {
             Ok(args) => args,
             Err(err) => {
                 tracing::debug!(
                     tool = commit_tool,
-                    error_kind = envelope_decode_error_kind(&err),
+                    error_kind = envelope_decode_error_kind(err),
                     "paired commit arguments cannot be decoded"
                 );
                 return if protected {
@@ -3415,17 +3449,16 @@ impl WalletServer {
                         "paired commit envelope cannot be decoded",
                     )))
                 } else {
-                    Ok(outcome)
+                    Ok((outcome, decoded))
                 };
             }
         };
-        commit_args["chain_id"] = Value::String(chain_id.to_owned());
         let snapshot = outcome.snapshot()?;
         let now_ms = snapshot.policy.now_ms();
         let evaluation = match self
             .evaluate_policy_in_snapshot(
                 commit_tool,
-                &commit_args,
+                commit_args,
                 chain_id,
                 None,
                 account_view,
@@ -3436,17 +3469,18 @@ impl WalletServer {
         {
             Ok(evaluation) => evaluation,
             Err(error) if protected => return Err(error),
-            Err(_) => return Ok(outcome),
+            Err(_) => return Ok((outcome, decoded)),
         };
         // The commit's own approval requirement governs a tie.
-        stricter_outcome(
+        let outcome = stricter_outcome(
             outcome,
             evaluation,
             now_ms,
             protected,
             CommitSide::Evaluation,
             commit_tool == "stellar_pay_commit",
-        )
+        )?;
+        Ok((outcome, decoded))
     }
 
     /// The outcome that governs a commit: the stricter of the commit's own
@@ -4128,7 +4162,7 @@ pub(super) async fn commit_envelope_and_verify_nonce(
         nonce_mint,
         replay_window,
         nonce,
-        envelope_xdr,
+        envelope_xdr.as_bytes(),
         expires_at_unix_ms,
         chain_id,
         tool_name,
@@ -4141,6 +4175,9 @@ pub(super) async fn commit_envelope_and_verify_nonce(
 
 /// Authenticates original preparation bytes and checks the rebuilt candidate's
 /// timing after the replay wait. The candidate contains no replacement nonce facts.
+/// `subject` holds the bytes the nonce was minted for: the envelope text, or the
+/// subject of [`stellar_agent_network::sac_payment::sac_payment_nonce_subject`]
+/// for a contract payment.
 #[allow(
     clippy::too_many_arguments,
     reason = "original proof plus checked candidate timing"
@@ -4149,7 +4186,7 @@ pub(super) async fn commit_envelope_and_verify_nonce_with_candidate(
     nonce_mint: &Arc<NonceMint>,
     replay_window: &TokioMutex<ReplayWindow>,
     nonce: &Nonce,
-    envelope_xdr: &str,
+    subject: &[u8],
     expires_at_unix_ms: u64,
     chain_id: &str,
     tool_name: &'static str,
@@ -4161,14 +4198,14 @@ pub(super) async fn commit_envelope_and_verify_nonce_with_candidate(
     // must not block the Tokio executor).
     let nonce_mint_clone = Arc::clone(nonce_mint);
     let nonce_for_hmac = nonce.clone();
-    let envelope_bytes = envelope_xdr.as_bytes().to_vec();
+    let subject_bytes = subject.to_vec();
     let expires_at = expires_at_unix_ms;
     let chain_id_for_hmac = chain_id.to_owned();
 
     let hmac_result = tokio::task::spawn_blocking(move || {
         nonce_mint_clone.verify_hmac_only(NonceVerifyHmacOnlyRequest {
             nonce: &nonce_for_hmac,
-            envelope_xdr: &envelope_bytes,
+            envelope_xdr: &subject_bytes,
             expiry_unix_ms: expires_at,
             tool_name,
             chain_id: &chain_id_for_hmac,
@@ -4714,8 +4751,9 @@ pub(super) async fn verify_attestation_subject_gate(
         return Err(approval_consumed_error());
     }
 
-    // 5d. A stored payment destination must be a canonical G account or M
-    //     address before the entry admits anything.
+    // 5d. The stored destination of a classic payment must be a canonical G
+    //     or M address, that of a contract payment a C address, before the
+    //     entry admits anything.
     if stellar_agent_core::approval::verify_stored_destination(&entry.kind).is_err() {
         tracing::debug!(
             nonce = %approval_nonce_str,
@@ -6801,7 +6839,9 @@ pub(crate) mod tests {
             StellarAgentHomeGuard, keyring_mock,
             sandbox::StateSandbox,
             signed_envelope::{account_id_for_seed, get_network_result, send_transaction_hash_hex},
-            xdr_fixtures::{account_entry_xdr_with_seq, account_ledger_key_xdr},
+            xdr_fixtures::{
+                account_entry_xdr_with_seq, account_ledger_key_xdr, sac_payment_answer,
+            },
         };
         use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers::method};
 
@@ -6839,6 +6879,8 @@ pub(crate) mod tests {
         }
 
         pub(crate) const ACCOUNT_SEQUENCE: i64 = 100;
+        /// The resource fee of a payment through an asset contract.
+        pub(crate) const SAC_RESOURCE_FEE: u32 = 40_000;
         const FLOOR_MIN_STROOPS: i64 = 50_000_000;
         const HEALTHY_BALANCE_STROOPS: i64 = 100_000_000;
         const BELOW_FLOOR_BALANCE_STROOPS: i64 = 40_000_000;
@@ -6890,6 +6932,11 @@ pub(crate) mod tests {
 
             /// The result of the request `body`, or `None` for an unknown method.
             fn result(&self, body: &Value) -> Option<Value> {
+                let contract =
+                    sac_payment_answer(body["method"].as_str()?, body, SAC_RESOURCE_FEE, 2000);
+                if contract.is_some() {
+                    return contract;
+                }
                 let now_s = stellar_agent_network::clock::now_ms().unwrap() / 1_000;
                 let fees = json!({
                     "max": "100", "min": "100", "mode": "100", "p10": "100", "p20": "100",
@@ -8370,6 +8417,7 @@ pub(crate) mod tests {
                     ),
                 }),
                 envelope.envelope_xdr(),
+                None,
                 "stellar_pay_commit",
                 "stellar:testnet",
                 None,
@@ -8377,7 +8425,7 @@ pub(crate) mod tests {
             )
             .await;
         match decoded {
-            Ok(DispatchOutcome::RequireApproval(approval)) => {
+            Ok((DispatchOutcome::RequireApproval(approval), _)) => {
                 assert_eq!(approval.request.nonce, "commit-nonce");
                 assert_eq!(approval.now_ms, Some(captured_ms));
                 assert_eq!(approval.governing_ttl_ms, 120_000);
@@ -8395,6 +8443,7 @@ pub(crate) mod tests {
                     snapshot: None,
                 }),
                 "not-an-envelope",
+                None,
                 "stellar_pay_commit",
                 "stellar:testnet",
                 None,
@@ -8404,13 +8453,16 @@ pub(crate) mod tests {
         assert!(
             matches!(
                 undecodable,
-                Ok(DispatchOutcome::Allow(AllowOutcome {
-                    value_effects: None,
-                    governing_ttl_ms: 600_000,
-                    now_ms: None,
-                    decision: None,
-                    snapshot: None,
-                }))
+                Ok((
+                    DispatchOutcome::Allow(AllowOutcome {
+                        value_effects: None,
+                        governing_ttl_ms: 600_000,
+                        now_ms: None,
+                        decision: None,
+                        snapshot: None,
+                    }),
+                    Err(_)
+                ))
             ),
             "an undecodable envelope leaves the outcome unchanged, got {undecodable:?}"
         );
@@ -8418,8 +8470,9 @@ pub(crate) mod tests {
         assert_eq!(
             protected
                 .paired_commit_outcome(
-                    undecodable.unwrap(),
+                    undecodable.unwrap().0,
                     "not-an-envelope",
+                    None,
                     "stellar_pay_commit",
                     "stellar:testnet",
                     None,
@@ -8432,49 +8485,64 @@ pub(crate) mod tests {
         );
     }
 
-    /// A contract transfer never keeps the preparation's outcome: the paired
-    /// commit refuses it terminally off mainnet, where an undecodable
-    /// envelope would keep the Allow.
+    /// A contract call other than the verified payment never keeps the
+    /// preparation's outcome: the paired commit refuses it terminally on a
+    /// standard profile, where an undecodable envelope would keep the outcome.
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
-    async fn paired_commit_outcome_refuses_a_contract_transfer() {
+    async fn paired_commit_outcome_refuses_another_contract_call() {
         use stellar_xdr::WriteXdr as _;
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let server = make_server_with_engine(MockPolicyEngine::returns(Ok(Decision::Allow)));
-        let context = stellar_agent_core::sac_payment::SacPaymentContext::new(
+        let context = SacPaymentContext::new(
             stellar_agent_core::profile::caip2::Caip2::Testnet,
             stellar_agent_core::approval::IntentAsset::Native,
         )
         .unwrap();
-        let envelope = stellar_xdr::TransactionEnvelope::Tx(
-            stellar_agent_core::approval::fixtures::sac_transfer(&context),
-        )
-        .to_xdr_base64(stellar_xdr::Limits::none())
-        .unwrap();
-        let outcome = server
-            .paired_commit_outcome(
-                DispatchOutcome::Allow(AllowOutcome {
-                    value_effects: None,
-                    governing_ttl_ms: 600_000,
-                    now_ms: None,
-                    decision: None,
-                    snapshot: None,
-                }),
-                &envelope,
-                "stellar_pay_commit",
-                "stellar:testnet",
-                None,
-                None,
-            )
-            .await;
-        assert_eq!(
-            outcome.err().map(|error| error.code()),
-            Some("validation.contract_payment_invalid".to_owned()),
-            "contract transfer refuses terminally"
-        );
+        let mut envelope = stellar_agent_core::approval::fixtures::sac_transfer(&context);
+        let mut operations = envelope.tx.operations.to_vec();
+        let stellar_xdr::OperationBody::InvokeHostFunction(host) = &mut operations[0].body else {
+            panic!("a contract call");
+        };
+        let stellar_xdr::HostFunction::InvokeContract(invoke) = &mut host.host_function else {
+            panic!("a contract call");
+        };
+        invoke.function_name = stellar_xdr::ScSymbol("approve".try_into().unwrap());
+        envelope.tx.operations = operations.try_into().unwrap();
+        let envelope = stellar_xdr::TransactionEnvelope::Tx(envelope)
+            .to_xdr_base64(stellar_xdr::Limits::none())
+            .unwrap();
+        let allowed = DispatchOutcome::Allow(AllowOutcome {
+            value_effects: None,
+            governing_ttl_ms: 600_000,
+            now_ms: None,
+            decision: None,
+            snapshot: None,
+        });
+        let approval =
+            DispatchOutcome::RequireApproval(ApprovalRequest::new("nonce".into(), 600).into());
+        for prepared in [allowed, approval] {
+            let label = format!("{prepared:?}");
+            let outcome = server
+                .paired_commit_outcome(
+                    prepared,
+                    &envelope,
+                    Some(&context),
+                    "stellar_pay_commit",
+                    "stellar:testnet",
+                    None,
+                    None,
+                )
+                .await;
+            assert_eq!(
+                outcome.err().map(|error| error.code()),
+                Some("validation.contract_payment_invalid".to_owned()),
+                "another contract call refuses terminally after {label}"
+            );
+        }
     }
 
     #[test]
@@ -12211,6 +12279,7 @@ pub(crate) mod tests {
                     .paired_commit_outcome(
                         outcome,
                         f.envelope.envelope_xdr(),
+                        None,
                         "stellar_pay_commit",
                         "stellar:mainnet",
                         None,
@@ -12221,7 +12290,7 @@ pub(crate) mod tests {
                     paired.is_ok(),
                     "captured state must still permit the pair: {paired:?}"
                 );
-                let paired = paired.unwrap();
+                let paired = paired.unwrap().0;
                 *f.on_window_key_read.lock().unwrap() = None;
                 drop(next_time);
                 assert!(Arc::ptr_eq(paired.snapshot().unwrap(), &snapshot));
@@ -12301,13 +12370,15 @@ pub(crate) mod tests {
                 .paired_commit_outcome(
                     outcome,
                     f.envelope.envelope_xdr(),
+                    None,
                     "stellar_pay_commit",
                     "stellar:mainnet",
                     None,
                     None,
                 )
                 .await
-                .unwrap();
+                .unwrap()
+                .0;
             let DispatchOutcome::Allow(allowed) = &paired else {
                 panic!("an allowed pair stays allowed: {paired:?}")
             };
@@ -12881,6 +12952,79 @@ pub(crate) mod tests {
             }
         }
 
+        /// The paired commit of a contract payment is evaluated on its verified
+        /// facts in the preparation's snapshot: the commit rule, which lists no
+        /// C address, denies what the preparation's rule allows.
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(clock)]
+        #[serial_test::serial]
+        async fn paired_commit_outcome_evaluates_a_verified_contract_payment() {
+            use stellar_agent_core::approval::protected_fixtures::with_contract_payments;
+            use stellar_xdr::WriteXdr as _;
+            let context = SacPaymentContext::new(
+                stellar_agent_core::profile::caip2::Caip2::Mainnet,
+                stellar_agent_core::approval::IntentAsset::Native,
+            )
+            .unwrap();
+            let envelope = stellar_xdr::TransactionEnvelope::Tx(
+                stellar_agent_core::approval::fixtures::sac_transfer(&context),
+            )
+            .to_xdr_base64(stellar_xdr::Limits::none())
+            .unwrap();
+            let contract = stellar_strkey::Contract([2; 32]).to_string().to_string();
+            let args = serde_json::json!({
+                "source": stellar_strkey::ed25519::PublicKey([1; 32]).to_string().as_str(),
+                "destination": contract,
+                "amount_stroops": "1",
+                "asset": "XLM",
+                "total_fee_stroops": 500_100,
+                "sequence_number": 77,
+                "memo_kind": "none",
+                "memo": null,
+                "chain_id": "stellar:mainnet",
+            });
+            for commit_allows in [true, false] {
+                let f = Fixture::new(|raw| {
+                    let raw = with_contract_payments(&raw, &contract, 100_000);
+                    if commit_allows {
+                        return raw;
+                    }
+                    let commit = raw.find("\"stellar_pay_commit\"").unwrap();
+                    let (before, rule) = raw.split_at(commit);
+                    format!(
+                        "{before}{}",
+                        rule.replacen(
+                            &*contract,
+                            stellar_agent_core::approval::protected_fixtures::ALLOWED_DESTINATION,
+                            1
+                        )
+                    )
+                });
+                let prepared = f
+                    .server
+                    .dispatch_gate("stellar_pay", &args, "stellar:mainnet")
+                    .await
+                    .unwrap();
+                let paired = f
+                    .server
+                    .paired_commit_outcome(
+                        prepared,
+                        &envelope,
+                        Some(&context),
+                        "stellar_pay_commit",
+                        "stellar:mainnet",
+                        None,
+                        None,
+                    )
+                    .await;
+                assert_eq!(
+                    paired.err().map(|error| error.code()),
+                    (!commit_allows).then(|| "policy.deny.counterparty_denied".to_owned())
+                );
+            }
+        }
+
         #[tokio::test]
         #[serial_test::serial(keyring)]
         #[serial_test::serial(clock)]
@@ -12957,6 +13101,7 @@ pub(crate) mod tests {
                 .paired_commit_outcome(
                     outcome,
                     "broken",
+                    None,
                     "stellar_pay_commit",
                     "stellar:mainnet",
                     None,
@@ -13092,6 +13237,7 @@ pub(crate) mod tests {
                     .paired_commit_outcome(
                         prepare,
                         f.envelope.envelope_xdr(),
+                        None,
                         "stellar_pay_commit",
                         "stellar:mainnet",
                         None,
@@ -13388,6 +13534,9 @@ pub(crate) mod tests {
         /// What the RPC double answers, switched by a test, and what it saw.
         #[derive(Default)]
         pub(crate) struct RpcControl {
+            /// The resource fee of a payment through an asset contract. Zero
+            /// gives such a payment no answers of its own.
+            pub sac_resource_fee: AtomicU32,
             /// Protocol override; zero uses the fixture's supported default.
             pub protocol: AtomicU32,
             /// Every simulation envelope, including the unsigned request.
@@ -13397,7 +13546,7 @@ pub(crate) mod tests {
             /// Every envelope a `sendTransaction` carried.
             sent: std::sync::Mutex<Vec<String>>,
             /// The ledger at each `sendTransaction`.
-            state_at_send: std::sync::Mutex<Vec<serde_json::Value>>,
+            pub state_at_send: std::sync::Mutex<Vec<serde_json::Value>>,
             /// The ledger at each signed `simulateTransaction`.
             state_at_signed_simulation: std::sync::Mutex<Vec<serde_json::Value>>,
             /// The envelope each signed `simulateTransaction` carried.
@@ -13817,6 +13966,18 @@ pub(crate) mod tests {
                         serde_json::json!({"jsonrpc":"2.0", "id":body["id"], "result":result}),
                     )
                 };
+                let sac_fee = self.control.sac_resource_fee.load(Ordering::SeqCst);
+                if sac_fee != 0
+                    && let Some(result) =
+                        stellar_agent_test_support::xdr_fixtures::sac_payment_answer(
+                            method,
+                            &body,
+                            sac_fee,
+                            latest_ledger,
+                        )
+                {
+                    return answer(result);
+                }
                 let response = match method {
                     "getNetwork" => {
                         let mut result =
@@ -23516,7 +23677,7 @@ pub(super) mod restricted_nonce_tests {
                 &mint,
                 &window,
                 &nonce,
-                "envelope",
+                b"envelope",
                 now + 300_000,
                 "stellar:testnet",
                 "stellar_pay_commit",
@@ -23600,7 +23761,7 @@ pub(super) mod restricted_nonce_tests {
             &mint,
             &window,
             &nonce,
-            "envelope",
+            b"envelope",
             now + 300_000,
             "stellar:testnet",
             "stellar_pay_commit",
@@ -23651,7 +23812,7 @@ pub(super) mod restricted_nonce_tests {
                 &mint,
                 &window,
                 &nonce,
-                "envelope",
+                b"envelope",
                 now + 300_000,
                 "stellar:testnet",
                 "stellar_pay_commit",
@@ -23704,7 +23865,7 @@ pub(super) mod restricted_nonce_tests {
                 &mint,
                 &window,
                 &nonce,
-                "envelope",
+                b"envelope",
                 now + 300_000,
                 "stellar:testnet",
                 "stellar_pay_commit",

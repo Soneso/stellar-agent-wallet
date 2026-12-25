@@ -3021,6 +3021,41 @@ pub(crate) mod tests {
         );
     }
 
+    /// A staged claim refuses every contract call, also a verified transfer,
+    /// before the keyring, any client, any policy and any signer.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_staged_claim_refuses_every_contract_call() {
+        let _zero_config = zero_config();
+        let claimant = EnvSigner::new([0x77; 32], "CLAIM_CONTRACT_CALL_SK");
+        let transfer = crate::commands::pay::tests::contract_transfer_b64(
+            stellar_agent_core::approval::IntentAsset::Native,
+        );
+        for submit in [false, true] {
+            let mut args = claim_args(&claimant, "http://127.0.0.1:9");
+            *(if submit {
+                &mut args.submit_only
+            } else {
+                &mut args.sign_only
+            }) = Some(transfer.clone());
+            let (code, refused, built) = run_counted(&args).await;
+            assert_eq!((code, built), (1, 0), "{refused}");
+            assert_eq!(
+                refused["error"]["code"], "validation.contract_payment_invalid",
+                "{refused}"
+            );
+            assert_eq!(
+                crate::commands::pay::tests::opaque_staged_refusal(
+                    &args.flags(),
+                    Request::Claim(&args.claim(&std::cell::Cell::new(None))),
+                )
+                .await,
+                ("validation.contract_payment_invalid".to_owned(), 0, 0),
+                "no gate entry and no signer"
+            );
+        }
+    }
+
     /// `--submit-only` builds one client: the endpoint check is its first
     /// request and the send goes through it. The submit layer checks it again.
     #[tokio::test]
@@ -6033,7 +6068,7 @@ decision = "allow"
                 .unwrap_or_else(|| panic!("{}", run.envelope));
             assert_eq!(
                 i64::from(
-                    stellar_agent_network::operation_entry::envelope_facts(xdr)
+                    stellar_agent_network::operation_entry::envelope_facts(xdr, None)
                         .unwrap()
                         .total_fee_stroops
                 ),
@@ -6095,7 +6130,14 @@ decision = "allow"
             );
         }
     }
-    async fn staged_policy_result(profile: &Profile, name: &str) -> Result<(), Envelope<()>> {
+    pub(crate) async fn staged_policy_result(
+        profile: &Profile,
+        name: &str,
+        supplied: (
+            &str,
+            Option<&stellar_agent_core::sac_payment::VerifiedSacPayment>,
+        ),
+    ) -> Result<(), Envelope<()>> {
         let loaded = load_policy_engine("claim", &profile.policy.engine, profile, name)
             .map_err(Envelope::from)?;
         minimal_args()
@@ -6109,7 +6151,7 @@ decision = "allow"
             .supplied(
                 &loaded,
                 None,
-                &claim_envelope_b64(),
+                supplied,
                 Request::Claim(&minimal_args().claim(&std::cell::Cell::new(None))),
                 dispatch_pay_gate,
             )
@@ -6141,7 +6183,8 @@ decision = "allow"
                 }
                 let before = state.bytes();
                 if staged {
-                    let result = staged_policy_result(&profile, name).await;
+                    let result =
+                        staged_policy_result(&profile, name, (&claim_envelope_b64(), None)).await;
                     assert_eq!(result.is_ok(), after);
                     if let Err(error) = result {
                         assert_eq!(error.error.unwrap().code, "policy.deny.rate_limit_exceeded");
@@ -6188,7 +6231,7 @@ decision = "allow"
             keyring_core::Error::NoStorageAccess(Box::new(std::io::Error::other("locked"))),
         )
         .unwrap();
-        let err = staged_policy_result(&profile, name)
+        let err = staged_policy_result(&profile, name, (&claim_envelope_b64(), None))
             .await
             .expect_err("unreadable owner keyring must fail closed");
         let detail = err.error.unwrap();
@@ -6215,7 +6258,7 @@ decision = "allow"
             .rpc_url(server.uri())
             .build();
         profile.policy.engine = PolicyEngineKind::Noop;
-        let err = staged_policy_result(&profile, name)
+        let err = staged_policy_result(&profile, name, (&claim_envelope_b64(), None))
             .await
             .expect_err("wrong network must fail checked_client");
         assert_eq!(err.error.unwrap().code, "network.endpoint_network_mismatch");

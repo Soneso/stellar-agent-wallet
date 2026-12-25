@@ -393,7 +393,7 @@ pub(super) async fn run(args: &MulticallArgs) -> i32 {
     // Hydrate persisted window state, then load and verify the signed policy.
     // A load failure refuses; there is no permissive fallback.
     let policy_engine = match load_v1_policy_engine("multicall", &profile, &profile_name) {
-        Ok(engine) => engine,
+        Ok(verified) => verified.engine(),
         Err(msg) => {
             render_json(&Envelope::<()>::err_raw(msg.code(), msg.to_string()));
             return 1;

@@ -416,7 +416,9 @@ pub enum WitnessField {
     Record,
     /// Normalized memo requirement.
     Value,
-    /// Simulation outcome: an error or a restore preamble.
+    /// Simulation outcome: an error, a restore preamble or, for a contract
+    /// payment, an answer other than the approved call, footprint and
+    /// restoration indices.
     SimulationResult,
     /// Number of results and of authorization entries in a simulation.
     AuthorizationCount,

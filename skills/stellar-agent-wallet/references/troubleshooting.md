@@ -100,9 +100,14 @@ amount, asset, or memo before building the transaction.
 | `validation.asset_invalid` | The descriptor is neither `native` or `XLM` nor `CODE:ISSUER` with a 1 to 12 character alphanumeric code and a valid G-strkey issuer. | Fix the descriptor and resend. |
 | `validation.memo_invalid_type` | A hash or return memo is not exactly 64 hex characters, or, on `stellar-agent pay`, a text memo is longer than 28 bytes. The MCP tools refuse a longer text memo as an invalid argument before this check. | Resend a 64-character hex value for a hash or return memo, or shorten the text memo to 28 bytes. |
 | `validation.memo_mutually_exclusive` | More than one memo field is set. The CLI parser refuses two memo flags as `validation.usage_error`. | Send one memo field only. |
-| `validation.contract_payment_unavailable` | The destination is a C contract or W muxed contract, or the envelope is one `transfer(Account, Contract, I128)` invocation proven for the asset argument. Message: "Contract payments are not available on this payment surface." It refuses before any account read, approval, nonce, signing or request. On mainnet the mainnet mode, feature and admission refusals come first. | Pay a G or M account. No payment surface executes a contract payment yet. |
-| `validation.contract_payment_memo_unsupported` | A C contract or W muxed contract destination carries a text, id, hash, or return memo, or a contract transfer envelope carries a memo. Message: "The network rejects a memo on a contract invocation. Use a W address to carry an id on a network at protocol 30 or later. W payments are not available in this implementation." On mainnet the mainnet refusals come first. | Remove the memo; the payment is still refused with `validation.contract_payment_unavailable`. |
-| `validation.contract_payment_invalid` | An envelope holding one `transfer(Account, Contract, I128)` invocation is not proven for the asset argument, or the asset argument is invalid. CLI `--sign-only` and `--submit-only`, MCP and toolset commit, the paired commit evaluation and the mainnet resolver return it. The paired evaluation has no asset, so it always returns this code. Message: "The contract payment facts or fee arithmetic are invalid." On mainnet the mainnet refusals come first. | Pay a G or M account. No payment surface executes a contract payment yet. |
+| `validation.contract_payment_unavailable` | The destination is a W muxed contract address. Message: "Payments to a W muxed contract address are not supported. Pay the C contract address." It refuses before any account read, approval, nonce, signing or request. On mainnet the mainnet mode, feature and admission refusals come first. | Use the C address instead of the W address. |
+| `validation.contract_payment_memo_unsupported` | A C or W destination carries a text, id, hash, or return memo, or a contract transfer envelope carries a memo. Message: "The network rejects a memo on a contract invocation. Remove the memo." On mainnet the mainnet refusals come first. | Remove the memo. |
+| `validation.contract_payment_invalid` | An envelope holds a contract call that is not exactly one transfer of the asset argument to a C address, or the asset argument is invalid. CLI `--sign-only` and `--submit-only`, MCP and toolset commit, the paired commit evaluation and the protected resolver return it. Message: "The contract payment facts or fee arithmetic are invalid." On mainnet the mainnet refusals come first. | The envelope is not one verified transfer. Prepare the payment again. |
+| `validation.asset_contract_not_deployed` | The endpoint returned no live instance of the asset's contract, and the simulation failed. The contract may never have been deployed, or it may not be restorable. Nothing is sent. | Check the asset code and issuer. The payment does not deploy the contract; report it to the operator. |
+| `validation.contract_payment_simulation_invalid` | The simulation failed, or its answer is not one successful transfer with the expected authorization. A balance or trustline that does not cover the amount can cause it. Nothing is sent. | Check the source's balance and trustline, then prepare the payment again. If it persists, report it to the operator. |
+| `validation.contract_payment_footprint` | The transaction names a ledger entry the transfer does not need, names one twice, or has an invalid restoration index. Nothing is sent. | Prepare the payment again. If it persists, report the endpoint to the operator. |
+| `validation.contract_payment_archived_entry` | The transaction restores an archived ledger entry other than the asset's contract instance or the recipient's balance. Nothing is sent. | Prepare the payment again. If it persists, report it to the operator. |
+| `validation.contract_payment_witness_unavailable` | On a protected profile, the evidence of the second endpoint is missing, or it lacks the source account or the simulation of the transfer. Nothing is sent. | Retry the payment. If it persists, report it to the operator, who checks `oracle_provider_url`. |
 
 The two MCP payment tools return the four amount codes as a JSON-RPC
 invalid-params error whose message starts with the code, and
@@ -849,6 +854,8 @@ on a ledger entry the decision uses. The message names the entry and field.
 For the x402 payment tools the entry is the `soroban simulation`, and the field
 is one of `result`, `authorization count`, `credentials`, `address`, `signature`,
 `invocation`, `resource fee ceiling`, `ledger skew`, or `expiration`.
+A payment to a C address can also name the `soroban simulation`, with the field
+`result`, `resource fee ceiling`, or `ledger skew`.
 A witness refusal precedes the payer signature. Authenticated identity exchange
 can already be complete. Re-simulate and retry; report persistent disagreements
 to the operator. Envelope decoding and envelope rebuild also produce this code.
@@ -875,7 +882,8 @@ the signed policy names the asset, so the operator signs it there. Retry after a
 | `fees.percentile_exceeds_cap` | Fee exceeds cap. | Follow the remedy below. |
 | `validation.classic_fee_cap_required` | Protected classic fee cap missing. | Operator sets the signed cap. |
 | `validation.fee_total_overflow` | Pool fee overflows. | Lower the profile fee. |
-| `validation.contract_transfer_fee_exceeded` | A SEP-43 transaction's full fee, resources included, exceeds the contract transfer fee cap. Without a signed cap, the bound is 1,000,000 stroops. | Prepare the transaction again with a lower fee. |
+| `validation.contract_transfer_fee_exceeded` | A SEP-43 transaction's full fee, resources included, exceeds the contract transfer fee cap. On a standard profile without a signed cap, the bound is 1,000,000 stroops. This also applies to payments to a contract address. | Prepare the transaction again with a lower fee. |
+| `validation.contract_transfer_fee_cap_required` | A payment to a C address on a protected profile, and the signed policy sets no total cap. | Operator sets `contract_transfer_max_fee_stroops` in the signed policy. |
 
 ## Memo codes
 

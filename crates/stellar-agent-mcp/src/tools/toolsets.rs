@@ -40,7 +40,9 @@ use rmcp::{
     schemars, serde, tool, tool_router,
 };
 use serde_json::json;
+use stellar_agent_core::profile::ProtectionRequirements;
 use stellar_agent_mcp_macros::mcp_tool_router;
+use stellar_agent_network::payment::contract_context;
 use stellar_agent_toolsets_runtime::{
     GatedInvokeParams, GatedResolveOutcome, PinKey, list_pinned_toolsets,
     resolve_toolset_and_check, resolve_toolset_gated,
@@ -111,24 +113,33 @@ pub struct StellarToolsetInvokeArgs {
 
 /// Resolves payment effects for an outer gate on a standard profile.
 /// Commit effects come from the envelope; preparation uses routed arguments.
+///
+/// A commit envelope with a contract call other than the verified payment of
+/// the routed asset gives its refusal.
 fn toolset_payment_value(
     action: &str,
     args: &serde_json::Value,
     chain: Option<&str>,
-    protected: bool,
+    requirements: ProtectionRequirements,
 ) -> Option<Result<stellar_agent_core::policy::v1::ValueClass, super::common::ToolError>> {
-    use stellar_agent_core::envelope_decode::decode_authoritative_args;
     use stellar_agent_core::policy::v1::value::derive_value_class;
-    if protected {
+    if requirements.is_protected() {
         return None;
     }
     let object = args.as_object()?;
     match action {
-        "stellar_pay_commit" => object
-            .get("envelope_xdr")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|envelope| decode_authoritative_args(envelope, "stellar_pay_commit").ok())
-            .map(|authoritative| Ok(derive_value_class("stellar_pay_commit", &authoritative))),
+        "stellar_pay_commit" => {
+            let tool = "stellar_pay_commit";
+            let envelope = object.get("envelope_xdr")?.as_str()?;
+            let asset = routed_asset(args);
+            let contract = contract_context(requirements.chain(), asset.as_ref());
+            match super::common::decode_commit_args(envelope, tool, contract.as_ref()) {
+                Ok(decoded) => decoded
+                    .ok()
+                    .map(|authoritative| Ok(derive_value_class(tool, &authoritative))),
+                Err(refusal) => Some(Err(super::common::ToolError::Business(refusal))),
+            }
+        }
         "stellar_pay" => {
             let mut merged = object.clone();
             if let Some(chain) = chain.filter(|chain| !chain.is_empty()) {
@@ -575,6 +586,11 @@ fn grant_invocation_facts(authoritative: &serde_json::Value) -> (String, String,
     (destination, asset, amount_stroops)
 }
 
+/// The valid `asset` of a routed payment's raw arguments.
+fn routed_asset(args: &serde_json::Value) -> Option<stellar_agent_network::Asset> {
+    stellar_agent_network::Asset::parse(args.get("asset")?.as_str()?).ok()
+}
+
 /// The contract payment refusal of a routed payment's raw arguments: its
 /// `envelope_xdr` with the context of its `asset`, then its `destination`.
 fn toolset_contract_refusal(
@@ -585,10 +601,9 @@ fn toolset_contract_refusal(
     let memo = ["memo_text", "memo_id", "memo_hash_hex", "memo_return_hex"]
         .iter()
         .any(|key| args.get(key).is_some_and(|value| !value.is_null()));
-    let asset = text("asset").and_then(|asset| stellar_agent_network::Asset::parse(asset).ok());
     stellar_agent_network::payment::contract_intake(
         chain,
-        asset.as_ref(),
+        routed_asset(args).as_ref(),
         text("destination"),
         memo,
         text("envelope_xdr"),
@@ -648,7 +663,12 @@ impl WalletServer {
             "toolset": toolset,
             "action": action,
         });
-        match toolset_payment_value(action, args, chain_id, self.protected()) {
+        match toolset_payment_value(
+            action,
+            args,
+            chain_id,
+            self.security_profile().protection_requirements(),
+        ) {
             Some(Ok(value)) => {
                 self.dispatch_gate_provisional("stellar_toolset_invoke", &args_value, "", value)
                     .await
@@ -838,8 +858,6 @@ impl WalletServer {
         toolsets_root: &std::path::Path,
         outer: Option<super::common::DispatchOutcome>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        use stellar_agent_core::envelope_decode::decode_authoritative_args;
-
         // ── Decode authoritative params from envelope_xdr ─────────────────────
         //
         // The args object MUST contain `envelope_xdr` (produced by stellar_pay).
@@ -901,44 +919,55 @@ impl WalletServer {
                     None,
                 )
             })?;
-        super::pay::parse_asset_and_amount(
+        let (routed, _) = super::pay::parse_asset_and_amount(
             &payment_fields.asset,
             payment_fields.amount,
             payment_fields.amount_in_stroops,
         )?;
 
-        // Decode authoritative args (destination, asset, amount).
-        // Use "stellar_pay_commit" as the tool name: that is the gated tool
-        // this route resolves to, and decode_authoritative_args only accepts
-        // "stellar_pay_commit" / "stellar_create_account_commit".
-        let authoritative_args = decode_authoritative_args(&envelope_xdr, "stellar_pay_commit")
-            .map_err(|e| {
+        // Decode authoritative args (destination, asset, amount) as the gated
+        // tool this route resolves to.
+        let contract = contract_context(self.context.chain_id, Some(&routed));
+        let authoritative_args = match super::common::decode_commit_args(
+            &envelope_xdr,
+            "stellar_pay_commit",
+            contract.as_ref(),
+        ) {
+            Ok(decoded) => decoded.map_err(|e| {
                 rmcp::ErrorData::internal_error(
                     format!("simulation.divergence: envelope_xdr decode failed: {e}"),
                     None,
                 )
-            })?;
+            })?,
+            Err(refusal) => return Ok(refusal),
+        };
 
         use stellar_agent_core::envelope_decode::{
             ClassicOperation, ClassicTransactionKind, classic_summary,
         };
-        if !matches!(
-            classic_summary(&envelope_xdr, ClassicTransactionKind::Payment)
-                .map(|summary| summary.operation),
-            Ok(ClassicOperation::Payment { .. })
-        ) {
+        let (destination, asset, amount_stroops) = grant_invocation_facts(&authoritative_args);
+        // Only the verified contract payment decodes to a C destination.
+        let to_contract = stellar_agent_core::sac_payment::is_canonical_contract(&destination);
+        if !to_contract
+            && !matches!(
+                classic_summary(&envelope_xdr, ClassicTransactionKind::Payment)
+                    .map(|summary| summary.operation),
+                Ok(ClassicOperation::Payment { .. })
+            )
+        {
             return Ok(super::common::business_error_result(
                 "simulation.divergence",
                 "toolset_gated envelope_xdr decode: sign-payment needs one payment operation",
             ));
         }
-        let (destination, asset, amount_stroops) = grant_invocation_facts(&authoritative_args);
 
-        // Validate: the destination is a G or M classic account. The parser
+        // Validate any other destination as a G or M classic account. The parser
         // checks the base32 checksum and version byte. An M destination keeps
         // its full string: a G grant covers it, and an M grant covers only its
-        // exact key and ID.
-        if stellar_agent_core::payment_accounts::PaymentAccount::parse(&destination).is_err() {
+        // exact key and ID. A C grant covers only its exact contract.
+        if !to_contract
+            && stellar_agent_core::payment_accounts::PaymentAccount::parse(&destination).is_err()
+        {
             return Err(rmcp::ErrorData::internal_error(
                 "simulation.divergence: envelope_xdr did not yield a valid G-strkey or M-strkey \
                  destination",
@@ -1657,25 +1686,35 @@ mod tests {
 
     #[test]
     fn raw_payment_facts_are_provisional_only_on_standard_testnet() {
+        let testnet = stellar_agent_core::profile::caip2::Caip2::Testnet;
+        let [standard, protected] = [
+            None,
+            Some(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent),
+        ]
+        .map(|setting| {
+            stellar_agent_core::profile::ProtectionRequirements::derive(testnet, setting).unwrap()
+        });
         let args = serde_json::json!({
             "source": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
             "destination": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
             "asset": "native", "amount_in_stroops": "10",
         });
         assert!(
-            super::toolset_payment_value("stellar_pay", &args, Some("stellar:mainnet"), true)
+            super::toolset_payment_value("stellar_pay", &args, Some("stellar:mainnet"), protected)
                 .is_none()
         );
         let value =
-            super::toolset_payment_value("stellar_pay", &args, Some("stellar:testnet"), false);
+            super::toolset_payment_value("stellar_pay", &args, Some("stellar:testnet"), standard);
         assert!(
             matches!(value, Some(Ok(stellar_agent_core::policy::v1::ValueClass::Value(ref effects))) if effects.legs()[0].amount == Some(10))
         );
         for args in [serde_json::Value::Null, serde_json::json!([])] {
-            assert!(super::toolset_payment_value("stellar_pay", &args, None, false).is_none());
+            assert!(super::toolset_payment_value("stellar_pay", &args, None, standard).is_none());
         }
-        assert!(super::toolset_payment_value("stellar_balances", &args, None, false).is_none());
-        assert!(super::toolset_payment_value("stellar_pay_commit", &args, None, false).is_none());
+        assert!(super::toolset_payment_value("stellar_balances", &args, None, standard).is_none());
+        assert!(
+            super::toolset_payment_value("stellar_pay_commit", &args, None, standard).is_none()
+        );
     }
 
     /// Router metadata carries the annotations clients receive in `tools/list`.

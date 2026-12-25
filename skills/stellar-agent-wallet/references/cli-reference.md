@@ -392,7 +392,7 @@ A version 2 policy's `memo_binding` criterion can require an exact memo kind and
 
 | Flag / arg | Meaning | Default |
 |---|---|---|
-| `<DESTINATION>` (positional) | Destination G-strkey or M-strkey | none |
+| `<DESTINATION>` (positional) | Destination G, M or C address | none |
 | `<AMOUNT>` (positional) | Use `"10 XLM"` for native or the exact, case-sensitive asset code for issued assets, such as `"10.5 USDC"` with `USDC:<issuer>` (raw stroop strings rejected). | none |
 | `[ASSET]` (positional) | `native`, `XLM`, or `CODE:ISSUER` | `native` |
 | `--source <G_STRKEY>` | Source account; required for signing | none |
@@ -408,9 +408,9 @@ A version 2 policy's `memo_binding` criterion can require an exact memo kind and
 
 Memo flags are a mutually exclusive group (at most one).
 
-Under `policy.engine = "v1"` `pay` evaluates operator policy before signing. The staged `--sign-only` / `--submit-only` stages gate too: they decode the supplied envelope and match rules under the `stellar_pay_commit` tool name, and deny `policy.deny.unsizable_value_effect` on an envelope the decoder cannot size unless the matched rule sets `allow_opaque_signing = true`. A staged envelope holding one `transfer(Account, Contract, I128)` invocation is a payment, never an unsizable envelope: it refuses before the keyring and any request, also under `allow_opaque_signing = true`. Without a valid `ASSET` the code is `validation.contract_payment_invalid`. Otherwise it is `validation.contract_payment_memo_unsupported` when the envelope carries a memo, `validation.contract_payment_unavailable` once proven for `ASSET`, and `validation.contract_payment_invalid` when not proven.
+Under `policy.engine = "v1"` `pay` evaluates operator policy before signing. The staged `--sign-only` / `--submit-only` stages gate too: they decode the supplied envelope and match rules under the `stellar_pay_commit` tool name, and deny `policy.deny.unsizable_value_effect` on an envelope the decoder cannot size unless the matched rule sets `allow_opaque_signing = true`. `allow_opaque_signing` never permits an envelope with a contract call on `pay` or `claim`. `--sign-only` requires a contract envelope without signatures.
 
-A C contract or W muxed contract destination refuses in the full pipeline and `--build-only` with `validation.contract_payment_unavailable` ("Contract payments are not available on this payment surface."), or with `validation.contract_payment_memo_unsupported` when any memo flag is set. On a protected profile the mode refusal of `--build-only`, `--sign-only` and `--submit-only`, and on mainnet the mainnet-write feature refusal, come first; the contract refusal follows them and precedes the keyring and any request.
+A C destination is paid through the asset's contract, in XLM or a classic issued asset. An envelope with any other contract call is refused with `validation.contract_payment_invalid`, a memo with `validation.contract_payment_memo_unsupported`, and a W address with `validation.contract_payment_unavailable`. On a protected profile the mode refusal of `--build-only`, `--sign-only` and `--submit-only`, and on mainnet the mainnet-write feature refusal, come first. The contract refusal precedes the keyring and any request. For a C address, `--fee` is the inclusion bid, and the total contract transfer cap limits the whole fee.
 
 `--submit-only` runs the endpoint identity check before the policy gate and before the audit-key pre-flight, on the client that later reconciles, reads the gate's account views, and sends. An `--rpc-url` pointing at a different network than `--network` is therefore refused early. The check reads the endpoint's protocol version too and applies the same protocol rule as the submit layer, under its own pre-send budget; the submission then starts a fresh one. It also requires an already-signed envelope: handing it the unsigned XDR that `--build-only` emitted is refused with `network.envelope_unsigned` before anything is sent. `claim --submit-only` behaves the same way.
 
@@ -422,12 +422,15 @@ and the message names the fee's source and the remedy. A protected profile reach
 this check only in the full pipeline of `pay`. A protected action without
 its required cap refuses with `validation.classic_fee_cap_required`.
 Protected signed checks require a signed cap even when the profile sets one.
+The total contract transfer cap replaces this cap for a payment to a C address.
 
 The full pipeline, `--sign-only`, and `--submit-only` then obtain the
 cross-check witness before the audit pre-flight, the signer, and the send. The
-oracle re-reads the source account, the destination, the SEP-29 flag when it was
-read, and the source trustline of an issued send asset, valued on the source
-debit leg. A disagreement exits 1 with `simulation.divergence`, or
+oracle re-reads the source account and the source trustline of an issued send
+asset, valued on the source debit leg. For a G or M address it also re-reads the
+destination, and the SEP-29 flag when it was read. For a C address it simulates
+the transfer, and it reads no trustline when the source issues the asset. A
+disagreement exits 1 with `simulation.divergence`, or
 `network.rpc_divergence` for the SEP-29 flag; an oracle fault refuses with
 `network.witness_unavailable`. Sponsored create, trustline, and sending pool
 initialization also use `simulation.divergence` and `network.witness_unavailable`.
@@ -597,7 +600,9 @@ For decoded claims, `balance_id` and `balance_id_hex72` give policy the same ID.
 
 Under `policy.engine = "v1"` `claim` evaluates operator policy before signing. The staged `--sign-only` / `--submit-only` stages gate too: they decode the supplied envelope and match rules under the `stellar_claim_commit` tool name, and deny `policy.deny.unsizable_value_effect` on an envelope the decoder cannot size unless the matched rule sets `allow_opaque_signing = true`.
 
-Fee bumps, multiple operations and other operation kinds follow opaque
+An envelope with a contract call refuses with
+`validation.contract_payment_invalid` before the policy. Other
+fee bumps, multiple operations and other operation kinds follow opaque
 policy without claim guards, a decoded fee check or a witness. Full claims and
 decoded sign and submit stages check the cap and obtain an unvalued witness before
 the signer and the send. Mainnet full claims check audit readiness before the

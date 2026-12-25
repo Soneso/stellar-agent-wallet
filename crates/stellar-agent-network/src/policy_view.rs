@@ -20,7 +20,7 @@ use stellar_agent_core::policy::v1::{
     AccountIdentityView, AccountReserveLookupError, AccountReservesView,
 };
 use stellar_agent_core::policy::{
-    McpToolRegistration, PolicyEngine, ToolDescriptor, ToolValueKind, v1::PolicyEngineV1,
+    McpToolRegistration, PolicyEngine, ToolDescriptor, ToolValueKind,
 };
 
 use crate::{AccountView, AssetView};
@@ -83,8 +83,9 @@ pub struct ProtectedEvaluation {
 pub struct LoadedPolicyEngine {
     /// Evaluator for the selected policy.
     pub engine: Arc<dyn PolicyEngine>,
-    /// The same engine for floor and digest checks.
-    pub v1: Option<Arc<PolicyEngineV1>>,
+    /// The signed policy behind a V1 engine, for the floor, the digest and the
+    /// contract transfer cap.
+    pub verified: Option<VerifiedPolicy>,
 }
 
 /// The descriptor of a CLI tool gated or accounted on `chain_id`.

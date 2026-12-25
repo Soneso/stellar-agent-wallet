@@ -63,15 +63,19 @@ Its caller-supplied `signed` flag is descriptive and grants no authority.
 The offline SAC validator continues to accept `ContractTransferFeeLimits`
 through its existing API.
 
-The policy metadata and arithmetic APIs do not enable contract-call execution.
+The CLI, MCP and toolset pay routes execute verified contract payments; W stays refused.
+The policy metadata and arithmetic APIs grant no authority.
 G/M payments retain their classic fee rules and do not require the new field.
 Verified classic-asset SAC transfers describe payment value; their full fee
 bound is separate from per-operation classic limits.
 
 ## Network SAC construction
 
-Support APIs preserve the ordinary payment producers' C and W refusals.
-Exact C sign-payment grants can be attested, reopened, and leased offline.
+`check_sac_payment` creates every `PreparedSacPayment`, the only source of the
+bid, resource fee, total and cap that a pay route uses.
+`build_sac_payment` builds a fresh payment from its terms.
+`resequence_sac_payment` sets only the sequence and deadline of an approved one.
+Exact C sign-payment grants can be attested, reopened, and leased.
 G grants never cover C. M and C grants match only their complete address.
 Contextual approval recovery uses the existing route-free key and captured
 absolute interval. Repeated requests retain the original nonce and expiry.
@@ -139,7 +143,7 @@ Absent and explicit zero inclusion bids remain distinct.
 Rebuild checks independent caller terms, uses the presented envelope's fee and
 data, and requires canonical envelope equality. It performs no simulation.
 Classic subjects, durable subjects and mainnet canonical commits retain their
-existing formats. Ordinary MCP, CLI and toolset pay routes still refuse C and W.
+existing formats. An ordinary nonce always names the bid of its envelope.
 
 ## Reporting
 

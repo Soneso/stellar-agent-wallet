@@ -48,6 +48,7 @@ use stellar_agent_core::{
         decision::{ProtectedDecision, ProtectedRefusal},
         verified_policy::VerifiedPolicy,
     },
+    sac_payment::{SacPaymentContext, verify_sac_payment},
 };
 use stellar_agent_network::checked::authority::{AuthorityError, ProtectedAuthority};
 use stellar_agent_network::operation_entry::{
@@ -150,6 +151,8 @@ pub(crate) struct ProtectedWriteSummary {
     classic: ClassicSummary,
     fee_cap: u32,
     memo: String,
+    /// The context that proves a payment to a contract address.
+    contract: Option<SacPaymentContext>,
     /// The endpoint's latest ledger as the operational check observed it.
     /// The summary shows it; the pending entry, the digest and the
     /// attestation do not include it.
@@ -183,18 +186,25 @@ fn store_error(error: ApprovalError) -> WalletError {
 }
 
 impl ProtectedWriteSummary {
-    /// Summarizes a classic envelope for confirmation. A contract transfer
-    /// never reaches it: the payment verb refuses a contract recipient
-    /// before confirmation, and the classic decoder refuses its envelope.
+    /// Summarizes an envelope for confirmation. A payment to a contract
+    /// address needs the `contract` context that proves it, and `fee_cap` then
+    /// limits its total fee. Without that context a contract call refuses.
     pub(crate) fn from_envelope(
         envelope_xdr: &str,
         consumer: ClassicCliConsumer,
         fee_cap: u32,
+        contract: Option<&SacPaymentContext>,
     ) -> Result<Self, WalletError> {
-        let args = decode_authoritative_args(envelope_xdr, consumer.decoder_tool())
-            .map_err(envelope_error)?;
-        let classic =
-            classic_summary(envelope_xdr, consumer.classic_kind()).map_err(envelope_error)?;
+        let (args, classic) = if let Some(contract) = contract {
+            let payment = verify_sac_payment(envelope_xdr, contract)?;
+            (payment.policy_args(), payment.summary())
+        } else {
+            (
+                decode_authoritative_args(envelope_xdr, consumer.decoder_tool())
+                    .map_err(envelope_error)?,
+                classic_summary(envelope_xdr, consumer.classic_kind()).map_err(envelope_error)?,
+            )
+        };
         let policy_tool = consumer.policy_tool();
         let value = derive_value_class(policy_tool, &args);
         let memo = classic.memo.display();
@@ -206,6 +216,7 @@ impl ProtectedWriteSummary {
             classic,
             fee_cap,
             memo,
+            contract: contract.cloned(),
             ledger: None,
         })
     }
@@ -258,11 +269,18 @@ impl ProtectedWriteSummary {
             writeln!(output, "Balance ID: {}", esc(balance_id_strkey))?;
         }
         writeln!(output, "Memo: {}", esc(&self.memo))?;
-        writeln!(
-            output,
-            "Fee: {} stroops\nFee cap: {} stroops per operation",
-            self.classic.fee_stroops, self.fee_cap
-        )?;
+        if self.contract.is_some() {
+            for (label, fee) in super::intent_summary::contract_fee_parts(&self.classic) {
+                writeln!(output, "{label}: {fee}")?;
+            }
+            writeln!(output, "Total fee cap: {} stroops", self.fee_cap)?;
+        } else {
+            writeln!(
+                output,
+                "Fee: {} stroops\nFee cap: {} stroops per operation",
+                self.classic.fee_stroops, self.fee_cap
+            )?;
+        }
         if let Some(ledger) = &self.ledger {
             writeln!(
                 output,
@@ -275,6 +293,9 @@ impl ProtectedWriteSummary {
 
     fn pending(&self, uid: String, ttl: u64) -> Result<PendingApproval, WalletError> {
         let text = self.envelope.clone();
+        if let Some(contract) = &self.contract {
+            return PendingApproval::new_sac_payment_pending(text, contract.clone(), uid, ttl);
+        }
         let bytes = self.envelope.as_bytes();
         let summary_memo = match &self.classic.memo {
             ClassicMemo::Text(text) => Some(text.clone()),
@@ -504,7 +525,7 @@ pub(crate) async fn confirm_protected_write(
     };
     let mut rendered = Vec::new();
     if let Some(intent) = intent.as_ref() {
-        super::intent_summary::write(intent, &mut rendered)
+        super::intent_summary::write(intent, Some(&summary.classic), &mut rendered)
             .and_then(|()| writeln!(&mut rendered, "{CONSENT_LINE}"))
     } else {
         summary.render(context, &mut rendered)
@@ -1298,6 +1319,7 @@ pub(crate) mod tests {
                     .unwrap(),
                 ClassicCliConsumer::Pay,
                 500,
+                None,
             )
             .unwrap();
             assert_eq!(summary.memo, rendered);
@@ -1436,7 +1458,8 @@ pub(crate) mod tests {
             let encoded = TransactionEnvelope::Tx(tx)
                 .to_xdr_base64(Limits::none())
                 .unwrap();
-            let summary = ProtectedWriteSummary::from_envelope(&encoded, consumer, 500).unwrap();
+            let summary =
+                ProtectedWriteSummary::from_envelope(&encoded, consumer, 500, None).unwrap();
             let mut output = Vec::new();
             summary.render(&context, &mut output).unwrap();
             let output = String::from_utf8(output).unwrap();
@@ -1540,6 +1563,7 @@ pub(crate) mod tests {
             &unlimited_encoded,
             ClassicCliConsumer::Trustline,
             500,
+            None,
         )
         .unwrap();
         let ApprovalKind::TrustlineSimulated {
@@ -1569,7 +1593,8 @@ pub(crate) mod tests {
             String::from_utf8(output).unwrap()
         };
         let plain =
-            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None)
+                .unwrap();
         assert!(!render(&plain).contains("Ledger "), "{}", render(&plain));
 
         let summary = plain.with_ledger(OperationalReport {
@@ -1623,9 +1648,12 @@ pub(crate) mod tests {
     fn summary_refuses_an_asset_code_it_cannot_show() {
         let (_dir, _context, envelope) = confirmation_fixture("confirm-asset");
         let encoded = trustline_envelope(&envelope, [b'U', 0x1b, b'[', 0x07], b"order");
-        let Err(error) =
-            ProtectedWriteSummary::from_envelope(&encoded, ClassicCliConsumer::Trustline, 500)
-        else {
+        let Err(error) = ProtectedWriteSummary::from_envelope(
+            &encoded,
+            ClassicCliConsumer::Trustline,
+            500,
+            None,
+        ) else {
             panic!("an asset code with control bytes must be refused");
         };
         assert_eq!(error.code(), "protocol.xdr_codec_failed");
@@ -1644,9 +1672,13 @@ pub(crate) mod tests {
     fn summary_escapes_control_characters_it_shows() {
         let (_dir, context, envelope) = confirmation_fixture("confirm-memo-escape");
         let encoded = trustline_envelope(&envelope, *b"USD\0", b"U\x1b[2K\x07");
-        let summary =
-            ProtectedWriteSummary::from_envelope(&encoded, ClassicCliConsumer::Trustline, 500)
-                .unwrap();
+        let summary = ProtectedWriteSummary::from_envelope(
+            &encoded,
+            ClassicCliConsumer::Trustline,
+            500,
+            None,
+        )
+        .unwrap();
         let mut output = Vec::new();
         summary.render(&context, &mut output).unwrap();
         let output = String::from_utf8(output).unwrap();
@@ -1813,7 +1845,8 @@ pub(crate) mod tests {
         clear_shown_summaries();
         let _presence = driver::install(driver::fixture_credential());
         let summary =
-            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None)
+                .unwrap();
         let policy = fixture.current_policy();
         let decision = ProtectedDecision::for_test(
             Decision::Allow,
@@ -2019,7 +2052,8 @@ pub(crate) mod tests {
         let (fixture, context, envelope) = confirmation_fixture("confirm-accepts");
         let _presence = driver::install(driver::fixture_credential());
         let summary =
-            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None)
+                .unwrap();
         let witness = confirm(&fixture, &context, &summary).await.unwrap();
         assert_eq!(witness.subject(), approval_subject_classic(&envelope));
         assert_eq!(witness.expires_at_ms() - witness.created_at_ms(), 600_000);
@@ -2068,7 +2102,7 @@ pub(crate) mod tests {
             .to_xdr_base64(Limits::none())
             .unwrap();
         let summary =
-            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Claim, 500)
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Claim, 500, None)
                 .unwrap();
         let witness = confirm(&fixture, &context, &summary).await.unwrap();
         assert_eq!(witness.kind(), ApprovedKind::Claim);
@@ -2141,7 +2175,8 @@ pub(crate) mod tests {
             answer(ceremony)
         }));
         let summary =
-            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None)
+                .unwrap();
         let result = confirm(&fixture, &context, &summary).await;
         stellar_agent_core::audit_log::outbox::test_seam::disarm(outbox.path());
         drop(held.borrow_mut().take());
@@ -2250,7 +2285,8 @@ pub(crate) mod tests {
             .to_xdr_base64(Limits::none())
             .unwrap();
         let summary =
-            ProtectedWriteSummary::from_envelope(&encoded, ClassicCliConsumer::Claim, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&encoded, ClassicCliConsumer::Claim, 500, None)
+                .unwrap();
         let profile = context.profile().clone();
         let name = context.profile_name().to_owned();
         let name = name.as_str();
@@ -2482,7 +2518,8 @@ pub(crate) mod tests {
         let (fixture, context, envelope) = confirmation_fixture(name);
         let _presence = driver::install(presence);
         let summary =
-            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None)
+                .unwrap();
         let code = confirm(&fixture, &context, &summary)
             .await
             .unwrap_err()
@@ -2588,7 +2625,8 @@ pub(crate) mod tests {
             answer(ceremony)
         }));
         let summary =
-            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None)
+                .unwrap();
         confirm(&fixture, &context, &summary).await.unwrap();
         assert!(seen.get(), "the ceremony ran with the store released");
         assert_eq!(consent_rows(&context), 1);
@@ -2617,7 +2655,8 @@ pub(crate) mod tests {
             answer(ceremony)
         }));
         let summary =
-            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None)
+                .unwrap();
         let handle = prepared_operation(&context, "confirm-policy-changed", &envelope);
         let error = confirm_protected_write(
             &summary,
@@ -2650,7 +2689,8 @@ pub(crate) mod tests {
             .delete_credential()
             .unwrap();
         let summary =
-            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None)
+                .unwrap();
         confirm(&fixture, &context, &summary).await.unwrap_err();
         assert!(driver::ceremonies().is_empty(), "no ceremony starts");
         assert_eq!(pending_store(&fixture).len(), 0);
@@ -2669,7 +2709,8 @@ pub(crate) mod tests {
             .delete_credential()
             .unwrap();
         let summary =
-            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None)
+                .unwrap();
         let error = confirm(&fixture, &context, &summary).await.unwrap_err();
         assert_eq!(error.code(), "audit.chain_key_unavailable");
         assert!(driver::ceremonies().is_empty(), "no ceremony starts");
@@ -2691,7 +2732,7 @@ pub(crate) mod tests {
             .amount_stroops(17)
             .build();
         let code = |envelope: &str, consumer| {
-            ProtectedWriteSummary::from_envelope(envelope, consumer, 500)
+            ProtectedWriteSummary::from_envelope(envelope, consumer, 500, None)
                 .err()
                 .unwrap()
                 .code()
@@ -2745,6 +2786,7 @@ pub(crate) mod tests {
             built.envelope_xdr(),
             ClassicCliConsumer::Pay,
             500,
+            None,
         )
         .unwrap();
         let entry = summary.pending("1000".into(), 600_000).unwrap();
@@ -2777,7 +2819,8 @@ pub(crate) mod tests {
         ttl_ms: u64,
     ) -> Result<ApprovalWitness, WalletError> {
         let summary =
-            ProtectedWriteSummary::from_envelope(envelope, ClassicCliConsumer::Pay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(envelope, ClassicCliConsumer::Pay, 500, None)
+                .unwrap();
         confirm_protected_write(
             &summary,
             ttl_ms,
@@ -2849,7 +2892,8 @@ pub(crate) mod tests {
         };
         let (fixture, context, envelope) = confirmation_fixture("canonical-orphans");
         let summary =
-            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None)
+                .unwrap();
         let policy = fixture.current_policy();
         let ClassicOperation::Payment { destination, .. } = &summary.classic.operation else {
             unreachable!()
@@ -3233,7 +3277,8 @@ pub(crate) mod tests {
         let (fixture, context, envelope) = confirmation_fixture("durable-codes");
         let _presence = driver::install(driver::fixture_credential());
         let summary =
-            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None)
+                .unwrap();
         let policy = fixture.current_policy();
         let decision = ProtectedDecision::for_test(
             Decision::RequireApproval(ApprovalRequest::new("fixture".to_owned(), 300)),
@@ -3506,10 +3551,11 @@ pub(crate) mod tests {
             .amount_stroops(17)
             .build();
         for parked in [envelope.as_str(), other.envelope_xdr()] {
-            let entry = ProtectedWriteSummary::from_envelope(parked, ClassicCliConsumer::Pay, 500)
-                .unwrap()
-                .pending("1000".into(), 300_000)
-                .unwrap();
+            let entry =
+                ProtectedWriteSummary::from_envelope(parked, ClassicCliConsumer::Pay, 500, None)
+                    .unwrap()
+                    .pending("1000".into(), 300_000)
+                    .unwrap();
             pending_store(&fixture)
                 .insert(entry.clone(), entry.created_at_unix_ms)
                 .unwrap();
@@ -3541,10 +3587,11 @@ pub(crate) mod tests {
         };
         let (fixture, context, envelope) = confirmation_fixture("durable-resumed");
         let _presence = driver::install(driver::fixture_credential());
-        let orphan = ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500)
-            .unwrap()
-            .pending("1000".into(), 300_000)
-            .unwrap();
+        let orphan =
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None)
+                .unwrap()
+                .pending("1000".into(), 300_000)
+                .unwrap();
         pending_store(&fixture)
             .insert(orphan.clone(), orphan.created_at_unix_ms)
             .unwrap();
@@ -3591,7 +3638,8 @@ pub(crate) mod tests {
         let (fixture, context, envelope) = confirmation_fixture("durable-allow");
         let _presence = driver::install(driver::fixture_credential());
         let summary =
-            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None)
+                .unwrap();
         let policy = fixture.current_policy();
         let decision = ProtectedDecision::for_test(
             Decision::Allow,

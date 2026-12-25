@@ -25,6 +25,7 @@ use stellar_agent_core::profile::receipt::{
 };
 use stellar_agent_core::profile::schema::{Profile, StateDirError};
 use stellar_agent_core::protected::decision::ProtectedProvenance;
+use stellar_agent_core::sac_payment::VerifiedSacPayment;
 use stellar_agent_core::wallet::WalletLifecycleError;
 
 use crate::checked::CheckedConsumer;
@@ -111,6 +112,8 @@ pub struct SubmitRecord<'a> {
     pub audit: Option<Arc<Mutex<AuditWriter>>>,
     /// The caller's clock in unix milliseconds.
     pub now_ms: u64,
+    /// The contract payment of the envelope being sent, when it is one.
+    pub sac_payment: Option<VerifiedSacPayment>,
 }
 
 /// The audit legs of `effects` for a submission of `tool`.
@@ -122,7 +125,7 @@ pub struct SubmitRecord<'a> {
 /// # Errors
 ///
 /// `validation.address_invalid` when such a payment destination is not a
-/// canonical G or M address.
+/// canonical G, M or C address.
 pub fn audit_legs(
     tool: &str,
     effects: Option<&ValueEffects>,
@@ -200,6 +203,7 @@ pub fn build_recorder<'a>(
             provenance: None,
             pre_exposure_ledger: None,
             observation: None,
+            sac_payment: record.sac_payment,
         },
         receipts,
         sizing,
@@ -369,6 +373,8 @@ pub struct RecorderInputs<'a> {
     pub pre_exposure_ledger: Option<u32>,
     /// The primary readiness observation persisted by the recorder.
     pub observation: Option<crate::policy_state::WindowObservation>,
+    /// The contract payment of the envelope being sent, when it is one.
+    pub sac_payment: Option<VerifiedSacPayment>,
 }
 
 /// Assembles the stores, window entries and signing sizing for a recorder.
@@ -404,6 +410,7 @@ pub fn assemble_recorder(
             pre_exposure_ledger: inputs.pre_exposure_ledger,
             observation: inputs.observation,
         },
+        inputs.sac_payment,
     );
     match sizing {
         Some(sizing) => recorder.with_signing_sizing(sizing),
@@ -411,13 +418,18 @@ pub fn assemble_recorder(
     }
 }
 
-/// Attaches the policy provenance and ledger observation that a sized and an
-/// authorized recorder both carry.
+/// Attaches the contract payment, policy provenance and ledger observation
+/// that a sized and an authorized recorder both carry.
 fn attach_submission(
     recorder: WalletSubmissionRecorder<'_>,
     provenance: Option<ProtectedProvenance>,
     observation: SubmissionObservation,
+    sac_payment: Option<VerifiedSacPayment>,
 ) -> WalletSubmissionRecorder<'_> {
+    let recorder = match sac_payment {
+        Some(payment) => recorder.with_sac_payment(payment),
+        None => recorder,
+    };
     match provenance {
         Some(provenance) => recorder.with_provenance(provenance),
         None => recorder,
@@ -467,6 +479,8 @@ pub struct PreparedRecorder<'a> {
     /// Whether a toolset restriction leases the grant, so the approval
     /// consumption waits until the lease drops.
     pub deferred_approval: bool,
+    /// The contract payment of the final envelope, when it is one.
+    pub sac_payment: Option<VerifiedSacPayment>,
 }
 
 impl<'a> PreparedRecorder<'a> {
@@ -502,7 +516,12 @@ impl<'a> PreparedRecorder<'a> {
         .with_approval(self.tombstone)
         .with_sequence_floor(self.sequence_floor)
         .with_deferred_approval(self.deferred_approval);
-        StageMarkedRecorder::new(attach_submission(recorder, self.provenance, observation))
+        StageMarkedRecorder::new(attach_submission(
+            recorder,
+            self.provenance,
+            observation,
+            self.sac_payment,
+        ))
     }
 }
 

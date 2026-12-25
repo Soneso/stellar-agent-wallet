@@ -1,11 +1,11 @@
 //! Construction of bounded, single SAC payments from a canonical contract intent.
 //!
-//! These helpers grant no signing or submission authority. Ordinary payment
-//! surfaces retain their C and W refusals.
+//! These helpers grant no signing or submission authority. The payment
+//! surfaces take every fact of a contract payment from [`PreparedSacPayment`].
 
 use stellar_agent_core::approval::{ClassicIntent, IntentAsset, IntentPayload, MemoFact};
 use stellar_agent_core::error::{NetworkError, WalletError};
-use stellar_agent_core::profile::ProtectionRequirements;
+use stellar_agent_core::profile::{Profile, ProtectionRequirements};
 use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
 use stellar_agent_core::sac_payment::{
     ContractTransferFeeLimits, SacPaymentContext, SacPaymentError as Refusal, SacTransferFee,
@@ -15,7 +15,10 @@ use stellar_rpc_client::{GetLedgerEntriesResponse, SimulateTransactionResponse};
 use stellar_xdr::*;
 
 use crate::StellarRpcClient;
-use crate::fees::{ClassicFeeChoice, FeeStatsView, contract_transfer_fee_cap_for_requirements};
+use crate::fees::{
+    ClassicFeeChoice, FeeStatsView, contract_transfer_fee_cap_for_requirements, default_classic_fee,
+};
+use crate::operation_entry::{canonical_max_time_s, require_sequence_successor};
 
 const MAX_XDR: usize = 65_536;
 const MAX_XDR_DEPTH: u32 = 64;
@@ -44,7 +47,10 @@ pub struct SacPaymentBuildRequest<'a> {
 }
 
 /// Prepared unsigned envelope and the verified facts from those exact bytes.
-#[derive(Debug)]
+///
+/// It is the only source of a contract payment's bid, resource fee, total and
+/// cap. Every cap, policy, balance and hold decision takes the total.
+#[derive(Debug, Clone)]
 pub struct PreparedSacPayment {
     /// Canonical base64 envelope.
     pub envelope_xdr: String,
@@ -54,6 +60,9 @@ pub struct PreparedSacPayment {
     pub payment: VerifiedSacPayment,
     /// Checked full fee and its parts.
     pub fee: SacTransferFee,
+    /// The cap the total was checked against: the lower of the current cap
+    /// and the intent's bound.
+    pub cap_stroops: u32,
 }
 
 /// Bounded simulation allocation, containing no reusable authorization.
@@ -163,14 +172,10 @@ fn invocation(request: &SacPaymentBuildRequest<'_>) -> Result<InvokeContractArgs
     if base.memo() != &MemoFact::None {
         return Err(Refusal::MemoUnsupported.into());
     }
-    let explicit = match request.fee_choice {
-        ClassicFeeChoice::Explicit(bid) => Some(bid),
-        _ => None,
-    };
     if request.requirements.chain() != request.context.chain()
         || base.chain_id() != request.context.chain().caip2_str()
         || asset != request.context.asset()
-        || &explicit != explicit_inclusion_bid_stroops
+        || &request.fee_choice.explicit() != explicit_inclusion_bid_stroops
     {
         return Err(Refusal::Invalid.into());
     }
@@ -193,20 +198,22 @@ fn invocation(request: &SacPaymentBuildRequest<'_>) -> Result<InvokeContractArgs
     .map_err(|_| Refusal::Invalid.into())
 }
 
+/// A V0 extension records the call without an authorization entry.
 fn envelope(
-    request: &SacPaymentBuildRequest<'_>,
+    source: &str,
+    (sequence, conditions): (i64, &Preconditions),
     invoke: &InvokeContractArgs,
     fee: u32,
     ext: TransactionExt,
 ) -> Result<TransactionEnvelope, WalletError> {
-    let payer = stellar_strkey::ed25519::PublicKey::from_string(request.intent.base().source())
-        .map_err(|_| Refusal::Invalid)?;
+    let payer =
+        stellar_strkey::ed25519::PublicKey::from_string(source).map_err(|_| Refusal::Invalid)?;
     Ok(TransactionEnvelope::Tx(TransactionV1Envelope {
         tx: Transaction {
             source_account: MuxedAccount::Ed25519(Uint256(payer.0)),
             fee,
-            seq_num: SequenceNumber(request.sequence),
-            cond: request.conditions.clone(),
+            seq_num: SequenceNumber(sequence),
+            cond: conditions.clone(),
             memo: Memo::None,
             operations: vec![Operation {
                 source_account: None,
@@ -268,20 +275,94 @@ fn instance_live(
     Ok(true)
 }
 
-fn validate_data(
-    payment: &VerifiedSacPayment,
-    request: &SacPaymentBuildRequest<'_>,
-) -> Result<SacTransferFee, WalletError> {
-    let mut cap = contract_transfer_fee_cap_for_requirements(request.requirements, request.policy)?;
-    cap.stroops = cap.stroops.min(request.intent.base().fee_bound_stroops());
-    let explicit = match request.fee_choice {
-        ClassicFeeChoice::Explicit(bid) => Some(bid),
-        _ => None,
-    };
-    validate_sac_payment_data(payment, explicit, ContractTransferFeeLimits { total: cap })
+/// The envelope the wallet simulates for `prepared`: its transaction at the
+/// inclusion bid, without transaction data or authorization.
+pub(crate) fn recording_envelope(
+    prepared: &PreparedSacPayment,
+) -> Result<TransactionEnvelope, WalletError> {
+    let tx = prepared.payment.transaction();
+    envelope(
+        prepared.intent.base().source(),
+        (tx.seq_num.0, &tx.cond),
+        prepared.payment.invoke(),
+        prepared.fee.inclusion_bid_stroops,
+        TransactionExt::V0,
+    )
 }
 
-/// Assembles retained allocation and total fee, then runs the core validator.
+/// The fee choice a contract payment `intent` names: its explicit inclusion
+/// bid, or the profile's fee.
+#[must_use]
+pub fn intent_fee_choice(intent: &ClassicIntent) -> ClassicFeeChoice {
+    match intent.payload() {
+        IntentPayload::ContractPay {
+            explicit_inclusion_bid_stroops: Some(bid),
+            ..
+        } => ClassicFeeChoice::Explicit(*bid),
+        _ => ClassicFeeChoice::ProfileDefault,
+    }
+}
+
+/// Checks the envelope of a contract payment against its canonical `intent`
+/// and gives the only facts a caller may use for it.
+///
+/// The envelope must be the verified transfer of the intent's asset on the
+/// chain of `requirements`, with the intent's payer, recipient, amount and
+/// explicit bid. Its transaction data must pass the core validator, and its
+/// total must fit both the current cap under `policy` and the intent's bound.
+/// The check is offline and compares no sequence or deadline.
+///
+/// # Errors
+/// The closed refusals of [`verify_sac_payment`] and
+/// [`validate_sac_payment_data`], the invalid-payment refusal for a different
+/// intent, and `validation.contract_transfer_fee_cap_required` for a protected
+/// profile without a signed cap.
+pub fn check_sac_payment(
+    envelope_xdr: &str,
+    intent: &ClassicIntent,
+    requirements: ProtectionRequirements,
+    policy: Option<&VerifiedPolicy>,
+) -> Result<PreparedSacPayment, WalletError> {
+    let IntentPayload::ContractPay { asset, .. } = intent.payload() else {
+        return Err(Refusal::Invalid.into());
+    };
+    let context = SacPaymentContext::new(requirements.chain(), asset.clone())?;
+    let payment = verify_sac_payment(envelope_xdr, &context)?;
+    check_verified_payment(payment, envelope_xdr, intent, requirements, policy)
+}
+
+/// [`check_sac_payment`] of the `payment` that `envelope_xdr` was verified as.
+pub(crate) fn check_verified_payment(
+    payment: VerifiedSacPayment,
+    envelope_xdr: &str,
+    intent: &ClassicIntent,
+    requirements: ProtectionRequirements,
+    policy: Option<&VerifiedPolicy>,
+) -> Result<PreparedSacPayment, WalletError> {
+    let bid = intent_fee_choice(intent).explicit();
+    let base = intent.base();
+    let chain = requirements.chain();
+    if payment.context().chain() != chain
+        || base.chain_id() != chain.caip2_str()
+        || base.memo() != &MemoFact::None
+        || base.source() != payment.summary().source
+        || intent.payload() != &payment.intent_payload(bid)
+    {
+        return Err(Refusal::Invalid.into());
+    }
+    let mut total = contract_transfer_fee_cap_for_requirements(requirements, policy)?;
+    total.stroops = total.stroops.min(base.fee_bound_stroops());
+    let fee = validate_sac_payment_data(&payment, bid, ContractTransferFeeLimits { total })?;
+    Ok(PreparedSacPayment {
+        envelope_xdr: envelope_xdr.to_owned(),
+        intent: intent.clone(),
+        payment,
+        fee,
+        cap_stroops: total.stroops,
+    })
+}
+
+/// Assembles retained allocation and total fee, then runs [`check_sac_payment`].
 ///
 /// This offline adapter preserves footprint and index order and constructs
 /// authorization locally. It performs no simulation or ledger read.
@@ -296,19 +377,108 @@ pub(crate) fn assemble_sac_payment(
 ) -> Result<PreparedSacPayment, WalletError> {
     let invoke = invocation(request)?;
     let envelope_xdr = encode(&envelope(
-        request,
+        request.intent.base().source(),
+        (request.sequence, &request.conditions),
         &invoke,
         total_fee,
         TransactionExt::V1(data.clone()),
     )?)?;
-    let payment = verify_sac_payment(&envelope_xdr, request.context)?;
-    let fee = validate_data(&payment, request)?;
-    Ok(PreparedSacPayment {
-        envelope_xdr,
-        intent: request.intent.clone(),
-        payment,
-        fee,
-    })
+    check_sac_payment(
+        &envelope_xdr,
+        request.intent,
+        request.requirements,
+        request.policy,
+    )
+}
+
+/// Decodes an envelope of the wallet's own size limits as a v1 transaction.
+pub(crate) fn decode_transaction(envelope_xdr: &str) -> Result<TransactionV1Envelope, WalletError> {
+    match decode(envelope_xdr) {
+        Ok(TransactionEnvelope::Tx(envelope)) => Ok(envelope),
+        _ => Err(Refusal::Invalid.into()),
+    }
+}
+
+/// Reassembles the approved transaction `retained` at the final `sequence`
+/// and the deadline `max_time_s`, offline.
+///
+/// The transaction data, the total fee and every other term stay those of
+/// `retained`, and the result passes [`check_sac_payment`] for `intent`.
+///
+/// # Errors
+/// The invalid-payment refusal for an envelope without a deadline or Soroban
+/// data, and the refusals of [`check_sac_payment`].
+pub fn resequence_sac_payment(
+    intent: &ClassicIntent,
+    requirements: ProtectionRequirements,
+    policy: Option<&VerifiedPolicy>,
+    retained: &str,
+    sequence: i64,
+    max_time_s: u64,
+) -> Result<PreparedSacPayment, WalletError> {
+    let checked = check_sac_payment(retained, intent, requirements, policy)?;
+    let tx = checked.payment.transaction();
+    let (Preconditions::Time(bounds), TransactionExt::V1(data)) = (&tx.cond, &tx.ext) else {
+        return Err(Refusal::Invalid.into());
+    };
+    let request = SacPaymentBuildRequest {
+        intent,
+        context: checked.payment.context(),
+        requirements,
+        sequence,
+        conditions: Preconditions::Time(TimeBounds {
+            max_time: TimePoint(max_time_s),
+            ..bounds.clone()
+        }),
+        fee_choice: intent_fee_choice(intent),
+        default_inclusion_bid: checked.fee.inclusion_bid_stroops,
+        policy,
+    };
+    assemble_sac_payment(&request, data, tx.fee)
+}
+
+/// Builds a fresh contract payment of `intent` after the payer's account
+/// sequence `account_sequence`.
+///
+/// The bid of a request without a fee is the profile's classic fee. A
+/// protected profile's transaction carries the wallet's canonical deadline.
+///
+/// # Errors
+/// `validation.contract_transfer_fee_cap_required` for a protected profile
+/// without a signed cap, `protocol.xdr_codec_failed` for a sequence with no
+/// successor, a clock failure, and the refusals of [`prepare_sac_payment`].
+pub async fn build_sac_payment(
+    client: &StellarRpcClient,
+    profile: &Profile,
+    policy: Option<&VerifiedPolicy>,
+    intent: &ClassicIntent,
+    fee_choice: ClassicFeeChoice,
+    account_sequence: i64,
+) -> Result<PreparedSacPayment, WalletError> {
+    let IntentPayload::ContractPay { asset, .. } = intent.payload() else {
+        return Err(Refusal::Invalid.into());
+    };
+    let requirements = profile.protection_requirements();
+    let context = SacPaymentContext::new(requirements.chain(), asset.clone())?;
+    let request = SacPaymentBuildRequest {
+        intent,
+        context: &context,
+        requirements,
+        sequence: require_sequence_successor(account_sequence)?,
+        conditions: if requirements.is_protected() {
+            let max_time_s = canonical_max_time_s(crate::clock::now_ms()?, u64::MAX);
+            Preconditions::Time(TimeBounds {
+                min_time: TimePoint(0),
+                max_time: TimePoint(max_time_s),
+            })
+        } else {
+            Preconditions::None
+        },
+        fee_choice,
+        default_inclusion_bid: default_classic_fee(profile).0,
+        policy,
+    };
+    prepare_sac_payment(client, &request).await
 }
 
 trait SacRpc {
@@ -373,7 +543,13 @@ async fn prepare_with(
         &instance,
     )?;
     let response = client
-        .simulate(&envelope(request, &invoke, bid, TransactionExt::V0)?)
+        .simulate(&envelope(
+            request.intent.base().source(),
+            (request.sequence, &request.conditions),
+            &invoke,
+            bid,
+            TransactionExt::V0,
+        )?)
         .await?;
     if !live && response.error.is_some() {
         return Err(Refusal::AssetContractNotDeployed {
@@ -485,15 +661,12 @@ pub fn rebuild_sac_payment(
     {
         return Err(Refusal::Invalid.into());
     }
-    let presented: TransactionEnvelope = decode(presented_xdr).map_err(|_| Refusal::Invalid)?;
-    let TransactionEnvelope::Tx(envelope) = &presented else {
+    let presented = decode_transaction(presented_xdr)?;
+    let TransactionExt::V1(data) = &presented.tx.ext else {
         return Err(Refusal::Invalid.into());
     };
-    let TransactionExt::V1(data) = &envelope.tx.ext else {
-        return Err(Refusal::Invalid.into());
-    };
-    let rebuilt = assemble_sac_payment(request, data, envelope.tx.fee)?;
-    if rebuilt.envelope_xdr != encode(&presented)? {
+    let rebuilt = assemble_sac_payment(request, data, presented.tx.fee)?;
+    if rebuilt.envelope_xdr != encode(&TransactionEnvelope::Tx(presented))? {
         return Err(Refusal::Invalid.into());
     }
     Ok(rebuilt)

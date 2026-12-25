@@ -1086,8 +1086,7 @@ fn a_payment_commit_authorizes_before_the_witness_and_the_execution() {
             "= match self {",
             "authorize(&envelope",
             "finalize_canonical(",
-            "obtain_classic_witness_bound(",
-            "obtain_classic_witness(",
+            ".obtain(network, profile, &envelope",
             "execute(decision",
         ],
     );

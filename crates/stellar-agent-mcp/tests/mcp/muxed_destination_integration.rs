@@ -12,6 +12,7 @@
 )]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serial_test::serial;
 use stellar_agent_core::approval::store::ApprovalKind;
@@ -23,12 +24,14 @@ use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_mcp::server::{
     StellarPayArgs, StellarPayCommitArgs, StellarToolsetInvokeArgs, WalletServer,
 };
+use stellar_agent_test_support::keyring_mock;
 use stellar_agent_test_support::xdr_fixtures::{
-    account_entry_xdr_with_balance, account_ledger_key_xdr,
+    account_entry_xdr_with_balance, account_entry_xdr_with_seq, account_ledger_key_xdr,
+    sac_payment_answer, trustline_entry_xdr, trustline_ledger_key_xdr,
 };
 use stellar_xdr::{
-    Limits, Memo, MuxedAccount, MuxedAccountMed25519, OperationBody, PaymentOp, ReadXdr,
-    TransactionEnvelope, Uint256,
+    HostFunction, Limits, Memo, MuxedAccount, MuxedAccountMed25519, OperationBody, PaymentOp,
+    ReadXdr, ScSymbol, TransactionEnvelope, Uint256,
 };
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -69,7 +72,8 @@ fn source_g() -> String {
 }
 
 /// A mocked testnet endpoint that answers for G accounts, refuses reads that
-/// name a `failing` key, confirms every send, and records every request.
+/// name a `failing` key, runs asset contracts at [`RESOURCE_FEE`], confirms
+/// every send, and records every request.
 struct MuxRpc {
     entries: Vec<(String, String)>,
     failing: Vec<String>,
@@ -77,12 +81,46 @@ struct MuxRpc {
     unauthorized: Vec<String>,
 }
 
+/// The resource fee [`MuxRpc`] simulates for a payment to a contract.
+const RESOURCE_FEE: u32 = 40_000;
+
+impl MuxRpc {
+    /// Answers for the source with `balance` at `sequence`, and for `extra`.
+    fn source(balance: i64, sequence: i64, extra: &[(String, String)]) -> Self {
+        let mut entries = vec![(
+            account_ledger_key_xdr(&source_g()),
+            account_entry_xdr_with_seq(&source_g(), balance, 0, sequence),
+        )];
+        entries.extend_from_slice(extra);
+        Self {
+            entries,
+            failing: Vec::new(),
+            unauthorized: Vec::new(),
+        }
+    }
+
+    /// Answers every later request to `server` in place of its [`endpoint`].
+    async fn take_over(self, server: &MockServer) {
+        Mock::given(method("POST"))
+            .respond_with(self)
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+}
+
 impl Respond for MuxRpc {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let body = serde_json::from_slice::<serde_json::Value>(&request.body).unwrap();
         let id = body["id"].clone();
         let raw = String::from_utf8_lossy(&request.body);
-        let result = match body["method"].as_str().unwrap_or("") {
+        let rpc_method = body["method"].as_str().unwrap_or("");
+        if let Some(result) = sac_payment_answer(rpc_method, &body, RESOURCE_FEE, 1001) {
+            return ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+            );
+        }
+        let result = match rpc_method {
             "getNetwork" => crate::common::EndpointNetwork::testnet().result(),
             "getLedgerEntries"
                 if self
@@ -147,10 +185,7 @@ async fn endpoint_refusing(
     failing: &[String],
     unauthorized: &[String],
 ) -> MockServer {
-    let mut entries = vec![(
-        account_ledger_key_xdr(&source_g()),
-        account_entry_xdr_with_balance(&source_g(), 100_000_000_000_000),
-    )];
+    let mut entries = Vec::new();
     for account in existing {
         entries.push((
             account_ledger_key_xdr(account),
@@ -161,7 +196,6 @@ async fn endpoint_refusing(
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(MuxRpc {
-            entries,
             failing: failing
                 .iter()
                 .map(|account| account_ledger_key_xdr(account))
@@ -170,13 +204,14 @@ async fn endpoint_refusing(
                 .iter()
                 .map(|account| account_ledger_key_xdr(account))
                 .collect(),
+            ..MuxRpc::source(100_000_000_000_000, 100, &entries)
         })
         .mount(&server)
         .await;
     server
 }
 
-/// A fresh mock keyring store as the process default for one test.
+/// A fresh mock keyring store with `hooks` as the process default for one test.
 ///
 /// The store replaces the current default in one step. Dropping the guard
 /// restores what it found: the previous store, or no store when none was
@@ -186,11 +221,9 @@ struct StoreGuard {
 }
 
 impl StoreGuard {
-    fn install() -> Self {
+    fn install(hooks: Vec<keyring_mock::ReadHook>) -> Self {
         let previous = keyring_core::get_default_store();
-        let store: Arc<keyring_core::CredentialStore> =
-            keyring_core::mock::Store::new().expect("mock keyring store");
-        keyring_core::set_default_store(store);
+        keyring_mock::install_with_read_hooks(hooks).expect("mock keyring store");
         Self { previous }
     }
 }
@@ -223,7 +256,7 @@ fn store_guard_restores_an_absent_store() {
     }
     let _outer = Outer(keyring_core::unset_default_store());
     assert!(keyring_core::get_default_store().is_none());
-    drop(StoreGuard::install());
+    drop(StoreGuard::install(Vec::new()));
     assert!(
         keyring_core::get_default_store().is_none(),
         "the guard leaves no store registered"
@@ -238,7 +271,7 @@ fn store_guard_restores_an_absent_store() {
     // A store the guard found is restored as found.
     let found: Arc<keyring_core::CredentialStore> = keyring_core::mock::Store::new().unwrap();
     keyring_core::set_default_store(Arc::clone(&found));
-    drop(StoreGuard::install());
+    drop(StoreGuard::install(Vec::new()));
     assert!(
         keyring_core::get_default_store().is_some_and(|store| Arc::ptr_eq(&store, &found)),
         "the guard restores the store it found"
@@ -259,14 +292,24 @@ struct Fixture {
     _root: crate::common::IsolatedDataRoot,
     name: String,
     profile: Profile,
+    /// How often the signer's key was read.
+    signer_reads: Arc<AtomicUsize>,
 }
 
 impl Fixture {
     fn new() -> Self {
         use base64::Engine as _;
         let root = crate::common::isolated_data_root();
-        let store = StoreGuard::install();
         let name = crate::common::own_signer_account("mux");
+        let signer_reads = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::clone(&signer_reads);
+        let store = StoreGuard::install(vec![keyring_mock::ReadHook::new(
+            "svc",
+            &name,
+            Arc::new(move || {
+                reads.fetch_add(1, Ordering::SeqCst);
+            }),
+        )]);
         let nonce_account = format!("{name}-nonce");
         keyring_core::Entry::new("n-svc", &nonce_account)
             .unwrap()
@@ -299,7 +342,13 @@ impl Fixture {
             _root: root,
             name,
             profile,
+            signer_reads,
         }
+    }
+
+    /// The reads of the signer's key since the last call.
+    fn take_signer_reads(&self) -> usize {
+        self.signer_reads.swap(0, Ordering::SeqCst)
     }
 
     /// A server for `rpc` signing with [`SOURCE_SEED`], with approvals in
@@ -573,6 +622,18 @@ fn gated(envelope: &str, destination: &str) -> StellarToolsetInvokeArgs {
     }
 }
 
+/// A gated proposal of a payment of 1 XLM to `destination`.
+fn proposal(destination: &str) -> StellarToolsetInvokeArgs {
+    StellarToolsetInvokeArgs {
+        action: "stellar_pay".to_owned(),
+        args: serde_json::json!({
+            "source": source_g(), "destination": destination, "asset": "native",
+            "amount": "1 XLM",
+        }),
+        ..gated("", destination)
+    }
+}
+
 /// A server of `fixture` for the gated route with isolated toolset and
 /// approval stores.
 fn gated_server(
@@ -767,9 +828,10 @@ fn refusal_code(result: Result<rmcp::model::CallToolResult, rmcp::ErrorData>) ->
     }
 }
 
-/// Every MCP payment route refuses a C recipient with its fixed code before
-/// any request, approval, grant, nonce, or send: direct preparation and
-/// commit, and both toolset payment actions. Invalid assets and non-C
+/// Every MCP payment route refuses a W recipient, a contract recipient with a
+/// memo, and an envelope with another contract call, each with its fixed code
+/// before any request, with no approval or grant stored and no signer key read:
+/// direct preparation and commit, and both toolset payment actions. Invalid assets and other
 /// destinations keep their own refusals; a G preparation still succeeds.
 #[tokio::test]
 #[serial]
@@ -791,12 +853,28 @@ async fn contract_recipients_refuse_on_every_mcp_payment_route() {
     let rpc = endpoint(&[], Vec::new(), &[]).await;
     let server = gated_server(&fx, &rpc, approvals.path(), &grants, toolsets.path());
 
-    let mut usd_args = pay_args(&contract);
-    usd_args.asset = format!("USD:{issuer}");
-    usd_args.amount = Some(serde_json::from_str(r#""1 USD""#).unwrap());
-    for (args, code) in [(pay_args(&contract), UNAVAILABLE), (usd_args, UNAVAILABLE)] {
-        let result = server.call_stellar_pay(args).await;
-        assert_eq!(refusal_code(result), code, "direct preparation");
+    let muxed_contract =
+        stellar_agent_test_support::xdr_fixtures::muxed_contract_address().to_string();
+    let result = server.call_stellar_pay(pay_args(&muxed_contract)).await;
+    assert_eq!(refusal_code(result), UNAVAILABLE, "direct preparation");
+    let to_account = envelope_to(MuxedAccount::Ed25519(Uint256([3; 32])));
+    let result = server
+        .call_stellar_pay_commit(commit_args(
+            &pay_args(&muxed_contract),
+            &serde_json::json!({
+                "nonce": "A".repeat(64), "expires_at_unix_ms": 9_999_999_999_u64,
+                "envelope_xdr": to_account,
+            }),
+        ))
+        .await;
+    assert_eq!(refusal_code(result), UNAVAILABLE, "direct commit");
+    for invoke in [
+        proposal(&muxed_contract),
+        gated(&to_account, &muxed_contract),
+    ] {
+        let action = invoke.action.clone();
+        let result = server.call_stellar_toolset_invoke(invoke).await;
+        assert_eq!(refusal_code(result), UNAVAILABLE, "toolset {action}");
     }
     for form in MEMO_FORMS {
         let mut args = pay_args(&contract);
@@ -842,14 +920,18 @@ async fn contract_recipients_refuse_on_every_mcp_payment_route() {
     };
     for (envelope, asset, code) in [
         (
-            contract_transfer(IntentAsset::Native, Memo::None),
+            with_body(
+                &contract_transfer(IntentAsset::Native, Memo::None),
+                |body| {
+                    if let OperationBody::InvokeHostFunction(host) = body
+                        && let HostFunction::InvokeContract(invoke) = &mut host.host_function
+                    {
+                        invoke.function_name = ScSymbol("approve".try_into().unwrap());
+                    }
+                },
+            ),
             "native",
-            UNAVAILABLE,
-        ),
-        (
-            contract_transfer(usd.clone(), Memo::None),
-            &format!("USD:{issuer}") as &str,
-            UNAVAILABLE,
+            INVALID,
         ),
         (
             contract_transfer(usd.clone(), Memo::None),
@@ -868,7 +950,7 @@ async fn contract_recipients_refuse_on_every_mcp_payment_route() {
         assert_eq!(refusal_code(result), code, "direct commit {asset}");
     }
     // A classic envelope does not refuse first, so the memo argument decides.
-    let classic = envelope_to(MuxedAccount::Ed25519(Uint256([3; 32])));
+    let classic = to_account;
     for form in MEMO_FORMS {
         let mut args = commit(classic.clone(), "native");
         with_memo(
@@ -882,14 +964,9 @@ async fn contract_recipients_refuse_on_every_mcp_payment_route() {
         assert_eq!(refusal_code(result), MEMO, "direct commit, {form} memo");
 
         let (key, value) = memo_json(form);
-        let mut proposal = gated("", &contract);
-        proposal.action = "stellar_pay".to_owned();
-        proposal.args = serde_json::json!({
-            "source": source_g(), "destination": contract, "asset": "native",
-            "amount": "1 XLM",
-        });
-        proposal.args[key] = value.clone();
-        let result = server.call_stellar_toolset_invoke(proposal).await;
+        let mut propose = proposal(&contract);
+        propose.args[key] = value.clone();
+        let result = server.call_stellar_toolset_invoke(propose).await;
         assert_eq!(refusal_code(result), MEMO, "toolset proposal, {form} memo");
 
         let mut sign = gated(&classic, &contract);
@@ -901,18 +978,10 @@ async fn contract_recipients_refuse_on_every_mcp_payment_route() {
             "toolset sign-payment, {form} memo"
         );
     }
-    for (envelope, code) in [
-        (
-            contract_transfer(IntentAsset::Native, Memo::None),
-            UNAVAILABLE,
-        ),
-        (contract_transfer(usd, Memo::None), INVALID),
-    ] {
-        let result = server
-            .call_stellar_toolset_invoke(gated(&envelope, &contract))
-            .await;
-        assert_eq!(refusal_code(result), code, "toolset sign-payment");
-    }
+    let result = server
+        .call_stellar_toolset_invoke(gated(&contract_transfer(usd, Memo::None), &contract))
+        .await;
+    assert_eq!(refusal_code(result), INVALID, "toolset sign-payment");
 
     assert!(
         rpc.received_requests().await.unwrap().is_empty(),
@@ -922,12 +991,285 @@ async fn contract_recipients_refuse_on_every_mcp_payment_route() {
         !approvals.path().join(format!("{}.toml", fx.name)).exists(),
         "no approval or first-invoke gate is queued"
     );
-    assert!(!grants.exists(), "no grant is read or written");
+    assert!(!grants.exists(), "no grant is stored");
+    assert_eq!(fx.take_signer_reads(), 0, "no signer is called");
 
     let key = [0xA8; 32];
     let rpc = endpoint(&[g(key)], Vec::new(), &[]).await;
     let server = gated_server(&fx, &rpc, approvals.path(), &grants, toolsets.path());
     prepare(&server, &pay_args(&g(key))).await;
+}
+
+/// The bytes the nonce of a contract payment authenticates, written out: the
+/// label, then the intent and the envelope, each after its length. The intent
+/// always names the bid, also when the request named none.
+fn contract_nonce_subject(
+    policy_digest: [u8; 32],
+    contract: &str,
+    usd_issuer: Option<&str>,
+    stroops: i64,
+    bid: u64,
+    envelope: &str,
+) -> Vec<u8> {
+    let text = |out: &mut Vec<u8>, bytes: &[u8]| {
+        out.extend(u32::try_from(bytes.len()).unwrap().to_be_bytes());
+        out.extend(bytes);
+    };
+    let mut intent = Vec::new();
+    text(&mut intent, b"stellar:testnet");
+    text(&mut intent, source_g().as_bytes());
+    text(&mut intent, &policy_digest);
+    // The default fee cap, no memo, a contract payment.
+    intent.extend(1_000_000_u64.to_be_bytes());
+    intent.extend([0, 4]);
+    text(&mut intent, contract.as_bytes());
+    match usd_issuer {
+        None => intent.push(0),
+        Some(issuer) => {
+            intent.push(1);
+            text(&mut intent, b"USD");
+            text(&mut intent, issuer.as_bytes());
+        }
+    }
+    intent.extend(stroops.to_be_bytes());
+    intent.push(1);
+    intent.extend(bid.to_be_bytes());
+    let mut subject = b"stellar-agent:sac-payment:nonce:v1\0".to_vec();
+    for part in [intent.as_slice(), envelope.as_bytes()] {
+        subject.extend(u64::try_from(part.len()).unwrap().to_be_bytes());
+        subject.extend(part);
+    }
+    subject
+}
+
+/// A standard testnet payment to a C address commits exactly the envelope its
+/// preparation returned, once, directly and through a toolset grant for the
+/// full address. The nonce binds the intent with the bid the envelope carries,
+/// so an absent, an equal explicit and a zero bid all commit, and another
+/// total refuses.
+/// A denying policy and too little balance refuse before the simulated call
+/// is offered for signing.
+#[tokio::test]
+#[serial]
+async fn standard_contract_payment_prepares_and_commits_once() {
+    use stellar_agent_core::profile::receipt::{PaymentDestinations, ReceiptStore};
+    use stellar_agent_nonce::{Nonce, NonceError, NonceMint, NonceVerifyHmacOnlyRequest};
+    let fx = Fixture::new();
+    let contract = format!("{}", stellar_strkey::Contract([2; 32]));
+    let issuer = g([0x77; 32]);
+    let trustline = (
+        trustline_ledger_key_xdr(&source_g(), "USD", &issuer),
+        trustline_entry_xdr(&source_g(), "USD", &issuer, 100_000_000),
+    );
+    let issued = format!("USD:{issuer}");
+    // Each submission needs its own envelope in the shared receipt store.
+    for (asset, amount, stroops, fee, bid, toolset) in [
+        ("native", "1 XLM", 10_000_000, None, 100, false),
+        ("native", "2 XLM", 20_000_000, Some("100"), 100, false),
+        ("native", "3 XLM", 30_000_000, Some("0"), 0, false),
+        (&issued, "4 USD", 40_000_000, None, 100, false),
+        ("native", "0.5 XLM", 5_000_000, None, 100, true),
+    ] {
+        let case = format!("{amount}, fee {fee:?}");
+        let approvals = tempfile::TempDir::new().unwrap();
+        let toolsets = tempfile::TempDir::new().unwrap();
+        let grants = approvals.path().join("grants.toml");
+        let rpc = endpoint(&[], vec![trustline.clone()], &[]).await;
+        let server = if toolset {
+            insert_grant(&fx, &grants, &contract);
+            gated_server(&fx, &rpc, approvals.path(), &grants, toolsets.path())
+        } else {
+            fx.server(&rpc, approvals.path())
+        };
+        let mut args = pay_args(&contract);
+        args.asset = asset.to_owned();
+        args.amount = Some(serde_json::from_value(amount.into()).unwrap());
+        args.classic_base = fee.map(str::to_owned);
+        let data = prepare(&server, &args).await;
+        let total = RESOURCE_FEE + bid;
+        let envelope = data["envelope_xdr"].as_str().unwrap();
+        assert_eq!(data["simulation"]["operation"]["destination"], contract);
+        assert_eq!(data["simulation"]["fee_stroops"], total.to_string());
+        assert_eq!(
+            crate::common::received_methods(&rpc).await,
+            [
+                "getNetwork",
+                "getHealth",
+                "getLedgers",
+                "getLedgerEntries",
+                "getLedgerEntries",
+                "simulateTransaction"
+            ],
+            "{case}: the payer, the asset contract and one simulation"
+        );
+
+        let nonce = Nonce::from_base64(data["nonce"].as_str().unwrap()).unwrap();
+        let verify = |subject: &[u8]| {
+            NonceMint::from_profile(&fx.profile, &server.profile_name_for_approval())
+                .unwrap()
+                .verify_hmac_only(NonceVerifyHmacOnlyRequest {
+                    nonce: &nonce,
+                    envelope_xdr: subject,
+                    expiry_unix_ms: data["expires_at_unix_ms"].as_u64().unwrap(),
+                    tool_name: "stellar_pay_commit",
+                    chain_id: "stellar:testnet",
+                    now_unix_ms: stellar_agent_core::timefmt::now_unix_ms().unwrap(),
+                })
+        };
+        let usd_issuer = (asset != "native").then_some(issuer.as_str());
+        // The gated server has a verified policy, the plain one has none.
+        let policy_digest = if toolset {
+            crate::common::payment_recovery_policy(&server).digest()
+        } else {
+            [0; 32]
+        };
+        verify(&contract_nonce_subject(
+            policy_digest,
+            &contract,
+            usd_issuer,
+            stroops,
+            bid.into(),
+            envelope,
+        ))
+        .unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert!(
+            matches!(verify(envelope.as_bytes()), Err(NonceError::HmacMismatch)),
+            "{case}: the envelope alone is no subject"
+        );
+
+        let commit = commit_args(&args, &data);
+        let mut changed = commit.clone();
+        let TransactionEnvelope::Tx(mut other) =
+            TransactionEnvelope::from_xdr_base64(envelope, Limits::none()).unwrap()
+        else {
+            panic!("a v1 envelope");
+        };
+        assert_eq!(other.tx.fee, total, "{case}");
+        other.tx.fee += 1;
+        changed.envelope_xdr = Some(
+            stellar_xdr::WriteXdr::to_xdr_base64(&TransactionEnvelope::Tx(other), Limits::none())
+                .unwrap(),
+        );
+        let refused = server.call_stellar_pay_commit(changed).await;
+        assert_eq!(
+            refusal_code(refused),
+            "nonce.expired",
+            "{case}: another total refuses"
+        );
+
+        assert_eq!(
+            fx.take_signer_reads(),
+            1,
+            "{case}: the signer opens before the nonce is verified, and signs nothing"
+        );
+        let before = crate::common::received_methods(&rpc).await.len();
+        let committed = if toolset {
+            let mut invoke = gated(envelope, &contract);
+            invoke.args["amount"] = amount.into();
+            invoke.args["nonce"] = data["nonce"].clone();
+            invoke.args["expires_at_unix_ms"] = data["expires_at_unix_ms"].clone();
+            server.call_stellar_toolset_invoke(invoke).await
+        } else {
+            server.call_stellar_pay_commit(commit.clone()).await
+        }
+        .unwrap();
+        let body = json_of(&committed);
+        assert_ne!(committed.is_error, Some(true), "{case}: {body}");
+        assert_eq!(body["data"]["destination"], contract, "{case}");
+        let mut expected = vec!["getNetwork", "getHealth", "getLedgers", "getLedgerEntries"];
+        expected.extend((asset != "native").then_some("getLedgerEntries"));
+        // The submission reads the payer's signers.
+        expected.extend(["getNetwork", "getLedgerEntries"]);
+        expected.extend(["sendTransaction", "getTransaction"]);
+        assert_eq!(
+            crate::common::received_methods(&rpc).await[before..],
+            expected,
+            "{case}: the commit reads the payer and simulates nothing"
+        );
+        let sent = bodies(&rpc, "sendTransaction").await;
+        let TransactionEnvelope::Tx(mut sent) = TransactionEnvelope::from_xdr_base64(
+            sent[0]["params"]["transaction"].as_str().unwrap(),
+            Limits::none(),
+        )
+        .unwrap() else {
+            panic!("a v1 envelope");
+        };
+        assert_eq!(
+            fx.take_signer_reads(),
+            2,
+            "{case}: the signer opens and signs once"
+        );
+        assert_eq!(sent.signatures.len(), 1, "{case}: one signature is sent");
+        sent.signatures = Default::default();
+        assert_eq!(
+            stellar_xdr::WriteXdr::to_xdr_base64(&TransactionEnvelope::Tx(sent), Limits::none())
+                .unwrap(),
+            envelope,
+            "{case}: the prepared bytes are signed"
+        );
+        let tx_hash = body["data"]["tx_hash"].as_str().unwrap();
+        let receipt = ReceiptStore::open(&server.profile_name_for_approval())
+            .unwrap()
+            .find_by_tx_hash(tx_hash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            receipt.destinations,
+            PaymentDestinations::Single(contract.clone()),
+            "{case}"
+        );
+        if !toolset {
+            // The payer's sequence moved on, so the prepared bytes no longer fit.
+            MuxRpc::source(100_000_000_000_000, 1_000, std::slice::from_ref(&trustline))
+                .take_over(&rpc)
+                .await;
+            let mut moved = commit.clone();
+            moved.amount = Some(
+                serde_json::from_value(
+                    format!("9 {}", amount.split(' ').next_back().unwrap()).into(),
+                )
+                .unwrap(),
+            );
+            for (repeat, code) in [
+                (commit, "simulation.divergence"),
+                (moved, "validation.contract_payment_invalid"),
+            ] {
+                let repeated = server.call_stellar_pay_commit(repeat).await;
+                assert_eq!(refusal_code(repeated), code, "{case}: a repeat");
+            }
+            assert_eq!(
+                fx.take_signer_reads(),
+                0,
+                "{case}: a repeat opens no signer"
+            );
+        }
+        assert_eq!(bodies(&rpc, "sendTransaction").await.len(), 1, "{case}");
+    }
+
+    let mut args = pay_args(&contract);
+    args.amount = Some(serde_json::from_str(r#""1 XLM""#).unwrap());
+    let approvals = tempfile::TempDir::new().unwrap();
+    let rpc = endpoint(&[], Vec::new(), &[]).await;
+    let mut denying = fx.server(&rpc, approvals.path());
+    denying.set_policy_engine_for_test(Arc::new(
+        crate::common::policy_mock::MockPolicyEngine::deny_explicit_rule(),
+    ));
+    let denied = denying.call_stellar_pay(args.clone()).await;
+    assert_eq!(refusal_code(denied), "policy.deny.explicit_rule_deny");
+
+    // The payer's balance falls under the resource fee after the preparation.
+    // The reserve and the amount still fit.
+    let server = fx.server(&rpc, approvals.path());
+    let data = prepare(&server, &args).await;
+    MuxRpc::source(20_010_000, 100, &[]).take_over(&rpc).await;
+    let refused = server.call_stellar_pay(args.clone()).await;
+    assert_eq!(refusal_code(refused), "ledger.insufficient_balance");
+    let refused = server
+        .call_stellar_pay_commit(commit_args(&args, &data))
+        .await;
+    assert_eq!(refusal_code(refused), "ledger.insufficient_balance");
+    assert!(bodies(&rpc, "sendTransaction").await.is_empty());
+    assert_eq!(fx.take_signer_reads(), 0, "no refusal calls the signer");
 }
 
 /// Destination reads use the base. Prepare and commit read

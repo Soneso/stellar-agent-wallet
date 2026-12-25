@@ -923,6 +923,25 @@ async fn pay_v1_per_tx_cap_denies_over_cap_and_submits_under_cap() {
         completed, 6,
         "every native/issued G/M0/Mmax CLI case executes"
     );
+
+    // ── A contract recipient ──────────────────────────────────────────────────
+    // The network has an asset contract for native XLM; the asset this run
+    // issues has none.
+    write_signed_policy_toml(home.path(), &profile_name, &owner_signing_key, "native");
+    let contract = stellar_strkey::Contract([2; 32]).to_string();
+    let (code, paid) = run_pay(
+        home.path(),
+        &profile_name,
+        &source_g,
+        &source_s_strkey,
+        &contract,
+        "10 XLM",
+        "native",
+        &rpc_url,
+    );
+    assert_eq!(code, 0, "{paid}");
+    assert_eq!(paid["data"]["destination"], contract.as_str(), "{paid}");
+    assert!(paid["data"]["ledger"].as_u64().is_some(), "{paid}");
 }
 
 /// Local ledger fixture for the same acceptance body, including actual sent XDR.
@@ -933,7 +952,10 @@ async fn local_payment_rpc(source: &str, destination: &str, issuer: &str) -> wir
     wiremock::Mock::given(wiremock::matchers::method("POST")).respond_with(move |request: &wiremock::Request| {
         let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
         let mut state = state.lock().unwrap();
-        let result = match body["method"].as_str().unwrap() {
+        let method = body["method"].as_str().unwrap();
+        let contract = stellar_agent_test_support::xdr_fixtures::sac_payment_answer(method, &body, 40_000, 1001);
+        let result = match method {
+            _ if contract.is_some() => contract.unwrap(),
             "getNetwork" => serde_json::json!({"passphrase": stellar_agent_test_support::signed_envelope::TESTNET_PASSPHRASE, "protocolVersion": 23}),
             "getHealth" => serde_json::json!({"status":"healthy", "latestLedger":1001, "oldestLedger":1, "ledgerRetentionWindow":1000}),
             "getLedgers" => serde_json::json!({"latestLedger":1001, "latestLedgerCloseTime":(stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1000).to_string(), "oldestLedger":1, "oldestLedgerCloseTime":1, "cursor":"1001", "ledgers":[]}),

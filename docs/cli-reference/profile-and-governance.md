@@ -1528,7 +1528,9 @@ amount and total fee, with resource and inclusion components when available.
 Its context must prove the asset contract and match the active network before
 consent is recorded. A mismatched stored summary refuses use.
 An envelope-only record supplies no total cap or policy origin to display.
-These offline records do not enable contract payment execution.
+The total fee cap limits the total fee of a payment to a contract address. Protected
+profiles require it in the signed policy. On a standard profile, the profile
+file also decides whether a second endpoint is compared.
 A path payment shows the most the source pays and the least the destination receives.
 Memos show their signed type: `none`, `text "<escaped value>"`, `id <n>`, `hash <hex>`, or `return <hex>`.
 A legacy envelope-only claim names the balance by ID, so its asset and amount

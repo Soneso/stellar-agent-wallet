@@ -1275,6 +1275,7 @@ pub(crate) mod tests {
                 envelope.envelope_xdr(),
                 ClassicCliConsumer::Pay,
                 100,
+                None,
             )
             .unwrap();
             let handle = crate::common::protected_confirm::tests::prepared_operation(

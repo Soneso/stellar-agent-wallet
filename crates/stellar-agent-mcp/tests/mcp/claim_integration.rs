@@ -390,7 +390,7 @@ async fn simulate_happy_path_returns_envelope_nonce_and_preview() {
     let explicit = call_result_json(&explicit);
     let xdr = explicit["data"]["envelope_xdr"].as_str().unwrap();
     assert_eq!(
-        stellar_agent_network::operation_entry::envelope_facts(xdr)
+        stellar_agent_network::operation_entry::envelope_facts(xdr, None)
             .unwrap()
             .fee_per_op_stroops,
         137

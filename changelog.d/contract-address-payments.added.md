@@ -1,0 +1,1 @@
+- `stellar-agent pay`, `stellar_pay`, `stellar_pay_commit` and the toolset payment actions pay XLM or a classic issued asset to a C address on testnet and mainnet. The fee you choose is the inclusion bid, and the total contract transfer cap limits the whole fee. After an approval, the approved transaction is signed with only its sequence number and deadline changed.

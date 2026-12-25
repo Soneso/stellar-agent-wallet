@@ -43,6 +43,7 @@ fn intent_with(
             profile_fee_cap: Some(BOUND),
             fee_choice,
             memo,
+            contract_fee_cap: None,
         },
         payload,
     )
@@ -130,8 +131,12 @@ fn op_edited(envelope: &str, change: impl FnOnce(&mut stellar_xdr::Operation)) -
 }
 
 fn check(intent: &ClassicIntent) -> CanonicalCheck<'_> {
+    static POLICY: std::sync::LazyLock<VerifiedPolicy> =
+        std::sync::LazyLock::new(VerifiedPolicy::empty_for_test);
     CanonicalCheck {
         intent,
+        policy: &POLICY,
+        retained_envelope: None,
         fee_cap_stroops: CAP,
         now_ms: NOW_MS,
         claim_entry: None,
@@ -868,6 +873,124 @@ fn canonical_fee_bound_is_inclusive() {
     };
     assert_eq!(match_envelope(&at(800), &tighter).unwrap_err(), fee);
     assert!(match_envelope(&at(799), &tighter).is_ok());
+}
+
+/// A contract payment signs the transaction its record retains. Only the
+/// sequence and the deadline may differ, and every other change refuses even
+/// when the changed transaction is a valid payment of the same intent.
+#[test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+fn canonical_contract_payment_keeps_the_retained_transaction() {
+    use stellar_agent_core::approval::fixtures::{sac_payment_intent, sac_payment_pending};
+    use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
+    use stellar_agent_core::profile::caip2::Caip2;
+    let fixture = ProtectedConsentFixture::new("canonical-contract");
+    let body = format!(
+        "contract_transfer_max_fee_stroops = 600000\n{}",
+        fixture.policy_body(
+            2,
+            &[&stellar_agent_test_support::webauthn::fixture_authenticator()]
+        )
+    );
+    fixture.write_signed(&body);
+    let policy = fixture.current_policy();
+    let entry = sac_payment_pending(Caip2::Mainnet, IntentAsset::Native);
+    let stored = sac_payment_intent(&entry, policy.digest(), 600_000);
+    let stellar_agent_core::approval::ApprovalKind::PaymentSimulated {
+        envelope_xdr_b64, ..
+    } = &entry.kind
+    else {
+        panic!("a payment entry")
+    };
+    let timed = |min_time, max_time| {
+        Preconditions::Time(TimeBounds {
+            min_time: TimePoint(min_time),
+            max_time: TimePoint(max_time),
+        })
+    };
+    let retained = edited(envelope_xdr_b64, |envelope| {
+        tx_of(envelope).cond = timed(0, MAX_TIME);
+    });
+    // The classic cap is no input of a contract payment.
+    let check = CanonicalCheck {
+        intent: &stored,
+        policy: &policy,
+        retained_envelope: Some(&retained),
+        fee_cap_stroops: 1,
+        now_ms: NOW_MS,
+        claim_entry: None,
+    };
+    let rescheduled = edited(&retained, |envelope| {
+        let tx = tx_of(envelope);
+        tx.seq_num.0 += 5;
+        tx.cond = timed(0, MAX_TIME - 1);
+    });
+    let matched = match_envelope(&rescheduled, &check).unwrap();
+    assert_eq!(
+        (matched.sequence, matched.fee_stroops, matched.max_time_s),
+        (82, 500_100, MAX_TIME - 1)
+    );
+    assert_eq!(matched.digest, stored.digest());
+
+    let data = |change: &dyn Fn(&mut SorobanTransactionData)| {
+        edited(&retained, |envelope| {
+            let TransactionExt::V1(data) = &mut tx_of(envelope).ext else {
+                panic!("Soroban data")
+            };
+            change(data);
+        })
+    };
+    let total = edited(&data(&|data| data.resource_fee += 1), |envelope| {
+        tx_of(envelope).fee += 1
+    });
+    let mut without = check;
+    without.retained_envelope = None;
+    let mut unbound = check;
+    let empty = VerifiedPolicy::empty_for_test();
+    unbound.policy = &empty;
+    let mismatch = CanonicalRefusal::Mismatch;
+    for (envelope, check, expected, case) in [
+        (
+            data(&|data| data.resources.instructions += 1),
+            check,
+            mismatch(CanonicalPart::Retained),
+            "allocation",
+        ),
+        (total, check, mismatch(CanonicalPart::Retained), "total"),
+        (
+            edited(&retained, |envelope| {
+                tx_of(envelope).cond = timed(1, MAX_TIME)
+            }),
+            check,
+            CanonicalRefusal::Deadline(CheckedPrecondition::DeadlineMissing),
+            "minimum time",
+        ),
+        (
+            retained.clone(),
+            without,
+            mismatch(CanonicalPart::Retained),
+            "no retained envelope",
+        ),
+        (
+            retained.clone(),
+            unbound,
+            mismatch(CanonicalPart::Policy),
+            "an unverified policy",
+        ),
+        (
+            edited(&retained, |envelope| tx_of(envelope).fee = 600_001),
+            check,
+            CanonicalRefusal::ContractPayment(SacPaymentError::Invalid),
+            "another bid than the intent names",
+        ),
+    ] {
+        assert_eq!(
+            match_envelope(&envelope, &check).unwrap_err(),
+            expected,
+            "{case}"
+        );
+    }
 }
 
 /// The deadline follows the mainnet deadline check at the check time: a

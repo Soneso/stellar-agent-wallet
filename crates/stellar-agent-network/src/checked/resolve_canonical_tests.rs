@@ -39,6 +39,7 @@ async fn canonical_resolver_refuses_stored_chain_mismatch_without_sockets() {
                 profile_fee_cap: None,
                 fee_choice: crate::fees::ClassicFeeChoice::ProfileDefault,
                 memo: MemoFact::Text("approved".to_owned()),
+                contract_fee_cap: None,
             },
             fx.intent.payload().clone(),
         )
@@ -404,6 +405,7 @@ impl CanonicalFx {
                 profile_fee_cap: None,
                 fee_choice: crate::fees::ClassicFeeChoice::ProfileDefault,
                 memo: MemoFact::Text("approved".to_owned()),
+                contract_fee_cap: None,
             },
             payload,
         )
@@ -1943,6 +1945,7 @@ async fn canonical_divergence_renders_at_the_resolver_exit() {
             profile_fee_cap: None,
             fee_choice: crate::fees::ClassicFeeChoice::ProfileDefault,
             memo: MemoFact::Text("approved".to_owned()),
+            contract_fee_cap: None,
         },
         IntentPayload::Pay {
             destination: fx.f.source.destination().to_owned(),
