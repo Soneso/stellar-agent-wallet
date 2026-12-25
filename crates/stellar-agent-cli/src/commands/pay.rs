@@ -5334,7 +5334,7 @@ pub(crate) mod tests {
         for (asset, amount, fee, bid) in [
             ("XLM", "1 XLM", None, 100),
             ("XLM", "2 XLM", Some("auto"), 100),
-            ("XLM", "3 XLM", Some("0"), 0),
+            ("XLM", "3 XLM", Some("101"), 101),
             (&format!("USD:{issuer}") as &str, "4 USD", None, 100),
         ] {
             let rpc = ClassicRpc::testnet(&[&signer.g])

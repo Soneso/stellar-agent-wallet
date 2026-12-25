@@ -38,7 +38,9 @@ use stellar_agent_network::NetworkContext;
 use stellar_agent_network::cross_check::{
     AccountObservation, CrossCheckView, PoolInitWitnessInputs, obtain_classic_witness,
 };
-use stellar_agent_network::fees::{check_classic_fee_cap, default_classic_fee};
+use stellar_agent_network::fees::{
+    PROFILE_FEE_FIELD, check_classic_fee_cap, default_classic_fee, require_minimum_fee,
+};
 use stellar_agent_network::{
     SoftwareSigningKey, StellarRpcClient, SubmissionIntent, SubmissionOutcome, SubmissionRecorder,
     WalletSubmissionRecorder, fetch_account,
@@ -711,6 +713,7 @@ async fn initialize(
 
 fn precheck_init_fee(count: usize, profile: &Profile, name: &str) -> Result<(), WalletError> {
     let (per_op, source) = default_classic_fee(profile);
+    require_minimum_fee(per_op, PROFILE_FEE_FIELD)?;
     check_classic_fee_cap(per_op, source, profile)?;
     total_init_fee(per_op, count).map_err(|error| map_init_error(error, Some(name)))?;
     Ok(())
@@ -1685,6 +1688,7 @@ mod tests {
             Skipped,
             Cap,
             Overflow,
+            Minimum,
             RetryCap,
             IncompleteSeed,
             Complete,
@@ -1769,6 +1773,9 @@ mod tests {
             if matches!(case, Case::Overflow | Case::Complete | Case::Present) {
                 profile.classic_fee_per_op_stroops = Some(u32::MAX);
             }
+            if matches!(case, Case::Minimum) {
+                profile.classic_fee_per_op_stroops = Some(99);
+            }
             let resumed = matches!(
                 case,
                 Case::RetryDivergence
@@ -1830,6 +1837,7 @@ mod tests {
                 case,
                 Case::Cap
                     | Case::Overflow
+                    | Case::Minimum
                     | Case::RetryCap
                     | Case::RetryDivergence
                     | Case::Channel
@@ -1937,6 +1945,7 @@ mod tests {
                 Case::Unavailable | Case::Invalid => Some("network.witness_unavailable"),
                 Case::Cap | Case::RetryCap => Some("fees.percentile_exceeds_cap"),
                 Case::Overflow => Some("validation.fee_total_overflow"),
+                Case::Minimum => Some("validation.amount_malformed"),
                 _ => None,
             };
             if let Some(code) = refusal {
@@ -1964,7 +1973,14 @@ mod tests {
                     Case::FreshDivergence | Case::Unavailable | Case::Invalid
                 ));
                 assert_eq!(reads.load(Ordering::SeqCst), expected_reads);
-                if matches!(case, Case::Cap | Case::Overflow) {
+                if matches!(case, Case::Minimum) {
+                    assert_eq!(
+                        message,
+                        "classic_fee_per_op_stroops is below the minimum of 100 stroops"
+                    );
+                    assert!(methods(&primary).await.is_empty());
+                }
+                if matches!(case, Case::Cap | Case::Overflow | Case::Minimum) {
                     assert!(saved.pool_initialization.is_none());
                     assert!(methods(&oracle).await.is_empty());
                 } else {
@@ -2086,6 +2102,11 @@ mod tests {
         #[serial_test::serial]
         async fn fresh_overflow_refuses_before_signer_and_checkpoint() {
             exercise(Case::Overflow).await;
+        }
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn a_profile_fee_below_the_minimum_refuses_before_any_request() {
+            exercise(Case::Minimum).await;
         }
         #[tokio::test]
         #[serial_test::serial]

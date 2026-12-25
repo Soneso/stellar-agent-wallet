@@ -2782,7 +2782,7 @@ fn attestation_key(f: &Fixture) -> [u8; 32] {
     <[u8; 32]>::try_from(key.as_slice()).unwrap()
 }
 
-fn store_path(f: &Fixture) -> std::path::PathBuf {
+pub(super) fn store_path(f: &Fixture) -> std::path::PathBuf {
     f.server
         .resolve_approval_dir()
         .unwrap()

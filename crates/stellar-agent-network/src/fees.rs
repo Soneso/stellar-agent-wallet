@@ -216,6 +216,14 @@ impl FeePercentile {
             Self::P99 => distribution.p99,
         }
     }
+
+    /// Selects this percentile as a bid, raised to
+    /// [`DEFAULT_CLASSIC_FEE_STROOPS`]; `None` above `u32::MAX`.
+    pub(crate) fn select_bid(self, distribution: &FeeDistribution) -> Option<u32> {
+        u32::try_from(self.select(distribution))
+            .ok()
+            .map(|bid| bid.max(DEFAULT_CLASSIC_FEE_STROOPS))
+    }
 }
 
 /// Parsed classic fee choice.
@@ -270,7 +278,10 @@ pub struct ClassicFeeSelection {
 pub const BUILT_IN_DEFAULT_LABEL: &str = "built_in_default";
 
 /// The argument a refused fee choice names; the rejected text never appears.
-const FEE_FIELD: &str = "--fee";
+pub(crate) const FEE_FIELD: &str = "--fee";
+
+/// The profile field a refused default fee names.
+pub const PROFILE_FEE_FIELD: &str = "classic_fee_per_op_stroops";
 
 /// Parses `<integer>`, `auto`, `auto:pNN`, or `None`.
 ///
@@ -310,24 +321,52 @@ pub fn default_classic_fee(profile: &Profile) -> (u32, FeeSource) {
     )
 }
 
+/// Checks a fee per operation against the protocol minimum,
+/// [`DEFAULT_CLASSIC_FEE_STROOPS`].
+///
+/// # Errors
+///
+/// Returns [`ValidationError::AmountBelowMinimum`] with `field` for a lower fee.
+pub fn require_minimum_fee(per_op: u32, field: &'static str) -> Result<(), WalletError> {
+    if per_op < DEFAULT_CLASSIC_FEE_STROOPS {
+        return Err(WalletError::Validation(
+            ValidationError::AmountBelowMinimum {
+                field: field.into(),
+                minimum_stroops: DEFAULT_CLASSIC_FEE_STROOPS,
+            },
+        ));
+    }
+    Ok(())
+}
+
 /// Resolves a parsed fee choice. The pair supplies the fee and source for
 /// [`ClassicFeeChoice::ProfileDefault`].
 ///
 /// # Errors
 ///
-/// Returns a typed validation error when a percentile does not fit in `u32`.
+/// Refuses an explicit fee and a profile default as [`require_minimum_fee`]
+/// does. A default from an envelope is not checked, because its envelope is
+/// already built. Returns a typed validation error when a percentile does not
+/// fit in `u32`.
 pub async fn resolve_classic_fee_selection(
     client: &StellarRpcClient,
     (default_per_op_stroops, default_source): (u32, FeeSource),
     choice: ClassicFeeChoice,
 ) -> Result<ClassicFeeSelection, WalletError> {
     let per_op_stroops = match choice {
-        ClassicFeeChoice::ProfileDefault => default_per_op_stroops,
-        ClassicFeeChoice::Explicit(per_op_stroops) => per_op_stroops,
+        ClassicFeeChoice::ProfileDefault => {
+            if default_source == FeeSource::ProfileDefault {
+                require_minimum_fee(default_per_op_stroops, PROFILE_FEE_FIELD)?;
+            }
+            default_per_op_stroops
+        }
+        ClassicFeeChoice::Explicit(per_op_stroops) => {
+            require_minimum_fee(per_op_stroops, FEE_FIELD)?;
+            per_op_stroops
+        }
         ClassicFeeChoice::Auto(percentile) => {
             let stats = fetch_fee_stats(client).await?;
-            let selected = percentile.select(&stats.inclusion_fee);
-            u32::try_from(selected).map_err(|_| {
+            percentile.select_bid(&stats.inclusion_fee).ok_or_else(|| {
                 WalletError::Validation(ValidationError::AmountOutOfRange {
                     field: "the selected percentile fee".into(),
                 })

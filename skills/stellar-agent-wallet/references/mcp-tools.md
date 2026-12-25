@@ -515,7 +515,8 @@ answers `policy.approval_required`; only a submission receipt or a proof of
 another operation answers `policy.approval_consumed`.
 On a protected profile a commit verifies the presented attestation against the wallet's
 durable approval record, never against the approval inbox. The inbox is read
-only to report a live rejection after the proof has failed. There a
+only to report a live rejection, after the proof has failed or for a nonce
+without its attestation. There a
 revoked approval returns `approval.revoked`, and a verified approval whose
 queued consent row has no exact Delivered evidence returns
 `approval.consent_undelivered`. On standard testnet, an entry whose stored payment
@@ -677,7 +678,7 @@ requests, key access, or state writes.
   (`sep6_deposit_info`'s `fee_fixed` / `fee_percent` / `min_amount` /
   `max_amount`): these relay a third-party anchor's own SEP-6 payload
   verbatim and stay whatever type the anchor sent.
-- Classic fee selector (`fee` field): `<stroops>`, `auto`, or `auto:pNN`.
+- Classic fee selector (`fee` field): `<stroops>` from 100, `auto`, or `auto:pNN`.
 
 ## Payments and accounts
 
@@ -737,7 +738,7 @@ id is validated and echoed, and no record exists.
 | `source` | string | yes | G-strkey of the funding account. |
 | `destination` | string | yes | G, M or C address of the recipient. |
 | `amount` | string | one of amount/stroops | Use `"10 XLM"` for native or the exact, case-sensitive asset code for issued assets, such as `"10.5 USDC"` with `USDC:<issuer>`. |
-| `amount_in_stroops` | decimal string | one of amount/stroops | Raw stroops, no unit; mutually exclusive with `amount`; rejected if negative, malformed, or > i64::MAX. |
+| `amount_in_stroops` | decimal string | one of amount/stroops | Raw stroops, no unit; mutually exclusive with `amount`; rejected if zero, negative, malformed, or > i64::MAX. |
 | `asset` | string | yes | `"native"`/`"XLM"` or `"CODE:GISSUER"`. |
 | `memo_text` | string | no | UTF-8, at most 28 bytes; control characters, Unicode format characters, and line or paragraph separators are refused (`validation.memo_control_character`); mutually exclusive with other memo fields. |
 | `memo_id` | integer (u64) | no | Mutually exclusive with other memo fields. |
@@ -1395,7 +1396,8 @@ RequireApproval it takes two calls: call 1 stores the pending approval, and
 call 2 presents it and pays. The call that pays is the signing call. For the
 authenticated tool it also runs the SEP-10 exchange. Each authorization the
 signing call mints lasts at most 120 seconds. Supplying only one approval
-argument returns `policy.approval_required`. Under RequireApproval, call 2
+argument returns `policy.approval_required`, or `policy.approval_rejected` for a
+live rejection without the attestation. Under RequireApproval, call 2
 requires the CLI-issued attestation alongside its approval nonce.
 
 Under its `business_id`, the signing call records the attempt as `sending` before the

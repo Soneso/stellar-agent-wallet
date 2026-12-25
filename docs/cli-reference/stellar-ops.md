@@ -146,8 +146,11 @@ Several flags recur across the commands on this page with the same meaning. Thei
 
 - Signer source: `--secret-env <VAR>` / `--deployer-secret-env <VAR>` (an env-var name, never the secret) or `--sign-with-ledger`, with `--account-index <INDEX>` for the Ledger derivation path (default `0`).
 - `--fee <STROOPS|auto[:pNN]>`: the classic per-operation fee.
-  An integer from 0 through 4294967295 sets an explicit stroop value.
-  `auto` selects p95 from `getFeeStats`.
+  An integer from 100 through 4294967295 sets an explicit stroop value.
+  A lower one, or a lower `classic_fee_per_op_stroops` in the profile, refuses with `validation.amount_malformed`.
+  `trustline` answers `trustline.fee_resolution_failed` instead.
+  `smart-account multicall` does not check this minimum.
+  `auto` selects p95 from `getFeeStats` and raises a lower value to 100.
   `auto:pNN` selects `p10` through `p90` in steps of ten,
   `p95`, or `p99`. Without `--fee`, `pay`, `claim`, sponsored `accounts create`, and `trustline` use the profile's `classic_fee_per_op_stroops`, then 100 stroops. Contract deployments and `smart-account multicall` default to 100 stroops. For each `accounts deploy-c` upload or deployment transaction,
   simulation adds a Soroban resource fee to the selected base fee: 100 stroops when `--fee` is absent.
@@ -337,6 +340,8 @@ A version 2 policy's `memo_binding` criterion can also require an exact memo kin
   matching custom-passphrase probes log a warning instead.
   See [Submit-layer network binding](index.md#submit-layer-network-binding).
 - Submission record: Before the transaction is sent, the command records it as submitted with an unknown outcome: a submission receipt, a spending-window reservation under a policy with a stateful criterion, and a `value_action_pending` audit row. On a protected profile, a primary-only `SUCCESS` answer is an observation: the receipt remains `pending` without a final ledger and the operation remains `sent_outcome_unknown` until checked paired recovery establishes the outcome. A submission that ends without a confirmed outcome exits 1 with `submission.tx_timeout` and keeps that record: the confirmation deadline passed, the endpoint reported an unexpected status, or a transport failure struck during or after the send. The transaction may still apply, and the message says to settle it by its transaction hash and not to resubmit. Resolve it with `stellar-agent tx status <HASH>`, never by rebuilding and re-sending: on standard testnet, a second submission for the same source account and sequence is refused with `submission.tx_already_submitted` while the first stands, and so is a resend of the same signed bytes that the spending window already holds. On mainnet, a new operation at an unresolved source and sequence refuses before signing with `submission.tx_already_submitted`, carrying only the blocking owner's full `error.details.tx_hash` (including an owner without a receipt) and `recovery.retry_time_unavailable: "MissingBound"`, with no losing `envelope_hash` or losing bound. For timeouts, hash mismatches, and exact-signed resends whose signed envelope matches `error.details.tx_hash`, `error.details` carries both the full transaction hash and the envelope hash the operator verbs take. See [`stellar-agent tx`](#stellar-agent-tx).
+- Malformed transaction: `submission.tx_malformed` means that the endpoint refused the envelope itself, for example for a fee below the current floor.
+  The submission record stays, because the refusal does not prove that nothing applied.
 - Balance: After the policy decision, the full pipeline and `--build-only`
   check that the source can spend the amount and the fee above its own reserve.
   A source that cannot refuses with `ledger.insufficient_balance`. A source

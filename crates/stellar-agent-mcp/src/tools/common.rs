@@ -2407,7 +2407,8 @@ impl std::fmt::Debug for AttestationPresence<'_> {
 /// cases produce byte-identical wire errors so an oracle cannot distinguish
 /// which step failed:
 ///
-/// - `approval_nonce` / `approval_attestation` absent from args.
+/// - `approval_nonce` / `approval_attestation` absent from args, unless the
+///   nonce alone names a live rejection.
 /// - Attestation blob fails base64 decode.
 /// - Approval entry not found in the store.
 /// - Approval entry has expired.
@@ -4480,7 +4481,8 @@ pub(super) fn authority_refusal_result(
 ///
 /// # Steps
 ///
-/// 1. Both `approval_nonce` and `approval_attestation` must be `Some`.
+/// 1. Both `approval_nonce` and `approval_attestation` must be `Some`. A nonce
+///    alone reports a live rejection.
 /// 2. Attestation blob decodes to exactly 32 bytes (URL-safe base64 no-pad).
 ///    A submission receipt holding the nonce reports consumption before the store opens.
 /// 3. Approval store opens at `<approvals_dir>/<profile_name>.toml`.
@@ -4598,7 +4600,9 @@ pub(super) async fn verify_attestation_subject_gate(
                 tool = tool_name,
                 "approval_nonce or approval_attestation absent"
             );
-            return Err(approval_required_indistinguishable(&profile_name));
+            return Err(approval_nonce
+                .and_then(|nonce| live_rejection(server, nonce))
+                .unwrap_or_else(|| approval_required_indistinguishable(&profile_name)));
         }
     };
 
@@ -5069,7 +5073,10 @@ pub(crate) fn durable_proof_witness(
 /// The `policy.approval_rejected` refusal when the approval inbox holds a
 /// live rejection of `nonce`. A missing, locked or unreadable inbox gives
 /// `None`.
-fn live_rejection(server: &WalletServer, nonce: &str) -> Option<rmcp::model::CallToolResult> {
+pub(super) fn live_rejection(
+    server: &WalletServer,
+    nonce: &str,
+) -> Option<rmcp::model::CallToolResult> {
     use stellar_agent_core::approval::{
         ApprovalKind, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, open_with_retry,
     };
@@ -10099,25 +10106,6 @@ pub(crate) mod tests {
         let dispatch = DispatchOutcome::RequireApproval(
             ApprovalRequest::new(entry.approval_nonce.clone(), 120).into(),
         );
-        async fn gate_code(
-            server: &WalletServer,
-            dispatch: &DispatchOutcome,
-            nonce: &str,
-            attestation: Option<&str>,
-        ) -> String {
-            let refusal = verify_attestation_gate(
-                server,
-                dispatch,
-                GatedApprovalKind::Payment,
-                "AAAA",
-                Some(nonce),
-                attestation,
-                "stellar_pay_commit",
-            )
-            .await
-            .unwrap_err();
-            assert_business_envelope(&refusal).0
-        }
         let nonce = entry.approval_nonce.as_str();
         for attestation in [None, Some("invalid-attestation")] {
             assert_eq!(
@@ -10242,6 +10230,112 @@ pub(crate) mod tests {
                 "policy.approval_rejected",
                 "{tool}"
             );
+        }
+    }
+
+    async fn gate_code(
+        server: &WalletServer,
+        dispatch: &DispatchOutcome,
+        nonce: &str,
+        attestation: Option<&str>,
+    ) -> String {
+        let refusal = verify_attestation_gate(
+            server,
+            dispatch,
+            GatedApprovalKind::Payment,
+            "AAAA",
+            Some(nonce),
+            attestation,
+            "stellar_pay_commit",
+        )
+        .await
+        .unwrap_err();
+        assert_business_envelope(&refusal).0
+    }
+
+    const NONCE_ONLY_STATES: [(&str, &str, bool); 7] = [
+        ("rejected", "policy.approval_rejected", false),
+        ("rejection expired", "policy.approval_required", false),
+        ("pending", "policy.approval_required", false),
+        ("approved", "policy.approval_required", true),
+        ("spent confirmed", "policy.approval_required", true),
+        ("spent unknown", "policy.approval_required", true),
+        ("unknown", "policy.approval_required", false),
+    ];
+
+    /// Rejects or spends the stored entry `nonce` as `state` names, and pins
+    /// the clock: at the expiry for an expired rejection, else at the present.
+    fn enter_nonce_state(
+        path: &std::path::Path,
+        nonce: &str,
+        state: &str,
+    ) -> stellar_agent_network::clock::TestClockGuard {
+        use stellar_agent_core::approval::{ConsumedOutcome, DEFAULT_TTL_MS, PendingApprovalStore};
+        let mut store = PendingApprovalStore::open(path.to_path_buf()).unwrap();
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+        match state {
+            "rejected" | "rejection expired" => {
+                assert!(store.reject(nonce, now, DEFAULT_TTL_MS).unwrap());
+                if state == "rejection expired" {
+                    clock.set(now + DEFAULT_TTL_MS);
+                }
+            }
+            "spent confirmed" | "spent unknown" => {
+                let outcome = if state == "spent unknown" {
+                    ConsumedOutcome::Unknown
+                } else {
+                    ConsumedOutcome::Confirmed
+                };
+                assert!(store.consume(nonce, &"ab".repeat(32), outcome).unwrap());
+            }
+            _ => {}
+        }
+        clock
+    }
+
+    /// Without an attestation, the gate reports a live rejection and no other
+    /// state of the nonce, and it does not write the approval store.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn a_nonce_without_an_attestation_learns_only_of_a_live_rejection() {
+        use stellar_agent_core::approval::PendingApprovalStore;
+        let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
+        let server = envelope_gate_server(dir.path());
+        let path = dir
+            .path()
+            .join(format!("{}.toml", server.profile_name_for_approval()));
+        for (state, expected, approved) in NONCE_ONLY_STATES {
+            let entry = envelope_gate_entry(GatedApprovalKind::Payment);
+            let mut nonce = entry.approval_nonce.as_str();
+            if approved {
+                park_gate_entry(&server, dir.path(), &entry);
+            } else {
+                PendingApprovalStore::open(path.clone())
+                    .unwrap()
+                    .insert(
+                        entry.clone(),
+                        stellar_agent_core::timefmt::now_unix_ms().unwrap(),
+                    )
+                    .unwrap();
+            }
+            let _clock = enter_nonce_state(&path, nonce, state);
+            if state == "unknown" {
+                nonce = "unknown";
+            }
+            let dispatch = DispatchOutcome::RequireApproval(
+                ApprovalRequest::new(nonce.to_owned(), 120).into(),
+            );
+            let before = std::fs::read(&path).unwrap();
+            assert_eq!(
+                gate_code(&server, &dispatch, nonce, None).await,
+                expected,
+                "{state}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{state}");
         }
     }
 
@@ -13358,19 +13452,42 @@ pub(crate) mod tests {
                     .dispatch_gate("stellar_pay_commit", &f.args(), "stellar:mainnet")
                     .await
                     .unwrap();
-                let result = verify_attestation_subject_gate(
-                    &f.server,
-                    &outcome,
-                    kind.expectation(
-                        stellar_agent_core::approval::subject::approval_subject_classic(xdr),
+                let gate = |nonce, attestation| {
+                    verify_attestation_subject_gate(
+                        &f.server,
+                        &outcome,
+                        kind.expectation(
+                            stellar_agent_core::approval::subject::approval_subject_classic(xdr),
+                        ),
+                        None,
+                        Some(nonce),
+                        attestation,
+                        operation,
+                        "stellar_pay_commit",
+                    )
+                };
+                // A nonce alone learns of a live rejection and of no other state.
+                let before = approval_store_bytes(f).unwrap();
+                for (nonce, code) in [
+                    (
+                        entry.approval_nonce.as_str(),
+                        if change == "rejected" {
+                            "policy.approval_rejected"
+                        } else {
+                            "policy.approval_required"
+                        },
                     ),
-                    None,
-                    Some(&entry.approval_nonce),
-                    Some(&blob),
-                    operation,
-                    "stellar_pay_commit",
-                )
-                .await;
+                    ("unknown", "policy.approval_required"),
+                ] {
+                    let refusal = gate(nonce, None).await.unwrap_err();
+                    assert_eq!(
+                        error_envelope_parts(&refusal).1,
+                        code,
+                        "{change}: {nonce} without an attestation"
+                    );
+                }
+                assert_eq!(approval_store_bytes(f).unwrap(), before, "{change}");
+                let result = gate(entry.approval_nonce.as_str(), Some(blob.as_str())).await;
                 drop(clock);
                 match expected_code {
                     Some(code) => assert_eq!(
@@ -20981,6 +21098,45 @@ pub(crate) mod tests {
                     ],
                 )?;
                 Ok(())
+            }
+        }
+
+        /// A nonce without its attestation learns of a live rejection and of
+        /// no other state. The call makes no request and writes no store.
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(clock)]
+        #[serial_test::serial]
+        async fn a_nonce_without_an_attestation_learns_only_of_a_live_rejection() {
+            let run = X402Run::new().await;
+            let f = &run.f;
+            let inbox = crate::tools::presence_tests::store_path(f);
+            // The run's own entry is approved; this second one waits for a decision.
+            let prepared = run.pay_with(x402_args(f, None)).await;
+            let pending = prepared["data"]["approval"]["approval_nonce"]
+                .as_str()
+                .unwrap();
+            let stored = approval_store_bytes(f).unwrap();
+            let operations = ledger(f);
+            for (state, expected, approved) in NONCE_ONLY_STATES {
+                std::fs::write(&inbox, &stored).unwrap();
+                let nonce = if approved {
+                    run.nonce.as_str()
+                } else {
+                    pending
+                };
+                let _clock = enter_nonce_state(&inbox, nonce, state);
+                let mut args = x402_args(f, Some((nonce, "")));
+                args.approval_attestation = None;
+                if state == "unknown" {
+                    args.approval_nonce = Some("unknown".to_owned());
+                }
+                let before = approval_store_bytes(f).unwrap();
+                let refusal = run.pay_with(args).await;
+                assert_eq!(refusal["error"]["code"], expected, "{state}");
+                assert!(run.control.methods().is_empty(), "{state}");
+                assert_eq!(approval_store_bytes(f).unwrap(), before, "{state}");
+                assert_eq!(ledger(f), operations, "{state}");
             }
         }
 

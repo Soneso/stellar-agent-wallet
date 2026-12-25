@@ -429,9 +429,10 @@ async fn sac_absent_bid_disagrees_with_explicit_zero() {
             prepare_with(&f.rpc(), &request).await.unwrap_err().code(),
             INVALID
         );
-        let prepared = prepare_with(&f.rpc(), &f.request()).await.unwrap();
+        let presented = f.presented(500_000 + bid.unwrap_or(100));
+        rebuild_sac_payment(&f.request(), &presented, &caller(&f)).unwrap();
         assert_eq!(
-            rebuild_sac_payment(&request, &prepared.envelope_xdr, &caller(&f))
+            rebuild_sac_payment(&request, &presented, &caller(&f))
                 .unwrap_err()
                 .code(),
             INVALID
@@ -439,7 +440,7 @@ async fn sac_absent_bid_disagrees_with_explicit_zero() {
         let mut args = caller(&f);
         args.explicit_inclusion_bid_stroops = if bid.is_none() { Some(0) } else { None };
         assert_eq!(
-            rebuild_sac_payment(&f.request(), &prepared.envelope_xdr, &args)
+            rebuild_sac_payment(&f.request(), &presented, &args)
                 .unwrap_err()
                 .code(),
             INVALID
@@ -529,13 +530,38 @@ async fn sac_context_and_intent_disagreement() {
 
 #[tokio::test]
 async fn sac_fee_selection_and_arithmetic() {
-    for bid in [None, Some(0), Some(100)] {
+    for (bid, default) in [(None, 100), (Some(100), 99), (Some(101), 100)] {
         let f = Fixture::new(IntentAsset::Native, bid, 1_000_000);
-        let prepared = prepare_with(&f.rpc(), &f.request()).await.unwrap();
+        let mut request = f.request();
+        request.default_inclusion_bid = default;
+        let prepared = prepare_with(&f.rpc(), &request).await.unwrap();
         assert_eq!(prepared.fee.inclusion_bid_stroops, bid.unwrap_or(100));
         assert_eq!(prepared.fee.total_stroops, 500_000 + bid.unwrap_or(100));
     }
+    for (bid, default, text) in [
+        (Some(99), 100, "--fee is below the minimum of 100 stroops"),
+        (
+            None,
+            99,
+            "classic_fee_per_op_stroops is below the minimum of 100 stroops",
+        ),
+    ] {
+        let f = Fixture::new(IntentAsset::Native, bid, 1_000_000);
+        let mut request = f.request();
+        request.default_inclusion_bid = default;
+        let rpc = f.rpc();
+        let error = prepare_with(&rpc, &request).await.unwrap_err();
+        assert_eq!(error.code(), "validation.amount_malformed");
+        assert_eq!(error.to_string(), text);
+        assert!(rpc.calls.borrow().is_empty());
+    }
     let f = Fixture::new(IntentAsset::Native, None, 1_000_000);
+    let mut request = f.request();
+    request.fee_choice = ClassicFeeChoice::Auto(FeePercentile::P95);
+    let mut rpc = f.rpc();
+    rpc.soroban = 0;
+    let prepared = prepare_with(&rpc, &request).await.unwrap();
+    assert_eq!(prepared.fee.inclusion_bid_stroops, 100);
     for (percentile, expected) in [
         (FeePercentile::P10, 787),
         (FeePercentile::P20, 797),
@@ -571,12 +597,12 @@ async fn sac_fee_selection_and_arithmetic() {
     for (resource, bid, cap, expected) in [
         (500_000, 100, 500_100, None),
         (500_000, 101, 500_100, Some(CAP)),
-        (1_000_000, 1, u32::MAX, Some(CAP)),
-        (u32::MAX as i64, 1, u32::MAX, Some(INVALID)),
-        (u32::MAX as i64 + 1, 0, u32::MAX, Some(INVALID)),
-        (-1, 0, u32::MAX, Some(INVALID)),
-        (0, 0, 0, None),
-        (0, 1, 0, Some(CAP)),
+        (1_000_000, 100, u32::MAX, Some(CAP)),
+        (u32::MAX as i64, 100, u32::MAX, Some(INVALID)),
+        (u32::MAX as i64 + 1, 100, u32::MAX, Some(INVALID)),
+        (-1, 100, u32::MAX, Some(INVALID)),
+        (0, 100, 100, None),
+        (0, 101, 100, Some(CAP)),
     ] {
         let mut f = Fixture::new(IntentAsset::Native, Some(bid), cap);
         f.data.resource_fee = resource;
@@ -1126,7 +1152,7 @@ async fn sac_signed_cap_maximum() {
         PinMode::CompareOnly,
     )
     .unwrap();
-    for (resource, bid) in [(u32::MAX, 0), (0, u32::MAX)] {
+    for (resource, bid) in [(u32::MAX - 100, 100), (0, u32::MAX)] {
         let mut f = Fixture::new(IntentAsset::Native, Some(bid), u32::MAX);
         f.data.resource_fee = i64::from(resource);
         let mut request = f.request();

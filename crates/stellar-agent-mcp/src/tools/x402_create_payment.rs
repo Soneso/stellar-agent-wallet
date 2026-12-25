@@ -869,7 +869,12 @@ impl WalletServer {
         let call_two = match (&args.approval_nonce, &args.approval_attestation) {
             (None, None) => false,
             (Some(_), Some(_)) => true,
-            _ => return Ok(approval_required_indistinguishable(name)),
+            (nonce, _) => {
+                return Ok(nonce
+                    .as_deref()
+                    .and_then(|nonce| crate::tools::common::live_rejection(self, nonce))
+                    .unwrap_or_else(|| approval_required_indistinguishable(name)));
+            }
         };
         // The home domain is validated before the approval names it, so a
         // malformed domain is never approved.

@@ -1067,7 +1067,7 @@ async fn standard_contract_payment_prepares_and_commits_once() {
     for (asset, amount, stroops, fee, bid, toolset) in [
         ("native", "1 XLM", 10_000_000, None, 100, false),
         ("native", "2 XLM", 20_000_000, Some("100"), 100, false),
-        ("native", "3 XLM", 30_000_000, Some("0"), 0, false),
+        ("native", "3 XLM", 30_000_000, Some("101"), 101, false),
         (&issued, "4 USD", 40_000_000, None, 100, false),
         ("native", "0.5 XLM", 5_000_000, None, 100, true),
     ] {

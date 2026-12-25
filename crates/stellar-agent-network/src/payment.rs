@@ -342,7 +342,8 @@ impl<'a> Payment<'a> {
     /// Parses the asset and its quantity together.
     ///
     /// # Errors
-    /// Refuses invalid assets and missing or mismatched units.
+    /// Refuses invalid assets, missing or mismatched units, and amounts that
+    /// are not positive.
     pub fn parse_asset_and_amount(&self) -> Result<(Asset, StellarAmount), WalletError> {
         let asset = Asset::parse(self.asset)?;
         let amount = asset
@@ -357,7 +358,8 @@ impl<'a> Payment<'a> {
                 _ => WalletError::Validation(ValidationError::AmountMalformed {
                     field: "--amount".into(),
                 }),
-            })?;
+            })?
+            .require_positive("--amount")?;
         Ok((asset, amount))
     }
 

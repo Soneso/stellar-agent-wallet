@@ -1,0 +1,1 @@
+- An MCP commit or protected x402 payment that still needs approval and repeats the nonce of a rejected request without its attestation returns `policy.approval_rejected` until the request expires. It returned `policy.approval_required` before.

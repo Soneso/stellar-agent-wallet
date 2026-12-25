@@ -843,9 +843,15 @@ pub(crate) mod tests {
         }
         drop(clock);
         let _failure = stellar_agent_network::clock::set_clock_error_for_test();
-        let failure = build(&args, &profile).await.unwrap_err();
-        let value = serde_json::to_value(failure).unwrap();
-        assert_eq!(value["error"]["code"], "trustline.envelope_build_failed");
+        for (bid, code) in [
+            ("137", "trustline.envelope_build_failed"),
+            ("99", "trustline.fee_resolution_failed"),
+        ] {
+            args.classic_base = Some(bid.into());
+            let failure = build(&args, &profile).await.unwrap_err();
+            let value = serde_json::to_value(failure).unwrap();
+            assert_eq!(value["error"]["code"], code, "{bid}");
+        }
     }
 
     #[tokio::test]
@@ -2296,6 +2302,7 @@ pub(crate) mod tests {
             let refusal = match case {
                 Case::Source | Case::Issuer => Some("simulation.divergence"),
                 Case::Unavailable | Case::Invalid => Some("network.witness_unavailable"),
+                Case::Cap(Some(99)) => Some("trustline.fee_resolution_failed"),
                 Case::Cap(_) => Some("fees.percentile_exceeds_cap"),
                 Case::Transport => Some("network.rpc_unreachable"),
                 Case::Absent => Some("trustline.gate_refused"),
@@ -2319,7 +2326,10 @@ pub(crate) mod tests {
                     }
                 );
                 assert!(!sent(&primary).await);
-                if !matches!(case, Case::Transport | Case::Absent | Case::Slow(_)) {
+                if !matches!(
+                    case,
+                    Case::Transport | Case::Absent | Case::Slow(_) | Case::Cap(Some(99))
+                ) {
                     assert_eq!(value["error"]["details"]["preview"]["code"], "USDC");
                 }
                 let message = value["error"]["message"].as_str().unwrap();
@@ -2340,10 +2350,10 @@ pub(crate) mod tests {
                 }
                 if let Case::Cap(fee) = case {
                     assert!(methods(&oracle).await.is_empty());
-                    let expected = if fee.is_some() {
-                        "classic_fee_per_op_stroops must not exceed"
-                    } else {
-                        "the default per-operation fee 100 stroops exceeds"
+                    let expected = match fee {
+                        Some(99) => "is below the minimum of 100 stroops",
+                        Some(_) => "classic_fee_per_op_stroops must not exceed",
+                        None => "the default per-operation fee 100 stroops exceeds",
                     };
                     assert!(message.contains(expected), "{message}");
                 }
@@ -2540,6 +2550,7 @@ pub(crate) mod tests {
         async fn profile_fee_cap_keeps_preview_before_witness() {
             exercise(Case::Cap(Some(101))).await;
             exercise(Case::Cap(None)).await;
+            exercise(Case::Cap(Some(99))).await;
         }
         #[tokio::test]
         #[serial_test::serial]
