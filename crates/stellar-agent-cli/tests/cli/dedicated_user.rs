@@ -11,6 +11,7 @@ use sha2::{Digest as _, Sha256};
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use stellar_agent_core::approval::{
     PendingApprovalStore,
     protected_fixtures::{
@@ -23,6 +24,8 @@ use crate::support;
 
 const NAME: &str = "main";
 const PROTECTION_KEY: [u8; 32] = [9; 32];
+/// Driver limit for a run that does not wait for an entry to expire.
+const RUN_LIMIT: Duration = Duration::from_secs(30);
 
 fn fixture() -> ProtectedConsentFixture {
     let fixture = ProtectedConsentFixture::new(NAME);
@@ -145,13 +148,13 @@ fn stdin_command(
 const TERMINAL_DRIVER: &str = r#"
 import errno, json, os, pty, selectors, signal, subprocess, sys, time
 master, slave = pty.openpty()
-child = subprocess.Popen(sys.argv[1:], stdin=slave, stderr=slave, stdout=subprocess.PIPE)
+child = subprocess.Popen(sys.argv[2:], stdin=slave, stderr=slave, stdout=subprocess.PIPE)
 os.close(slave)
 selector = selectors.DefaultSelector()
 selector.register(master, selectors.EVENT_READ, 'stderr')
 selector.register(child.stdout, selectors.EVENT_READ, 'stdout')
 streams = {'stderr': bytearray(), 'stdout': bytearray()}
-deadline = time.monotonic() + 10
+deadline = time.monotonic() + float(sys.argv[1])
 signaled = False
 while selector.get_map():
     if time.monotonic() > deadline:
@@ -177,11 +180,16 @@ os.close(master)
 print(json.dumps({'code': child.wait(), **{k: v.decode() for k, v in streams.items()}}))
 "#;
 
-fn ceremony(fixture: &ProtectedConsentFixture, args: &[&str]) -> serde_json::Value {
+fn ceremony(
+    fixture: &ProtectedConsentFixture,
+    args: &[&str],
+    limit: Duration,
+) -> serde_json::Value {
     let binary = command(fixture);
     let mut driver = Command::new("python3");
     driver
         .args(["-c", TERMINAL_DRIVER])
+        .arg(limit.as_secs_f64().to_string())
         .arg(binary.get_program())
         .args(args);
     for (key, value) in binary.get_envs() {
@@ -200,9 +208,19 @@ fn ceremony(fixture: &ProtectedConsentFixture, args: &[&str]) -> serde_json::Val
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-fn assert_ceremony(output: &serde_json::Value, exit: i32, code: Option<&str>) {
+fn one_shot_args(id: &str) -> [&str; 6] {
+    [
+        "approve",
+        "--id",
+        id,
+        "--profile",
+        NAME,
+        "--open-by-operator",
+    ]
+}
+
+fn assert_envelope(output: &serde_json::Value, exit: i32, code: Option<&str>) {
     let stdout = output["stdout"].as_str().unwrap();
-    let stderr = output["stderr"].as_str().unwrap();
     assert_eq!(output["code"], exit, "{output}");
     let envelope: serde_json::Value = serde_json::from_str(stdout).unwrap();
     if let Some(code) = code {
@@ -210,7 +228,25 @@ fn assert_ceremony(output: &serde_json::Value, exit: i32, code: Option<&str>) {
     } else {
         assert_eq!(envelope["ok"], true, "{output}");
     }
-    support::assert_url_output(stdout, stderr);
+}
+
+fn assert_ceremony(output: &serde_json::Value, exit: i32, code: Option<&str>) {
+    assert_envelope(output, exit, code);
+    support::assert_url_output(
+        output["stdout"].as_str().unwrap(),
+        output["stderr"].as_str().unwrap(),
+    );
+}
+
+fn assert_refusal_without_url(output: &serde_json::Value, code: &str) {
+    assert_envelope(output, 1, Some(code));
+    for stream in ["stdout", "stderr"] {
+        let text = output[stream].as_str().unwrap();
+        assert!(
+            !text.contains("http://") && !text.contains("https://"),
+            "URL on {stream}: {output}"
+        );
+    }
 }
 
 #[test]
@@ -220,6 +256,7 @@ fn serve_operator_flag_reaches_the_listener() {
     let output = ceremony(
         &fixture,
         &["approve", "serve", "--profile", NAME, "--open-by-operator"],
+        RUN_LIMIT,
     );
     assert!(
         !output["stderr"]
@@ -247,6 +284,7 @@ fn enrollment_operator_flag_reaches_the_listener() {
             "--timeout-seconds",
             "1",
         ],
+        RUN_LIMIT,
     );
     assert!(
         !output["stderr"]
@@ -268,7 +306,15 @@ fn enrollment_operator_flag_reaches_the_listener() {
 #[serial_test::serial]
 fn one_shot_operator_flag_reaches_the_listener() {
     let fixture = fixture();
-    let entry = fixture.payment(5_000);
+    // A run that ends at the entry lookup shows how slow this machine is.
+    let started = Instant::now();
+    let output = ceremony(&fixture, &one_shot_args("pending"), RUN_LIMIT);
+    let lookup_run = started.elapsed();
+    assert_refusal_without_url(&output, "approval.not_found");
+    // Load also slows the steps after the lookup, which only a real entry reaches.
+    let lifetime = Duration::from_secs(5) + 4 * lookup_run;
+    let entry = fixture.payment(u64::try_from(lifetime.as_millis()).unwrap());
+    let expires_at = entry.expires_at_unix_ms;
     stellar_agent_network::keyring::rotate_keyring_secret_32(
         &fixture.profile().policy_window_state_key_id.service,
         &fixture.profile().policy_window_state_key_id.account,
@@ -281,16 +327,13 @@ fn one_shot_operator_flag_reaches_the_listener() {
         .insert(entry, stellar_agent_core::timefmt::now_unix_ms().unwrap())
         .unwrap();
     drop(store);
+    let until_expiry = Duration::from_millis(
+        expires_at.saturating_sub(stellar_agent_core::timefmt::now_unix_ms().unwrap()),
+    );
     let output = ceremony(
         &fixture,
-        &[
-            "approve",
-            "--id",
-            &nonce,
-            "--profile",
-            NAME,
-            "--open-by-operator",
-        ],
+        &one_shot_args(&nonce),
+        until_expiry + Duration::from_secs(25),
     );
     // The Private path refuses before any browser launch.
     assert_ceremony(&output, 1, Some("approval.presence_expired"));
@@ -429,24 +472,10 @@ fn signed_origin_refuses_every_operator_form_before_effects() {
                 NAME,
                 "--open-by-operator",
             ],
-            vec![
-                "approve",
-                "--id",
-                "pending",
-                "--profile",
-                NAME,
-                "--open-by-operator",
-            ],
+            one_shot_args("pending").to_vec(),
         ] {
-            let output = ceremony(&fixture, &args);
-            assert_eq!(output["code"], 1, "{output}");
-            let envelope: serde_json::Value =
-                serde_json::from_str(output["stdout"].as_str().unwrap()).unwrap();
-            assert_eq!(envelope["error"]["code"], "approval.origin_signed_remote");
-            assert!(
-                !output["stderr"].as_str().unwrap().contains("http://"),
-                "{output}"
-            );
+            let output = ceremony(&fixture, &args, RUN_LIMIT);
+            assert_refusal_without_url(&output, "approval.origin_signed_remote");
             assert!(
                 !output["stderr"]
                     .as_str()
