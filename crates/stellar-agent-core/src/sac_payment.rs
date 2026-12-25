@@ -118,7 +118,9 @@ pub enum SacPaymentError {
     #[error("The contract payment footprint or restoration indices are invalid.")]
     Footprint,
     /// The context, transfer, authorization or fee arithmetic is invalid.
-    #[error("The contract payment facts or fee arithmetic are invalid.")]
+    #[error(
+        "The contract call or its inputs are invalid. A payment accepts one transfer of the named asset to a C address, and signing needs an unsigned envelope. A claim accepts no contract call. Prepare the operation again."
+    )]
     Invalid,
     /// The simulation cannot establish a usable transaction.
     #[error("The contract payment simulation response is invalid.")]

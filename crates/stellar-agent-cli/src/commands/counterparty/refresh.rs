@@ -8,8 +8,8 @@
 //! # Errors
 //!
 //! Returns exit code `1` when the profile cannot be loaded, the cache
-//! directory cannot be created, the network fetch fails, or the TOML is
-//! structurally invalid.
+//! directory cannot be created, the keyring store cannot open (its `auth.*`
+//! code), the network fetch fails, or the TOML is structurally invalid.
 //!
 //! Provides the CLI refresh surface for the counterparty cache, backing the
 //! counterparty allowlist policy.

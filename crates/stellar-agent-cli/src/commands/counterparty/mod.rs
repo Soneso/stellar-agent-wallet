@@ -40,6 +40,8 @@ use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::StellarTomlResolver;
 use stellar_agent_network::counterparty::cache::DEFAULT_TTL;
 
+use crate::commands::smart_account::common::ensure_keyring_store;
+
 /// Arguments for the `counterparty` subcommand group.
 #[derive(Debug, Args)]
 #[non_exhaustive]
@@ -120,12 +122,14 @@ pub(crate) async fn run(args: &CounterpartyArgs) -> i32 {
     }
 }
 
-/// Constructs a [`StellarTomlResolver`] for an existing `cache_dir`.
+/// Opens the keyring store that holds the cache key, then constructs a
+/// [`StellarTomlResolver`] for an existing `cache_dir`.
 fn build_resolver(
     profile_name: &str,
     profile: &Profile,
     cache_dir: &Path,
 ) -> Result<StellarTomlResolver, Envelope<()>> {
+    ensure_keyring_store().map_err(|e| Envelope::err(&e))?;
     StellarTomlResolver::new(
         profile_name,
         profile.counterparty_cache_key_id.clone(),

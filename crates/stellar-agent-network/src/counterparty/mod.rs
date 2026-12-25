@@ -310,7 +310,8 @@ pub trait CounterpartyResolver: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns [`CounterpartyError::Io`] when the cache directory cannot be
+    /// A missing cache directory yields an empty list before any key access.
+    /// Returns [`CounterpartyError::Io`] when an existing one cannot be
     /// enumerated.  Returns [`CounterpartyError::KeyMatchesOwnerPublicKey`]
     /// when the key reference sits in the owner key namespace or the loaded
     /// key equals the owner public key.  A key load that fails with
@@ -325,12 +326,8 @@ pub trait CounterpartyResolver: Send + Sync {
 
 /// A resolver that performs no fetches and reports an empty cache.
 ///
-/// Used as the default at process start when the operator has not yet
-/// configured a profile with a counterparty cache key.  CLI / criterion paths
-/// that consult the resolver receive empty results. Criteria requiring live
-/// cached evidence fail closed.
-///
-/// Useful in tests and as a permissions-degraded fallback.
+/// [`resolver_for_profile`] returns it when it cannot build a resolver, and
+/// criteria that need cached evidence then refuse.
 #[derive(Debug, Default)]
 pub struct NoopCounterpartyResolver;
 
@@ -351,9 +348,9 @@ impl CounterpartyResolver for NoopCounterpartyResolver {
 /// The resolver over the cache directory `counterparty refresh` fills for
 /// `profile`.
 ///
-/// Creates no directory. A profile without that directory, or whose resolver
-/// cannot be built, gets [`NoopCounterpartyResolver`], so criteria that need
-/// live evidence refuse.
+/// Creates no directory. The resolver lists nothing until that directory
+/// exists, and a profile whose resolver cannot be built gets
+/// [`NoopCounterpartyResolver`], so criteria that need live evidence refuse.
 #[must_use]
 pub fn resolver_for_profile(profile: &Profile) -> Arc<dyn CounterpartyResolver> {
     let Some(profile_name) = derive_profile_name_from_owner_key(profile) else {
@@ -364,9 +361,6 @@ pub fn resolver_for_profile(profile: &Profile) -> Arc<dyn CounterpartyResolver> 
         tracing::debug!("counterparty resolver disabled: OS cache directory unavailable");
         return Arc::new(NoopCounterpartyResolver);
     };
-    if !cache_dir.exists() {
-        return Arc::new(NoopCounterpartyResolver);
-    }
     match StellarTomlResolver::new(
         profile_name,
         profile.counterparty_cache_key_id.clone(),
