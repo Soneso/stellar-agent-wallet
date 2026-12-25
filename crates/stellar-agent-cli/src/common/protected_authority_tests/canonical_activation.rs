@@ -760,7 +760,7 @@ async fn a_record_refused_before_the_confirmation_keeps_its_decision() {
         // check after the bind refuses.
         let fixture = Verb::Pay
             .spec(name)
-            .oracle(Verb::Pay.ledger().with_account(&agent(), 100_000_001, 0))
+            .oracle(Verb::Pay.ledger().with_account(&agent(), 100_000_001, 0, 0))
             .rules(rules(Verb::Pay, approval))
             .build()
             .await;

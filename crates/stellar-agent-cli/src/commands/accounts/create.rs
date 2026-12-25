@@ -2759,6 +2759,10 @@ pub(crate) mod tests {
                 if matches!(case, Case::Unaffordable) {
                     assert!(methods(&oracle).await.is_empty());
                 }
+                if matches!(case, Case::Overflow) {
+                    let text = value["error"]["message"].as_str().unwrap();
+                    assert!(text.contains("the amount and the fee"), "{text}");
+                }
                 if matches!(case, Case::ExplicitCap | Case::DefaultCap) {
                     assert!(methods(&oracle).await.is_empty());
                     let text = value["error"]["message"].as_str().unwrap();
@@ -3703,7 +3707,7 @@ pub(crate) mod tests {
             ] {
                 let fixture = Spec::new(name)
                     .profile_fee_cap(Some(cap))
-                    .primary(sponsor_ledger().with_account(&agent, need - short, 0))
+                    .primary(sponsor_ledger().with_account(&agent, need - short, 0, 0))
                     .rules(vec![create_rule("allow", "")])
                     .build()
                     .await;

@@ -2677,7 +2677,7 @@ impl<C: CheckedChain> ClassicCase<C> {
                     Some(&policy),
                     &intent,
                     bid,
-                    account.sequence_number,
+                    &account,
                 )
                 .await?;
                 retained = Some(payment.envelope_xdr.clone());

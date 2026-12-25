@@ -32,9 +32,9 @@ use stellar_agent_core::{
 use stellar_xdr::{ClaimableBalanceId::ClaimableBalanceIdTypeV0 as V0, Hash, Memo};
 
 use crate::{
-    AccountView, Asset, CLASSIC_SINGLE_OPERATION_COUNT, CheckedChain, CheckedWriteContext,
-    ClassicFeeChoice, ClassicFeeSelection, NetworkContext, Signer, StellarRpcClient,
-    SubmissionResult, SubmissionSignerKind,
+    AccountView, Asset, AssetView, CLASSIC_SINGLE_OPERATION_COUNT, CheckedChain,
+    CheckedWriteContext, ClassicFeeChoice, ClassicFeeSelection, NetworkContext, Signer,
+    StellarRpcClient, SubmissionResult, SubmissionSignerKind,
     account::AccountFlagsView,
     builder::ClassicOpBuilder,
     counterparty::{CounterpartyCacheSnapshot, resolver_for_profile},
@@ -437,7 +437,9 @@ impl<'a> Payment<'a> {
             asset,
             amount,
         } = inputs;
-        let read_source = async |lines: &[Asset]| {
+        let line = payer_line(&asset, source);
+        let read_source = async || {
+            let lines = line.map_or(&[][..], std::slice::from_ref);
             let read = crate::fetch_account(client, source, lines);
             match readiness_deadline {
                 Some(deadline) => read_within_readiness_deadline(deadline, read).await,
@@ -453,9 +455,7 @@ impl<'a> Payment<'a> {
             memo_observation,
             sac_payment,
         ) = if is_canonical_contract(self.destination) {
-            let line = payer_line(&asset, source);
-            let source_account = read_source(line.map_or(&[], std::slice::from_ref)).await?;
-            let sequence = source_account.sequence_number;
+            let source_account = read_source().await?;
             let intent = Transfer {
                 destination: self.destination,
                 amount,
@@ -470,12 +470,19 @@ impl<'a> Payment<'a> {
                     profile.protection_requirements(),
                     policy,
                     xdr,
-                    require_sequence_successor(sequence)?,
+                    require_sequence_successor(source_account.sequence_number)?,
                     canonical_max_time_s(crate::clock::now_ms()?, u64::MAX),
                 )?,
                 None => {
-                    build_sac_payment(client, profile, policy, &intent, fee_choice, sequence)
-                        .await?
+                    build_sac_payment(
+                        client,
+                        profile,
+                        policy,
+                        &intent,
+                        fee_choice,
+                        &source_account,
+                    )
+                    .await?
                 }
             };
             (
@@ -492,7 +499,7 @@ impl<'a> Payment<'a> {
                 resolve_classic_fee_selection(client, default_classic_fee(profile), fee_choice)
                     .await?;
 
-            let source_account = read_source(&[]).await?;
+            let source_account = read_source().await?;
 
             let (memo, memo_fact) = self.parse_memo()?;
             let memo_present = !matches!(memo, Memo::None);
@@ -593,40 +600,41 @@ async fn contract_witness_inputs(
 }
 
 /// Refuses a payment the fresh balances of `source` cannot cover: `amount` of
-/// `asset` and the total `fee`. `line` is the trustline the payer needs, and
-/// `source` must have been read with it.
+/// `asset` and the total `fee`. `source` must have been read with the trustline
+/// [`payer_line`] names.
 ///
 /// # Errors
-/// `None` when the native debit and the fee exceed `i64`. Otherwise
-/// `ledger.insufficient_balance` or `ledger.trustline_missing`.
-fn check_payment_spendable(
+/// `validation.amount_out_of_range` when a native amount and the fee exceed
+/// `i64`, `ledger.insufficient_balance`, `ledger.trustline_missing`, and
+/// `network.rpc_response_malformed` for unusable balances.
+pub(crate) fn check_payment_spendable(
     source: &AccountView,
     asset: &Asset,
-    line: Option<&Asset>,
     amount: StellarAmount,
     fee: u32,
-) -> Result<(), Option<WalletError>> {
+) -> Result<(), WalletError> {
     let native = match asset {
         Asset::Native => amount
             .as_stroops()
             .checked_add(i64::from(fee))
-            .ok_or(None)?,
+            .ok_or_else(|| ValidationError::AmountOutOfRange {
+                field: "the amount and the fee".into(),
+            })?,
         Asset::Credit { .. } => i64::from(fee),
     };
     source.check_native_spendable(native)?;
-    let Some(Asset::Credit { code, .. }) = line else {
+    let Some(Asset::Credit { code, issuer }) = payer_line(asset, &source.account_id) else {
         return Ok(());
     };
-    let Some(line) = source.balances.get(1) else {
-        return Err(Some(
-            stellar_agent_core::LedgerError::TrustlineMissing {
-                asset: code.clone(),
-                account: source.account_id.clone(),
-            }
-            .into(),
-        ));
+    let wanted = AssetView::credit(code, issuer);
+    let Some(line) = source.balances.iter().find(|line| line.asset == wanted) else {
+        return Err(stellar_agent_core::LedgerError::TrustlineMissing {
+            asset: code.clone(),
+            account: source.account_id.clone(),
+        }
+        .into());
     };
-    Ok(line.check_spendable(0, amount.as_stroops())?)
+    line.check_spendable(0, amount.as_stroops())
 }
 
 /// Checks the payer of the contract payment `payment` with
@@ -639,18 +647,9 @@ fn check_contract_payer(
     check_payment_spendable(
         source,
         &asset,
-        payer_line(&asset, &source.account_id),
         StellarAmount::from_stroops(payment.payment.amount_stroops()),
         payment.fee.total_stroops,
     )
-    .map_err(|error| {
-        error.unwrap_or_else(|| {
-            ValidationError::AmountOutOfRange {
-                field: "the amount and the fee".into(),
-            }
-            .into()
-        })
-    })
 }
 
 /// The context that proves a contract payment of `asset` on `chain`; `None`
@@ -969,26 +968,26 @@ impl BuiltPaymentEnvelope {
         }
     }
 
-    /// The source of a creation must be able to spend the starting balance and
-    /// `fee` above its reserve. The payer of a contract payment must be able to
-    /// spend the amount and the total fee.
+    /// The source of a payment or a creation must be able to spend the amount
+    /// and the total `fee`. Claims and trustline changes pass; `check_guards`
+    /// checks the fee of a claim.
     fn check_affordable(&self, fee: u32) -> Result<(), WalletError> {
+        let source = &self.source_account_view;
         if let Some(payment) = &self.sac_payment {
-            return check_contract_payer(&self.source_account_view, payment);
+            return check_contract_payer(source, payment);
         }
-        let Details::Create {
-            starting_balance, ..
-        } = &self.details
-        else {
-            return Ok(());
+        let (asset, amount) = match &self.details {
+            Details::Pay {
+                asset,
+                amount_stroops,
+                ..
+            } => (asset, StellarAmount::from_stroops(*amount_stroops)),
+            Details::Create {
+                starting_balance, ..
+            } => (&Asset::Native, *starting_balance),
+            Details::Claim { .. } | Details::Trustline { .. } => return Ok(()),
         };
-        let need = starting_balance
-            .as_stroops()
-            .checked_add(i64::from(fee))
-            .ok_or_else(|| ValidationError::AmountOutOfRange {
-                field: "--starting-balance".into(),
-            })?;
-        self.source_account_view.check_native_spendable(need)
+        check_payment_spendable(source, asset, amount, fee)
     }
 
     /// The trustlines a floor read requests beside the balance.
@@ -2701,12 +2700,10 @@ pub enum PreparationError {
     Fee(WalletError),
     /// Readiness or memo check.
     Endpoint(WalletError),
-    /// Account, affordability, clock or fee cap.
+    /// Account, affordability, an amount and fee above `i64`, clock or fee cap.
     Ledger(WalletError),
     /// Malformed display balance.
     Balance(WalletError),
-    /// Native debit plus fee exceeds i64.
-    Overflow,
     /// ChangeTrust operation construction failed before the envelope build.
     ChangeTrust(WalletError),
     /// Invalid transaction.
@@ -2949,7 +2946,7 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
         ) -> Result<(D, Option<u64>), E>,
         bind: impl FnOnce(Option<O>, String) -> Result<(T, Option<String>), E>,
     ) -> Result<(T, D, PaymentSimulation), E> {
-        use PreparationError::{Balance, Endpoint, Ledger, Overflow};
+        use PreparationError::{Balance, Endpoint, Ledger};
         let request = |choice| match &self.operation {
             Operation::Pay(pay) => IdentityFacts::Intent(pay.payload(choice)),
             Operation::Trustline(line) => IdentityFacts::Intent(line.payload()),
@@ -2977,11 +2974,8 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
         };
         let requested = self.operation.trustline_assets();
         let lines = match &self.operation {
-            Operation::Pay(pay) if contract.is_some() => {
+            Operation::Pay(pay) => {
                 payer_line(pay.asset, self.source).map_or(&[][..], std::slice::from_ref)
-            }
-            Operation::Pay(pay) if matches!(pay.asset, Asset::Credit { .. }) => {
-                std::slice::from_ref(pay.asset)
             }
             _ => &requested,
         };
@@ -3012,8 +3006,7 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
             let built = match stored.as_deref() {
                 Some(xdr) => check_sac_payment(xdr, &intent, requirements, pay.policy),
                 None => {
-                    let sequence = source.sequence_number;
-                    build_sac_payment(client, self.profile, pay.policy, &intent, choice, sequence)
+                    build_sac_payment(client, self.profile, pay.policy, &intent, choice, &source)
                         .await
                 }
             }
@@ -3063,10 +3056,6 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
                 .map(Option::unwrap_or_default)
                 .map_err(Balance)
         };
-        let spendable = |asset, line, amount| {
-            check_payment_spendable(&source, asset, line, amount, fee)
-                .map_err(|error| error.map_or(Overflow, Ledger))
-        };
         let (balance, binding) = match observed {
             Observed::Trustline(line, flags) => {
                 (line.consent)(&line.code, &line.issuer, flags.as_ref())?;
@@ -3075,7 +3064,7 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
             }
             Observed::Create(destination, amount) => {
                 let balance = native_balance()?;
-                spendable(&Asset::Native, None, amount)?;
+                check_payment_spendable(&source, &Asset::Native, amount, fee).map_err(Ledger)?;
                 (
                     balance,
                     Binding::Intent(creation_payload(destination, amount)),
@@ -3095,7 +3084,7 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
             }
             Observed::Ready(pay) => {
                 let balance = native_balance()?;
-                spendable(pay.asset, lines.first(), pay.amount)?;
+                check_payment_spendable(&source, pay.asset, pay.amount, fee).map_err(Ledger)?;
                 if contract.is_none() {
                     let present = !matches!(pay.memo, Memo::None);
                     crate::sep29::check_memo_required(client, pay.destination, present)
@@ -3591,7 +3580,9 @@ mod tests {
     #![allow(clippy::unwrap_used, reason = "test assertions")]
 
     use super::*;
+    use crate::BalanceView;
     use crate::cross_check::{contract_inputs, contract_payment, envelope_of, testnet_profile};
+    use crate::policy_view::tests::make_view;
     use stellar_agent_core::approval::IntentAsset;
 
     /// A standard profile binds a contract payment to its evidence: an envelope
@@ -3625,5 +3616,51 @@ mod tests {
         let refused = obtain(&moved).await.unwrap_err();
         assert_eq!(refused.code(), "network.witness_unavailable");
         assert!(refused.to_string().contains("sequence"), "{refused}");
+    }
+
+    /// The trustline is found by code and issuer, whatever other lines the view
+    /// holds.
+    #[test]
+    fn the_payer_line_matches_code_and_issuer() {
+        let line = |code, issuer, balance: &str| {
+            BalanceView::new(
+                AssetView::credit(code, issuer),
+                balance.to_owned(),
+                None,
+                "0.0000000".to_owned(),
+                "0.0000000".to_owned(),
+            )
+        };
+        let usd = Asset::Credit {
+            code: "USD".to_owned(),
+            issuer: "ISSUER".to_owned(),
+        };
+        let missing = Some("ledger.trustline_missing");
+        for (case, lines, refusal) in [
+            (
+                "an unrelated line first",
+                vec![
+                    line("EUR", "ISSUER", "0.0000000"),
+                    line("USD", "ISSUER", "5.0000000"),
+                ],
+                None,
+            ),
+            (
+                "only another code",
+                vec![line("EUR", "ISSUER", "5.0000000")],
+                missing,
+            ),
+            (
+                "only another issuer",
+                vec![line("USD", "OTHER", "5.0000000")],
+                missing,
+            ),
+        ] {
+            let mut source = make_view("100.0000000", 2);
+            source.balances.extend(lines);
+            let checked =
+                check_payment_spendable(&source, &usd, StellarAmount::from_stroops(50_000_000), 0);
+            assert_eq!(checked.err().map(|error| error.code()), refusal, "{case}");
+        }
     }
 }

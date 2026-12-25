@@ -590,26 +590,26 @@ async fn create_account_preflight_subentry_u32_max_returns_insufficient_balance(
     assert_tool_error(result, "ledger.insufficient_balance");
 }
 
-/// A starting balance that leaves no room for the fee in the amount type is an
-/// internal protocol error, whatever the source holds.
+/// An amount that leaves no room for the fee in the amount type is out of
+/// range, whatever the source holds.
 #[tokio::test]
 #[serial]
-async fn create_account_preflight_overflow_is_an_internal_error() {
+async fn native_debit_preflight_overflow_is_out_of_range() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let mock_server = MockServer::start().await;
-    let error = run_create_account_preflight(
-        "overflow",
-        &mock_server,
-        0,
-        i64::MAX,
-        "922337203685.4775807 XLM",
-    )
-    .await
-    .expect_err("a protocol error");
-    assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
-    assert_eq!(error.message, "internal_error: amount + fee overflow i64");
+    const AMOUNT: &str = "922337203685.4775807 XLM";
+    let created = MockServer::start().await;
+    let paid = MockServer::start().await;
+    for result in [
+        run_create_account_preflight("create", &created, 0, i64::MAX, AMOUNT).await,
+        run_pay_native_preflight("pay", &paid, 0, i64::MAX, &format!("\"{AMOUNT}\"")).await,
+    ] {
+        assert_eq!(
+            crate::muxed_destination_integration::refusal_code(result),
+            "validation.amount_out_of_range"
+        );
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

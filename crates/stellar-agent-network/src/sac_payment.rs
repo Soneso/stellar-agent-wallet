@@ -3,6 +3,7 @@
 //! These helpers grant no signing or submission authority. The payment
 //! surfaces take every fact of a contract payment from [`PreparedSacPayment`].
 
+use stellar_agent_core::amount::StellarAmount;
 use stellar_agent_core::approval::{ClassicIntent, IntentAsset, IntentPayload, MemoFact};
 use stellar_agent_core::error::{NetworkError, WalletError};
 use stellar_agent_core::profile::{Profile, ProtectionRequirements};
@@ -14,11 +15,12 @@ use stellar_agent_core::sac_payment::{
 use stellar_rpc_client::{GetLedgerEntriesResponse, SimulateTransactionResponse};
 use stellar_xdr::*;
 
-use crate::StellarRpcClient;
 use crate::fees::{
     ClassicFeeChoice, FeeStatsView, contract_transfer_fee_cap_for_requirements, default_classic_fee,
 };
-use crate::operation_entry::{canonical_max_time_s, require_sequence_successor};
+use crate::operation_entry::{builder_asset, canonical_max_time_s, require_sequence_successor};
+use crate::payment::check_payment_spendable;
+use crate::{AccountView, StellarRpcClient};
 
 const MAX_XDR: usize = 65_536;
 const MAX_XDR_DEPTH: u32 = 64;
@@ -437,8 +439,13 @@ pub fn resequence_sac_payment(
     assemble_sac_payment(&request, data, tx.fee)
 }
 
-/// Builds a fresh contract payment of `intent` after the payer's account
-/// sequence `account_sequence`.
+/// Builds a fresh contract payment of `intent` from the payer's account
+/// `source`, which must have been read with the trustline
+/// [`payer_line`](crate::payment::payer_line) names.
+///
+/// The payer must be able to spend the amount before the first request,
+/// because a simulated transfer the payer cannot cover fails without the
+/// reason. The caller checks the total fee.
 ///
 /// The bid of a request without a fee is the profile's classic fee. A
 /// protected profile's transaction carries the wallet's canonical deadline.
@@ -446,16 +453,22 @@ pub fn resequence_sac_payment(
 /// # Errors
 /// `validation.contract_transfer_fee_cap_required` for a protected profile
 /// without a signed cap, `protocol.xdr_codec_failed` for a sequence with no
-/// successor, a clock failure, and the refusals of [`prepare_sac_payment`].
+/// successor, a clock failure, `ledger.insufficient_balance`,
+/// `ledger.trustline_missing`, and the refusals of [`prepare_sac_payment`].
 pub async fn build_sac_payment(
     client: &StellarRpcClient,
     profile: &Profile,
     policy: Option<&VerifiedPolicy>,
     intent: &ClassicIntent,
     fee_choice: ClassicFeeChoice,
-    account_sequence: i64,
+    source: &AccountView,
 ) -> Result<PreparedSacPayment, WalletError> {
-    let IntentPayload::ContractPay { asset, .. } = intent.payload() else {
+    let IntentPayload::ContractPay {
+        asset,
+        amount_stroops,
+        ..
+    } = intent.payload()
+    else {
         return Err(Refusal::Invalid.into());
     };
     let requirements = profile.protection_requirements();
@@ -464,7 +477,7 @@ pub async fn build_sac_payment(
         intent,
         context: &context,
         requirements,
-        sequence: require_sequence_successor(account_sequence)?,
+        sequence: require_sequence_successor(source.sequence_number)?,
         conditions: if requirements.is_protected() {
             let max_time_s = canonical_max_time_s(crate::clock::now_ms()?, u64::MAX);
             Preconditions::Time(TimeBounds {
@@ -478,6 +491,13 @@ pub async fn build_sac_payment(
         default_inclusion_bid: default_classic_fee(profile).0,
         policy,
     };
+    let asset = builder_asset(asset);
+    check_payment_spendable(
+        source,
+        &asset,
+        StellarAmount::from_stroops(*amount_stroops),
+        0,
+    )?;
     prepare_sac_payment(client, &request).await
 }
 

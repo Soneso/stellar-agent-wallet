@@ -1281,7 +1281,7 @@ envelope.
 
 | Tool | Purpose | Gating |
 | --- | --- | --- |
-| `stellar_pay` | Simulate a payment: build the payment envelope, run the SEP-29 memo-required check for a G address, mint a single-use nonce. | No signing; no submission. Not annotated read-only (mints the single-use nonce the commit step consumes). |
+| `stellar_pay` | Simulate a payment: build the payment envelope, run the SEP-29 memo-required check for a G address, mint a single-use nonce. The source needs spendable XLM for the fee and for an XLM amount. An issued asset needs a trustline that covers the amount. The issuer of the asset needs no trustline. | No signing; no submission. Not annotated read-only (mints the single-use nonce the commit step consumes). |
 | `stellar_pay_commit` | Re-check the envelope, verify the nonce, sign from the keyring, submit. Protected commits of stored intent rebuild the signing envelope. Direct commits need no nonce; toolset commits verify the original invocation proof and retain the grant lease. | Signs and submits. Two-phase verb; approval spine. |
 | `stellar_create_account` | Simulate account creation: build the CreateAccount envelope, mint a single-use nonce. | No signing; no submission. Not annotated read-only (mints the single-use nonce the commit step consumes). |
 | `stellar_create_account_commit` | Re-check the envelope, verify the nonce, sign, submit. A protected commit of an intent stored under `business_id` rebuilds the envelope from that intent without the nonce. | Signs and submits. Two-phase verb; approval spine. |

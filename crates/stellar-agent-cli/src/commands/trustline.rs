@@ -2189,12 +2189,7 @@ pub(crate) mod tests {
                 profile.classic_fee_per_op_stroops = fee;
                 profile.classic_max_fee_per_op_stroops = Some(99);
             }
-            let policy = format!(
-                "version = 2\nsequence = 1\nscope = \"profile:{name}\"\n[[rules]]\n\
-                 match = {{tool = \"stellar_trustline\", chain = \"*\"}}\n\
-                 criteria = [{{ kind = \"rate_limit\", window = \"1d\", max_calls = 2 }}]\n\
-                 decision = \"allow\"\n"
-            );
+            let policy = crate::test_rpc::rate_limit_policy(&name, "stellar_trustline");
             let replacement = matches!(case, Case::Replaced).then(|| {
                 profile.policy.engine = stellar_agent_core::profile::schema::PolicyEngineKind::V1;
                 let next = policy.replace("sequence = 1", "sequence = 2");
@@ -3579,7 +3574,7 @@ pub(crate) mod tests {
                 let (key, entry) = crate::test_rpc::trustline_xdr(&agent, "USDC", issuer, 0, 1, 0);
                 let endpoint = || {
                     ledger(mainnet, 0)
-                        .with_account(&agent, 16_000_000, 1)
+                        .with_account(&agent, 16_000_000, 1, 0)
                         .with_entry(key.clone(), entry.clone())
                 };
                 let asset = format!("USDC:{issuer}");
@@ -3620,7 +3615,7 @@ pub(crate) mod tests {
                 let (key, entry) = crate::test_rpc::trustline_xdr(&agent, "USDC", issuer, 0, 1, 0);
                 let endpoint = || {
                     ledger(mainnet, 0)
-                        .with_account(&agent, 16_000_000, 1)
+                        .with_account(&agent, 16_000_000, 1, 0)
                         .with_entry(key.clone(), entry.clone())
                 };
                 let asset = format!("USDC:{issuer}");

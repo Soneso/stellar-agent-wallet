@@ -337,6 +337,13 @@ A version 2 policy's `memo_binding` criterion can also require an exact memo kin
   matching custom-passphrase probes log a warning instead.
   See [Submit-layer network binding](index.md#submit-layer-network-binding).
 - Submission record: Before the transaction is sent, the command records it as submitted with an unknown outcome: a submission receipt, a spending-window reservation under a policy with a stateful criterion, and a `value_action_pending` audit row. On a protected profile, a primary-only `SUCCESS` answer is an observation: the receipt remains `pending` without a final ledger and the operation remains `sent_outcome_unknown` until checked paired recovery establishes the outcome. A submission that ends without a confirmed outcome exits 1 with `submission.tx_timeout` and keeps that record: the confirmation deadline passed, the endpoint reported an unexpected status, or a transport failure struck during or after the send. The transaction may still apply, and the message says to settle it by its transaction hash and not to resubmit. Resolve it with `stellar-agent tx status <HASH>`, never by rebuilding and re-sending: on standard testnet, a second submission for the same source account and sequence is refused with `submission.tx_already_submitted` while the first stands, and so is a resend of the same signed bytes that the spending window already holds. On mainnet, a new operation at an unresolved source and sequence refuses before signing with `submission.tx_already_submitted`, carrying only the blocking owner's full `error.details.tx_hash` (including an owner without a receipt) and `recovery.retry_time_unavailable: "MissingBound"`, with no losing `envelope_hash` or losing bound. For timeouts, hash mismatches, and exact-signed resends whose signed envelope matches `error.details.tx_hash`, `error.details` carries both the full transaction hash and the envelope hash the operator verbs take. See [`stellar-agent tx`](#stellar-agent-tx).
+- Balance: After the policy decision, the full pipeline and `--build-only`
+  check that the source can spend the amount and the fee above its own reserve.
+  A source that cannot refuses with `ledger.insufficient_balance`. A source
+  without a trustline for the asset refuses with `ledger.trustline_missing`,
+  unless it issued the asset. The fee cap follows. For a C address the order is:
+  total cap present, amount and trustline, simulation, total within the cap,
+  policy, amount with the total fee.
 - Fee cap: After the policy gate, every stage checks the per-operation fee
   against the effective signed/profile `classic_max_fee_per_op_stroops`. The full pipeline and
   `--build-only` check the fee they selected: auto-selected with `--fee

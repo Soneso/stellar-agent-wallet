@@ -1,0 +1,3 @@
+- `stellar-agent pay` checks that the source can spend the amount and the fee before it signs or returns an envelope. A source that cannot refuses with `ledger.insufficient_balance` or `ledger.trustline_missing`; before, the wallet signed and sent the payment and the network refused it.
+- The issuer of an asset can pay it out through `stellar_pay` without a trustline.
+- A native payment or an account creation refuses with `validation.amount_out_of_range` when the amount and the fee exceed the largest possible amount. `stellar_pay` and `stellar_create_account` returned an internal error.

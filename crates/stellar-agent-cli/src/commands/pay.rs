@@ -3,7 +3,8 @@
 //! Supports three execution stages that may be chained or used independently:
 //!
 //! 1. **Build** (`--build-only`): constructs the transaction envelope, runs
-//!    SEP-29 memo-required enforcement, and emits unsigned base64 XDR.
+//!    SEP-29 memo-required enforcement, checks that the source can spend the
+//!    amount and the fee, and emits unsigned base64 XDR.
 //! 2. **Sign** (`--sign-only <base64-xdr>`): signs a previously-built envelope
 //!    and emits signed base64 XDR.
 //! 3. **Submit** (`--submit-only <base64-xdr>`): submits a signed envelope and
@@ -113,11 +114,14 @@
 //! refuses a changed digest before reserving or sending. A full payment has
 //! already signed at this point.
 //!
-//! # Fee cap and cross-check witness
+//! # Balance, fee cap and cross-check witness
 //!
-//! After the policy gate, the per-operation fee is checked against the
-//! profile's `classic_max_fee_per_op_stroops`: the selected fee in the full
-//! pipeline and `--build-only`, and the decoded envelope fee for decoded
+//! After the policy gate, the full pipeline and `--build-only` refuse a source
+//! that cannot spend the amount and the fee. For a C destination, in order:
+//! cap present, amount and trustline, simulation, total within cap, policy,
+//! amount and fee. Otherwise the per-operation fee is next checked against the
+//! profile's `classic_max_fee_per_op_stroops`: the selected
+//! fee in the full pipeline and `--build-only`, and the decoded envelope fee for decoded
 //! payments in `--sign-only` and `--submit-only` (opaque staged envelopes skip
 //! this fee cap and witness path). A protected profile without the cap refuses.
 //! The signing and submitting stages then obtain the cross-check witness for
@@ -125,8 +129,8 @@
 //! destination, the SEP-29 flag when it was read, and the source trustline of
 //! an issued send asset, valued on the source debit leg. A staged envelope's
 //! SEP-29 flag is read on the primary only when the decoded transaction
-//! carries no memo and pays a plain G destination. On standard testnet both checks
-//! precede audit preflight, signing and submission. For a protected payment,
+//! carries no memo and pays a plain G destination. On standard testnet these
+//! checks precede audit preflight, signing and submission. For a protected payment,
 //! the signed fee cap precedes the audit pre-flight, which precedes the bound
 //! witness and signing. The outcome is the result's `cross_check` field and
 //! travels into the pending audit row. `--build-only` obtains no witness.
@@ -4847,8 +4851,8 @@ pub(crate) mod tests {
         .expect("fixture build")
         .envelope_xdr
     }
-    /// The base64 ledger keys of every `getLedgerEntries` `server` received.
-    async fn requested_keys(server: &MockServer) -> Vec<String> {
+    /// The base64 ledger keys of each `getLedgerEntries` `server` received.
+    async fn requested_keys(server: &MockServer) -> Vec<Vec<String>> {
         server
             .received_requests()
             .await
@@ -4856,14 +4860,7 @@ pub(crate) mod tests {
             .iter()
             .filter_map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).ok())
             .filter(|body| body["method"] == "getLedgerEntries")
-            .flat_map(|body| {
-                body["params"]["keys"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|k| k.as_str().map(str::to_owned))
-            })
+            .map(|body| serde_json::from_value(body["params"]["keys"].clone()).unwrap())
             .collect()
     }
 
@@ -4882,9 +4879,9 @@ pub(crate) mod tests {
         }
         methods.extend(["getLedgerEntries"; 3]);
         let mut keys = vec![
-            account_key(source),
-            account_key(destination),
-            memo_required_xdr(destination).0,
+            [account_key(source)],
+            [account_key(destination)],
+            [memo_required_xdr(destination).0],
         ];
         if built {
             keys.swap(1, 2);
@@ -4896,7 +4893,7 @@ pub(crate) mod tests {
                 "sendTransaction",
                 "getTransaction",
             ]);
-            keys.push(account_key(source));
+            keys.push([account_key(source)]);
         }
         assert_eq!(crate::test_rpc::methods(server).await, methods);
         assert_eq!(requested_keys(server).await, keys);
@@ -5393,13 +5390,15 @@ pub(crate) mod tests {
             );
         }
 
-        /// A case name, its changes to the profile and the arguments, and the code.
+        /// A case name, its changes to the profile and the arguments, the code,
+        /// and whether the refusal follows the simulation.
         type Case<'a> = (
             &'a str,
             &'a dyn Fn(&str, &mut Profile, &mut PayArgs),
             &'a str,
+            bool,
         );
-        let cases: [Case<'_>; 3] = [
+        let cases: [Case<'_>; 5] = [
             (
                 "denying policy",
                 &|name, profile, _| {
@@ -5410,19 +5409,42 @@ pub(crate) mod tests {
                     install_signed_policy(profile, name, &body);
                 },
                 "policy.deny.explicit_rule_deny",
+                true,
             ),
             (
                 "total above the cap",
                 &|_, _, args| args.fee = Some("960001".to_owned()),
                 "validation.contract_transfer_fee_exceeded",
+                true,
+            ),
+            // The reserve and the amount fit; the total fee does not.
+            (
+                "no balance for the fee",
+                &|_, _, args| args.amount = "9999 XLM".to_owned(),
+                "ledger.insufficient_balance",
+                true,
             ),
             (
                 "too little balance",
-                &|_, _, args| args.amount = "9999 XLM".to_owned(),
+                &|_, _, args| {
+                    args.amount = "9999.0000001 XLM".to_owned();
+                    args.fee = Some("auto".to_owned());
+                },
                 "ledger.insufficient_balance",
+                false,
+            ),
+            (
+                "no trustline",
+                &|_, _, args| {
+                    args.asset = format!("USD:{issuer}");
+                    args.amount = "4 USD".to_owned();
+                    args.fee = Some("auto".to_owned());
+                },
+                "ledger.trustline_missing",
+                false,
             ),
         ];
-        for (case, change, expected) in cases {
+        for (case, change, expected, simulates) in cases {
             let rpc = ClassicRpc::testnet(&[&signer.g]).serve().await;
             let name = &format!("pay-contract-{}", case.replace(' ', "-"));
             let mut profile = witness_profile(name, &rpc.uri(), None, &audit.path().join(name));
@@ -5432,17 +5454,25 @@ pub(crate) mod tests {
             let (code, refused, signers, sent) = run(name, &rpc, &profile, &args).await;
             assert_eq!((code, signers, sent), (1, 0, 0), "{case}: {refused}");
             assert_eq!(refused["error"]["code"], expected, "{case}: {refused}");
+            let mut reads = vec!["getNetwork", "getHealth", "getLedgers", "getLedgerEntries"];
+            if simulates {
+                reads.extend(["getLedgerEntries", "simulateTransaction"]);
+            }
+            assert_eq!(methods(&rpc).await, reads, "{case}");
         }
     }
 
     /// The issuer of an asset pays it to a C address without a trustline, on both
     /// surfaces and with a compared second endpoint. Neither endpoint is asked
-    /// for one.
+    /// for one. A classic payment through the server observes the absent line
+    /// for the comparison alone.
     #[tokio::test]
     #[serial_test::serial]
     async fn contract_issuer_needs_no_trustline() {
         use crate::common::classic_rows::{commit_args, commit_prepared, prepare, rpc_requests};
-        use crate::test_rpc::{ClassicRpc, last_rendered, methods, thresholds, witness_profile};
+        use crate::test_rpc::{
+            ClassicRpc, last_rendered, methods, sent_envelopes, thresholds, witness_profile,
+        };
         const SEED: [u8; 32] = [0x67; 32];
         let _isolation = zero_config();
         let signer = EnvSigner::new(SEED, "PAY_CONTRACT_ISSUER_SK");
@@ -5451,9 +5481,13 @@ pub(crate) mod tests {
         let line = stellar_agent_test_support::xdr_fixtures::trustline_ledger_key_xdr(
             &signer.g, "USD", &signer.g,
         );
-        for name in ["contract-issuer-cli", "contract-issuer-mcp"] {
+        for (name, destination) in [
+            ("contract-issuer-cli", contract.as_str()),
+            ("contract-issuer-mcp", &contract),
+            ("classic-issuer-mcp", DEST_G),
+        ] {
             let audit = tempfile::tempdir().unwrap();
-            let endpoint = ClassicRpc::testnet(&[&signer.g]).entries_at_readiness_ledger();
+            let endpoint = ClassicRpc::testnet(&[&signer.g, DEST_G]).entries_at_readiness_ledger();
             let primary = endpoint.serve().await;
             let oracle = endpoint.fresh().serve().await;
             let mut profile =
@@ -5461,7 +5495,7 @@ pub(crate) mod tests {
             profile.cross_check_thresholds = thresholds(&asset, 1);
             let paid = if name.ends_with("cli") {
                 let mut args = signed_payment_args(&signer, &primary.uri());
-                args.destination = contract.clone();
+                args.destination = destination.to_owned();
                 args.asset = asset.clone();
                 args.amount = "1 USD".to_owned();
                 run_loaded(
@@ -5485,7 +5519,7 @@ pub(crate) mod tests {
                 let args = serde_json::json!({
                     "chain_id": "stellar:testnet",
                     "source": signer.g,
-                    "destination": contract,
+                    "destination": destination,
                     "asset": asset,
                     "amount": "1 USD",
                 });
@@ -5494,6 +5528,18 @@ pub(crate) mod tests {
                 commit_prepared(&server, "stellar_pay", commit_args(args, &prepared["data"])).await
             };
             assert_eq!(paid["ok"], true, "{name}: {paid}");
+            assert_eq!(sent_envelopes(&primary).await.len(), 1, "{name}");
+            if destination == DEST_G {
+                let keys = requested_keys(&primary).await;
+                assert!(keys.contains(&vec![line.clone()]), "{name}: {keys:?}");
+                let payer = crate::test_rpc::account_key(&signer.g);
+                assert!(!keys.contains(&vec![payer, line.clone()]), "{name}");
+                assert!(
+                    requested_keys(&oracle).await.concat().contains(&line),
+                    "{name}: the second endpoint is compared"
+                );
+                continue;
+            }
             assert!(
                 methods(&oracle)
                     .await
@@ -5723,9 +5769,7 @@ pub(crate) mod tests {
                 let audit = tempfile::tempdir().unwrap();
                 let mut profile = witness_profile(name, &primary.uri(), None, audit.path());
                 profile.policy.engine = PolicyEngineKind::V1;
-                let body = format!(
-                    "version = 2\nsequence = 1\nscope = \"profile:{name}\"\n[[rules]]\nmatch = {{tool = \"{tool}\", chain = \"*\"}}\ncriteria = [{{ kind = \"rate_limit\", window = \"1d\", max_calls = 2 }}]\ndecision = \"allow\"\n"
-                );
+                let body = crate::test_rpc::rate_limit_policy(name, tool);
                 let context = NetworkContext::from_profile(&profile);
                 if changed {
                     crate::test_rpc::replace_policy_on_audit(&profile, name, &body);
@@ -6088,6 +6132,178 @@ pub(crate) mod tests {
 
             assert_refused(&run, "network.rpc_unreachable", &primary).await;
             assert!(methods(&oracle).await.is_empty());
+        }
+
+        /// The payer must cover the amount, the fee and the reserve, and hold the
+        /// trustline unless it issued the asset. A refusal of the full run or of
+        /// `--build-only` follows the policy and leaves no signer, send, receipt,
+        /// reservation or request to the second endpoint.
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn an_unaffordable_payment_refuses_before_the_signer() {
+            use stellar_agent_core::profile::receipt::ReceiptStore;
+            use stellar_agent_network::policy_state::PersistedWindowStore;
+            use stellar_xdr::{LedgerEntryData, Limits, ReadXdr as _, WriteXdr as _};
+            const SHORT: &str = "ledger.insufficient_balance";
+            // The reserve without subentries, and the default fee.
+            const BASE: i64 = 10_000_100;
+            // `BASE` and the reserve of one trustline.
+            const WITH_LINE: i64 = BASE + 5_000_000;
+            let _isolation = zero_config();
+            let signer = EnvSigner::new([0x70; 32], "PAY_UNAFFORDABLE_SK");
+            let own = format!("USD:{}", signer.g);
+            let usd = format!("USD:{ISSUER}");
+            // Name, `(XLM, selling)`, trustline `(balance, selling)`, asset,
+            // amount, and the refusal.
+            for (row, (balance, selling), line, asset, amount, refusal) in [
+                (
+                    "native-exact",
+                    (BASE + 10_000_000, 0),
+                    None,
+                    "native",
+                    "1 XLM",
+                    None,
+                ),
+                (
+                    "native-short",
+                    (BASE + 9_999_999, 0),
+                    None,
+                    "native",
+                    "1 XLM",
+                    Some(SHORT),
+                ),
+                (
+                    "native-selling",
+                    (BASE + 10_000_006, 7),
+                    None,
+                    "native",
+                    "1 XLM",
+                    Some(SHORT),
+                ),
+                (
+                    "fee-short",
+                    (WITH_LINE - 1, 0),
+                    Some((50_000_000, 0)),
+                    &usd,
+                    "5 USD",
+                    Some(SHORT),
+                ),
+                (
+                    "no-line",
+                    (WITH_LINE, 0),
+                    None,
+                    &usd,
+                    "5 USD",
+                    Some("ledger.trustline_missing"),
+                ),
+                (
+                    "issued-exact",
+                    (WITH_LINE, 0),
+                    Some((50_000_000, 0)),
+                    &usd,
+                    "5 USD",
+                    None,
+                ),
+                (
+                    "issued-short",
+                    (WITH_LINE, 0),
+                    Some((49_999_999, 0)),
+                    &usd,
+                    "5 USD",
+                    Some(SHORT),
+                ),
+                (
+                    "issued-selling",
+                    (WITH_LINE, 0),
+                    Some((50_000_006, 7)),
+                    &usd,
+                    "5 USD",
+                    Some(SHORT),
+                ),
+                ("issuer", (BASE, 0), None, &own, "5 USD", None),
+                (
+                    "overflow",
+                    (i64::MAX, 0),
+                    None,
+                    "native",
+                    "922337203685.4775807 XLM",
+                    Some("validation.amount_out_of_range"),
+                ),
+            ] {
+                let mut endpoint = ClassicRpc::testnet(&[&signer.g, DEST_G]).with_account(
+                    &signer.g,
+                    balance,
+                    u32::from(line.is_some()),
+                    selling,
+                );
+                let mut line_key = String::new();
+                if let Some((balance, selling)) = line {
+                    let (key, entry) = source_trustline(&signer, balance, i64::MAX, 1);
+                    let mut entry =
+                        LedgerEntryData::from_xdr_base64(entry, Limits::none()).unwrap();
+                    let LedgerEntryData::Trustline(fields) = &mut entry else {
+                        panic!("a trustline entry")
+                    };
+                    fields.ext =
+                        stellar_agent_test_support::xdr_fixtures::trustline_liabilities(0, selling);
+                    line_key.clone_from(&key);
+                    endpoint =
+                        endpoint.with_entry(key, entry.to_xdr_base64(Limits::none()).unwrap());
+                }
+                for build_only in [false, true] {
+                    let name = &format!("pay-afford-{row}-{build_only}");
+                    let audit = tempfile::tempdir().unwrap();
+                    let primary = endpoint.fresh().serve().await;
+                    let oracle = endpoint.fresh().serve().await;
+                    let mut profile =
+                        witness_profile(name, &primary.uri(), Some(&oracle.uri()), audit.path());
+                    profile.policy.engine = PolicyEngineKind::V1;
+                    crate::test_rpc::install_signed_policy(
+                        &profile,
+                        name,
+                        &crate::test_rpc::rate_limit_policy(name, "stellar_pay"),
+                    );
+                    let mut args = args(&signer, &primary);
+                    args.profile = Some(name.clone());
+                    args.asset = asset.to_owned();
+                    args.amount = amount.to_owned();
+                    args.build_only = build_only;
+
+                    let run = run_stage(&args, &profile).await;
+
+                    let receipts = ReceiptStore::open(name).unwrap().all().unwrap().len();
+                    let reserved = PersistedWindowStore::for_profile(name)
+                        .pending_reservations(&profile)
+                        .unwrap()
+                        .len();
+                    if let Some(code) = refusal {
+                        assert_refused(&run, code, &primary).await;
+                        assert_eq!((receipts, reserved), (0, 0), "{name}");
+                        assert!(methods(&oracle).await.is_empty(), "{name}");
+                        continue;
+                    }
+                    assert_eq!(run.code, 0, "{name}: {}", run.envelope);
+                    assert_eq!(sent(&primary).await, !build_only, "{name}");
+                    // The policy counts calls, so a sent payment leaves both.
+                    let recorded = usize::from(!build_only);
+                    assert_eq!((receipts, reserved), (recorded, recorded), "{name}");
+                    if row == "issued-exact" && !build_only {
+                        // The payer and its line are one read; the comparison
+                        // reads the line again, and the submission the signers.
+                        let payer = account_key(&signer.g);
+                        assert_eq!(
+                            requested_keys(&primary).await,
+                            [
+                                vec![payer.clone(), line_key.clone()],
+                                vec![memo_required_xdr(DEST_G).0],
+                                vec![account_key(DEST_G)],
+                                vec![line_key.clone()],
+                                vec![payer],
+                            ]
+                        );
+                    }
+                }
+            }
         }
 
         /// `--build-only` neither asks the oracle nor reports a cross-check,
@@ -6605,7 +6821,7 @@ pub(crate) mod tests {
 
                 assert_eq!(run.code, 0, "{label}: {}", run.envelope);
                 assert_eq!(
-                    requested_keys(&primary).await.contains(&memo_key),
+                    requested_keys(&primary).await.concat().contains(&memo_key),
                     reads,
                     "{label}"
                 );
@@ -6672,7 +6888,7 @@ pub(crate) mod tests {
                     "{label}: {}",
                     run.envelope
                 );
-                let keys = requested_keys(&oracle).await;
+                let keys = requested_keys(&oracle).await.concat();
                 assert!(keys.contains(&account_key(&signer.g)), "{label}");
                 assert!(keys.contains(&account_key(DEST_G)), "{label}");
             }
@@ -7060,7 +7276,12 @@ pub(crate) mod tests {
                     let full = run_stage(&full, &profile).await;
                     assert_passed(&full, &label);
                     assert_eq!(sent_payment(&primary).await.destination, emitted, "{label}");
-                    assert!(requested_keys(&oracle).await.contains(&account_key(&base)));
+                    assert!(
+                        requested_keys(&oracle)
+                            .await
+                            .concat()
+                            .contains(&account_key(&base))
+                    );
 
                     // Sign-only signs the built bytes; submit-only sends them.
                     let (primary, oracle) = endpoints(&signer, Some(&base)).await;
@@ -7074,7 +7295,12 @@ pub(crate) mod tests {
                         .unwrap()
                         .to_owned();
                     assert_eq!(payment_of(&signed_xdr).destination, emitted, "{label}");
-                    assert!(requested_keys(&oracle).await.contains(&account_key(&base)));
+                    assert!(
+                        requested_keys(&oracle)
+                            .await
+                            .concat()
+                            .contains(&account_key(&base))
+                    );
 
                     let (primary, oracle) = endpoints(&signer, Some(&base)).await;
                     let profile = witnessing(&once, &primary, &oracle, &audit);
@@ -7193,7 +7419,12 @@ pub(crate) mod tests {
                     let run = run_stage(&args, &profile).await;
                     assert_passed(&run, &format!("{destination} exists={exists}"));
                     for server in [&primary, &oracle] {
-                        assert!(requested_keys(server).await.contains(&account_key(&base)));
+                        assert!(
+                            requested_keys(server)
+                                .await
+                                .concat()
+                                .contains(&account_key(&base))
+                        );
                     }
                 }
                 let (primary, oracle) = endpoints(&signer, Some(&base)).await;
@@ -7229,7 +7460,7 @@ pub(crate) mod tests {
                 assert_passed(&run, &destination);
                 for server in [&primary, &oracle] {
                     assert!(
-                        !requested_keys(server).await.contains(&data_key),
+                        !requested_keys(server).await.concat().contains(&data_key),
                         "{destination}"
                     );
                 }
@@ -10855,6 +11086,61 @@ pub(crate) mod tests {
                     "{}",
                     third.envelope
                 );
+            }
+        }
+
+        /// A payer one stroop short of the amount and the fee above its reserve
+        /// refuses after the policy, before the fee cap and before the operation
+        /// is recorded. With that stroop the payment is sent.
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn an_unaffordable_payment_leaves_no_operation() {
+            use stellar_agent_network::policy_state::{
+                BusinessId, OperationStatus, PersistedWindowStore,
+            };
+            const SHORT: &str = "ledger.insufficient_balance";
+            let agent =
+                stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
+            let need = AMOUNT + RESERVE + i64::from(DEFAULT_CLASSIC_FEE_STROOPS);
+            for (name, balance, cap, decision, refusal) in [
+                ("mainnet-pay-short", need - 1, 1000, "allow", Some(SHORT)),
+                (
+                    "mainnet-pay-short-capped",
+                    need - 1,
+                    99,
+                    "allow",
+                    Some(SHORT),
+                ),
+                (
+                    "mainnet-pay-short-denied",
+                    need - 1,
+                    1000,
+                    "deny",
+                    Some("policy.deny.explicit_rule_deny"),
+                ),
+                ("mainnet-pay-enough", need, 1000, "allow", None),
+            ] {
+                let fixture = Spec::new(name)
+                    .profile_fee_cap(Some(cap))
+                    .primary(accounts().with_account(&agent, balance, 0, 0))
+                    .oracle(accounts().with_account(&agent, balance, 0, 0))
+                    .rules(vec![pay_rule(decision, "")])
+                    .build()
+                    .await;
+                let args = protected_args(&fixture);
+
+                let run = run(&fixture, &args).await;
+
+                let id = BusinessId::parse(args.business_id.as_deref().unwrap()).unwrap();
+                let store = PersistedWindowStore::for_profile(name);
+                let operation = OperationStatus::new(&store, &fixture.profile())
+                    .view(&id)
+                    .unwrap();
+                assert_eq!(operation.is_none(), refusal.is_some(), "{name}");
+                match refusal {
+                    Some(code) => assert_refused_before_confirmation(&fixture, &run, code).await,
+                    None => assert_eq!(run.code, 0, "{}", run.envelope),
+                }
             }
         }
 

@@ -817,7 +817,7 @@ fn memo_json(form: &str) -> (&'static str, serde_json::Value) {
 
 /// The wire code of a business refusal, `ok` for a success, or the message
 /// of a protocol error.
-fn refusal_code(result: Result<rmcp::model::CallToolResult, rmcp::ErrorData>) -> String {
+pub(crate) fn refusal_code(result: Result<rmcp::model::CallToolResult, rmcp::ErrorData>) -> String {
     match result {
         Ok(result) if result.is_error == Some(true) => json_of(&result)["error"]["code"]
             .as_str()
@@ -1047,8 +1047,9 @@ fn contract_nonce_subject(
 /// full address. The nonce binds the intent with the bid the envelope carries,
 /// so an absent, an equal explicit and a zero bid all commit, and another
 /// total refuses.
-/// A denying policy and too little balance refuse before the simulated call
-/// is offered for signing.
+/// A denying policy and too little balance for the total fee refuse before the
+/// simulated call is offered for signing. Too little balance for the amount and
+/// a missing trustline refuse after the payer read alone.
 #[tokio::test]
 #[serial]
 async fn standard_contract_payment_prepares_and_commits_once() {
@@ -1246,6 +1247,32 @@ async fn standard_contract_payment_prepares_and_commits_once() {
         assert_eq!(bodies(&rpc, "sendTransaction").await.len(), 1, "{case}");
     }
 
+    // Too little for the amount or no trustline refuses after the payer read.
+    for (balance, asset, amount, code) in [
+        (19_999_999, "native", "1 XLM", "ledger.insufficient_balance"),
+        (
+            100_000_000_000_000,
+            &issued,
+            "4 USD",
+            "ledger.trustline_missing",
+        ),
+    ] {
+        let approvals = tempfile::TempDir::new().unwrap();
+        let rpc = MockServer::start().await;
+        MuxRpc::source(balance, 100, &[]).take_over(&rpc).await;
+        let server = fx.server(&rpc, approvals.path());
+        let mut args = pay_args(&contract);
+        args.asset = asset.to_owned();
+        args.amount = Some(serde_json::from_value(amount.into()).unwrap());
+        args.classic_base = Some("auto".to_owned());
+        assert_eq!(refusal_code(server.call_stellar_pay(args).await), code);
+        assert_eq!(
+            crate::common::received_methods(&rpc).await,
+            ["getNetwork", "getHealth", "getLedgers", "getLedgerEntries"],
+            "{code}"
+        );
+    }
+
     let mut args = pay_args(&contract);
     args.amount = Some(serde_json::from_str(r#""1 XLM""#).unwrap());
     let approvals = tempfile::TempDir::new().unwrap();
@@ -1254,20 +1281,25 @@ async fn standard_contract_payment_prepares_and_commits_once() {
     denying.set_policy_engine_for_test(Arc::new(
         crate::common::policy_mock::MockPolicyEngine::deny_explicit_rule(),
     ));
+    let simulated = async || bodies(&rpc, "simulateTransaction").await.len();
     let denied = denying.call_stellar_pay(args.clone()).await;
     assert_eq!(refusal_code(denied), "policy.deny.explicit_rule_deny");
+    assert_eq!(simulated().await, 1, "the denied payment");
 
     // The payer's balance falls under the resource fee after the preparation.
     // The reserve and the amount still fit.
     let server = fx.server(&rpc, approvals.path());
     let data = prepare(&server, &args).await;
+    assert_eq!(simulated().await, 2, "the prepared payment");
     MuxRpc::source(20_010_000, 100, &[]).take_over(&rpc).await;
     let refused = server.call_stellar_pay(args.clone()).await;
     assert_eq!(refusal_code(refused), "ledger.insufficient_balance");
+    assert_eq!(simulated().await, 3, "the short payment");
     let refused = server
         .call_stellar_pay_commit(commit_args(&args, &data))
         .await;
     assert_eq!(refusal_code(refused), "ledger.insufficient_balance");
+    assert_eq!(simulated().await, 3, "a commit simulates nothing");
     assert!(bodies(&rpc, "sendTransaction").await.is_empty());
     assert_eq!(fx.take_signer_reads(), 0, "no refusal calls the signer");
 }

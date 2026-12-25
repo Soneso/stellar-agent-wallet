@@ -5222,8 +5222,8 @@ pub(crate) mod tests {
         answer
     }
 
-    /// Mounts a ready primary endpoint serving the source at `sequence`, and
-    /// the `oracle`, when there is one, serving the same account.
+    /// Mounts a `primary` endpoint that reports the status `health` and serves
+    /// the source at `sequence`. The `oracle`, when there is one, answers alike.
     pub(crate) async fn serve_chain(
         f: &stellar_agent_test_support::signed_envelope::SignedTestEnvelope,
         primary: &wiremock::MockServer,
