@@ -25,10 +25,13 @@ use stellar_xdr::{
     Transaction, TransactionEnvelope, TransactionExt, TransactionV1Envelope, WriteXdr,
 };
 
+use crate::DEFAULT_CLASSIC_FEE_STROOPS;
+use crate::amount::StellarAmount;
 use crate::envelope_decode::{
     ClassicMemo, ENVELOPE_INPUT_TOO_LONG, EnvelopeReadError, TRANSACTION_ENVELOPE_XDR_FORM,
     decode_authoritative_args, read_envelope,
 };
+use crate::error::ValidationError;
 use crate::policy::v1::value::{ActionKind, ValueEffects, ValueLeg};
 use crate::sc_address::scaddress_destination_strkey;
 
@@ -361,6 +364,12 @@ fn is_wallet(account: &MuxedAccount, wallet: Option<&[u8; 32]>) -> bool {
     wallet.is_none_or(|key| base_key(account) == key)
 }
 
+/// The operations a fee pays for, including the fee bump when present.
+fn operation_count(tx: &Transaction, fee_bump: bool) -> u32 {
+    // The XDR vector holds at most 100 operations.
+    tx.operations.len() as u32 + u32::from(fee_bump)
+}
+
 fn fee_effect(
     tx: &Transaction,
     payer: &MuxedAccount,
@@ -377,11 +386,9 @@ fn fee_effect(
             Some(data.resource_fee)
         }
     };
-    // The XDR vector holds at most 100 operations.
-    let operation_count = tx.operations.len() as u32 + u32::from(fee_bump);
     Ok(is_wallet(payer, wallet).then_some(FeeEffect {
         total_stroops,
-        operation_count,
+        operation_count: operation_count(tx, fee_bump),
         resource_fee_stroops,
     }))
 }
@@ -425,6 +432,20 @@ fn valued_operation(
     })
 }
 
+/// The amounts of a payment or path payment with their XDR names; empty for every other operation.
+fn payment_amounts(body: &OperationBody) -> Vec<(i64, &'static str)> {
+    match body {
+        OperationBody::Payment(op) => vec![(op.amount, "amount")],
+        OperationBody::PathPaymentStrictReceive(op) => {
+            vec![(op.send_max, "send_max"), (op.dest_amount, "dest_amount")]
+        }
+        OperationBody::PathPaymentStrictSend(op) => {
+            vec![(op.send_amount, "send_amount"), (op.dest_min, "dest_min")]
+        }
+        _ => Vec::new(),
+    }
+}
+
 fn validate_amounts(tx: &Transaction) -> Result<(), TransactionEffectsError> {
     for (operation_index, operation) in (0u32..).zip(tx.operations.iter()) {
         let check = |amount: i64, field| {
@@ -439,14 +460,12 @@ fn validate_amounts(tx: &Transaction) -> Result<(), TransactionEffectsError> {
             }
         };
         match &operation.body {
-            OperationBody::Payment(op) => check(op.amount, "amount")?,
-            OperationBody::PathPaymentStrictReceive(op) => {
-                check(op.send_max, "send_max")?;
-                check(op.dest_amount, "dest_amount")?;
-            }
-            OperationBody::PathPaymentStrictSend(op) => {
-                check(op.send_amount, "send_amount")?;
-                check(op.dest_min, "dest_min")?;
+            OperationBody::Payment(_)
+            | OperationBody::PathPaymentStrictReceive(_)
+            | OperationBody::PathPaymentStrictSend(_) => {
+                for (amount, field) in payment_amounts(&operation.body) {
+                    check(amount, field)?;
+                }
             }
             OperationBody::CreateAccount(op) => check(op.starting_balance, "starting_balance")?,
             OperationBody::CreateClaimableBalance(op) => check(op.amount, "amount")?,
@@ -688,6 +707,84 @@ enum Prepared {
     Tx(Box<Transaction>, TransactionEffects),
 }
 
+/// The transaction, its fee payer, its total fee and whether it is a fee bump.
+/// A fee bump gives its inner transaction; the legacy form gives `None`.
+fn envelope_parts(envelope: TransactionEnvelope) -> Option<(Transaction, MuxedAccount, i64, bool)> {
+    match envelope {
+        TransactionEnvelope::TxV0(_) => None,
+        TransactionEnvelope::Tx(v1) => {
+            let fee_payer = v1.tx.source_account.clone();
+            let total_fee = i64::from(v1.tx.fee);
+            Some((v1.tx, fee_payer, total_fee, false))
+        }
+        TransactionEnvelope::TxFeeBump(outer) => {
+            let FeeBumpTransactionInnerTx::Tx(inner) = outer.tx.inner_tx;
+            Some((inner.tx, outer.tx.fee_source, outer.tx.fee, true))
+        }
+    }
+}
+
+/// Refuses an envelope whose fee or payment amount no ledger accepts.
+///
+/// The inclusion fee is the total fee without the resource fee. It covers
+/// [`DEFAULT_CLASSIC_FEE_STROOPS`] for each operation, and a fee bump counts as one more.
+/// The rate of a fee bump is also at least the rate of its inner transaction (CAP-15).
+/// Every amount of a payment and of a path payment is positive.
+/// An envelope that [`transaction_effects`] cannot decode, that has no operation, or that has
+/// the legacy form passes; its decoder names the fault.
+///
+/// # Errors
+///
+/// Returns [`ValidationError::AmountBelowMinimum`] with the least inclusion fee of the whole
+/// envelope, or with the least payment amount. The named fee is at most [`u32::MAX`].
+///
+/// # Examples
+///
+/// ```
+/// use stellar_agent_core::policy::transaction_effects::check_network_minimums;
+///
+/// assert!(check_network_minimums("no envelope").is_ok());
+/// ```
+pub fn check_network_minimums(envelope_xdr_b64: &str) -> Result<(), ValidationError> {
+    let Some((tx, fee_payer, total_fee, fee_bump)) = read_envelope(envelope_xdr_b64)
+        .ok()
+        .and_then(envelope_parts)
+        .filter(|(tx, ..)| !tx.operations.is_empty())
+    else {
+        return Ok(());
+    };
+    let operations = i128::from(operation_count(&tx, fee_bump));
+    let base = i128::from(DEFAULT_CLASSIC_FEE_STROOPS) * operations;
+    let fee = u64::try_from(total_fee)
+        .ok()
+        .and_then(|total| fee_effect(&tx, &fee_payer, total, fee_bump, None).ok()?);
+    let (sufficient, minimum) = fee.map_or((false, base), |fee| {
+        let resource_fee = i128::from(fee.resource_fee_stroops.unwrap_or(0));
+        let inclusion_fee = i128::from(fee.total_stroops) - resource_fee;
+        // Without a fee bump both rates are the same.
+        let inner_operations = i128::from(operation_count(&tx, false));
+        let inner_share = (i128::from(tx.fee) - resource_fee) * operations;
+        (
+            inclusion_fee >= base && inclusion_fee * inner_operations >= inner_share,
+            base.max((inner_share + inner_operations - 1) / inner_operations),
+        )
+    });
+    if !sufficient {
+        return Err(ValidationError::AmountBelowMinimum {
+            field: "the envelope's inclusion fee".into(),
+            minimum_stroops: u32::try_from(minimum).unwrap_or(u32::MAX),
+        });
+    }
+    for (amount, _) in tx
+        .operations
+        .iter()
+        .flat_map(|operation| payment_amounts(&operation.body))
+    {
+        StellarAmount::from_stroops(amount).require_positive("the envelope's payment amount")?;
+    }
+    Ok(())
+}
+
 fn prepare(
     envelope_xdr_b64: &str,
     wallet: Option<&[u8; 32]>,
@@ -698,33 +795,27 @@ fn prepare(
             EnvelopeReadError::Xdr(_) => TRANSACTION_ENVELOPE_XDR_FORM,
         })
     })?;
-    let tx = match envelope {
-        TransactionEnvelope::TxV0(_) => return Err(TransactionEffectsError::LegacyEnvelope),
-        TransactionEnvelope::Tx(v1) => v1.tx,
-        TransactionEnvelope::TxFeeBump(outer) => {
-            let inner = match outer.tx.inner_tx {
-                FeeBumpTransactionInnerTx::Tx(inner) => inner.tx,
-            };
-            let total = u64::try_from(outer.tx.fee)
-                .map_err(|_| decode_error("the fee bump fee is negative"))?;
-            if inner.operations.is_empty() {
-                return Err(decode_error("the transaction holds no operation"));
-            }
-            let fee = fee_effect(&inner, &outer.tx.fee_source, total, true, wallet)?;
-            validate_amounts(&inner)?;
-            return Ok(Prepared::FeeBump(TransactionEffects {
-                fee,
-                valued: Vec::new(),
-                unvalued: Vec::new(),
-                memo: None,
-                pool_share_trustlines: 0,
-            }));
-        }
-    };
+    let (tx, fee_payer, total_fee, fee_bump) =
+        envelope_parts(envelope).ok_or(TransactionEffectsError::LegacyEnvelope)?;
+    let total =
+        u64::try_from(total_fee).map_err(|_| decode_error("the fee bump fee is negative"))?;
     if tx.operations.is_empty() {
         return Err(decode_error("the transaction holds no operation"));
     }
-    let memo = match &tx.memo {
+    let fee = fee_effect(&tx, &fee_payer, total, fee_bump, wallet)?;
+    // Refuse the whole transaction before deriving any operation's value.
+    validate_amounts(&tx)?;
+    let mut effects = TransactionEffects {
+        fee,
+        valued: Vec::new(),
+        unvalued: Vec::new(),
+        memo: None,
+        pool_share_trustlines: 0,
+    };
+    if fee_bump {
+        return Ok(Prepared::FeeBump(effects));
+    }
+    effects.memo = match &tx.memo {
         Memo::None => Some(ClassicMemo::None),
         Memo::Text(text) => std::str::from_utf8(text.as_slice())
             .ok()
@@ -733,15 +824,6 @@ fn prepare(
         Memo::Hash(hash) => Some(ClassicMemo::Hash(hash.0)),
         Memo::Return(hash) => Some(ClassicMemo::Return(hash.0)),
     };
-    let effects = TransactionEffects {
-        fee: fee_effect(&tx, &tx.source_account, u64::from(tx.fee), false, wallet)?,
-        valued: Vec::new(),
-        unvalued: Vec::new(),
-        memo,
-        pool_share_trustlines: 0,
-    };
-    // Refuse the whole transaction before deriving any operation's value.
-    validate_amounts(&tx)?;
     Ok(Prepared::Tx(Box::new(tx), effects))
 }
 
@@ -2544,6 +2626,150 @@ mod tests {
                 );
                 assert_eq!(WORK.get(), (0, 0, 0));
             }
+        }
+    }
+
+    #[test]
+    fn network_minimums_hold_for_the_fee_and_the_payment_amounts() {
+        const FEE: &str = "the envelope's inclusion fee";
+        const AMOUNT: &str = "the envelope's payment amount";
+        let plain = |operations: usize, fee| Transaction {
+            fee,
+            ..transaction(vec![fixture_op(OperationType::Payment); operations])
+        };
+        let bump = |inner: &Transaction, fee| fee_bump(inner, muxed(OTHER, None), fee);
+        let resource = |total, resource_fee| Transaction {
+            ext: TransactionExt::V1(SorobanTransactionData {
+                resource_fee,
+                ..Default::default()
+            }),
+            ..plain(1, total)
+        };
+        let second_of_0 = transaction(vec![
+            fixture_op(OperationType::Payment),
+            operation(amount_fixture(OperationType::Payment, "amount", 0)),
+        ]);
+        let only = |kind, field, amount| {
+            envelope(&transaction(vec![operation(amount_fixture(
+                kind, field, amount,
+            ))]))
+        };
+        use OperationType::{PathPaymentStrictReceive, PathPaymentStrictSend, Payment};
+        let refused = [
+            ("one operation", envelope(&plain(1, 99)), FEE, 100),
+            ("two operations", envelope(&plain(2, 199)), FEE, 200),
+            ("fee bump", bump(&plain(1, 0), 199), FEE, 200),
+            ("inner rate", bump(&plain(1, 500), 200), FEE, 1000),
+            ("fractional rate", bump(&plain(2, 301), 451), FEE, 452),
+            (
+                "oversized rate",
+                bump(&plain(1, u32::MAX), 4_294_967_295),
+                FEE,
+                u32::MAX,
+            ),
+            ("negative outer fee", bump(&plain(1, 500), -1), FEE, 200),
+            ("resource fee", envelope(&resource(1099, 1000)), FEE, 100),
+            (
+                "bump with a resource fee",
+                bump(&resource(1500, 1000), 1999),
+                FEE,
+                1000,
+            ),
+            (
+                "negative resource fee",
+                envelope(&resource(1000, -1)),
+                FEE,
+                100,
+            ),
+            (
+                "resource fee above the total",
+                envelope(&resource(1000, 1001)),
+                FEE,
+                100,
+            ),
+            (
+                "resource fee above the total of a bump",
+                bump(&resource(1500, 1000), 999),
+                FEE,
+                1000,
+            ),
+            ("payment of 0", only(Payment, "amount", 0), AMOUNT, 1),
+            ("payment of -1", only(Payment, "amount", -1), AMOUNT, 1),
+            (
+                "send_max",
+                only(PathPaymentStrictReceive, "send_max", 0),
+                AMOUNT,
+                1,
+            ),
+            (
+                "dest_amount",
+                only(PathPaymentStrictReceive, "dest_amount", 0),
+                AMOUNT,
+                1,
+            ),
+            (
+                "send_amount",
+                only(PathPaymentStrictSend, "send_amount", 0),
+                AMOUNT,
+                1,
+            ),
+            (
+                "dest_min",
+                only(PathPaymentStrictSend, "dest_min", 0),
+                AMOUNT,
+                1,
+            ),
+            ("second operation", envelope(&second_of_0), AMOUNT, 1),
+            ("inside a fee bump", bump(&second_of_0, 2000), AMOUNT, 1),
+        ];
+        for (case, envelope, field, minimum) in refused {
+            let error = check_network_minimums(&encode(&envelope)).expect_err(case);
+            assert_eq!(
+                error.to_string(),
+                format!("{field} is below the minimum of {minimum} stroops"),
+                "{case}"
+            );
+        }
+
+        let legacy = TransactionEnvelope::TxV0(TransactionV0Envelope {
+            tx: TransactionV0 {
+                fee: 99,
+                operations: vec![fixture_op(OperationType::Payment)].try_into().unwrap(),
+                ..Default::default()
+            },
+            signatures: Default::default(),
+        });
+        for (case, text) in [
+            ("one operation", encode(&envelope(&plain(1, 100)))),
+            ("fee bump", encode(&bump(&plain(1, 0), 200))),
+            ("inner rate", encode(&bump(&plain(1, 500), 1000))),
+            (
+                "oversized rate",
+                encode(&bump(&plain(1, u32::MAX), 8_589_934_590)),
+            ),
+            (
+                "bump with a resource fee",
+                encode(&bump(&resource(1500, 1000), 2000)),
+            ),
+            (
+                "ManageData",
+                encode(&envelope(&transaction(vec![fixture_op(
+                    OperationType::ManageData,
+                )]))),
+            ),
+            (
+                "trustline limit of 0",
+                encode(&only(OperationType::ChangeTrust, "limit", 0)),
+            ),
+            (
+                "offer of 0",
+                encode(&only(OperationType::ManageSellOffer, "amount", 0)),
+            ),
+            ("no operation", encode(&envelope(&plain(0, 0)))),
+            ("legacy form", encode(&legacy)),
+            ("no envelope", "no envelope".to_owned()),
+        ] {
+            check_network_minimums(&text).expect(case);
         }
     }
 

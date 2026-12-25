@@ -560,7 +560,7 @@ impl From<PreparationError> for ToolError {
             PreparationError::Fee(e) => {
                 return Self::Protocol(rmcp::ErrorData::invalid_params(
                     format!("invalid fee: {}: {e}", e.code()),
-                    None,
+                    Some(json!({ "code": e.code() })),
                 ));
             }
             PreparationError::Ledger(e) => return Self::Business(ledger_err_result(&e)),

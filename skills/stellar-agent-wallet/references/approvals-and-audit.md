@@ -487,8 +487,8 @@ running MCP server held the audit writer and the row
 went to the audit outbox. The server appends it to the log before any process
 loads a signing key for the approved action, unless the drain defers the batch;
 a protected consumption then refuses. The command refuses and persists nothing
-beside a process that does not drain the outbox (`audit.writer_locked`), and on
-any other audit failure.
+beside a process that does not drain the outbox (`audit.chain_key_unavailable`
+with the sub-code `audit.writer_locked` in its message), and on any other audit failure.
 A running MCP server also drains every cached keyed writer's outbox when it exits, except those marked for eviction.
 It exits on client EOF, on SIGINT or SIGTERM on Unix, and on Ctrl-C, Ctrl-Break, or console close on Windows.
 The exit drain waits at most two seconds for each writer's mutex.

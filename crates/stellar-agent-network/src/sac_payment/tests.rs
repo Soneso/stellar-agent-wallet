@@ -539,7 +539,7 @@ async fn sac_fee_selection_and_arithmetic() {
         assert_eq!(prepared.fee.total_stroops, 500_000 + bid.unwrap_or(100));
     }
     for (bid, default, text) in [
-        (Some(99), 100, "--fee is below the minimum of 100 stroops"),
+        (Some(99), 100, "fee is below the minimum of 100 stroops"),
         (
             None,
             99,

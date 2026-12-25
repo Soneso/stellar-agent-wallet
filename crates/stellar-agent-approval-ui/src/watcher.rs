@@ -135,10 +135,9 @@ pub(crate) fn spawn_watcher(
 /// Spawns the watcher task, handing each due toast argv to `toast`.
 ///
 /// The toast sink is a parameter so the tick logic runs under test without
-/// starting a child process. A child process created while any approval store
-/// in the process is open holds a reference to that store's lock until the
-/// child execs, so an opener elsewhere in the process can observe
-/// `WriterLocked` after the store's owner has dropped it.
+/// starting a child process. A child process that is created while an approval
+/// store is open does not extend that store's lock: the store unlocks its file
+/// when it is dropped.
 fn spawn_watcher_with_toast<F>(
     store_path: PathBuf,
     notify_enabled: bool,
@@ -151,6 +150,9 @@ where
 {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(WATCH_INTERVAL);
+        // The first tick waits one interval, because the owner's first page
+        // opens the store when the inbox starts.
+        interval.reset();
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut prev: usize = 0;
         let mut last_toast_at: Option<Instant> = None;
@@ -282,10 +284,9 @@ mod tests {
 
     // ── spawn_watcher: end-to-end tick lifecycle ────────────────────────────
     //
-    // These tests run against the real `WATCH_INTERVAL` (500ms) and real wall
-    // time — there is no house precedent for a paused/mocked clock in this
-    // workspace's async tests — so each assertion waits generously (multiple
-    // interval widths) rather than pinning an exact tick count.
+    // The test of the first interval runs on a paused clock. The other tests
+    // run against wall time, so each of their assertions waits several
+    // intervals and pins no exact tick count.
 
     use std::time::Duration as StdDuration;
     use stellar_agent_core::approval::{
@@ -400,6 +401,32 @@ mod tests {
             toasts.is_empty(),
             "notify disabled must not fire a toast, got: {toasts:?}"
         );
+    }
+
+    /// The watcher leaves the store to the owner's first page: it opens the
+    /// store only after one interval, and then reports the pending count.
+    #[tokio::test(start_paused = true)]
+    async fn spawn_watcher_opens_the_store_after_the_first_interval() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("default.toml");
+        insert_entry(&path);
+        // Every open creates the lock file again.
+        let lock = dir.path().join("default.toml.lock");
+        std::fs::remove_file(&lock).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let _watcher = spawn_watcher(path, false, tx, shutdown_rx);
+
+        // A sleep on the paused clock lets the watcher start and moves the time
+        // from timer to timer, so a tick that is due runs before the sleep ends.
+        // The literal times fail the test when `WATCH_INTERVAL` gets shorter.
+        tokio::time::sleep(StdDuration::from_millis(499)).await;
+        assert!(!lock.exists(), "the store stays closed at first");
+        assert!(rx.try_recv().is_err(), "no notice before the first tick");
+
+        tokio::time::sleep(StdDuration::from_millis(2)).await;
+        assert!(lock.exists(), "the tick opened the store");
+        assert_eq!(rx.try_recv(), Ok(1));
     }
 
     /// A `WriterLocked` tick is skipped silently (no panic, no notice); once

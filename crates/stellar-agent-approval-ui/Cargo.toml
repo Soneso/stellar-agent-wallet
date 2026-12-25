@@ -117,6 +117,10 @@ stellar-agent-test-support = { path = "../stellar-agent-test-support" }
 # `approval::fixtures`: classic pending approvals over real envelopes.
 stellar-agent-core = { path = "../stellar-agent-core", features = ["test-helpers"] }
 
+# `test-util` gives the watcher test a paused clock. It is dev-only: the
+# production `tokio` dependency above never enables it.
+tokio = { workspace = true, features = ["test-util"] }
+
 # Seed the attestation key into the mock keyring in decision tests.
 keyring-core = { workspace = true }
 
