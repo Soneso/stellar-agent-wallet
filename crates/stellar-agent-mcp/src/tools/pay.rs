@@ -570,7 +570,6 @@ impl From<PreparationError> for ToolError {
             PreparationError::ChangeTrust(e) => format!("envelope_build_error: change_trust: {e}"),
             PreparationError::Build(e) => format!("envelope_build_error: {e}"),
             PreparationError::Balance(e) => format!("balance_parse_error: {e}"),
-            PreparationError::Overflow => "internal_error: amount + fee overflow i64".to_owned(),
         };
         Self::Protocol(rmcp::ErrorData::internal_error(message, None))
     }
@@ -1467,8 +1466,8 @@ impl WalletServer {
     ///
     /// Malformed arguments can return JSON-RPC errors. Admission, policy,
     /// account reads, spendability, SEP-29 and nonce failures return tool
-    /// refusals. Credit payments need spendable XLM for fees and spendable
-    /// credit for the debit. On a retry the stored fee governs the cap, policy
+    /// refusals. Credit payments need spendable XLM for fees and, unless the
+    /// source issued the asset, spendable credit for the debit. On a retry the stored fee governs the cap, policy
     /// and balance checks. For a G or M destination, bid selection can still
     /// fail and supplies the label. A retained contract payment selects no bid.
     ///

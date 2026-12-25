@@ -414,6 +414,13 @@ A C destination is paid through the asset's contract, in XLM or a classic issued
 
 `--submit-only` runs the endpoint identity check before the policy gate and before the audit-key pre-flight, on the client that later reconciles, reads the gate's account views, and sends. An `--rpc-url` pointing at a different network than `--network` is therefore refused early. The check reads the endpoint's protocol version too and applies the same protocol rule as the submit layer, under its own pre-send budget; the submission then starts a fresh one. It also requires an already-signed envelope: handing it the unsigned XDR that `--build-only` emitted is refused with `network.envelope_unsigned` before anything is sent. `claim --submit-only` behaves the same way.
 
+After the policy decision, full `pay` and `--build-only` check that the source can
+spend the amount and the fee above its own reserve. A source that cannot refuses
+with `ledger.insufficient_balance`. A source without a trustline for the asset
+refuses with `ledger.trustline_missing`, unless it issued the asset. The fee cap
+follows. For a C address the order is: total cap present, amount and trustline,
+simulation, total within the cap, policy, amount with the total fee.
+
 After the policy gate every `pay` stage checks the per-operation fee against the
 effective signed/profile `classic_max_fee_per_op_stroops`: the selected fee in the full
 pipeline and `--build-only`, the decoded envelope fee in `--sign-only` and

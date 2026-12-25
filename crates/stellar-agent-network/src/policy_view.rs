@@ -340,7 +340,7 @@ impl AccountIdentityView for AccountViewAdapter<'_> {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
@@ -403,7 +403,7 @@ mod tests {
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
-    fn make_view(balance: &str, subentry_count: u32) -> AccountView {
+    pub(crate) fn make_view(balance: &str, subentry_count: u32) -> AccountView {
         AccountView::new(
             "GABC123456789012345678901234567890123456789012345678901234".to_owned(),
             1,

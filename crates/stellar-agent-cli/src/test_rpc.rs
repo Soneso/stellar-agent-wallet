@@ -327,24 +327,40 @@ impl ClassicRpc {
         }
     }
 
-    /// Answers for the funded `account` with `balance_stroops` and
-    /// `subentries` until it sends.
-    #[cfg(feature = "mainnet-write")]
+    /// Answers for the funded `account` with `balance_stroops`, `subentries`
+    /// and the native `selling` liabilities until it sends.
     pub(crate) fn with_account(
         mut self,
         account: &str,
         balance_stroops: i64,
         subentries: u32,
+        selling: i64,
     ) -> Self {
+        use stellar_xdr::{
+            AccountEntryExt, AccountEntryExtensionV1, AccountEntryExtensionV1Ext, LedgerEntryData,
+            Liabilities, Limits, ReadXdr as _, WriteXdr as _,
+        };
         let key = account_ledger_key_xdr(account);
         for (entry_key, entry) in Arc::make_mut(&mut self.entries) {
             if *entry_key == key {
-                *entry = account_entry_xdr_with_seq(
-                    account,
-                    balance_stroops,
-                    subentries,
-                    ACCOUNT_SEQUENCE,
-                );
+                let mut data = LedgerEntryData::from_xdr_base64(
+                    account_entry_xdr_with_seq(
+                        account,
+                        balance_stroops,
+                        subentries,
+                        ACCOUNT_SEQUENCE,
+                    ),
+                    Limits::none(),
+                )
+                .unwrap();
+                let LedgerEntryData::Account(fields) = &mut data else {
+                    panic!("the fixture builds an account entry")
+                };
+                fields.ext = AccountEntryExt::V1(AccountEntryExtensionV1 {
+                    liabilities: Liabilities { buying: 0, selling },
+                    ext: AccountEntryExtensionV1Ext::V0,
+                });
+                *entry = data.to_xdr_base64(Limits::none()).unwrap();
             }
         }
         self
@@ -992,6 +1008,16 @@ pub(crate) fn replace_policy_on_audit(profile: &Profile, name: &str, body: &str)
     )])
     .unwrap();
     stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account).unwrap();
+}
+
+/// The policy body of the profile `name` that allows `tool` twice a day.
+pub(crate) fn rate_limit_policy(name: &str, tool: &str) -> String {
+    format!(
+        "version = 2\nsequence = 1\nscope = \"profile:{name}\"\n[[rules]]\n\
+         match = {{tool = \"{tool}\", chain = \"*\"}}\n\
+         criteria = [{{ kind = \"rate_limit\", window = \"1d\", max_calls = 2 }}]\n\
+         decision = \"allow\"\n"
+    )
 }
 
 /// Installs `body` as the policy `name`, signed by an owner key it enrolls for

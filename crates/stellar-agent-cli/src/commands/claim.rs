@@ -3463,7 +3463,7 @@ pub(crate) mod tests {
             else {
                 unreachable!()
             };
-            line.ext = stellar_agent_test_support::xdr_fixtures::buying_liabilities(1);
+            line.ext = stellar_agent_test_support::xdr_fixtures::trustline_liabilities(1, 0);
             let tl_entry = LedgerEntryData::Trustline(line)
                 .to_xdr_base64(Limits::none())
                 .unwrap();
@@ -4956,10 +4956,10 @@ decision = "allow"
             let fixture = spec("claim-envelope-witness-order")
                 .profile_fee_cap(Some(if refuse_cap { 150 } else { 1000 }))
                 // Only the stored 100-stroop fee fits on the success path.
-                .primary(ledger(true, 100_000_000).with_account(&agent(), RESERVE + 150, 0))
+                .primary(ledger(true, 100_000_000).with_account(&agent(), RESERVE + 150, 0, 0))
                 .oracle(
                     ledger(true, 100_000_000)
-                        .with_account(&agent(), RESERVE + 150, 0)
+                        .with_account(&agent(), RESERVE + 150, 0, 0)
                         .with_script(move |method, _, _| {
                             if method == "getLedgerEntries" {
                                 seen.lock().unwrap().push(calls.load(Ordering::SeqCst));

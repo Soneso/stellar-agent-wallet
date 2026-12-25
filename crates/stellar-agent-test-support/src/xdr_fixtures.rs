@@ -266,12 +266,12 @@ pub fn trustline_entry_xdr(
         .unwrap_or_else(|err| panic!("TrustLine XDR encoding failed: {err}"))
 }
 
-/// Trustline extension reserving capacity for open buy offers.
+/// Trustline extension with the liabilities of open buy and sell offers.
 #[must_use]
-pub fn buying_liabilities(buying: i64) -> stellar_xdr::TrustLineEntryExt {
+pub fn trustline_liabilities(buying: i64, selling: i64) -> stellar_xdr::TrustLineEntryExt {
     use stellar_xdr::{Liabilities, TrustLineEntryExt, TrustLineEntryV1, TrustLineEntryV1Ext};
     TrustLineEntryExt::V1(TrustLineEntryV1 {
-        liabilities: Liabilities { buying, selling: 0 },
+        liabilities: Liabilities { buying, selling },
         ext: TrustLineEntryV1Ext::V0,
     })
 }

@@ -34,6 +34,7 @@ include!("toolsets_canonical_fold_tests.rs");
 include!("toolsets_canonical_mismatch_tests.rs");
 
 const TOOLSET: &str = "unattended-payments";
+const CONTRACT: &str = "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ";
 const INSTALL: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 #[tokio::test]
@@ -816,6 +817,44 @@ async fn public_refreshed_toolset_commit_keeps_proof_lease_and_single_effect() {
     }
 }
 
+/// `raw` with the native allowances of every rule repeated for the issued
+/// `asset`, compared from 100 base units on.
+fn allow_issued(raw: &str, asset: &str) -> String {
+    let mut doc = raw
+        .replace(
+            "assets = [\"native\"]",
+            &format!("assets = [\"native\", \"{asset}\"]"),
+        )
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+    doc["mainnet"]["cross_check_thresholds"][asset] = toml_edit::value("100");
+    for rule in doc["rules"].as_array_of_tables_mut().unwrap().iter_mut() {
+        let criteria = rule["criteria"].as_array_mut().unwrap();
+        let issued_caps: Vec<_> = criteria
+            .iter()
+            .filter(|criterion| {
+                criterion
+                    .as_inline_table()
+                    .and_then(|table| table.get("asset"))
+                    .and_then(toml_edit::Value::as_str)
+                    == Some("native")
+            })
+            .cloned()
+            .map(|mut criterion| {
+                criterion
+                    .as_inline_table_mut()
+                    .unwrap()
+                    .insert("asset", toml_edit::Value::from(asset));
+                criterion
+            })
+            .collect();
+        for criterion in issued_caps {
+            criteria.push(criterion);
+        }
+    }
+    doc.to_string()
+}
+
 #[tokio::test]
 #[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
@@ -828,40 +867,10 @@ async fn public_late_toolset_commit_signs_fresh_bounded_approved_intent() {
         "require_approval",
         &["propose-transaction", "sign-payment"],
         |raw| {
-            let mut doc = raw
-                .replace("max_calls = 10", "max_calls = 100")
-                .replace(
-                    "assets = [\"native\"]",
-                    &format!("assets = [\"native\", \"{issued_asset}\"]"),
-                )
-                .parse::<toml_edit::DocumentMut>()
-                .unwrap();
-            doc["mainnet"]["cross_check_thresholds"][&issued_asset] = toml_edit::value("100");
-            for rule in doc["rules"].as_array_of_tables_mut().unwrap().iter_mut() {
-                let criteria = rule["criteria"].as_array_mut().unwrap();
-                let issued_caps: Vec<_> = criteria
-                    .iter()
-                    .filter(|criterion| {
-                        criterion
-                            .as_inline_table()
-                            .and_then(|table| table.get("asset"))
-                            .and_then(toml_edit::Value::as_str)
-                            == Some("native")
-                    })
-                    .cloned()
-                    .map(|mut criterion| {
-                        criterion
-                            .as_inline_table_mut()
-                            .unwrap()
-                            .insert("asset", toml_edit::Value::from(issued_asset.clone()));
-                        criterion
-                    })
-                    .collect();
-                for criterion in issued_caps {
-                    criteria.push(criterion);
-                }
-            }
-            doc.to_string()
+            allow_issued(
+                &raw.replace("max_calls = 10", "max_calls = 100"),
+                &issued_asset,
+            )
         },
         true,
     )
@@ -2155,25 +2164,10 @@ impl Run {
 
     fn issued_entries(&self) {
         use stellar_agent_test_support::xdr_fixtures::{
-            account_ledger_key_xdr, trustline_entry_xdr, trustline_ledger_key_xdr,
+            trustline_entry_xdr, trustline_ledger_key_xdr,
         };
-        use stellar_xdr::{LedgerEntryData, Limits, ReadXdr, WriteXdr};
-        let mut entries = super::common::tests::mainnet::fixture_entries(&self.f);
-        let source_key = account_ledger_key_xdr(self.f.envelope.source());
-        for entry in &mut entries {
-            if entry["key"] == source_key {
-                let mut data = LedgerEntryData::from_xdr_base64(
-                    entry["xdr"].as_str().unwrap(),
-                    Limits::none(),
-                )
-                .unwrap();
-                let LedgerEntryData::Account(account) = &mut data else {
-                    panic!("the source key must hold an account");
-                };
-                account.num_sub_entries += 1;
-                entry["xdr"] = data.to_xdr_base64(Limits::none()).unwrap().into();
-            }
-        }
+        self.edit_source(|account| account.num_sub_entries += 1);
+        let mut entries = self.control.entries.lock().unwrap().clone().unwrap();
         let issuer = stellar_agent_test_support::signed_envelope::account_id_for_seed([7; 32]);
         entries.push(serde_json::json!({
             "key": trustline_ledger_key_xdr(self.f.envelope.source(), "USD", &issuer),
@@ -2185,8 +2179,13 @@ impl Run {
     }
 
     fn source_sequence(&self, sequence: i64) {
+        self.edit_source(|account| account.seq_num = stellar_xdr::SequenceNumber(sequence));
+    }
+
+    /// Applies `edit` to the source account that both endpoints report.
+    fn edit_source(&self, edit: impl Fn(&mut stellar_xdr::AccountEntry)) {
         use stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr;
-        use stellar_xdr::{LedgerEntryData, Limits, ReadXdr, SequenceNumber, WriteXdr};
+        use stellar_xdr::{LedgerEntryData, Limits, ReadXdr, WriteXdr};
         let key = account_ledger_key_xdr(self.f.envelope.source());
         let mut entries = self
             .control
@@ -2205,7 +2204,7 @@ impl Run {
                 let LedgerEntryData::Account(account) = &mut data else {
                     panic!("the source key must hold an account");
                 };
-                account.seq_num = SequenceNumber(sequence);
+                edit(account);
                 entry["xdr"] = data.to_xdr_base64(Limits::none()).unwrap().into();
             }
         }
@@ -2757,7 +2756,6 @@ clock_case!(
 async fn public_contract_payment_commits_after_mainnet_admission() {
     use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
     const RESOURCE_FEE: u32 = 40_000;
-    let contract = format!("{}", stellar_strkey::Contract([2; 32]));
     let run = Run::with_policy_enforced(
         "allow",
         "allow",
@@ -2765,7 +2763,7 @@ async fn public_contract_payment_commits_after_mainnet_admission() {
         |raw| {
             stellar_agent_core::approval::protected_fixtures::with_contract_payments(
                 &raw,
-                &contract,
+                CONTRACT,
                 2 * RESOURCE_FEE,
             )
         },
@@ -2776,9 +2774,9 @@ async fn public_contract_payment_commits_after_mainnet_admission() {
             .sac_resource_fee
             .store(RESOURCE_FEE, Ordering::SeqCst);
     }
-    run.grant(&contract);
+    run.grant(CONTRACT);
     let mut args = Tool::Pay.prepare_args(&run.f);
-    args["destination"] = contract.clone().into();
+    args["destination"] = CONTRACT.into();
     let prepared = run.prepare_route(&args, true).await;
     assert_eq!(prepared["ok"], true, "{prepared}");
     assert_eq!(
@@ -2803,7 +2801,7 @@ async fn public_contract_payment_commits_after_mainnet_admission() {
         .commit_route(run.commit_args(args.clone(), &prepared), true)
         .await;
     assert_eq!(committed["ok"], true, "{committed}");
-    assert_eq!(committed["data"]["destination"], contract);
+    assert_eq!(committed["data"]["destination"], CONTRACT);
     assert_eq!(run.control.count("simulateTransaction"), 1);
     let sent = run.control.sent();
     assert_eq!(sent.len(), 1);
@@ -2815,8 +2813,72 @@ async fn public_contract_payment_commits_after_mainnet_admission() {
         .unwrap();
     assert_eq!(
         view.destinations,
-        stellar_agent_core::profile::receipt::PaymentDestinations::Single(contract)
+        stellar_agent_core::profile::receipt::PaymentDestinations::Single(CONTRACT.to_owned())
     );
+}
+
+/// The issuer of an asset pays it without a trustline on the direct and the
+/// toolset route. The commit compares the observed absence of the line with the
+/// second endpoint, and a payer without XLM for the fee is refused. The policy
+/// has no total cap, so that payer's payment to a C address refuses for the cap.
+#[tokio::test]
+#[serial_test::serial(keyring, clock)]
+#[serial_test::serial]
+async fn public_issuer_payment_needs_no_trustline() {
+    use stellar_agent_test_support::xdr_fixtures::trustline_ledger_key_xdr;
+    let source = &stellar_agent_test_support::signed_envelope::account_id_for_seed([42; 32]);
+    let asset = format!("USD:{source}");
+    for toolset in [false, true] {
+        let run = Run::with_policy_enforced(
+            "allow",
+            "allow",
+            &["propose-transaction", "sign-payment"],
+            |raw| allow_issued(&raw, &asset),
+        )
+        .await;
+        assert_eq!(run.f.envelope.source(), source);
+        run.grant_asset(DESTINATIONS[0].0, &asset);
+        let mut args = Tool::Pay.prepare_args(&run.f);
+        args["asset"] = asset.clone().into();
+        let prepared = run.prepare_route(&args, toolset).await;
+        assert_eq!(prepared["ok"], true, "toolset {toolset}: {prepared}");
+        let committed = run
+            .commit_route(run.commit_args(args.clone(), &prepared), toolset)
+            .await;
+        assert_eq!(committed["ok"], true, "toolset {toolset}: {committed}");
+        assert_eq!(run.control.sent().len(), 1);
+        let line = trustline_ledger_key_xdr(source, "USD", source);
+        assert!(
+            run.oracle_control
+                .ledger_keys
+                .lock()
+                .unwrap()
+                .contains(&line),
+            "toolset {toolset}: the second endpoint is asked for the line"
+        );
+
+        // The account keeps its reserve and lacks one stroop of the fee.
+        run.edit_source(|account| {
+            account.balance = 10_000_099 + 5_000_000 * i64::from(account.num_sub_entries);
+        });
+        args["business_id"] = "issuer-without-fee".into();
+        let refused = run.prepare_route(&args, toolset).await;
+        assert_eq!(
+            refused["error"]["code"], "ledger.insufficient_balance",
+            "toolset {toolset}: {refused}"
+        );
+
+        run.grant(CONTRACT);
+        args["destination"] = CONTRACT.into();
+        args["asset"] = "native".into();
+        args["amount_in_stroops"] = "100".into();
+        args["business_id"] = "contract-without-cap".into();
+        let refused = run.prepare_route(&args, toolset).await;
+        assert_eq!(
+            refused["error"]["code"], "validation.contract_transfer_fee_cap_required",
+            "toolset {toolset}: {refused}"
+        );
+    }
 }
 
 /// A mainnet server that is not admitted, or whose admission is stale,
@@ -2858,7 +2920,7 @@ async fn mainnet_refusals_precede_the_contract_payment_refusal() {
             );
         }
         let mut commit = Tool::Pay.prepare_args(&run.f);
-        commit["destination"] = format!("{}", stellar_strkey::Contract([2; 32])).into();
+        commit["destination"] = CONTRACT.into();
         commit["envelope_xdr"] = envelope.clone().into();
         commit["nonce"] = "A".repeat(64).into();
         commit["expires_at_unix_ms"] = 9_999_999_999_u64.into();
