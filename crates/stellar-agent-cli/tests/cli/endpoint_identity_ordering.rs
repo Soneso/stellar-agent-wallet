@@ -510,6 +510,50 @@ fn pay_issued_amount_refuses_xlm_unit_before_rpc() {
     }
 }
 
+/// An amount of zero or less refuses before any request and leaves no receipt.
+#[tokio::test]
+#[serial]
+async fn pay_refuses_an_amount_below_one_stroop_before_rpc() {
+    let source = account_id_for_seed([0x36; 32]);
+    let secret = stellar_agent_test_support::keyring_mock::sstrkey_for_seed([0x36; 32]);
+    let (server, _rpc) = start(TESTNET_PASSPHRASE, &[&source, DEST_G]).await;
+    let uri = server.uri();
+    for amount in [&["0 XLM", "--"], &["--", "-1 XLM"]] {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let mut argv = vec![
+            "pay",
+            "--source",
+            &source,
+            "--secret-env",
+            "PAY_AMOUNT_SIGNER",
+            "--network",
+            "testnet",
+            "--rpc-url",
+            &uri,
+            "--output",
+            "json",
+            DEST_G,
+        ];
+        argv.extend(amount);
+        let (code, envelope) = run_cli_with(
+            home.path(),
+            &argv,
+            &[("PAY_AMOUNT_SIGNER", secret.as_str())],
+        );
+        assert_eq!(code, 1, "{envelope}");
+        assert_eq!(
+            envelope["error"]["code"], "validation.amount_malformed",
+            "{envelope}"
+        );
+        assert_eq!(
+            envelope["error"]["message"],
+            "--amount is below the minimum of 1 stroops"
+        );
+        assert!(methods(&server).await.is_empty(), "{amount:?}");
+        assert!(!home.path().join("receipts").exists(), "{amount:?}");
+    }
+}
+
 /// The full payment pipeline checks the endpoint, then reconciles, then
 /// checks `--fee`. On a V1 profile with a due reservation and a malformed
 /// `--fee`, an endpoint serving another network ends the run on the mismatch

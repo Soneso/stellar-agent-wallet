@@ -6252,7 +6252,10 @@ async fn public_amount_boundaries_refuse_before_consent_or_nonce_use() {
     let valid_commit = run.commit_args(args.clone(), &prepared);
     let reads = run.f.nonce_reads.load(Ordering::SeqCst);
     for (amount, message) in [
-        ("0", "amount_in_stroops must be positive"),
+        (
+            "0",
+            "validation.amount_malformed: amount_in_stroops is below the minimum of 1 stroops",
+        ),
         (
             "-1",
             "amount_in_stroops: not a valid non-negative decimal u64 (stroops)",

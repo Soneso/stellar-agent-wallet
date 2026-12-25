@@ -811,7 +811,8 @@ outcome, except that a live rejection entry answers `policy.approval_rejected`.
 A revoked approval returns the wallet error `approval.revoked` with
 `isError` set. A verified approval of another operation, such as a commit
 under another `business_id`, uses `policy.approval_consumed`. The inbox is
-read only to report a live rejection after the proof has failed.
+read only to report a live rejection after the proof has failed, or for a nonce
+without its attestation.
 If recording fails after authorization consumption, the wallet keeps the
 receipt and reports an unknown outcome. The same `business_id` returns the
 stored outcome. Reusing the approval under another `business_id` returns
@@ -1713,6 +1714,8 @@ pending approval.
 
 The shorter lifetime of the two requirements governs the approval. A proof for
 other envelope text, or half a proof, refuses with `policy.approval_required`.
+A nonce without its attestation refuses with `policy.approval_rejected` after a
+live rejection.
 A spent approval refuses with `policy.approval_consumed`. The submitting tool's
 send spends the approval. The sign-only tool spends it before it returns the
 signature: an unusable or full protected spent record refuses with
@@ -1999,7 +2002,8 @@ Once both endpoints report a ledger past the signature expiration ledger, recove
 `approval_nonce` is optional in the schema. Omit it with `approval_attestation`
 for the queueing call. Under RequireApproval, supply both for call 2, which
 requires the CLI-issued attestation alongside its approval nonce. Supplying
-only one approval argument returns `policy.approval_required`.
+only one approval argument returns `policy.approval_required`, or
+`policy.approval_rejected` for a live rejection without the attestation.
 
 Call 1 runs these checks. Under Allow it pays, and under RequireApproval it
 stores the pending approval:

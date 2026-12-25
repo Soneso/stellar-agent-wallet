@@ -346,6 +346,24 @@ impl StellarAmount {
         self.stroops
     }
 
+    /// Returns the amount when a payment can carry it.
+    ///
+    /// The parsers accept zero, which removes a trustline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError::AmountBelowMinimum`] with `field` for zero
+    /// and negative amounts.
+    pub fn require_positive(self, field: &'static str) -> Result<Self, ValidationError> {
+        if self.stroops < 1 {
+            return Err(ValidationError::AmountBelowMinimum {
+                field: field.into(),
+                minimum_stroops: 1,
+            });
+        }
+        Ok(self)
+    }
+
     /// Formats the amount as a decimal XLM string with exactly seven
     /// fractional digits.
     ///

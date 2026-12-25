@@ -714,5 +714,7 @@ from that envelope. If the first-invoke gate fires, the call returns
 the composed payment policies decide whether per-action approval is required. When
 they require it, a gated commit without `approval_nonce` and `approval_attestation`
 queues that approval and answers `policy.approval_required` without the nonce. A
-commit with only one of the two answers the same code and queues nothing. The
+commit with only one of the two answers the same code, or
+`policy.approval_rejected` for a live rejection without the attestation, and
+queues nothing. The
 operator reads the nonce from `stellar-agent approve list`.

@@ -1303,6 +1303,15 @@ pub enum ValidationError {
         expected: String,
     },
 
+    /// An amount or a fee is below the least value a ledger accepts.
+    #[error("{field} is below the minimum of {minimum_stroops} stroops")]
+    AmountBelowMinimum {
+        /// The amount or fee argument or field. Values never appear.
+        field: Cow<'static, str>,
+        /// The least accepted value.
+        minimum_stroops: u32,
+    },
+
     /// An amount is outside the representable `i64` stroop range.
     ///
     /// Reserved for **parse-level overflow** only: the numeric value
@@ -2780,9 +2789,9 @@ impl ValidationError {
             Self::AddressInvalid { .. } => "validation.address_invalid",
             Self::AssetInvalid { .. } => "validation.asset_invalid",
             Self::ProfileNotFound => "validation.profile_not_found",
-            Self::AmountMalformed { .. } | Self::AmountUnitMismatch { .. } => {
-                "validation.amount_malformed"
-            }
+            Self::AmountMalformed { .. }
+            | Self::AmountUnitMismatch { .. }
+            | Self::AmountBelowMinimum { .. } => "validation.amount_malformed",
             Self::AmountOutOfRange { .. } => "validation.amount_out_of_range",
             Self::OutputFormatInvalid => "validation.output_format_invalid",
             Self::InvalidPluginName { .. } => "validation.invalid_plugin_name",
@@ -4979,6 +4988,13 @@ mod tests {
                 ValidationError::AmountUnitMismatch {
                     field: "--amount".into(),
                     expected: "TST".to_owned(),
+                },
+                "validation.amount_malformed",
+            ),
+            (
+                ValidationError::AmountBelowMinimum {
+                    field: "--amount".into(),
+                    minimum_stroops: 1,
                 },
                 "validation.amount_malformed",
             ),

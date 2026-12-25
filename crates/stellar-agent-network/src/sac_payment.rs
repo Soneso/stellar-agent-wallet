@@ -16,7 +16,8 @@ use stellar_rpc_client::{GetLedgerEntriesResponse, SimulateTransactionResponse};
 use stellar_xdr::*;
 
 use crate::fees::{
-    ClassicFeeChoice, FeeStatsView, contract_transfer_fee_cap_for_requirements, default_classic_fee,
+    ClassicFeeChoice, FEE_FIELD, FeeStatsView, PROFILE_FEE_FIELD,
+    contract_transfer_fee_cap_for_requirements, default_classic_fee, require_minimum_fee,
 };
 use crate::operation_entry::{builder_asset, canonical_max_time_s, require_sequence_successor};
 use crate::payment::check_payment_spendable;
@@ -532,6 +533,7 @@ impl SacRpc for StellarRpcClient {
 /// No deployment, separate restoration, signing, or submission occurs.
 ///
 /// # Errors
+/// Refuses an explicit or default bid as [`require_minimum_fee`] does.
 /// Preserves transport errors. Failed simulation with an absent instance gives
 /// the combined deployment/restoration refusal, without echoing server prose.
 /// Other failures retain their closed SAC reason.
@@ -549,12 +551,17 @@ async fn prepare_with(
     let invoke = invocation(request)?;
     contract_transfer_fee_cap_for_requirements(request.requirements, request.policy)?;
     let bid = match request.fee_choice {
-        ClassicFeeChoice::ProfileDefault => request.default_inclusion_bid,
-        ClassicFeeChoice::Explicit(bid) => bid,
-        ClassicFeeChoice::Auto(percentile) => {
-            u32::try_from(percentile.select(&client.stats().await?.soroban_inclusion_fee))
-                .map_err(|_| Refusal::Invalid)?
+        ClassicFeeChoice::ProfileDefault => {
+            require_minimum_fee(request.default_inclusion_bid, PROFILE_FEE_FIELD)?;
+            request.default_inclusion_bid
         }
+        ClassicFeeChoice::Explicit(bid) => {
+            require_minimum_fee(bid, FEE_FIELD)?;
+            bid
+        }
+        ClassicFeeChoice::Auto(percentile) => percentile
+            .select_bid(&client.stats().await?.soroban_inclusion_fee)
+            .ok_or(Refusal::Invalid)?,
     };
     let instance = contract_key(&invoke, ScVal::LedgerKeyContractInstance);
     let instance_key = LedgerKey::ContractData(instance.clone());

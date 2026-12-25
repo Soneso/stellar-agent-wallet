@@ -3417,7 +3417,8 @@ lookup's continuing record, or the operation an x402 call opens. Another
 operation refuses with `policy.approval_consumed`, and a call without an
 admitted operation refuses uniformly. A revoked record renders
 `approval.revoked` through the redacted wallet-error envelope. The inbox is
-read only after a failed proof, to report a live rejection. The delivery
+read only after a failed proof or without an attestation, to report a live
+rejection. The delivery
 checks of the consent's kind follow the verified proof.
 
 The mint repeats the state checks under the window lock after checking the

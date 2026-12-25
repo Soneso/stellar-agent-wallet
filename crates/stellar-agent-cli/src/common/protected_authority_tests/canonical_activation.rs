@@ -517,9 +517,6 @@ async fn a_rebuilt_fee_above_the_cap_refuses_before_any_side_effect() {
     }
 }
 
-/// The signed cap per operation below the verbs' 100-stroop default fee.
-const CAP_BELOW_DEFAULT: u32 = 50;
-
 /// Stores `fee` as the default fee of the fixture's profile.
 fn store_profile_fee(fixture: &ProtectedWriteFixture, fee: Option<u32>) {
     let mut profile = fixture.profile();
@@ -564,14 +561,28 @@ async fn a_fee_above_the_cap_names_the_verbs_fee_source() {
         ],
     ];
     for (verb, [default_name, profile_name, explicit_name]) in Verb::ALL.into_iter().zip(names) {
-        for (name, stored, fee, per_op, fee_source) in [
-            (default_name, None, None, 100, FeeSource::CommandDefault),
-            (profile_name, Some(60), None, 60, FeeSource::ProfileDefault),
-            (explicit_name, Some(40), Some("60"), 60, FeeSource::Explicit),
+        for (name, cap, stored, fee, per_op, fee_source) in [
+            (default_name, 50, None, None, 100, FeeSource::CommandDefault),
+            (
+                profile_name,
+                150,
+                Some(160),
+                None,
+                160,
+                FeeSource::ProfileDefault,
+            ),
+            (
+                explicit_name,
+                150,
+                Some(140),
+                Some("160"),
+                160,
+                FeeSource::Explicit,
+            ),
         ] {
             let fixture = verb
                 .spec(name)
-                .signed_fee_cap(CAP_BELOW_DEFAULT)
+                .signed_fee_cap(cap)
                 .rules(rules(verb, true))
                 .build()
                 .await;
@@ -583,7 +594,7 @@ async fn a_fee_above_the_cap_names_the_verbs_fee_source() {
                 result["error"]["code"], "fees.percentile_exceeds_cap",
                 "{name}: {result}"
             );
-            let expected = cap_text(per_op, CAP_BELOW_DEFAULT, fee_source);
+            let expected = cap_text(per_op, cap, fee_source);
             assert!(
                 result["error"]["message"]
                     .as_str()
@@ -599,12 +610,12 @@ async fn a_fee_above_the_cap_names_the_verbs_fee_source() {
             // Claim checks the cap before opening its record.
             if name == profile_name && !matches!(verb, Verb::Claim) {
                 assert_eq!(operation(&fixture, &id).slot_kind, SlotKind::Canonical);
-                store_profile_fee(&fixture, Some(40));
+                store_profile_fee(&fixture, Some(140));
                 let (code, result) = run_with_fee(verb, &fixture, &id, None).await;
                 assert_eq!(code, 0, "{name}: {result}");
                 let sent = fixture.sent_envelopes().await;
                 assert_eq!(sent.len(), 1, "{name}");
-                assert_eq!(sequence_and_fee(&sent[0]).1, 40, "{name}");
+                assert_eq!(sequence_and_fee(&sent[0]).1, 140, "{name}");
             }
         }
     }
@@ -879,11 +890,13 @@ async fn a_refused_canonical_begin_leaves_no_authorization() {
     assert_eq!(operation(&fixture, &id).attempts, 1);
 }
 
-/// Opens an earlier version's envelope record for the verb's arguments.
+/// Opens an earlier version's envelope record for the verb's arguments, whose
+/// envelope bids `fee_per_op`.
 fn open_envelope_record(
     verb: Verb,
     fixture: &ProtectedWriteFixture,
     id: &str,
+    fee_per_op: u32,
     max_time_s: u64,
 ) -> String {
     use crate::common::protected_write_fixture::{DESTINATION, ISSUER, NEW_ACCOUNT};
@@ -966,7 +979,7 @@ fn open_envelope_record(
         &intent,
         profile.chain_id.network_passphrase(),
         crate::test_rpc::ACCOUNT_SEQUENCE,
-        100,
+        fee_per_op,
         max_time_s,
     )
     .unwrap();
@@ -996,7 +1009,7 @@ fn open_envelope_record(
     stored
 }
 
-/// The stored envelope bids 100 even though the current profile bids 40.
+/// The stored envelope bids 200 even though the current profile bids 100.
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn resumed_envelope_above_the_cap_names_the_envelope() {
@@ -1009,20 +1022,20 @@ async fn resumed_envelope_above_the_cap_names_the_envelope() {
     for (verb, name) in Verb::ALL.into_iter().zip(names) {
         let fixture = verb
             .spec(name)
-            .signed_fee_cap(CAP_BELOW_DEFAULT)
+            .signed_fee_cap(150)
             .rules(rules(verb, true))
             .build()
             .await;
-        store_profile_fee(&fixture, Some(40));
+        store_profile_fee(&fixture, Some(100));
         let id = crate::common::business_entry::fresh_business_id();
-        open_envelope_record(verb, &fixture, &id, now_s() + 90);
+        open_envelope_record(verb, &fixture, &id, 200, now_s() + 90);
         let (code, result) = run_with_fee(verb, &fixture, &id, None).await;
         assert_eq!(code, 1, "{name}: {result}");
         assert_eq!(
             result["error"]["code"], "fees.percentile_exceeds_cap",
             "{name}: {result}"
         );
-        let expected = cap_text(100, CAP_BELOW_DEFAULT, FeeSource::Envelope);
+        let expected = cap_text(200, 150, FeeSource::Envelope);
         assert!(
             result["error"]["message"]
                 .as_str()
@@ -1053,7 +1066,7 @@ async fn legacy_binding_is_never_promoted() {
         .build()
         .await;
     let id = crate::common::business_entry::fresh_business_id();
-    let stored = open_envelope_record(Verb::Pay, &fixture, &id, now_s() + 90);
+    let stored = open_envelope_record(Verb::Pay, &fixture, &id, 100, now_s() + 90);
     let (code, result) = run(Verb::Pay, &fixture, &id).await;
     assert_eq!(code, 0, "{result}");
     let sent = fixture.sent_envelopes().await;
@@ -1082,7 +1095,7 @@ async fn an_envelope_record_summary_names_the_ledger() {
         .build()
         .await;
     let id = crate::common::business_entry::fresh_business_id();
-    open_envelope_record(Verb::Pay, &fixture, &id, now_s() + 90);
+    open_envelope_record(Verb::Pay, &fixture, &id, 100, now_s() + 90);
     let (code, result) = run(Verb::Pay, &fixture, &id).await;
     assert_eq!(code, 0, "{result}");
     let summaries = fixture.summaries();
@@ -1118,7 +1131,7 @@ async fn an_elapsed_envelope_record_refuses_before_signing() {
         .build()
         .await;
     let id = crate::common::business_entry::fresh_business_id();
-    open_envelope_record(Verb::Pay, &fixture, &id, now_s() - 10);
+    open_envelope_record(Verb::Pay, &fixture, &id, 100, now_s() - 10);
     let (code, result) = run(Verb::Pay, &fixture, &id).await;
     assert_eq!(code, 1, "{result}");
     assert_eq!(result["data"]["operation"]["state"], "expired", "{result}");
@@ -1133,7 +1146,7 @@ async fn an_elapsed_envelope_record_refuses_before_signing() {
     let clock = PinnedClock::new(start_ms);
     fixture.present_past_the_deadline(Arc::clone(&clock.hand));
     let id = crate::common::business_entry::fresh_business_id();
-    open_envelope_record(Verb::Pay, &fixture, &id, start_ms / 1000 + 60);
+    open_envelope_record(Verb::Pay, &fixture, &id, 100, start_ms / 1000 + 60);
     let resolutions = signer_resolutions_on_this_thread();
     let (capture, _guard) = stellar_agent_test_support::WarningCapture::capture(None);
     let (code, result) = run(Verb::Pay, &fixture, &id).await;

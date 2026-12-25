@@ -1178,6 +1178,65 @@ async fn payment_amount_errors_name_the_amount_before_rpc() {
     }
 }
 
+/// A payment of zero or less refuses at both steps with the code of a
+/// malformed amount. Neither step sends a request, and the commit nonce stays
+/// usable.
+#[tokio::test]
+#[serial]
+async fn an_amount_below_one_stroop_prepares_nothing_and_spends_no_nonce() {
+    let _data_root = crate::common::isolated_data_root();
+    keyring_mock::install().unwrap();
+    install_test_nonce_key(232);
+    let seed = [0x57_u8; 32];
+    let endpoint = round_trip_endpoint(seed, crate::common::EndpointNetwork::testnet()).await;
+    let server = WalletServer::new(testnet_profile_with_rpc(&endpoint.uri())).unwrap();
+    let args = pay_args(&gstrkey_for_seed(seed), "1000000000");
+    let prepared = server.call_stellar_pay(args.clone()).await.unwrap();
+    let commit = simulated_commit_args(&prepared, &args);
+    let requests = crate::common::received_methods(&endpoint).await;
+
+    for (field, value) in [
+        ("amount", "0 XLM"),
+        ("amount", "-1 XLM"),
+        ("amount_in_stroops", "0"),
+    ] {
+        let amount = (field == "amount").then(|| value.to_owned());
+        let amount_in_stroops = (field == "amount_in_stroops").then(|| value.to_owned());
+        let simulated = server
+            .call_stellar_pay(StellarPayArgs {
+                amount: amount.clone(),
+                amount_in_stroops: amount_in_stroops.clone(),
+                ..args.clone()
+            })
+            .await;
+        let committed = server
+            .call_stellar_pay_commit(StellarPayCommitArgs {
+                amount,
+                amount_in_stroops,
+                ..commit.clone()
+            })
+            .await;
+        for result in [simulated, committed] {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert_eq!(error.data.unwrap()["code"], "validation.amount_malformed");
+            assert_eq!(
+                error.message,
+                format!("validation.amount_malformed: {field} is below the minimum of 1 stroops")
+            );
+        }
+    }
+    assert_eq!(crate::common::received_methods(&endpoint).await, requests);
+
+    let committed = server.call_stellar_pay_commit(commit).await.unwrap();
+    assert_ne!(
+        committed.is_error,
+        Some(true),
+        "{}",
+        call_result_text(&committed)
+    );
+}
+
 /// Simulate step rejects a non-native asset with an invalid issuer G-strkey.
 #[tokio::test]
 #[serial]
@@ -1567,6 +1626,27 @@ async fn simulate_fee_explicit_above_profile_cap_fails() {
         message,
         "fee must be a per-operation stroop amount within classic_max_fee_per_op_stroops; \
          lower fee or raise classic_max_fee_per_op_stroops."
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn simulate_fee_below_the_minimum_names_the_code_and_the_minimum() {
+    let _data_root = crate::common::isolated_data_root();
+    keyring_mock::install().unwrap();
+    let seed = [0x58_u8; 32];
+    let endpoint = round_trip_endpoint(seed, crate::common::EndpointNetwork::testnet()).await;
+    let server = WalletServer::new(testnet_profile_with_rpc(&endpoint.uri())).unwrap();
+    let error = server
+        .call_stellar_pay(StellarPayArgs {
+            classic_base: Some("99".to_owned()),
+            ..pay_args(&gstrkey_for_seed(seed), "1000000000")
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.message,
+        "invalid fee: validation.amount_malformed: --fee is below the minimum of 100 stroops"
     );
 }
 

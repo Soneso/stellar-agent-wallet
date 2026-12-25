@@ -559,7 +559,7 @@ impl From<PreparationError> for ToolError {
             }
             PreparationError::Fee(e) => {
                 return Self::Protocol(rmcp::ErrorData::invalid_params(
-                    format!("invalid fee: {}", e.code()),
+                    format!("invalid fee: {}: {e}", e.code()),
                     None,
                 ));
             }
@@ -580,38 +580,42 @@ fn resolve_payment_amount(
     amount_in_stroops: Option<String>,
     asset: &Asset,
 ) -> Result<StellarAmount, rmcp::ErrorData> {
-    match (amount, amount_in_stroops) {
-        (Some(_), Some(_)) => Err(rmcp::ErrorData::invalid_params(
-            "amount and amount_in_stroops are mutually exclusive",
-            None,
-        )),
-        (None, None) => Err(rmcp::ErrorData::invalid_params(
-            "amount or amount_in_stroops is required",
-            None,
-        )),
-        (Some(amount), None) => asset.parse_amount(&amount).map_err(|error| {
-            rmcp::ErrorData::invalid_params(
-                format!("{}: {error}", error.code()),
-                Some(json!({ "code": error.code() })),
-            )
-        }),
+    let (field, parsed) = match (amount, amount_in_stroops) {
+        (Some(_), Some(_)) => {
+            return Err(rmcp::ErrorData::invalid_params(
+                "amount and amount_in_stroops are mutually exclusive",
+                None,
+            ));
+        }
+        (None, None) => {
+            return Err(rmcp::ErrorData::invalid_params(
+                "amount or amount_in_stroops is required",
+                None,
+            ));
+        }
+        (Some(amount), None) => ("amount", asset.parse_amount(&amount)),
         (None, Some(raw)) => {
             // Parsing into `u64` rejects negative values; the `i64::try_from`
             // below enforces the `<= i64::MAX` bound.
             let stroops =
                 crate::tools::amount_wire::parse_stroops_u64_field("amount_in_stroops", &raw)?;
-            if stroops == 0 {
-                return Err(rmcp::ErrorData::invalid_params(
-                    "amount_in_stroops must be positive",
-                    None,
-                ));
-            }
             let stroops = i64::try_from(stroops).map_err(|_| {
                 rmcp::ErrorData::invalid_params("amount_in_stroops exceeds i64 max", None)
             })?;
-            Ok(StellarAmount::from_stroops(stroops))
+            (
+                "amount_in_stroops",
+                Ok(StellarAmount::from_stroops(stroops)),
+            )
         }
-    }
+    };
+    parsed
+        .and_then(|amount| Ok(amount.require_positive(field)?))
+        .map_err(|error| {
+            rmcp::ErrorData::invalid_params(
+                format!("{}: {error}", error.code()),
+                Some(json!({ "code": error.code() })),
+            )
+        })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4630,7 +4634,7 @@ pub(crate) mod tests {
         };
 
         assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-        assert!(err.message.contains("positive"));
+        assert!(err.message.contains("minimum of 1 stroops"));
     }
 
     #[test]
