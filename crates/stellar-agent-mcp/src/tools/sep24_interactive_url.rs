@@ -149,7 +149,7 @@ impl WalletServer {
         description = "Initiate a SEP-24 interactive deposit or withdraw session with an anchor. \
                        Inputs: chain_id, anchor_domain OR transfer_server_sep0024 (direct URL), \
                        operation ('deposit' or 'withdraw'), asset_code, asset_issuer?, \
-                       account?, amount?, lang?, claimable_balance_supported?, jwt (Bearer token). \
+                       account?, deposit_hint?, lang?, claimable_balances_ok?, jwt (Bearer token). \
                        Returns: interactive_url (HTTPS, anchor-hosted), transaction_id, \
                        handoff_note ('open this URL in a secure browser context'). \
                        This wallet NEVER opens/scrapes/follows the interactive URL (browser hand-off only). \
@@ -314,6 +314,22 @@ mod tests {
 
     use super::*;
     use crate::tools::sep43_effects::tests::{Fixture, rate, rule};
+
+    #[test]
+    fn the_description_names_the_fields_of_the_schema() {
+        let tool = WalletServer::all_registered_tools()
+            .into_iter()
+            .find(|tool| tool.name == "stellar_sep24_interactive_url")
+            .unwrap();
+        let description = tool.description.unwrap();
+        for field in ["deposit_hint", "claimable_balances_ok"] {
+            assert!(description.contains(&format!(" {field}?")), "{description}");
+            assert!(tool.input_schema["properties"].get(field).is_some());
+        }
+        for old in [" amount?", "claimable_balance_supported"] {
+            assert!(!description.contains(old), "{description}");
+        }
+    }
 
     #[tokio::test]
     #[serial_test::serial(keyring)]

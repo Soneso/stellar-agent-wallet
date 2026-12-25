@@ -193,8 +193,8 @@ chooses one plus the maximum committed counter and intent, with checked overflow
 It requires both counters to hold exactly the values observed during
 preparation, and the proposed generation strictly exceeds each valid one.
 Adoption requires an absent committed counter. Initialization writes zero only
-while both counters remain absent; a counter that appears refuses with the retry
-message, and a leftover intent refuses as an invalid anchor.
+while both counters remain absent; a counter that appears refuses with the
+concurrent-update message, and a leftover intent refuses as an invalid anchor.
 
 The write reserves the generation in the intent, syncs a temporary snapshot,
 rechecks lock identity, atomically replaces the snapshot, and syncs its directory.
@@ -205,7 +205,7 @@ immediately before the keyring write and again after it. A path that changed in
 between refuses with a message saying the update is not confirmed, and the store
 logs it at warn level. Outside the limit below, neither counter decreases, an
 equal competing target never counts as success, and a losing writer returns the
-concurrent-update retry message without replacing the winning snapshot. Failure
+concurrent-update message without replacing the winning snapshot. Failure
 before publication in an ordinary mutation keeps acknowledged records readable
 and prevents reuse of the reserved generation.
 

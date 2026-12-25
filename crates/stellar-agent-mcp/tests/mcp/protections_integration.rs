@@ -166,9 +166,16 @@ async fn rule_read_router_source_cases(rpc: Option<&wiremock::MockServer>) {
     assert_eq!(control["result"]["isError"], false, "{control}");
     let gate_reads = hydration.load(Ordering::SeqCst);
     assert!(gate_reads > 0, "successful dispatch reads the window key");
+    let rule_args = |tool: &str| {
+        let mut args = json!({"chain_id": "stellar:testnet", "smart_account": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"});
+        if tool == "stellar_rules_get" {
+            args["rule_id"] = json!(0);
+        }
+        args
+    };
     for tool in ["stellar_rules_list", "stellar_rules_get"] {
         for source in [None, Some(json!("distinctive-invalid-source"))] {
-            let mut args = json!({"chain_id": "stellar:testnet", "smart_account": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM", "rule_id": 0});
+            let mut args = rule_args(tool);
             if let Some(source) = source {
                 args["source_account"] = source;
             }
@@ -204,7 +211,7 @@ async fn rule_read_router_source_cases(rpc: Option<&wiremock::MockServer>) {
                 Some(json!({})),
                 Some(json!("distinctive-invalid-source")),
             ] {
-                let mut args = json!({"chain_id": "stellar:testnet", "smart_account": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM", "rule_id": 0});
+                let mut args = rule_args(tool);
                 if let Some(source) = &source {
                     args["source_account"] = source.clone();
                 }

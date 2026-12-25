@@ -1186,9 +1186,8 @@ pub enum ValidationError {
         /// What the profile lacks.
         gap: ProtectedOracleGap,
     },
-    /// The amount was specified without explicit units (e.g. `"100"` instead
-    /// of `"100 XLM"` or `"100.0000000"`).
-    #[error("amount must specify units (e.g. '100 XLM' or '100.0000000')")]
+    /// The amount has no asset code (e.g. `"100"` instead of `"100 XLM"`).
+    #[error("amount must be a decimal number, a space and the asset code (e.g. '100 XLM')")]
     AmountUnitsRequired,
 
     /// The amount string exceeds the seven-decimal-place precision allowed by

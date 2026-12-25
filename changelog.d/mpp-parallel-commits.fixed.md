@@ -1,0 +1,1 @@
+- An MPP charge that meets a held lock answers `mpp.state_unavailable` with a text that names the lock. An MCP commit no longer reports the held approval store as `mpp.approval_invalid`. The message of a concurrent update no longer asks for a retry, which a commit with a spent nonce cannot do.

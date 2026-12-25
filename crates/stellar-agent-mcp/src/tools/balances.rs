@@ -33,7 +33,7 @@ pub use stellar_agent_network::MAX_TRUSTLINE_ASSETS_PER_CALL;
 ///
 /// Invalid inputs return `invalid_params` before any network call is made.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-#[serde(crate = "rmcp::serde")]
+#[serde(crate = "rmcp::serde", deny_unknown_fields)]
 pub struct TrustlineAssetArg {
     /// Asset code: 1-12 ASCII alphanumeric characters (e.g. `"USDC"`).
     ///

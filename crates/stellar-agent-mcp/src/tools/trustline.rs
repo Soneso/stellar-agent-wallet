@@ -143,7 +143,6 @@ pub struct StellarTrustlineArgs {
 /// {
 ///   "chain_id": "stellar:testnet",
 ///   "from": "GABC...SRC",
-///   "asset": "USDC",
 ///   "nonce": "<base64 from simulate>",
 ///   "expires_at_unix_ms": 1234567890000,
 ///   "envelope_xdr": "<base64 from simulate>"

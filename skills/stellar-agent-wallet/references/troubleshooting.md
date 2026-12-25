@@ -31,10 +31,13 @@ Tool and command results use a uniform envelope:
   JSON array, and `stellar_dex_trade`, `stellar_dex_quote`,
   `stellar_defindex_vault_deposit`, and `stellar_defindex_vault_withdraw` return
   an object carrying `status`. Their business errors use the envelope.
-- Arguments that do not match the tool's input schema (a missing or unknown
-  field, or a field of the wrong type) return a tool result with
-  `isError: true` and the text
+- Arguments that do not match the tool's input schema return a tool result with
+  `isError: true`. For a missing field or a field of the wrong type, the text is
   `<tool>: the arguments have a missing field or a field of the wrong type or value`.
+  An unknown argument name refuses before that check, with the text
+  `<tool>: unknown field "<name>"; allowed fields: <names>` or
+  `<tool>: unknown field "<name>"; takes no fields`. In the `args` of a toolset
+  call it refuses the same way, and `<tool>` is the routed tool.
 - Some refusals use the JSON-RPC error channel instead of the envelope.
   Arguments that match the schema but fail a value check, and a `chain_id`
   mismatch, return JSON-RPC error -32602. The toolset capability refusals are
@@ -1207,7 +1210,15 @@ normal answer: correct the identifier or prepare a charge. Do not report it as
 a wallet fault. `mpp.state_unavailable` means the durable state or a
 prerequisite of it exists and cannot be used. Its store causes (unreadable or
 unverifiable store, unreadable state key, capacity ceiling) are
-operator problems that retrying will not clear. The exception is a concurrent update, whose message says the state changed during the update and asks for a retry. Its call causes (malformed
+operator problems that retrying will not clear.
+Two refusals are exceptions, and each has its own
+message: a concurrent update says that the state changed during this update, and
+a held lock says that the MPP state or the approval store is locked. After
+either one refuses a commit, check the status of the authorization first. Over
+MCP the nonce of that commit is spent. Prepare the same challenge again only for
+a live authorization that is not claimed. Reconcile every uncertain or withheld
+outcome without signing again.
+Its call causes (malformed
 identifier, an input file that is not a bounded regular file) mean the call was
 wrong. Correct it and retry. A malformed identifier answers this way on every
 store state, so it never reveals whether a profile has MPP state.

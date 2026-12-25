@@ -3097,9 +3097,31 @@ async fn transport_call(
 async fn envelope_records_keep_the_nonce_contract() {
     for tool in Tool::ALL {
         let run = ClassicRun::new(tool).await.envelope_route();
+        // The fixture keeps preparation fields, which the commit refuses.
+        let preparation: &[&str] = match tool {
+            Tool::Trustline => &["fee", "asset", "limit_stroops"],
+            Tool::Pay | Tool::CreateAccount => &["fee"],
+            Tool::Claim => &[],
+        };
+        let mut complete = run.args.clone();
+        for name in preparation {
+            complete.as_object_mut().unwrap().remove(*name).unwrap();
+        }
+        // This refusal comes after the arguments decode, so each refusal below
+        // is about the omitted field.
+        let mut args = complete.clone();
+        args["envelope_xdr"] = json!("");
+        let response = transport_call(&run.f.server, tool.commit_name(), args).await;
+        let result = serde_json::from_value(response["result"].clone()).unwrap();
+        assert_eq!(
+            crate::tools::common::assert_business_envelope(&result).0,
+            "simulation.divergence",
+            "{tool:?}"
+        );
+        assert_eq!(run.control.count("sendTransaction"), 0, "{tool:?}");
         for field in ["nonce", "envelope_xdr", "expires_at_unix_ms"] {
-            let mut args = run.args.clone();
-            args.as_object_mut().unwrap().remove(field);
+            let mut args = complete.clone();
+            args.as_object_mut().unwrap().remove(field).unwrap();
             let response = transport_call(&run.f.server, tool.commit_name(), args).await;
             let result = &response["result"];
             assert_eq!(result["isError"], true, "{tool:?} {field}: {response}");
@@ -3111,6 +3133,7 @@ async fn envelope_records_keep_the_nonce_contract() {
                 ),
                 "{tool:?} {field}: {response}"
             );
+            assert_eq!(run.control.count("sendTransaction"), 0, "{tool:?} {field}");
         }
         for (field, value, code) in [
             ("envelope_xdr", json!(""), "simulation.divergence"),
@@ -3124,8 +3147,8 @@ async fn envelope_records_keep_the_nonce_contract() {
                 refused["error"]["code"], code,
                 "{tool:?} {field}: {refused}"
             );
+            assert_eq!(run.control.count("sendTransaction"), 0, "{tool:?} {field}");
         }
-        assert_eq!(run.control.count("sendTransaction"), 0, "{tool:?}");
         let id = BusinessId::parse(run.args["business_id"].as_str().unwrap()).unwrap();
         let operation =
             OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile())

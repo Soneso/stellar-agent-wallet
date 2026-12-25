@@ -951,6 +951,89 @@ fn code(body: &serde_json::Value) -> &str {
     body["error"]["code"].as_str().unwrap_or("")
 }
 
+/// An unknown field in the `args` of a payment action refuses before the outer
+/// gate, so nothing is prepared, queued or sent and the nonce stays unspent.
+/// An action outside both matrices and `null` args get the refusals of the
+/// dispatcher, and the same calls without the field run.
+#[tokio::test]
+#[serial]
+async fn an_unknown_field_in_toolset_args_refuses_before_the_gate() {
+    let h = Harness::new("unknown-toolset-field").await;
+    let prepared = h.prepare(DEST_G, AMOUNT).await;
+    let commit = h.commit_args(&prepared, DEST_G, AMOUNT);
+    let mut payment = commit.clone();
+    for field in ["nonce", "expires_at_unix_ms", "envelope_xdr"] {
+        payment.as_object_mut().unwrap().remove(field);
+    }
+    let with_memo = |args: &serde_json::Value| {
+        let mut args = args.clone();
+        args["memo"] = json!("invoice-42");
+        args
+    };
+    let call = async |action: &str, args: serde_json::Value| {
+        super::rejected_client_input::tool_response_on(
+            h.server.clone(),
+            "stellar_toolset_invoke",
+            json!({ "toolset": TOOLSET, "action": action,
+                "chain_id": "stellar:testnet", "args": args }),
+        )
+        .await
+    };
+    h.engine.clear();
+    let requests = h.rpc.received_requests().await.unwrap().len();
+    for (action, args, allowed) in [
+        (
+            "stellar_pay",
+            &payment,
+            "amount, amount_in_stroops, asset, business_id, chain_id, destination, \
+             fee, memo_hash_hex, memo_id, memo_return_hex, memo_text, source",
+        ),
+        (
+            ACTION,
+            &commit,
+            "amount, amount_in_stroops, approval_attestation, approval_nonce, \
+             asset, business_id, chain_id, destination, envelope_xdr, \
+             expires_at_unix_ms, memo_hash_hex, memo_id, memo_return_hex, \
+             memo_text, nonce, source",
+        ),
+    ] {
+        let response = call(action, with_memo(args)).await;
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        assert_eq!(
+            response["result"]["content"][0]["text"],
+            format!("{action}: unknown field \"memo\"; allowed fields: {allowed}")
+        );
+    }
+    assert!(h.engine.evaluations().is_empty());
+    for action in ["no_such_action", "stellar_approval_status"] {
+        let response = call(action, with_memo(&payment)).await;
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+        assert_eq!(
+            response["error"]["message"],
+            "toolset.unknown_action: the requested action is not in the capability-to-tool matrix"
+        );
+    }
+    let response = call("stellar_pay", serde_json::Value::Null).await;
+    assert_eq!(response["error"]["code"], -32602, "{response}");
+    assert_eq!(
+        response["error"]["message"],
+        "toolset.args_deserialise: stellar_pay: \
+         the arguments have a missing field or a field of the wrong type or value"
+    );
+    assert!(h.pending().is_empty());
+    assert!(h.engine.arguments_for("stellar_pay").is_empty());
+    assert!(h.engine.arguments_for(ACTION).is_empty());
+    assert_eq!(h.rpc.received_requests().await.unwrap().len(), requests);
+
+    for (action, args) in [("stellar_pay", payment), (ACTION, commit)] {
+        let response = call(action, args).await;
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        let body: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["ok"], true, "{action}: {body}");
+    }
+    assert_eq!(h.sends().await, 1);
+}
+
 /// The strict outer evaluation adds no execution route. Off mainnet an
 /// early outer denial still refuses both toolset payment actions before the
 /// routed evaluation, the routed account read, grant work, approval, nonce

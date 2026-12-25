@@ -3,7 +3,7 @@
 use std::{
     collections::HashSet,
     fmt,
-    fs::{self, OpenOptions},
+    fs::{self, OpenOptions, TryLockError},
     io::Write as _,
     path::{Path, PathBuf},
 };
@@ -109,10 +109,10 @@ struct StoreLock {
 impl StoreLock {
     /// The pathname must still identify the regular file this guard locks.
     ///
-    /// A path that is gone or names another file refuses with the retry
-    /// message, since the next acquisition takes a fresh lock. Any other
-    /// metadata or open failure refuses as unavailable state, which a retry
-    /// does not clear.
+    /// A path that is gone or names another file refuses with the
+    /// concurrent-update message, since the next acquisition takes a fresh
+    /// lock. Any other metadata or open failure refuses as unavailable state,
+    /// which a retry does not clear.
     fn verify_identity(&self) -> Result<(), MppError> {
         let path_error = |error: std::io::Error| {
             if error.kind() == std::io::ErrorKind::NotFound {
@@ -1222,7 +1222,10 @@ impl MppAuthorizationStore {
             .truncate(false)
             .open(&path)
             .map_err(|_error| MppError::state_unavailable())?;
-        let file = HeldFileLock::try_lock(file).map_err(|_error| MppError::state_unavailable())?;
+        let file = HeldFileLock::try_lock(file).map_err(|error| match error {
+            TryLockError::WouldBlock => MppError::state_locked(),
+            TryLockError::Error(_) => MppError::state_unavailable(),
+        })?;
         let lock = StoreLock { file, path };
         #[cfg(test)]
         tests::run_hook(&tests::AFTER_LOCK_ACQUIRED)?;
@@ -1394,7 +1397,7 @@ impl MppAuthorizationStore {
 
     /// Zero belongs only to an absent anchor with no reserved generation.
     ///
-    /// A counter that appears during the call refuses with the retry message;
+    /// A counter that appears during the call refuses with the concurrent-update message;
     /// a leftover intent is an invalid anchor.
     fn initialize_generation(&self, lock: &StoreLock) -> Result<(), MppError> {
         #[cfg(test)]
@@ -1666,7 +1669,7 @@ const fn rollback_error() -> MppError {
 const fn concurrent_update_error() -> MppError {
     MppError::new(
         MppErrorCode::StateUnavailable,
-        "MPP authorization state changed during this update; retry the operation",
+        "MPP authorization state changed during this update",
     )
 }
 
@@ -3305,7 +3308,12 @@ pub(crate) mod tests {
         store.ensure_parent().expect("parent");
         let lock = store.acquire_lock().expect("first lock");
         let contender = test_store(path.clone(), [7; 32]);
-        assert!(contender.acquire_lock().is_err());
+        let refusal = contender.acquire_lock().err().expect("the lock is held");
+        assert_eq!(refusal.code(), "mpp.state_unavailable");
+        assert_eq!(
+            refusal.message(),
+            "The MPP state or the approval store is locked"
+        );
         assert!(!path.exists());
         drop(lock);
         assert!(contender.acquire_lock().is_ok());

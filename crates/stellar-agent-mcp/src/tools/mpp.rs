@@ -203,7 +203,11 @@ impl WalletServer {
             };
             match PendingApprovalStore::open(path) {
                 Ok(store) => Some(store),
-                Err(_) => return Ok(mpp_state_error()),
+                Err(error) => {
+                    let refusal =
+                        MppError::approval_store_refusal(&error, MppError::state_unavailable());
+                    return Ok(mpp_error_result(&refusal));
+                }
             }
         } else {
             None
@@ -358,7 +362,11 @@ impl WalletServer {
             };
             approval_store = match PendingApprovalStore::open(path) {
                 Ok(store) => Some(store),
-                Err(_) => return Ok(mpp_approval_error()),
+                Err(error) => {
+                    let refusal =
+                        MppError::approval_store_refusal(&error, MppError::approval_invalid());
+                    return Ok(mpp_error_result(&refusal));
+                }
             };
             approval_key = match load_attestation_key(&self.profile) {
                 Ok(key) => Some(key),
@@ -887,19 +895,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn schemas_are_strict_and_commit_has_no_replacement_terms() {
+    fn the_commit_schema_has_no_replacement_terms() {
         let tools = WalletServer::all_registered_tools();
-        for name in MPP_TOOLS {
-            let tool = tools
-                .iter()
-                .find(|tool| tool.name.as_ref() == name)
-                .expect("tool schema");
-            let schema = serde_json::to_value(&tool.input_schema).expect("schema JSON");
-            assert_eq!(
-                schema["additionalProperties"], false,
-                "{name} must be closed"
-            );
-        }
         let commit = tools
             .iter()
             .find(|tool| tool.name.as_ref() == "stellar_mpp_charge_commit")

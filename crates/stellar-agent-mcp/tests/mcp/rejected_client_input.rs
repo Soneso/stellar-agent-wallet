@@ -559,7 +559,7 @@ async fn tool_response(name: &str, arguments: Value) -> Value {
 }
 
 /// The tool call response for `name` with `arguments` from `server`.
-async fn tool_response_on(server: WalletServer, name: &str, arguments: Value) -> Value {
+pub(super) async fn tool_response_on(server: WalletServer, name: &str, arguments: Value) -> Value {
     let call = frame(&json!({
         "jsonrpc": "2.0",
         "id": 2,
@@ -610,6 +610,79 @@ async fn a_rejected_argument_stays_out_of_the_tool_result() {
             )
         );
         assert!(!response.to_string().contains(MARKER), "{response}");
+    }
+}
+
+/// Every listed tool closes its schema and refuses an unknown field by name.
+/// The answer leaves the value out, and the log leaves out both.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn every_tool_refuses_an_unknown_field_by_name() {
+    const FIELD: &str = "unknownfield7";
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let server = testnet_server();
+    let (answers, _) = answers_up_to_id_2(server.clone(), &after_initialize(b"")).await;
+    let tools = answers.last().unwrap()["result"]["tools"]
+        .as_array()
+        .unwrap();
+    assert!(!tools.is_empty());
+    let capture = TraceCapture::start(FormatChoice::Pretty);
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{name}");
+        let response = tool_response_on(server.clone(), name, json!({ FIELD: MARKER })).await;
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.starts_with(&format!("{name}: unknown field \"{FIELD}\"; ")),
+            "{text}"
+        );
+        assert!(!response.to_string().contains(MARKER), "{response}");
+    }
+    let logs = capture.logs();
+    assert!(!logs.contains(FIELD), "{logs}");
+    assert!(!logs.contains(MARKER), "{logs}");
+}
+
+/// The refusal names the first unknown field and the allowed ones, or that the
+/// tool takes none. A name of the client is escaped and bounded.
+#[tokio::test]
+#[serial_test::serial]
+async fn the_unknown_field_refusal_has_the_exact_text() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+    let long_name = format!("\u{1b}[31m\n{}", "a".repeat(1024));
+    let long_text = format!(
+        "stellar_toolset_list: unknown field \"\\u{{1b}}[31m\\n{}...\"; takes no fields",
+        "a".repeat(49)
+    );
+    let cases = [
+        (
+            "stellar_mpp_charge_commit",
+            json!({ "nonce": "AAAA", "memo": 1, "zone": 2 }),
+            "stellar_mpp_charge_commit: unknown field \"memo\"; \
+             allowed fields: authorization_id, expires_at_unix_ms, nonce",
+        ),
+        (
+            "stellar_toolset_list",
+            json!({ "memo": 1 }),
+            "stellar_toolset_list: unknown field \"memo\"; takes no fields",
+        ),
+        (
+            "stellar_toolset_list",
+            json!({ long_name: 1 }),
+            long_text.as_str(),
+        ),
+    ];
+    for (tool, arguments, text) in cases {
+        let response = tool_response(tool, arguments).await;
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        assert_eq!(
+            response["result"]["content"],
+            json!([{ "type": "text", "text": text }])
+        );
     }
 }
 

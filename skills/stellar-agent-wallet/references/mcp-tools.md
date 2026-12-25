@@ -240,10 +240,15 @@ Every tool returns the same JSON envelope, with five success-path exceptions:
 field on success; their business errors use the envelope.
 `stellar_dex_trade`, `stellar_defindex_vault_deposit`, `stellar_defindex_vault_withdraw`, `stellar_x402_create_payment`, and `stellar_x402_authenticated_payment` preserve signer and keyring failures with their original `auth.*` codes and messages.
 
-Arguments that do not match the tool's input schema (a missing or unknown
-field, or a field of the wrong type) return a tool result with
-`isError: true` and the text
+Arguments that do not match the tool's input schema return a tool result with
+`isError: true`. For a missing field or a field of the wrong type, the text is
 `<tool>: the arguments have a missing field or a field of the wrong type or value`.
+An unknown argument name refuses before that check, with the text
+`<tool>: unknown field "<name>"; allowed fields: <names>` or
+`<tool>: unknown field "<name>"; takes no fields`. In the `args` of a toolset
+call it refuses the same way, and `<tool>` is the routed tool.
+An unknown field inside an entry of `stellar_balances.assets` answers with the
+text for a wrong field.
 Some refusals use the JSON-RPC error channel instead of the envelope.
 Arguments that match the schema but fail a value check, and a `chain_id`
 mismatch, return JSON-RPC error -32602. The toolset capability refusals are
