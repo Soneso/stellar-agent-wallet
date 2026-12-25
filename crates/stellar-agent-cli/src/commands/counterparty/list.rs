@@ -8,8 +8,9 @@
 //! # Errors
 //!
 //! Returns exit code `1` when the profile cannot be loaded, the cache
-//! directory cannot be determined or enumerated, or the cache key is refused
-//! as an owner key. An unavailable keyring yields a successful empty list.
+//! directory cannot be determined or enumerated, the keyring store cannot open
+//! (its `auth.*` code), or the cache key is refused as an owner key. A missing
+//! or unreadable key yields a successful empty list.
 //!
 //! Provides the CLI list surface for the counterparty cache, backing the
 //! counterparty allowlist policy.
@@ -120,7 +121,7 @@ pub(super) async fn run(args: &ListArgs) -> i32 {
 
     // ── Step 3: if the cache dir does not exist yet, return an empty list
     // rather than an error, because no binding has been refreshed yet.
-    if !cache_dir.exists() {
+    if matches!(cache_dir.try_exists(), Ok(false)) {
         render::render_json(&Envelope::ok(ListData {
             profile: profile_name.clone(),
             entries: Vec::new(),

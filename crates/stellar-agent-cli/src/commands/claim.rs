@@ -3044,6 +3044,13 @@ pub(crate) mod tests {
                 refused["error"]["code"], "validation.contract_payment_invalid",
                 "{refused}"
             );
+            assert!(
+                refused["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("A claim accepts no contract call"),
+                "{refused}"
+            );
             assert_eq!(
                 crate::commands::pay::tests::opaque_staged_refusal(
                     &args.flags(),

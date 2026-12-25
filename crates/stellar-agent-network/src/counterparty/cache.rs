@@ -181,7 +181,7 @@ impl StellarTomlResolver {
     ///
     /// Stores `cache_dir` and the caller's `ttl` without validating the directory.
     /// Refresh needs an existing writable directory to acquire its lock and write.
-    /// Listing needs an enumerable directory after it loads the key.
+    /// Listing is empty without the directory; an existing one must be enumerable.
     /// Under `test` or `test-helpers`, construction also builds a test HTTP client.
     ///
     /// # Errors
@@ -449,7 +449,8 @@ impl CounterpartyResolver for StellarTomlResolver {
     ///
     /// # Errors
     ///
-    /// Returns [`CounterpartyError::Io`] when the cache directory cannot be
+    /// A missing cache directory yields an empty list before any key access.
+    /// Returns [`CounterpartyError::Io`] when an existing one cannot be
     /// enumerated.  Returns [`CounterpartyError::KeyMatchesOwnerPublicKey`]
     /// when the key reference sits in the owner key namespace or the loaded
     /// key equals the owner public key.  A key load that fails with
@@ -460,6 +461,9 @@ impl CounterpartyResolver for StellarTomlResolver {
     ///
     /// Never panics.
     async fn list_cached(&self) -> Result<Vec<StellarTomlBinding>, CounterpartyError> {
+        if matches!(self.cache_dir.try_exists(), Ok(false)) {
+            return Ok(Vec::new());
+        }
         // A missing or unavailable key leaves no verifiable listing.
         let hmac_key = match load_hmac_key(&self.profile_name, &self.key_ref) {
             Ok(k) => k,
@@ -1964,6 +1968,10 @@ mod tests {
             resolver.read_stale_binding(home_domain),
             Err(CounterpartyError::KeyMatchesOwnerPublicKey)
         ));
+
+        // Without the directory, listing returns before it reads the key.
+        std::fs::remove_dir_all(dir.path()).unwrap();
+        assert!(resolver.list_cached().await.unwrap().is_empty());
     }
 
     /// Listing returns the valid entry and skips an authenticated, unexpired
@@ -2047,6 +2055,31 @@ mod tests {
         let listed = resolver.list_cached().await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].home_domain, "my-bank.com");
+    }
+
+    /// A cache path whose existence cannot be determined is an error, not an
+    /// empty listing.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn listing_refuses_a_cache_path_below_a_regular_file() {
+        stellar_agent_test_support::keyring_mock::install().expect("mock keyring init");
+        let profile_name = "unreadable-listing";
+        set_cache_key_value(profile_name, &base64_encode_key(&[0x11_u8; HMAC_KEY_LEN]));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let resolver = StellarTomlResolver::new(
+            profile_name,
+            KeyringEntryRef::default_counterparty_key(profile_name),
+            file.path().join("cache"),
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+
+        let listed = resolver.list_cached().await;
+        assert!(
+            matches!(listed, Err(CounterpartyError::Io { .. })),
+            "{listed:?}"
+        );
     }
 
     /// The load branch of the lazy-mint path refuses a cache key equal to the

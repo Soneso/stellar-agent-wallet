@@ -1,0 +1,1 @@
+- The message of `validation.contract_payment_invalid` names the contract calls that a payment and a claim accept.

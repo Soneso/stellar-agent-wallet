@@ -747,7 +747,7 @@ Subcommands: `list`, `refresh`, `evict`, `warm-up`, `rotate-hmac-key`.
 
 ### `stellar-agent counterparty list [flags]`
 
-Lists live cached bindings for a profile: home domain plus fetched and expiry timestamps. Listing reads the local cache and keyring without fetching. An HMAC mismatch logs a warning and skips the file without deleting it. An entry stored under another domain's filename is skipped. A missing cache directory yields an empty listing before the key is read. Missing keys, keyring errors, invalid base64, keys that do not decode to 32 bytes, and owner-key read errors yield an empty listing. A cache key reference using a reserved policy-owner service prefix, or a cache key equal to the owner's public key, is refused. Use `counterparty refresh <domain>` to replace an entry after resolving a key problem.
+Lists live cached bindings for a profile: home domain plus fetched and expiry timestamps. Listing reads the local cache and keyring without fetching. An HMAC mismatch logs a warning and skips the file without deleting it. An entry stored under another domain's filename is skipped. A missing cache directory yields an empty listing before the keyring is opened. A keyring that cannot open is refused with its `auth.*` code. Missing keys, errors reading the key, invalid base64, keys that do not decode to 32 bytes, and owner-key read errors yield an empty listing. A cache key reference using a reserved policy-owner service prefix, or a cache key equal to the owner's public key, is refused. Use `counterparty refresh <domain>` to replace an entry after resolving a key problem.
 
 On success, `data` holds `profile`, the listed profile, and `entries`, one object per live binding in no fixed order. Each entry has `home_domain`, `fetched_at` and `expires_at`, both timestamps in RFC 3339 UTC, such as `2026-04-30T12:34:56Z`. An empty listing has an empty `entries` array.
 
@@ -762,7 +762,7 @@ stellar-agent counterparty list --profile default
 
 ### `stellar-agent counterparty refresh <HOME_DOMAIN> [flags]`
 
-Force-fetches `https://<home-domain>/.well-known/stellar.toml`, HMAC-protects the body, and writes it to the cache atomically. After fetch and parse succeed, refresh reads the selected keyring entry and creates a key only if that entry is missing. A later cache-write failure leaves a newly created key stored.
+Force-fetches `https://<home-domain>/.well-known/stellar.toml`, HMAC-protects the body, and writes it to the cache atomically. A keyring that cannot open is refused with its `auth.*` code before the fetch. After fetch and parse succeed, refresh reads the selected keyring entry and creates a key only if that entry is missing. A later cache-write failure leaves a newly created key stored.
 
 On success, `data` holds `profile`, `home_domain`, the new binding's `fetched_at` and `expires_at` in RFC 3339 UTC, and `cached`, which is always `true`.
 
@@ -796,7 +796,7 @@ stellar-agent counterparty evict circle.com --profile alice
 
 ### `stellar-agent counterparty warm-up [flags]`
 
-Refreshes domain names from policy allowlist entries marked `HOME_DOMAIN` and prints a per-domain summary. Stellar strkeys and values containing `:` are skipped. Other malformed domain values fail refresh. Exits `1` if any refresh fails. Each candidate uses the refresh operation described above.
+Refreshes domain names from policy allowlist entries marked `HOME_DOMAIN` and prints a per-domain summary. Stellar strkeys and values containing `:` are skipped. Other malformed domain values fail refresh. A keyring that cannot open is refused with its `auth.*` code before any fetch. Exits `1` if any refresh fails. Each candidate uses the refresh operation described above.
 
 | Flag | Meaning | Required | Default |
 |---|---|---|---|

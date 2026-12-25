@@ -1356,7 +1356,7 @@ An unset or non-UTF-8 value selects the platform keyring; `headless-env` and `he
 A failed headless initialization returns an error without platform fallback.
 Under `cfg(test)` or `test-helpers`, initialization keeps an existing store.
 Without one, it initializes only recognized headless backends and refuses other selections.
-CLI keyring initialization is command-specific; `counterparty list`, `refresh`, and `warm-up` do not invoke the initializer.
+CLI keyring initialization is command-specific; `counterparty list`, `refresh`, and `warm-up` open the store through `ensure_keyring_store`.
 For MCP's initialization and subsequent policy-load checks, see [headless setup](../getting-started.md#set-up-a-profile).
 There is no profile-file `[keyring] backend = ...` surface. Only `STELLAR_AGENT_KEYRING_BACKEND` selects the backend, because most call sites have no loaded profile in scope.
 
