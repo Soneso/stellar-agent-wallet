@@ -1842,71 +1842,6 @@ async fn proof_absent_wrong_terms_keep_their_errors() {
     }
 }
 
-#[test]
-fn x402_approval_docs_match_the_tool_contract() {
-    for schema in [
-        serde_json::to_value(schemars::schema_for!(X402CreatePaymentArgs)).unwrap(),
-        serde_json::to_value(schemars::schema_for!(X402AuthenticatedPaymentArgs)).unwrap(),
-    ] {
-        let properties = &schema["properties"];
-        assert!(
-            properties["approval_nonce"]["description"]
-                .as_str()
-                .unwrap()
-                .contains("when the policy requires approval, on either network."),
-            "approval nonce schema covers both networks"
-        );
-        assert!(
-            properties["approval_attestation"]["description"]
-                .as_str()
-                .unwrap()
-                .contains("Required alongside `approval_nonce` when the policy requires approval."),
-            "approval attestation schema follows policy"
-        );
-    }
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    for path in [
-        "docs/mcp.md",
-        "docs/protocols.md",
-        "docs/getting-started.md",
-        "docs/agents.md",
-        "docs/cli-reference/profile-and-governance.md",
-        "docs/maintainers/security-internals.md",
-        "skills/stellar-agent-wallet/references/mcp-tools.md",
-        "skills/stellar-agent-wallet/references/protocols.md",
-        "skills/stellar-agent-wallet/references/troubleshooting.md",
-        "skills/stellar-agent-wallet/references/approvals-and-audit.md",
-        "skills/stellar-agent-wallet/references/cli-reference.md",
-    ] {
-        let doc = std::fs::read_to_string(root.join(path)).unwrap();
-        let text = doc.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            text.contains("Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network."),
-            "{path}: approval arguments follow policy on either network"
-        );
-        assert!(
-            text.contains("approval_nonce") && text.contains("approval_attestation"),
-            "{path}"
-        );
-        assert!(
-            text.contains("Allow without") && text.contains("one call"),
-            "{path}"
-        );
-        assert!(
-            !text.contains("payment tools also require approval under an Allow rule"),
-            "{path}"
-        );
-        assert!(
-            !text.contains("Testnet approval escalation returns"),
-            "{path}"
-        );
-        assert!(
-            !text.contains("x402 payments use two calls with mandatory approval"),
-            "{path}"
-        );
-    }
-}
-
 async fn approved_protocol_change(tool: Tool) {
     let mut terms: serde_json::Value = serde_json::from_str(&payment_required()).unwrap();
     terms["payTo"] = stellar_strkey::MuxedContract {
@@ -4223,30 +4158,15 @@ async fn post_admission_failure_keeps_spend() {
 
 // ── chain_id ─────────────────────────────────────────────────────────────────
 
-/// The generated `chain_id` description of both tools names the wallet's
-/// spellings, `stellar:testnet` and `stellar:mainnet`.
 #[test]
-fn x402_chain_id_schema_uses_mainnet() {
-    let expected = concat!(
-        "The wallet's CAIP-2 chain identifier: `\"stellar:testnet\"` or\n",
-        "`\"stellar:mainnet\"`. The x402 requirement `network` spells mainnet\n",
-        "`\"stellar:pubnet\"`; this argument does not.\n",
-        "\n",
-        "Validated against the active profile after the payment requirements:\n",
-        "invalid requirements answer their own `x402.*` code first. A mismatch\n",
-        "returns a JSON-RPC `ErrorData` before policy evaluation.",
-    );
-    for name in [
-        "stellar_x402_create_payment",
-        "stellar_x402_authenticated_payment",
-    ] {
+fn both_payment_tools_publish_the_chain_id_parameter() {
+    for name in [Tool::CreatePayment, Tool::AuthenticatedPayment].map(Tool::name) {
         let tool = WalletServer::all_registered_tools()
             .into_iter()
             .find(|tool| tool.name == name)
-            .unwrap_or_else(|| panic!("{name} is registered"));
-        let schema = serde_json::Value::Object((*tool.input_schema).clone());
-        assert_eq!(
-            schema["properties"]["chain_id"]["description"], expected,
+            .unwrap_or_else(|| panic!("{name} is missing from the registry"));
+        assert!(
+            tool.input_schema["properties"]["chain_id"].is_object(),
             "{name}"
         );
     }

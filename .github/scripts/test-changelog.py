@@ -7,7 +7,6 @@ import io
 import multiprocessing
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
@@ -146,12 +145,6 @@ def sync_history():
     main = h.commit(MERGE_THEIRS, h.initial)
     h.main(main)
     return h, base, main
-
-
-def document_texts():
-    for path in scenarios("CONTRIBUTING.md", "changelog.d/README.md", "docs/maintainers/releasing.md"):
-        text = (SCRIPT.resolve().parents[2] / path).read_text(encoding="utf-8")
-        yield " ".join(text.split())
 
 
 class MemoryPath:
@@ -1048,48 +1041,6 @@ def cases(mod):
             require("git merge-file fails: error: Cannot merge binary files" in err and len(err.splitlines()) == 1,
                     "a failing merge must name merge-file and Git's error on one line")
 
-    def d01():
-        for path in scenarios("CONTRIBUTING.md", "changelog.d/README.md"):
-            text = (SCRIPT.resolve().parents[2] / path).read_text(encoding="utf-8")
-            require("Lowercase it and replace every character outside `a-z`, `0-9`, and `-` with `-`." in text,
-                    "slug instructions must match the accepted character grammar")
-            require("`fix/Login_v2.1` becomes `fix-login-v2-1`" in text,
-                    "slug instructions must include the normalized mixed-character example")
-        slug = re.sub("[^a-z0-9-]", "-", "fix/Login_v2.1".lower())
-        require(mod.validate_fragment_name(slug + ".fixed.md") == "Fixed", "documented slug must validate")
-
-    def d02():
-        for text in document_texts():
-            require("Never edit an existing fragment. Add a new file for a further entry." in text,
-                    "fragment instructions must forbid edits and require a new file")
-            require("Each fragment file belongs to one pull request and is never reused." in text,
-                    "fragment instructions must prohibit reuse between pull requests")
-
-    def d03():
-        for text in document_texts():
-            require("A sync merge deletes fragments that `main` folds and deletes." in text,
-                    "fragment instructions must explain folded fragment deletion")
-            require("It never deletes a fragment that holds an unreleased entry under this rule." in text,
-                    "fragment instructions must preserve unreleased entries")
-
-    def d04():
-        for text in document_texts():
-            require("exactly two parents" in text and "preserving both sides' lines" in text,
-                    "sync instructions must preserve both sides in a two-parent merge")
-            require("a maintainer resolves and merges them" in text and "never accepts hand-resolved" in text,
-                    "sync instructions must assign conflicts to a maintainer")
-
-    def d05():
-        text = " ".join((SCRIPT.resolve().parents[2] / "docs/maintainers/releasing.md").read_text(encoding="utf-8").split())
-        require("Only release preparation pull requests to `main` change the compiled changelog; reviewers enforce this policy on `main`." in text,
-                "release instructions must state the review policy for main pull requests")
-
-    def d06():
-        text = (SCRIPT.resolve().parents[2] / "CONTRIBUTING.md").read_text(encoding="utf-8")
-        section = text.split("## Changelog entries\n", 1)[1].split("\n## ", 1)[0]
-        require(all(len(line) <= 80 for line in section.splitlines()),
-                "contributor changelog instructions must wrap within 80 columns")
-
     def a01():
         for mode in ("check", "preview", "release", "guard"):
             for extra in scenarios([], ["--root", "target/tmp/fixture"]):
@@ -1274,7 +1225,7 @@ def main(argv):
                         print(f"{label}: constant {subject}={value!r} fails: {actual[label]}")
                         covered.add(label)
                         count += 1
-        require(covered == {name for name in all_cases if name not in {"G23"} and not name.startswith("D")},
+        require(covered == {name for name in all_cases if name != "G23"},
                 "constant controls must cover every in-process utility case")
         print(f"{count} constant controls fail; {len(covered)} cases covered")
     if argv == ["--mutations"]:

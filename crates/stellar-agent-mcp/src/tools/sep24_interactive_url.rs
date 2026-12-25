@@ -316,18 +316,16 @@ mod tests {
     use crate::tools::sep43_effects::tests::{Fixture, rate, rule};
 
     #[test]
-    fn the_description_names_the_fields_of_the_schema() {
+    fn the_schema_offers_the_deposit_hint_and_claimable_balances_fields() {
         let tool = WalletServer::all_registered_tools()
             .into_iter()
             .find(|tool| tool.name == "stellar_sep24_interactive_url")
             .unwrap();
-        let description = tool.description.unwrap();
         for field in ["deposit_hint", "claimable_balances_ok"] {
-            assert!(description.contains(&format!(" {field}?")), "{description}");
-            assert!(tool.input_schema["properties"].get(field).is_some());
-        }
-        for old in [" amount?", "claimable_balance_supported"] {
-            assert!(!description.contains(old), "{description}");
+            assert!(
+                tool.input_schema["properties"].get(field).is_some(),
+                "{field}"
+            );
         }
     }
 

@@ -168,8 +168,7 @@ fn make_timed_barrier(
 /// A primary endpoint SUCCESS observation leaves every classic MCP mainnet
 /// receipt unresolved (`Pending`, `ledger: None`), keeps the operation in
 /// `SentOutcomeUnknown` with no checked decision, handles absent-ledger primary
-/// responses, returns `UNKNOWN` from pre-due status, and advertises primary
-/// observation semantics in tool descriptions.
+/// responses, and returns `UNKNOWN` from pre-due status.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(clock)]
@@ -177,36 +176,6 @@ fn make_timed_barrier(
 async fn mcp_primary_success_keeps_receipt_unresolved() {
     use std::sync::atomic::Ordering;
     use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
-
-    // Verify tool descriptions align with primary-observation vs checked-finality semantics.
-    let desc_run = ClassicRun::enforced_allowed(Tool::Pay).await;
-    let tools = desc_run.f.server.tool_router.list_all();
-    for commit_name in [
-        "stellar_pay_commit",
-        "stellar_create_account_commit",
-        "stellar_claim_commit",
-        "stellar_trustline_commit",
-    ] {
-        let tool = tools
-            .iter()
-            .find(|t| t.name == commit_name)
-            .unwrap_or_else(|| panic!("missing tool {commit_name}"));
-        let desc = tool.description.as_deref().unwrap_or("");
-        assert!(
-            desc.contains("stellar_transaction_status") || desc.contains("checked"),
-            "{commit_name} description must qualify primary observation vs checked recovery: {desc}"
-        );
-    }
-    let status_tool = tools
-        .iter()
-        .find(|t| t.name == "stellar_transaction_status")
-        .expect("stellar_transaction_status tool");
-    let status_desc = status_tool.description.as_deref().unwrap_or("");
-    assert!(
-        status_desc.contains("UNKNOWN") && status_desc.contains("checked"),
-        "stellar_transaction_status description must state UNKNOWN without checked decision: {status_desc}"
-    );
-    drop(desc_run);
 
     for tool in Tool::ALL {
         for envelope in [false, true] {

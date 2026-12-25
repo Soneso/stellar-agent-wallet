@@ -7,14 +7,14 @@ import sys
 
 EXPECTED_JOBS = {
     "changes", "fmt", "clippy", "doc", "test", "test-extra", "feature-on-clippy",
-    "feature-on-doc", "feature-on-test", "docs-tests", "feature-discipline",
+    "feature-on-doc", "feature-on-test", "feature-discipline",
     "release-shape", "inbox-js", "mpp-interop", "sdk-v17-interop",
     "release-contracts", "workflow-selftests", "windows-storage", "windows-libraries", "windows-console",
     "platform-keyring", "deploy-scripts",
     "machete", "deny",
     "feature-on-test-extra", "windows-gates",
 }
-DOCS_REQUIRED = {"changes", "docs-tests", "feature-discipline", "release-contracts", "workflow-selftests"}
+DOCS_REQUIRED = {"changes", "feature-discipline", "release-contracts", "workflow-selftests"}
 WINDOWS_GATES_JOBS = {
     "windows-gates",
 }
@@ -67,8 +67,7 @@ def main():
         elif docs_only == "false" and rust_inputs == "false" and job in RUST_JOBS:
             ok, rule = result == "skipped", "no Rust input in this change"
         else:
-            required = (job in DOCS_REQUIRED if docs_only == "true"
-                        else rust_inputs == "false" or job != "docs-tests")
+            required = docs_only == "false" or job in DOCS_REQUIRED
             expected = "success" if required else "skipped"
             ok = result == expected
             rule = f"docs_only={docs_only}"

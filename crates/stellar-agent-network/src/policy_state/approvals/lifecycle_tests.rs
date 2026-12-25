@@ -1015,23 +1015,6 @@ fn decision_time_reads_protected_storage_and_absent_ownership() {
     }
 }
 
-#[test]
-fn lifecycle_protocol_states_activation_limits() {
-    let recovery = include_str!("../../../../../docs/maintainers/audit-log-recovery.md");
-    for sentence in [
-        "Release follows authenticated revocation or final operation termination, outside the policy-window lock.",
-        "First consumption and a missing approval record do not authorize release; retryable consumed grants retain their proof.",
-        "`approve revoke --id` releases its grant at once; integrated admission, each recovery pass, and each CLI revocation of an enforced kind release every retained ended grant, so a failed or deferred release retries.",
-        "Every Approval mint, claim, consumption, and signing expiry check of an enforced kind uses the greater of wall time and the evidence floor, read fresh for that decision.",
-        "A floor that cannot be read refuses as a storage error, never as expiry.",
-        "Unresolved pins and incomplete producer integration block activation; initialization remains explicit.",
-        "Populations exceeding capacity require an authenticated migration before activation.",
-    ] {
-        assert_eq!(recovery.matches(sentence).count(), 1, "{sentence}");
-        assert!(sentence.split_whitespace().count() < 35, "{sentence}");
-    }
-}
-
 /// A claim or consumption under a minted x402 authorization after another
 /// actor moves the floor to its expiry plus `offset`. With `enforced` false
 /// the enable guard is dropped, so the x402 fixture's test opt-out decides

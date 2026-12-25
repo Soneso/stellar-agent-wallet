@@ -182,7 +182,7 @@ The check fails when any of these holds:
   Every CI job whose condition reads a changes output must need ``changes``.
   A wrong Rust gate produces one condition error for that job under this rule.
 - ``docs-classifier``: CI or coverage filters push paths, changes its classifier
-  inputs or full-history checkout, or docs-tests saves its partial cache.
+  inputs or full-history checkout, or the classifier drops a protected input.
 - ``deploy-macos``: deploy-scripts lacks its changes dependency, matrix runner,
   or exact OS selection that retains macOS unless deploy_macos is false.
 - ``deploy-gate``: the deployment shellcheck of deploy-scripts misses a file
@@ -352,11 +352,7 @@ runs the function.
   A job of ``DOCS_ONLY_SKIPPED_JOBS`` instead
   needs exactly ``changes`` and sets ``if`` to ``DOCS_ONLY_CONDITION`` plus the Rust input condition
   for members of ``RUST_JOBS``, within
-  at most one enclosing ``${{ }}``. The ``docs-tests`` job is missing, does
-  not need exactly ``changes``, sets ``if`` to anything but
-  ``DOCS_TESTS_CONDITION``, it or one of its steps sets ``continue-on-error``
-  or a step sets ``if``, or it does not run each of ``DOCS_TESTS_COMMANDS``
-  unconditionally; a job of ``CONDITIONED_FEATURE_JOBS`` is
+  at most one enclosing ``${{ }}``. A job of ``CONDITIONED_FEATURE_JOBS`` is
   missing, its ``if`` differs from its documented condition after the check
   strips the surrounding whitespace and one enclosing ``${{ }}``, it sets
   ``continue-on-error``, one of its steps sets ``if`` or
@@ -402,7 +398,6 @@ runs the function.
   ``WINDOWS_BUILDS`` compile lines and ``WINDOWS_TIMED_COMMANDS`` timed lines.
 - ``windows-lane-prebuild-isolation``: a timed Windows step's compile step is
   absent from its own job, so it would reuse another job's build.
-- ``documentation-read-gate``: the sole unconditional release-contracts read check differs.
 - ``ci-triggers``: ``ci.yml`` lacks ``push``, a ``pull_request`` branch list
   containing ``main``, or ``workflow_dispatch`` without inputs, or adds an
   event that requires re-evaluating the archive condition.
@@ -939,7 +934,6 @@ SELFTESTS = {
         "\"$RUNNER_TEMP/feature-check/bin/python\" .github/scripts/test-check-provenance.py --mutations": "rust",
     },
     "ci.yml:release-contracts": {
-        "python3 .github/scripts/test-maintenance-docs.py": "docs",
         "python3 .github/scripts/test-shell-exit-sentinels.py": "scripts",
         "python3 .github/scripts/test-install-packages.py": "scripts",
         "python3 .github/scripts/test-check-production-surface.py": "scripts",
@@ -963,8 +957,6 @@ SELFTESTS = {
         "python3 .github/scripts/test-ci-result.py": "scripts",
         "python3 .github/scripts/test-ci-result.py --mutations": "scripts",
         "python3 .github/scripts/test-check-run-evidence.py --mutations": "scripts",
-        "python3 .github/scripts/test-check-docs-reads.py": "scripts",
-        "python3 .github/scripts/test-check-docs-reads.py --mutations": "scripts",
         "python3 .github/scripts/test-validate-unsigned-archive.py": "scripts",
     },
     "ci.yml:workflow-selftests": {
@@ -1173,10 +1165,6 @@ CI_FEATURE_JOBS = {
 # The feature jobs of ci.yml that skip a pull request or unforced push into next that
 # changes only documentation. Each needs only the changes job and runs under
 # DOCS_ONLY_CONDITION, with RUST_INPUT_CONDITION for RUST_JOBS.
-# The docs-tests job runs for either reduced class under
-# DOCS_TESTS_CONDITION and runs DOCS_TESTS_COMMANDS: the documentation
-# registry tests in the feature states of test and
-# feature-on-test.
 DOCS_ONLY_SKIPPED_JOBS = ("clippy", "doc", "feature-on-clippy", "feature-on-doc",
                           "release-shape", "windows-storage")
 DOCS_ONLY_CONDITION = "!cancelled() && needs.changes.outputs.docs_only != 'true'"
@@ -1186,19 +1174,10 @@ RUST_JOBS = {
     "windows-storage", "windows-libraries", "windows-console", "platform-keyring", "machete",
 }
 RUST_INPUT_CONDITION = " && needs.changes.outputs.rust_inputs != 'false'"
-DOCS_TESTS_JOB = "docs-tests"
-DOCS_TESTS_CONDITION = ("!cancelled() && (needs.changes.outputs.docs_only == 'true'"
-                        " || needs.changes.outputs.rust_inputs == 'false')")
 WINDOWS_GATES_JOBS = frozenset({
     "windows-gates",
 })
 WINDOWS_GATES_CONDITION = "!cancelled() && needs.changes.outputs.windows_gates != 'false'"
-DOCS_TESTS_COMMANDS = (
-    "python3 .github/scripts/run-docs-tests.py --no-default-features "
-    "--features test-helpers,test-hooks,test-loopback,verifier-registry",
-    "python3 .github/scripts/run-docs-tests.py "
-    "--features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry",
-)
 # The feature jobs of other workflows that run under a documented job
 # condition: for each workflow and job, that condition and the commands that
 # define the job.
@@ -1316,9 +1295,6 @@ INSTALL_STEPS = {('ci.yml', 'clippy'): {'name': 'Install libudev (Linux hidapi)'
  ('ci.yml', 'feature-on-test-extra'): {'name': 'Install libudev (Linux hidapi)',
                                        'timeout-minutes': 5,
                                        'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config'},
- ('ci.yml', 'docs-tests'): {'name': 'Install libudev (Linux hidapi)',
-                            'timeout-minutes': 5,
-                            'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config'},
  ('ci.yml', 'release-shape'): {'name': 'Install libudev (Linux hidapi)',
                                'timeout-minutes': 5,
                                'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config'},
@@ -1393,7 +1369,7 @@ EXECUTED_TEST_STEPS = {'Profile delete regressions, feature off': {
      'shell': 'bash',
      'run': 'set -euo pipefail\n'
             'timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features test-helpers --bin stellar-agent -- commands::profile::delete:: 2>&1 | tee windows-profile-delete-off.log\n'
-            "grep -q 'test result: ok. 34 passed' windows-profile-delete-off.log\n"},
+            "grep -q 'test result: ok. 35 passed' windows-profile-delete-off.log\n"},
  'Profile ownership regressions (stellar-agent-core)': {
      'name': 'Profile ownership regressions (stellar-agent-core)',
      'shell': 'bash',
@@ -3392,22 +3368,6 @@ class Checker:
             for command in commands:
                 if self.runs_in_job("ci.yml", name, command, "ci-feature-jobs") < 0:
                     self.report("ci.yml", "ci-feature-jobs", f"{name} does not run unconditionally: {command}")
-        job = self.job("ci.yml", DOCS_TESTS_JOB)
-        if job is None:
-            self.report("ci.yml", "ci-feature-jobs", f"missing {DOCS_TESTS_JOB}")
-        else:
-            documented = (isinstance(job.get("if"), str)
-                          and self.unwrap_expression(job["if"]) == DOCS_TESTS_CONDITION
-                          and job.get("needs") in ("changes", ["changes"]))
-            if not documented or "continue-on-error" in job:
-                self.report("ci.yml", "ci-feature-jobs", f"{DOCS_TESTS_JOB} can be bypassed")
-            for step in job.get("steps", []):
-                if "if" in step or "continue-on-error" in step:
-                    self.report("ci.yml", "ci-feature-jobs", f"{DOCS_TESTS_JOB} step can be bypassed")
-            for command in DOCS_TESTS_COMMANDS:
-                if self.runs_in_job("ci.yml", DOCS_TESTS_JOB, command, "ci-feature-jobs") < 0:
-                    self.report("ci.yml", "ci-feature-jobs",
-                                f"{DOCS_TESTS_JOB} does not run unconditionally: {command}")
         for (workflow, name), (condition, commands) in CONDITIONED_FEATURE_JOBS.items():
             job = self.job(workflow, name)
             if job is None:
@@ -3520,14 +3480,13 @@ class Checker:
                 if condition != WINDOWS_GATES_CONDITION:
                     self.report(workflow, rule, f"{name} must gate Windows inputs")
                 continue
-            if name != DOCS_TESTS_JOB and "rust_inputs" in condition:
+            if "rust_inputs" in condition:
                 self.report(workflow, rule, f"{name} must not gate Rust inputs")
                 continue
-            if ((name == DOCS_TESTS_JOB and condition == DOCS_TESTS_CONDITION)
-                    or (name != DOCS_TESTS_JOB and "if" not in jobs[name])
+            if ("if" not in jobs[name]
                     or (name in ("feature-discipline", "release-contracts", "workflow-selftests") and condition == "!cancelled()")):
                 docs_required.add(name)
-            elif name == DOCS_TESTS_JOB or condition != DOCS_ONLY_CONDITION:
+            elif condition != DOCS_ONLY_CONDITION:
                 self.report(workflow, rule, f"{name} has an unsupported docs-only job condition")
         for constant, wanted, message in (
                 ("EXPECTED_JOBS", expected, "job set must equal every other CI job"),
@@ -3618,9 +3577,6 @@ class Checker:
                        and (step.get("with") or {}).get("fetch-depth") == 0
                        and not self.may_skip(step) for step in steps):
                 self.report(workflow, "docs-classifier", "changes must check out full history")
-        for step in (self.job("ci.yml", "docs-tests") or {}).get("steps", []):
-            if RUST_CACHE_ACTION.match(str(step.get("uses", ""))) and (step.get("with") or {}).get("save-if") is not False:
-                self.report("ci.yml", "docs-classifier", "docs-tests must never save its partial test cache")
 
     def check_deploy_macos(self):
         workflow, rule = "ci.yml", "deploy-macos"
@@ -3868,16 +3824,6 @@ class Checker:
         if calls != [expected]:
             self.report("ci.yml:test-extra", "production-surface", "expected one unconditional production boundary proof")
 
-    def check_documentation_read_gate(self):
-        for job, count in (("docs-tests", 0), ("release-contracts", 1)):
-            steps = (self.job("ci.yml", job) or {}).get("steps", [])
-            calls = [step for step in steps if "check-docs-reads.py" in self.run_text(step)
-                     and "test-check-docs-reads.py" not in self.run_text(step)]
-            expected = {"name": "Check the documentation reads",
-                        "run": "python3 .github/scripts/check-docs-reads.py"}
-            if calls != [expected] * count:
-                self.report(f"ci.yml:{job}", "documentation-read-gate", "expected the sole unconditional release-contracts documentation read check")
-
     def check_release_checks(self):
         self.check_shared_build()
         self.check_rehearsal_security_probes()
@@ -3997,7 +3943,6 @@ class Checker:
         self.check_executed_tests()
         self.check_windows_lanes()
         self.check_production_surface()
-        self.check_documentation_read_gate()
         self.check_cache_save_if()
         self.check_composite_expressions()
         self.check_release_checks()

@@ -270,11 +270,10 @@ verification jobs hold no publishing or signing credential, their token has
 dependencies. The archive checks run on a runner of each release target, and
 the rehearsal packages with the toolchain that `publish.yml` packages with.
 In `ci.yml`, `feature-discipline` runs unless cancelled. The other feature jobs
-also skip documentation-only pull requests and unforced pushes into `next`, where
-`docs-tests` runs instead. Each job runs its defining commands unconditionally.
+also skip documentation-only pull requests and unforced pushes into `next`. Each job runs its defining commands unconditionally.
 CI distinguishes documentation-only, no Rust input, and full changes.
 Pull requests and unforced pushes into `next` with known paths outside Rust inputs also skip the Rust feature jobs.
-The no-Rust class keeps `feature-discipline` and `release-shape` and runs `docs-tests`.
+The no-Rust class keeps `feature-discipline` and `release-shape`.
 Other events and uncertain diffs run the full set.
 
 The `release-cache` rule refuses cache actions in the release and rehearsal.

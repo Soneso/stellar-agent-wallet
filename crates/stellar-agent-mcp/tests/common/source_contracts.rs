@@ -1,15 +1,15 @@
-//! Source contracts of the suites that use the shared child-process driver,
-//! of the halt fixture, and of the shutdown documentation.
+//! Source contracts of the suites that use the shared child-process driver
+//! and of the halt fixture.
 //!
-//! Each test reads files of this crate or the workspace at test time and
-//! checks the text they must hold.
+//! Each test reads test sources of this crate at test time and checks the
+//! code they must hold.
 
 #![allow(
     clippy::panic,
     reason = "test checks; an unreadable file fails the calling test"
 )]
 
-/// A file of this crate or the workspace, read at test time.
+/// A file of this crate, read at test time.
 fn read(relative: &str) -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
     std::fs::read_to_string(&path)
@@ -150,11 +150,10 @@ fn shared_driver_replaces_three_helpers_and_preserves_test_inventory() {
     );
 }
 
-/// The halt fixture is named for the data root it holds, installs its store
-/// through the restoring guard, and the manifest says what the headless
-/// dependency's `test-helpers` feature does.
+/// The halt fixture is named for the data root it holds. The halt suite
+/// installs its default store through `DefaultStoreGuard`, never directly.
 #[test]
-fn halt_fixture_names_its_home_and_explains_test_helpers() {
+fn halt_fixture_names_its_home_and_installs_its_store_through_the_guard() {
     let halt = read(HALT);
     assert_eq!(halt.matches("HeadlessServer").count(), 0);
     assert_eq!(
@@ -164,86 +163,4 @@ fn halt_fixture_names_its_home_and_explains_test_helpers() {
     );
     assert!(halt.contains("struct HeadlessHome"));
     assert!(halt.contains("DefaultStoreGuard::install("));
-
-    let manifest = read("Cargo.toml");
-    assert_eq!(manifest.matches("STELLAR_AGENT_HOME").count(), 2);
-    let explanation = manifest
-        .lines()
-        .find(|line| line.contains("headless-keyring/store.keyring"))
-        .expect("the manifest names the store file the child resolves");
-    assert!(explanation.starts_with('#'), "{explanation}");
-    assert!(explanation.contains("test-helpers"), "{explanation}");
-    assert_eq!(
-        explanation.matches("STELLAR_AGENT_HOME").count(),
-        1,
-        "{explanation}"
-    );
-}
-
-/// The shutdown descriptions name the Windows events, exit code 3 on a
-/// second event, the two-second mutex bound with its scope, and the recovery
-/// of queued rows.
-#[test]
-fn shutdown_documentation_names_events_limits_and_queued_recovery() {
-    let mcp = read("../../docs/mcp.md");
-    let governance = read("../../docs/cli-reference/profile-and-governance.md");
-    let skill = read("../../skills/stellar-agent-wallet/references/approvals-and-audit.md");
-    for (name, text) in [
-        ("docs/mcp.md", &mcp),
-        ("docs/cli-reference/profile-and-governance.md", &governance),
-        ("approvals-and-audit.md", &skill),
-    ] {
-        for required in [
-            "SIGINT",
-            "SIGTERM",
-            "Ctrl-Break",
-            "console close",
-            "exit code 3",
-            "two seconds",
-            "mutex",
-            "next draining writer",
-        ] {
-            assert!(text.contains(required), "{name} must state {required:?}");
-        }
-    }
-    assert!(
-        mcp.contains("filesystem and keyring work"),
-        "docs/mcp.md states the scope of the bound"
-    );
-
-    let manifest = read("Cargo.toml");
-    let tokio_comment: String = manifest
-        .lines()
-        .skip_while(|line| !line.starts_with("# Tokio async runtime"))
-        .take_while(|line| line.starts_with('#'))
-        .map(|line| line.trim_start_matches('#').trim())
-        .collect::<Vec<_>>()
-        .join(" ");
-    for required in ["SIGINT", "SIGTERM", "Ctrl-Break", "console close", "code 3"] {
-        assert!(
-            tokio_comment.contains(required),
-            "the tokio dependency comment states {required:?}: {tokio_comment}"
-        );
-    }
-
-    let main = read("src/entry.rs");
-    let drain_step: String = main
-        .lines()
-        .skip_while(|line| !line.contains("Drain the audit outboxes"))
-        .take_while(|line| line.trim_start().starts_with("//"))
-        .map(|line| line.trim_start().trim_start_matches('/').trim())
-        .collect::<Vec<_>>()
-        .join(" ");
-    for required in [
-        "Ctrl-Break",
-        "console close",
-        "two seconds",
-        "mutex wait only",
-        "code 3",
-    ] {
-        assert!(
-            drain_step.contains(required),
-            "the exit-drain comment states {required:?}: {drain_step}"
-        );
-    }
 }

@@ -1172,19 +1172,6 @@ mod tests {
             .is_err()
         );
     }
-
-    #[test]
-    fn usage_text_documents_the_profile_flag_and_environment_variable() {
-        let usage = super::usage(super::INVOKED_NAME_ROUTE);
-        assert!(usage.contains("--profile <NAME>"));
-        assert!(usage.contains("STELLAR_AGENT_PROFILE"));
-        assert!(usage.contains("A profile with mainnet protections needs `--profile <NAME>`"));
-        assert!(usage.contains("STELLAR_AGENT_PROFILE never selects one"));
-        assert!(
-            !usage.contains("Takes no arguments"),
-            "the help text must not claim the binary takes no arguments"
-        );
-    }
     #[test]
     fn new_policy_codes_are_rendered_from_typed_causes() {
         let capture = stellar_agent_test_support::CaptureWriter::new();

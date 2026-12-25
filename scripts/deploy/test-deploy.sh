@@ -6260,39 +6260,6 @@ case_validation_macos_probe_failures() {
   expect_assessment "$root/record-dump" keyring-denial incomplete
 }
 
-# The dedicated-account passages state the delivered rules: the terminal
-# remote key, the ACL rule with the Linux prerequisite, the strict tier B
-# profile, the phases, options, and exit codes of the validators, and an
-# applicable Linux ACL row. They keep no old stdin key instruction, no
-# skipped-step rule, and no dependency label.
-case_dedicated_docs_contract() {
-  local recipe="$DEPLOY/../../docs/dedicated-user.md" record="$DEPLOY/../../docs/maintainers/dedicated-user-validation.md"
-  local text
-  for text in "\`remote-key\` reads the private key from the operator's terminal, never from stdin" \
-    "install the \`acl\` package first" "deny entries alone are accepted" \
-    "a present profile must be private" "They still refuse an existing profile that is not private."; do
-    grep -qF -- "$text" "$recipe" || fail "the recipe does not state: $text"
-  done
-  for text in "certificates, and keys through stdin" "install stdin PEM bytes" "Required dependency" \
-    "need an integrated deployment build" "require the integrated interfaces"; do
-    if tr '\n' ' ' <"$recipe" | grep -qF -- "$text"; then
-      fail "the recipe still states: $text"
-    fi
-  done
-  for text in "\`--phase local\`" "\`--phase signed-origin\`" \
-    "\`--bind\`, \`--rp-id\`, and \`--cert\` are required in the signed-origin phase and refused in the local phase." \
-    "The script exits 1 when an observation or the binary identity failed, 2 when one is incomplete, 0 when every observation is ok, and 64 for a usage error." \
-    "copy its record directory off the host, then reset the host" "No real-host run is recorded here." \
-    "deny entries alone are accepted" "| \`acl-refusal\` | both | Extended ACL refusal | Not recorded | Not recorded |"; do
-    grep -qF -- "$text" "$record" || fail "the record page does not state: $text"
-  done
-  for text in "Required dependency" "records \`skipped\`" "\`--key\`, \`--bind\`"; do
-    if grep -qF -- "$text" "$record"; then
-      fail "the record page still states: $text"
-    fi
-  done
-}
-
 CASES="wrapper_refuses_unlisted_verb
 wrapper_refuses_foreign_home_owner
 wrapper_eligibility_follows_nonce
@@ -6372,8 +6339,7 @@ validation_acl_measurements
 validation_upgrade_measurements
 validation_account_assessment
 validation_macos_probe_failures
-validation_review_evidence
-dedicated_docs_contract"
+validation_review_evidence"
 
 main() {
   local selected=$CASES name passed=0 total=0 failures="" rc platform

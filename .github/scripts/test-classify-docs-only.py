@@ -137,7 +137,9 @@ def main():
                         assert module.classify({})[:2] == (False, True), paths
                 print(f"ok   protected {name}")
             for paths, expected in (([".github/scripts/tool.py"], (False, False)),
-                                    (["docs/guide.md"], (True, False))):
+                                    (["src/guide.md"], (False, True)),
+                                    (["docs/code.rs"], (False, True)),
+                                    (["docs/../code.md"], (False, True))):
                 with patch.object(module, "collect", return_value=(paths, "fixture")):
                     assert module.classify({})[:2] == expected, paths
         if selected in (None, "unexpected exception"):

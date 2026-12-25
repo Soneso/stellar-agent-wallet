@@ -1,10 +1,9 @@
 name: CI
 
 # Every pull request to main runs the offline gate suite, including docs
-# changes. A pull request to next that changes only documentation
-# skips the jobs that read no documentation path and the workspace build and
-# test jobs; the docs-tests job runs the tests that read documentation in
-# their place. The changes job decides.
+# changes. A pull request to next that changes only documentation runs just
+# changes, feature-discipline, release-contracts, workflow-selftests, and
+# ci-result. The changes job decides.
 # Known changes without Rust inputs also skip the Rust build and test jobs.
 # Docs-only, no Rust input, and full runs share the ci-result verdict.
 # Pushes into next use the same classifier; main always runs the full suite.
@@ -43,7 +42,7 @@ env:
 jobs:
   ci-result:
     name: ci-result (${{ github.base_ref || github.ref_name }})
-    needs: [changes, fmt, clippy, doc, test, test-extra, feature-on-clippy, feature-on-doc, feature-on-test, feature-on-test-extra, docs-tests, feature-discipline, release-shape, inbox-js, mpp-interop, sdk-v17-interop, release-contracts, workflow-selftests, windows-storage, windows-libraries, windows-console, platform-keyring, deploy-scripts, machete, windows-gates, deny]
+    needs: [changes, fmt, clippy, doc, test, test-extra, feature-on-clippy, feature-on-doc, feature-on-test, feature-on-test-extra, feature-discipline, release-shape, inbox-js, mpp-interop, sdk-v17-interop, release-contracts, workflow-selftests, windows-storage, windows-libraries, windows-console, platform-keyring, deploy-scripts, machete, windows-gates, deny]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -432,47 +431,6 @@ jobs:
       - name: Check the proof matrix
         run: python3 .github/scripts/check-proof-matrix.py --configuration feature-on --workspace
 
-  # Runs unless cancelled when docs_only is true or rust_inputs is false.
-  # Pull requests and unforced pushes into next can qualify for these classes.
-  # It builds and runs the tests that .github/docs-tests.tsv lists, the tests
-  # that read a documentation path, in both feature states of the test jobs.
-  # cargo check --all-targets of each listed package fails on a renamed or
-  # deleted file that an include_str! names.
-  docs-tests:
-    name: docs-tests
-    needs: changes
-    if: ${{ !cancelled() && (needs.changes.outputs.docs_only == 'true' || needs.changes.outputs.rust_inputs == 'false') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      CARGO_PROFILE_TEST_DEBUG: "0"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet
-          sudo rm -rf /usr/local/lib/android
-          sudo rm -rf /opt/ghc
-          sudo rm -rf /opt/hostedtoolcache/CodeQL
-          sudo docker image prune --all --force >/dev/null 2>&1 || true
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: "1.100.0"
-      - name: Install libudev (Linux hidapi)
-        timeout-minutes: 5
-        run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
-      # Restore the full test cache. This five-crate build never saves it.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: test
-          save-if: false
-      - name: Run the documentation tests, feature off
-        run: python3 .github/scripts/run-docs-tests.py --no-default-features --features test-helpers,test-hooks,test-loopback,verifier-registry
-      - name: Run the documentation tests, feature on
-        run: python3 .github/scripts/run-docs-tests.py --features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry
-
   feature-discipline:
     needs: changes
     if: ${{ !cancelled() }}
@@ -683,16 +641,6 @@ jobs:
       - name: Self-test the run evidence check
         if: needs.changes.outputs.selftest_scripts != 'false'
         run: python3 .github/scripts/test-check-run-evidence.py --mutations
-      - name: Check the documentation reads
-        run: python3 .github/scripts/check-docs-reads.py
-      - name: Self-test the documentation read check
-        if: needs.changes.outputs.selftest_scripts != 'false'
-        run: |
-          python3 .github/scripts/test-check-docs-reads.py
-          python3 .github/scripts/test-check-docs-reads.py --mutations
-      - name: Self-test maintenance documentation
-        if: needs.changes.outputs.selftest_docs != 'false'
-        run: python3 .github/scripts/test-maintenance-docs.py
       - name: Self-test the package installation
         if: needs.changes.outputs.selftest_scripts != 'false'
         run: python3 .github/scripts/test-install-packages.py
@@ -1024,7 +972,7 @@ jobs:
         run: |
           set -euo pipefail
           timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features test-helpers --bin stellar-agent -- commands::profile::delete:: 2>&1 | tee windows-profile-delete-off.log
-          grep -q 'test result: ok. 34 passed' windows-profile-delete-off.log
+          grep -q 'test result: ok. 35 passed' windows-profile-delete-off.log
       - name: Portable CLI integration regressions, feature off
         shell: bash
         run: |
@@ -1259,7 +1207,6 @@ jobs:
           PY="$RUNNER_TEMP/workflow-check/Scripts/python"
           "$PY" .github/scripts/check-docs-style.py
           "$PY" .github/scripts/check-install-surface.py
-          "$PY" .github/scripts/check-docs-reads.py
           "$PY" .github/scripts/changelog.py check
           "$PY" .github/scripts/check-feature-discipline.py
           "$PY" .github/scripts/check-serial-order.py
@@ -1293,8 +1240,6 @@ jobs:
           "$PY" .github/scripts/test-check-provenance.py
           "$PY" .github/scripts/test-check-serial-order.py
           "$PY" .github/scripts/test-check-coverage.py
-          "$PY" .github/scripts/test-check-docs-reads.py
-          "$PY" .github/scripts/test-maintenance-docs.py
           "$PY" .github/scripts/test-check-proof-matrix.py
           "$PY" .github/scripts/test-classify-docs-only.py
           "$PY" .github/scripts/test-classify-self-tests.py

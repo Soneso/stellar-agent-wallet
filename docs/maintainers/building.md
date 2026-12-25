@@ -282,39 +282,14 @@ Pushes to `main`, schedules, and `workflow_dispatch` measure as well.
 Pushes to `next` measure unless classification proves the change is docs-only.
 Live acceptance uses its separate workflow. A pull request or unforced push into `next` that changes only documentation,
 as `.github/scripts/classify-docs-only.py` decides, skips the `ci.yml` build
-and test jobs and runs `docs-tests`: the tests that `.github/docs-tests.tsv`
-lists, which `.github/scripts/check-docs-reads.py` keeps complete.
+and test jobs.
 The classifier accepts `docs/**/*.md`, root `*.md`, `changelog.d/*.md`,
 `skills/stellar-agent-wallet/**/*.md`, and exactly `.github/PULL_REQUEST_TEMPLATE.md`.
-No other `.github/` path qualifies as documentation-only. The read checker covers the first four
-path patterns; the template exception applies only to classification.
-The check counts as a documentation read an `include_str!` or `include_bytes!`
-of a documentation path, in an attribute too, and a crate-level inner
-`#![doc = include_str!(..)]`.
-It also counts a string literal in test code or in a build script that names a
-documentation path or directory: whole, as a slash-free directory such as
-`"docs"`, as a prefix before a placeholder or wildcard such as
-`"../../docs/{name}.md"`, or after one, such as `"{}/../../docs/guide.md"` or
-`"{}/../../README.md"`.
-An include or a build-script literal outside test code fails, and only the
-crate-level doc include takes a `doc` row.
-The check does not see a test that walks the repository root, a helper in
-another package that holds the documentation path, an include whose file name
-arrives as a macro argument, a proc macro that reads a documentation file, or
-an embedding crate that takes a directory. Register those tests with an immediately preceding
-`# manual: <nonempty reason>` comment. Review the declaration against the source and verify the exact target and test with Cargo listing.
-Each declaration covers one following row. Empty, orphaned, and ambiguous declarations fail.
-Every other row must name a scanned read. Duplicate rows fail with their TSV line number.
-Shared reads accept any one matching target; all legitimate target variants remain valid rows.
-Suggested rows are unique in first-seen order; unreachable or untested shared reads name every affected package in sorted order.
-The conservative string-literal rule includes the recovery display-hint test.
-The unconditional `release-contracts` job runs the documentation-read check and its self-test.
-The `docs-tests` job compiles all targets and executes registered tests in both feature states.
-The full suite still covers them: every pull request into `main` and push to
+No other `.github/` path qualifies as documentation-only.
+Every pull request into `main` and push to
 `main` runs the full `ci.yml` suite and coverage. A push to `next` skips
 coverage measurement only for a proven documentation-only change;
-CI still runs the documentation tests and the
-`coverage` job passes without measuring. On a pull request into `next`
+the `coverage` job then passes without measuring. On a pull request into `next`
 without the `coverage` label, an uncertain classification defers measurement to
 the merge, and a failed classification fails the `coverage` check. On a push to
 `next`, either a failed or uncertain classification attempts measurement.
@@ -327,14 +302,14 @@ The exceptions name scripts and data consumed by the skipped jobs or crates, plu
 They include `classify-self-tests.py`, `install-packages.sh`, `check-production-surface.py`, and `check-test-results.py`.
 Renames count both paths, and deletions count as changes.
 Unknown paths, empty or unreadable diffs, forced pushes, `main`, schedules, and dispatches require Rust jobs.
-Documentation-only events also have `rust_inputs=false` and retain their documentation tests.
+Documentation-only events also have `rust_inputs=false`.
 Otherwise, `rust_inputs=false` skips `fmt`, `clippy`, `doc`, `test`, `test-extra`, `feature-on-clippy`, `feature-on-doc`, `feature-on-test`, `feature-on-test-extra`, `windows-storage`, `windows-libraries`, `windows-console`, `platform-keyring`, and `machete`.
-The `docs-tests` job runs unless cancelled when `docs_only=true` or `rust_inputs=false`.
 This covers mixed documentation and script changes. Every other job keeps its existing condition.
 Outside documentation-only mode, missing or malformed `rust_inputs` runs the fourteen jobs.
 The `ci-result` check rejects either classifier output unless it is `true` or `false`.
 It also rejects the contradictory pair `DOCS_ONLY=true` and `RUST_INPUTS=true`.
-In the no-Rust class, the aggregate requires those fourteen jobs to skip and every other job, including `docs-tests`, to succeed.
+In the no-Rust class, the aggregate requires those fourteen jobs to skip and every other job except `windows-gates` to succeed.
+In every class, `windows-gates` must succeed when `windows_gates=true` and skip when it is `false`.
 Each accepted Rust job skip prints `skipped: ok: no Rust input in this change`.
 The workflow invariant check pins the job conditions, the classifier output, and the aggregate environment.
 Every CI job whose condition reads a `changes` output must need `changes`.
@@ -348,8 +323,7 @@ It also produces the required `ci-result (main)` check.
 `ci.yml` also runs on `workflow_dispatch`, which takes no inputs. A dispatched
 run is a full run. For any event other than a pull request or an unforced push into
 `next`, `classify-docs-only.py` prints `docs_only=false`, `rust_inputs=true`, and
-`classify-self-tests.py` selects every self-test group. Every job then runs
-except `docs-tests`, which runs for either reduced class. A dispatch on `main` or
+`classify-self-tests.py` selects every self-test group. Every job then runs. A dispatch on `main` or
 on a tag also checks the skill archive, as a push to `main` does. Its result
 check is `ci-result (<ref name>)`.
 The `ci-triggers` rule of `check-workflow-invariants.py` requires this trigger
@@ -375,9 +349,7 @@ The `scripts` group also includes `.config/nextest.toml` for the workflow
 invariant self-test, and any deletion or rename source for CODEOWNERS.
 The `rust` group includes `crates/**`, every `build.rs`, and this building guide.
 The `docs` group includes every Markdown file, `skills/**`, and `.claude-plugin/**`.
-It also declares `crates/stellar-agent-mcp/src/tools/transaction_status.rs` and
-`crates/stellar-agent-approval-remote/Cargo.toml` as maintenance documentation inputs. The
-`preflight` group includes changelog files, `CONTRIBUTING.md`, this guide,
+The `preflight` group includes changelog files, `CONTRIBUTING.md`, this guide,
 `skills/**`, the smart-account vendor reference, and the sep7, sep5,
 windows-identity, test-support, mpp, and x402 `src/lib.rs` files. Both rename endpoints
 count. Outside `--quick`, local preflight selects its self-tests by the changed paths;
@@ -418,12 +390,12 @@ bash .github/scripts/preflight.sh
 - `--full` runs every gate in the registry, with workspace Cargo commands.
   It includes coverage and its floor check, and leaves out the `doctest` and
   `feature-on:doctest` rows unless you pass `--no-suites`.
-- `--quick` runs exactly `docs-style`, `install-surface`, `docs-reads`,
+- `--quick` runs exactly `docs-style`, `install-surface`,
   `changelog`, `feature-discipline`, `fmt`, `clippy`, `rustdoc`,
   `feature-on:clippy`, and `feature-on:doc`, in registry order.
   It keeps workspace commands, ignores changed paths and package narrowing,
   and resolves no merge base. It cannot combine with `--full` or `--base`.
-  `--quick --list` prints those ten rows and runs nothing.
+  `--quick --list` prints those nine rows and runs nothing.
 - `--no-suites` selects `doctest` and `feature-on:doctest` in place of `test`
   and `feature-on:test`, and neither when no selected package has a library
   target. It never selects
@@ -450,14 +422,14 @@ python3 -m venv .venv && .venv/bin/python -m pip install --require-hashes -r .gi
 
 Outside `--quick`, the changed set is the union of the paths that differ from the merge base and
 the paths that `git status` lists. It includes untracked and deleted files.
-Every run except `--quick` includes the four always gates: `docs-style`, `install-surface`,
-`gate-tool-versions`, and `docs-reads`. Each path selects the gates of every scope class it
+Every run except `--quick` includes the three always gates: `docs-style`, `install-surface`,
+and `gate-tool-versions`. Each path selects the gates of every scope class it
 matches:
 
 - A file that the install surface check reads, as its `is_scanned` function
   decides, selects that check's self-test, which injects violations into
   copies of those files. A deleted path counts too.
-- Any other docs file adds no gates beyond the four always gates. Directory
+- Any other docs file adds no gates beyond the three always gates. Directory
   scopes also apply to Markdown files.
 - A fragment under `changelog.d/`, the changelog utility, or its test selects
   `changelog` and `self-test:test-changelog.py`.
@@ -524,11 +496,10 @@ table for the pull request description and a summary line:
 - `python3 .github/scripts/check-docs-style.py`: exit 0
 - `python3 .github/scripts/check-install-surface.py`: exit 0
 - `bash .github/scripts/check-gate-tool-versions.sh`: exit 1
-- `python3 .github/scripts/check-docs-reads.py`: exit 0
 - `actionlint`: unavailable (actionlint: brew install actionlint, or the <version> release archive for your platform (actionlint_<version>_<os>_<arch>.tar.gz))
 - `.github/scripts/test-mpp-interop.sh`: not run (--full; needs Node <version> and Corepack)
 - `.github/scripts/test-sdk-v17-interop.sh`: not run (--full; needs Node <version> and Corepack)
-preflight: 4 gates run, 1 failed, 1 unavailable
+preflight: 3 gates run, 1 failed, 1 unavailable
 ```
 
 A gate that ran reads `exit <n>`. The two interop harnesses read `not run`
@@ -541,9 +512,9 @@ or, without `--full` or `--quick`, an install surface check that Python cannot l
 The registry, in run order, with what selects each gate. `--full` selects every
 gate except `shellcheck-changed`, which needs a changed shell script, and the
 two doctest rows, which need `--no-suites`.
-`--quick` selects only the ten rows listed above, independently of these triggers.
+`--quick` selects only the nine rows listed above, independently of these triggers.
 
-1. `docs-style`, `install-surface`, `gate-tool-versions`, and `docs-reads`: every run except `--quick`.
+1. `docs-style`, `install-surface`, and `gate-tool-versions`: every run except `--quick`.
    `changelog` and its self-test `test-changelog.py`: a change under
    `changelog.d/` or to `changelog.py`. A change to the self-test also runs
    `changelog`.
@@ -588,10 +559,6 @@ two doctest rows, which need `--no-suites`.
    - `test-check-production-surface.py`: `check-production-surface.py`
    - `test-check-test-results.py` and its separate `--mutations` row:
      `check-test-results.py`, `ci.yml`, or `release-rehearsal.yml`
-   - `test-check-docs-reads.py`: `check-docs-reads.py` or `docs_paths.py`
-   - `test-maintenance-docs.py`: `README.md`, this guide, `docs/mcp.md`, the skill's
-     `troubleshooting.md` and `mcp-tools.md`, and `CHANGELOG.md`.
-     Its inputs also include MCP's `transaction_status.rs` and approval-remote's `Cargo.toml`.
    - `test-check-docs-style.py` and its separate `--mutations` row:
      `check-docs-style.py`
    - `test-check-gate-tool-versions.sh`: `check-gate-tool-versions.sh`
@@ -683,7 +650,7 @@ two doctest rows, which need `--no-suites`.
 19. `interop:mpp` and `interop:sdk-v17`: `--full` only.
 
 `test-preflight.sh` exercises the source and archive modes of `package-skill.sh`.
-`release-preflight-version-check.sh` and `run-docs-tests.py` have no self-test.
+`release-preflight-version-check.sh` has no self-test.
 The preflight runs the workflow checks with `python3`, which needs PyYAML importable, for example from
 the `.venv` virtual environment of the PyYAML install command.
 
@@ -776,8 +743,7 @@ delivery arrays may be absent or empty. Pending and not-applicable cells remain 
 An empty reference set needs an explicit listing file or workspace listing;
 otherwise validation fails before Cargo can select an unrestricted workspace.
 
-The offline shards and `test-extra` share the `test` cache that `docs-tests`
-restores. Only offline shard 1 saves it, on pushes; `test-extra` only restores.
+The offline shards and `test-extra` share the `test` cache. Only offline shard 1 saves it, on pushes; `test-extra` only restores.
 All feature-on build jobs share the `feature-on` cache. Only feature-on shard 1
 saves it, on pushes; the feature-on clippy, rustdoc, and extra jobs only restore.
 Release-shape uses its own `release-shape` prefix and shared key. Pull requests

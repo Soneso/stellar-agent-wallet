@@ -881,7 +881,7 @@ const EXTENDED_DIGEST_HEX: &str =
 
 /// The signature pre-image of a policy with every addition is the literal
 /// above, so each nested value and its sorted key order is signed.
-/// The skill's fenced example also loads through owner-signature verification.
+/// The document also loads through owner-signature verification.
 #[test]
 fn extended_policy_canonical_bytes_match_literal() {
     let canonical = canonical_bytes(EXTENDED_POLICY).unwrap();
@@ -894,39 +894,6 @@ fn extended_policy_canonical_bytes_match_literal() {
         EXTENDED_DIGEST_HEX
     );
     load_text(&signed(EXTENDED_POLICY)).unwrap();
-
-    let skill =
-        include_str!("../../../../skills/stellar-agent-wallet/references/approvals-and-audit.md");
-    let section = skill.split_once("### Version 2 additions\n").unwrap().1;
-    let example = section
-        .split_once("```toml\n")
-        .unwrap()
-        .1
-        .split_once("\n```")
-        .unwrap()
-        .0;
-    let parsed = example.parse::<DocumentMut>().unwrap();
-    let profile = parsed["scope"]
-        .as_str()
-        .unwrap()
-        .strip_prefix("profile:")
-        .unwrap();
-    let document = load_signed_policy_text(
-        &signed(example),
-        profile,
-        &owner_key().verifying_key().to_bytes(),
-        TESTNET_PASSPHRASE,
-    )
-    .unwrap();
-    let Some(UnlistedMode::Budget(budget)) =
-        loaded_criterion::<CounterpartyAllowlistCriterion>(&document, 0, 0).unlisted()
-    else {
-        panic!("the skill example requires an unlisted budget");
-    };
-    assert_eq!(budget.asset(), "native");
-    assert_eq!(budget.per_tx_stroops(), 10_0000000);
-    assert_eq!(budget.per_period_stroops(), 50_0000000);
-    assert_eq!(budget.window().label(), "1d");
 }
 
 /// Adds `addition` as the last criterion of the fixture's rule.

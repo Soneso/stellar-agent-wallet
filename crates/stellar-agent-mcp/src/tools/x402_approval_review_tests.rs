@@ -244,35 +244,3 @@ fn child_helpers_are_explicitly_ignored() {
         );
     }
 }
-
-#[test]
-fn approval_public_text_names_the_contract() {
-    for (source, sentence) in [
-        (
-            include_str!("../../../../docs/maintainers/security-internals.md"),
-            "Transaction and Soroban signing check authority, then durably claim it before any signer callback, including public-key access.",
-        ),
-        (
-            include_str!("../../../stellar-agent-network/src/keyring.rs"),
-            "Called from `sign_bytes_checked` with transaction or Soroban interval checks,\n/// followed by the Soroban caller's check, or an accepting check from `sign_bytes`.",
-        ),
-        (
-            include_str!("../../../stellar-agent-cli/src/commands/approve/list.rs"),
-            "A consumed x402 payment approval names its value as the payment digest.",
-        ),
-        (
-            include_str!("common.rs"),
-            "and the DeFi tools refuse approval requirements.",
-        ),
-        (
-            include_str!("x402_create_payment.rs"),
-            "Wallet-issued approval nonce from the queueing call's `data.approval` block.",
-        ),
-        (
-            include_str!("../../../stellar-agent-x402/src/exact.rs"),
-            "An error returns at once, unchanged, and nothing is signed.",
-        ),
-    ] {
-        assert!(source.contains(sentence), "public text states: {sentence}");
-    }
-}

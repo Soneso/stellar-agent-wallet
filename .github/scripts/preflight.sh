@@ -10,7 +10,7 @@
 #                 neither exists.
 #   --full        Selects every gate, with workspace Cargo commands. The
 #                 doctest rows need --no-suites.
-#   --quick       Selects ten checks with workspace commands, without a diff
+#   --quick       Selects nine checks with workspace commands, without a diff
 #                 or merge base. Cannot combine with --full or --base.
 #   --no-suites   Selects doctest and feature-on:doctest in place of test
 #                 and feature-on:test, and neither when no selected package
@@ -40,7 +40,7 @@
 #              deny.toml; it selects machete, as CI does for Rust inputs
 #
 # Outside --quick, a docs path outside the surface scope adds no gates beyond
-# the four always gates. Directory scopes also apply to Markdown files. A path under interop/
+# the three always gates. Directory scopes also apply to Markdown files. A path under interop/
 # adds no gate of its own; the interop harnesses run under --full.
 # select_for_path holds the triggers, and plan_surface_self_test the trigger
 # of the surface scope. Every trigger of workflow-invariants also selects the
@@ -134,7 +134,6 @@ PYFEATURES
 docs-style	python3 .github/scripts/check-docs-style.py	-	install-surface.yml	install-surface	Check the docs style
 install-surface	python3 .github/scripts/check-install-surface.py	-	install-surface.yml	install-surface	Check the install surface
 gate-tool-versions	bash .github/scripts/check-gate-tool-versions.sh	-	install-surface.yml	install-surface	Check the gate tool versions
-docs-reads	python3 .github/scripts/check-docs-reads.py	-	ci.yml	release-contracts	Check the documentation reads
 changelog	python3 .github/scripts/changelog.py check	-	changelog.yml	changelog	Check changelog fragments
 self-test:test-changelog.py	python3 .github/scripts/test-changelog.py	-	changelog.yml	changelog	Test changelog fragments
 actionlint	actionlint	actionlint	install-surface.yml	install-surface	Check workflows
@@ -155,8 +154,6 @@ self-test:test-install-packages.py	python3 .github/scripts/test-install-packages
 self-test:test-check-production-surface.py	python3 .github/scripts/test-check-production-surface.py	-	ci.yml	release-contracts	Self-test the production surface check
 self-test:test-check-test-results.py	python3 .github/scripts/test-check-test-results.py	-	ci.yml	release-contracts	Self-test the test result check
 self-test:test-check-test-results.py-mutations	python3 .github/scripts/test-check-test-results.py --mutations	-	ci.yml	release-contracts	Self-test the test result check
-self-test:test-check-docs-reads.py	python3 .github/scripts/test-check-docs-reads.py	-	ci.yml	release-contracts	Self-test the documentation read check
-self-test:test-maintenance-docs.py	python3 .github/scripts/test-maintenance-docs.py	-	ci.yml	release-contracts	Self-test maintenance documentation
 self-test:test-check-docs-style.py	python3 .github/scripts/test-check-docs-style.py	-	install-surface.yml	install-surface	Self-test Python checks on Python 3.13
 self-test:test-check-docs-style.py-mutations	python3 .github/scripts/test-check-docs-style.py --mutations	-	install-surface.yml	install-surface	Self-test Python checks on Python 3.13
 self-test:test-check-gate-tool-versions.sh	bash .github/scripts/test-check-gate-tool-versions.sh	-	install-surface.yml	install-surface	Self-test the gate tool version check
@@ -373,10 +370,6 @@ is_invariant_script() {
 # that still exists.
 select_self_tests() {
   case "$1" in
-    README.md | docs/maintainers/building.md | docs/mcp.md | skills/stellar-agent-wallet/references/troubleshooting.md | skills/stellar-agent-wallet/references/mcp-tools.md | crates/stellar-agent-mcp/src/tools/transaction_status.rs | crates/stellar-agent-approval-remote/Cargo.toml)
-      select_gate self-test:test-maintenance-docs.py ;;
-  esac
-  case "$1" in
     .github/scripts/package-skill.sh | .github/scripts/check-packaged-markers.sh | .github/scripts/rebuild-vendored-wasm.sh | .github/scripts/check-no-direct-sasignersetbaselined-emit.sh | .github/scripts/preflight.sh | .github/scripts/release/verify-archive.sh | .github/scripts/release/verify-install.sh)
       select_gate self-test:test-shell-exit-sentinels.py ;;
     .github/scripts/test-check-binary-marker.sh | .github/scripts/test-shell-exit-sentinels.py)
@@ -394,7 +387,6 @@ select_self_tests() {
       select_gate self-test:test-check-test-results.py
       select_gate self-test:test-check-test-results.py-mutations
       ;;
-    .github/scripts/check-docs-reads.py) select_gate self-test:test-check-docs-reads.py ;;
     .github/scripts/check-docs-style.py)
       select_gate self-test:test-check-docs-style.py
       select_gate self-test:test-check-docs-style.py-mutations
@@ -410,7 +402,8 @@ select_self_tests() {
     .github/scripts/check-proof-matrix.py) select_gate self-test:test-check-proof-matrix.py ;;
     .github/scripts/check-ref-on-main.sh) select_gate self-test:test-check-ref-on-main.sh ;;
     .github/scripts/check-run-evidence.py) select_gate self-test:test-check-run-evidence.py ;;
-    .github/scripts/classify-docs-only.py) select_gate self-test:test-classify-docs-only.py ;;
+    .github/scripts/classify-docs-only.py | .github/scripts/docs_paths.py)
+      select_gate self-test:test-classify-docs-only.py ;;
     .github/scripts/classify-self-tests.py) select_gate self-test:test-classify-self-tests.py ;;
     .github/scripts/changed_paths.py)
       select_gate self-test:test-classify-docs-only.py
@@ -419,9 +412,6 @@ select_self_tests() {
       select_gate self-test:test-ci-result.py
       select_gate self-test:test-ci-result.py-mutations
       ;;
-    .github/scripts/docs_paths.py)
-      select_gate self-test:test-classify-docs-only.py
-      select_gate self-test:test-check-docs-reads.py ;;
     .github/scripts/check-workflow-invariants.py) select_gate self-test:test-check-workflow-invariants.py ;;
     .github/scripts/compare-crate-sums.py) select_gate self-test:test-compare-crate-sums.py ;;
     .github/scripts/preflight.sh | .github/scripts/package-skill.sh) select_gate self-test:test-preflight.sh ;;
@@ -913,7 +903,7 @@ plan() {
   SELECTED=""
   LIBRARY_DOCTESTS=1
   if [ "$quick" -eq 1 ]; then
-    for id in docs-style install-surface docs-reads changelog feature-discipline \
+    for id in docs-style install-surface changelog feature-discipline \
       fmt clippy rustdoc feature-on:clippy feature-on:doc; do
       select_gate "$id"
     done
@@ -926,7 +916,6 @@ plan() {
   select_gate docs-style
   select_gate install-surface
   select_gate gate-tool-versions
-  select_gate docs-reads
   while IFS= read -r -d '' path; do
     select_for_path "$path"
   done <"$SCRATCH/changed"

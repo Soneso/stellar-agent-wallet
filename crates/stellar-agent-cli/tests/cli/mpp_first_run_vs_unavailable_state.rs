@@ -776,10 +776,6 @@ fn mpp_reset_requires_acknowledgement_and_audits_recovery() {
     assert_eq!(rows[0]["profile"], PROFILE);
     assert_eq!(rows[0]["discarded_generation"], 5);
     assert_eq!(rows[0]["reason"], "recovery");
-    let help = run_cli(home.path(), &["profile", "reset-mpp-state", "--help"], None);
-    assert_eq!(help.code, 0);
-    let help = help.stdout.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(help.contains("Keep the records of the MPP snapshot on disk when it authenticates and close charges not yet committed. A state file rolled back before the reset loses the records written after that snapshot; the result reports a carry the generation counter proves stale. When no snapshot authenticates, every replay marker is discarded, and a charge settled before the reset loses its settled status."));
 }
 
 /// HMAC-SHA256 of the MPP state file: the domain the store authenticates

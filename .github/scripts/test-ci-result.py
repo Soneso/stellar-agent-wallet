@@ -20,7 +20,7 @@ SCRIPT = Path(__file__).with_name("ci-result.py")
 spec = importlib.util.spec_from_file_location("ci_result", SCRIPT)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
-DOCS_REQUIRED = {"changes", "docs-tests", "feature-discipline", "release-contracts", "workflow-selftests"}
+DOCS_REQUIRED = {"changes", "feature-discipline", "release-contracts", "workflow-selftests"}
 RUST_JOBS = {
     "fmt", "clippy", "doc", "test", "test-extra", "feature-on-clippy",
     "feature-on-doc", "feature-on-test", "feature-on-test-extra",
@@ -84,15 +84,14 @@ def build_cases():
     sharded = {"test", "test-extra", "feature-on-test", "feature-on-test-extra"}
     assert module.EXPECTED_JOBS == {
         "changes", "fmt", "clippy", "doc", "test", "test-extra", "feature-on-clippy",
-        "feature-on-doc", "feature-on-test", "feature-on-test-extra", "docs-tests",
+        "feature-on-doc", "feature-on-test", "feature-on-test-extra",
         "feature-discipline", "release-shape", "inbox-js", "mpp-interop", "sdk-v17-interop",
         "release-contracts", "workflow-selftests", "windows-storage", "windows-libraries", "windows-console",
         "windows-gates",
         "platform-keyring", "deploy-scripts", "machete", "deny",
     }, "final jobs differ from aggregate"
     assert module.WINDOWS_GATES_JOBS == set(WINDOWS_GATES_JOBS), "Windows gate jobs differ from aggregate"
-    full = {job: {"result": "skipped" if job == "docs-tests" else "success"}
-            for job in module.EXPECTED_JOBS}
+    full = {job: {"result": "success"} for job in module.EXPECTED_JOBS}
     docs = {job: {"result": "success" if job in DOCS_REQUIRED else "skipped"}
             for job in module.EXPECTED_JOBS}
     no_rust = no_rust_needs()
@@ -111,7 +110,6 @@ def build_cases():
     for label, base, mode, job, result in [
         ("docs job ran", docs, "true", "fmt", "success"),
         ("full required job skipped", full, "false", "fmt", "skipped"),
-        ("docs-tests ran in full", full, "false", "docs-tests", "success"),
         ("cancelled job", full, "false", "test", "cancelled"),
         ("failed job", full, "false", "test", "failure"),
         ("changes failed", full, "false", "changes", "failure"),
@@ -134,7 +132,6 @@ def build_cases():
         *((f"dispatch windows {job} failed", dict(full, **{job: {"result": "failure"}}), dispatch, 1)
           for job in WINDOWS_JOBS),
         ("dispatch required job skipped", dict(full, test={"result": "skipped"}), dispatch, 1),
-        ("dispatch runs docs-tests", dict(full, **{"docs-tests": {"result": "success"}}), dispatch, 1),
     ])
     cases = [(label, needs, mode, "false" if mode == "true" else "true",
               "false" if mode == "true" else "true", expected)
@@ -210,8 +207,7 @@ def run_case(script, case):
                 assert f"{job}: skipped: ok: windows_gates=false requires skipped" in result.stdout, result.stdout
         if label == "full success":
             for job in module.EXPECTED_JOBS - {"changes"} - set(WINDOWS_GATES_JOBS):
-                state = "skipped" if job == "docs-tests" else "success"
-                assert (f"{job}: {state}: ok: docs_only=false, rust_inputs=true requires {state}"
+                assert (f"{job}: success: ok: docs_only=false, rust_inputs=true requires success"
                         in result.stdout), result.stdout
             for job in WINDOWS_GATES_JOBS:
                 assert f"{job}: success: ok: windows_gates=true requires success" in result.stdout, result.stdout

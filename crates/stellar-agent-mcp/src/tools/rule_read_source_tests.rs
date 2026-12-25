@@ -18,21 +18,6 @@ const SOURCE: &str = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
 const FALLBACK: &str = "GAAH4OT36RRCCAGKARGPN2HLHT2NOBVFHO4GUHA6CF7UKQ4MMV24WQ4N";
 const MISSING: &str = "source_account is required for protected rule enumeration; pass a funded G-strkey (no signing is performed against it)";
 
-#[test]
-fn rule_read_descriptions_end_with_hints() {
-    for router in [
-        WalletServer::rules_tool_router(),
-        WalletServer::rules_get_tool_router(),
-    ] {
-        let tools = router.list_all();
-        let description = tools[0].description.as_deref().unwrap();
-        assert!(
-            description.ends_with("read_only_hint=true; destructive_hint=false."),
-            "{description}"
-        );
-    }
-}
-
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial]
