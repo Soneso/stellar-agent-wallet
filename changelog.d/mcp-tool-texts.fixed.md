@@ -1,0 +1,1 @@
+- The description of `stellar_sep24_interactive_url` names the fields `deposit_hint` and `claimable_balances_ok`. The error for an amount without a unit asks for the asset code and no longer recommends a bare number, which is refused.

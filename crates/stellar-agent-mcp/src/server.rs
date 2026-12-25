@@ -81,6 +81,7 @@ use serde_json::json;
 use stellar_agent_core::profile::name::OWNER_KEY_SERVICE_PREFIX;
 use stellar_agent_core::{
     audit_log::BindingCheck,
+    observability::redact::untrusted_display_bounded,
     policy::{BuildRegistryError, PolicyEngine, ToolDescriptor, ToolValueKind},
     profile::halt::{self, HaltState},
     profile::loader,
@@ -91,6 +92,7 @@ use stellar_agent_network::CounterpartyResolver;
 use stellar_agent_network::counterparty::resolver_for_profile;
 use stellar_agent_network::keyring::{KeyringOperation, map_keyring_operation_error};
 use stellar_agent_nonce::{NonceMint, ReplayWindow};
+use stellar_agent_toolsets_runtime::{matrix::resolve_action, resolve_gated_action};
 use tokio::sync::Mutex as TokioMutex;
 
 use crate::tools::common::{ToolCatalogueAdapter, build_tool_registry};
@@ -234,6 +236,26 @@ fn fixed_argument_refusal(
         return result;
     }
     argument_refusal(tool)
+}
+
+/// The tool result for arguments of `tool` with the unknown `field`. The client
+/// chose that name, so it is escaped and bounded.
+fn unknown_field_result(
+    tool: &str,
+    field: &str,
+    allowed: Option<&rmcp::model::JsonObject>,
+) -> rmcp::model::CallToolResult {
+    let field = untrusted_display_bounded(field.as_bytes());
+    let fields = match allowed.filter(|allowed| !allowed.is_empty()) {
+        Some(allowed) => {
+            let names: Vec<&str> = allowed.keys().map(String::as_str).collect();
+            format!("allowed fields: {}", names.join(", "))
+        }
+        None => "takes no fields".to_owned(),
+    };
+    rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(format!(
+        "{tool}: unknown field \"{field}\"; {fields}"
+    ))])
 }
 
 /// The fixed tool result for arguments of `tool` with a missing field or a
@@ -1158,7 +1180,30 @@ impl WalletServer {
         router.merge(Self::rules_get_tool_router());
         // Agent-proposed context rules.
         router.merge(Self::rule_create_tool_router());
+        for route in router.map.values_mut() {
+            Arc::make_mut(&mut route.attr.input_schema)
+                .insert("additionalProperties".to_owned(), false.into());
+        }
         router
+    }
+
+    /// The refusal of `arguments` with a field that the input schema of `tool`
+    /// does not name. An unregistered `tool` gets none; the router refuses it.
+    fn unknown_field_refusal(
+        &self,
+        tool: &str,
+        arguments: Option<&rmcp::model::JsonObject>,
+    ) -> Option<rmcp::model::CallToolResult> {
+        let allowed = self
+            .tool_router
+            .get(tool)?
+            .input_schema
+            .get("properties")
+            .and_then(serde_json::Value::as_object);
+        let field = arguments?
+            .keys()
+            .find(|field| allowed.is_none_or(|allowed| !allowed.contains_key(*field)))?;
+        Some(unknown_field_result(tool, field, allowed))
     }
 }
 
@@ -1554,7 +1599,8 @@ impl ServerHandler for WalletServer {
     /// Dispatches one `tools/call` request.
     ///
     /// Every tool call passes here. Applicable build refusal precedes the halt
-    /// check. A halt or unreadable marker refuses before any keyring access. A toolset call uses the
+    /// check. A halt or unreadable marker refuses before any keyring access. An
+    /// unknown field refuses next, before the tool's handler. A toolset call uses the
     /// descriptor of the tool its action routes to. The server checks before
     /// dispatch. The toolset handler checks the routed action again before its
     /// gates. The marker and on-disk profile are read at each check, so a halt
@@ -1573,6 +1619,21 @@ impl ServerHandler for WalletServer {
             self.registered_tool_name(&request.name),
             Some(self.registered_tool_name(&checked)),
         ) {
+            return Ok(refusal.into());
+        }
+        let arguments = request.arguments.as_ref();
+        // An action outside both matrices, or `args` that is no object, passes
+        // on to the refusal of the dispatcher.
+        let routed = (request.name == ROUTED_HALT_CHECK_TOOL)
+            .then(|| resolve_action(&checked).or_else(|_| resolve_gated_action(&checked)))
+            .and_then(Result::ok);
+        if let Some(refusal) = self
+            .unknown_field_refusal(&request.name, arguments)
+            .or_else(|| {
+                let (action, _) = routed?;
+                self.unknown_field_refusal(action, arguments?.get("args")?.as_object())
+            })
+        {
             return Ok(refusal.into());
         }
         let tool = request.name.clone();
@@ -2871,7 +2932,7 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
-    async fn transport_entry_precedes_deserialization() {
+    async fn transport_entry_precedes_the_argument_checks() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
@@ -2894,20 +2955,33 @@ pub(crate) mod tests {
             &stellar_agent_core::profile::halt::HaltMarker::now(None).unwrap(),
         )
         .unwrap();
-        let response = call_over_transport(server, "stellar_pay", serde_json::json!({})).await;
-        assert!(
-            response.get("error").is_none(),
-            "admission must precede argument deserialization: {response}"
-        );
-        let result = serde_json::from_value(response["result"].clone()).unwrap();
-        assert_eq!(
-            crate::tools::common::assert_business_envelope(&result).0,
-            if stellar_agent_core::build_info::MAINNET_WRITE {
-                "profile.halted"
-            } else {
-                "network.mainnet_write_forbidden"
-            }
-        );
+        for (tool, arguments) in [
+            ("stellar_pay", serde_json::json!({})),
+            ("stellar_pay", serde_json::json!({ "memo": "invoice-42" })),
+            (
+                "stellar_toolset_invoke",
+                serde_json::json!({
+                    "toolset": "any-toolset",
+                    "action": "stellar_pay",
+                    "args": { "memo": "invoice-42" },
+                }),
+            ),
+        ] {
+            let response = call_over_transport(server.clone(), tool, arguments).await;
+            assert!(
+                response.get("error").is_none(),
+                "admission must precede the argument checks: {response}"
+            );
+            let result = serde_json::from_value(response["result"].clone()).unwrap();
+            assert_eq!(
+                crate::tools::common::assert_business_envelope(&result).0,
+                if stellar_agent_core::build_info::MAINNET_WRITE {
+                    "profile.halted"
+                } else {
+                    "network.mainnet_write_forbidden"
+                }
+            );
+        }
     }
 
     #[test]

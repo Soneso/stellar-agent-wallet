@@ -462,7 +462,6 @@ fn approval_status_metadata_and_schema() {
         1,
         "chain comes only from the profile"
     );
-    assert_eq!(tool.input_schema["additionalProperties"], false);
     assert!(
         serde_json::from_value::<ApprovalStatusArgs>(
             json!({"approval_id":"x", "chain_id":"stellar:testnet"})

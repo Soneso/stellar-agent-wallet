@@ -433,10 +433,14 @@ async fn cli_and_mcp_authorization_fingerprint_and_preview_match() {
     );
 }
 
-/// Prepares one charge and returns the data of the prepare answer.
-async fn prepare(server: &WalletServer, profile_name: &str, round: u8) -> serde_json::Value {
+/// Prepares `input` and returns the data of the prepare answer.
+async fn prepare(
+    server: &WalletServer,
+    profile_name: &str,
+    input: ChallengeInput,
+) -> serde_json::Value {
     let prepared = server
-        .call_stellar_mpp_charge_prepare(profile_name.to_owned(), challenge(round))
+        .call_stellar_mpp_charge_prepare(profile_name.to_owned(), input)
         .await
         .expect("prepare must not error at the protocol layer");
     let mut envelope = result_json(&prepared);
@@ -446,6 +450,13 @@ async fn prepare(server: &WalletServer, profile_name: &str, round: u8) -> serde_
         "prepare must succeed: {envelope}"
     );
     envelope["data"].take()
+}
+
+/// Asserts that `result` names the held lock.
+fn assert_locked(result: &rmcp::model::CallToolResult) {
+    let (code, message, _) = crate::common::assert_business_envelope(result);
+    assert_eq!(code, "mpp.state_unavailable");
+    assert_eq!(message, "The MPP state or the approval store is locked");
 }
 
 /// Commits the charge of one [`prepare`] answer.
@@ -474,7 +485,7 @@ async fn prepare_and_commit(
     profile_name: &str,
     round: u8,
 ) -> rmcp::model::CallToolResult {
-    let data = prepare(server, profile_name, round).await;
+    let data = prepare(server, profile_name, challenge(round)).await;
     commit(server, &data).await
 }
 
@@ -947,7 +958,7 @@ fn assert_withheld_after_booking(
 #[serial]
 async fn mpp_commit_failure_at_the_sign_call_records_signing() {
     let fixture = mpp_fixture("mpp-stage-signing", [0x71; 32], false, |r, _| r).await;
-    let data = prepare(&fixture.server, "mpp-stage-signing", 11).await;
+    let data = prepare(&fixture.server, "mpp-stage-signing", challenge(11)).await;
     let result = commit(&fixture.server, &data).await;
     let (code, _, _) = crate::common::assert_business_envelope(&result);
     assert_eq!(code, "mpp.signing_failed");
@@ -970,7 +981,7 @@ async fn mpp_commit_failure_at_the_send_records_resimulation() {
         r.failing_signed()
     })
     .await;
-    let data = prepare(&fixture.server, "mpp-stage-resim", 12).await;
+    let data = prepare(&fixture.server, "mpp-stage-resim", challenge(12)).await;
     let result = commit(&fixture.server, &data).await;
     let (code, _, _) = crate::common::assert_business_envelope(&result);
     assert_eq!(code, "mpp.simulation_failed");
@@ -996,7 +1007,7 @@ async fn mpp_commit_failure_at_the_send_records_resimulation() {
 #[serial]
 async fn mpp_commit_failure_before_the_sign_call_records_pre_signing() {
     let fixture = mpp_fixture("mpp-stage-pre", [0xa3; 32], true, |r, _| r).await;
-    let data = prepare(&fixture.server, "mpp-stage-pre", 13).await;
+    let data = prepare(&fixture.server, "mpp-stage-pre", challenge(13)).await;
 
     // The same profile, the same audit log and state, another signer.
     let mut other = fixture.profile.clone();
@@ -1096,7 +1107,7 @@ async fn mpp_withheld_row_write_failure_is_logged_and_the_primary_error_returned
 #[serial]
 async fn mpp_policy_denial_without_an_audit_key_answers_the_policy_code() {
     let mut fixture = mpp_fixture("mpp-stage-deny", [0xa6; 32], true, |r, _| r).await;
-    let data = prepare(&fixture.server, "mpp-stage-deny", 15).await;
+    let data = prepare(&fixture.server, "mpp-stage-deny", challenge(15)).await;
     let coord = &fixture.profile.audit_log_hash_chain_key_id;
     keyring_core::Entry::new(&coord.service, &coord.account)
         .expect("Entry::new")
@@ -1121,6 +1132,10 @@ async fn mpp_policy_denial_without_an_audit_key_answers_the_policy_code() {
 /// in the outbox and the attestation persisted after it. The commit's own
 /// acquisition, after it reads the approval, drains the row. The mock's handler
 /// for the signed re-simulation refuses unless the row is in the log.
+///
+/// While `approve` holds the approval store, the prepare and the commit name
+/// the lock. That commit spends its nonce and claims nothing, so preparing the
+/// same challenge again returns a nonce for the same approved authorization.
 #[tokio::test]
 #[serial]
 async fn mpp_commit_drains_a_queued_consent_row_before_the_signed_resimulation() {
@@ -1161,7 +1176,17 @@ async fn mpp_commit_drains_a_queued_consent_row_before_the_signed_resimulation()
     .set_password(&URL_SAFE_NO_PAD.encode(attestation_key))
     .expect("seed attestation key");
 
-    let data = prepare(&fixture.server, NAME, 16).await;
+    let store_path = approvals.path().join(format!("{NAME}.toml"));
+    let input = challenge(16);
+    let held = PendingApprovalStore::open(store_path.clone()).expect("approval store");
+    let refused = fixture
+        .server
+        .call_stellar_mpp_charge_prepare(NAME.to_owned(), input.clone())
+        .await
+        .expect("prepare must not error at the protocol layer");
+    assert_locked(&refused);
+    drop(held);
+    let data = prepare(&fixture.server, NAME, input.clone()).await;
     let approval_id = data["authorization"]["approval_id"]
         .as_str()
         .expect("the charge requires approval")
@@ -1179,7 +1204,6 @@ async fn mpp_commit_drains_a_queued_consent_row_before_the_signed_resimulation()
             .expect("writer cached");
 
     // `approve --id` beside this server: queue the row, then persist.
-    let store_path = approvals.path().join(format!("{NAME}.toml"));
     let mut store = PendingApprovalStore::open(store_path).expect("approval store");
     let entry = store.get(&approval_id).expect("pending entry").clone();
     let outbox = AuditOutbox::for_log(
@@ -1202,7 +1226,14 @@ async fn mpp_commit_drains_a_queued_consent_row_before_the_signed_resimulation()
         |_, _| Err("no grant".to_owned()),
     )
     .expect("approve");
+    assert_locked(&commit(&fixture.server, &data).await);
     drop(store);
+    let (code, _, _) =
+        crate::common::assert_business_envelope(&commit(&fixture.server, &data).await);
+    assert_eq!(code, "nonce.replayed");
+    let again = prepare(&fixture.server, NAME, input).await;
+    assert_eq!(again["authorization"], data["authorization"]);
+    let data = again;
     assert!(
         !std::fs::read_to_string(&fixture.profile.audit_log_path)
             .unwrap_or_default()

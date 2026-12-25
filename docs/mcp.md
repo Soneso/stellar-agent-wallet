@@ -2257,10 +2257,16 @@ use `{ "ok": true, "data", "request_id" }` with five exceptions.
 `stellar_toolset_list` returns a bare JSON array. `stellar_dex_trade`,
 `stellar_dex_quote`, `stellar_defindex_vault_deposit`, and
 `stellar_defindex_vault_withdraw` return a bare object carrying a `status`
-field. Arguments that do not match the tool's input schema (a missing or
-unknown field, or a field of the wrong type) return a tool result with
-`isError: true` and the text
+field.
+Arguments that do not match the tool's input schema return a tool result with
+`isError: true`. For a missing field or a field of the wrong type, the text is
 `<tool>: the arguments have a missing field or a field of the wrong type or value`.
+An unknown argument name refuses before that check, with the text
+`<tool>: unknown field "<name>"; allowed fields: <names>` or
+`<tool>: unknown field "<name>"; takes no fields`. In the `args` of a toolset
+call it refuses the same way, and `<tool>` is the routed tool.
+An unknown field inside an entry of `stellar_balances.assets` answers with the
+text for a wrong field.
 Some refusals use the JSON-RPC error channel instead of the envelope.
 Arguments that match the schema but fail a value check, and a `chain_id`
 mismatch, return JSON-RPC error -32602. The toolset capability refusals are

@@ -243,9 +243,15 @@ charge. This is a normal result. Correct the identifier or prepare a charge.
 exists and cannot be used. Its causes fall into two groups with different
 remedies. Store causes (an unreadable or unverifiable store, an unreadable
 state key over an existing store, a capacity ceiling) are
-operator problems. Retrying will not clear them. The exception is a
-concurrent update, whose message says the state changed during the update and
-asks for a retry; retry the call. Call causes (a malformed
+operator problems. Retrying will not clear them.
+Two refusals are exceptions, and each has its own
+message: a concurrent update says that the state changed during this update, and
+a held lock says that the MPP state or the approval store is locked. After
+either one refuses a commit, check the status of the authorization first. Over
+MCP the nonce of that commit is spent. Prepare the same challenge again only for
+a live authorization that is not claimed. Reconcile every uncertain or withheld
+outcome without signing again.
+Call causes (a malformed
 identifier, an input file that is not a bounded regular file) mean the call
 was wrong: correct it and retry. A malformed identifier answers this way on
 every store state, including a profile with no MPP state, so the answer never

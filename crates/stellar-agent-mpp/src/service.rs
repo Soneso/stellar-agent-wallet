@@ -1873,7 +1873,7 @@ mod tests {
             if code == "mpp.state_unavailable" {
                 assert_eq!(
                     error.message(),
-                    "MPP authorization state changed during this update; retry the operation"
+                    "MPP authorization state changed during this update"
                 );
             }
             assert_eq!(json!(state.load(id).expect("unchanged")), json!(pending));

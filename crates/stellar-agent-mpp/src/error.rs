@@ -1,5 +1,6 @@
 //! Stable, redacted MPP errors.
 
+use stellar_agent_core::approval::ApprovalError;
 use thiserror::Error;
 
 /// Stable MPP error code used by CLI and MCP adapters.
@@ -146,16 +147,36 @@ impl MppError {
         )
     }
 
-    /// The uniform refusal when MPP authorization state is unavailable.
+    /// The generic refusal when MPP authorization state is unavailable.
     ///
-    /// Shared across the store, service, CLI, and MCP adapters so one state
-    /// refusal cannot be distinguished from another by its text.
+    /// Shared across the store, service, CLI, and MCP adapters. A state
+    /// failure with its own remedy has its own text.
     #[must_use]
     pub const fn state_unavailable() -> Self {
         Self::new(
             MppErrorCode::StateUnavailable,
             "MPP authorization state is unavailable",
         )
+    }
+
+    /// The refusal when another holder has the lock of the MPP state or of the
+    /// approval store.
+    #[must_use]
+    pub const fn state_locked() -> Self {
+        Self::new(
+            MppErrorCode::StateUnavailable,
+            "The MPP state or the approval store is locked",
+        )
+    }
+
+    /// The refusal for `error` from opening the approval store:
+    /// [`Self::state_locked`] for a held lock, and `fallback` otherwise.
+    #[must_use]
+    pub fn approval_store_refusal(error: &ApprovalError, fallback: Self) -> Self {
+        match error {
+            ApprovalError::WriterLocked => Self::state_locked(),
+            _ => fallback,
+        }
     }
 
     /// The refusal when MPP charge is invoked on a network other than Stellar
@@ -279,6 +300,11 @@ mod tests {
                 MppError::state_unavailable(),
                 "mpp.state_unavailable",
                 "MPP authorization state is unavailable",
+            ),
+            (
+                MppError::state_locked(),
+                "mpp.state_unavailable",
+                "The MPP state or the approval store is locked",
             ),
             (
                 MppError::network_forbidden(),

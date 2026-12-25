@@ -830,7 +830,7 @@ fn render_profile_error(error: &MppProfileError) -> i32 {
 fn approval_store(profile_name: &str) -> Result<PendingApprovalStore, MppError> {
     let root = default_approval_dir().map_err(|_| MppError::state_unavailable())?;
     PendingApprovalStore::open(root.join(format!("{profile_name}.toml")))
-        .map_err(|_| MppError::state_unavailable())
+        .map_err(|error| MppError::approval_store_refusal(&error, MppError::state_unavailable()))
 }
 
 fn read_authorize_input(args: &MppAuthorizeArgs) -> Result<ChallengeInput, MppError> {
@@ -1955,7 +1955,8 @@ pub(in crate::commands) mod tests {
     }
 
     /// A consent row queued while this process held the writer is in the log
-    /// when the signed entry reaches the RPC.
+    /// when the signed entry reaches the RPC. While the approval store is held,
+    /// the commit names the lock.
     #[tokio::test]
     #[serial_test::serial]
     async fn cli_commit_drains_a_queued_consent_row_before_the_signed_resimulation() {
@@ -2026,6 +2027,13 @@ pub(in crate::commands) mod tests {
             |_, _| Err("no grant".to_owned()),
         )
         .expect("approve");
+        assert_eq!(commit(&case.profile, NAME, &state, &record).await, 1);
+        let refused = last_rendered();
+        assert_eq!(refused["error"]["code"], "mpp.state_unavailable");
+        assert_eq!(
+            refused["error"]["message"],
+            "The MPP state or the approval store is locked"
+        );
         drop(approvals);
 
         let code = commit(&case.profile, NAME, &state, &record).await;

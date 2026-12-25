@@ -1694,12 +1694,14 @@ mod tests {
     fn bare_number_inputs_give_correct_error() {
         // "100" and "100.0" are bare numbers with no unit label.
         for input in &["100", "100.0", "-5"] {
+            let error = StellarAmount::parse_with_unit(input).unwrap_err();
             assert!(
-                matches!(
-                    StellarAmount::parse_with_unit(input),
-                    Err(ValidationError::AmountUnitsRequired),
-                ),
+                matches!(error, ValidationError::AmountUnitsRequired),
                 "expected AmountUnitsRequired for bare '{input}'"
+            );
+            assert_eq!(
+                error.to_string(),
+                "amount must be a decimal number, a space and the asset code (e.g. '100 XLM')"
             );
         }
     }
