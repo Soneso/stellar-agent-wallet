@@ -342,6 +342,14 @@ for (const action of ["challenge", "assertion"]) {
     assert.notEqual(page.byId["presence-reject"].disabled, true);
   });
 }
+test("a busy wallet shows its message and leaves Approve enabled", async () => {
+  const message = "The wallet is busy with another request; try again.";
+  const page = consentPage({ mode: "inbox", replies: { assertion: () => jsonReply(503, { error: "store_busy", message, retriable: true }) } });
+  page.run("./presence.js");
+  await page.byId["presence-approve"].listeners.click[0]({ isTrusted: true });
+  assert.equal(page.byId["presence-result"].textContent, message);
+  assert.equal(page.byId["presence-approve"].disabled, false);
+});
 test("a cancel reply without a JSON body shows the ended session", async () => {
   const page = consentPage({ replies: { cancel: () => bareReply(404) } });
   page.run("./presence.js");

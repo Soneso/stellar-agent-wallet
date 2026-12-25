@@ -115,10 +115,10 @@ pub use templates::{
 };
 pub use web::APP_SHARED_JS;
 
-// Session primitives and the decision response reused as-is by
+// Session primitives and the decision and busy responses reused as-is by
 // `stellar-agent-approval-remote`.
 pub use auth::{CSRF_HEADER_NAME, OpaqueToken, compute_csrf, session_cookie_value, verify_csrf};
-pub use routes::outcome_to_response;
+pub use routes::{STORE_BUSY_MESSAGE, outcome_to_response, store_busy};
 
 use auth::{AuthState, SessionPurpose};
 

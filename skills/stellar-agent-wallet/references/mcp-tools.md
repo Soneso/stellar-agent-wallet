@@ -1404,7 +1404,7 @@ authenticated tool it also runs the SEP-10 exchange. Each authorization the
 signing call mints lasts at most 120 seconds. Supplying only one approval
 argument returns `policy.approval_required`, or `policy.approval_rejected` for a
 live rejection without the attestation. Under RequireApproval, call 2
-requires the CLI-issued attestation alongside its approval nonce.
+requires the attestation of its approval alongside its approval nonce.
 
 Under its `business_id`, the signing call records the attempt as `sending` before the
 signature and its exposure before the signed re-simulation.
@@ -1431,10 +1431,10 @@ sends no simulation or SEP-10 request, and performs no signing.
 Under RequireApproval, call 1 returns `data.approval` without a payment payload. Its fields are
 `approval_nonce`, `profile`, `chain_id`, `expires_at_unix_ms`, `reason`,
 `endpoint_host`, `signer`, `summary`, and `instructions`. `summary` contains
-`payTo`, `amount`, and `asset`. Approve x402 payments through
-`stellar-agent approve --id <nonce> --profile <name>`. A protected profile uses the local
-browser or inbox; standard-testnet x402 uses the terminal command. On a protected profile, remote
-approval runs only at the signed approval origin. Without one, `approve serve
+`payTo`, `amount`, and `asset`. The operator approves x402 payments like every other
+payment. On standard testnet that is `stellar-agent approve --id <nonce> --profile <name>`,
+the local inbox, or the remote inbox. A protected profile uses the local browser or inbox. On a
+protected profile, remote approval runs only at the signed approval origin. Without one, `approve serve
 --remote` refuses there with
 `approval.presence_remote_unsupported`. For an
 x402 payment, `stellar-agent approve` shows the payee, amount, and asset, and a

@@ -945,11 +945,11 @@ pub enum ConsentAuthorization<'a> {
 /// - Approval: a key-length mismatch (`approval.key_length_error`), a hash-decode
 ///   failure (`approval.sha256_hex_error`), a binding mismatch
 ///   (`approval.binding_mismatch`), or an unattestable `entry.kind`
-///   (`approval.wrong_kind`). A standard x402 payment approval from any surface
-///   other than [`Surface::Cli`] also refuses with `approval.wrong_kind`.
+///   (`approval.wrong_kind`).
 /// - A classic entry whose stored digest disagrees with its envelope or whose
-///   envelope does not decode, or a rule proposal whose terms disagree with its
-///   digest (`approval.entry_inconsistent`). `ApprovalKind::Rejected` and
+///   envelope does not decode, an x402 payment whose invocation is not a token
+///   transfer, or a rule proposal whose terms disagree with its digest
+///   (`approval.entry_inconsistent`). `ApprovalKind::Rejected` and
 ///   `ApprovalKind::Consumed` are tombstones and can never be attested.
 /// - A stored destination refused by [`super::verify_stored_destination`]
 ///   (`approval.entry_inconsistent`), before authorization dispatch or any row
@@ -1090,11 +1090,7 @@ fn attest_and_persist_impl<const STRICT: bool>(
             home_domain,
             ..
         } => {
-            if surface != Surface::Cli {
-                return Err(WalletError::Approval(ApprovalFailure::WrongKind {
-                    detail: "x402 payments require CLI approval".to_owned(),
-                }));
-            }
+            super::verify_entry_terms(&entry.kind)?;
             let chain: crate::profile::caip2::Caip2 = binding.chain_id.parse().map_err(|_| {
                 WalletError::Approval(ApprovalFailure::BindingMismatch {
                     detail: "approval chain is invalid".to_owned(),
@@ -1319,7 +1315,7 @@ fn attest_and_persist_impl<const STRICT: bool>(
                 detail: format!(
                     "attest_and_persist does not support {}, \
                      expected PaymentSimulated, ClaimSimulated, TrustlineSimulated, MppChargeSimulated, \
-                     ToolsetFirstInvokeGate, TrustlineClawbackOptIn, RuleProposalSimulated, or X402Payment (CLI only)",
+                     ToolsetFirstInvokeGate, TrustlineClawbackOptIn, RuleProposalSimulated, or X402Payment",
                     other.kind_name()
                 ),
             }));
@@ -2187,7 +2183,7 @@ mod tests {
             err.to_string(),
             "attest_and_persist does not support SignWithPasskey, expected PaymentSimulated, \
              ClaimSimulated, TrustlineSimulated, MppChargeSimulated, ToolsetFirstInvokeGate, \
-             TrustlineClawbackOptIn, RuleProposalSimulated, or X402Payment (CLI only)"
+             TrustlineClawbackOptIn, RuleProposalSimulated, or X402Payment"
         );
         assert!(!grant_persisted);
         assert!(consent_rows(&dir).is_empty());
@@ -3199,9 +3195,6 @@ mod tests {
             _ => panic!("HMAC kind"),
         };
         for remote in [false, true] {
-            if remote && kind == "X402Payment" {
-                continue;
-            }
             for strict in [false, true] {
                 let dir = TempDir::new().unwrap();
                 let path = dir.path().join("pending.toml");
@@ -5193,12 +5186,19 @@ mod tests {
         .unwrap()
     }
 
+    /// Attests `entry` from `surface` as the approver that surface has.
     fn x402_attest(
         store: &mut PendingApprovalStore,
         entry: &PendingApproval,
         writer: &mut AuditWriter,
         surface: Surface,
     ) -> Result<(), WalletError> {
+        let approver = match surface {
+            Surface::ServeRemote => AttestedApprover::Remote {
+                credential_id_b64url: "AQID".to_owned(),
+            },
+            _ => AttestedApprover::Local,
+        };
         attest_and_persist(
             store,
             entry,
@@ -5206,7 +5206,7 @@ mod tests {
             &binding(),
             surface,
             ConsentAudit::Writer(writer),
-            ConsentAuthorization::Standard(&AttestedApprover::Local),
+            ConsentAuthorization::Standard(&approver),
             |_, _| panic!("no grant"),
         )
         .map(|_| ())
@@ -5437,33 +5437,54 @@ mod tests {
         assert_eq!(consent_rows(&dir).len(), rows_before);
     }
 
+    /// The terminal, the local inbox and the remote page attest an x402 entry
+    /// with the subject of its intent. An invocation that is no transfer, and
+    /// one that does not decode, refuse on each and write nothing.
     #[test]
-    fn serve_refuses_x402_attest() {
-        let dir = TempDir::new().unwrap();
-        let mut store = PendingApprovalStore::open(dir.path().join("pending.toml")).unwrap();
-        let entry = x402_entry(None);
-        store
-            .insert(entry.clone(), entry.created_at_unix_ms)
-            .unwrap();
-        assert_eq!(
-            x402_attest(
-                &mut store,
-                &entry,
-                &mut test_audit_writer(&dir),
-                Surface::Serve
-            )
-            .unwrap_err()
-            .code(),
-            "approval.wrong_kind"
-        );
-        assert!(
+    fn every_surface_attests_x402_with_the_intent_subject() {
+        for surface in [Surface::Cli, Surface::Serve, Surface::ServeRemote] {
+            let dir = TempDir::new().unwrap();
+            let mut store = PendingApprovalStore::open(dir.path().join("pending.toml")).unwrap();
+            let without_terms =
+                fixtures::x402_without_terms(crate::profile::caip2::Caip2::Testnet, DEFAULT_TTL_MS);
+            let mut undecodable = x402_entry(None);
+            let ApprovalKind::X402Payment {
+                root_invocation_xdr,
+                ..
+            } = &mut undecodable.kind
+            else {
+                unreachable!()
+            };
+            "AAAA".clone_into(root_invocation_xdr);
+            for entry in [without_terms, undecodable] {
+                store
+                    .insert(entry.clone(), entry.created_at_unix_ms)
+                    .unwrap();
+                assert_eq!(
+                    x402_attest(&mut store, &entry, &mut test_audit_writer(&dir), surface)
+                        .unwrap_err()
+                        .code(),
+                    "approval.entry_inconsistent",
+                    "{surface:?}"
+                );
+                let stored = store.get(&entry.approval_nonce).unwrap();
+                assert!(stored.attestation_blob_b64.is_none(), "{surface:?}");
+                store.remove(&entry.approval_nonce).unwrap();
+            }
+            assert!(consent_rows(&dir).is_empty(), "{surface:?}");
+
+            let entry = x402_entry(None);
+            let ApprovalKind::X402Payment { intent_digest, .. } = &entry.kind else {
+                unreachable!()
+            };
+            let subject = crate::approval::subject::approval_subject_x402(intent_digest);
             store
-                .get(&entry.approval_nonce)
-                .unwrap()
-                .attestation_blob_b64
-                .is_none()
-        );
-        assert!(consent_rows(&dir).is_empty());
+                .insert(entry.clone(), entry.created_at_unix_ms)
+                .unwrap();
+            x402_attest(&mut store, &entry, &mut test_audit_writer(&dir), surface).unwrap();
+            let stored = store.get(&entry.approval_nonce).unwrap();
+            assert!(x402_verify(stored, subject), "{surface:?}");
+        }
     }
 
     // ── The envelope the digest names ────────────────────────────────────────

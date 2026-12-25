@@ -11,9 +11,13 @@
 //! `rcgen` key + certificate for the configured `rp_id` under the profile
 //! state directory (private key mode `0600` on Unix; the process refuses to
 //! start if an existing key file has looser permissions). Subsequent starts
-//! reuse the same key + certificate. The certificate's SAN is the `rp_id`
-//! hostname, so the browser origin the WebAuthn ceremony binds to matches
-//! the TLS certificate's subject.
+//! reuse the same key + certificate while the certificate names `rp_id`. The
+//! certificate's SAN is the `rp_id` hostname, so the browser origin the
+//! WebAuthn ceremony binds to matches the TLS certificate's subject.
+//!
+//! A start with another `rp_id` replaces the pair, because a browser refuses a
+//! certificate that names the old host. A stored file that is no certificate
+//! refuses the start and stays.
 //!
 //! TLS is mandatory in remote mode: there is no plaintext remote path, and
 //! `--remote` without a provisionable certificate is a hard start error.
@@ -52,6 +56,13 @@ use std::path::{Path, PathBuf};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use sha2::{Digest as _, Sha256};
 use stellar_agent_core::ApprovalFailure;
+#[cfg(unix)]
+use stellar_agent_core::constants::PRIVATE_DIR_MODE;
+use stellar_agent_core::constants::PRIVATE_FILE_MODE;
+
+/// Unix mode of a generated certificate file (`rw-r--r--`). The certificate is
+/// public: the listener sends it to every client.
+const CERT_FILE_MODE: u32 = 0o644;
 
 /// Errors provisioning or loading the remote-approval TLS certificate.
 #[derive(Debug, thiserror::Error)]
@@ -67,8 +78,9 @@ pub enum TlsProvisionError {
         source: std::io::Error,
     },
 
-    /// Certificate generation via `rcgen` failed.
-    #[error("remote-approval TLS certificate generation failed: {detail}")]
+    /// The wallet's own certificate cannot be created or reused: `rcgen`
+    /// failed, `rp_id` is no DNS name, or the stored file is no certificate.
+    #[error("remote-approval TLS certificate provisioning failed: {detail}")]
     Generation {
         /// Non-secret diagnostic detail string.
         detail: String,
@@ -235,14 +247,19 @@ pub fn tls_file_paths(profile_name: &str) -> Result<(PathBuf, PathBuf), TlsProvi
     ))
 }
 
-/// Provisions (generating on first use) the TLS certificate and key for
-/// `rp_id` under `profile_name`'s state directory.
+/// Provisions the TLS certificate and key for `rp_id` under `profile_name`'s
+/// state directory.
+///
+/// Generates a pair on first use, and replaces the stored pair when its
+/// certificate does not name `rp_id`.
 ///
 /// # Errors
 ///
 /// - [`TlsProvisionError::KeyPermissionsTooOpen`] if an existing key file is
 ///   not mode `0600` on Unix.
-/// - [`TlsProvisionError::Generation`] if certificate generation fails.
+/// - [`TlsProvisionError::Generation`] if `rp_id` is no DNS name, the stored
+///   certificate is not a valid certificate, or generation fails. A stored
+///   pair stays as it is.
 /// - [`TlsProvisionError::Io`] on read/write failure.
 /// - [`TlsProvisionError::StateDirUnavailable`] if the state directory
 ///   cannot be resolved.
@@ -251,17 +268,31 @@ pub fn provision_or_load(
     rp_id: &str,
 ) -> Result<ProvisionedTls, TlsProvisionError> {
     let (cert_path, key_path) = tls_file_paths(profile_name)?;
+    let name = rustls_pki_types::DnsName::try_from(rp_id)
+        .map(rustls_pki_types::ServerName::DnsName)
+        .map_err(|_| TlsProvisionError::Generation {
+            detail: "remote_approval.rp_id is not a DNS name".to_owned(),
+        })?;
 
     if cert_path.exists() && key_path.exists() {
         enforce_key_permissions(&key_path)?;
         let cert_pem = fs::read(&cert_path).map_err(TlsProvisionError::from_io)?;
         let key_pem = fs::read(&key_path).map_err(TlsProvisionError::from_io)?;
-        let fingerprint_sha256_hex = fingerprint_from_pem(&cert_pem)?;
-        return Ok(ProvisionedTls {
-            cert_pem,
-            key_pem,
-            fingerprint_sha256_hex,
-        });
+        let invalid = || TlsProvisionError::Generation {
+            detail: format!(
+                "the stored certificate at {} is not a valid certificate; \
+                 remove it and its key to create a new pair",
+                cert_path.display()
+            ),
+        };
+        let leaf = served_leaf(&cert_pem).map_err(|_| invalid())?;
+        if names_host(&leaf, &name).map_err(|_| invalid())? {
+            return Ok(ProvisionedTls {
+                fingerprint_sha256_hex: hex_sha256(&leaf),
+                cert_pem,
+                key_pem,
+            });
+        }
     }
 
     let CertifiedKey { cert, signing_key } = generate_simple_self_signed(vec![rp_id.to_owned()])
@@ -281,12 +312,31 @@ pub fn provision_or_load(
     })
 }
 
+/// Whether the certificate `leaf` names the host `name`.
+///
+/// # Errors
+/// Returns the parse error of a `leaf` that is no X.509 certificate.
+fn names_host(
+    leaf: &rustls_pki_types::CertificateDer<'_>,
+    name: &rustls_pki_types::ServerName<'_>,
+) -> Result<bool, rustls::Error> {
+    use rustls::CertificateError::{NotValidForName, NotValidForNameContext};
+    let leaf = rustls::server::ParsedCertificate::try_from(leaf)?;
+    match rustls::client::verify_server_name(&leaf, name) {
+        Ok(()) => Ok(true),
+        Err(rustls::Error::InvalidCertificate(NotValidForName | NotValidForNameContext { .. })) => {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Loads the certificate at `cert_path` and the key at `key_path`, whose
 /// leaf certificate's SubjectPublicKeyInfo must hash to `pin`.
 ///
-/// Never generates a certificate. The pin check and the signed-origin
-/// listener read the certificate file with one parse: the listener serves its
-/// certificates as the chain, and the leaf is the first of them. The key
+/// Never generates a certificate. The pin check and the listener read the
+/// certificate file with one parse: the listener serves its certificates as
+/// the chain, and the leaf is the first of them. The key
 /// file must pass the same permission check as a generated key. The
 /// fingerprint is the SHA-256 of the leaf's whole DER, as
 /// [`provision_or_load`] reports it.
@@ -371,33 +421,21 @@ pub async fn select_tls(
         )),
         (_, None) => Err(file_problem(TlsFileField::KeyPath, TlsFileProblem::Missing)),
     }?;
-    let server = match pin {
-        Some(_) => signed_server_config(&tls)?,
-        None => server_config(&tls).await?,
-    };
+    let server = server_config(&tls)?;
     Ok((tls, server))
 }
 
-async fn server_config(
-    tls: &ProvisionedTls,
-) -> Result<axum_server::tls_rustls::RustlsConfig, TlsProvisionError> {
-    axum_server::tls_rustls::RustlsConfig::from_pem(tls.cert_pem.clone(), tls.key_pem.clone())
-        .await
-        .map_err(|_| file_problem(TlsFileField::KeyPath, TlsFileProblem::InvalidPair))
-}
-
-/// The ALPN list of a signed-origin listener.
+/// The ALPN list of every listener of this crate.
 ///
-/// The signed `Host` check reads the HTTP/1.1 `Host` header, and an HTTP/2
-/// request carries its authority in `:authority` instead. A signed listener
-/// therefore offers only HTTP/1.1; a client that offers only `h2` fails the
-/// handshake.
-const SIGNED_ALPN: &[&[u8]] = &[b"http/1.1"];
+/// The `Host` check reads the HTTP/1.1 `Host` header, and an HTTP/2 request
+/// carries its authority in `:authority` instead. A listener therefore offers
+/// only HTTP/1.1; a client that offers only `h2` fails the handshake.
+const LISTENER_ALPN: &[&[u8]] = &[b"http/1.1"];
 
-/// The TLS configuration of a signed-origin listener: the PEM pair of `tls`
-/// with [`SIGNED_ALPN`]. `RustlsConfig::from_pem` always offers `h2`, so this
+/// The TLS configuration of a listener: the PEM pair of `tls` with
+/// [`LISTENER_ALPN`]. `RustlsConfig::from_pem` always offers `h2`, so this
 /// builds the `rustls` configuration itself.
-pub(crate) fn signed_server_config(
+pub(crate) fn server_config(
     tls: &ProvisionedTls,
 ) -> Result<axum_server::tls_rustls::RustlsConfig, TlsProvisionError> {
     use rustls_pki_types::pem::PemObject as _;
@@ -418,7 +456,7 @@ pub(crate) fn signed_server_config(
     .with_no_client_auth()
     .with_single_cert(chain, key)
     .map_err(|_| invalid())?;
-    config.alpn_protocols = SIGNED_ALPN
+    config.alpn_protocols = LISTENER_ALPN
         .iter()
         .map(|protocol| protocol.to_vec())
         .collect();
@@ -428,7 +466,7 @@ pub(crate) fn signed_server_config(
 }
 
 /// The certificates of the PEM file `cert_pem` in file order: the chain a
-/// signed-origin listener serves. A section starts only at a line that begins
+/// listener serves. A section starts only at a line that begins
 /// with `-----BEGIN `.
 fn served_chain(
     cert_pem: &[u8],
@@ -561,6 +599,9 @@ fn leaf_spki(der: &[u8]) -> Option<&[u8]> {
 
 /// Writes freshly-generated cert and key files atomically, the key at mode
 /// `0600` on Unix.
+///
+/// The certificate comes last. A stop between the two writes leaves no
+/// certificate or one for the old name, so the next start creates a new pair.
 fn persist_new_cert_and_key(
     cert_path: &Path,
     key_path: &Path,
@@ -576,7 +617,7 @@ fn persist_new_cert_and_key(
         use std::os::unix::fs::DirBuilderExt as _;
         fs::DirBuilder::new()
             .recursive(true)
-            .mode(0o700)
+            .mode(PRIVATE_DIR_MODE)
             .create(parent)
             .map_err(TlsProvisionError::from_io)?;
     }
@@ -585,8 +626,8 @@ fn persist_new_cert_and_key(
         fs::create_dir_all(parent).map_err(TlsProvisionError::from_io)?;
     }
 
-    write_atomic(cert_path, cert_pem, 0o644)?;
-    write_atomic(key_path, key_pem, 0o600)?;
+    write_atomic(key_path, key_pem, PRIVATE_FILE_MODE)?;
+    write_atomic(cert_path, cert_pem, CERT_FILE_MODE)?;
 
     Ok(())
 }
@@ -640,34 +681,6 @@ fn enforce_key_permissions(key_path: &Path) -> Result<(), TlsProvisionError> {
         let _ = key_path;
     }
     Ok(())
-}
-
-/// Computes the SHA-256 fingerprint of a PEM certificate's DER bytes.
-fn fingerprint_from_pem(cert_pem: &[u8]) -> Result<String, TlsProvisionError> {
-    let pem_str = std::str::from_utf8(cert_pem).map_err(|_| TlsProvisionError::Generation {
-        detail: "stored certificate PEM is not valid UTF-8".to_owned(),
-    })?;
-    let der = pem_decode_first_block(pem_str).ok_or_else(|| TlsProvisionError::Generation {
-        detail: "stored certificate PEM has no CERTIFICATE block".to_owned(),
-    })?;
-    Ok(hex_sha256(&der))
-}
-
-/// Minimal single-block PEM decoder: the base64 body between the first
-/// `-----BEGIN CERTIFICATE-----` and the first `-----END CERTIFICATE-----`.
-fn pem_decode_first_block(pem_str: &str) -> Option<Vec<u8>> {
-    use base64::Engine as _;
-    let start = pem_str.find("-----BEGIN CERTIFICATE-----")?;
-    let end = pem_str.find("-----END CERTIFICATE-----")?;
-    let body_start = start + "-----BEGIN CERTIFICATE-----".len();
-    if end <= body_start {
-        return None;
-    }
-    let body: String = pem_str[body_start..end]
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    base64::engine::general_purpose::STANDARD.decode(body).ok()
 }
 
 /// Lowercase-hex SHA-256 of `bytes`.
@@ -730,7 +743,7 @@ mod tests {
                 use std::os::unix::fs::PermissionsExt as _;
                 let (_, key_path) = tls_file_paths("test-profile-a").unwrap();
                 let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
-                assert_eq!(mode, 0o600, "key file must be mode 0600, got {mode:o}");
+                assert_eq!(mode, PRIVATE_FILE_MODE, "key file mode, got {mode:o}");
             }
         });
     }
@@ -744,6 +757,69 @@ mod tests {
             assert_eq!(first.fingerprint_sha256_hex, second.fingerprint_sha256_hex);
             assert_eq!(first.cert_pem, second.cert_pem);
             assert_eq!(first.key_pem, second.key_pem);
+        });
+    }
+
+    /// A changed `rp_id` gets a new pair whose certificate names the new host.
+    #[test]
+    #[serial]
+    fn a_changed_host_name_replaces_the_pair() {
+        with_isolated_home(|_home| {
+            let old = provision_or_load("renamed", "old.internal").unwrap();
+            let new = provision_or_load("renamed", "new.internal").unwrap();
+            assert_ne!(old.fingerprint_sha256_hex, new.fingerprint_sha256_hex);
+            assert_ne!(old.key_pem, new.key_pem);
+            let leaf = served_leaf(&new.cert_pem).unwrap();
+            for (host, named) in [("new.internal", true), ("old.internal", false)] {
+                let name = rustls_pki_types::ServerName::try_from(host).unwrap();
+                assert_eq!(names_host(&leaf, &name).unwrap(), named, "{host}");
+            }
+            let (cert_path, key_path) = tls_file_paths("renamed").unwrap();
+            assert_eq!(fs::read(&cert_path).unwrap(), new.cert_pem);
+            assert_eq!(fs::read(&key_path).unwrap(), new.key_pem);
+            assert!(server_config(&new).is_ok(), "the stored pair matches");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, PRIVATE_FILE_MODE, "key file mode, got {mode:o}");
+            }
+        });
+    }
+
+    /// A stored file that is no PEM, or whose block is no certificate, refuses
+    /// with its path and stays, and so does an `rp_id` that is no DNS name.
+    #[test]
+    #[serial]
+    fn an_invalid_stored_certificate_refuses_and_stays() {
+        with_isolated_home(|_home| {
+            let stored = provision_or_load("damaged", "wallet.internal").unwrap();
+            let (cert_path, key_path) = tls_file_paths("damaged").unwrap();
+            for damaged in [
+                "not a certificate",
+                "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+            ] {
+                fs::write(&cert_path, damaged).unwrap();
+                let error = provision_or_load("damaged", "wallet.internal").unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "remote-approval TLS certificate provisioning failed: the stored \
+                         certificate at {} is not a valid certificate; remove it and its key \
+                         to create a new pair",
+                        cert_path.display()
+                    )
+                );
+                assert_eq!(fs::read_to_string(&cert_path).unwrap(), damaged);
+                assert_eq!(fs::read(&key_path).unwrap(), stored.key_pem);
+            }
+            fs::write(&cert_path, &stored.cert_pem).unwrap();
+            let error = provision_or_load("damaged", "192.0.2.1").unwrap_err();
+            assert!(
+                error.to_string().contains("rp_id is not a DNS name"),
+                "{error}"
+            );
+            assert_eq!(fs::read(&cert_path).unwrap(), stored.cert_pem);
         });
     }
 
@@ -775,7 +851,7 @@ mod tests {
 
         /// The DER of the first `CERTIFICATE` block of `pem`.
         fn der_of(pem: &str) -> Vec<u8> {
-            pem_decode_first_block(pem).unwrap()
+            served_leaf(pem.as_bytes()).unwrap().to_vec()
         }
 
         /// Writes `cert` and `key` into `dir`, the key at mode `0600`, and
@@ -788,7 +864,8 @@ mod tests {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
-                fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+                fs::set_permissions(&key_path, fs::Permissions::from_mode(PRIVATE_FILE_MODE))
+                    .unwrap();
             }
             (cert_path, key_path)
         }
@@ -1074,7 +1151,7 @@ mod tests {
                     hex_sha256(&der_of(&other.cert_pem)),
                     "prefix {prefix:?}"
                 );
-                assert!(signed_server_config(&tls).is_ok(), "prefix {prefix:?}");
+                assert!(server_config(&tls).is_ok(), "prefix {prefix:?}");
             }
         }
 

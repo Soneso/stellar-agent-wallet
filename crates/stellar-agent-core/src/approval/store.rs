@@ -13815,16 +13815,10 @@ summary_simulated_seq_num = 777
         *root_invocation_xdr = not_address
             .to_xdr_base64(stellar_xdr::Limits::none())
             .unwrap();
-        let ApprovalSummaryView::X402Payment {
-            payee,
-            amount,
-            asset,
-            ..
-        } = PendingApprovalView::from_entry(&entry, TEST_NOW_MS).summary
-        else {
-            panic!("x402 view required")
-        };
-        assert_eq!((payee, amount, asset), (None, None, None));
+        assert!(matches!(
+            PendingApprovalView::from_entry(&entry, TEST_NOW_MS).summary,
+            ApprovalSummaryView::Inconsistent { .. }
+        ));
     }
 
     #[test]

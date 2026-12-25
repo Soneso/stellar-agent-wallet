@@ -13,8 +13,8 @@
 //! endpoint, and the origin binds it to the listener's page. This module
 //! therefore checks `clientDataJSON.origin` itself, against the exact expected
 //! origin string the caller supplies (constructed once at server startup by
-//! `crate::remote_origin::expected_https_origin`, never derived from a request
-//! header). A cross-origin ceremony and any top origin are refused.
+//! `crate::expected_https_origin` or from the signed policy, never derived from
+//! a request header). A cross-origin ceremony and any top origin are refused.
 //!
 //! # Error indistinguishability
 //!
@@ -56,7 +56,7 @@ pub(super) struct VerifyAssertionError;
 ///
 /// `expected_origin` must be the exact `https://<rp_id>[:<port>]` string
 /// constructed once at server startup (see
-/// `crate::remote_origin::expected_https_origin`), never recomputed
+/// `crate::RemoteServeState::expected_origin`), never recomputed
 /// per-request from a request header, which an attacker controls.
 ///
 /// # Errors

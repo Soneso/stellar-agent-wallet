@@ -2002,7 +2002,7 @@ Once both endpoints report a ledger past the signature expiration ledger, recove
 
 `approval_nonce` is optional in the schema. Omit it with `approval_attestation`
 for the queueing call. Under RequireApproval, supply both for call 2, which
-requires the CLI-issued attestation alongside its approval nonce. Supplying
+requires the attestation of its approval alongside its approval nonce. Supplying
 only one approval argument returns `policy.approval_required`, or
 `policy.approval_rejected` for a live rejection without the attestation.
 
@@ -2045,10 +2045,10 @@ request, and performs no signing. For W payees, it checks W eligibility with
 `expires_at_unix_ms`, `reason`, `endpoint_host`, `signer`, `summary`, and
 `instructions`. `summary` contains `payTo`, `amount`, and `asset`.
 
-Run `stellar-agent approve --id <nonce> --profile <name>` to approve the payment.
+The operator approves the payment like every other payment.
+On standard testnet, use `stellar-agent approve --id <nonce> --profile <name>`, the local inbox or the remote inbox.
 On a protected profile, confirm in the local browser or at the signed-origin HTTPS listener.
-Standard testnet also supports terminal approval.
-On a protected profile the local inbox also supports this approval kind when no signed origin is configured.
+There the local inbox also supports this approval kind when no signed origin is configured.
 For an x402 payment, `stellar-agent approve` shows the payee, amount, and asset,
 and a `Home domain:` line that reads `none` for the plain tool.
 The authenticated approval subject binds the payment intent digest and home

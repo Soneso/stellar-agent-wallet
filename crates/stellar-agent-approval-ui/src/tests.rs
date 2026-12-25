@@ -723,7 +723,7 @@ const BASE_OUTPUTS: &[(&str, &str)] = &[
     ),
     (
         "app_shared.js",
-        "d0e991f522ee5329028e7332295e40de6ea87d32152232adf705e7a68dcb5437",
+        "86e9ec71a77565421d9b8bde8080f9e6d7ef3b453efd7a415ec6365727460faf",
     ),
     (
         "mainnet-presence.js",
@@ -1333,7 +1333,8 @@ async fn approve_when_store_locked_returns_503_busy() {
     let resp = h.router().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     let json = body_json(resp).await;
-    assert_eq!(json["status"], "busy");
+    assert_eq!(json["error"], "store_busy");
+    assert_eq!(json["message"], crate::STORE_BUSY_MESSAGE);
     assert_eq!(json["retriable"], true);
 }
 
@@ -3004,6 +3005,18 @@ async fn bootstrap_trace_redacts_token() {
 
 /// The `#approval-data` island of the detail page of `nonce`.
 async fn detail_island(h: &Harness, cookie: &str, nonce: &str) -> serde_json::Value {
+    json_island(&detail_html(h, cookie, nonce).await, "approval-data")
+}
+
+/// The detail page of `nonce`.
+async fn detail_html(h: &Harness, cookie: &str, nonce: &str) -> String {
+    let (status, page) = detail_answer(h, cookie, nonce).await;
+    assert_eq!(status, StatusCode::OK);
+    page
+}
+
+/// The status and the body of the detail page of `nonce`.
+async fn detail_answer(h: &Harness, cookie: &str, nonce: &str) -> (StatusCode, String) {
     let req = Request::builder()
         .uri(format!("/approval/{nonce}"))
         .header(header::HOST, HOST)
@@ -3011,9 +3024,9 @@ async fn detail_island(h: &Harness, cookie: &str, nonce: &str) -> serde_json::Va
         .body(Body::empty())
         .unwrap();
     let resp = h.router().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    let status = resp.status();
     let bytes = to_bytes(resp.into_body(), 256 * 1024).await.unwrap();
-    json_island(std::str::from_utf8(&bytes).unwrap(), "approval-data")
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
 /// Posts an approve of `nonce` with `body`.
@@ -3215,6 +3228,133 @@ async fn an_entry_swapped_after_the_page_loaded_is_not_attested() {
             blob, expected,
             "{kind}: the attestation binds the reloaded entry"
         );
+    }
+}
+
+/// The inbox shows both buttons for an x402 payment and decides it like every
+/// other payment. The attestation passes the check `stellar_x402_create_payment`
+/// makes over the entry's intent.
+#[tokio::test]
+#[serial]
+async fn the_inbox_approves_and_rejects_an_x402_payment() {
+    use stellar_agent_core::profile::caip2::Caip2;
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let h = Harness::new("x402");
+    let cookie = h.bootstrap().await;
+    let entry = |byte| {
+        fixtures::x402_pending_on_chain(
+            Caip2::Testnet,
+            fixtures::sc_contract(4),
+            fixtures::sc_contract(byte),
+            DEFAULT_TTL_MS,
+        )
+    };
+
+    let nonce = h.insert(entry(5));
+    let page = detail_html(&h, &cookie, &nonce).await;
+    assert!(page.contains(r#"id="approve-btn""#), "{page}");
+    assert!(page.contains("Approve payment"), "{page}");
+    assert!(page.contains(r#"id="reject-btn""#), "{page}");
+    let resp = post_approve(&h, &cookie, &nonce, h.view_digest_body(&nonce)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_eq!(json["status"], "attested");
+    let blob: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(json["attestation"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let store = PendingApprovalStore::open(h.store_path.clone()).unwrap();
+    let stored = store.get(&nonce).unwrap().clone();
+    drop(store);
+    let ApprovalKind::X402Payment {
+        intent_digest,
+        home_domain,
+        ..
+    } = &stored.kind
+    else {
+        panic!("x402 entry: {}", stored.kind.kind_name());
+    };
+    assert!(verify_attestation(
+        &h.raw_key,
+        &h.state.ctx.context.binding(),
+        &nonce,
+        &stellar_agent_core::approval::subject::x402_kind_subject(
+            intent_digest,
+            home_domain.as_deref()
+        ),
+        &stored.process_uid,
+        &stored.attestation_scope().unwrap(),
+        &blob
+    ));
+
+    let nonce = h.insert(entry(6));
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/approval/{nonce}/reject"))
+        .header(header::HOST, HOST)
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::COOKIE, &cookie)
+        .header("x-stellar-approval-csrf", h.csrf_for(&nonce))
+        .header("x-session-proof", h.proof())
+        .body(Body::empty())
+        .unwrap();
+    let resp = h.router().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await["status"], "rejected");
+}
+
+/// An x402 entry without readable terms shows no Approve button, and an approve
+/// refuses it and writes nothing. An invocation that is no transfer is
+/// inconsistent. One that does not decode stops the store from loading.
+#[tokio::test]
+#[serial]
+async fn the_inbox_refuses_an_x402_payment_without_terms() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let chain = stellar_agent_core::profile::caip2::Caip2::Testnet;
+    for (label, entry, page_status, refusal_status, refusal) in [
+        (
+            "x402-no-transfer",
+            fixtures::x402_without_terms(chain, DEFAULT_TTL_MS),
+            StatusCode::OK,
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "status": "inconsistent",
+                "error": "approval.entry_inconsistent",
+                "message": "This request cannot be approved: what it shows does not match what it would authorize. Reject it.",
+            }),
+        ),
+        (
+            "x402-undecodable",
+            fixtures::x402_undecodable(chain, DEFAULT_TTL_MS),
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "status": "unavailable", "retriable": false }),
+        ),
+    ] {
+        let h = Harness::new(label);
+        let cookie = h.bootstrap().await;
+        let nonce = h.insert(entry);
+        let written = || (std::fs::read(&h.store_path).unwrap(), h.audit_bytes());
+        let before = written();
+        let (status, page) = detail_answer(&h, &cookie, &nonce).await;
+        assert_eq!(status, page_status, "{label}: {page}");
+        assert!(!page.contains(r#"id="approve-btn""#), "{label}: {page}");
+        assert_eq!(
+            page.contains(r#"id="reject-btn""#),
+            page_status == StatusCode::OK,
+            "{label}: {page}"
+        );
+        // The page of such an entry carries no view digest.
+        let body = digest_body(&serde_json::Value::Null);
+        let resp = post_approve(&h, &cookie, &nonce, body).await;
+        assert_eq!(resp.status(), refusal_status, "{label}");
+        assert_eq!(body_json(resp).await, refusal, "{label}");
+        assert_eq!(written(), before, "{label}: nothing is written");
     }
 }
 

@@ -391,11 +391,20 @@ pub(super) fn sc_account(byte: u8) -> stellar_xdr::ScAddress {
     ))))
 }
 
-pub(super) fn sc_contract(byte: u8) -> stellar_xdr::ScAddress {
+/// The address of the contract `[byte; 32]`.
+#[must_use]
+pub fn sc_contract(byte: u8) -> stellar_xdr::ScAddress {
     stellar_xdr::ScAddress::Contract(stellar_xdr::ContractId(Hash([byte; 32])))
 }
 
-pub(super) fn x402_pending_on_chain(
+/// An `X402Payment` entry on `chain`: a transfer of 10 units of the token
+/// contract `[3; 32]` from `source` to `destination`.
+///
+/// # Panics
+///
+/// Panics when the process UID cannot be read.
+#[must_use]
+pub fn x402_pending_on_chain(
     chain: crate::profile::caip2::Caip2,
     source: stellar_xdr::ScAddress,
     destination: stellar_xdr::ScAddress,
@@ -417,6 +426,64 @@ pub(super) fn x402_pending_on_chain(
         ttl_ms,
     )
     .expect("x402 entry")
+}
+
+/// An `X402Payment` entry on `chain` whose invocation is a token call other
+/// than a transfer. Its intent digest matches that invocation, so only the
+/// missing payment terms make it inconsistent.
+///
+/// # Panics
+///
+/// Panics when the process UID cannot be read.
+#[must_use]
+pub fn x402_without_terms(chain: crate::profile::caip2::Caip2, ttl_ms: u64) -> PendingApproval {
+    use sha2::Digest as _;
+    let (source, destination) = (sc_contract(4), sc_contract(5));
+    let root = stellar_agent_test_support::xdr_fixtures::token_invocation(
+        [3; 32],
+        "approve",
+        source.clone(),
+        destination.clone(),
+        10,
+    );
+    let mut entry = x402_pending_on_chain(chain, source, destination, ttl_ms);
+    let super::store::ApprovalKind::X402Payment {
+        intent_digest,
+        root_invocation_xdr,
+        ..
+    } = &mut entry.kind
+    else {
+        panic!("x402 entry");
+    };
+    *intent_digest = super::subject::soroban_intent_digest(
+        &sha2::Sha256::digest(chain.network_passphrase().as_bytes()).into(),
+        &root,
+    )
+    .expect("intent digest");
+    *root_invocation_xdr = root.to_xdr_base64(Limits::none()).expect("invocation");
+    entry
+}
+
+/// An `X402Payment` entry on `chain` whose invocation does not decode. A store
+/// file that holds it does not load.
+///
+/// # Panics
+///
+/// Panics when the process UID cannot be read.
+#[must_use]
+pub fn x402_undecodable(chain: crate::profile::caip2::Caip2, ttl_ms: u64) -> PendingApproval {
+    /// Three bytes, one short of the first XDR field of an invocation.
+    const TRUNCATED_INVOCATION_XDR: &str = "AAAA";
+    let mut entry = x402_without_terms(chain, ttl_ms);
+    let super::store::ApprovalKind::X402Payment {
+        root_invocation_xdr,
+        ..
+    } = &mut entry.kind
+    else {
+        panic!("x402 entry");
+    };
+    TRUNCATED_INVOCATION_XDR.clone_into(root_invocation_xdr);
+    entry
 }
 
 pub(super) fn classic_intent_no_memo(

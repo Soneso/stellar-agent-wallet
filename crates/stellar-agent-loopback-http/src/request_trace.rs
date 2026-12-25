@@ -1,4 +1,4 @@
-//! The route label every loopback listener's request span records.
+//! The route label every listener's request span records.
 //!
 //! A request path on these listeners can carry a bearer secret: a bootstrap
 //! token (`/bootstrap/{token}`), a registration or approval nonce

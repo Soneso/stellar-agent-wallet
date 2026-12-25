@@ -108,6 +108,12 @@ test("claim row renders signed fields and the ledger-value qualification", () =>
   assert.deepEqual(row.metaClasses, ["ap-meta"]);
 });
 
+test("x402 payment row shows its amount in base units", () => {
+  const row = renderedRow({ kind_name: "X402Payment", summary: {
+    kind: "x402_payment", payee: "G123", amount: "2500000", asset: "C456", home_domain: null } });
+  assert.equal(row.headline, "2500000 base units");
+});
+
 test("path payment row labels the ceiling and destination terms", () => {
   const view = { summary: { kind: "payment", to: "G123", amount_stroops: "10000000",
     asset: "XLM", dest_asset: "USD:G456", dest_amount_stroops: "20000000", memo: { kind: "none" } } };
@@ -954,6 +960,16 @@ test("the loopback approve posts the island digest", () => {
   assert.equal(url, "/approval/NONCE/approve");
   assert.equal(init.headers["Content-Type"], "application/json");
   assert.deepEqual(JSON.parse(init.body), { view_digest: VIEW_DIGEST });
+});
+
+test("an attested approve hands the attestation over for the agent", async () => {
+  const page = digestDetailPage(() => jsonReply(200, { status: "attested", attestation: "BLOB" }));
+  page.byId["approve-btn"].listeners.click[0]();
+  const result = page.byId.result;
+  await until(() => result.children.length > 1, "the attestation");
+  assert.equal(result.children[1].textContent,
+    "Give this attestation to your agent, which needs it to finish the request:");
+  assert.equal(result.children[2].value, "BLOB");
 });
 
 test("the remote approve posts it to the challenge route", () => {

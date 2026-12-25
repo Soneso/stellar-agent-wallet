@@ -404,14 +404,14 @@ fn peer_error(code: &'static str) -> std::io::Error {
     std::io::Error::other(code)
 }
 
-/// Checks a supplied pair with the signed listener's pin and TLS configuration owners.
+/// Checks a supplied pair with the listener's pin and TLS configuration owners.
 /// The caller owns and clears the private buffer after this call.
 ///
 /// # Errors
 /// Returns fixed errors for a wrong pin or an invalid certificate/key pair.
 pub fn validate_pinned_pair(pair: &crate::ProvisionedTls, pin: &[u8; 32]) -> std::io::Result<()> {
     crate::tls::verify_pin(pair, pin).map_err(|_| peer_error("peer_pin_mismatch"))?;
-    crate::tls::signed_server_config(pair)
+    crate::tls::server_config(pair)
         .map(|_| ())
         .map_err(|_| peer_error("peer_pair_invalid"))
 }
@@ -641,7 +641,7 @@ pub struct ControlledPages {
 }
 
 impl ControlledPages {
-    /// Serves the supplied control HTML over the existing signed HTTP/1.1 TLS stack.
+    /// Serves the supplied control HTML over the listener's HTTP/1.1 TLS stack.
     ///
     /// # Errors
     /// Returns fixed errors for TLS setup, binding and listener configuration.
@@ -675,7 +675,7 @@ impl ControlledPages {
             key_pem,
             fingerprint_sha256_hex: String::new(),
         };
-        let config = crate::tls::signed_server_config(&tls);
+        let config = crate::tls::server_config(&tls);
         tls.key_pem.fill(0);
         let config = config.map_err(|_| peer_error("control_tls_invalid"))?;
         let listener =

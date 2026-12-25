@@ -2168,7 +2168,7 @@ When an intent is open and the stored endpoint configuration cannot load, the in
 
 The CLI has no x402 command; x402 payment is MCP-only.
 See the x402 section of the [MCP tools reference](mcp-tools.md#x402).
-This section describes the MCP tool and the CLI approval that releases it.
+This section describes the MCP tool and the approval that releases it.
 
 These approval steps apply to protected profiles and standard testnet.
 Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.

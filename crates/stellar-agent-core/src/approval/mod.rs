@@ -169,15 +169,44 @@ pub use view::{ApprovalSummaryView, IntentPayloadView, IntentView, PendingApprov
 ///
 /// # Errors
 ///
-/// Returns `approval.entry_inconsistent` when a stored binding disagrees, or
+/// Returns `approval.entry_inconsistent` when a stored binding disagrees,
+/// when an x402 invocation has no readable terms ([`x402_entry_terms`]), or
 /// when a `sign-payment` request destination is not a canonical G, M, or
 /// C address. A payment summary destination is not read here: a payment's
 /// consent terms come from its envelope, and approval and use check the
 /// stored summary through [`verify_stored_destination`].
 pub fn verify_entry_terms(kind: &ApprovalKind) -> Result<(), crate::error::WalletError> {
+    if let ApprovalKind::X402Payment {
+        root_invocation_xdr,
+        ..
+    } = kind
+    {
+        x402_entry_terms(root_invocation_xdr)?;
+    }
     mpp::verify_mpp_entry_terms(kind)?;
     verify_rule_proposal_entry_terms(kind)?;
     toolset_grant::verify_toolset_gate_entry_terms(kind)
+}
+
+/// The payee, the amount and the token contract of a stored x402 entry,
+/// decoded from the invocation its approval binds.
+///
+/// # Errors
+///
+/// Returns `approval.entry_inconsistent` when `root_invocation_xdr` does not
+/// decode or is no token transfer ([`store::x402_transfer_terms`]).
+pub fn x402_entry_terms(
+    root_invocation_xdr: &str,
+) -> Result<store::X402TransferTerms, crate::error::WalletError> {
+    use stellar_xdr::ReadXdr as _;
+    stellar_xdr::SorobanAuthorizedInvocation::from_xdr_base64(
+        root_invocation_xdr,
+        stellar_agent_xdr_limits::untrusted_decode_limits(root_invocation_xdr.len()),
+    )
+    .ok()
+    .as_ref()
+    .and_then(store::x402_transfer_terms)
+    .ok_or_else(|| inconsistent("its invocation is not a readable token transfer"))
 }
 
 /// Checks the stored payment destination before a use reads it.

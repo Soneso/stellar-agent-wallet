@@ -3035,7 +3035,7 @@ async fn signed_consent_policy_loads_answer_busy_beside_a_writer() {
     let page = so.page().await;
     let challenge = json!({"consent_view_digest": page["consent_view_digest"]});
     let assertion = SignedOrigin::signed(&so.challenge().await, 3);
-    let busy = json!({"error": "store_busy", "retriable": true});
+    let busy = busy_body();
 
     let writer = policy_writer(&so.fixture);
     let response = so
@@ -3133,9 +3133,14 @@ fn a_busy_second_session_read_passes_through() {
     assert_eq!(error_response(&gone).status(), StatusCode::CONFLICT);
 }
 
-/// The retriable busy body of a busy policy-state lock.
+/// The retriable busy body of a busy policy-state lock, with the text the
+/// page shows.
 fn busy_body() -> serde_json::Value {
-    json!({"error": "store_busy", "retriable": true})
+    json!({
+        "error": "store_busy",
+        "message": "The wallet is busy with another request; try again.",
+        "retriable": true,
+    })
 }
 
 /// A writer that holds the lock before the admission of a consent

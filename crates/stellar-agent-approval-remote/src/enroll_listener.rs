@@ -46,11 +46,9 @@ use stellar_agent_approval_ui::operator_enroll::{
 use stellar_agent_core::policy::v1::approval_origin::ApprovalOrigin;
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_core::{ApprovalFailure, WalletError};
-use tokio::task::JoinHandle;
 
 use crate::{
-    PageIdentity, RemoteServeStartError, SHUTDOWN_DEADLINE, SHUTDOWN_GRACE, ServerHandle,
-    validate_remote_config,
+    ListenerServer, PageIdentity, RemoteServeStartError, origin_layers, validate_remote_config,
 };
 
 /// What [`start_signed_enrollment`] serves.
@@ -119,17 +117,7 @@ pub struct SignedEnrollmentHandle {
     local_addr: SocketAddr,
     public_origin: String,
     ceremony: SignedEnrollmentCeremony,
-    guard: ShutdownGuard,
-    server_join: JoinHandle<()>,
-}
-
-/// Signals the server to stop when it goes out of scope.
-struct ShutdownGuard(ServerHandle);
-
-impl Drop for ShutdownGuard {
-    fn drop(&mut self) {
-        self.0.shutdown();
-    }
+    server: ListenerServer,
 }
 
 impl std::fmt::Debug for SignedEnrollmentHandle {
@@ -146,7 +134,7 @@ impl SignedEnrollmentHandle {
     #[cfg(any(test, feature = "test-helpers"))]
     #[must_use]
     pub fn listener_tasks(&self) -> [tokio::task::AbortHandle; 1] {
-        [self.server_join.abort_handle()]
+        [self.server.abort_handle()]
     }
 
     /// The bound backend socket.
@@ -179,8 +167,7 @@ impl SignedEnrollmentHandle {
     /// test can end it as a failed server does.
     #[cfg(feature = "test-helpers")]
     pub fn stop_trigger(&self) -> impl Fn() + Send + Sync + 'static {
-        let server = self.guard.0.clone();
-        move || server.shutdown()
+        self.server.stop_trigger()
     }
 
     /// How long the enrollment code lives.
@@ -212,13 +199,7 @@ impl SignedEnrollmentHandle {
     /// Returns a diagnostic string when the task does not stop within the
     /// deadline or ends in a panic.
     pub async fn shutdown(self) -> Result<(), String> {
-        self.guard.0.graceful_shutdown(Some(SHUTDOWN_DEADLINE));
-        tokio::time::timeout(SHUTDOWN_DEADLINE + SHUTDOWN_GRACE, self.server_join)
-            .await
-            .map_err(|_| {
-                "enrollment listener did not stop within the shutdown deadline".to_owned()
-            })?
-            .map_err(|error| format!("enrollment listener task panicked: {error}"))
+        self.server.shutdown().await
     }
 }
 
@@ -296,37 +277,19 @@ pub async fn start_signed_enrollment(
         config.page_identity,
         config.timeout,
     );
-    // The security headers sit outermost, so the Host and Origin refusals
-    // carry them too, as on the signed consent listener.
-    let router = router
-        .layer(stellar_agent_loopback_http::signed_origin::SignedOriginLayer::new(&origin))
-        .layer(stellar_agent_loopback_http::signed_origin::SignedHostLayer::new(&origin))
-        .layer(stellar_agent_loopback_http::security_headers::SecurityHeadersLayer::new());
-
-    let axum_handle = ServerHandle::new();
-    let server_handle = axum_handle.clone();
-    let server_join = tokio::spawn(async move {
-        let result = match axum_server::tls_rustls::from_tcp_rustls(std_listener, rustls_config) {
-            Ok(server) => {
-                server
-                    .handle(server_handle)
-                    .serve(router.into_make_service())
-                    .await
-            }
-            Err(error) => Err(error),
-        };
-        if let Err(error) = result {
-            tracing::error!(error = %error, "enrollment listener task exited with error");
-        }
-    });
+    let server = ListenerServer::spawn(
+        "enrollment listener",
+        std_listener,
+        rustls_config,
+        origin_layers(router, &origin),
+    );
     tracing::info!(local_addr = %local_addr, origin = %origin, "signed-origin enrollment listener started");
     on_code(ceremony.enrollment_code());
     Ok(SignedEnrollmentHandle {
         local_addr,
         public_origin: origin,
         ceremony,
-        guard: ShutdownGuard(axum_handle),
-        server_join,
+        server,
     })
 }
 
@@ -805,7 +768,6 @@ mod tests {
 
     /// Waits for the listener task to finish, for at most five seconds.
     async fn released_within_bound(tasks: &[tokio::task::AbortHandle]) -> bool {
-        assert_eq!(tasks.len(), 1, "one enrollment listener task");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline {
             if tasks.iter().all(tokio::task::AbortHandle::is_finished) {
@@ -816,45 +778,85 @@ mod tests {
         false
     }
 
-    /// The listener stops and frees its socket when the handle is dropped
-    /// right after startup and when the task that owns the handle is
-    /// aborted, without an explicit shutdown.
+    /// A listener stops and frees its socket when its handle is dropped right
+    /// after startup and when the task that owns the handle is aborted,
+    /// without an explicit shutdown.
+    async fn assert_drop_and_abort_release_the_socket<H: Send + 'static>(
+        dropped: H,
+        aborted: H,
+        tasks: impl Fn(&H) -> [tokio::task::AbortHandle; 1],
+    ) {
+        let listener = tasks(&dropped);
+        tokio::task::yield_now().await;
+        assert!(
+            !listener[0].is_finished(),
+            "listener is running before drop"
+        );
+        drop(dropped);
+        assert!(
+            released_within_bound(&listener).await,
+            "a dropped handle releases the socket within five seconds"
+        );
+
+        let listener = tasks(&aborted);
+        let owner = tokio::spawn(async move {
+            let _held = aborted;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !listener[0].is_finished(),
+            "listener is running before abort"
+        );
+        owner.abort();
+        assert!(owner.await.unwrap_err().is_cancelled());
+        assert!(
+            released_within_bound(&listener).await,
+            "an aborted owner task releases the socket within five seconds"
+        );
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn signed_enrollment_handle_drop_and_abort_release_the_socket() {
         let setup = Setup::new();
-        let config = || {
-            let mut config = setup.config(setup.leaf.pin);
-            config.profile.remote_approval.as_mut().unwrap().bind = "127.0.0.1:0".to_owned();
-            config
-        };
-        let handle = start_signed_enrollment(config(), |_| {}).await.unwrap();
-        let tasks = handle.listener_tasks();
-        tokio::task::yield_now().await;
-        assert!(!tasks[0].is_finished(), "listener is running before drop");
-        drop(handle);
-        assert!(
-            released_within_bound(&tasks).await,
-            "a dropped handle releases the socket within five seconds"
-        );
+        assert_drop_and_abort_release_the_socket(
+            setup.start().await,
+            setup.start().await,
+            SignedEnrollmentHandle::listener_tasks,
+        )
+        .await;
+    }
 
-        let config = config();
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let owner = tokio::spawn(async move {
-            let handle = start_signed_enrollment(config, |_| {}).await.unwrap();
-            let _ = started_tx.send(handle.listener_tasks());
-            let _held = handle;
-            std::future::pending::<()>().await;
-        });
-        let tasks = started_rx.await.unwrap();
-        tokio::task::yield_now().await;
-        assert!(!tasks[0].is_finished(), "listener is running before abort");
-        owner.abort();
-        assert!(owner.await.unwrap_err().is_cancelled());
-        assert!(
-            released_within_bound(&tasks).await,
-            "an aborted owner task releases the socket within five seconds"
-        );
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn remote_serve_handle_drop_and_abort_release_the_socket() {
+        use stellar_agent_core::approval::{ApprovalContext, PendingApprovalStore};
+        let setup = Setup::new();
+        let fixture = &setup.fixture;
+        let entry = fixture.payment(600_000);
+        PendingApprovalStore::open(fixture.store_path())
+            .unwrap()
+            .insert(entry.clone(), entry.created_at_unix_ms)
+            .unwrap();
+        let start = || async {
+            crate::start_remote_presence(stellar_agent_approval_ui::presence::PresenceConfig {
+                intent: None,
+                entry: entry.clone(),
+                context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
+                authority: fixture.authority(),
+                store_path: fixture.store_path(),
+                page_identity: PageIdentity::neutral(),
+            })
+            .await
+            .unwrap()
+        };
+        assert_drop_and_abort_release_the_socket(
+            start().await,
+            start().await,
+            crate::RemoteServeHandle::listener_tasks,
+        )
+        .await;
     }
 
     /// The enrollment listener offers only HTTP/1.1 over ALPN: a client that

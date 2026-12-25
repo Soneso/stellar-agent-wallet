@@ -10,10 +10,7 @@
 
 use std::net::SocketAddr;
 
-/// Maximum length of a DNS hostname in its text form: 255 octets on the wire
-/// (RFC 1035 section 2.3.4) less the leading length octet and the root label,
-/// as RFC 1123 section 2.1 applies it to host names.
-const MAX_DNS_HOSTNAME_BYTES: usize = 253;
+use stellar_agent_core::policy::v1::approval_origin::is_canonical_host;
 
 /// A `RemoteApprovalConfig` value failed validation for remote-approval start.
 #[derive(Debug, thiserror::Error)]
@@ -35,11 +32,12 @@ pub enum RemoteConfigValidationError {
     #[error("remote_approval.rp_id must be a DNS hostname, not an IP literal")]
     RpIdIsIpLiteral,
 
-    /// `rp_id` contains characters that cannot appear in a DNS hostname
-    /// (anything outside `a`-`z`, `A`-`Z`, `0`-`9`, `-`, and `.` as a label
-    /// separator), or has a malformed label (empty, or starting/ending with
-    /// `-`).
-    #[error("remote_approval.rp_id must be a well-formed DNS hostname")]
+    /// `rp_id` is no host name that a browser keeps unchanged. A browser sends
+    /// the host in lowercase and reads a numeric last label (`127.1`) as an
+    /// IPv4 address, so a login under any other spelling never matches.
+    #[error(
+        "remote_approval.rp_id must be a lowercase DNS hostname whose last label is not a number"
+    )]
     RpIdNotAHostname,
 }
 
@@ -64,8 +62,10 @@ pub fn validate_remote_config(
     Ok(addr)
 }
 
-/// Validates that `rp_id` is a well-formed DNS hostname and not an IP
-/// literal.
+/// Validates that `rp_id` is a canonical DNS hostname and not an IP literal.
+///
+/// The check is syntactic. The operator is responsible for making `rp_id`
+/// resolve from the approving device (internal DNS or a hosts-file entry).
 ///
 /// # Errors
 ///
@@ -86,30 +86,11 @@ fn validate_rp_id(rp_id: &str) -> Result<(), RemoteConfigValidationError> {
         return Err(RemoteConfigValidationError::RpIdIsIpLiteral);
     }
 
-    if rp_id.len() > MAX_DNS_HOSTNAME_BYTES || !is_well_formed_hostname(rp_id) {
+    if !is_canonical_host(rp_id) {
         return Err(RemoteConfigValidationError::RpIdNotAHostname);
     }
 
     Ok(())
-}
-
-/// Returns `true` if `s` is a syntactically well-formed DNS hostname: one or
-/// more dot-separated labels, each 1-63 ASCII alphanumeric-or-hyphen
-/// characters, never starting or ending with a hyphen.
-///
-/// This is a conservative syntactic check (RFC 1123), not a resolvability
-/// check. The operator is responsible for making `rp_id` actually resolve
-/// from the approving device (internal DNS or a hosts-file entry).
-fn is_well_formed_hostname(s: &str) -> bool {
-    s.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-    })
 }
 
 #[cfg(test)]
@@ -174,6 +155,9 @@ mod tests {
             "trailing-hyphen-.example",
             "..",
             "a..b",
+            "Wallet.internal",
+            "127.1",
+            "wallet.0x1",
         ] {
             let err = validate_remote_config("0.0.0.0:8443", bad).unwrap_err();
             assert!(
@@ -199,6 +183,7 @@ mod tests {
             "my-wallet-host",
             "wallet.example.com",
             "a.b.c.d",
+            "localhost",
         ] {
             assert!(
                 validate_rp_id(good).is_ok(),
@@ -228,7 +213,7 @@ mod tests {
             ));
             assert_refusal_text(
                 &error,
-                "remote_approval.rp_id must be a well-formed DNS hostname",
+                "remote_approval.rp_id must be a lowercase DNS hostname whose last label is not a number",
             );
             let error = validate_remote_config("127.0.0.1:8443", "[CREDMARKER7]")
                 .expect_err("bracket form");

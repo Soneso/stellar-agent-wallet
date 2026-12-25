@@ -641,7 +641,7 @@ the `--confirm-remote-exposure` flag at start time.
 |-------|------|----------|---------|-------------|
 | `enabled` | bool | no | `false` | Must be `true`, together with `--confirm-remote-exposure`, for `--remote` to take effect. |
 | `bind` | string | yes (if block present) | none | Socket address to bind, validated before any TLS provisioning or bind attempt. |
-| `rp_id` | string | yes (if block present) | none | WebAuthn Relying Party ID, a DNS hostname; an IP literal is refused. |
+| `rp_id` | string | yes (if block present) | none | WebAuthn Relying Party ID, a lowercase DNS hostname; an IP literal and a numeric last label are refused. |
 | `cert_path` | string (path) | protected profiles | unset | PEM certificate chain, with the served leaf first. Use an absolute path; a relative value resolves against the process working directory. Standard testnet provisions its default pair when both fields are absent. |
 | `key_path` | string (path) | protected profiles | unset | PEM private key for `cert_path`, with private file permissions. Use an absolute path; a relative value resolves against the process working directory. |
 | `allowed_credentials` | array of strings | no | `[]` | Base64url WebAuthn credential IDs authorized to approve or reject. The running listener reads it at every login and decision; removing an id revokes that credential at once. This list authorizes standard-testnet requests only. Signed-origin protected consent in the library uses the [approval credentials](#approval-credentials) of the signed policy, which this list does not revoke. Remove the id here first, then the enrollment with `approve operator remove`. |

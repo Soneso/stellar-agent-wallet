@@ -1,12 +1,14 @@
 //! A minimal in-process token bucket bounding the request rate of
-//! unauthenticated `POST /login/challenge` and `GET /enroll` requests.
+//! unauthenticated `POST /login/challenge`, `POST /login/assertion` and
+//! `GET /enroll` requests.
 //!
-//! Both endpoints are reachable by anyone who can route to the bound
+//! These endpoints are reachable by anyone who can route to the bound
 //! address, before any WebAuthn assertion is checked, and they share one
-//! bucket. This bucket is a cheap, dependency-free backstop against a naive
-//! flood of requests; it is not a substitute for per-IP connection limiting
-//! or a firewall, which stay an operator responsibility (documented in the
-//! remote-approval onboarding guide).
+//! bucket. A login takes two tokens, one for each of its requests. This bucket
+//! is a cheap, dependency-free backstop against a naive flood of requests; it
+//! is not a substitute for per-IP connection limiting or a firewall, which stay
+//! an operator responsibility (documented in the remote-approval onboarding
+//! guide).
 
 use std::time::Instant;
 
