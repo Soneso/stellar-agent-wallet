@@ -1,0 +1,2 @@
+- `validate-macos.sh` records the `access-lists` observation as incomplete when the provisioning of the phase did not complete. It no longer assesses the keychain items that a broken provisioning left.
+- `bootstrap.sh` refuses an existing account whose UID or groups cannot be read, and `validate-macos.sh` records `designated-requirement` as failed when codesign reports no designated requirement.

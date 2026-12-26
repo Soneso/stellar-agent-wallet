@@ -88,15 +88,6 @@
 
 set -u -o pipefail
 
-TEMP_PATHS=()
-cleanup_temporary_paths() {
-  if [ "${#TEMP_PATHS[@]}" -gt 0 ]; then
-    rm -rf -- "${TEMP_PATHS[@]}"
-  fi
-}
-trap cleanup_temporary_paths EXIT
-trap 'exit 1' HUP INT TERM
-
 PACE="${PACE:-30}"
 RETRY_COOLDOWN="${RETRY_COOLDOWN:-60}"
 BROWSER_RETRY_COOLDOWN="${BROWSER_RETRY_COOLDOWN:-90}"
@@ -110,13 +101,34 @@ REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd) || exit 1
 storage_root="$REPO_ROOT/target/tmp/test-sandboxes"
 # Each attempt of a trusted browser suite gets a fresh directory below it.
 trust_root=${storage_root%/*}/browser-trust
+
+# Creates a fresh directory with the name prefix $2 below $1 and sets
+# CREATED_DIR to it. The exit cleanup of the attempt, or of the driver outside
+# an attempt, removes it. Returns 3 with an error that names the path when it
+# cannot be created.
+create_temporary_directory() {
+  if ! mkdir -p "$1"; then
+    echo "error: cannot create $1" >&2
+    return 3
+  fi
+  if ! CREATED_DIR=$(mktemp -d "$1/$2.XXXXXX"); then
+    echo "error: cannot create a directory below $1" >&2
+    return 3
+  fi
+  TEMP_PATHS+=("$CREATED_DIR")
+}
+
 # Legacy suites use this marked wallet home. Protected attempts own their home in Rust.
+# Returns 3 without exporting a new home when the home or its marker cannot be created.
 prepare_legacy_home() {
-  mkdir -p "$storage_root"
-  STELLAR_AGENT_HOME=$(mktemp -d "$storage_root/acceptance.XXXXXX")
-  TEMP_PATHS+=("$STELLAR_AGENT_HOME")
-  touch "$STELLAR_AGENT_HOME/.stellar-agent-test-sandbox"
-  export STELLAR_AGENT_HOME
+  local marker
+  create_temporary_directory "$storage_root" acceptance || return
+  marker="$CREATED_DIR/.stellar-agent-test-sandbox"
+  if ! touch "$marker"; then
+    echo "error: cannot create $marker" >&2
+    return 3
+  fi
+  export STELLAR_AGENT_HOME="$CREATED_DIR"
 }
 
 # Legacy native-capable routes use the selected headless or platform store.
@@ -513,6 +525,8 @@ build_acceptance_binary() {
 # shellcheck source=.github/scripts/run-testnet-attempt.sh
 # shellcheck disable=SC1091 # The single-file gate does not follow sourced helpers.
 . "$REPO_ROOT/.github/scripts/run-testnet-attempt.sh"
+trap cleanup_temporary_paths EXIT
+trap 'exit 1' HUP INT TERM
 
 # Runs one suite; prints the cargo output as it streams. Returns 0 on a real
 # pass (at least one test executed), 1 on test failure, 2 on a vacuous pass
@@ -532,7 +546,8 @@ build_acceptance_binary() {
 # A suite of CHILD_DRIVER_SUITES first runs the paired prebuild of the CLI
 # and MCP tests with the same flags. A failed prebuild returns 3 before the
 # suite runs. A suite of TRUSTED_BROWSER_SUITES first prepares its trust
-# directory; a failed setup returns 3 before any cargo call.
+# directory; a failed setup returns 3 before any cargo call, as does a log
+# that cannot be created.
 run_suite() {
   local crate="$1" feature="$2" target="$3" features log status tmp_root start
   local -a trust_env=()
@@ -569,25 +584,25 @@ run_suite() {
   start=$SECONDS
   LAST_SKIPS=0
   if needs_browser_trust "$target"; then
-    local trust_dir
-    mkdir -p "$trust_root"
-    trust_dir=$(mktemp -d "$trust_root/attempt.XXXXXX")
-    TEMP_PATHS+=("$trust_dir")
-    if ! prepare_browser_trust "$trust_dir"; then
+    if ! create_temporary_directory "$trust_root" attempt || ! prepare_browser_trust "$CREATED_DIR"; then
       LAST_SECONDS=$((SECONDS - start))
       echo "error: the browser trust setup for $crate/$target failed; the suite does not run" >&2
       return 3
     fi
-    trust_env=(STELLAR_AGENT_BROWSER_TRUST_DIR="$trust_dir")
+    trust_env=(STELLAR_AGENT_BROWSER_TRUST_DIR="$CREATED_DIR")
   fi
-  log=$(mktemp "${tmp_root%/}/run-testnet-acceptance.XXXXXX")
+  if ! log=$(mktemp "${tmp_root%/}/run-testnet-acceptance.XXXXXX"); then
+    LAST_SECONDS=$((SECONDS - start))
+    echo "error: cannot create the log of $crate/$target below $tmp_root; the suite does not run" >&2
+    return 3
+  fi
+  # shellcheck disable=SC2031 # The list belongs to the attempt that this suite runs in.
   TEMP_PATHS+=("$log")
   if needs_server_child "$crate" "$target"; then
     cargo test -p stellar-agent-cli -p "$crate" --no-default-features --features "$features" --no-run 2>&1 | tee "$log"
     status=${PIPESTATUS[0]}
     if [ "$status" -ne 0 ]; then
       LAST_SECONDS=$((SECONDS - start))
-      rm -f "$log"
       echo "error: the paired prebuild for $crate/$target failed with status $status" >&2
       return 3
     fi
@@ -597,9 +612,6 @@ run_suite() {
   status=${PIPESTATUS[0]}
   LAST_SECONDS=$((SECONDS - start))
   assess_attempt "$log" "$status" "$crate" "$target"
-  status=$?
-  rm -f "$log"
-  return "$status"
 }
 
 # Prints a suite result: the outcome, then in parentheses its notes, the wall
@@ -897,7 +909,7 @@ ${BROWSER_RETRY_COOLDOWN}s cooldown"
       elif [ "$attempts" -eq 1 ] && [ "$rc" -eq 2 ]; then
         notes="vacuous: zero tests executed"
       elif [ "$attempts" -eq 1 ] && [ "$rc" -eq 3 ]; then
-        notes="build or target error, or a sent payment not proven"
+        notes="setup, build, or target error, or a sent payment not proven"
       fi
       if [ -n "$ATTEMPT_STATUSES" ]; then
         notes="${notes:+$notes, }$ATTEMPT_STATUSES"

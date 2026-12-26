@@ -35,7 +35,7 @@ if [ -n "$MISMATCH" ]; then
     echo "  - $line"
   done <<< "$MISMATCH"
   echo ""
-  echo "All workspace member versions as resolved from Cargo.lock:"
+  echo "All workspace member versions:"
   while IFS= read -r line; do
     echo "  - $line"
   done <<< "$MEMBER_VERSIONS"

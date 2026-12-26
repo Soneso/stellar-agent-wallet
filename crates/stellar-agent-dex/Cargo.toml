@@ -28,16 +28,12 @@ stellar-strkey = { workspace = true }
 stellar-xdr = { workspace = true }
 
 [features]
-# Exposes test helper constructors for cross-crate tests.
-# Never enable in production binaries.
-test-helpers = []
-# Gated testnet acceptance tests. Implies test-helpers.
+# Gated testnet acceptance tests.
 # Forwards core's `test-helpers` so the acceptance tests can reach
 # `AuditWriter::open_keyed_unanchored_for_test`, the seam the audit-row fixture
 # is built with. Gated here rather than on the dev-dependency, whose features
 # would otherwise be on for every plain `cargo test -p` of this crate.
 testnet-acceptance = [
-    "test-helpers",
     "stellar-agent-core/test-helpers",
     "stellar-agent-test-support/testnet-helpers",
 ]

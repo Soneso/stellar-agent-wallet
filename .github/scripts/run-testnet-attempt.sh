@@ -63,6 +63,14 @@ absolutize_path() {
   esac
 }
 
+# The paths that the current shell removes when it ends.
+TEMP_PATHS=()
+cleanup_temporary_paths() {
+  if [ "${#TEMP_PATHS[@]}" -gt 0 ]; then
+    run_aux rm -rf -- "${TEMP_PATHS[@]}"
+  fi
+}
+
 record_attempt() {
   local crate="$1" feature="$2" target="$3" number=1 log status metrics rc
   local directory="${TESTNET_ATTEMPT_DIR:-$REPO_ROOT/target/tmp/testnet-attempts}"
@@ -87,8 +95,12 @@ record_attempt() {
     return 3
   fi
   # The pipeline streams output; the sidecar carries its subshell's measurements.
-  # Explicit, because Bash 3.2 skips the callbacks' EXIT trap at the end of a group.
+  # An explicit subshell, because Bash 3.2 skips an EXIT trap at the end of a
+  # { } group. The attempt removes its own temporary paths; those of the caller stay.
   (
+    TEMP_PATHS=()
+    trap cleanup_temporary_paths EXIT
+    trap 'exit 1' HUP INT TERM
     rc=0
     run_suite "$crate" "$feature" "$target" || rc=$?
     printf '%s\n' "$rc" >> "$status"

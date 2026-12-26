@@ -29,6 +29,10 @@
 # The env and wallet binary stubs start in perl, which hands on the
 # environment exactly as it arrived; python adds variables of its own.
 set -euo pipefail
+# The cases compare standard error exactly, and perl writes a warning there
+# when the locale of the calling shell does not exist on the host. The C
+# locale always exists, and it gives sort one order on every host.
+export LC_ALL=C
 
 DEPLOY=$(cd "$(dirname "$0")" && pwd -P)
 tmp_root=${TMPDIR:-/tmp}
@@ -468,6 +472,14 @@ STUB
   cat >>"$BSTUBS/id" <<'STUB'
 log "$@"
 exists() { [ "$(cat "$STATE/account_exists")" = yes ]; }
+# The lookup named by the conf's id_fails fails after it prints id_output.
+# The first -u lookup only finds the account, so the second one fails.
+if [ "$*" = "$(conf id_fails "") $ACCOUNT" ] &&
+  { [ "$1" != -u ] || [ "$(grep -cxF "$(printf 'id\t-u\t%s' "$ACCOUNT")" "$STATE/system.log")" -gt 1 ]; }; then
+  conf id_output ""
+  echo "id: the user database does not answer" >&2
+  exit 1
+fi
 case "$*" in
   -u) cat "$STATE/root_uid" ;;
   "-u $ACCOUNT") exists && echo "$ACCOUNT_UID" ;;
@@ -1534,13 +1546,13 @@ expected_environment() {
     if [ -n "${1-}" ]; then
       printf 'STELLAR_AGENT_PROVISION_SECRET={"length": %s, "sha256": "%s"}\n' "${#1}" "$(sha "$1")"
     fi
-  } | LC_ALL=C sort
+  } | sort
 }
 
 # Prints the environment of logged native call $1 (1-based) of platform $P
 # as sorted KEY=VALUE lines.
 call_environment() {
-  "$PYTHON" -I - "$STATE/calls.jsonl" "$1" <<'PY' | LC_ALL=C sort
+  "$PYTHON" -I - "$STATE/calls.jsonl" "$1" <<'PY' | sort
 import json
 import sys
 
@@ -3209,15 +3221,28 @@ $after"
   done
 }
 
+# Fails when the refused bootstrap run of platform $P changed the account.
+expect_account_unchanged() {
+  if system_log | grep -qE "^(usermod|chown|visudo) |^dscl \. -(create|delete) "; then
+    fail "$P a refused rerun changed the account: $(system_log)"
+  fi
+}
+
 case_bootstrap_rerun_refuses_admin_account() {
-  local platform group groups
+  local platform group groups lookup lookups option output what
   for platform in $PLATFORMS; do
     use "$platform"
     echo yes >"$STATE/account_exists"
     bootstrap_args
     case "$P" in
-      macos) groups="admin" ;;
-      linux) groups="sudo wheel adm" ;;
+      macos)
+        groups="admin"
+        lookups="-u||UID -Gn|staff|groups"
+        ;;
+      linux)
+        groups="sudo wheel adm"
+        lookups="-u|4321|UID -Gn||groups"
+        ;;
     esac
     for group in $groups; do
       echo "staff $group" >"$STATE/account_groups"
@@ -3226,9 +3251,7 @@ case_bootstrap_rerun_refuses_admin_account() {
       [ "$BOOT_RC" -eq 65 ] || fail "$P an account in $group exited $BOOT_RC"
       [ "$BOOT_ERR" = "bootstrap: refused: the existing account $ACCOUNT belongs to the admin group $group" ] ||
         fail "$P an account in $group printed: $BOOT_ERR"
-      if system_log | grep -qE "^(usermod|chown|visudo) |^dscl \. -(create|delete) "; then
-        fail "$P a refused rerun changed the account: $(system_log)"
-      fi
+      expect_account_unchanged
     done
     reset_account
     echo yes >"$STATE/account_exists"
@@ -3238,11 +3261,24 @@ case_bootstrap_rerun_refuses_admin_account() {
     [ "$BOOT_RC" -eq 65 ] || fail "$P an account with another home exited $BOOT_RC"
     [ "$BOOT_ERR" = "bootstrap: refused: the existing account $ACCOUNT has another home" ] ||
       fail "$P an account with another home printed: $BOOT_ERR"
-    if system_log | grep -qE "^(usermod|chown|visudo) |^dscl \. -(create|delete) "; then
-      fail "$P a refused rerun changed the account: $(system_log)"
-    fi
+    expect_account_unchanged
     reset_account
     echo yes >"$STATE/account_exists"
+    # A failed lookup is no answer, also when it printed a plausible one.
+    save_installation
+    for lookup in $lookups; do
+      IFS='|' read -r option output what <<<"$lookup"
+      answer id_fails "$option"
+      answer id_output "$output"
+      : >"$STATE/system.log"
+      run_bootstrap "${BOOT_ARGS[@]}"
+      [ "${BOOT_ERR%%$'\n'*}" = "id: the user database does not answer" ] ||
+        fail "$P a failed $what lookup hides the error of id: $BOOT_ERR"
+      BOOT_ERR=${BOOT_ERR#*$'\n'}
+      expect_bootstrap_refused_before_install "cannot read the $what of $ACCOUNT"
+      expect_account_unchanged
+    done
+    answer id_fails ""
   done
 }
 
@@ -4293,7 +4329,9 @@ STUB
 # no CDHash line; empty prints an empty one; duplicate prints two; unequal
 # prints a CDHash derived from the file name. codesign -d -r- prints one
 # designated requirement for both names, or with requirement-differs one
-# per file name. In mode l, log fails. getent and dscl answer with the
+# per file name; requirement-adhoc prints the form of an ad hoc signature, and
+# requirement-missing-<name> prints none for that file name, or for both with
+# requirement-missing-both. In mode l, log fails. getent and dscl answer with the
 # home and shell of the conf's home and shell keys, and dscl shows an
 # AuthenticationAuthority with auth=present. launchctl finds a GUI session
 # with gui=present.
@@ -4331,11 +4369,12 @@ if [ "${1-}" = -dvvv ]; then
 fi
 if [ "${1-} ${2-}" = "-d -r-" ]; then
   printf 'Executable=%s\n' "${3-}" >&2
-  if [ "$HASH_MODE" = requirement-differs ]; then
-    printf 'designated => identifier "%s"\n' "$(basename "${3-}")"
-  else
-    echo 'designated => identifier "stellar-agent" and anchor apple generic'
-  fi
+  case "$HASH_MODE" in
+    requirement-differs) printf 'designated => identifier "%s"\n' "$(basename "${3-}")" ;;
+    requirement-adhoc) echo '# designated => cdhash H"0123456789abcdef0123456789abcdef01234567"' ;;
+    requirement-missing-both | "requirement-missing-$(basename "${3-}")") ;;
+    *) echo 'designated => identifier "stellar-agent" and anchor apple generic' ;;
+  esac
   [ "$HASH_MODE" != requirement-failed ] || exit 1
 fi
 STUB
@@ -4839,7 +4878,7 @@ required_observations() {
     case "$platforms" in both | "$1") ;; *) continue ;; esac
     case "$phases" in both | "$2") ;; *) continue ;; esac
     printf '%s\n' "$id"
-  done <<<"$REQUIRED_OBSERVATIONS" | LC_ALL=C sort
+  done <<<"$REQUIRED_OBSERVATIONS" | sort
 }
 
 # Prints the assessment of entry $2 in record directory $1.
@@ -4863,7 +4902,7 @@ expect_assessment() {
 # entry, each with its header and one assessment as its last line.
 expect_record_complete() {
   local record=$1 got want name field line fields phase_seen assessments last
-  got=$(names_in "$record" | sed -E 's/^[0-9]+-//; s/\.txt$//' | grep -vx binary-identity | LC_ALL=C sort)
+  got=$(names_in "$record" | sed -E 's/^[0-9]+-//; s/\.txt$//' | grep -vx binary-identity | sort)
   want=$(required_observations "$2" "$3")
   [ "$got" = "$want" ] || fail "$2 $3 entries:
 $got
@@ -5308,7 +5347,7 @@ case_validation_recipe_orders() {
 }
 
 case_validation_prerequisite_failure() {
-  local platform root script record id
+  local platform root script record id dependent
   for platform in $PLATFORMS; do
     root="$WORK/prerequisite-$platform"
     prepare_validation "$platform" "$root"
@@ -5325,9 +5364,13 @@ case_validation_prerequisite_failure() {
     for id in bind-signer providers enroll policy-edit sign-policy check; do
       grep -qx "step $id: blocked" "$(entry_file "$record" provisioning-local)" || fail "step $id is not blocked"
     done
-    for id in keychain-lock platform-read platform-write private-directories profile-integrity acl-refusal \
-      ownership-eligibility-refusal process-refusal mcp-stdio file-denial approval-uid approval-commit \
-      audit-writer-race integrated-interfaces; do
+    dependent="keychain-lock platform-read platform-write private-directories profile-integrity acl-refusal
+      ownership-eligibility-refusal process-refusal mcp-stdio file-denial approval-uid approval-commit
+      audit-writer-race integrated-interfaces"
+    if [ "$platform" = macos ]; then
+      dependent="$dependent access-lists"
+    fi
+    for id in $dependent; do
       expect_assessment "$record" "$id" incomplete
       grep -qx 'reason: blocked: the provisioning trace of this phase did not complete' "$(entry_file "$record" "$id")" ||
         fail "$id records no blocked reason"
@@ -5367,15 +5410,15 @@ case_validation_prerequisite_failure() {
 documented_observations() {
   # shellcheck disable=SC2016 # The backticks are the Markdown code marks of the table.
   sed -n 's/^| `\([a-z-]*\)` | \([a-zA-Z]*\) |.*/\1 \2/p' "$DEPLOY/../../docs/maintainers/dedicated-user-validation.md" |
-    sed 's/ macOS$/ macos/; s/ Linux$/ linux/' | LC_ALL=C sort
+    sed 's/ macOS$/ macos/; s/ Linux$/ linux/' | sort
 }
 
 case_validation_table_coverage() {
   local documented declared required platform root
   documented=$(documented_observations)
   declared=$(sed -n '/^OBSERVATIONS="/,/"$/p' "$DEPLOY/validation-common.sh" | sed 's/^OBSERVATIONS="//; s/"$//' |
-    awk '{ print $1, $2 }' | LC_ALL=C sort)
-  required=$(printf '%s\n' "$REQUIRED_OBSERVATIONS" | awk '{ print $1, $2 }' | LC_ALL=C sort)
+    awk '{ print $1, $2 }' | sort)
+  required=$(printf '%s\n' "$REQUIRED_OBSERVATIONS" | awk '{ print $1, $2 }' | sort)
   [ -n "$documented" ] || fail "the record table holds no observation ID"
   [ "$documented" = "$required" ] || fail "the record table differs from the required observations:
 $documented
@@ -5386,7 +5429,7 @@ $declared
 expected:
 $required"
   [ "$(sed -n '/^OBSERVATIONS="/,/"$/p' "$DEPLOY/validation-common.sh" | sed 's/^OBSERVATIONS="//; s/"$//' |
-    LC_ALL=C sort)" = "$(printf '%s\n' "$REQUIRED_OBSERVATIONS" | LC_ALL=C sort)" ] ||
+    sort)" = "$(printf '%s\n' "$REQUIRED_OBSERVATIONS" | sort)" ] ||
     fail "validation-common.sh assigns other phases than the required observations"
   # A validator that lost one collector names the missing entry and exits
   # 2, though the ID stays in the declared list.
@@ -5764,6 +5807,9 @@ case_validation_refuses_a_provisioned_host() {
     expect_assessment "$record" provisioning-local incomplete
     grep -qx 'reason: the installation is not fresh' "$(entry_file "$record" provisioning-local)" ||
       fail "the provisioned host is not named"
+    if [ "$platform" = macos ]; then
+      expect_assessment "$record" access-lists incomplete
+    fi
     if grep -q "^provision${TAB}" "$root/calls.log"; then
       fail "validate-$platform.sh ran a provision form on a provisioned host: $(grep "^provision" "$root/calls.log")"
     fi
@@ -6230,7 +6276,7 @@ case_validation_review_evidence() {
 }
 
 case_validation_macos_probe_failures() {
-  local root="$WORK/macos-probes" script
+  local root="$WORK/macos-probes" script missing
   prepare_validation macos "$root"
   script=$VALIDATION_SCRIPT
   echo o >"$root/mode"
@@ -6239,6 +6285,16 @@ case_validation_macos_probe_failures() {
   echo equal >"$root/hash-mode"
   echo requirement-failed >"$root/hash-mode"
   expect_run_assessment "$script" "$root" requirement-failed 1 designated-requirement failed
+  for missing in stellar-agent stellar-agent-mcp both; do
+    echo "requirement-missing-$missing" >"$root/hash-mode"
+    expect_run_assessment "$script" "$root" "missing-$missing" 1 designated-requirement failed
+    grep -qx 'reason: codesign reported no designated requirement' \
+      "$(entry_file "$root/record-missing-$missing" designated-requirement)" ||
+      fail "the missing requirement of $missing is not named"
+  done
+  echo requirement-adhoc >"$root/hash-mode"
+  run_validation "$script" "$root" local adhoc
+  expect_assessment "$root/record-adhoc" designated-requirement ok
   echo equal >"$root/hash-mode"
   echo l >"$root/mode"
   run_validation "$script" "$root" local log

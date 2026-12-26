@@ -10,11 +10,6 @@ readme = "README.md"
 keywords = ["stellar", "claimable-balance", "wallet", "soroban"]
 categories = ["cryptography::cryptocurrencies"]
 
-[features]
-# Exposes test-helper constructors for cross-crate tests.
-# Never enable in production binaries.
-test-helpers = []
-
 [dependencies]
 stellar-agent-core       = { workspace = true }
 stellar-agent-network    = { workspace = true }

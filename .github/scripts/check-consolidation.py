@@ -205,9 +205,10 @@ SPAN = re.compile(r'([^:\s]+):(\d+)(?:-(\d+))?')
 ANALYSES, LEXED = {}, {}
 
 
-def git(*args, check=True):
+def git(*args, check=True, answers=(0,)):
+    """The output of git; with check, an exit code outside answers raises git's error text."""
     result = subprocess.run(['git', *args], capture_output=True, text=True, encoding='utf-8')
-    if check and result.returncode:
+    if check and result.returncode not in answers:
         raise ValueError(f'git {" ".join(args)}: {result.stderr.strip()}')
     return result.stdout if check else (result.returncode, result.stdout.strip())
 
@@ -615,8 +616,8 @@ class Tree:
 
     def grep(self, *patterns):
         args = [arg for pattern in patterns for arg in ('-e', pattern)]
-        code, output = git('grep', '-l', '-I', *(['--untracked'] if self.rev is None else []), *args,
-                           *([self.rev] if self.rev else []), '--', '*.rs', check=False)
+        output = git('grep', '-l', '-I', *(['--untracked'] if self.rev is None else []), *args,
+                     *([self.rev] if self.rev else []), '--', '*.rs', answers=(0, 1))  # 1 is no match.
         return sorted(line.split(':', 1)[1] if self.rev else line for line in output.splitlines() if line)
 
     def analysis(self, path):
