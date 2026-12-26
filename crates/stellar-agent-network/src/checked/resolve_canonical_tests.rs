@@ -671,6 +671,26 @@ impl CanonicalFx {
         .await
     }
 
+    /// The witness of a claim of `entry` bound to `subject`, with the source
+    /// account that the primary serves.
+    async fn claim_witness(
+        &self,
+        client: &crate::StellarRpcClient,
+        entry: stellar_xdr::ClaimableBalanceEntry,
+        subject: [u8; 32],
+    ) -> crate::cross_check::CrossCheckWitness {
+        let source = self.intent.base().source();
+        let account = crate::account::fetch_account(client, source, &[]).await.unwrap();
+        crate::cross_check::CrossCheckWitness::for_crate_tests(
+            self.f.profile.oracle_provider_url.as_ref().unwrap().as_str(),
+            1,
+            [1; 32],
+            vec![],
+        )
+        .claim_for_crate_tests(source, entry, subject)
+        .source_for_crate_tests(&account, None)
+    }
+
     /// Resolves `envelope` through the canonical route and hands the checked
     /// signing to `finish`.
     async fn resolve_with<T>(
@@ -692,30 +712,19 @@ impl CanonicalFx {
         if self.claim.is_some() {
             req.consumer = CheckedConsumer::CliClaim;
         }
-        let oracle_witness = self.claim.as_ref().map(|entry| {
-            let decoded =
-                stellar_xdr::TransactionEnvelope::from_xdr_base64(envelope, Limits::none())
-                    .unwrap();
-            let hash =
-                crate::submit::compute_local_tx_hash_hex(&decoded, context.network_passphrase())
-                    .unwrap();
-            crate::cross_check::CrossCheckWitness::for_crate_tests(
-                self.f
-                    .profile
-                    .oracle_provider_url
-                    .as_ref()
-                    .unwrap()
-                    .as_str(),
-                1,
-                [1; 32],
-                vec![],
-            )
-            .claim_for_crate_tests(
-                self.intent.base().source(),
-                entry.clone(),
-                stellar_agent_core::hex::decode_hex32(&hash).unwrap(),
-            )
-        });
+        let oracle_witness = match &self.claim {
+            Some(entry) => {
+                let decoded =
+                    stellar_xdr::TransactionEnvelope::from_xdr_base64(envelope, Limits::none())
+                        .unwrap();
+                let hash =
+                    crate::submit::compute_local_tx_hash_hex(&decoded, context.network_passphrase())
+                        .unwrap();
+                let hash = stellar_agent_core::hex::decode_hex32(&hash).unwrap();
+                Some(self.claim_witness(&client, entry.clone(), hash).await)
+            }
+            None => None,
+        };
         req.witness = oracle_witness.as_ref();
         Ok(finish(resolve_canonical_tx_sign(req).await?))
     }
@@ -1116,19 +1125,9 @@ async fn canonical_claim_witness_order_preserves_oracle_and_subject_refusals() {
                 )
                 .bound_for_crate_tests(tx_hash),
             ),
-            "diverging_claim_evidence" => Some(
-                crate::cross_check::CrossCheckWitness::for_crate_tests(
-                    fx.f.profile.oracle_provider_url.as_ref().unwrap().as_str(),
-                    1,
-                    [1; 32],
-                    vec![],
-                )
-                .claim_for_crate_tests(
-                    fx.intent.base().source(),
-                    other_entry,
-                    tx_hash,
-                ),
-            ),
+            "diverging_claim_evidence" => {
+                Some(fx.claim_witness(&client, other_entry, tx_hash).await)
+            }
             _ => unreachable!(),
         };
         req.witness = witness.as_ref();

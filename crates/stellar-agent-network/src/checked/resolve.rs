@@ -1439,7 +1439,9 @@ mod checks {
     /// permitting decisions proceed, as the approval covers the requirement.
     /// Under a policy authority, only a fresh `Allow` proceeds: an approval
     /// requirement or a denial needs an approval the action does not carry,
-    /// except that an account denial keeps its reason under either authority.
+    /// except that a denial by a limit on the account, `balance_floor` or
+    /// `minimum_reserve`, keeps its reason under either authority. The
+    /// evaluated account can differ from the one the surface evaluated.
     /// A permitting decision whose rule carries a balance floor refuses as
     /// [`uncovered_floor_use`] states for the evaluated `account_view`.
     pub(super) fn check_evaluation(
@@ -1463,7 +1465,8 @@ mod checks {
                 Decision::Deny(
                     reason @ (DenyReason::AccountUnread
                     | DenyReason::AccountStale { .. }
-                    | DenyReason::AccountFloorRefused { .. }),
+                    | DenyReason::AccountFloorRefused { .. }
+                    | DenyReason::MinimumReserveBreached { .. }),
                 ),
             ) => Err(CheckedAuthorizationError::PolicyDenied(Box::new(
                 reason.clone(),
@@ -1519,13 +1522,14 @@ mod checks {
         require(now < authority.governing_until_ms(), P::Expired)
     }
 
-    pub(super) fn witness<C: CheckedChain>(
+    /// Refuses an absent `witness` where `value` or `memo` requires one under
+    /// the signed thresholds, and a value without a threshold.
+    pub(super) fn witness_requirement<C: CheckedChain>(
         context: &CheckedWriteContext<C>,
         body: &ProtectionsBody,
         value: CrossCheckValue<'_>,
         memo: bool,
         contract: bool,
-        content: [u8; 32],
         witness: Option<&CrossCheckWitness>,
     ) -> Result<(), CheckedAuthorizationError> {
         let thresholds = ThresholdSet::from_profile_and_signed(
@@ -1547,45 +1551,56 @@ mod checks {
                 _ => P::WitnessOracleMissing,
             })
         })?;
-        let unavailable =
-            CheckedAuthorizationError::ContractPayment(SacPaymentError::WitnessUnavailable);
         match requirement {
             CrossCheckRequirement::Required if witness.is_none() && contract => {
-                return Err(unavailable);
+                Err(contract_witness_unavailable())
             }
-            CrossCheckRequirement::Required => require(witness.is_some(), P::WitnessRequired)?,
+            CrossCheckRequirement::Required => require(witness.is_some(), P::WitnessRequired),
             CrossCheckRequirement::Skipped(CrossCheckSkip::NoThresholdForAsset) => {
-                return Err(refused(P::WitnessThresholdMissing));
+                Err(refused(P::WitnessThresholdMissing))
             }
             CrossCheckRequirement::Skipped(CrossCheckSkip::OracleNotConfigured) => {
-                return Err(refused(P::WitnessOracleMissing));
+                Err(refused(P::WitnessOracleMissing))
             }
-            CrossCheckRequirement::NotRequired => {}
+            CrossCheckRequirement::NotRequired => Ok(()),
         }
-        if let Some(witness) = witness {
-            // A contract payment needs the payer's account and the simulation.
-            if contract
-                && ![WitnessEntry::SourceAccount, WitnessEntry::SorobanSimulation]
-                    .iter()
-                    .all(|kind| witness.kinds().contains(kind))
-            {
-                return Err(unavailable);
-            }
-            require(witness.subject() == Some(content), P::WitnessSubject)?;
-            require(
-                !same_provider_host(witness.authority(), context.authority()),
-                P::WitnessSameHost,
-            )?;
-            // The signed oracle host, not the profile's URL, names the only
-            // oracle whose witness a protected signature accepts.
-            require(
-                normalize_endpoint_host(witness.authority())
-                    .is_ok_and(|host| host == body.oracle_host),
-                P::WitnessOracleUnbound,
-            )?;
-        }
-        Ok(())
     }
+
+    /// Refuses a `witness` of another transaction than `content`, of the
+    /// primary's own host, or of another host than the signed oracle. For a
+    /// `contract` payment, it first refuses a witness that lacks the payer's
+    /// account or the simulation.
+    pub(super) fn witness_binding<C: CheckedChain>(
+        context: &CheckedWriteContext<C>,
+        body: &ProtectionsBody,
+        contract: bool,
+        content: [u8; 32],
+        witness: &CrossCheckWitness,
+    ) -> Result<(), CheckedAuthorizationError> {
+        if contract
+            && ![WitnessEntry::SourceAccount, WitnessEntry::SorobanSimulation]
+                .iter()
+                .all(|kind| witness.kinds().contains(kind))
+        {
+            return Err(contract_witness_unavailable());
+        }
+        require(witness.subject() == Some(content), P::WitnessSubject)?;
+        require(
+            !same_provider_host(witness.authority(), context.authority()),
+            P::WitnessSameHost,
+        )?;
+        // The signed oracle host, not the profile's URL, names the only
+        // oracle whose witness a protected signature accepts.
+        require(
+            normalize_endpoint_host(witness.authority()).is_ok_and(|host| host == body.oracle_host),
+            P::WitnessOracleUnbound,
+        )
+    }
+
+    fn contract_witness_unavailable() -> CheckedAuthorizationError {
+        CheckedAuthorizationError::ContractPayment(SacPaymentError::WitnessUnavailable)
+    }
+
     /// The authority, audit and signer checks every signing resolution ends
     /// with. An approval must approve `subject` as `kind` for the context's
     /// profile, actual chain and the verified policy, and be live at `now`.
@@ -2294,6 +2309,25 @@ mod enabled {
         )
         .await?;
         require(!contract || canonical.is_some(), P::IntentMismatch)?;
+        // The witness is proved to be this transaction's before the account
+        // it confirmed bounds the account that every rule below judges.
+        let confirmed = match req.witness {
+            Some(witness) => {
+                witness_binding(req.context, body, contract, tx_hash, witness)?;
+                Some(
+                    witness
+                        .source()
+                        .ok_or_else(|| refused(P::WitnessRequired))?,
+                )
+            }
+            None => None,
+        };
+        let view = match confirmed {
+            Some(confirmed) => confirmed
+                .careful_account(&view)
+                .map_err(|_| refused(P::AccountUnavailable))?,
+            None => view,
+        };
         let descriptor = descriptor(req.context, policy_tool);
         let engine = req.policy.engine();
         let mut floor_tools = vec![descriptor.clone()];
@@ -2310,6 +2344,7 @@ mod enabled {
             tools: &floor_tools,
             deadline: crate::operational::readiness_deadline(),
             write_admitted: true,
+            confirmed,
         })
         .await
         .map_err(floor_refusal)?;
@@ -2388,15 +2423,7 @@ mod enabled {
         } else {
             false
         };
-        witness(
-            req.context,
-            body,
-            cross_value,
-            memo,
-            contract,
-            tx_hash,
-            req.witness,
-        )?;
+        witness_requirement(req.context, body, cross_value, memo, contract, req.witness)?;
         if let Some(resolution) = &canonical {
             crate::checked::canonical::require_witnessed_claim(&resolution.intent, req.witness)
                 .map_err(|error| {
@@ -2691,7 +2718,7 @@ mod enabled {
                 now,
             )
             .map_err(|error| engine_refusal(&error))?;
-            witness(
+            witness_requirement(
                 req.context,
                 body,
                 CrossCheckValue::Amount {
@@ -2700,9 +2727,11 @@ mod enabled {
                 },
                 false,
                 false,
-                digest,
                 req.witness,
             )?;
+            if let Some(witness) = req.witness {
+                witness_binding(req.context, body, false, digest, witness)?;
+            }
             final_checks(
                 req.context,
                 req.policy,

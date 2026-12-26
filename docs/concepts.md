@@ -358,6 +358,7 @@ Listing and recovery remain available.
 
 A passing floor needs authenticated coverage: the store accounts for every unreleased native-value or fee obligation.
 The observed balance's ledger number and close time must reach the store's retained minimums; otherwise the check refuses with `account.unread`.
+Where a witness confirmed the source account, the check uses the lower of the ledger numbers of both endpoints.
 Retention and reset preserve unreleased obligations.
 Reset releases expired or invalidated authorizations that were never claimed for signing or exposed, then removes eligible records while preserving coverage.
 The first write of the store establishes coverage.

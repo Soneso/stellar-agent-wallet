@@ -550,9 +550,9 @@ stellar-agent balances --account GABC...WXYZ \
 The command resolves the fee and builds the envelope before policy evaluation,
 so the policy counts the fee. The fee cap applies after the preview gate on
 testnet and before the audit pre-flight on mainnet. After the gate proceeds,
-the command obtains an unvalued witness of the source and issuer flags before
-loading the signer. Its default fee comes from `classic_fee_per_op_stroops`, or 100 when
-unset. Cap refusals distinguish the profile fee from the built-in default.
+the command obtains an unvalued witness of the source, its trustline for the asset
+and the issuer flags before loading the signer.
+Its default fee comes from `classic_fee_per_op_stroops`, or 100 when unset. Cap refusals distinguish the profile fee from the built-in default.
 Only an absent issuer produces `trustline.gate_refused`, except for a removal; other issuer read
 errors retain their own codes and scrubbed messages.
 The issuer and source reads end at the readiness deadline and then refuse with

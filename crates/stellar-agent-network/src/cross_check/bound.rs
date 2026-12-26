@@ -8,9 +8,9 @@
 //! - classic: the envelope's source is the input's source (or the pool's
 //!   funder), its sequence is the observed sequence plus one, and its
 //!   operations are the ones the input kind builds, naming the observed
-//!   accounts and assets; a payment's memo observation is `NotRead` exactly
-//!   when the envelope carries a memo or pays a muxed destination; and the
-//!   value of a payment or an account creation is a
+//!   accounts, assets and trustline; a payment's memo observation is `NotRead`
+//!   exactly when the envelope carries a memo or pays a muxed destination; and
+//!   the value of a payment or an account creation is a
 //!   [`CrossCheckValue::Amount`] equal to the payment's asset and amount, or
 //!   to the starting balance in native stroops;
 //! - contract payment: the envelope is the verified transfer the inputs hold,
@@ -24,8 +24,11 @@
 //! request, whatever the requirement rule would decide. A passed witness
 //! carries the subject: the network transaction hash of a classic envelope,
 //! which signatures do not change, or the Soroban intent digest of a payment.
+//! A classic witness, except one of a pool creation, also carries the source
+//! account and trustline that both endpoints reported.
 
 use stellar_agent_core::approval::IntentPayload;
+use stellar_agent_core::asset_id::CanonicalAsset;
 use stellar_agent_core::cross_check::{
     CrossCheckRequirement, CrossCheckValue, ThresholdSet, cross_check_requirement_for_requirements,
 };
@@ -84,9 +87,7 @@ fn op_source_is(op: &Operation, source: &str) -> bool {
 
 /// The canonical identity of a classic XDR asset; `None` for native. An asset
 /// code that [`strict_asset_code`] refuses is an operation mismatch.
-fn canonical_asset(
-    asset: &XdrAsset,
-) -> Result<Option<stellar_agent_core::asset_id::CanonicalAsset>, WalletError> {
+fn canonical_asset(asset: &XdrAsset) -> Result<Option<CanonicalAsset>, WalletError> {
     let (code, issuer) = match asset {
         XdrAsset::Native => return Ok(None),
         XdrAsset::CreditAlphanum4(a) => (strict_asset_code(&a.asset_code.0), account_of(&a.issuer)),
@@ -95,7 +96,7 @@ fn canonical_asset(
         }
     };
     let code = code.map_err(|_| mismatch("operation"))?;
-    stellar_agent_core::asset_id::CanonicalAsset::classic(&code, &issuer)
+    CanonicalAsset::classic(&code, &issuer)
         .map(Some)
         .map_err(|_| mismatch("operation"))
 }
@@ -161,9 +162,12 @@ fn check_operations(
                 op_source_is(op, source)
                     && matches!(
                         exact_trustline(change),
-                        Some(IntentPayload::Trustline { issuer, .. })
+                        Some(IntentPayload::Trustline { code, issuer, .. })
                             if issuer == v.issuer.account_id
-                    ),
+                                && CanonicalAsset::classic(&code, &issuer)
+                                    .is_ok_and(|asset| asset == v.trustline.asset)
+                    )
+                    && v.trustline.account_id == source,
                 "operation",
             )
         }
@@ -248,14 +252,7 @@ fn classic_subject(
     network_passphrase: &str,
 ) -> Result<[u8; 32], WalletError> {
     let tx = classic_transaction(envelope)?;
-    let source = match inputs {
-        ClassicInputs::Pay(v) => &v.source,
-        ClassicInputs::ContractPay(v) => &v.source,
-        ClassicInputs::CreateAccount(v) => &v.source,
-        ClassicInputs::Trustline(v) => &v.source,
-        ClassicInputs::Claim(v) => &v.source,
-        ClassicInputs::PoolInit(v) => &v.funder,
-    };
+    let source = inputs.source();
     ensure(muxed_of(&tx.source_account) == source.account_id, "source")?;
     ensure(
         source.sequence.checked_add(1) == Some(tx.seq_num.0),
@@ -293,8 +290,7 @@ fn check_classic_value(
     let tx = classic_transaction(envelope)?;
     let expected = match (inputs, tx.operations.first().map(|op| &op.body)) {
         (ClassicInputs::Pay(_), Some(OperationBody::Payment(op))) => Some((
-            canonical_asset(&op.asset)?
-                .unwrap_or(stellar_agent_core::asset_id::CanonicalAsset::Native),
+            canonical_asset(&op.asset)?.unwrap_or(CanonicalAsset::Native),
             i128::from(op.amount),
         )),
         (ClassicInputs::ContractPay(v), _) => {
@@ -304,10 +300,9 @@ fn check_classic_value(
                 i128::from(payment.amount_stroops()),
             ))
         }
-        (ClassicInputs::CreateAccount(_), Some(OperationBody::CreateAccount(op))) => Some((
-            stellar_agent_core::asset_id::CanonicalAsset::Native,
-            i128::from(op.starting_balance),
-        )),
+        (ClassicInputs::CreateAccount(_), Some(OperationBody::CreateAccount(op))) => {
+            Some((CanonicalAsset::Native, i128::from(op.starting_balance)))
+        }
         _ => None,
     };
     if let Some((expected_asset, expected_amount)) = expected {
@@ -392,8 +387,18 @@ async fn obtain_classic_witness_bound_with_timing(
         timing,
     )
     .await?;
-    if let (CrossCheckOutcome::Passed(witness), ClassicInputs::Claim(claim)) =
-        (&mut outcome, &inputs)
+    let CrossCheckOutcome::Passed(witness) = &mut outcome else {
+        return Ok(outcome);
+    };
+    // A pool's funder is no source whose policy limits a witness decides.
+    if !matches!(inputs, ClassicInputs::PoolInit(_)) {
+        witness.source = Some(Box::new(super::WitnessedSource {
+            account: inputs.source().clone(),
+            trustline: inputs.trustline().cloned(),
+            ledger: witness.oracle_ledger,
+        }));
+    }
+    if let ClassicInputs::Claim(claim) = &inputs
         && let Some(balance) = &claim.balance
         && let Some(entry) = &balance.entry
     {
@@ -811,19 +816,25 @@ pub(crate) mod tests {
             source: source(7),
             destination: DestinationObservation::from_view(&address(8), None),
             memo: MemoObservation::Read(false),
-            trustline: trustline.then(|| TrustlineObservation {
-                account_id: address(7),
-                asset: usdc(),
-                state: None,
-            }),
+            trustline: trustline.then(|| line(address(7), usdc())),
         }
         .into()
+    }
+
+    /// The absent trustline of `account_id` for `asset`.
+    fn line(account_id: String, asset: CanonicalAsset) -> TrustlineObservation {
+        TrustlineObservation {
+            account_id,
+            asset,
+            state: None,
+        }
     }
 
     fn trustline_inputs() -> ClassicInputs {
         TrustlineWitnessInputs {
             source: source(7),
             issuer: IssuerObservation::from_view(&address(9), None),
+            trustline: line(address(7), usdc()),
         }
         .into()
     }
@@ -948,7 +959,38 @@ pub(crate) mod tests {
         let mut wrong_end: Vec<Operation> = sponsored_channel(7, 11).into_iter().collect();
         wrong_end.extend(sponsored_channel(7, 12));
         wrong_end[5].source_account = Some(muxed(7));
+        let with_line = |trustline| {
+            let ClassicInputs::Trustline(inputs) = trustline_inputs() else {
+                unreachable!()
+            };
+            TrustlineWitnessInputs {
+                trustline,
+                ..inputs
+            }
+            .into()
+        };
         let cases: Vec<(&str, ClassicInputs, Vec<Operation>)> = vec![
+            (
+                "trustline of another owner",
+                with_line(line(address(8), usdc())),
+                vec![change_trust(9)],
+            ),
+            (
+                "trustline of another code",
+                with_line(line(
+                    address(7),
+                    CanonicalAsset::classic("USD", &address(9)).unwrap(),
+                )),
+                vec![change_trust(9)],
+            ),
+            (
+                "trustline of another issuer",
+                with_line(line(
+                    address(7),
+                    CanonicalAsset::classic("USDC", &address(10)).unwrap(),
+                )),
+                vec![change_trust(9)],
+            ),
             (
                 "pay destination",
                 pay_inputs(false),
@@ -1106,8 +1148,8 @@ pub(crate) mod tests {
         server
     }
 
-    /// A passed bound witness carries the envelope's transaction hash; the
-    /// unbound producer's carries none.
+    /// A passed bound witness carries the envelope's transaction hash and the
+    /// compared source; the unbound producer's carries neither.
     ///
     /// The account creation funds exactly the effective native threshold, the
     /// profile value raised to the floor, so the comparison is required.
@@ -1148,6 +1190,14 @@ pub(crate) mod tests {
             panic!("expected a passed witness, got {bound:?}");
         };
         assert_eq!(witness.subject(), Some(expected_hash(&tx)));
+        assert_eq!(
+            witness.source(),
+            Some(&super::super::WitnessedSource {
+                account: source(7),
+                trustline: None,
+                ledger: 100,
+            })
+        );
 
         let unbound = super::super::obtain_classic_witness_with_timing(
             &profile,
@@ -1163,6 +1213,46 @@ pub(crate) mod tests {
             panic!("expected a passed witness, got {unbound:?}");
         };
         assert_eq!(witness.subject(), None);
+        assert_eq!(witness.source(), None);
+
+        let trustline = obtain_classic_witness_bound_with_timing(
+            &profile,
+            &context,
+            CrossCheckValue::Unvalued,
+            trustline_inputs(),
+            &envelope_of(&transaction(7, 43, vec![change_trust(9)]), false),
+            &thresholds,
+            "test",
+            timing_without_backoff(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            trustline.witness().unwrap().source().unwrap().trustline,
+            Some(line(address(7), usdc())),
+            "a confirmed absence is kept"
+        );
+
+        let ClassicInputs::PoolInit(funder) = pool_inputs() else {
+            unreachable!()
+        };
+        let pool = obtain_classic_witness_bound_with_timing(
+            &profile,
+            &context,
+            CrossCheckValue::Unvalued,
+            PoolInitWitnessInputs {
+                absent_channels: vec![address(11)],
+                ..funder
+            }
+            .into(),
+            &envelope_of(&transaction(7, 43, sponsored_channel(7, 11).into()), false),
+            &thresholds,
+            "test",
+            timing_without_backoff(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pool.witness().unwrap().source(), None);
     }
 
     /// A contract payment of one stroop of `asset` from account 1 at sequence
@@ -2122,16 +2212,14 @@ pub(crate) mod tests {
             amount: 1,
             ext: stellar_xdr::ClaimableBalanceEntryExt::V0,
         };
-        let line = |account, asset| {
-            Some(TrustlineObservation {
-                account_id: address(account),
-                asset,
-                state: None,
-            })
-        };
         let other_asset = CanonicalAsset::classic("USDC", &address(8)).unwrap();
         for (case, entry, trustline, accepted) in [
-            ("match", Some(record(usdc_xdr())), line(7, usdc()), true),
+            (
+                "match",
+                Some(record(usdc_xdr())),
+                Some(line(address(7), usdc())),
+                true,
+            ),
             ("absent line", Some(record(usdc_xdr())), None, true),
             (
                 "absent line, XLM",
@@ -2140,20 +2228,25 @@ pub(crate) mod tests {
                 true,
             ),
             ("absent line and record", None, None, true),
-            ("account", Some(record(usdc_xdr())), line(8, usdc()), false),
+            (
+                "account",
+                Some(record(usdc_xdr())),
+                Some(line(address(8), usdc())),
+                false,
+            ),
             (
                 "asset",
                 Some(record(usdc_xdr())),
-                line(7, other_asset),
+                Some(line(address(7), other_asset)),
                 false,
             ),
             (
                 "XLM",
                 Some(record(XdrAsset::Native)),
-                line(7, usdc()),
+                Some(line(address(7), usdc())),
                 false,
             ),
-            ("no record", None, line(7, usdc()), false),
+            ("no record", None, Some(line(address(7), usdc())), false),
         ] {
             let inputs = ClaimWitnessInputs {
                 source: source(7),
@@ -2183,7 +2276,7 @@ pub(crate) mod tests {
         }
         let inputs = ClaimWitnessInputs {
             source: source(7),
-            trustline: line(7, usdc()),
+            trustline: Some(line(address(7), usdc())),
             balance: None,
         }
         .into();

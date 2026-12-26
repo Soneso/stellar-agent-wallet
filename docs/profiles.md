@@ -509,6 +509,13 @@ A protected profile without an oracle refuses before that rule, with
 Caller checks do not replace the resolver's bound witness checks.
 A resolver-detected witness gap reports `network.protected_authorization_refused`.
 
+On a protected profile, `minimum_reserve` and `balance_floor` use the witness too.
+The primary reads the source account again after the comparison.
+The limits then use the lower balance and the higher reserve of both reads.
+A trustline counts as existing only when both reads show it.
+Below the witness threshold, a balance limit rests on the primary endpoint alone.
+The same holds for the x402 payment tools, whose witness does not cover the payer's account.
+
 The classic witness covers CLI `pay`, `claim`, sponsored `accounts create`,
 `trustline`, and every sending `pool init` path. It also covers MCP
 `stellar_pay_commit`, `stellar_create_account_commit`, `stellar_trustline_commit`,

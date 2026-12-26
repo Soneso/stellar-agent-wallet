@@ -1067,13 +1067,11 @@ impl BuiltPaymentEnvelope {
                 amount: None,
                 inputs: claim_inputs(source, record, trustline.as_ref())?.into(),
             }),
-            Details::Trustline { issuer, .. } => Ok(PaymentWitness {
+            Details::Trustline {
+                issuer, requested, ..
+            } => Ok(PaymentWitness {
                 amount: None,
-                inputs: TrustlineWitnessInputs {
-                    source: AccountObservation::from_view(source)?,
-                    issuer: issuer.clone(),
-                }
-                .into(),
+                inputs: trustline_witness_inputs(client, source, requested, issuer.clone()).await?,
             }),
             Details::Create {
                 starting_balance, ..
@@ -1089,6 +1087,22 @@ impl BuiltPaymentEnvelope {
             }),
         }
     }
+}
+
+/// The witness inputs of a change to the `asset` trustline of `source`, which
+/// this reads now.
+async fn trustline_witness_inputs(
+    client: &StellarRpcClient,
+    source: &AccountView,
+    asset: &Asset,
+    issuer: IssuerObservation,
+) -> Result<ClassicInputs, WalletError> {
+    Ok(TrustlineWitnessInputs {
+        source: AccountObservation::from_view(source)?,
+        issuer,
+        trustline: TrustlineObservation::read(client, &source.account_id, asset).await?,
+    }
+    .into())
 }
 
 fn claim_inputs(
@@ -3449,12 +3463,11 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
                     .map_err(Endpoint)?;
             Ok::<_, PreparationError>((request, built))
         };
-        let line_inputs = |issuer| -> Result<ClassicInputs, PreparationError> {
-            Ok(TrustlineWitnessInputs {
-                source: AccountObservation::from_view(&source).map_err(Ledger)?,
-                issuer,
-            }
-            .into())
+        let line_inputs = async |line: &ChangeTrust<'_, E>, issuer| {
+            let asset = Asset::from_code_and_issuer(&line.code, &line.issuer).map_err(Ledger)?;
+            trustline_witness_inputs(client, &source, &asset, issuer)
+                .await
+                .map_err(Ledger)
         };
         let creation_inputs = || -> Result<ClassicInputs, PreparationError> {
             let source = AccountObservation::from_view(&source).map_err(Endpoint)?;
@@ -3464,7 +3477,10 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
         let (destination, pending) = match observed {
             Observed::Claim(record, guard) => (None, Observed::Claim(record, guard)),
             Observed::Trustline(line, flags) => match issuer {
-                Some(issuer) => (None, Observed::Ready(Some(line_inputs(issuer)?))),
+                Some(issuer) => (
+                    None,
+                    Observed::Ready(Some(line_inputs(line, issuer).await?)),
+                ),
                 None => (None, Observed::Trustline(line, flags)),
             },
             Observed::Create(to, balance) => match bid {
@@ -3538,7 +3554,8 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
             }
             Observed::Trustline(line, _) => {
                 compare(false)?;
-                line_inputs(line.commit_issuer(client, deadline).await?)?
+                let issuer = line.commit_issuer(client, deadline).await?;
+                line_inputs(line, issuer).await?
             }
             Observed::Create(..) => {
                 compare(false)?;

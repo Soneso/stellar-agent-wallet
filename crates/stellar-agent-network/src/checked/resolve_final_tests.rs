@@ -2171,6 +2171,32 @@ pub(crate) struct ClassicCase<C: CheckedChain> {
     pub(crate) anchor_failure: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
+/// A limit on the source account that a policy rule adds, in stroops.
+#[derive(Debug, Clone, Copy)]
+enum AccountLimit {
+    /// `minimum_reserve` with this margin.
+    MinimumReserve(i64),
+    /// `balance_floor` of this minimum.
+    BalanceFloor(i64),
+}
+
+impl AccountLimit {
+    fn criterion(self) -> toml_edit::InlineTable {
+        let mut criterion = toml_edit::InlineTable::new();
+        match self {
+            Self::MinimumReserve(margin) => {
+                criterion.insert("kind", "minimum_reserve".into());
+                criterion.insert("margin_stroops", margin.into());
+            }
+            Self::BalanceFloor(minimum) => {
+                criterion.insert("kind", "balance_floor".into());
+                criterion.insert("min_stroops", minimum.to_string().into());
+            }
+        }
+        criterion
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct ClassicCaseOptions {
     oracle_claim_amount: Option<i64>,
@@ -2184,6 +2210,12 @@ struct ClassicCaseOptions {
     zero_ledger: bool,
     /// The signed total fee cap of a payment to a C address.
     contract_cap: Option<u32>,
+    /// Creates the account with [`THRESHOLD_AMOUNT`].
+    witnessed_creation: bool,
+    /// The account limit of the routed rule.
+    routed_limit: Option<AccountLimit>,
+    /// The account limit of a restricted case's outer rule.
+    outer_limit: Option<AccountLimit>,
     #[cfg(feature = "test-hooks")]
     failing_anchor: bool,
 }
@@ -2192,9 +2224,10 @@ struct ClassicCaseOptions {
 /// to a contract.
 const CONTRACT_RESOURCE_FEE: u32 = 40_000;
 
-/// The amount a [`ClassicCase`] pays to a contract: the signed threshold,
-/// which requires the witness without a memo check.
-const CONTRACT_AMOUNT: i64 = 10_000_000_000;
+/// The amount a [`ClassicCase`] pays to a contract, or creates an account with
+/// where its options say so: the signed threshold, which requires the witness
+/// without a memo check.
+const THRESHOLD_AMOUNT: i64 = 10_000_000_000;
 
 impl From<Option<i64>> for ClassicCaseOptions {
     fn from(oracle_claim_amount: Option<i64>) -> Self {
@@ -2407,6 +2440,9 @@ impl<C: CheckedChain> ClassicCase<C> {
             witness_optional,
             zero_ledger,
             contract_cap,
+            witnessed_creation,
+            routed_limit,
+            outer_limit,
             #[cfg(feature = "test-hooks")]
             failing_anchor,
         } = options.into();
@@ -2497,12 +2533,20 @@ impl<C: CheckedChain> ClassicCase<C> {
             rule["decision"] = toml_edit::value("allow");
             rule.remove("ttl_secs");
         }
+        let limited = |rule: &toml_edit::Table, limit: Option<AccountLimit>| {
+            let mut rule = rule.clone();
+            rule["criteria"]
+                .as_array_mut()
+                .unwrap()
+                .extend(limit.map(AccountLimit::criterion));
+            rule
+        };
         if restricted {
-            let mut outer = rule.clone();
+            let mut outer = limited(&rule, outer_limit);
             outer["match"]["tool"] = toml_edit::value("stellar_toolset_invoke");
             rules.push(outer);
         }
-        rules.push(rule);
+        rules.push(limited(&rule, routed_limit));
         document["rules"] = toml_edit::Item::ArrayOfTables(rules);
         if credit {
             document["mainnet"]["cross_check_thresholds"]
@@ -2524,12 +2568,16 @@ impl<C: CheckedChain> ClassicCase<C> {
                 &format!("\"USD:{}\"", destination.destination()),
             );
         }
+        if contract_cap.is_some() || witnessed_creation {
+            let raised = format!("max_stroops = \"{THRESHOLD_AMOUNT}\"");
+            body = body
+                .replace("max_stroops = \"100\"", &raised)
+                .replace("max_stroops = \"200\"", &raised);
+        }
         let pay_destination = if let Some(cap) = contract_cap {
             let contract = stellar_strkey::Contract([2; 32]).to_string();
             body = body
                 .replace("\"G_ACCOUNT\"", "\"C_ACCOUNT\"")
-                .replace("max_stroops = \"100\"", "max_stroops = \"10000000000\"")
-                .replace("max_stroops = \"200\"", "max_stroops = \"10000000000\"")
                 .replace(destination.destination(), contract.as_str());
             body.insert_str(0, &format!("contract_transfer_max_fee_stroops = {cap}\n"));
             contract.as_str().to_owned()
@@ -2648,15 +2696,14 @@ impl<C: CheckedChain> ClassicCase<C> {
             .await
             .unwrap();
         let observation = AccountObservation::from_view(&account).unwrap();
-        let trustline = credit.then(|| {
-            TrustlineObservation::from_entry(
-                source.source(),
-                stellar_agent_core::asset_id::CanonicalAsset::classic("USD", source.destination())
-                    .unwrap(),
-                None,
-            )
-            .unwrap()
-        });
+        let line = TrustlineObservation::from_entry(
+            source.source(),
+            stellar_agent_core::asset_id::CanonicalAsset::classic("USD", source.destination())
+                .unwrap(),
+            None,
+        )
+        .unwrap();
+        let trustline = credit.then(|| line.clone());
         let mut retained = None;
         let (payload, inputs, kind, operation_tool): (_, ClassicInputs, _, _) = match consumer {
             CliPay | McpPay if contract_cap.is_some() => {
@@ -2664,7 +2711,7 @@ impl<C: CheckedChain> ClassicCase<C> {
                 let intent = crate::payment::Transfer {
                     destination: &pay_destination,
                     amount: stellar_agent_core::amount::StellarAmount::from_stroops(
-                        CONTRACT_AMOUNT,
+                        THRESHOLD_AMOUNT,
                     ),
                     asset: &crate::Asset::Native,
                     memo: &stellar_xdr::Memo::None,
@@ -2724,7 +2771,11 @@ impl<C: CheckedChain> ClassicCase<C> {
             CliCreateAccount | McpCreateAccount => (
                 IntentPayload::CreateAccount {
                     destination: source.destination().into(),
-                    starting_balance_stroops: 10,
+                    starting_balance_stroops: if witnessed_creation {
+                        THRESHOLD_AMOUNT
+                    } else {
+                        10
+                    },
                 },
                 CreateAccountWitnessInputs {
                     source: observation,
@@ -2761,6 +2812,7 @@ impl<C: CheckedChain> ClassicCase<C> {
                 TrustlineWitnessInputs {
                     source: observation,
                     issuer: IssuerObservation::from_view(source.destination(), None),
+                    trustline: line,
                 }
                 .into(),
                 OperationKind::Trustline,
@@ -2872,6 +2924,9 @@ impl<C: CheckedChain> ClassicCase<C> {
         } else {
             (now, None)
         };
+        // The surface decides before the witness, on a balance above every limit.
+        let mut funded = account.clone();
+        "900000000000".clone_into(&mut funded.balances[0].balance);
         let decision = evaluate_protected(
             &policy,
             EvaluationScope::Classic,
@@ -2882,7 +2937,12 @@ impl<C: CheckedChain> ClassicCase<C> {
                 args: &args,
                 profile: context.profile(),
                 value: None,
-                account_view: None,
+                account_view: Some(&stellar_agent_core::policy::v1::FloorInput {
+                    observed: &stellar_agent_core::policy::v1::ObservedAccount::new(
+                        funded, 100, now, now,
+                    ),
+                    effective_reservations_stroops: 0,
+                }),
                 identity_view: None,
                 counterparty_cache: None,
                 sep10_sessions: None,
@@ -3777,3 +3837,6 @@ consumer_final_cases! {
     resolver_x402_authenticated_testnet_refuses_enablement_mismatch => (CheckedConsumer::X402Authenticated, false),
     resolver_x402_authenticated_testnet_refuses_future_audit => (CheckedConsumer::X402Authenticated, true),
 }
+
+#[path = "resolve_confirmed_tests.rs"]
+mod confirmed_tests;

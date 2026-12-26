@@ -2037,9 +2037,9 @@ the witness. Recovery includes seed and receipt settlement writes.
 | CLI `claim`, full pipeline | Source account, record, trustline (below) | Unvalued |
 | CLI `claim --sign-only` and `--submit-only` | Source account | Unvalued |
 | CLI sponsored `accounts create` | Sponsor account | Starting balance |
-| CLI `trustline` | Source, issuer presence and flags | Unvalued |
+| CLI `trustline` | Source, source trustline for the asset, issuer presence and flags | Unvalued |
 | CLI `pool init`, every send | Funder, absent channels | Unvalued |
-| MCP `stellar_trustline_commit` | Source, fresh issuer flags | Unvalued |
+| MCP `stellar_trustline_commit` | Source, source trustline for the asset, fresh issuer flags | Unvalued |
 | MCP canonical `stellar_claim` | Source, complete claimable record, issued-asset trustline unless the source is the issuer | Unvalued |
 | MCP `stellar_claim_commit` | Source, fresh claimable record, current issued-asset trustline unless the source is the issuer | Unvalued |
 
@@ -4006,6 +4006,30 @@ Before minting, admission rechecks the bindings, expiry and observation age agai
 An operation takes its audit-writer lock first; the floor check of the locked mint adds no lock or RPC request.
 Approval cannot bypass it; a refusal of the locked mint writes no successor state or operation audit entry.
 
+#### Confirmed source account
+
+A witness bound to a classic envelope or a contract payment keeps the source account and trustline that both endpoints reported.
+The witness of a pool creation keeps neither.
+The resolver reads the source again on the primary after that comparison.
+It first checks that the witness belongs to this transaction and to the signed oracle host.
+A witness without the source account refuses with `WitnessRequired`.
+`WitnessedSource::careful_account` then builds the account that every rule judges.
+It takes the lower native balance and the higher of each reserve part: subentries, net sponsoring and selling liabilities.
+It keeps a trustline only when both reads show it.
+The routed evaluation, the outer toolset evaluation and `CheckedFloor` use this account.
+`CheckedFloor` applies the function itself, so it does not depend on the account its caller evaluated.
+A difference between the reads is no refusal of its own, because money can arrive between them.
+
+An open debit releases at the lower of the primary's ledger and the witness's `oracle_ledger`.
+`FloorSource` and the locked mint both use that ledger.
+The check that an account read covers the readiness report keeps the primary's own ledger.
+
+Three limits of this evidence remain:
+
+- An operation below its witness threshold has no witness, so its balance limits rest on the primary alone.
+- The x402 witness does not cover the payer's account, so the limits of x402 payments rest on the primary alone.
+- A debit that the operator released with a time follows the primary's close time. The readiness check holds that time within 60 seconds of the host clock.
+
 [Coverage requirements](../concepts.md#balance-floor-coverage) govern which balance observations can support a floor.
 The reservation calculation counts each value or fee authorization once across policy epochs and applies release evidence before requiring amounts.
 Unknown amounts on an unreleased obligation refuse the check.
@@ -4015,6 +4039,7 @@ Mint admission repeats the same calculation against the state it is about to com
 Locked mint admission uses the same reducer against its authenticated successor.
 
 `PolicyEngine::evaluate_provisional` defers `minimum_reserve` and `balance_floor`, applies every other criterion and marks the evaluation provisional. Strict evaluation before signing requires the observed facts. For matched classic floors on testnet and mainnet, `FloorSource::read_requesting` checks readiness, reads the operating account under the readiness deadline, and projects `floor_reserved_stroops` at that read.
+The resolver's floor read also takes the [confirmed source account](#confirmed-source-account); the reads of the CLI and MCP surfaces precede the witness and take none.
 The CLI `pay`, `claim`, `trustline`, and sponsored `accounts create` verbs evaluate on that source.
 Standard testnet pay and claim include full, build-only, sign-only, and submit-only routes.
 Full and build-only routes use the preparation tool name; sign-only and submit-only use the commit tool name.

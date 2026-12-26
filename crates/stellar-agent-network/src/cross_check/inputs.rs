@@ -9,7 +9,7 @@ use stellar_agent_core::{
 use stellar_xdr::ClaimableBalanceEntry;
 
 /// Source or funder account fields used by the action.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountObservation {
     /// Canonical account address.
     pub account_id: String,
@@ -95,8 +95,8 @@ impl IssuerObservation {
     }
 }
 
-/// Trustline presence and the fields used by the claim guard.
-#[derive(Debug, Clone)]
+/// Trustline presence and the fields a comparison covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustlineObservation {
     /// Trustline owner.
     pub(super) account_id: String,
@@ -132,12 +132,9 @@ impl TrustlineObservation {
 }
 
 impl TrustlineObservation {
-    /// Reads the raw trustline of `account_id` for the send asset on the
-    /// primary and builds the observation from it.
+    /// Reads the trustline of `account_id` for a send asset on the primary.
     ///
-    /// A native send asset has no trustline and yields `None`; an issued asset
-    /// yields an observation whose state is `None` when the account holds no
-    /// trustline for it.
+    /// A native send asset has no trustline and yields `None`.
     ///
     /// # Errors
     /// Refuses an asset outside the canonical classic alphabet with
@@ -152,6 +149,19 @@ impl TrustlineObservation {
         if matches!(asset, crate::builder::Asset::Native) {
             return Ok(None);
         }
+        Self::read(client, account_id, asset).await.map(Some)
+    }
+
+    /// Reads the raw trustline of `account_id` for the issued `asset` on the
+    /// primary. The state is `None` when the account holds no such trustline.
+    ///
+    /// # Errors
+    /// The refusals of [`Self::read_send_asset`].
+    pub(crate) async fn read(
+        client: &crate::client::StellarRpcClient,
+        account_id: &str,
+        asset: &crate::builder::Asset,
+    ) -> Result<Self, WalletError> {
         let canonical = asset.to_canonical()?;
         let entry = crate::account::fetch_trustline_entry(
             client,
@@ -159,7 +169,7 @@ impl TrustlineObservation {
             &asset.to_xdr_trust_line_asset()?,
         )
         .await?;
-        Self::from_entry(account_id, canonical, entry.as_ref()).map(Some)
+        Self::from_entry(account_id, canonical, entry.as_ref())
     }
 }
 
@@ -223,6 +233,9 @@ pub struct TrustlineWitnessInputs {
     pub source: AccountObservation,
     /// Issuer flags behind the clawback disclosure gate.
     pub issuer: IssuerObservation,
+    /// The source's trustline for the asset the operation names, present or
+    /// not. The reserve of a new trustline depends on it.
+    pub trustline: TrustlineObservation,
 }
 
 /// Claim observations used before signing.
@@ -282,6 +295,29 @@ impl From<SacPayWitnessInputs> for ClassicInputs {
 }
 
 impl ClassicInputs {
+    /// The transaction source, or the pool's funder.
+    pub(super) fn source(&self) -> &AccountObservation {
+        match self {
+            Self::Pay(v) => &v.source,
+            Self::ContractPay(v) => &v.source,
+            Self::CreateAccount(v) => &v.source,
+            Self::Trustline(v) => &v.source,
+            Self::Claim(v) => &v.source,
+            Self::PoolInit(v) => &v.funder,
+        }
+    }
+
+    /// The source's trustline, where the operation needs one.
+    pub(super) fn trustline(&self) -> Option<&TrustlineObservation> {
+        match self {
+            Self::Pay(v) => v.trustline.as_ref(),
+            Self::ContractPay(v) => v.trustline.as_ref(),
+            Self::Trustline(v) => Some(&v.trustline),
+            Self::Claim(v) => v.trustline.as_ref(),
+            Self::CreateAccount(_) | Self::PoolInit(_) => None,
+        }
+    }
+
     pub(super) fn memo_check(&self) -> bool {
         matches!(
             self,

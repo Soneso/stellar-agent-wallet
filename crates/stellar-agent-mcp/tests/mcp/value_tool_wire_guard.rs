@@ -1371,7 +1371,8 @@ async fn trustline_commit_skips_prepare_only_floor_on_standard_testnet() {
         .unwrap();
     assert_text(Text::TrustlineCommit, &commit);
     let methods = crate::common::received_methods(&rpc).await;
-    assert_no_floor_read(&methods, 3);
+    // The source, the issuer, the source's trustline, and the submit reread.
+    assert_no_floor_read(&methods, 4);
 }
 
 #[tokio::test]

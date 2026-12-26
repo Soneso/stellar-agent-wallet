@@ -743,13 +743,16 @@ pub fn canonical_max_time_s(now_ms: u64, authority_end_ms: u64) -> u64 {
 ///
 /// The reads run in order: the readiness check, the source account, the fee
 /// statistics when the choice is a percentile, then the oracle check bound
-/// to the rebuilt envelope. A contract payment reads its payer's trustline
-/// where it needs one, no fee statistics, and keeps the transaction data and
-/// the total fee of the retained envelope. The envelope takes the account's next sequence,
-/// the chosen fee, and a deadline at the earlier of
-/// [`PROTECTED_CLASSIC_DEADLINE_SECONDS`] after the authorization clock and the last
-/// whole second before the request's `authority_end_ms`, so the transaction
-/// cannot land once its authority has ended. Nothing is signed or stored.
+/// to the rebuilt envelope. A trustline change reads the source's trustline
+/// after the account. A contract payment does so where its payer needs one,
+/// reads no fee statistics, and keeps the transaction data and the total fee
+/// of the retained envelope.
+///
+/// The envelope takes the account's next sequence, the chosen fee, and a
+/// deadline at the earlier of [`PROTECTED_CLASSIC_DEADLINE_SECONDS`] after the
+/// authorization clock and the last whole second before the request's
+/// `authority_end_ms`, so the transaction cannot land once its authority has
+/// ended. Nothing is signed or stored.
 ///
 /// [`PROTECTED_CLASSIC_DEADLINE_SECONDS`]: crate::checked::resolve::PROTECTED_CLASSIC_DEADLINE_SECONDS
 ///
@@ -767,6 +770,7 @@ pub async fn rebuild_canonical<C: crate::CheckedChain>(
     context: &crate::CheckedWriteContext<C>,
     request: &CanonicalRebuildRequest<'_>,
 ) -> Result<CanonicalRebuild, WalletError> {
+    use crate::cross_check::{ClassicInputs, TrustlineObservation};
     let intent = checked_rebuild_intent(context, request.policy, request.intent)?;
     let report = crate::operational::operational_check(request.client, request.deadline).await?;
     let account = crate::operational::read_within_readiness_deadline(
@@ -775,12 +779,23 @@ pub async fn rebuild_canonical<C: crate::CheckedChain>(
     )
     .await?;
     let mut request = request.clone();
-    if let crate::cross_check::ClassicInputs::ContractPay(inputs) = &mut request.witness_inputs {
-        inputs.trustline = crate::operational::read_within_readiness_deadline(
-            request.deadline,
-            crate::payment::contract_trustline(request.client, &inputs.payment),
-        )
-        .await?;
+    match (&mut request.witness_inputs, intent.payload()) {
+        (ClassicInputs::ContractPay(inputs), _) => {
+            inputs.trustline = crate::operational::read_within_readiness_deadline(
+                request.deadline,
+                crate::payment::contract_trustline(request.client, &inputs.payment),
+            )
+            .await?;
+        }
+        (ClassicInputs::Trustline(inputs), IntentPayload::Trustline { code, issuer, .. }) => {
+            let asset = crate::Asset::from_code_and_issuer(code, issuer)?;
+            inputs.trustline = crate::operational::read_within_readiness_deadline(
+                request.deadline,
+                TrustlineObservation::read(request.client, intent.base().source(), &asset),
+            )
+            .await?;
+        }
+        _ => {}
     }
     let provisional = build_canonical_provisional(context, &request, account, report).await?;
     finalize_canonical(context, &request, provisional, request.authority_end_ms).await

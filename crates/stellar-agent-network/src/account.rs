@@ -41,6 +41,7 @@ use stellar_xdr::{
 use crate::builder::Asset;
 use crate::client::{GET_LEDGER_ENTRIES_FAILED, RpcEndpoint, StellarRpcClient, rpc_call_error};
 use crate::counterparty::validation::is_valid_ldh_home_domain;
+use crate::cross_check::WitnessedSource;
 use crate::rpc_endpoint::{ReadClientError, ReadEndpoint, build_read_client};
 
 /// Maximum raw asset entries in a public balance read, including repeats and native aliases.
@@ -835,7 +836,9 @@ pub async fn fetch_account(
 ///
 /// The observation carries the answer's latest ledger and the host time read
 /// after the answer returns. Its close-time floor is that of `report`, the
-/// same endpoint's readiness report before the read.
+/// same endpoint's readiness report before the read. A `confirmed` source
+/// bounds the view as [`WitnessedSource::careful_account`] states, and leaves
+/// the answer's own ledger in the observation.
 ///
 /// # Errors
 ///
@@ -850,10 +853,14 @@ pub(crate) async fn fetch_account_observed_requesting(
     account_id: &str,
     trustline_assets: &[Asset],
     report: &crate::operational::OperationalReport,
+    confirmed: Option<&WitnessedSource>,
 ) -> Result<ObservedAccount<AccountView>, WalletError> {
-    let (view, latest_ledger) = fetch_account_at(client, account_id, trustline_assets).await?;
+    let (mut view, latest_ledger) = fetch_account_at(client, account_id, trustline_assets).await?;
     let observed_at_ms = crate::clock::now_ms()?;
     let latest_ledger = account_coverage(latest_ledger, report.latest_ledger)?;
+    if let Some(confirmed) = confirmed {
+        view = confirmed.careful_account(&view)?;
+    }
     Ok(ObservedAccount::new(
         view,
         latest_ledger,
@@ -2239,7 +2246,7 @@ mod tests {
                 .await;
             let client = StellarRpcClient::new(&server.uri()).unwrap();
             let before = crate::clock::now_ms().unwrap();
-            let read = fetch_account_observed_requesting(&client, OWNER, &[], &report).await;
+            let read = fetch_account_observed_requesting(&client, OWNER, &[], &report, None).await;
             match (read, expected) {
                 (Ok(observed), Ok(ledger)) => {
                     let observation = observed.observation().unwrap();

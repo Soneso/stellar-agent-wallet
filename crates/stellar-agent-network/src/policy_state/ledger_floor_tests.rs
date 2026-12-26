@@ -47,6 +47,7 @@ fn malformed_floor(error: &WindowStoreError) -> bool {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn floor_projection_release_and_legacy_matrix() {
     for chain in [Caip2::Mainnet, Caip2::Testnet] {
@@ -186,6 +187,7 @@ fn floor_release_on_chain(chain: Caip2) {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn floor_numeric_and_ambiguous_zero_refuse_only_use() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -348,6 +350,7 @@ fn floor_request(l: &Ledger, id: u8, at: u64, balance: i64) -> MintRequest {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn floor_locked_admission_rechecks_and_preserves_refusals() {
     use stellar_agent_core::policy::DenyReason;
@@ -429,6 +432,7 @@ fn floor_locked_admission_rechecks_and_preserves_refusals() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn two_process_floor_admission_is_serial() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -482,6 +486,7 @@ fn two_process_floor_admission_is_serial() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn floor_mint_commit_crash_matrix() {
     use super::super::store::{
@@ -550,6 +555,7 @@ fn floor_mint_commit_crash_matrix() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn floor_first_image_failure_never_reads_empty() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -584,6 +590,7 @@ fn floor_first_image_failure_never_reads_empty() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn floor_capacity_sweeps_only_provably_unused_entries() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -627,6 +634,7 @@ fn floor_capacity_sweeps_only_provably_unused_entries() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn floor_refusal_does_not_consume_durable_approval() {
     use super::super::approvals::{ApprovalState, tests::Fx};
@@ -672,6 +680,7 @@ fn floor_refusal_does_not_consume_durable_approval() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn floor_malformed_native_shape_refuses_every_read_and_mint() {
     use hmac::{Hmac, KeyInit, Mac};
@@ -756,6 +765,7 @@ fn floor_malformed_native_shape_refuses_every_read_and_mint() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn two_process_floor_removal_keeps_coverage() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -861,6 +871,7 @@ fn seen_at_close(close_time_floor_ms: u64) -> super::super::operations::WindowOb
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn floor_unreleased_history_is_retained() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -885,6 +896,7 @@ fn floor_unreleased_history_is_retained() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn legacy_unlinked_rows_refuse_floor_use_forever() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -932,6 +944,7 @@ fn legacy_unlinked_rows_refuse_floor_use_forever() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn native_coverage_writes_version_18_and_older_max_refuses() {
     use super::super::store::{
@@ -964,6 +977,7 @@ fn native_coverage_writes_version_18_and_older_max_refuses() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn native_coverage_below_version_18_is_invalid() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -993,6 +1007,7 @@ fn native_coverage_below_version_18_is_invalid() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn reset_keeps_unreleased_native_rows() {
     use stellar_agent_core::profile::receipt::EnvelopeIdentity;
@@ -1061,6 +1076,7 @@ fn reset_keeps_unreleased_native_rows() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn settled_native_release_without_pair_release_survives_reset_and_pruning() {
     use stellar_agent_core::profile::receipt::EnvelopeIdentity;
@@ -1165,6 +1181,7 @@ fn settled_native_release_without_pair_release_survives_reset_and_pruning() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn reset_carries_floors_and_marker() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1187,6 +1204,7 @@ fn reset_carries_floors_and_marker() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn removal_of_unreleased_row_clears_marker() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1211,6 +1229,7 @@ fn removal_of_unreleased_row_clears_marker() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn marker_establishment_matrix() {
     use super::super::store::{ESTABLISHMENT_ALLOWANCE_MS, WireBucket, WireRecord};
@@ -1348,6 +1367,7 @@ fn marker_establishment_matrix() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn floor_projection_requires_native_coverage() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();

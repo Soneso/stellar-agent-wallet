@@ -21,7 +21,8 @@
 //! 6. The audit log, which must open before any later step.
 //! 7. The clawback gate and the typed preview. The opt-in comes from the
 //!    approval store and is never a flag. A removal needs none.
-//! 8. The witness of the source account and the issuer.
+//! 8. The witness of the source account, its trustline for the asset and the
+//!    issuer.
 //! 9. The enrolled keyring signer, which must be the `--from` account, then
 //!    the signature and the send.
 //!

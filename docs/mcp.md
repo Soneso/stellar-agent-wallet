@@ -1894,7 +1894,7 @@ The store, audit log, and RPC share no atomic transaction.
 A spent approval does not prove the RPC receives a signature.
 The counterparty can stop honoring requirements while the owner waits.
 Account-identity criteria lack account-view inputs and fail closed.
-On a protected profile both payment tools read the enrolled payer for `minimum_reserve` and `balance_floor`. On standard testnet `minimum_reserve` fails closed and a matched `balance_floor` refuses with `account.unread`.
+On a protected profile both payment tools read the enrolled payer for `minimum_reserve` and `balance_floor`. That read rests on the primary endpoint alone, because the x402 witness does not cover the payer's account. On standard testnet `minimum_reserve` fails closed and a matched `balance_floor` refuses with `account.unread`.
 The SEP-43 auth-entry and message tools, SEP-53 signing, the DeFi tools, and `stellar_sep24_interactive_url` refuse an approval requirement with `policy.approval_required_unsupported`.
 
 

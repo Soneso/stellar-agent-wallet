@@ -3424,6 +3424,7 @@ impl WalletServer {
             tools: &descriptors,
             deadline: stellar_agent_network::operational::readiness_deadline(),
             write_admitted: true,
+            confirmed: None,
         })
         .await
         .map_err(|error| {

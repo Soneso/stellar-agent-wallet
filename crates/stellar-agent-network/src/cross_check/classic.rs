@@ -59,14 +59,7 @@ impl ClassicInputs {
     pub(super) fn observations(&self) -> Result<Vec<Observation>, WalletError> {
         use WitnessEntry as K;
         let mut out = Vec::new();
-        let source = match self {
-            Self::Pay(v) => &v.source,
-            Self::ContractPay(v) => &v.source,
-            Self::CreateAccount(v) => &v.source,
-            Self::Trustline(v) => &v.source,
-            Self::Claim(v) => &v.source,
-            Self::PoolInit(v) => &v.funder,
-        };
+        let source = self.source();
         out.push(Observation {
             kind: if matches!(self, Self::PoolInit(_)) {
                 K::FunderAccount
@@ -76,6 +69,9 @@ impl ClassicInputs {
             key: account_key(&source.account_id)?,
             value: Observed::Account(source.clone()),
         });
+        if let Some(trustline) = self.trustline() {
+            out.push(trustline_observation(trustline)?);
+        }
         match self {
             Self::Pay(v) => {
                 out.push(Observation {
@@ -97,25 +93,14 @@ impl ClassicInputs {
                         value: Observed::Memo(required),
                     });
                 }
-                if let Some(t) = &v.trustline {
-                    out.push(trustline_observation(t)?);
-                }
             }
-            Self::ContractPay(v) => {
-                if let Some(t) = &v.trustline {
-                    out.push(trustline_observation(t)?);
-                }
-            }
-            Self::CreateAccount(_) => {}
+            Self::ContractPay(_) | Self::CreateAccount(_) => {}
             Self::Trustline(v) => out.push(Observation {
                 kind: K::IssuerAccount,
                 key: account_key(&v.issuer.account_id)?,
                 value: Observed::Issuer(v.issuer.clone()),
             }),
             Self::Claim(v) => {
-                if let Some(t) = &v.trustline {
-                    out.push(trustline_observation(t)?);
-                }
                 if let Some(b) = &v.balance {
                     out.push(Observation {
                         kind: K::ClaimableBalance,
@@ -540,6 +525,7 @@ mod tests {
                         &address(8),
                         Some(&project_account_entry(&address(8), &account(8)).unwrap()),
                     ),
+                    trustline: absent_line(),
                 }
                 .into(),
                 8,
@@ -616,8 +602,17 @@ mod tests {
         }
     }
 
+    fn usd() -> CanonicalAsset {
+        CanonicalAsset::classic("USD", &address(9)).unwrap()
+    }
+
+    /// The observation that the source holds no [`usd`] trustline.
+    fn absent_line() -> TrustlineObservation {
+        TrustlineObservation::from_entry(&address(7), usd(), None).unwrap()
+    }
+
     fn claim() -> (ClassicInputs, TrustLineEntry, ClaimableBalanceEntry) {
-        let asset = CanonicalAsset::classic("USD", &address(9)).unwrap();
+        let asset = usd();
         let trustline = TrustLineEntry {
             account_id: account_id(&address(7)).unwrap(),
             asset: ClassicAsset::parse(&asset.to_string())
@@ -761,6 +756,59 @@ mod tests {
             ]
         );
     }
+
+    /// A trustline operation asks the oracle for its source, issuer and
+    /// trustline in one request, and refuses a trustline that one side lacks.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_trustline_operation_compares_the_source_trustline() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let (_, held, _) = claim();
+        let present = TrustlineObservation::from_entry(&address(7), usd(), Some(&held)).unwrap();
+        for (observed, answered) in [
+            (absent_line(), None),
+            (present.clone(), Some(held.clone())),
+            (present, None),
+            (absent_line(), Some(held)),
+        ] {
+            let agrees = observed.state.is_some() == answered.is_some();
+            let inputs: ClassicInputs = TrustlineWitnessInputs {
+                source: source(7),
+                issuer: IssuerObservation::from_view(
+                    &address(8),
+                    Some(&project_account_entry(&address(8), &account(8)).unwrap()),
+                ),
+                trustline: observed,
+            }
+            .into();
+            let body = pay_trustline_answer(&inputs, answered);
+            if !agrees {
+                disagrees(
+                    inputs,
+                    body,
+                    WitnessEntry::SourceTrustline,
+                    WitnessField::Existence,
+                )
+                .await;
+                continue;
+            }
+            let server = oracle(network()).await;
+            read_mock(&server, body).await;
+            let outcome = run(&server, inputs).await.unwrap();
+            assert_eq!(
+                outcome.witness().unwrap().kinds(),
+                [
+                    WitnessEntry::SourceAccount,
+                    WitnessEntry::SourceTrustline,
+                    WitnessEntry::IssuerAccount
+                ]
+            );
+            assert_eq!(methods(&server).await, ["getNetwork", "getLedgerEntries"]);
+        }
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn classic_trustline_disagreement_matrix() {
@@ -1822,9 +1870,16 @@ mod tests {
                 &address(9),
                 Some(&project_account_entry(&address(9), &account(9)).unwrap()),
             ),
+            trustline: absent_line(),
         }
         .into();
-        observations.extend(issuer_inputs.observations().unwrap().into_iter().skip(1));
+        observations.extend(
+            issuer_inputs
+                .observations()
+                .unwrap()
+                .into_iter()
+                .filter(|observation| observation.kind == WitnessEntry::IssuerAccount),
+        );
         let pool_inputs: ClassicInputs = PoolInitWitnessInputs {
             funder: source(7),
             absent_channels: vec![address(10), address(11)],
