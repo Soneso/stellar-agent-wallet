@@ -106,8 +106,10 @@ enum Commands {
 
     /// Show the XLM and asset balances of an account.
     ///
-    /// Reads the public testnet unless `--rpc-url` names another endpoint. No profile is used.
-    /// An asset that the account does not hold a trustline for is left out of the answer.
+    /// The endpoint is `--rpc-url`, else the one of the profile that `--profile` or
+    /// `STELLAR_AGENT_PROFILE` names, else the public testnet endpoint. A protected profile
+    /// refuses `--rpc-url`. An asset that the account does not hold a trustline for is left out
+    /// of the answer.
     Balances(commands::balances::BalancesArgs),
 
     /// Manage the stored identity files of the domains you pay.
@@ -241,12 +243,14 @@ impl Commands {
     ///
     /// `Some(name)` is a name the subcommand itself will use: an explicit
     /// `--profile` or a positional `<NAME>`. `None` means the subcommand
-    /// supplied nothing, so [`resolve_profile_name`] falls through exactly as
-    /// the subcommand does.
+    /// supplied nothing, so [`resolve_profile_name`] falls through as the
+    /// subcommand does. `balances` and `fees stats` stop before `"default"` and
+    /// load no profile then, and `friendbot` never loads one; the advisory
+    /// still looks for `"default"`.
     ///
     /// Feeding this to [`resolve_profile_name`] is what makes the startup
-    /// advisory's profile equal the command's own: both sides consume the same
-    /// parsed value through the same resolver.
+    /// advisory's profile equal the one the command loads: both sides consume
+    /// the same parsed value through the same resolver.
     fn profile_flag(&self) -> Option<&str> {
         match self {
             Self::Mcp(_) => None,
@@ -267,9 +271,10 @@ impl Commands {
             Self::Claim(a) => a.profile.as_deref(),
             Self::Toolsets(a) => a.profile_flag(),
             Self::SmartAccount(a) => a.profile_flag(),
-            // No profile selector: `balances` targets an account through
-            // `--rpc-url`, `friendbot` funds one through a funding endpoint.
-            Self::Balances(_) | Self::Friendbot(_) => None,
+            Self::Balances(a) => a.profile.as_deref(),
+            // No profile selector: `friendbot` funds an account through a
+            // funding endpoint.
+            Self::Friendbot(_) => None,
         }
     }
 }
@@ -950,13 +955,30 @@ mod tests {
         );
     }
 
+    /// `balances` reports the profile whose endpoint it reads, or none: its
+    /// read without a profile is no literal `"default"`.
+    #[test]
+    fn balances_reports_its_flag_or_nothing() {
+        let argv = [
+            "stellar-agent",
+            "balances",
+            "--account",
+            "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
+        ];
+        assert_eq!(advisory_profile_flag(&argv), None);
+        assert_eq!(
+            advisory_profile_flag(&[&argv[..], &["--profile", "alice"]].concat()),
+            Some("alice".to_owned())
+        );
+    }
+
     /// A verb with no profile selector reports none rather than a literal.
     #[test]
     fn a_profile_less_verb_reports_nothing() {
         assert_eq!(
             advisory_profile_flag(&[
                 "stellar-agent",
-                "balances",
+                "friendbot",
                 "--account",
                 "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
             ]),

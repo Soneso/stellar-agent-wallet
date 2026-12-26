@@ -17,6 +17,8 @@
 //!
 //! - `trustline` trusts `profile.rpc_url`, so two fixtures carrying distinct
 //!   unreachable endpoints name the loaded profile in the RPC-failure message.
+//! - `balances` asks the endpoint of the selected profile, so its failure
+//!   message names the loaded profile in the same way.
 //! - `counterparty list` echoes the resolved name in its success envelope.
 //! - `pool list` refuses an uninitialised pool only once the profile loads, so
 //!   the wire code distinguishes "loaded the named profile" from "looked for
@@ -1209,23 +1211,46 @@ fn mainnet_signers_list_rpc_flag_refuses_before_endpoint_contact() {
     assert_no_contact(&rpc);
 }
 
+/// `balances` asks the endpoint of the profile that the variable or the flag
+/// names, and its error shows host and port of that endpoint, not the path.
 #[test]
-fn fees_stats_mainnet_rpc_flag_refuses() {
+fn balances_reads_the_endpoint_of_the_selected_profile() {
+    let home = home_with_all_fixtures();
+    for (flag, authority) in [(None, "127.0.0.1:9"), (Some(FLAG_PROFILE), "127.0.0.1:19")] {
+        let mut args = vec!["balances", "--account", SOURCE_G];
+        args.extend(flag.into_iter().flat_map(|name| ["--profile", name]));
+        let run = run_cli(home.path(), Some(ENV_PROFILE), &args);
+        let json = run.json();
+        assert_eq!(run.code, 1, "{json}");
+        assert_eq!(json["error"]["code"], "network.rpc_unreachable", "{json}");
+        let message = json["error"]["message"].as_str().unwrap();
+        assert!(
+            message
+                .split(|c: char| !(c.is_ascii_digit() || ".:".contains(c)))
+                .any(|word| word.trim_end_matches([':', '.']) == authority),
+            "{authority}: {message}"
+        );
+        assert!(!run.stdout.contains("/i113"), "{message}");
+    }
+}
+
+#[test]
+fn plain_reads_refuse_an_rpc_flag_on_mainnet() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let endpoint = "https://mainnet.sorobanrpc.com";
     write_mainnet_profile(home.path(), "mainnet", endpoint);
-    for url in [endpoint, "http://custom-rpc.example"] {
-        let run = run_cli(
-            home.path(),
-            None,
-            &["fees", "stats", "--profile", "mainnet", "--rpc-url", url],
-        );
-        assert_eq!(run.code, 1, "{url}: {} {}", run.stdout, run.stderr);
-        assert_eq!(
-            run.json()["error"]["code"],
-            "profile.non_overlayable_field",
-            "{url}"
-        );
+    let reads: [&[&str]; 2] = [&["fees", "stats"], &["balances", "--account", SOURCE_G]];
+    for read in reads {
+        for url in [endpoint, "http://custom-rpc.example"] {
+            let args = [read, &["--profile", "mainnet", "--rpc-url", url]].concat();
+            let run = run_cli(home.path(), None, &args);
+            assert_eq!(run.code, 1, "{args:?}: {} {}", run.stdout, run.stderr);
+            assert_eq!(
+                run.json()["error"]["code"],
+                "profile.non_overlayable_field",
+                "{args:?}"
+            );
+        }
     }
 }
 

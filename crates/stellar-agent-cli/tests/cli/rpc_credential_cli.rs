@@ -525,7 +525,7 @@ async fn classic_verbs_send_the_primary_credential() {
 /// reports its channels without a sequence.
 #[tokio::test]
 async fn classic_reads_send_the_primary_credential() {
-    let reads: [(&str, Vec<&str>, &str, i32); 4] = [
+    let reads: [(&str, Vec<&str>, &str, i32); 5] = [
         (
             "tx status",
             vec!["tx", "status", TX_HASH, "--profile", PROFILE],
@@ -550,6 +550,12 @@ async fn classic_reads_send_the_primary_credential() {
             "fees stats",
             vec!["fees", "stats", "--profile", PROFILE],
             "getFeeStats",
+            1,
+        ),
+        (
+            "balances",
+            vec!["balances", "--account", DEST_G, "--profile", PROFILE],
+            "getLedgerEntries",
             1,
         ),
         (
@@ -603,6 +609,45 @@ async fn classic_reads_send_the_primary_credential() {
     }
 }
 
+/// `balances` sends the credential to the URL of the profile, also when
+/// `--rpc-url` repeats it. A URL with one more byte or a read without a
+/// profile reaches the same endpoint without it, and is refused there.
+#[tokio::test]
+async fn balances_sends_the_credential_only_to_the_url_of_the_profile() {
+    let server = start(true).await;
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    write_profile(home.path(), &server.uri(), false);
+    enroll(home.path(), PROFILE);
+    let equal = server.uri();
+    let different = format!("{equal}/");
+    for (selection, keyed) in [
+        (vec!["--profile", PROFILE, "--rpc-url", &equal], true),
+        (vec!["--profile", PROFILE, "--rpc-url", &different], false),
+        (vec!["--rpc-url", &equal], false),
+    ] {
+        let before = trace(&server).await.len();
+        let mut argv = vec!["balances", "--account", DEST_G];
+        argv.extend(&selection);
+        let run = run_cli(home.path(), &argv, None, &[]);
+        assert_eq!(
+            trace(&server).await[before..],
+            [("getLedgerEntries".to_owned(), keyed)],
+            "{selection:?}"
+        );
+        if keyed {
+            assert_eq!(run.code, 0, "{}", run.json);
+        } else {
+            assert_eq!(run.code, 1, "{}", run.json);
+            assert_eq!(
+                run.json["error"]["code"], "network.rpc_credential_refused",
+                "{}",
+                run.json
+            );
+        }
+        assert_no_value(&run);
+    }
+}
+
 /// `--rpc-url` naming another endpoint gets no credential and opens no
 /// keyring entry: the record names an entry that was never stored, which a
 /// read would report as missing.
@@ -613,23 +658,29 @@ async fn an_overriding_rpc_url_gets_no_credential() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     write_profile(home.path(), &profile_server.uri(), true);
 
-    let run = run_cli(home.path(), &as_strs(&pay_build_only()), None, &[]);
-    assert_eq!(run.code, 1, "{}", run.json);
-    assert_eq!(
-        run.json["error"]["code"], "auth.keyring_not_found",
-        "{}",
-        run.json
-    );
-    assert!(trace(&profile_server).await.is_empty());
+    let balances = ["balances", "--account", DEST_G, "--profile", PROFILE].map(str::to_owned);
+    for (mut argv, first) in [
+        (pay_build_only(), "getNetwork"),
+        (balances.to_vec(), "getLedgerEntries"),
+    ] {
+        let run = run_cli(home.path(), &as_strs(&argv), None, &[]);
+        assert_eq!(run.code, 1, "{}", run.json);
+        assert_eq!(
+            run.json["error"]["code"], "auth.keyring_not_found",
+            "{}",
+            run.json
+        );
+        assert!(trace(&profile_server).await.is_empty());
 
-    let mut argv = pay_build_only();
-    argv.extend(["--rpc-url".to_owned(), other.uri()]);
-    let run = run_cli(home.path(), &as_strs(&argv), None, &[]);
-    assert_eq!(run.code, 0, "{}", run.json);
-    let seen = trace(&other).await;
-    assert_eq!(methods(&seen).first(), Some(&"getNetwork"));
-    assert!(seen.iter().all(|(_, keyed)| !keyed), "{seen:?}");
-    assert!(trace(&profile_server).await.is_empty());
+        let before = trace(&other).await.len();
+        argv.extend(["--rpc-url".to_owned(), other.uri()]);
+        let run = run_cli(home.path(), &as_strs(&argv), None, &[]);
+        assert_eq!(run.code, 0, "{}", run.json);
+        let seen = &trace(&other).await[before..];
+        assert_eq!(methods(seen).first(), Some(&first));
+        assert!(seen.iter().all(|(_, keyed)| !keyed), "{seen:?}");
+        assert!(trace(&profile_server).await.is_empty());
+    }
 }
 
 /// A testnet environment overlay of `rpc_url` on the record's host keeps the

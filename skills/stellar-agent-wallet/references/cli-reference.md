@@ -519,20 +519,21 @@ and removes only terminal markers older than 30 days.
 
 ## balances
 
-`balances [flags]`: reads native XLM balance and trustlines via RPC `getLedgerEntries`. Read-only; no mainnet gate. `--account` is required; omitting it exits `1` with `validation.usage_error`. In each `balances` entry, `asset.asset_type` is `native`, `credit_alphanum4`, or `credit_alphanum12`. Credit assets carry `asset.code` and `asset.issuer`; native XLM omits both. Codes of 1 to 4 characters use `credit_alphanum4`; codes of 5 to 12 characters use `credit_alphanum12`.
+`balances [flags]`: reads native XLM balance and trustlines via RPC `getLedgerEntries`. Read-only; no mainnet gate. It reads no signing key; with a profile it can read the key of the endpoint. `--account` is required; omitting it exits `1` with `validation.usage_error`. In each `balances` entry, `asset.asset_type` is `native`, `credit_alphanum4`, or `credit_alphanum12`. Credit assets carry `asset.code` and `asset.issuer`; native XLM omits both. Codes of 1 to 4 characters use `credit_alphanum4`; codes of 5 to 12 characters use `credit_alphanum12`.
 
 | Flag | Meaning | Default |
 |---|---|---|
 | `--account <G_OR_M_STRKEY>` (required) | G base account to read; JSON echoes the full canonical G/M address | none |
 | `--asset <CODE:ISSUER>` | At most 100 raw entries, including repeats and case-insensitive native/XLM aliases; absent credit trustlines are omitted | none |
-| `--rpc-url <URL>` | Stellar RPC endpoint. The command reads no profile and queries the URL the flag gives; a URL with embedded credentials is refused | `https://soroban-testnet.stellar.org` |
+| `--profile <NAME>` | Profile whose endpoint is read; a mainnet or protected testnet profile needs this flag | `STELLAR_AGENT_PROFILE`, else none |
+| `--rpc-url <URL>` | Stellar RPC endpoint in place of the profile's; a mainnet or protected testnet profile refuses it, and a URL with embedded credentials is refused | profile endpoint, else `https://soroban-testnet.stellar.org` |
 | `--output <FORMAT>` | `json` or `table` | `json` |
 
 Native aliases use the account entry's balance; they never request native trustlines. Account reads accept each requested ledger key at most once. Native trustlines, substituted accounts or assets, and unrequested, duplicate, or conflicting entries return `network.rpc_response_malformed`.
-After argument parsing, account validation precedes the raw count limit, asset parsing, client construction, and fetching.
+After argument parsing and the profile selection, account validation precedes the raw count limit, asset parsing, client construction, and fetching.
 Invalid accounts return `validation.address_invalid` naming `--account`; excess entries return `validation.config_invalid` naming `--asset`, the count, and 100.
 Table output flushes after writing and sanitizes error messages. JSON escapes format characters without changing parsed values; a failed JSON or table write or flush exits `1`.
-HTTP balance endpoints remain accepted. The separate startup advisory can consult the environment or default profile.
+`--rpc-url` accepts HTTP. A named profile that cannot be loaded is an error. Without a name the read uses no profile and sends no credential; the separate startup advisory can consult the default profile.
 
 ```bash
 stellar-agent balances --account GABC...WXYZ \

@@ -158,6 +158,31 @@ impl Drop for EnvGuard {
     }
 }
 
+/// Stores the profile `name` with the endpoint `https://{name}.example/` and
+/// keyring entries of its own, so several mainnet profiles load side by side.
+pub(crate) fn save_profile(
+    home: &std::path::Path,
+    name: &str,
+    mainnet: bool,
+    protected: bool,
+) -> stellar_agent_core::profile::schema::Profile {
+    use stellar_agent_core::profile::{ProtectionSetting, loader, schema::Profile};
+    let url = format!("https://{name}.example/");
+    let signer = format!("stellar-agent-signer-{name}");
+    let nonce = format!("stellar-agent-nonce-{name}");
+    let mut builder = if mainnet {
+        Profile::builder_mainnet_named(name, &url, &signer, "default", &nonce, "default")
+    } else {
+        Profile::builder_testnet_named(name, &signer, "default", &nonce, "default").rpc_url(&url)
+    };
+    if protected {
+        builder = builder.protections(ProtectionSetting::MainnetEquivalent);
+    }
+    let profile = builder.with_noop_engine().build();
+    loader::save_to_dir(name, &profile, &home.join("profiles")).unwrap();
+    profile
+}
+
 #[test]
 #[serial_test::serial]
 fn environment_guard_restores_previous_value() {

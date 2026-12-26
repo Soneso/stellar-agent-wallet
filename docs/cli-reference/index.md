@@ -56,7 +56,7 @@ The selected name must also be the name the profile file carries. Every command 
 Transaction commands read the chain from the resolved profile. An unnamed, missing profile uses the zero-config testnet profile.
 `--network <NETWORK>` optionally asserts `testnet` or `mainnet`, case-insensitive. A mismatch returns `profile.network_flag_mismatch` if the command reaches this check. Smart-account writes and `accounts deploy-c` check halt and profile support before network and RPC flags. For `pay`, `claim` and `accounts create`, mode and build refusals precede network and endpoint flags, which precede the write halt check. Mainnet Friendbot refusal also precedes these flags. `trustline` checks the build before halt and has no endpoint flags.
 
-`balances` keeps its endpoint-based selection, standalone `friendbot` keeps its testnet-class network selector, and `profile init --network` selects the chain for a new file.
+`balances` and `fees stats` read the network of the profile that `--profile` or `STELLAR_AGENT_PROFILE` names, and have no `--network` flag. Standalone `friendbot` keeps its testnet-class network selector, and `profile init --network` selects the chain for a new file.
 `trustline` reads its chain from the profile.
 
 ### RPC endpoints
@@ -70,8 +70,8 @@ Store a provider key with `profile enroll-rpc-credential` (see [Provider credent
 Smart-account writes require a secondary endpoint on the same network and on a host other than the primary's; see [Pre-submission checks](smart-account.md#pre-submission-checks).
 Read-only smart-account commands use the primary when no secondary is configured.
 A configured protected-profile secondary requires `providers.secondary`, a host distinct from the primary, and a `[providers.primary]` record; the fallback provides no independent provider.
-`balances` keeps its testnet endpoint default. Standalone `friendbot` derives its endpoint from its network selector.
-`fees stats` applies the endpoint rules above to the profile that `--profile` or `STELLAR_AGENT_PROFILE` names. When neither names one, it reads `--rpc-url`, else the testnet endpoint, and sends no credential. That `--rpc-url` must be an HTTPS URL; another scheme refuses with `validation.config_invalid`.
+Standalone `friendbot` derives its endpoint from its network selector.
+`balances` and `fees stats` apply the endpoint rules above to the profile that `--profile` or `STELLAR_AGENT_PROFILE` names. When neither names one, they read `--rpc-url`, else the testnet endpoint, and send no credential. For `fees stats`, that `--rpc-url` must be an HTTPS URL; another scheme refuses with `validation.config_invalid`. `balances` accepts HTTP.
 
 ### Timeout
 

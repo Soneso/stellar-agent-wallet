@@ -473,6 +473,34 @@ async fn balance_fee_endpoint_binding_matrix() {
             assert_eq!(payload(&output)["data"]["latest_ledger"], 12345);
             assert_eq!(fees.received_requests().await.unwrap().len(), before + 1);
         }
+        for override_url in [url, server.uri()] {
+            if !protected && !mainnet && override_url == fees.uri() {
+                // That endpoint answers fee requests only.
+                continue;
+            }
+            let before = server.received_requests().await.unwrap().len();
+            let output = command(&home)
+                .args(["balances", "--account", ACCOUNT, "--profile", name])
+                .args(["--rpc-url", &override_url])
+                .output()
+                .unwrap();
+            let after = server.received_requests().await.unwrap().len();
+            if protected || mainnet {
+                assert_eq!(output.status.code(), Some(1));
+                assert_eq!(
+                    payload(&output)["error"]["code"],
+                    "profile.non_overlayable_field"
+                );
+                assert_eq!(after, before);
+            } else {
+                assert_eq!(output.status.code(), Some(0), "{output:?}");
+                assert_eq!(
+                    payload(&output)["data"]["balances"][0]["balance"],
+                    "2.5000000"
+                );
+                assert_eq!(after, before + 1);
+            }
+        }
     }
 }
 

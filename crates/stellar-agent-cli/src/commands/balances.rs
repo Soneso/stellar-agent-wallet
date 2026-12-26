@@ -2,9 +2,12 @@
 //!
 //! Displays the native XLM balance and trustlines for a Stellar account. Uses
 //! the Stellar RPC `getLedgerEntries` via `stellar_agent_network::read_balances`.
-//! Read-only; no signing or key access.
+//! Read-only: it signs nothing and reads no signing key.
 //!
-//! Account lookup routes through Stellar RPC.
+//! The endpoint is that of the profile that `--profile` or
+//! `STELLAR_AGENT_PROFILE` names, whose client can read the key of the endpoint
+//! from the keyring. Without a name it is `--rpc-url`, else public testnet, and
+//! no credential is sent.
 //!
 //! # Output
 //!
@@ -14,20 +17,20 @@
 //! # Exit codes
 //!
 //! - 0 on success.
-//! - 1 on any [`WalletError`]; the
-//!   envelope's `error.code` is the diagnostic.
+//! - 1 on any [`WalletError`]; the envelope's `error.code` is the diagnostic.
 //! - 1 with `validation.usage_error` when `--account` is omitted: the flag is
 //!   required by the argument parser, and no profile supplies a fallback.
+//! - 1 when the output cannot be written.
 
 use clap::Args;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::{ValidationError, WalletError};
 use stellar_agent_network::{
-    AccountView, Asset, BalanceReadCompositionError, BalanceReadError, ReadEndpoint, read_balances,
+    AccountView, Asset, BalanceReadCompositionError, BalanceReadError, read_balances,
 };
 
 use crate::common::help;
-use crate::common::network::{EndpointUrlFlag, TESTNET_RPC_URL};
+use crate::common::network::{EndpointUrlFlag, read_endpoint};
 use crate::common::render::{exit_code_after_output, write_envelope, write_table_error};
 use crate::render::table::render_balances_table;
 
@@ -41,14 +44,11 @@ pub(crate) struct BalancesArgs {
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
     output: OutputFormat,
 
-    /// RPC endpoint of the network to read.
-    #[arg(
-        long,
-        default_value = TESTNET_RPC_URL,
-        value_name = "URL",
-        value_parser = EndpointUrlFlag
-    )]
-    rpc_url: String,
+    #[arg(long, value_name = "NAME", help = help::PROFILE_OF_READ)]
+    pub(crate) profile: Option<String>,
+
+    #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag, help = help::RPC_URL_OF_READ)]
+    rpc_url: Option<String>,
 
     /// Asset to show next to XLM. Repeat the option for more, up to 100.
     #[arg(long = "asset", value_name = "CODE:ISSUER")]
@@ -57,21 +57,22 @@ pub(crate) struct BalancesArgs {
 
 /// Runs the `balances` subcommand.
 ///
-/// Fetches the account state from the Stellar RPC endpoint and renders the
-/// result according to `args.output`. Writes the rendered output to stdout.
-/// Returns an exit code: `0` on success, `1` on any error.
+/// Selects the endpoint, fetches the account state from it, and writes the
+/// result to stdout in the format of `args.output`. Returns an exit code: `0`
+/// on success, `1` on any error.
 ///
 /// # Panics
 ///
-/// Only if UUID generation or `serde_json` serialization panics
-/// (effectively never in practice).
+/// Only if the operating system supplies no randomness for the request ID of
+/// the envelope.
 pub(crate) async fn run(args: &BalancesArgs) -> i32 {
-    match read_balances(
-        ReadEndpoint::Standalone(args.rpc_url.clone()),
-        &args.account,
-        &args.assets,
-        |raw| Asset::parse(raw),
-    )
+    let endpoint = match read_endpoint(args.profile.as_deref(), args.rpc_url.as_deref()) {
+        Ok(endpoint) => endpoint,
+        Err(error) => return print_error(&error, args.output),
+    };
+    match read_balances(endpoint, &args.account, &args.assets, |raw| {
+        Asset::parse(raw)
+    })
     .await
     {
         Ok(view) => print_success(&view, args.output),
@@ -130,23 +131,131 @@ mod tests {
     #![allow(clippy::unwrap_used, reason = "test assertions")]
     use super::*;
 
+    const G: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
+
+    /// Without a profile the checks of the account, the number of assets and
+    /// each asset come before the client, whose URL would be refused.
     #[tokio::test]
+    #[serial_test::serial]
     async fn validation_refusals_construct_no_client() {
-        const G: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
-        for (account, count) in [("rejected-account", 101), (G, 101), (G, 100)] {
+        let _variable = stellar_agent_test_support::ProfileEnvVarGuard::cleared();
+        for (account, count, code) in [
+            ("rejected-account", 101, "validation.address_invalid"),
+            (G, 101, "validation.config_invalid"),
+            (G, 100, "validation.asset_invalid"),
+        ] {
             let args = BalancesArgs {
                 account: account.into(),
                 assets: vec!["malformed-asset".into(); count],
-                rpc_url: "ftp://example.invalid".into(),
+                profile: None,
+                rpc_url: Some("ftp://example.invalid".into()),
                 output: OutputFormat::Json,
             };
             let before = stellar_agent_network::client::constructions_on_this_thread();
             assert_eq!(run(&args).await, 1);
+            assert_eq!(crate::test_rpc::last_rendered()["error"]["code"], code);
             assert_eq!(
                 stellar_agent_network::client::constructions_on_this_thread(),
                 before
             );
         }
+    }
+
+    /// `--profile` on a mainnet profile reads the key of its endpoint, asks
+    /// that endpoint, and prints the balance from there.
+    ///
+    /// A mainnet endpoint is `https://`, and a routed test client carries no
+    /// credential. The first read therefore goes unrouted to a listener without
+    /// TLS and shows that the key is read; the second is routed to a mock and
+    /// shows the request and the answer.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_mainnet_profile_reads_its_balance_and_the_key_of_its_endpoint() {
+        use crate::test_rpc::{
+            ClassicRpc, PRIMARY_CREDENTIAL_TOKEN, credential_primary, last_rendered,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use stellar_agent_core::profile::{
+            caip2::MAINNET_PASSPHRASE,
+            loader,
+            schema::{Profile, ProviderRole},
+        };
+        use stellar_agent_test_support::keyring_mock::{self, ReadHook};
+
+        let _variable = stellar_agent_test_support::ProfileEnvVarGuard::cleared();
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let endpoint = stellar_agent_test_support::ConnectionCounter::start().unwrap();
+        // `credential_primary` names the entry of a profile `cli-test`, and a
+        // mainnet profile loads only with entries of its own name.
+        let name = "cli-test";
+        let mut profile = Profile::builder_mainnet_named(
+            name,
+            format!("{}/private-route", endpoint.https_uri()),
+            "stellar-agent-signer-cli-test",
+            "default",
+            "stellar-agent-nonce-cli-test",
+            "default",
+        )
+        .with_noop_engine()
+        .build();
+        keyring_mock::install().unwrap();
+        credential_primary(&mut profile);
+        let (entry, _) = profile
+            .providers
+            .as_ref()
+            .unwrap()
+            .credential(ProviderRole::Primary)
+            .unwrap();
+        let key_reads = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&key_reads);
+        let _hooks = keyring_mock::hook_reads(vec![ReadHook::new(
+            &entry.service,
+            &entry.account,
+            Arc::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }),
+        )])
+        .unwrap();
+        loader::save_to_dir(name, &profile, &home.path().join("profiles")).unwrap();
+        let args = BalancesArgs {
+            account: G.into(),
+            assets: vec![],
+            profile: Some(name.into()),
+            rpc_url: None,
+            output: OutputFormat::Json,
+        };
+
+        assert_eq!(run(&args).await, 1);
+        let refused = last_rendered();
+        assert_eq!(
+            refused["error"]["code"], "network.rpc_unreachable",
+            "{refused}"
+        );
+        for hidden in [PRIMARY_CREDENTIAL_TOKEN, "private-route"] {
+            assert!(!refused.to_string().contains(hidden), "{refused}");
+        }
+        assert_eq!(key_reads.load(Ordering::SeqCst), 1);
+        assert!(endpoint.accepted().unwrap() > 0);
+
+        let server = ClassicRpc::on_network(MAINNET_PASSPHRASE, &[G])
+            .serve()
+            .await;
+        let _routes =
+            crate::common::protected_write::set_test_routes(&[("127.0.0.1", &server.uri())]);
+        assert_eq!(run(&args).await, 0);
+        let answered = last_rendered();
+        assert_eq!(
+            answered["data"]["balances"][0]["balance"], "10000.0000000",
+            "{answered}"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["method"], "getLedgerEntries");
     }
 
     #[test]

@@ -1410,6 +1410,16 @@ fn an_operator_ceremony_and_read_only_verbs_work_while_halted() {
     let verify = f.run(&["audit", "verify", &log, "--profile", PROFILE]);
     assert_eq!(verify.code, 0, "{}", verify.describe());
 
+    let before = f.counter.accepted().unwrap();
+    let balances = f.run(&["balances", "--account", ACCOUNT_G, "--profile", PROFILE]);
+    assert_eq!(
+        balances.error_code(),
+        Some("network.rpc_unreachable"),
+        "a balance read asks the endpoint of a halted profile: {}",
+        balances.describe()
+    );
+    assert!(f.counter.accepted().unwrap() > before);
+
     let build_only = f.run(&[
         "pay",
         ACCOUNT_G,

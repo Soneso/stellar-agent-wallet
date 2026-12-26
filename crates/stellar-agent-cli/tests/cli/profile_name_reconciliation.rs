@@ -632,8 +632,13 @@ fn every_fail_open_site_surfaces_the_refusal() {
                 REQUESTED,
             ],
         ),
-        // `fees/stats.rs` (cause-discarding).
+        // `fees/stats.rs` and `balances.rs` load through `read_endpoint`, which
+        // keeps the cause.
         ("fees stats", &["fees", "stats", "--profile", REQUESTED]),
+        (
+            "balances",
+            &["balances", "--account", SOURCE_G, "--profile", REQUESTED],
+        ),
         // `pool/*.rs` (cause-discarding).
         ("pool list", &["pool", "list", "--profile", REQUESTED]),
         ("pool status", &["pool", "status", "--profile", REQUESTED]),
