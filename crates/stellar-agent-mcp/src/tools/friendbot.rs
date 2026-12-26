@@ -139,7 +139,7 @@ impl WalletServer {
             &str,
         ) -> Result<
             stellar_agent_network::FriendbotResult,
-            stellar_agent_core::error::WalletError,
+            stellar_agent_network::FriendbotError,
         >,
     {
         // Mainnet keeps the policy, network and URL answers below.
@@ -212,7 +212,7 @@ impl WalletServer {
                     .unwrap_or_else(|_| String::from("{}"));
                 Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
             }
-            Err(err) => Ok(crate::tools::common::wallet_error_result(&err)),
+            Err(err) => Ok(crate::tools::common::wallet_error_result(&err.error)),
         }
     }
 }
@@ -502,9 +502,12 @@ mod tests {
                 },
                 async |_, _, _, _| {
                     *calls.lock().expect("lock") += 1;
-                    Err(stellar_agent_core::error::WalletError::Network(
-                        stellar_agent_core::error::NetworkError::FriendbotMainnetForbidden,
-                    ))
+                    Err(stellar_agent_network::FriendbotError {
+                        error: stellar_agent_core::error::WalletError::Network(
+                            stellar_agent_core::error::NetworkError::FriendbotMainnetForbidden,
+                        ),
+                        request_sent: false,
+                    })
                 },
             )
             .await

@@ -242,6 +242,9 @@ because the table does not show the secret.
 stellar-agent accounts create --generate --fund-with-friendbot
 ```
 
+If the command fails after it sent the Friendbot request, the account can still
+exist. The error then holds the secret in `error.details.secret_key`.
+
 Save the printed secret; the [enroll](#enroll-the-mcp-signer) and
 [payment](#make-a-first-payment-on-testnet) steps read it. The command output
 holds the seed, so do not write it to a log or a shared terminal.

@@ -437,10 +437,7 @@ pub(crate) fn render_authority_refusal(verb: &str, refusal: CliAuthorityRefusal)
     match refusal {
         CliAuthorityRefusal::Gate(e) => Envelope::<()>::err(&e),
         CliAuthorityRefusal::Refusal(ProtectedRefusal::Denied { reason, .. }) => {
-            Envelope::<()>::err_raw(
-                reason.wire_code(),
-                format!("{verb} operation denied by operator policy"),
-            )
+            crate::commands::submission_record::denial_envelope(&reason, verb)
         }
         CliAuthorityRefusal::Refusal(ProtectedRefusal::Engine(
             e @ (PolicyError::AccountingOverflow | PolicyError::AccountingInvalid),
@@ -1985,6 +1982,14 @@ pub(crate) mod tests {
                 }),
                 "policy.deny.explicit_rule_deny",
                 "pay operation denied by operator policy",
+            ),
+            (
+                CliAuthorityRefusal::Refusal(ProtectedRefusal::Denied {
+                    rule_index: Some(2),
+                    reason: DenyReason::AccountCoveragePending,
+                }),
+                "account.unread",
+                "pay operation denied by operator policy; the operation can be repeated after 300 seconds",
             ),
             (
                 CliAuthorityRefusal::Refusal(ProtectedRefusal::Engine(PolicyError::Internal {

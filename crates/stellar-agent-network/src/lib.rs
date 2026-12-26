@@ -126,7 +126,7 @@ pub use fees::{
     select_signed_classic_fee_cap, validate_profile_rpc_url, validate_rpc_url,
 };
 pub use friendbot::{
-    FriendbotResult, FriendbotUrlError, default_friendbot_url, fund_with_friendbot,
+    FriendbotError, FriendbotResult, FriendbotUrlError, default_friendbot_url, fund_with_friendbot,
     fund_with_friendbot_unchecked_development, redact_url_userinfo, validate_friendbot_url,
 };
 pub use idempotent_submit::{reconcile_receipt, submit_transaction_idempotent};

@@ -1,0 +1,1 @@
+- `pool init --output table` prints its result as one `name: value` line per field and a refusal as `Error: <code> — <message>`. It printed JSON before, so a script that parses JSON from `--output table` breaks: omit the option or pass `--output json`.

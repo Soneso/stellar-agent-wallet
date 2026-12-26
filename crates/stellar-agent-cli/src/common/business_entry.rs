@@ -1,6 +1,6 @@
 //! Classic CLI entry points and rendering of a retained operation.
 
-use crate::common::render::{exit_code_after_output, render_json, write_envelope};
+use crate::common::render::{exit_code_after_output, write_envelope};
 use std::io::Write;
 use stellar_agent_core::{
     envelope::{Envelope, OutputFormat},
@@ -74,41 +74,33 @@ fn replay_line(view: &OperationView) -> String {
     line
 }
 
-/// Prints the stored state of a replayed operation to stdout per `format`
-/// and returns the run's exit code.
+/// Prints the stored state of a replayed operation to stdout as
+/// [`write_replay`] writes it, and returns the run's exit code.
 #[must_use]
 pub(crate) fn print_replay(view: &OperationView, format: OutputFormat) -> i32 {
-    let code = replay_exit_code(view);
-    match format {
-        OutputFormat::Table => {
-            let line = replay_line(view);
-            #[cfg(all(test, feature = "mainnet-write"))]
-            PRINTED.with(|printed| printed.borrow_mut().push(line.clone()));
-            exit_code_after_output(writeln!(std::io::stdout().lock(), "{line}"), code)
-        }
-        _ => {
-            render_json(&Envelope::ok(operation_entry::replay_json(view)));
-            code
-        }
+    #[cfg(all(test, feature = "mainnet-write"))]
+    if matches!(format, OutputFormat::Table) {
+        PRINTED.with(|printed| printed.borrow_mut().push(replay_line(view)));
     }
+    write_replay(&mut std::io::stdout().lock(), format, view)
 }
 
 #[cfg(all(test, feature = "mainnet-write"))]
 thread_local! {
-    /// Every line [`print_replay`] printed on this thread, oldest first.
+    /// Every table line [`print_replay`] printed on this thread, oldest first.
     static PRINTED: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Drains and returns the lines [`print_replay`] printed on the calling
+/// Drains and returns the table lines [`print_replay`] printed on the calling
 /// thread, oldest first, so a test reads them without capturing stdout.
 #[cfg(all(test, feature = "mainnet-write"))]
 pub(crate) fn take_printed_replays_for_test() -> Vec<String> {
     PRINTED.with(|printed| printed.borrow_mut().drain(..).collect())
 }
 
-/// Writes the stored state of a replayed operation to `out` per `format`
-/// and returns the run's exit code.
+/// Writes the stored state of a replayed operation to `out` per `format` and
+/// returns the run's exit code, or `1` when the output fails.
 #[must_use]
 pub(crate) fn write_replay(out: &mut dyn Write, format: OutputFormat, view: &OperationView) -> i32 {
     let code = replay_exit_code(view);
@@ -409,6 +401,55 @@ mod tests {
         let parsed: serde_json::Value =
             serde_json::from_str(&written(OutputFormat::Json, view)).unwrap();
         parsed["data"].clone()
+    }
+
+    /// The view of a succeeded operation, whose replay exits `0`.
+    fn succeeded() -> OperationView {
+        OperationView {
+            state: OperationState::Succeeded,
+            ..view(PaymentDestinations::None, false)
+        }
+    }
+
+    /// A replay whose output is written but cannot be flushed exits `1` in
+    /// both formats.
+    #[test]
+    fn a_replay_that_cannot_be_flushed_exits_one() {
+        use crate::common::render::FailingWriter;
+        for format in [OutputFormat::Json, OutputFormat::Table] {
+            assert_eq!(write_replay(&mut Vec::new(), format, &succeeded()), 0);
+            let code = write_replay(&mut FailingWriter::Flush, format, &succeeded());
+            assert_eq!(code, 1, "{format:?}");
+        }
+    }
+
+    /// A replay printed to a closed stdout exits `1` in both formats. The test
+    /// runs itself in a child, and closes the child's stdout once the child's
+    /// test harness has printed its header there.
+    #[test]
+    fn a_replay_printed_to_a_closed_stdout_exits_one() {
+        use crate::common::test_support::{CHILD, child_command};
+        use std::io::BufRead as _;
+        const NAME: &str =
+            "common::business_entry::tests::a_replay_printed_to_a_closed_stdout_exits_one";
+        if std::env::var(CHILD).as_deref() == Ok(NAME) {
+            while writeln!(std::io::stdout()).is_ok() {}
+            for format in [OutputFormat::Json, OutputFormat::Table] {
+                assert_eq!(print_replay(&succeeded(), format), 1, "{format:?}");
+            }
+            // The harness cannot report on the closed stdout.
+            std::process::exit(0);
+        }
+        let mut child = child_command(NAME, &[])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        assert!(stdout.lines().any(|line| line.unwrap() == "running 1 test"));
+        let child = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(child.status.success(), "{stderr}");
     }
 
     /// A pay replay carries the complete destination on the JSON and table

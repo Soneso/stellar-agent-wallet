@@ -2,9 +2,10 @@
 //!
 //! # Invariants
 //!
-//! - [`render_json_to`] is the only production caller of
-//!   [`Envelope::to_json_compact`] in this crate, so every envelope a command
-//!   writes carries no raw character [`escape_json_format_characters`] escapes.
+//! - [`render_json_to`] is the only production path that writes a JSON result
+//!   to stdout, whether an [`Envelope`] or a value that carries more than one,
+//!   so no result carries a raw character [`escape_json_format_characters`]
+//!   escapes.
 //! - Untrusted text reaches a table through [`sanitize_for_table`], which
 //!   removes characters, or [`escape_for_terminal`], which shows them.
 //! - Every `--output table` error line has the form
@@ -26,17 +27,17 @@ use stellar_agent_core::envelope::{Envelope, OutputFormat};
 /// starts.
 pub(crate) const TABLE_ERROR_SEPARATOR: &str = " — ";
 
-/// Renders an `Envelope<T>` as compact JSON to stdout.
+/// Renders `value`, normally an [`Envelope`], as compact JSON to stdout.
 ///
-/// Rendering is the last step of every command that calls this function. An
-/// envelope that cannot be serialized, written, or flushed ends the process
+/// Rendering is the last step of every command that calls this function. A
+/// value that cannot be serialized, written, or flushed ends the process
 /// through [`exit_on_output_failure`], so the command exits `1`.
 ///
 /// # Panics
 ///
 /// Never panics.
-pub(crate) fn render_json<T: serde::Serialize>(envelope: &Envelope<T>) {
-    if let Err(e) = render_json_to(&mut std::io::stdout().lock(), envelope) {
+pub(crate) fn render_json(value: &impl serde::Serialize) {
+    if let Err(e) = render_json_to(&mut std::io::stdout().lock(), value) {
         exit_on_output_failure(&e);
     }
 }
@@ -85,7 +86,7 @@ impl Write for ResponseCapture {
     }
 }
 
-/// Drains and returns the envelopes [`render_json_to`] wrote on the calling
+/// Drains and returns the values [`render_json_to`] wrote on the calling
 /// thread, parsed, oldest first.
 ///
 /// A command test on a current-thread runtime reads the envelope a command
@@ -119,8 +120,7 @@ pub(crate) fn exit_on_output_failure(error: &std::io::Error) -> ! {
     std::process::exit(1)
 }
 
-/// Renders an `Envelope<T>` as one line of compact JSON to `out` and flushes
-/// it.
+/// Renders `value` as one line of compact JSON to `out` and flushes it.
 ///
 /// Production output goes through [`render_json`], which supplies stdout; a
 /// command that takes its writer as a parameter passes it here so a test can
@@ -128,17 +128,16 @@ pub(crate) fn exit_on_output_failure(error: &std::io::Error) -> ! {
 ///
 /// # Errors
 ///
-/// Returns the I/O error when the envelope cannot be serialized, written, or
+/// Returns the I/O error when the value cannot be serialized, written, or
 /// flushed. The output is then incomplete, so the caller must not report
 /// success; [`write_envelope`] maps the failure to exit code `1`.
-pub(crate) fn render_json_to<T: serde::Serialize>(
+pub(crate) fn render_json_to(
     out: &mut dyn Write,
-    envelope: &Envelope<T>,
+    value: &impl serde::Serialize,
 ) -> std::io::Result<()> {
     #[cfg(test)]
     run_before_render();
-    let json = envelope
-        .to_json_compact()
+    let json = serde_json::to_string(value)
         .map_err(|e| std::io::Error::other(format!("JSON serialization failed: {e}")))?;
     write_line(out, &escape_json_format_characters(&json))
 }
@@ -315,19 +314,36 @@ pub(crate) fn with_preview_detail(
     preview: serde_json::Value,
 ) -> Envelope<()> {
     if let Some(error) = envelope.error.as_mut() {
-        let mut details = match error.details.take() {
-            Some(serde_json::Value::Object(map)) => map,
-            Some(other) => {
-                let mut map = serde_json::Map::new();
-                map.insert("detail".to_owned(), other);
-                map
-            }
-            None => serde_json::Map::new(),
-        };
+        let mut details = details_object(error.details.take());
         details.insert("preview".to_owned(), preview);
         error.details = Some(serde_json::Value::Object(details));
     }
     envelope
+}
+
+/// Returns `details` as an object that takes further fields.
+///
+/// A value that is not an object is kept under `detail`, and an absent one
+/// gives an empty object.
+pub(crate) fn details_object(
+    details: Option<serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    match details {
+        Some(serde_json::Value::Object(map)) => map,
+        Some(other) => serde_json::Map::from_iter([("detail".to_owned(), other)]),
+        None => serde_json::Map::new(),
+    }
+}
+
+/// Appends `sentence` to `message`, after a period when the message does not
+/// already end its last sentence.
+pub(crate) fn push_sentence(message: &mut String, sentence: &str) {
+    message.push_str(if message.ends_with(['.', '!', '?']) {
+        " "
+    } else {
+        ". "
+    });
+    message.push_str(sentence);
 }
 
 /// Strips non-ASCII-printable characters from a string for safe table rendering.

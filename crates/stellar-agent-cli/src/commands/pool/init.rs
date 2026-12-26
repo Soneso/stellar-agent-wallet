@@ -43,6 +43,7 @@ use stellar_agent_network::cross_check::{
 use stellar_agent_network::fees::{
     PROFILE_FEE_FIELD, check_classic_fee_cap, default_classic_fee, require_minimum_fee,
 };
+use stellar_agent_network::submit::checked_timeout_deadline;
 use stellar_agent_network::{
     SoftwareSigningKey, StellarRpcClient, SubmissionIntent, SubmissionOutcome, SubmissionRecorder,
     WalletSubmissionRecorder, fetch_account,
@@ -56,12 +57,13 @@ use stellar_agent_pool::{
 use stellar_agent_sep5::Sep5Wallet;
 use zeroize::Zeroizing;
 
-use super::pool_err_to_wallet_err;
+use super::{pool_err_to_wallet_err, print_error};
 use crate::commands::submission_record::{SubmitRecord, build_recorder};
 use crate::common::help;
-use crate::common::network::check_endpoint_identity;
+use crate::common::network::{TIMEOUT_FLAG, check_endpoint_identity};
 use crate::common::profile_access::{ensure_cli_write_supported, load_profile_reconciled};
-use crate::common::{render::render_json, resolve_profile_name};
+use crate::common::render::{print_success, render_field_lines};
+use crate::common::resolve_profile_name;
 
 /// Default deadline for the endpoint check and for confirming the creation
 /// transaction, in seconds.
@@ -95,9 +97,7 @@ pub(super) struct PoolInitArgs {
     /// Seconds to wait for the endpoint check, and again for the confirmation.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
     timeout_seconds: u64,
-    // The command parses the option and never reads it.
-    /// Accepts `json` and `table`; the output is JSON with both.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
     output: OutputFormat,
 }
 
@@ -208,7 +208,7 @@ fn fresh_seed() -> Zeroizing<[u8; BIP39_SEED_LEN]> {
     seed
 }
 
-fn channels(
+pub(super) fn channels(
     seed: &Zeroizing<[u8; BIP39_SEED_LEN]>,
     size: usize,
 ) -> Result<Vec<PoolChannelRecord>, WalletError> {
@@ -332,7 +332,7 @@ pub(super) fn resume_command(name: &str) -> String {
     )
 }
 
-/// The JSON result of a pending initialization of the pool of `name`.
+/// The result of a pending initialization of the pool of `name`.
 fn pending_data(name: &str, pending: &PoolInitialization) -> serde_json::Value {
     serde_json::json!({
         "initialised": false, "pending": true,
@@ -357,19 +357,25 @@ pub(super) async fn run(args: &PoolInitArgs) -> i32 {
 /// [`stellar_agent_network::keyring::init_platform_keyring_store`]. Tests
 /// substitute an initialiser that panics, so a refusal ahead of it is shown to
 /// leave the keyring untouched.
-async fn run_with_dependencies<InitKeyring>(args: &PoolInitArgs, init_keyring: InitKeyring) -> i32
+pub(super) async fn run_with_dependencies<InitKeyring>(
+    args: &PoolInitArgs,
+    init_keyring: InitKeyring,
+) -> i32
 where
     InitKeyring: Fn() -> Result<(), WalletError>,
 {
     match execute(args, init_keyring).await {
-        Ok(value) => {
-            render_json(&Envelope::ok(value));
-            0
-        }
-        Err(error) => {
-            render_json(&init_error_envelope(args, &error));
-            1
-        }
+        Ok(value) => print_success(
+            &mut std::io::stdout(),
+            value,
+            args.output,
+            render_field_lines,
+        ),
+        Err(error) => print_error(
+            &mut std::io::stdout(),
+            &init_error_envelope(args, &error),
+            args.output,
+        ),
     }
 }
 
@@ -414,6 +420,9 @@ where
     {
         return Err(pool_err_to_wallet_err(&PoolError::SizeOutOfRange));
     }
+    // Refused here, before the lock, the checkpoint and the seed. The endpoint
+    // check computes its deadline again when its time starts.
+    checked_timeout_deadline(Duration::from_secs(args.timeout_seconds), TIMEOUT_FLAG)?;
     let resolved = resolve_profile_name(args.profile.as_deref());
     let mut sent = None;
     let result = async {
@@ -810,9 +819,6 @@ async fn settle_record(
             .map_err(|error| unavailable(error.to_string()))?,
         _ => {}
     }
-    let _ = receipts
-        .get(&submission.envelope_hash)
-        .map_err(|error| unavailable(error.to_string()))?;
     Ok(())
 }
 
@@ -1569,7 +1575,9 @@ mod tests {
     /// A fresh `pool init` builds one client: the endpoint check is its first
     /// request, the channel and funder reads follow, and the creation is sent
     /// through it, whose submit layer checks it again. A `--resume` once the
-    /// pool is complete answers from the profile and builds no client.
+    /// pool is complete answers from the profile and builds no client. A
+    /// timeout that no deadline can represent refuses first and leaves no lock,
+    /// no checkpoint and no seed.
     #[tokio::test]
     #[serial]
     async fn a_fresh_init_sends_through_one_checked_client_and_a_completed_resume_makes_no_request()
@@ -1623,9 +1631,24 @@ mod tests {
             profile: Some(NAME.to_owned()),
             force: false,
             resume: false,
-            timeout_seconds: 5,
+            timeout_seconds: u64::MAX,
             output: OutputFormat::Json,
         };
+
+        let refused = execute(&args, || Ok(())).await.unwrap_err();
+        assert_eq!(refused.code(), "validation.config_invalid");
+        assert!(refused.message().contains(TIMEOUT_FLAG), "{refused}");
+        assert!(crate::test_rpc::methods(&server).await.is_empty());
+        let profiles = dir.path().join("profiles");
+        assert!(!profiles.join(format!("{NAME}.pool-init.lock")).exists());
+        let stored = loader::load_from_path(NAME, &profiles.join(format!("{NAME}.toml")), None);
+        assert_eq!(stored.unwrap().pool_initialization, None);
+        let master = KeyringEntryRef::default_pool_master_key(NAME);
+        assert!(matches!(
+            probe_keyring_entry(&master.service, &master.account),
+            KeyringProbe::Absent
+        ));
+        args.timeout_seconds = 5;
 
         let (created, built) = crate::test_rpc::clients_built_by(execute(&args, || Ok(()))).await;
         let created = created.expect("the fresh initialization completes");

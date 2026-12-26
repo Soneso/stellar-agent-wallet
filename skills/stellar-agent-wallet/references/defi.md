@@ -77,8 +77,7 @@ Before signing, each one:
    for the ledger rules.
 
 These commands do not accept `--output`; they always emit JSON. The `pool`
-subcommands accept `--output` (`json` or `table`). `pool init` emits JSON for both
-values.
+subcommands accept `--output` (`json` or `table`).
 
 Shared guardrails: no raw-vector or opaque-calldata signing; a venue/WASM pin is
 verified before any signing. Predicted post-op figures are display-only and
@@ -280,7 +279,7 @@ seed, used to submit transactions concurrently. It is not a DeFi venue. Channel
 accounts derive deterministically at the SEP-5 path `m/44'/148'/<index>'`. The
 pool master seed lives only in the OS keyring; channel private keys are never
 persisted and are re-derived on demand. The `pool` subcommands accept
-`--output` (`json` or `table`). `pool init` emits JSON for both values.
+`--output` (`json` or `table`).
 
 ### `stellar-agent pool init`
 
@@ -342,7 +341,7 @@ master orphans all previously created channels.
 | `--profile <NAME>` | Profile for the funder key and RPC endpoint | Optional | `STELLAR_AGENT_PROFILE`, else `default` |
 | `--force` | Overwrite an existing pool master key (orphans previously created channels) | Optional | `false` |
 | `--timeout-seconds <N>` | Deadline for the endpoint identity check and, separately, for confirming the creation transaction | Optional | `120` |
-| `--output <FORMAT>` | `json` or `table`; both emit JSON | Optional | `json` |
+| `--output <FORMAT>` | `json` or `table` | Optional | `json` |
 
 ```bash
 stellar-agent pool init --size 5 --profile default

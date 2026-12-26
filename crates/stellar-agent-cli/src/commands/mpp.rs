@@ -6,7 +6,6 @@ use std::{
 };
 
 use clap::{ArgGroup, Args, Subcommand, ValueEnum};
-use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use stellar_agent_core::profile::ResolvedProfileName;
@@ -50,6 +49,7 @@ use crate::common::profile_access::{
     ProfileAccessError, ensure_cli_write_supported, load_profile_reconciled,
     profile_access_envelope,
 };
+use crate::common::render::render_json;
 use crate::common::resolve_profile_name;
 
 /// Upper bound on a challenge or receipt input. The help of `--input-stdin` and
@@ -445,7 +445,7 @@ async fn prepare_and_authorize_without_state(
         Err(error) => return render_error(&error),
     };
     if disposition == ApprovalDisposition::RequireApproval {
-        print_json(&json!({
+        render_json(&json!({
             "ok": false,
             "error": {
                 "code": "mpp.approval_required",
@@ -582,10 +582,10 @@ async fn commit_cli(
     .await
     {
         Ok(credential) => {
-            print_success(json!({
+            render_json(&Envelope::ok(json!({
                 "authorization_id": record.authorization_id(),
                 "credential": credential,
-            }));
+            })));
             0
         }
         Err(CommitError::Wallet(wallet_error)) => render_wallet_error(AUTHORIZE, &wallet_error),
@@ -621,7 +621,7 @@ fn status(args: &MppStatusArgs) -> i32 {
     let now_unix = (now_ms / 1_000).cast_signed();
     match authorization_status(&state, &args.authorization_id, now_unix) {
         Ok(view) => {
-            print_success(view);
+            render_json(&Envelope::ok(view));
             0
         }
         Err(error) => render_error(&error),
@@ -684,7 +684,7 @@ fn record_receipt(args: &MppReceiptArgs) -> i32 {
         &receipt,
         &input,
     ) {
-        print_json(&stored_without_audit_row(
+        render_json(&stored_without_audit_row(
             &error,
             &args.authorization_id,
             StoredChange::Receipt {
@@ -693,12 +693,12 @@ fn record_receipt(args: &MppReceiptArgs) -> i32 {
         ));
         return 1;
     }
-    print_success(json!({
+    render_json(&Envelope::ok(json!({
         "authorization_id": record.authorization_id(),
         "status": record.status(),
         "receipt_observed": true,
         "ledger_settlement": "unknown",
-    }));
+    })));
     0
 }
 
@@ -748,7 +748,7 @@ async fn reconcile(args: MppReconcileArgs) -> i32 {
     if let Err(error) =
         write_settlement_row(&profile, &profile_name, BindingCheck::Enforce, &result)
     {
-        print_json(&stored_without_audit_row(
+        render_json(&stored_without_audit_row(
             &error,
             &args.authorization_id,
             StoredChange::LedgerOutcome {
@@ -757,7 +757,7 @@ async fn reconcile(args: MppReconcileArgs) -> i32 {
         ));
         return 1;
     }
-    print_success(result);
+    render_json(&Envelope::ok(result));
     0
 }
 
@@ -823,11 +823,11 @@ fn prune(args: &MppPruneArgs) -> i32 {
         },
         None => 0,
     };
-    print_success(json!({
+    render_json(&Envelope::ok(json!({
         "profile": args.profile,
         "pruned": pruned,
         "reason_sha256": reason_sha256,
-    }));
+    })));
     0
 }
 
@@ -921,7 +921,7 @@ fn testnet_context(profile: &Profile) -> Result<NetworkContext, MppProfileError>
 fn render_profile_error(error: &MppProfileError) -> i32 {
     match error {
         MppProfileError::Access(e) => {
-            print_json(&profile_access_envelope(e));
+            render_json(&profile_access_envelope(e));
             1
         }
         MppProfileError::Network(e) => render_error(e),
@@ -959,24 +959,8 @@ fn bounded_input<E>(read: Result<Option<Vec<u8>>, E>) -> Result<Vec<u8>, MppErro
         .ok_or_else(MppError::input_too_large)
 }
 
-fn print_success(value: impl Serialize) {
-    print_json(&Envelope::ok(value));
-}
-
-#[allow(clippy::print_stdout, reason = "CLI result channel")]
-fn print_json(value: &impl Serialize) {
-    #[cfg(test)]
-    if let Ok(value) = serde_json::to_value(value) {
-        tests::RENDERED.with(|rendered| rendered.borrow_mut().push(value));
-    }
-    println!(
-        "{}",
-        serde_json::to_string(value).unwrap_or_else(|_| "{}".to_owned())
-    );
-}
-
 fn render_error(error: &MppError) -> i32 {
-    print_json(&error.envelope());
+    render_json(&error.envelope());
     1
 }
 
@@ -1019,7 +1003,7 @@ fn load_mpp_attestation_key(
 /// wallet code and diagnostic. A policy refusal starts with the name of
 /// `command`.
 fn render_wallet_error(command: &str, error: &WalletError) -> i32 {
-    print_json(&crate::commands::submission_record::error_envelope(
+    render_json(&crate::commands::submission_record::error_envelope(
         error, "", command,
     ));
     1
@@ -1092,6 +1076,7 @@ pub(in crate::commands) mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::common::render::take_rendered_for_test;
 
     fn challenge_args(home: &Path, input: &ChallengeInput) -> MppAuthorizeArgs {
         let path = home.join("challenge.json");
@@ -1155,19 +1140,14 @@ pub(in crate::commands) mod tests {
             "stellar:testnet".parse().expect("chain"),
             crate::common::network::TESTNET_RPC_URL.to_owned(),
         );
-        RENDERED.with(|rows| rows.borrow_mut().clear());
+        take_rendered_for_test();
         let now_ms = stellar_agent_network::clock::now_ms().expect("clock");
         assert_eq!(
             prepare_and_authorize_without_state(&context, &args, "operator", &profile, now_ms)
                 .await,
             1
         );
-        RENDERED.with(|rows| {
-            assert_eq!(
-                rows.borrow().last().expect("row")["error"]["code"],
-                "mpp.challenge_invalid"
-            )
-        });
+        assert_eq!(last_rendered()["error"]["code"], "mpp.challenge_invalid");
         assert_eq!(
             std::fs::read_dir(home.path())
                 .expect("state")
@@ -1176,11 +1156,6 @@ pub(in crate::commands) mod tests {
                 .count(),
             1
         );
-    }
-
-    thread_local! {
-        pub(super) static RENDERED: std::cell::RefCell<Vec<serde_json::Value>> =
-            const { std::cell::RefCell::new(Vec::new()) };
     }
 
     fn put_raw(entry_ref: &stellar_agent_core::profile::schema::KeyringEntryRef, value: &str) {
@@ -1542,11 +1517,12 @@ pub(in crate::commands) mod tests {
     /// Runs `mpp` with `args` and returns the error of its one envelope.
     async fn refusal(args: &[&str]) -> serde_json::Value {
         let args = std::iter::once("mpp").chain(args.iter().copied());
-        RENDERED.with(|rows| rows.borrow_mut().clear());
+        take_rendered_for_test();
         let parsed = Harness::try_parse_from(args).expect("command parses");
         assert_eq!(run(parsed.mpp).await, 1);
-        RENDERED.with(|rows| assert_eq!(rows.borrow().len(), 1));
-        last_rendered()["error"].clone()
+        let rendered = take_rendered_for_test();
+        assert_eq!(rendered.len(), 1, "{rendered:?}");
+        rendered[0]["error"].clone()
     }
 
     const AUTHORIZATION: &str = "mpp_00000000000000000000000000000000";
@@ -1854,14 +1830,14 @@ pub(in crate::commands) mod tests {
     async fn prepare_charge(
         profile: &Profile,
         name: &str,
-        round: u8,
+        challenge: &ChallengeInput,
         approvals: Option<&mut PendingApprovalStore>,
     ) -> (
         MppAuthorizationStore,
         stellar_agent_mpp::AuthorizationRecord,
     ) {
         let now = (stellar_agent_network::clock::now_ms().expect("clock") / 1_000).cast_signed();
-        let selected = select_and_validate(&sponsored_challenge(round), now).expect("challenge");
+        let selected = select_and_validate(challenge, now).expect("challenge");
         let rpc = StellarSponsoredRpc::new(
             stellar_agent_network::StellarRpcClient::new(&profile.rpc_url).expect("RPC"),
         );
@@ -1917,12 +1893,10 @@ pub(in crate::commands) mod tests {
             reason_stdin: false,
             reason_file: Some(reason_file),
         };
-        RENDERED.with(|rows| rows.borrow_mut().clear());
+        take_rendered_for_test();
         let clock = stellar_agent_network::clock::set_clock_error_for_test();
         assert_eq!(prune(&args), 1);
-        RENDERED.with(|rows| {
-            assert_eq!(rows.borrow()[0]["error"]["code"], "wallet.clock_error");
-        });
+        assert_eq!(last_rendered()["error"]["code"], "wallet.clock_error");
         assert!(log_rows(&profile).is_empty());
         assert!(!home.path().join("mpp").exists());
         drop(clock);
@@ -1964,9 +1938,9 @@ pub(in crate::commands) mod tests {
         assert_eq!(row["fingerprint_hash"], hex::encode(record.fingerprint()));
     }
 
-    /// The last envelope the command rendered.
+    /// Drains the rendered envelopes and returns the last one.
     fn last_rendered() -> serde_json::Value {
-        RENDERED.with(|rendered| rendered.borrow().last().expect("command envelope").clone())
+        take_rendered_for_test().pop().expect("command envelope")
     }
 
     /// A policy refusal starts with the name of the command that ran.
@@ -2138,7 +2112,13 @@ pub(in crate::commands) mod tests {
     #[serial_test::serial]
     async fn cli_commit_failure_at_the_sign_call_records_signing() {
         let case = stage_case("cli-stage-signing", [0x61; 32], false, |_, _| {}).await;
-        let (state, record) = prepare_charge(&case.profile, "cli-stage-signing", 1, None).await;
+        let (state, record) = prepare_charge(
+            &case.profile,
+            "cli-stage-signing",
+            &sponsored_challenge(1),
+            None,
+        )
+        .await;
         let code = commit(&case.profile, "cli-stage-signing", &state, &record).await;
         assert_eq!(code, 1);
         assert_eq!(case.signed.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -2152,7 +2132,13 @@ pub(in crate::commands) mod tests {
             simulate.fail_signed = true;
         })
         .await;
-        let (state, record) = prepare_charge(&case.profile, "cli-stage-resim", 2, None).await;
+        let (state, record) = prepare_charge(
+            &case.profile,
+            "cli-stage-resim",
+            &sponsored_challenge(2),
+            None,
+        )
+        .await;
         let code = commit(&case.profile, "cli-stage-resim", &state, &record).await;
         assert_eq!(code, 1);
         assert_eq!(case.signed.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -2163,7 +2149,13 @@ pub(in crate::commands) mod tests {
     #[serial_test::serial]
     async fn cli_commit_failure_before_the_sign_call_records_pre_signing() {
         let case = stage_case("cli-stage-pre", [0x63; 32], true, |_, _| {}).await;
-        let (state, record) = prepare_charge(&case.profile, "cli-stage-pre", 3, None).await;
+        let (state, record) = prepare_charge(
+            &case.profile,
+            "cli-stage-pre",
+            &sponsored_challenge(3),
+            None,
+        )
+        .await;
         // The same profile with another signer: the payer check refuses before
         // the sign call.
         let mut other = case.profile.clone();
@@ -2232,7 +2224,8 @@ pub(in crate::commands) mod tests {
 
         const NAME: &str = "cli-slow-key-store";
         let case = stage_case(NAME, [0x6e; 32], true, |_, _| {}).await;
-        let (state, record) = prepare_charge(&case.profile, NAME, 14, None).await;
+        let (state, record) =
+            prepare_charge(&case.profile, NAME, &sponsored_challenge(14), None).await;
         let clock = Arc::new(stellar_agent_network::clock::set_now_ms_for_test(
             stellar_agent_network::clock::now_ms().expect("clock"),
         ));
@@ -2302,7 +2295,13 @@ pub(in crate::commands) mod tests {
         use stellar_agent_test_support::CaptureWriter;
 
         let case = log_cut_off_at_the_send("cli-stage-logged", [0x65; 32], true).await;
-        let (state, record) = prepare_charge(&case.profile, "cli-stage-logged", 4, None).await;
+        let (state, record) = prepare_charge(
+            &case.profile,
+            "cli-stage-logged",
+            &sponsored_challenge(4),
+            None,
+        )
+        .await;
 
         let capture = CaptureWriter::new();
         let subscriber = tracing_subscriber::fmt()
@@ -2332,7 +2331,8 @@ pub(in crate::commands) mod tests {
     async fn cli_authorized_row_write_failure_withholds_the_credential() {
         const NAME: &str = "cli-authorized-row";
         let case = log_cut_off_at_the_send(NAME, [0x6b; 32], false).await;
-        let (state, record) = prepare_charge(&case.profile, NAME, 6, None).await;
+        let (state, record) =
+            prepare_charge(&case.profile, NAME, &sponsored_challenge(6), None).await;
         assert_eq!(commit(&case.profile, NAME, &state, &record).await, 1);
         assert_eq!(case.signed.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(
@@ -2383,7 +2383,13 @@ pub(in crate::commands) mod tests {
         .expect("seed attestation key");
         let mut approvals =
             open_mpp_approval_store(default_approval_dir(), NAME).expect("approval store");
-        let (state, record) = prepare_charge(&case.profile, NAME, 5, Some(&mut approvals)).await;
+        let (state, record) = prepare_charge(
+            &case.profile,
+            NAME,
+            &sponsored_challenge(5),
+            Some(&mut approvals),
+        )
+        .await;
         let nonce = record
             .approval_nonce()
             .expect("approval required")
@@ -2482,9 +2488,57 @@ pub(in crate::commands) mod tests {
     ) {
         let case = stage_case(name, seed, true, |_, _| {}).await;
         stellar_agent_core::profile::loader::save(name, &case.profile).expect("save profile");
-        let (state, record) = prepare_charge(&case.profile, name, round, None).await;
+        let (state, record) =
+            prepare_charge(&case.profile, name, &sponsored_challenge(round), None).await;
         assert_eq!(commit(&case.profile, name, &state, &record).await, 0);
         (case, state, record)
+    }
+
+    /// A payment service names its own challenge, and the credential repeats
+    /// that name. Its control and format characters leave the wallet escaped.
+    #[tokio::test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn cli_credential_escapes_the_text_of_the_service() {
+        // A terminal control introducer and a character that reorders text.
+        const ID: &str = "id\u{9b}\u{202e}";
+        let case = stage_case("mpp-escape", [0x6e; 32], true, |_, _| {}).await;
+        let expires = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs(
+                stellar_agent_network::clock::now_ms().expect("clock") / 1_000
+                    + CHALLENGE_LIFETIME_SECS,
+            );
+        let challenge = ChallengeInput::Mcp {
+            challenges: vec![json!({
+                "id": ID, "realm": "merchant", "method": "stellar", "intent": "charge",
+                "expires": stellar_agent_core::timefmt::format_rfc3339_utc(expires),
+                "request": {
+                    "amount": "10000000", "currency": CONTRACT, "recipient": RECIPIENT,
+                    "methodDetails": {"network": "stellar:testnet", "feePayer": true}
+                }
+            })],
+            selected_challenge_id: None,
+            context: stellar_agent_mpp::McpRequestContext::from_params(
+                "merchant",
+                stellar_agent_mpp::McpOperationKind::Tool,
+                "charge",
+                None,
+            )
+            .expect("context"),
+        };
+        let (state, record) = prepare_charge(&case.profile, "mpp-escape", &challenge, None).await;
+        crate::common::render::take_rendered_raw_for_test();
+        assert_eq!(
+            commit(&case.profile, "mpp-escape", &state, &record).await,
+            0
+        );
+        let rendered = crate::common::render::take_rendered_raw_for_test();
+        assert_eq!(rendered.len(), 1, "{rendered:?}");
+        assert!(rendered[0].contains("id\\u009b\\u202e"), "{rendered:?}");
+        assert!(
+            !rendered[0].contains(['\u{9b}', '\u{202e}']),
+            "{rendered:?}"
+        );
     }
 
     /// Runs a command once while the audit log is cut off, then again with the
@@ -2641,7 +2695,8 @@ pub(in crate::commands) mod tests {
         );
         let (case, _state, _record) = authorized_charge(NAME, [0x6e; 32], 9).await;
         let hash = serve_settlement(&case).await;
-        let (state, record) = prepare_charge(&case.profile, NAME, 10, None).await;
+        let (state, record) =
+            prepare_charge(&case.profile, NAME, &sponsored_challenge(10), None).await;
         let (id, now) = (record.authorization_id(), record.updated_at());
         state.claim_ready(id, now).expect("claim");
         state.mark_indeterminate(id, now).expect("interrupted");
@@ -2792,7 +2847,8 @@ pub(in crate::commands) mod tests {
     async fn cli_mpp_commands_report_a_primary_client_fault() {
         const NAME: &str = "cli-client-fault";
         let case = stage_case(NAME, [0x6f; 32], true, |_, _| {}).await;
-        let (state, record) = prepare_charge(&case.profile, NAME, 14, None).await;
+        let (state, record) =
+            prepare_charge(&case.profile, NAME, &sponsored_challenge(14), None).await;
         let before = case
             ._mock
             .received_requests()
@@ -2859,7 +2915,8 @@ pub(in crate::commands) mod tests {
             let (stored, attempts): (_, &[bool]) = if fresh {
                 (None, &[false, true])
             } else {
-                let charge = prepare_charge(&case.profile, name, 12, None).await;
+                let charge =
+                    prepare_charge(&case.profile, name, &sponsored_challenge(12), None).await;
                 (Some(charge), &[false, false, true])
             };
             let context = testnet_context(&case.profile).ok().expect("fixture");
@@ -2875,7 +2932,7 @@ pub(in crate::commands) mod tests {
                     state.after_retention();
                 }
                 let before = state.bytes();
-                RENDERED.with(|rendered| rendered.borrow_mut().clear());
+                take_rendered_for_test();
                 let code = if let Some((authorization, record)) = &stored {
                     commit_cli(&context, name, &case.profile, authorization, record).await
                 } else {
@@ -2891,9 +2948,7 @@ pub(in crate::commands) mod tests {
                 };
                 assert_eq!(code, 1);
                 assert_eq!(
-                    RENDERED.with(|rendered| {
-                        rendered.borrow().last().expect("command envelope")["error"]["code"].clone()
-                    }),
+                    last_rendered()["error"]["code"],
                     if after {
                         "audit.chain_key_unavailable"
                     } else {

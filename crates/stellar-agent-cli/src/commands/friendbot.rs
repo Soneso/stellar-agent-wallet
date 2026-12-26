@@ -213,8 +213,8 @@ pub(crate) async fn run(args: &FriendbotArgs) -> i32 {
 
     match funding {
         Ok(result) => print_success(&mut std::io::stdout(), result, args.output, render_table),
-        Err(err) => {
-            print_error(&Envelope::err(&err), args.output);
+        Err(failure) => {
+            print_error(&Envelope::err(&failure.error), args.output);
             1
         }
     }

@@ -9,8 +9,8 @@ use stellar_agent_network::submission_record::record_unavailable;
 
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{NetworkError, SubmissionError, WalletError};
-use stellar_agent_core::policy::ToolValueKind;
 use stellar_agent_core::policy::v1::{ValueClass, ValueEffects};
+use stellar_agent_core::policy::{DenyReason, ToolValueKind};
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_core::protected::decision::ProtectedProvenance;
 use stellar_agent_core::sac_payment::VerifiedSacPayment;
@@ -324,29 +324,35 @@ pub(crate) fn error_envelope(err: &WalletError, signed_xdr: &str, verb: &str) ->
     submission_flow::submission_error_envelope(err, signed_xdr, RECONCILE_VERB)
 }
 
+/// The refusal envelope of the operation `verb` that the operator policy
+/// denies for `reason`, under the criterion's own wire code.
+///
+/// The gate, the protected authority and the submit path all report a denial
+/// through it. The message names the cause of an evaluation error, and says
+/// when to repeat an operation that time alone lets pass.
+pub(crate) fn denial_envelope(reason: &DenyReason, verb: &str) -> Envelope<()> {
+    let end = match reason {
+        DenyReason::EvaluationError { detail } => format!(": {detail}"),
+        reason => reason.retry_hint().to_owned(),
+    };
+    Envelope::err_raw(
+        reason.wire_code(),
+        format!("{verb} operation denied by operator policy{end}"),
+    )
+}
+
 /// The refusal envelope for a policy denial reported by the submit path, or
 /// `None` for every other error.
 ///
 /// The spending-window reservation write re-applies the governing criterion's
 /// comparison under its own lock and refuses a submission the window can no
-/// longer admit. That refusal is the same decision the gate makes, so it is
-/// reported the same way: the criterion's own wire code, and the wording
-/// `policy_engine`'s deny arm uses for `verb`.
+/// longer admit. That refusal is the same decision the gate makes, so
+/// [`denial_envelope`] reports it too.
 pub(crate) fn policy_denial_envelope(err: &WalletError, verb: &str) -> Option<Envelope<()>> {
     let WalletError::PolicyDenied { reason } = err.inner() else {
         return None;
     };
-    let message = match reason.as_ref() {
-        stellar_agent_core::policy::DenyReason::EvaluationError { detail } => {
-            format!("{verb} operation denied by operator policy: {detail}")
-        }
-        reason => format!(
-            "{verb} operation denied by operator policy{}",
-            reason.retry_hint()
-        ),
-    };
-    let envelope = Envelope::<()>::err_raw(reason.wire_code(), message);
-    Some(envelope.after_signed_request(err.signed_request()))
+    Some(denial_envelope(reason, verb).after_signed_request(err.signed_request()))
 }
 
 /// Reads an unresolved submission out of a smart-account error, or `None`.
@@ -406,10 +412,7 @@ fn defi_submit_error_envelope(
             .after_signed_request(Some(request));
     }
     if let stellar_agent_defi::adapter::DefiAdapterError::PolicyDenied { reason } = error {
-        return Envelope::<()>::err_raw(
-            reason.wire_code(),
-            format!("{verb} operation denied by operator policy"),
-        );
+        return denial_envelope(reason, verb);
     }
     if matches!(
         error,
@@ -1244,6 +1247,22 @@ mod tests {
             "trade operation denied by operator policy"
         );
         assert!(rendered.details.is_none());
+    }
+
+    /// A DeFi denial that time alone resolves says when to repeat it.
+    #[test]
+    fn a_defi_denial_shows_the_retry_hint() {
+        let error = stellar_agent_defi::adapter::DefiAdapterError::PolicyDenied {
+            reason: Box::new(DenyReason::AccountCoveragePending),
+        };
+        let envelope = defi_submit_error_envelope(&error, "trade", "dex.submit_failed");
+        let rendered = envelope.error.as_ref().unwrap();
+        assert_eq!(rendered.code, "account.unread");
+        assert_eq!(
+            rendered.message,
+            "trade operation denied by operator policy; the operation can be repeated after 300 \
+             seconds"
+        );
     }
 
     /// A DeFi mainnet refusal reports the canonical code, not the verb's

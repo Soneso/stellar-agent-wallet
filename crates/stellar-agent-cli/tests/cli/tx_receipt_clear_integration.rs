@@ -2888,21 +2888,24 @@ async fn tx_status_forged_receipts_create_no_settlement_rows() {
     }
 }
 
-/// Commits the accounting expiry of every due hold in `window` through an
-/// ordinary pass without the receipt store, and returns the one committed
-/// decision identifier. Delivery and projection stay owed.
+/// Commits the accounting expiry of every hold in `window` that is due at
+/// `now_ms` through an ordinary pass, and returns the one committed decision
+/// identifier. Delivery stays owed, and so does the projection without
+/// `receipts`.
 async fn commit_expiry(
     window: &stellar_agent_network::policy_state::PersistedWindowStore,
     profile: &stellar_agent_core::profile::schema::Profile,
     rpc_url: &str,
+    receipts: Option<&ReceiptStore>,
+    now_ms: u64,
 ) -> String {
     let client = stellar_agent_network::StellarRpcClient::new(rpc_url).unwrap();
     let report = window
         .reconcile_due(
             profile,
             &client,
-            None,
-            stellar_agent_core::timefmt::now_unix_ms().unwrap(),
+            receipts,
+            now_ms,
             stellar_agent_network::policy_state::RECONCILE_BUDGET,
         )
         .await
@@ -2911,6 +2914,47 @@ async fn commit_expiry(
         panic!("one committed expiry: {report:?}");
     };
     settled.decision_id.clone()
+}
+
+/// An accounting expiry in the verified window ends the wait for a bound that
+/// is open again because the host clock went back. The refusal without
+/// `--acknowledge` says so, and the clear it names then succeeds.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_verified_expiry_needs_only_the_acknowledgement() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let rpc = FixedStatusRpc::new("NOT_FOUND");
+    let server = endpoint(&rpc).await;
+    let max_time = now_secs() + 3_600;
+    fixture_with(home.path(), &server.uri(), 7, max_time);
+    let (window, profile) = seed_window(home.path(), ENVELOPE_HASH, 7, max_time);
+    let receipts = ReceiptStore::open_at(&home.path().join("receipts"), PROFILE).unwrap();
+    // Past the bound and the one-day window of the hold.
+    let expired_at_ms = (max_time + 2 * 86_400) * 1_000;
+    let decision_id = commit_expiry(
+        &window,
+        &profile,
+        &server.uri(),
+        Some(&receipts),
+        expired_at_ms,
+    )
+    .await;
+    assert_eq!(
+        receipt(home.path()).settlement_decision_id,
+        Some(decision_id)
+    );
+
+    let (code, envelope) = clear(home.path(), false);
+    assert_eq!(code, 1, "{envelope}");
+    let message = envelope["error"]["message"].as_str().unwrap();
+    assert!(message.contains("pass --acknowledge "), "{message}");
+
+    let (code, envelope) = clear(home.path(), true);
+    assert_eq!(code, 0, "{envelope}");
+    assert_eq!(cleared_rows(home.path()), 1);
 }
 
 /// The `submission_accounting_expired` rows naming `decision_id`.
@@ -2939,7 +2983,8 @@ async fn tx_status_completes_a_projection_without_the_audit_writer() {
     fixture_with(home.path(), &server.uri(), 7, max_time);
     let (window, mut profile) = seed_window(home.path(), ENVELOPE_HASH, 7, max_time);
     profile.audit_log_path = home.path().join("audit").join(format!("{PROFILE}.jsonl"));
-    let decision_id = commit_expiry(&window, &profile, &server.uri()).await;
+    let decision_id =
+        commit_expiry(&window, &profile, &server.uri(), None, now_secs() * 1_000).await;
 
     // The event is delivered and acknowledged without the receipt store, so
     // only the projection stays owed.
@@ -3034,7 +3079,7 @@ async fn a_refused_tx_status_delivers_old_obligations() {
     fixture_with(home.path(), &server.uri(), 7, max_time);
     let (window, profile) =
         seed_window_for(home.path(), OLD_ENVELOPE_HASH, OLD_TX_HASH, 5, max_time);
-    let old = commit_expiry(&window, &profile, &server.uri()).await;
+    let old = commit_expiry(&window, &profile, &server.uri(), None, now_secs() * 1_000).await;
     seed_window(home.path(), ENVELOPE_HASH, 7, max_time);
 
     let lock = stellar_agent_core::policy::state_lock::WindowStoreLock::acquire_for(

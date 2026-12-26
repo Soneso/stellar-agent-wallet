@@ -6,7 +6,7 @@
 //! - `pool list [--profile P]`: list channels with their on-chain sequence.
 //! - `pool status [--profile P]`: utilisation: free/in-flight/total.
 //!
-//! JSON output by default. `pool list` and `pool status` also print tables.
+//! Every command prints JSON by default and a table with `--output table`.
 
 mod init;
 mod list;

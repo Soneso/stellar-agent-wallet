@@ -15,7 +15,7 @@
 use serde_json::json;
 use stellar_agent_core::error::{NetworkError, WalletError};
 use stellar_agent_network::friendbot::fund_with_friendbot_allowing_loopback;
-use stellar_agent_network::fund_with_friendbot;
+use stellar_agent_network::{FriendbotError, fund_with_friendbot};
 use stellar_agent_test_support::EchoIdResponder;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -121,9 +121,10 @@ async fn fund_with_friendbot_mainnet_rejected_no_http_issued() {
     assert!(
         matches!(
             result,
-            Err(WalletError::Network(
-                NetworkError::FriendbotMainnetForbidden
-            ))
+            Err(FriendbotError {
+                error: WalletError::Network(NetworkError::FriendbotMainnetForbidden),
+                request_sent: false,
+            })
         ),
         "expected FriendbotMainnetForbidden, got: {result:?}"
     );
@@ -163,7 +164,7 @@ async fn fund_with_friendbot_non_200_mapped_to_rpc_unreachable() {
 
     assert!(result.is_err(), "non-200 response must return an error");
     assert_eq!(
-        result.unwrap_err().category(),
+        result.unwrap_err().error.category(),
         stellar_agent_core::error::ErrorCategory::Network,
         "error must be in the Network category"
     );
@@ -194,7 +195,7 @@ async fn fund_with_friendbot_missing_hash_field_returns_error() {
 
     assert!(result.is_err(), "missing hash field must return an error");
     assert_eq!(
-        result.unwrap_err().category(),
+        result.unwrap_err().error.category(),
         stellar_agent_core::error::ErrorCategory::Network
     );
 
@@ -233,7 +234,8 @@ async fn fund_with_friendbot_refuses_a_hash_that_is_not_64_hex() {
         .await
         .expect_err("a hash of the wrong shape refuses");
 
-        match err {
+        assert!(err.request_sent, "{hash:?}");
+        match err.error {
             WalletError::Network(NetworkError::RpcUnreachable { url, reason }) => {
                 assert_eq!(url, mock_server.uri());
                 assert_eq!(
@@ -286,7 +288,10 @@ async fn fund_with_friendbot_refuses_loopback_with_test_loopback_enabled() {
         .mount(&mock_server)
         .await;
 
-    let error = fund_with_friendbot(
+    let FriendbotError {
+        error,
+        request_sent,
+    } = fund_with_friendbot(
         &mock_server.uri(),
         TEST_ACCOUNT,
         TESTNET_PASSPHRASE,
@@ -294,6 +299,7 @@ async fn fund_with_friendbot_refuses_loopback_with_test_loopback_enabled() {
     )
     .await
     .expect_err("the normal entry must refuse loopback URLs");
+    assert!(!request_sent);
 
     assert_eq!(error.code(), "network.rpc_unreachable");
     match error {

@@ -102,19 +102,23 @@
 //! construction failure is `network.witness_unavailable`. Every oracle
 //! precheck read ends by one deadline: the profile's submit timeout, counted
 //! from before the clear's first endpoint request. A timeout no deadline can
-//! represent refuses with `validation.config_invalid` before any request.
+//! represent refuses with `validation.config_invalid` before the receipt store
+//! is opened, the audit writer is acquired or a request is sent.
 //!
 //! Without `--acknowledge` nothing is reconciled or written: the verb exits 1
 //! with `submission.acknowledgement_required`, and the message names the next
-//! step. A hold, the latest accounting expiry or an exposed classic attempt
-//! sets the time bound, in that order. Each counts as sent regardless of the
-//! receipt's submitted mark or the operation's state. Only when the window
-//! records none of them do the receipt's bound and submitted mark decide.
-//! An untimed exposure recorded in the window needs both acknowledgements on
-//! either network. A protected exposure also needs both for an untimed sent
-//! `pending`, `ambiguous` or `failed` receipt when the window records nothing.
-//! Otherwise a sent `pending` receipt with an open bound waits for the bound
-//! to pass or goes to `tx status`. Every other record needs `--acknowledge`.
+//! step by the rules below. A hold, the latest accounting expiry or an exposed
+//! classic attempt sets the time bound, in that order. Each counts as sent
+//! regardless of the receipt's submitted mark or the operation's state. Only
+//! when the window records none of them do the receipt's bound and submitted
+//! mark decide. An untimed exposure recorded in the window needs both
+//! acknowledgements on either network. A protected exposure also needs both
+//! for an untimed sent receipt when the window records nothing. Any submission
+//! with an open bound waits for the bound to pass or goes to `tx status`, also
+//! an `ambiguous` or `failed` one and a hold without a receipt. Every other
+//! record needs `--acknowledge`. So does an `ambiguous` receipt that carries
+//! the accounting expiry of the verified window state and has no hold: it
+//! clears without a wait.
 //!
 //! With `--acknowledge`, after any operation preflight, the verb acquires the audit writer, restores an
 //! orphan's receipt from its reservation, reconciles the submission with the
@@ -274,9 +278,11 @@ use stellar_agent_network::policy_state::{
     AccountingDecision, ClearForm, OperationId, OperationRecorder, OperationState, OperationStatus,
     PersistedWindowStore, ReconcileReport, ReportedAnswer, SubmissionHold, TransitionEvidence,
 };
+use stellar_agent_network::submit::checked_timeout_deadline;
 
 use crate::commands::submission_record::RECONCILE_VERB;
 use crate::common::help;
+use crate::common::network::SUBMIT_TIMEOUT_FIELD;
 use crate::common::profile_access::load_profile_or_synthesize_testnet;
 use crate::common::render::{print_error, print_success, render_field_lines};
 use crate::common::{ResolvedProfileName, resolve_profile_name};
@@ -437,6 +443,18 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         }
     };
 
+    let oracle_deadline = || {
+        checked_timeout_deadline(profile.submit_timeout(), SUBMIT_TIMEOUT_FIELD).map_err(|e| {
+            print_error(&Envelope::err(&e), args.output);
+            1
+        })
+    };
+    // Refused here, before a folder is created or a lock is taken. The clear
+    // computes the deadline again when its time starts.
+    if let Err(code) = oracle_deadline() {
+        return code;
+    }
+
     if let Err(e) = stellar_agent_network::keyring::init_platform_keyring_store() {
         print_error(&Envelope::err(&e), args.output);
         return 1;
@@ -506,6 +524,23 @@ async fn run_clear(args: &ClearArgs) -> i32 {
             .map_err(|error| {
                 print_error(
                     &Envelope::err_raw(error.submission_code(), error.to_string()),
+                    args.output,
+                );
+                1
+            })
+    };
+    // The accounting decision comes from the verified window state, never from
+    // the receipt's release code. The preview and the clear each read it: the
+    // reconciliation between them can commit one.
+    let verified_expiry = || {
+        window
+            .accounting_expiry_for(&profile, &args.envelope_hash)
+            .map_err(|error| {
+                print_error(
+                    &Envelope::err_raw(
+                        error.submission_code(),
+                        format!("the spending-window file could not be read: {error}"),
+                    ),
                     args.output,
                 );
                 1
@@ -748,13 +783,10 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     // decision can be wrong.
     // One deadline bounds the oracle's identity and transaction precheck
     // reads by the profile's submit timeout, counted from before the first
-    // endpoint request; a timeout no deadline can represent refuses here.
-    let oracle_deadline = match checked_deadline(profile.submit_timeout()) {
+    // endpoint request.
+    let oracle_deadline = match oracle_deadline() {
         Ok(deadline) => deadline,
-        Err(refusal) => {
-            print_error(&refusal, args.output);
-            return 1;
-        }
+        Err(code) => return code,
     };
     let context = crate::common::network::profile_network_context(&profile);
     let client = match context.primary_client() {
@@ -896,10 +928,15 @@ async fn run_clear(args: &ClearArgs) -> i32 {
                 return 1;
             }
         };
+        let verified_decision = match verified_expiry() {
+            Ok(decision) => decision,
+            Err(code) => return code,
+        };
         print_error(
             &acknowledgement_required(
                 existing.as_ref(),
                 held.as_ref(),
+                verified_decision.as_deref(),
                 &resolved,
                 &tx_hash,
                 now_ms,
@@ -1072,20 +1109,9 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         print_error(&refusal, args.output);
         return 1;
     }
-    // The accounting decision comes from the verified window state, never
-    // from the receipt's release code.
-    let verified_decision = match window.accounting_expiry_for(&profile, &args.envelope_hash) {
+    let verified_decision = match verified_expiry() {
         Ok(decision) => decision,
-        Err(error) => {
-            print_error(
-                &Envelope::err_raw(
-                    error.submission_code(),
-                    format!("the spending-window file could not be read: {error}"),
-                ),
-                args.output,
-            );
-            return 1;
-        }
+        Err(code) => return code,
     };
 
     let (evidence, exposure) = match clear_decision(
@@ -1999,39 +2025,70 @@ fn clearable(status: &ReceiptStatus, held: Option<&SubmissionHold>) -> bool {
     }
 }
 
-/// Whether clearing this submission needs `--acknowledge-unbounded`.
-///
-/// A recorded zero bound needs the flag on every network, in any operation
-/// state. Only a protected exposure can need it on receipt evidence alone.
-fn unbounded_exposure(
-    receipt: Option<&SubmissionReceipt>,
-    protected: bool,
-    recorded_max_time: Option<u64>,
-) -> bool {
-    if let Some(max_time) = recorded_max_time {
-        return max_time == 0;
-    }
-    protected
-        && receipt.is_some_and(|receipt| {
-            receipt.status.is_operator_clearable_without_hold()
-                && receipt.submitted
-                && receipt.max_time == 0
-        })
+/// Why a sent transaction can still apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenBound {
+    /// No time bound ends it, so its clear needs `--acknowledge-unbounded`.
+    Untimed,
+    /// Its bound, in Unix seconds, has not passed, so its clear waits.
+    Until(NonZeroU64),
 }
 
-/// The time bound of a sent submission while it is open at `now_ms`; `None`
-/// for an unsent or untimed one and after the bound.
+/// The open bound of a submission at `now_ms`; `None` for an unsent one, after
+/// the bound, and for an untimed receipt of an unprotected exposure that the
+/// window does not record.
 ///
-/// A recorded exposure counts as sent even if the receipt lacks the mark.
+/// The bound of the hold comes first, then `recorded_max_time`, the one the
+/// window recorded when the transaction was selected. Both count as sent even
+/// if the receipt lacks the mark, and a zero needs the second flag on every
+/// network. Only without them do the bound and the sent mark of the receipt
+/// decide.
 fn open_bound(
-    receipt: &SubmissionReceipt,
+    receipt: Option<&SubmissionReceipt>,
+    held: Option<&SubmissionHold>,
     recorded_max_time: Option<u64>,
+    protected: bool,
     now_ms: u64,
-) -> Option<NonZeroU64> {
-    recorded_max_time
-        .or_else(|| receipt.submitted.then_some(receipt.max_time))
-        .and_then(NonZeroU64::new)
-        .filter(|&max_time| bound_is_open(max_time, now_ms))
+) -> Option<OpenBound> {
+    let recorded = held.map(|hold| hold.max_time).or(recorded_max_time);
+    let max_time = recorded.or_else(|| {
+        receipt
+            .filter(|receipt| receipt.submitted)
+            .map(|receipt| receipt.max_time)
+    })?;
+    match NonZeroU64::new(max_time) {
+        Some(max_time) => bound_is_open(max_time, now_ms).then_some(OpenBound::Until(max_time)),
+        None => (protected || recorded.is_some()).then_some(OpenBound::Untimed),
+    }
+}
+
+/// Whether `receipt` carries the projection of the accounting-expiry decision
+/// `decision_id`.
+///
+/// Projection gives an open receipt the accounting code and leaves every other
+/// status and its code in place, so only an open receipt needs the code.
+fn carries_projection(receipt: &SubmissionReceipt, decision_id: &str) -> bool {
+    receipt.settlement_decision_id.as_deref() == Some(decision_id)
+        && (!matches!(
+            receipt.status,
+            ReceiptStatus::Pending | ReceiptStatus::Ambiguous
+        ) || (receipt.status == ReceiptStatus::Ambiguous
+            && receipt.release_code == Some(ReleaseEvidence::AccountingExpired)))
+}
+
+/// Whether an accounting expiry ended the hold of this submission, so that its
+/// clear waits for no time bound.
+///
+/// `verified_decision` is the decision the verified window state holds. The
+/// release code on the receipt alone never shortens the wait.
+fn ended_by_accounting_expiry(
+    receipt: &SubmissionReceipt,
+    held: Option<&SubmissionHold>,
+    verified_decision: Option<&str>,
+) -> bool {
+    held.is_none()
+        && receipt.status == ReceiptStatus::Ambiguous
+        && verified_decision.is_some_and(|decision_id| carries_projection(receipt, decision_id))
 }
 
 /// Whether a transaction with the bound `max_time`, in Unix seconds, can still
@@ -2075,29 +2132,6 @@ fn open_bound_refusal(
     )
 }
 
-/// The instant `timeout` after now: the deadline of the clear's oracle
-/// precheck reads.
-///
-/// # Errors
-///
-/// `validation.config_invalid` naming `submit_timeout_seconds` when no
-/// instant can represent the deadline.
-fn checked_deadline(timeout: std::time::Duration) -> Result<tokio::time::Instant, Envelope<()>> {
-    tokio::time::Instant::now()
-        .checked_add(timeout)
-        .ok_or_else(|| {
-            Envelope::<()>::err(&stellar_agent_core::error::WalletError::Validation(
-                stellar_agent_core::error::ValidationError::ConfigInvalid {
-                    component: "submit_timeout_seconds",
-                    reason: format!(
-                        "a timeout of {} seconds cannot be represented as a deadline",
-                        timeout.as_secs()
-                    ),
-                },
-            ))
-        })
-}
-
 /// Refuses a second clear on a submission already cleared by an operator.
 fn already_cleared_refusal(status: &ReceiptStatus) -> Envelope<()> {
     Envelope::<()>::err_raw(
@@ -2128,9 +2162,8 @@ fn already_cleared_refusal(status: &ReceiptStatus) -> Envelope<()> {
 /// receipt, makes the clear row's evidence `submission.accounting_expired`; a
 /// release code on the receipt alone is display data and no evidence.
 ///
-/// The current hold takes precedence over the bound recorded when the
-/// transaction was selected. Only an unrecorded submission relies on its
-/// receipt for the bound and sent mark.
+/// [`open_bound`] selects the time bound from the hold, the bound recorded when
+/// the transaction was selected, and the receipt.
 #[allow(
     clippy::too_many_arguments,
     reason = "the decision reads the receipt, its reconciliation, and the authenticated records"
@@ -2146,7 +2179,6 @@ fn clear_decision(
     recorded_max_time: Option<u64>,
     acknowledge_unbounded: bool,
 ) -> ClearDecision {
-    let recorded_max_time = held_now.map(|hold| hold.max_time).or(recorded_max_time);
     // A terminal receipt report is not operator-clearable under a bounded hold,
     // and a receipt already cleared by an operator is never clearable again.
     if !clearable(&receipt.status, held_now) {
@@ -2175,21 +2207,11 @@ fn clear_decision(
     }
     // The receipt must carry the projection of every authenticated decision:
     // the one this run committed and the one the verified window state holds.
-    // Projection gives an open receipt the accounting code and leaves every
-    // other status and its code in place, so only an open receipt needs it.
-    let projected = |decision_id: &str| {
-        receipt.settlement_decision_id.as_deref() == Some(decision_id)
-            && (!matches!(
-                receipt.status,
-                ReceiptStatus::Pending | ReceiptStatus::Ambiguous
-            ) || (receipt.status == ReceiptStatus::Ambiguous
-                && receipt.release_code == Some(ReleaseEvidence::AccountingExpired)))
-    };
     if report.settled.iter().any(|settled| {
         settled.envelope_hash == receipt.envelope_hash
-            && (!projected(&settled.decision_id)
+            && (!carries_projection(receipt, &settled.decision_id)
                 || verified_decision != Some(settled.decision_id.as_str()))
-    }) || verified_decision.is_some_and(|decision_id| !projected(decision_id))
+    }) || verified_decision.is_some_and(|decision_id| !carries_projection(receipt, decision_id))
         || report.unrecorded.iter().any(|unrecorded| {
             unrecorded.envelope_hash == receipt.envelope_hash
                 && unrecorded.recorded != receipt.status
@@ -2204,12 +2226,9 @@ fn clear_decision(
             ),
         ));
     }
-    // An authenticated accounting expiry ended the hold. The clear row
-    // records that disposition; it creates no definitive chain outcome row.
-    if held_now.is_none()
-        && receipt.status == ReceiptStatus::Ambiguous
-        && verified_decision.is_some()
-    {
+    // The clear row records an accounting expiry as the disposition; it creates
+    // no definitive chain outcome row.
+    if ended_by_accounting_expiry(receipt, held_now, verified_decision) {
         return ClearDecision::Clear {
             evidence: Some(ClearEvidence::Disposition(
                 ReleaseEvidence::AccountingExpired,
@@ -2226,27 +2245,33 @@ fn clear_decision(
             &stellar_agent_core::error::WalletError::Network(failure.to_network_error()),
         ));
     }
-    if unbounded_exposure(Some(receipt), protected, recorded_max_time) {
-        if !acknowledge_unbounded {
-            return ClearDecision::Refuse(unbounded_exposure_refusal(receipt));
+    match open_bound(
+        Some(receipt),
+        held_now,
+        recorded_max_time,
+        protected,
+        now_ms,
+    ) {
+        Some(OpenBound::Untimed) if !acknowledge_unbounded => {
+            ClearDecision::Refuse(unbounded_exposure_refusal(receipt))
         }
-        return ClearDecision::Clear {
+        Some(OpenBound::Untimed) => ClearDecision::Clear {
             evidence: report
                 .unrecorded
                 .iter()
                 .find(|unrecorded| unrecorded.envelope_hash == receipt.envelope_hash)
                 .map(|unrecorded| ClearEvidence::Answer(unrecorded.answer)),
             unbounded_exposure: true,
-        };
-    }
-    if let Some(max_time) = open_bound(receipt, recorded_max_time, now_ms) {
-        return ClearDecision::Refuse(open_bound_refusal(resolved, &receipt.tx_hash, max_time));
-    }
-    // The outcome is unknown and nothing more can establish it: the
-    // operator's acknowledgement decides.
-    ClearDecision::Clear {
-        evidence: None,
-        unbounded_exposure: false,
+        },
+        Some(OpenBound::Until(max_time)) => {
+            ClearDecision::Refuse(open_bound_refusal(resolved, &receipt.tx_hash, max_time))
+        }
+        // The outcome is unknown and nothing more can establish it: the
+        // operator's acknowledgement decides.
+        None => ClearDecision::Clear {
+            evidence: None,
+            unbounded_exposure: false,
+        },
     }
 }
 
@@ -2392,11 +2417,14 @@ fn settled_by_reconciliation(
 /// The refusal without `--acknowledge`, naming the next step computed from
 /// the record without reconciling.
 ///
-/// The prompt uses the same recorded bound as `clear_decision`. An
-/// unbounded exposure needs both acknowledgement flags. Otherwise a sent
-/// `pending` receipt whose time bound is open on the host clock waits or goes
-/// to `tx status`. Every other record needs `--acknowledge`. `releases` states
-/// whether the clear would stop counting at least one window entry. An untimed
+/// [`open_bound`] and [`ended_by_accounting_expiry`] select the step, as they
+/// do in [`clear_decision`]. An untimed exposure needs both acknowledgement
+/// flags. A submission whose time bound is open on the host clock waits or goes
+/// to `tx status`, whatever its receipt records and also without a receipt.
+/// Every other record needs `--acknowledge`, and so does one whose hold a
+/// verified accounting expiry ended. `verified_decision` is the accounting
+/// expiry the verified window state holds. `releases` states whether
+/// the clear would stop counting at least one window entry. An untimed
 /// hold whose clear releases nothing, such as one of bound signed-intent
 /// bookkeeping or total-budget rows alone, leaves retained charges: the
 /// linked bookkeeping carries no charge, and the signed intent's charges and
@@ -2407,7 +2435,8 @@ fn settled_by_reconciliation(
 )]
 fn acknowledgement_required(
     existing: Option<&SubmissionReceipt>,
-    held: Option<&stellar_agent_network::policy_state::SubmissionHold>,
+    held: Option<&SubmissionHold>,
+    verified_decision: Option<&str>,
     resolved: &ResolvedProfileName,
     tx_hash: &str,
     now_ms: u64,
@@ -2429,25 +2458,27 @@ fn acknowledgement_required(
         }
         None => "",
     };
-    let pending_bound = existing
-        .filter(|r| r.status == ReceiptStatus::Pending)
-        .and_then(|r| open_bound(r, recorded_max_time, now_ms));
-    let exposure = unbounded_exposure(existing, protected, recorded_max_time);
-    let next = if exposure {
-        "pass --acknowledge --acknowledge-unbounded to state that this untimed transaction can \
-         still apply after the clear"
-            .to_owned()
+    let bound = if existing
+        .is_some_and(|receipt| ended_by_accounting_expiry(receipt, held, verified_decision))
+    {
+        None
     } else {
-        match pending_bound {
-            Some(max_time) => format!(
-                "its time bound (maxTime {max_time}) is still open, so it can still apply: wait \
-                 for the bound to pass, or run `{}`",
-                status_command(resolved, tx_hash)
-            ),
-            None => "pass --acknowledge to record the decision to clear it; clearing establishes \
-                     no chain outcome, and the clear reconciles the submission first"
-                .to_owned(),
+        open_bound(existing, held, recorded_max_time, protected, now_ms)
+    };
+    let next = match bound {
+        Some(OpenBound::Untimed) => {
+            "pass --acknowledge --acknowledge-unbounded to state that this untimed transaction can \
+             still apply after the clear"
+                .to_owned()
         }
+        Some(OpenBound::Until(max_time)) => format!(
+            "its time bound (maxTime {max_time}) is still open, so it can still apply: wait \
+             for the bound to pass, or run `{}`",
+            status_command(resolved, tx_hash)
+        ),
+        None => "pass --acknowledge to record the decision to clear it; clearing establishes \
+                 no chain outcome, and the clear reconciles the submission first"
+            .to_owned(),
     };
     Envelope::<()>::err_raw(
         "submission.acknowledgement_required",
@@ -3334,6 +3365,7 @@ mod tests {
                     let hint = acknowledgement_required(
                         Some(&receipt),
                         Some(&held),
+                        None,
                         &unnamed_profile(),
                         &receipt.tx_hash,
                         0,
@@ -3356,6 +3388,7 @@ mod tests {
             let orphan_hint = acknowledgement_required(
                 None,
                 Some(&held),
+                None,
                 &unnamed_profile(),
                 &receipt.tx_hash,
                 0,
@@ -3375,6 +3408,7 @@ mod tests {
             let linked_message = acknowledgement_required(
                 None,
                 Some(&held),
+                None,
                 &unnamed_profile(),
                 &receipt.tx_hash,
                 0,
@@ -3491,6 +3525,7 @@ mod tests {
         );
         let hint = acknowledgement_required(
             Some(&receipt),
+            None,
             None,
             &unnamed_profile(),
             &receipt.tx_hash,
@@ -3609,6 +3644,7 @@ mod tests {
                 (
                     acknowledgement_required(
                         Some(&receipt),
+                        None,
                         None,
                         &profile,
                         tx_hash,
@@ -3773,6 +3809,146 @@ mod tests {
             false,
         );
         assert!(no_evidence(decision));
+    }
+
+    /// The step that the refusal without `--acknowledge` names is the one the
+    /// clear then accepts, for the same receipt, hold and accounting expiry. A
+    /// clear without a receipt decides on the one it restores from the hold.
+    #[test]
+    fn the_preview_names_the_step_that_the_clear_accepts() {
+        /// What the clear answers to `--acknowledge` alone.
+        #[derive(Debug, PartialEq)]
+        enum Step {
+            /// It clears the submission.
+            Clears,
+            /// It refuses until the bound passes.
+            Waits(u64),
+            /// It asks for the second flag.
+            NeedsUnbounded,
+        }
+
+        let decision_id = "e7".repeat(32);
+        let ambiguous = |max_time| {
+            let mut receipt = submitted_receipt(max_time);
+            receipt.status = ReceiptStatus::Ambiguous;
+            receipt
+        };
+        let mut expired = ambiguous(300);
+        expired.release_code = Some(ReleaseEvidence::AccountingExpired);
+        expired.settlement_decision_id = Some(decision_id.clone());
+        let verified = Some(decision_id.as_str());
+
+        for (case, receipt, receipt_exists, held, verified_decision, step) in [
+            (
+                "an open receipt bound",
+                ambiguous(300),
+                true,
+                None,
+                None,
+                Step::Waits(300),
+            ),
+            (
+                "a passed receipt bound",
+                ambiguous(100),
+                true,
+                None,
+                None,
+                Step::Clears,
+            ),
+            (
+                "a hold with a later bound than the receipt",
+                ambiguous(100),
+                true,
+                Some(held_for(&submitted_receipt(300))),
+                None,
+                Step::Waits(300),
+            ),
+            (
+                "a hold with an earlier bound than the receipt",
+                ambiguous(300),
+                true,
+                Some(held_for(&submitted_receipt(100))),
+                None,
+                Step::Clears,
+            ),
+            (
+                "an open hold without a receipt",
+                ambiguous(300),
+                false,
+                Some(held_for(&submitted_receipt(300))),
+                None,
+                Step::Waits(300),
+            ),
+            (
+                "an untimed hold without a receipt",
+                ambiguous(0),
+                false,
+                Some(held_for(&submitted_receipt(0))),
+                None,
+                Step::NeedsUnbounded,
+            ),
+            (
+                "a verified expiry",
+                expired.clone(),
+                true,
+                None,
+                verified,
+                Step::Clears,
+            ),
+            (
+                "an expiry that only the receipt records",
+                expired,
+                true,
+                None,
+                None,
+                Step::Waits(300),
+            ),
+        ] {
+            let preview = acknowledgement_required(
+                receipt_exists.then_some(&receipt),
+                held.as_ref(),
+                verified_decision,
+                &unnamed_profile(),
+                &receipt.tx_hash,
+                NOW_MS,
+                false,
+                None,
+                false,
+            )
+            .error
+            .expect("preview")
+            .message;
+            let previewed = if preview.contains("--acknowledge-unbounded") {
+                Step::NeedsUnbounded
+            } else if preview.contains("pass --acknowledge ") {
+                Step::Clears
+            } else {
+                assert!(preview.contains("(maxTime 300)"), "{case}: {preview}");
+                Step::Waits(300)
+            };
+            assert_eq!(previewed, step, "{case}: {preview}");
+
+            let cleared = match refusal_of(clear_decision(
+                &unnamed_profile(),
+                &receipt,
+                &ReconcileReport::default(),
+                held.as_ref(),
+                verified_decision,
+                NOW_MS,
+                false,
+                None,
+                false,
+            )) {
+                None => Step::Clears,
+                Some((code, _)) if code == "submission.unbounded_exposure" => Step::NeedsUnbounded,
+                Some((code, message)) => {
+                    assert_eq!(code, "submission.still_pending", "{case}");
+                    assert!(message.contains("maxTime 300"), "{case}: {message}");
+                    Step::Waits(300)
+                }
+            };
+            assert_eq!(cleared, step, "{case}");
+        }
     }
 
     /// An endpoint that could not answer refuses whatever the clock.
@@ -6616,23 +6792,10 @@ mod tests {
 
     /// A submit timeout no deadline can represent refuses the clear with
     /// `validation.config_invalid` naming `submit_timeout_seconds`, before
-    /// any client request and with nothing changed; a representable timeout
-    /// gives a deadline.
+    /// the receipt store is opened and any request, and with nothing changed.
     #[tokio::test(flavor = "current_thread")]
     #[serial]
     async fn an_unrepresentable_oracle_deadline_refuses_before_any_request() {
-        assert!(checked_deadline(std::time::Duration::from_secs(60)).is_ok());
-        let refused = checked_deadline(std::time::Duration::from_secs(u64::MAX))
-            .expect_err("unrepresentable")
-            .error
-            .expect("error");
-        assert_eq!(refused.code, "validation.config_invalid");
-        assert!(
-            refused.message.contains("submit_timeout_seconds"),
-            "{}",
-            refused.message
-        );
-
         // Windows `Instant` represents `u64` seconds, so `i64::MAX` succeeds there.
         #[cfg(unix)]
         {
@@ -6640,22 +6803,22 @@ mod tests {
             let mut fixture = TestnetFixture::new("carry-deadline", false).await;
             fixture.profile.submit_timeout_seconds = Some(u64::try_from(i64::MAX).expect("max"));
             fixture.store_profile();
-            let receipt_only = TestnetFixture::unlinked(0x91, 0);
-            fixture.seed_receipt(&receipt_only);
             let window = fixture.window_bytes();
             let (code, envelope) = fixture
-                .clear(&receipt_only.envelope_hash, true, false)
+                .clear(
+                    &TestnetFixture::unlinked(0x91, 0).envelope_hash,
+                    true,
+                    false,
+                )
                 .await;
             assert_eq!(code, 1, "{envelope}");
             let (code, message) = refusal(&envelope);
             assert_eq!(code, "validation.config_invalid", "{envelope}");
-            assert!(message.contains("submit_timeout_seconds"), "{message}");
+            assert!(message.contains(SUBMIT_TIMEOUT_FIELD), "{message}");
             assert_eq!(fixture.requests().await, Vec::<String>::new(), "no request");
             assert_eq!(fixture.window_bytes(), window);
-            assert_eq!(
-                fixture.receipt_of(&receipt_only.envelope_hash),
-                Some(ReceiptStatus::Pending)
-            );
+            assert!(!fixture.root().join("receipts").exists(), "no folder");
+            assert!(!fixture.profile.audit_log_path.exists(), "no audit log");
         }
     }
 

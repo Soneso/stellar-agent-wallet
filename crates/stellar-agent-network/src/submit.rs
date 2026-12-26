@@ -648,21 +648,39 @@ where
     SendFut: std::future::Future<Output = Result<T, E>>,
 {
     let prepared = pre_send(PreSendBudget::new(send_by)).await?;
-    let send_deadline = checked_timeout_deadline(timeout)?;
+    let send_deadline = checked_timeout_deadline(timeout, TIMEOUT_COMPONENT)?;
     send_phase(prepared, send_deadline).await
 }
 
-/// Checks caller durations before effects and when the send budget is armed.
-fn checked_timeout_deadline(timeout: Duration) -> Result<tokio::time::Instant, WalletError> {
+/// The deadline `timeout` after now.
+///
+/// A caller that has effects before its time starts calls this once before the
+/// first effect, so that a refused value changes nothing, and again when the
+/// time starts.
+///
+/// # Errors
+///
+/// `validation.config_invalid` naming `component`, the setting or flag that
+/// supplied `timeout`, when no instant can represent the deadline.
+pub fn checked_timeout_deadline(
+    timeout: Duration,
+    component: &'static str,
+) -> Result<tokio::time::Instant, WalletError> {
     tokio::time::Instant::now()
         .checked_add(timeout)
         .ok_or_else(|| {
             WalletError::Validation(stellar_agent_core::error::ValidationError::ConfigInvalid {
-                component: "timeout",
-                reason: "the timeout is too large to represent as a deadline".to_owned(),
+                component,
+                reason: format!(
+                    "a timeout of {} seconds cannot be represented as a deadline",
+                    timeout.as_secs()
+                ),
             })
         })
 }
+
+/// The name of the submit timeout in a refusal of [`checked_timeout_deadline`].
+const TIMEOUT_COMPONENT: &str = "timeout";
 
 /// A send-by instant, and the same instant in Unix milliseconds on the clock
 /// of [`crate::clock::now_ms`], the form a
@@ -979,7 +997,7 @@ where
             )
         }
     };
-    checked_timeout_deadline(timeout)?;
+    checked_timeout_deadline(timeout, TIMEOUT_COMPONENT)?;
     let network_passphrase = if authorized.is_some() {
         C::CHAIN.network_passphrase()
     } else {
@@ -3332,7 +3350,7 @@ mod tests {
         assert!(
             matches!(error, WalletError::Validation(stellar_agent_core::error::ValidationError::ConfigInvalid {
             component: "timeout", ref reason,
-        }) if reason == "the timeout is too large to represent as a deadline")
+        }) if *reason == format!("a timeout of {} seconds cannot be represented as a deadline", u64::MAX))
         );
     }
 

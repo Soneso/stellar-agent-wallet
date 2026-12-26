@@ -19,7 +19,7 @@ Every command emits a JSON envelope on stdout by default and returns exit code `
 4. Evaluates the operator policy engine for the corresponding tool descriptor. A `Deny` decision refuses with `policy.deny.<code>`. A `RequireApproval` decision refuses with `policy.approval_required`. Neither the CLI nor the MCP server has an approval path for these verbs: the MCP tools refuse the same decision with `policy.approval_required_unsupported`. A policy engine that is configured but cannot be built refuses with its own code, such as `policy.engine_selection_unsigned`, or with `policy.engine_unavailable`. The value-moving operation never runs permissively. After the policy gate and before the signer load, each command acquires the audit writer.
 5. Loads the signing key from the OS keyring entry named by the profile, then signs and submits through the venue adapter. Signing requires a secondary endpoint on the same network and on a host other than the primary's; absence refuses with `smart_account.ledger_witness_unavailable`. Endpoint disagreement beyond two ledgers refuses with `simulation.divergence.ledger_skew`. The simulated ledger height must lie between the lower observation minus two and the higher observation plus two, inclusive. A height below this range permits one unsigned re-simulation against the same pair. A height above it, or a replacement outside it, refuses with `simulation.divergence.ledger_skew`. Recovery runs within the same pre-submit deadline.
 
-These commands do not accept `--output`; they always emit JSON. The `pool` subcommands accept `--output` (`json` or `table`). `pool init` emits JSON for both values.
+These commands do not accept `--output`; they always emit JSON. The `pool` subcommands accept `--output` (`json` or `table`).
 
 ### Network constraint
 
@@ -168,7 +168,7 @@ An existing pool seed requires `--force` for replacement. Replacing a completed 
 | `--resume` | Complete pending initialization using the saved seed; excludes `--size` and `--force` | Optional | `false` |
 | `--profile <NAME>` | Profile for the funder key and RPC endpoint | Optional | `STELLAR_AGENT_PROFILE`, else `default` |
 | `--force` | Replace a completed pool seed; refuses while pending | Optional | `false` |
-| `--output <FORMAT>` | Output format: `json` or `table`; both emit JSON | Optional | `json` |
+| `--output <FORMAT>` | Output format: `json` or `table` | Optional | `json` |
 
 Example:
 

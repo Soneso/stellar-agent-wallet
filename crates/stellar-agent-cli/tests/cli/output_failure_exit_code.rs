@@ -75,6 +75,24 @@ fn an_envelope_that_cannot_be_written_exits_one_and_names_the_failure() {
     assert_output_failure(&mut command(home.path(), &["profile", "list"]));
 }
 
+/// An `mpp` result that cannot be written exits `1`.
+#[test]
+fn an_mpp_result_that_cannot_be_written_exits_one() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");
+    assert_output_failure(&mut command(
+        home.path(),
+        &[
+            "mpp",
+            "authorization",
+            "status",
+            "--profile",
+            "absent",
+            "--authorization-id",
+            "unknown",
+        ],
+    ));
+}
+
 /// A draft edit whose envelope cannot be written exits `1` after the replace,
 /// and the policy file holds the complete change.
 #[test]

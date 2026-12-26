@@ -24,6 +24,7 @@ use std::str::FromStr;
 use stellar_agent_core::error::{NetworkError, WalletError};
 use stellar_agent_core::profile::caip2::Caip2;
 pub(crate) use stellar_agent_core::profile::caip2::TESTNET_RPC_URL;
+use stellar_agent_network::submit::checked_timeout_deadline;
 use stellar_agent_network::{NetworkContext, StellarRpcClient};
 
 /// Deployments use the built-in inclusion fee. Dry runs skip fee flags and RPC.
@@ -208,22 +209,19 @@ pub(crate) fn staged_mode_refusal(
 /// Asks the endpoint of `client` which network it serves, and requires it to
 /// be the network of `context`.
 ///
-/// A value verb reads the fee, the sequence, and the policy views it signs
-/// against through one client, and sends through that same client. It runs
-/// this check on that client before the first such read, so an endpoint
-/// serving another network never supplies a value the verb signs. The submit
-/// layer checks the sending client again before the send. Each check gets its
-/// own budget, `timeout` from the moment it starts. `accounts create` passes
-/// [`PRE_SEND_BUDGET`](stellar_agent_network::PRE_SEND_BUDGET), so its
-/// `--timeout-seconds` bounds only the send and the confirmation poll; `pool
-/// init` passes its own flag.
+/// `pool init` runs this check on the client that it later reads and sends
+/// through, before the first such read, so an endpoint serving another network
+/// never supplies a value the command signs. The submit layer checks the
+/// client again before the send, under a budget of its own. `timeout` is the
+/// value of `--timeout-seconds` and counts from the start of this check.
 ///
 /// The probe requires the profile's actual chain and enforces the supported
 /// protocol range when its effective requirements are protected.
 ///
 /// # Errors
 ///
-/// Returns the refusal of [`StellarRpcClient::probe_endpoint`]:
+/// `validation.config_invalid` when `timeout` cannot be represented as a
+/// deadline, and the refusal of [`StellarRpcClient::probe_endpoint`]:
 /// `network.endpoint_network_mismatch`, `network.mainnet_write_forbidden`,
 /// `network.endpoint_identity_unavailable`,
 /// `network.unsupported_protocol_version`, or
@@ -235,10 +233,17 @@ pub(crate) async fn check_endpoint_identity(
     timeout: std::time::Duration,
 ) -> Result<(), WalletError> {
     debug_assert_eq!(context.chain_id, requirements.chain());
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = checked_timeout_deadline(timeout, TIMEOUT_FLAG)?;
     client.probe_endpoint(requirements, deadline).await?;
     Ok(())
 }
+
+/// The flag a refused deadline names in the commands that wait for its value.
+pub(crate) const TIMEOUT_FLAG: &str = "--timeout-seconds";
+
+/// The profile field a refused deadline names in a command that takes its
+/// timeout from the profile alone.
+pub(crate) const SUBMIT_TIMEOUT_FIELD: &str = "submit_timeout_seconds";
 
 /// The submission timeout of a value verb: `flag`, the verb's
 /// `--timeout-seconds`, when given, else the profile's
