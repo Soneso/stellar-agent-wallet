@@ -83,8 +83,8 @@
 //! # Defence stack
 //!
 //! Shares the `stellar-agent-loopback-http` middleware stack with
-//! [`crate::start_serve`] and `stellar-agent-webauthn-bridge`: Host-header
-//! allowlist, hardened security headers + CSP, Origin-header allowlist on
+//! [`crate::start_serve`] and `stellar-agent-webauthn-bridge`: hardened
+//! security headers + CSP, Host-header allowlist, Origin-header allowlist on
 //! state-changing methods, and a 16 KiB body cap (defence-in-depth alongside
 //! axum's own `DefaultBodyLimit`). In front of that stack sits the bootstrap
 //! → session-cookie exchange described above, mirroring
@@ -135,7 +135,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use axum::{Router, extract::DefaultBodyLimit};
-use stellar_agent_loopback_http::{LoopbackPair, PairServer};
+use stellar_agent_loopback_http::{LoopbackPair, PairServer, guard_layers};
 use tokio::sync::{oneshot, watch};
 use tower_http::{limit::RequestBodyLimitLayer, trace::TraceLayer};
 
@@ -144,8 +144,8 @@ use stellar_agent_core::policy::v1::approval_origin::ApprovalOrigin;
 
 use stellar_agent_loopback_http::brand::PageIdentity;
 
+use crate::SecurityHeadersLayer;
 use crate::auth::{AuthState, OpaqueToken, SessionPurpose};
-use crate::{HostHeaderAllowlistLayer, OriginHeaderAllowlistLayer, SecurityHeadersLayer};
 use confirmation::{OPERATOR_CODE_DOMAIN, PRESENCE_APPROVAL_CODE_DOMAIN};
 
 mod confirmation;
@@ -748,19 +748,17 @@ fn build_signed_router(state: Arc<OperatorEnrollState>) -> Router {
 /// Inbound processing order (the last `.layer()` wraps outermost):
 ///
 /// ```text
-/// HostHeaderAllowlistLayer (outermost)
-///   → SecurityHeadersLayer
-///   → OriginHeaderAllowlistLayer
+/// guard_layers (outermost): security headers → Host → Origin
 ///   → RequestBodyLimitLayer
 ///   → DefaultBodyLimit
 ///   → TraceLayer (innermost)
 ///   → handler
 /// ```
 fn build_router(state: Arc<OperatorEnrollState>, local_addr: SocketAddr) -> Router {
-    inner_layers(routes::build_router().with_state(state))
-        .layer(OriginHeaderAllowlistLayer::new(local_addr))
-        .layer(SecurityHeadersLayer::new())
-        .layer(HostHeaderAllowlistLayer::new(local_addr))
+    guard_layers(
+        inner_layers(routes::build_router().with_state(state)),
+        local_addr,
+    )
 }
 
 /// The trace layer and both body limits, innermost first.

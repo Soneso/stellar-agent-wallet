@@ -1352,7 +1352,8 @@ Windows Credential Manager requires an interactive logon session; a Windows serv
 ### Activation surface
 
 In production builds, `stellar_agent_network::keyring::init_platform_keyring_store` dispatches using `STELLAR_AGENT_KEYRING_BACKEND`.
-An unset or non-UTF-8 value selects the platform keyring; `headless-env` and `headless-dpapi` select headless storage.
+An unset variable selects the platform keyring; `headless-env` and `headless-dpapi` select headless storage.
+Any other value, also one that is not valid Unicode, refuses with `auth.keyring_config_invalid`.
 A failed headless initialization returns an error without platform fallback.
 Under `cfg(test)` or `test-helpers`, initialization keeps an existing store.
 Without one, it initializes only recognized headless backends and refuses other selections.
@@ -1393,7 +1394,7 @@ Standard protections pass this backend check, but `audit_readiness` refuses to i
 
 ### Storage
 
-One JSON file for the whole host/user (not one per profile: the `(service, account)` coordinate space inside the file is checked against sibling profiles, mirroring the platform keyring's own single-shared-store shape) at `<canonical_data_root>/headless-keyring/store.keyring`. Written atomically: temp-file + `sync_data` + rename + parent-directory fsync (`0600` on Unix), the same discipline `PersistedWindowStore` (policy window-state) and the audit-log sidecar writer use. A corrupted or unparseable file fails every subsequent read closed (`keyring_core::Error::BadStoreFormat`) rather than silently behaving as an empty store. Every write takes a cross-process sidecar lock, `<store>.lock`, then re-reads the file, applies its one change, and rewrites it atomically, so concurrent writers in different processes are serialized. Reads take no lock.
+One JSON file for the whole host/user (not one per profile: the `(service, account)` coordinate space inside the file is checked against sibling profiles, mirroring the platform keyring's own single-shared-store shape) at `<canonical_data_root>/headless-keyring/store.keyring`. On Unix the directory has mode `0700`, and the store and its lock file have `0600`. Each write narrows a wider directory or lock file, refuses a lock file that is a link, and fails when it cannot narrow. A directory that belongs to another account, or whose owner lacks the read permission, fails with a text that says that access is denied and asks to correct the owner and the mode. A directory that is a link keeps its mode, because the user chose its target and may share it with other programs; the files in it are still for the owner only. An account that can write in the linked directory can delete the store or block its writes, but it cannot read a secret from it. Written atomically: temp-file + `sync_data` + rename + parent-directory fsync, the same discipline `PersistedWindowStore` (policy window-state) and the audit-log sidecar writer use. A corrupted or unparseable file fails every subsequent read closed (`keyring_core::Error::BadStoreFormat`) rather than silently behaving as an empty store. Every write takes a cross-process sidecar lock, `<store>.lock`, then re-reads the file, applies its one change, and rewrites it atomically, so concurrent writers in different processes are serialized. A write that waits about two seconds for the lock fails. Callers that map the error with `map_keyring_operation_error` or `classify_keyring_operation_error` of `stellar_agent_network::keyring` report `auth.keyring_platform_error` with a text that names the other process and the retry. These are the enrollment of the signer and the owner key, the key rotations, the RPC credential, the pool seed, `profile delete`, and the read of the nonce key. The policy window and the counterparty cache put the same text in their own errors. `stellar-agent-core` does not depend on this crate, so its accesses to the policy pin, the owner key, and the attestation key say only that the credential store operation failed. The MPP state and the nonce of a mainnet enablement also report a general failure. The text about the denied directory reaches the same callers. Reads take no lock, except the one read that rewrites a DPAPI entry bound to its coordinate.
 
 ### Audit and logging
 
@@ -1434,6 +1435,8 @@ The domain constant versions the preimage layout, so a tag computed over any oth
 ### In-memory replay window and boot_nonce fail-closed
 
 `ReplayWindow` is a `HashMap`-backed single-use tracker with TTL eviction, held per `WalletServer` instance. It is not persisted across process restarts. The fail-closed-on-restart property comes from `boot_nonce`: a 16-byte `OsRng` value initialized once per process and never persisted. A nonce minted before a restart carries the old `boot_nonce` baked into its HMAC tag, so after restart the recomputed tag differs and the nonce is rejected (`HmacMismatch`). An empty post-restart replay map alone would accept a pre-restart nonce on first presentation, so the `boot_nonce` carries the restart check. No persistent counter exists, so no operator setting turns this check off.
+
+A commit call checks the tag and the expiry before it takes the lock of the window, because the check reads the keyring. Under the lock it reads the clock once, checks the expiry again, evicts the expired nonces at that same reading, and records its own. A consumed nonce that another call evicted has expired by then, so it is refused with `nonce.expired`. An unreadable clock refuses with `wallet.clock_error` and records nothing.
 
 ### Key residency and rotation
 

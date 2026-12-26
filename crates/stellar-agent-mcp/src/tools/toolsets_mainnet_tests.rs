@@ -6629,8 +6629,7 @@ async fn public_composed_total_epoch_survives_aging_reset_and_restart() {
 #[serial_test::serial]
 async fn public_operation_capacity_expires_waiting_without_releasing_uncertainty() {
     use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
-    let mut run =
-        Run::new_enforced("allow", "allow", &["propose-transaction", "sign-payment"]).await;
+    let run = Run::new_enforced("allow", "allow", &["propose-transaction", "sign-payment"]).await;
     run.grant(DESTINATIONS[0].0);
     let original = Tool::Pay.prepare_args(&run.f);
     let prepared = run.invoke("stellar_pay", original.clone()).await;
@@ -6669,12 +6668,7 @@ async fn public_operation_capacity_expires_waiting_without_releasing_uncertainty
     assert_eq!(recorded_amount(&run, "native"), (10, 1));
     assert_eq!(status.view(&original_id).unwrap().unwrap(), protected);
     let later = waiting_end + 1;
-    let _clock = stellar_agent_network::clock::set_now_ms_for_test(later);
-    let _policy =
-        stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(later);
-    run.f.server.clock = Arc::new(stellar_agent_core::timefmt::MockClock::new(move || {
-        Ok(later)
-    }));
+    let _clock = FrozenInstant::at(later);
     run.source_sequence(2);
     let next = run.invoke("stellar_pay", independent.clone()).await;
     assert_eq!(

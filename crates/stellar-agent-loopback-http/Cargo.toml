@@ -14,7 +14,8 @@ categories = ["web-programming::http-server", "network-programming"]
 name = "stellar_agent_loopback_http"
 
 [features]
-# Exposes listener task completion to dependent crates' tests.
+# Exposes listener task completion and the assertion of the security headers to
+# dependent crates' tests.
 test-helpers = []
 
 [dependencies]

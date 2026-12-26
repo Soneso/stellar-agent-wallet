@@ -4,9 +4,9 @@
 //! Core classifies keyring failures with fixed labels and exports
 //! `classify_keyring_operation_error`, `KeyringOperation`, and its own
 //! `map_keyring_operation_error` for core's callers. Network re-exports the
-//! classifier and operation type. Network defines `map_keyring_operation_error`
-//! to add typed headless DPAPI protect diagnostics. Every crate outside core
-//! routes keyring errors through the network functions.
+//! operation type and defines functions of the same names that add the
+//! diagnostics of the headless store. Every crate outside core routes keyring
+//! errors through the network functions.
 //! Missing reads report `AuthError::KeyringNotFound`. Construction and other
 //! read failures report `AuthError::KeyringPlatformError`. Non-interactive
 //! Windows sessions report `AuthError::KeyringInteractiveSessionRequired`.

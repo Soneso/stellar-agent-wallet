@@ -43,10 +43,10 @@
 //!   activity or 8 hours after the bootstrap exchange, and is never revived;
 //!   restart the server for a new one. Background polling and cookie-only
 //!   requests do not count as activity.
-//! - **Layered defence stack.** Host allowlist, security headers + CSP
-//!   (`script-src 'self'`), Origin allowlist on state-changing methods, and a
-//!   16 KiB body cap: the same `stellar-agent-loopback-http` layers the
-//!   WebAuthn bridge applies.
+//! - **Layered defence stack.** Security headers + CSP (`script-src 'self'`)
+//!   on every response, Host allowlist, Origin allowlist on state-changing
+//!   methods, and a 16 KiB body cap: the same `stellar-agent-loopback-http`
+//!   layers the WebAuthn bridge applies.
 //! - **No resident store.** Every watcher tick and every handler action opens
 //!   the store via [`stellar_agent_core::approval::open_with_retry`], performs
 //!   one action, and drops it (releasing the advisory file lock) before
@@ -491,9 +491,7 @@ fn build_router(state: ServeState, local_addr: SocketAddr) -> Router {
 /// Inbound processing order (the last `.layer()` wraps outermost):
 ///
 /// ```text
-/// HostHeaderAllowlistLayer (outermost)
-///   → SecurityHeadersLayer
-///   → OriginHeaderAllowlistLayer
+/// guard_layers (outermost): security headers → Host → Origin
 ///   → RequestBodyLimitLayer
 ///   → DefaultBodyLimit
 ///   → TraceLayer (innermost)
@@ -507,11 +505,9 @@ pub(crate) fn loopback_layers(
     address: SocketAddr,
     make_span: fn(&axum::http::Request<axum::body::Body>) -> tracing::Span,
 ) -> Router {
-    router
+    let limited = router
         .layer(TraceLayer::new_for_http().make_span_with(make_span))
         .layer(DefaultBodyLimit::max(BODY_LIMIT_BYTES))
-        .layer(RequestBodyLimitLayer::new(BODY_LIMIT_BYTES))
-        .layer(OriginHeaderAllowlistLayer::new(address))
-        .layer(SecurityHeadersLayer::new())
-        .layer(HostHeaderAllowlistLayer::new(address))
+        .layer(RequestBodyLimitLayer::new(BODY_LIMIT_BYTES));
+    stellar_agent_loopback_http::guard_layers(limited, address)
 }

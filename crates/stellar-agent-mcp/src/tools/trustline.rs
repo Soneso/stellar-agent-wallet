@@ -45,7 +45,7 @@ use stellar_agent_stablecoin::{
 use crate::server::WalletServer;
 use crate::tools::common::{
     APPROVAL_TTL_MS, DEFAULT_NONCE_TTL_MS, DispatchOutcome, commit_path_error_result,
-    ledger_err_result, nonce_id_prefix,
+    ledger_err_result, mint_nonce, nonce_id_prefix,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -710,14 +710,17 @@ impl WalletServer {
         // Mint nonce.
         let expiry_unix_ms = now_ms.saturating_add(DEFAULT_NONCE_TTL_MS);
 
-        let nonce = match self.nonce_mint.mint(
-            self.tool_catalogue.as_ref(),
+        let nonce = match mint_nonce(
+            &self.nonce_mint,
+            &self.tool_catalogue,
             envelope_xdr.as_bytes(),
             now_ms,
             expiry_unix_ms,
             "stellar_trustline_commit",
             &args.chain_id,
-        ) {
+        )
+        .await?
+        {
             Ok(n) => n,
             Err(err) => {
                 return Ok(crate::tools::common::business_error_result(

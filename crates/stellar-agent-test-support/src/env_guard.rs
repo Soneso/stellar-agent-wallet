@@ -47,6 +47,31 @@ impl Drop for ScopedEnvVar {
     }
 }
 
+/// A high surrogate without the low one that UTF-16 requires behind it, so the
+/// value has no Unicode form.
+#[cfg(windows)]
+const UNPAIRED_SURROGATE: u16 = 0xd800;
+
+/// A byte that no UTF-8 sequence contains, so the value has no Unicode form.
+#[cfg(not(windows))]
+const NON_UTF8_BYTE: u8 = 0xff;
+
+/// An environment value that is not valid Unicode, so `std::env::var` answers
+/// `VarError::NotUnicode` for a variable that holds it.
+#[must_use]
+pub fn non_unicode_value() -> OsString {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt as _;
+        OsString::from_wide(&[UNPAIRED_SURROGATE])
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::ffi::OsStringExt as _;
+        OsString::from_vec(vec![NON_UTF8_BYTE])
+    }
+}
+
 /// Overrides `STELLAR_AGENT_HOME` for the lifetime of the guard, restoring
 /// the previous value (or clearing the variable if it was unset) on drop.
 ///

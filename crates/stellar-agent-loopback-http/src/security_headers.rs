@@ -178,6 +178,37 @@ fn inject_security_headers(headers: &mut axum::http::HeaderMap) {
     );
 }
 
+/// Asserts that `headers` holds each of the five security headers with its
+/// exact value.
+///
+/// The values are written out here and not taken from the layer, so a header
+/// that the layer drops or changes fails.
+///
+/// # Panics
+///
+/// When a header is missing or has another value.
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn assert_security_headers(headers: &axum::http::HeaderMap) {
+    for (name, value) in [
+        ("cache-control", "no-store"),
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "DENY"),
+        ("referrer-policy", "no-referrer"),
+        (
+            "content-security-policy",
+            "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+             connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; \
+             frame-ancestors 'none'",
+        ),
+    ] {
+        assert_eq!(
+            headers.get(name).map(axum::http::HeaderValue::as_bytes),
+            Some(value.as_bytes()),
+            "{name}"
+        );
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────────────

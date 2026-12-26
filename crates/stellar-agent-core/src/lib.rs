@@ -102,9 +102,10 @@ pub mod http_body;
 /// Classifies platform-keyring failures with fixed labels.
 /// Exports `classify_keyring_operation_error`, `KeyringOperation`, and
 /// `map_keyring_operation_error` for core's callers.
-/// `stellar_agent_network::keyring` re-exports the classifier and operation type.
-/// Its own `map_keyring_operation_error` adds typed headless DPAPI protect
-/// diagnostics. Callers outside core use the network functions.
+/// `stellar_agent_network::keyring` re-exports the operation type. Its own
+/// functions of the same names add the diagnostics of the headless store: a
+/// failed DPAPI protect, a lock another process holds, and a store folder the
+/// system denies. Callers outside core use the network functions.
 pub mod keyring_errors;
 
 /// Standard JSON wire-format envelope for CLI commands, MCP tools, and

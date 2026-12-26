@@ -30,7 +30,7 @@ use crate::{
     server::WalletServer,
     tools::common::{
         DEFAULT_NONCE_TTL_MS, DispatchOutcome, business_error_result,
-        commit_envelope_and_verify_nonce, ledger_err_result, load_attestation_key,
+        commit_envelope_and_verify_nonce, ledger_err_result, load_attestation_key, mint_nonce,
         policy_denial_error_result,
     },
 };
@@ -236,14 +236,17 @@ impl WalletServer {
             (Some(nonce_end), Ok(challenge_end)) => nonce_end.min(challenge_end),
             _ => return Ok(mpp_state_error()),
         };
-        let nonce = match self.nonce_mint.mint(
-            self.tool_catalogue.as_ref(),
+        let nonce = match mint_nonce(
+            &self.nonce_mint,
+            &self.tool_catalogue,
             preview.authorization_id.as_bytes(),
             now_ms,
             nonce_expiry,
             "stellar_mpp_charge_commit",
             "stellar:testnet",
-        ) {
+        )
+        .await?
+        {
             Ok(nonce) => nonce,
             Err(_) => return Ok(mpp_state_error()),
         };

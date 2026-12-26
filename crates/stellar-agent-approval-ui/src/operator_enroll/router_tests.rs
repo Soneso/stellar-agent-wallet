@@ -355,6 +355,18 @@ fn metadata_only_body(seed: u8) -> serde_json::Value {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
+async fn another_host_is_refused_with_the_security_headers() {
+    let request = Request::builder()
+        .uri("/enroll")
+        .header(header::HOST, "evil.example:9999")
+        .body(Body::empty())
+        .unwrap();
+    let response = Harness::new().router.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::MISDIRECTED_REQUEST);
+    stellar_agent_loopback_http::security_headers::assert_security_headers(response.headers());
+}
+
+#[tokio::test]
 async fn enroll_page_without_session_cookie_is_not_found() {
     let h = Harness::new();
     let (status, _body) = h.get_raw("/enroll", None).await;

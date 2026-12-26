@@ -15,9 +15,9 @@
 //! - [`origin_header`]: `Origin:` header allowlist on state-changing methods.
 //! - [`security_headers`]: hardened response headers + CSP on every response.
 //!
-//! Each consumer constructs the layers with its own bound [`std::net::SocketAddr`]
-//! and applies them via `Router::layer`. The layers read only the port, so
-//! one router serves both sockets of a pair.
+//! [`guard_layers`] applies the three with the consumer's own bound
+//! [`std::net::SocketAddr`]. The layers read only the port, so one router
+//! serves both sockets of a pair.
 //!
 //! [`loopback_pair`] is the server surface: [`LoopbackPair`] holds
 //! `127.0.0.1:<port>` and `[::1]:<port>` together before a ceremony creates
@@ -58,5 +58,34 @@ pub mod request_trace;
 pub mod security_headers;
 pub mod signed_origin;
 
+use std::net::SocketAddr;
+
+use axum::Router;
+
+use host_header::HostHeaderAllowlistLayer;
+use origin_header::OriginHeaderAllowlistLayer;
+use security_headers::SecurityHeadersLayer;
+
 pub use loopback_pair::{LoopbackFamily, LoopbackPair, PairBindError, PairServer};
 pub use signed_origin::{SignedHostLayer, SignedOriginLayer};
+
+/// Guards `router`, served by a loopback listener at `address`.
+///
+/// Inbound processing order (the last `.layer()` wraps outermost):
+///
+/// ```text
+/// SecurityHeadersLayer (outermost)
+///   → HostHeaderAllowlistLayer
+///   → OriginHeaderAllowlistLayer
+///   → router
+/// ```
+///
+/// The headers sit outermost, so the refusals of both allowlists carry them
+/// too. A request for another host is refused before its `Origin` is read and
+/// before `router` buffers a body.
+pub fn guard_layers(router: Router, address: SocketAddr) -> Router {
+    router
+        .layer(OriginHeaderAllowlistLayer::new(address))
+        .layer(HostHeaderAllowlistLayer::new(address))
+        .layer(SecurityHeadersLayer::new())
+}

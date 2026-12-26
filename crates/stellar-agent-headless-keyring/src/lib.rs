@@ -76,13 +76,14 @@
 //!
 //! One JSON file for the whole host/user at
 //! `<state>/stellar-agent/headless-keyring/store.keyring`
-//! (`0600` on Unix; parent-directory-inherited ACL on Windows), written
-//! atomically (temp-file + `sync_data` + rename + parent-directory fsync —
-//! the `PersistedWindowStore` / `stellar_agent_core::audit_log` sidecar-write
-//! precedent). One file (not one per profile) mirrors the platform
-//! keyring's own single-shared-store shape; see [`init_headless_store`]'s
-//! docs for why this is safe. See [`store`]'s module docs for the wire
-//! format and the single-process-writer scope limitation.
+//! (on Unix `0600` in a directory with `0700`, unless that directory is a link,
+//! which keeps its mode; parent-directory-inherited ACL on Windows), written atomically (temp-file + `sync_data` + rename +
+//! parent-directory fsync — the `PersistedWindowStore` /
+//! `stellar_agent_core::audit_log` sidecar-write precedent). One file (not one
+//! per profile) mirrors the platform keyring's own single-shared-store shape;
+//! see [`init_headless_store`]'s docs for why this is safe. See [`store`]'s
+//! module docs for the wire format and the lock that serialises writers across
+//! processes.
 //!
 //! # Coordinate compatibility
 //!
@@ -108,6 +109,7 @@
 pub mod crypto;
 pub mod store;
 
+use std::env::VarError;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -131,14 +133,16 @@ pub const ENV_KEY_VAR: &str = "STELLAR_AGENT_HEADLESS_KEYRING_KEY";
 #[non_exhaustive]
 pub enum HeadlessKeyringInitError {
     /// `STELLAR_AGENT_KEYRING_BACKEND` was set to a value other than
-    /// `"headless-env"` or `"headless-dpapi"`.
+    /// `"headless-env"` or `"headless-dpapi"`, or to one that is not valid
+    /// Unicode.
     #[error("STELLAR_AGENT_KEYRING_BACKEND must be \"headless-env\" or \"headless-dpapi\"")]
     UnknownBackend,
     /// `headless-dpapi` was selected on a non-Windows target.
     #[error("headless-dpapi is only available on Windows")]
     DpapiUnsupportedPlatform,
     /// `headless-env` was selected but `STELLAR_AGENT_HEADLESS_KEYRING_KEY`
-    /// was missing, not valid base64, or not exactly 32 bytes.
+    /// was missing, not valid Unicode, not valid base64, or not exactly 32
+    /// bytes.
     #[error("{ENV_KEY_VAR}: {0}")]
     InvalidEnvKey(&'static str),
     /// The OS-conventional state directory could not be determined.
@@ -149,10 +153,19 @@ pub enum HeadlessKeyringInitError {
 }
 
 /// Returns the value of [`BACKEND_ENV_VAR`] if set, or `None` (the platform
-/// keyring applies, unchanged).
-#[must_use]
-pub fn requested_backend() -> Option<String> {
-    std::env::var(BACKEND_ENV_VAR).ok()
+/// keyring applies, unchanged). The value is not checked against the known
+/// backends; [`init_headless_store`] does that.
+///
+/// # Errors
+///
+/// Returns [`HeadlessKeyringInitError::UnknownBackend`] if the value is not
+/// valid Unicode, since no backend has such a name.
+pub fn requested_backend() -> Result<Option<String>, HeadlessKeyringInitError> {
+    match std::env::var(BACKEND_ENV_VAR) {
+        Ok(backend) => Ok(Some(backend)),
+        Err(VarError::NotPresent) => Ok(None),
+        Err(VarError::NotUnicode(_)) => Err(HeadlessKeyringInitError::UnknownBackend),
+    }
 }
 
 /// Returns the backend label of the process-default keyring store when it is a
@@ -185,7 +198,7 @@ pub fn registered_backend() -> Option<&'static str> {
 /// same disambiguation the platform keyring relies on.
 ///
 /// Called by `stellar_agent_network::keyring::init_platform_keyring_store`
-/// when [`requested_backend`] returns `Some`, in place of registering the
+/// when [`requested_backend`] returns a value, in place of registering the
 /// platform store. Never falls back to the platform store or to an
 /// unprotected store on any failure: the caller MUST propagate `Err` and
 /// refuse the operation (fail-closed).
@@ -199,8 +212,11 @@ pub fn registered_backend() -> Option<&'static str> {
 pub fn init_headless_store(backend: &str) -> Result<(), HeadlessKeyringInitError> {
     let mode = match backend {
         "headless-env" => {
-            let raw = Zeroizing::new(std::env::var(ENV_KEY_VAR).map_err(|_| {
-                HeadlessKeyringInitError::InvalidEnvKey("environment variable is not set")
+            let raw = Zeroizing::new(std::env::var(ENV_KEY_VAR).map_err(|error| {
+                HeadlessKeyringInitError::InvalidEnvKey(match error {
+                    VarError::NotPresent => "environment variable is not set",
+                    VarError::NotUnicode(_) => "environment variable is not valid Unicode",
+                })
             })?);
             let key =
                 crypto::parse_env_key(&raw).map_err(HeadlessKeyringInitError::InvalidEnvKey)?;
@@ -310,13 +326,14 @@ mod tests {
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use serial_test::serial;
+    use stellar_agent_test_support::env_guard::{ScopedEnvVar, non_unicode_value};
 
     use super::*;
 
     #[test]
     #[serial]
     fn isolated_headless_path_requires_a_marked_sandbox() {
-        use stellar_agent_test_support::{env_guard::ScopedEnvVar, sandbox::mark_sandbox};
+        use stellar_agent_test_support::sandbox::mark_sandbox;
         let temporary = tempfile::tempdir().unwrap();
         let _unset = EnvGuard::unset(&["STELLAR_AGENT_HOME"]);
         assert!(headless_keyring_path().is_err());
@@ -427,14 +444,29 @@ mod tests {
         unsafe {
             std::env::remove_var(BACKEND_ENV_VAR);
         }
-        assert_eq!(requested_backend(), None);
+        assert_eq!(requested_backend().unwrap(), None);
     }
 
     #[test]
     #[serial]
     fn requested_backend_reads_the_env_var() {
         let _guard = EnvGuard::set(&[(BACKEND_ENV_VAR, "headless-env")]);
-        assert_eq!(requested_backend().as_deref(), Some("headless-env"));
+        assert_eq!(
+            requested_backend().unwrap().as_deref(),
+            Some("headless-env")
+        );
+    }
+
+    /// A value that is not Unicode names no backend; it does not count as
+    /// unset, which would select the platform keyring.
+    #[test]
+    #[serial]
+    fn requested_backend_refuses_a_value_that_is_not_unicode() {
+        let _backend = ScopedEnvVar::new(BACKEND_ENV_VAR, Some(&non_unicode_value()));
+        assert!(matches!(
+            requested_backend(),
+            Err(HeadlessKeyringInitError::UnknownBackend)
+        ));
     }
 
     #[test]
@@ -453,6 +485,16 @@ mod tests {
         }
         let err = init_headless_store("headless-env").unwrap_err();
         assert!(matches!(err, HeadlessKeyringInitError::InvalidEnvKey(_)));
+    }
+
+    #[test]
+    #[serial]
+    fn init_headless_store_names_an_env_key_that_is_not_unicode() {
+        let _key = ScopedEnvVar::new(ENV_KEY_VAR, Some(&non_unicode_value()));
+        assert_eq!(
+            init_headless_store("headless-env").unwrap_err().to_string(),
+            "STELLAR_AGENT_HEADLESS_KEYRING_KEY: environment variable is not valid Unicode"
+        );
     }
 
     #[test]

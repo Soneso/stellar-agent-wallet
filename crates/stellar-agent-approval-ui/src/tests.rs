@@ -816,6 +816,7 @@ async fn protected_route_without_cookie_is_404() {
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
 
+/// A request for another host is refused, with the security headers.
 #[tokio::test]
 #[serial]
 async fn wrong_host_is_421() {
@@ -830,6 +831,7 @@ async fn wrong_host_is_421() {
         .unwrap();
     let resp = h.router().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::MISDIRECTED_REQUEST);
+    stellar_agent_loopback_http::security_headers::assert_security_headers(resp.headers());
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

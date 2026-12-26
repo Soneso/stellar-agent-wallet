@@ -14,8 +14,8 @@ use stellar_agent_mcp_macros::mcp_tool_router;
 use crate::server::WalletServer;
 use crate::tools::common::{
     APPROVAL_TTL_MS, ClassicCommit, DEFAULT_NONCE_TTL_MS, DispatchOutcome, ToolError,
-    business_error_result, commit_path_error_result, ledger_err_result, nonce_id_prefix,
-    validate_g_strkey, validate_plain_account,
+    business_error_result, commit_path_error_result, ledger_err_result, mint_nonce,
+    nonce_id_prefix, validate_g_strkey, validate_plain_account,
 };
 use crate::tools::pay::{CommitAction, PaymentCommit};
 use stellar_agent_core::StellarAmount;
@@ -583,14 +583,17 @@ impl WalletServer {
             .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?;
         let expiry_unix_ms = now_ms.saturating_add(DEFAULT_NONCE_TTL_MS);
 
-        let nonce = match self.nonce_mint.mint(
-            self.tool_catalogue.as_ref(),
+        let nonce = match mint_nonce(
+            &self.nonce_mint,
+            &self.tool_catalogue,
             envelope_xdr.as_bytes(),
             now_ms,
             expiry_unix_ms,
             "stellar_create_account_commit",
             &args.chain_id,
-        ) {
+        )
+        .await?
+        {
             Ok(n) => n,
             Err(err) => {
                 return Ok(crate::tools::common::business_error_result(
