@@ -31,7 +31,9 @@ pub enum ApprovalError {
     /// The write that fails returns this error. The open pending-approval or
     /// toolset-grant store then answers every later write with it; opening the
     /// store again reads what the disk holds.
-    #[error("the store was written but not confirmed; run the command again")]
+    #[error(
+        "the store was written but not confirmed; run the command again. A refusal because the change is already there means that it took effect"
+    )]
     UnconfirmedWrite {
         /// The sync failure, not shown in Display; `None` for a later write on
         /// a store that an earlier write left unconfirmed.

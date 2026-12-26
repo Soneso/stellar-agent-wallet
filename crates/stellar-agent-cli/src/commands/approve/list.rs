@@ -1629,7 +1629,11 @@ mod tests {
 
     /// The `approve list` row of a clawback opt-in shows the whole issuer.
     #[test]
+    #[serial_test::serial]
     fn clawback_opt_in_row_shows_the_whole_issuer() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let entry = stellar_agent_core::approval::fixtures::clawback_opt_in_pending(
             "stellar:testnet",
             CONSENT_G,

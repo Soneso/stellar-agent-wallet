@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use super::outbox::{create_truncated_0600, effective_parent, outbox_path, sync_parent_dir};
 use super::tip_anchor::CarrierRecord;
-use super::writer::{WriterError, sidecar_path};
+use super::writer::{WriterError, basename_lossy_path, sidecar_path};
 
 /// Result of a carrier binding.
 #[derive(Debug, serde::Serialize)]
@@ -68,7 +68,7 @@ pub(super) fn retired_name(log: &Path, generation: u64) -> Result<Option<String>
     for collision in 0..=u64::MAX {
         let path = retired_path(log, generation, collision);
         if !entry_exists(&path)? {
-            return Ok(Some(file_name(&path)));
+            return Ok(Some(basename_lossy_path(&path)));
         }
     }
     Err(retired_names_exhausted(generation))
@@ -169,13 +169,6 @@ fn checked_rename(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::rename(from, to)
 }
 
-/// The file name of a path built beside the log.
-fn file_name(path: &Path) -> String {
-    path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
 /// The error for a generation whose every retired name is taken.
 fn retired_names_exhausted(generation: u64) -> WriterError {
     WriterError::Io(io::Error::new(
@@ -217,7 +210,7 @@ pub(super) fn refuse_stage_beside_installed_queue(
             format!(
                 "a queue is already installed beside the staged file {}; move the staged \
                  file aside and rerun",
-                file_name(&staged)
+                basename_lossy_path(&staged)
             ),
         )));
     }

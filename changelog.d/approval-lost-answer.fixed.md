@@ -1,0 +1,1 @@
+- When the answer to a decision or a revocation is lost or cannot be read, the approval page says that the decision may be recorded and asks for a reload. It said "Not recorded" or "Status: unknown", or showed the browser's own error before.

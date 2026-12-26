@@ -1,0 +1,1 @@
+- When another process holds a wallet lock while an approval is recorded or completed, the approval pages answer that the wallet is busy, and `approve --id` and the protected write commands refuse with `approval.presence_policy_busy`. They reported a final failure or a used passkey assertion before, although a repeated request completes the approval.

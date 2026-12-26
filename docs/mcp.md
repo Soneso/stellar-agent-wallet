@@ -332,8 +332,10 @@ stay readable, and `mcp-resource://profiles/<name>` reports `halted` and
 A marker that exists but cannot be read refuses the same tools with
 `profile.halt_unreadable`, so the stop fails closed. The resource then reports
 `halted: true` with a null `halted_at`. `stellar-agent profile resume <name>`
-refuses such a marker too, so the operator repairs the file or removes the
-marker path by hand. Once the marker is gone, the next call is served normally.
+refuses such a marker too, so the operator repairs the file or removes a
+directory by hand. `stellar-agent profile halt <name>` replaces a link, a
+special file, or a damaged file, and `profile resume` then lifts the halt. Once
+the marker is gone, the next call is served normally.
 On protected testnet, unsupported tools refuse after the halt check with
 `profile.protected_writes_unavailable`. Read-only tools and resources keep answering.
 

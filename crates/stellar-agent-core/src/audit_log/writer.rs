@@ -7997,7 +7997,8 @@ pub fn audit_writer_refusal(profile: &str, e: &WriterError) -> crate::error::Wal
 /// Returns the basename (file-name component) of `path` as a `String`.
 ///
 /// Used by recovery hints and halt-marker errors to avoid leaking full
-/// filesystem paths into operator-visible messages.  Structured fields in
+/// filesystem paths into operator-visible messages, and for the file name of a
+/// retired outbox in the carrier record.  Structured fields in
 /// [`super::verify::PartialRotationState`] retain the full `PathBuf` for
 /// programmatic recovery.
 ///

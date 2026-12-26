@@ -2321,7 +2321,9 @@ impl OperationAudit for ConsentOnlyAudit {
 /// # Errors
 ///
 /// `approval.revoked` when the store refuses because the record is revoked,
-/// at any time after the revocation; otherwise the refusals of
+/// at any time after the revocation. `approval.presence_policy_busy` when
+/// another process holds the window lock: nothing is written, and a repeated
+/// commit can succeed. Otherwise the refusals of
 /// [`ApprovalRecorder::record_consent`] and
 /// `ApprovalRecorder::record_consent_with_delivery`, rendered through
 /// [`operation_refusal`].
@@ -2355,6 +2357,8 @@ pub fn commit_consent(
             WalletError::Approval(ApprovalFailure::Revoked {
                 detail: "this approval has been revoked".to_owned(),
             })
+        } else if matches!(error, WindowStoreError::WriterLocked) {
+            WalletError::Approval(ApprovalFailure::PresencePolicyBusy)
         } else {
             operation_refusal(error)
         }
@@ -2859,6 +2863,15 @@ pub(crate) mod tests {
             }
         }
 
+        /// Another process's shared hold on the window lock.
+        fn window_reader(&self) -> stellar_agent_core::policy::state_lock::WindowStoreReadLock {
+            stellar_agent_core::policy::state_lock::WindowStoreReadLock::acquire_for_with_retry(
+                self.store.path(),
+                &self.fixture.profile().policy_window_state_key_id,
+            )
+            .unwrap()
+        }
+
         fn completion(&self, admitted: bool) -> Result<ConsentCompletion, WalletError> {
             let admission = admitted.then(|| self.fixture.authority().admit().unwrap());
             let pending = PendingApprovalStore::open(self.fixture.store_path()).unwrap();
@@ -2915,6 +2928,24 @@ pub(crate) mod tests {
             );
             assert_eq!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
         }
+    }
+
+    /// A reader of the window lock lets the admission pass and stops the
+    /// commit, which writes nothing and succeeds after the release.
+    #[test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    fn a_consent_commit_beside_a_held_window_lock_is_busy() {
+        let fx = PublicationFixture::new(true, false);
+        let held = fx.window_reader();
+        let completion = fx.completion(true).unwrap();
+        let before = std::fs::read(fx.store.path()).unwrap();
+        let busy = commit_consent(&fx.store, fx.fixture.profile(), &completion).unwrap_err();
+        assert_eq!(busy.code(), "approval.presence_policy_busy");
+        assert_eq!(std::fs::read(fx.store.path()).unwrap(), before);
+        drop(held);
+        let committed = commit_consent(&fx.store, fx.fixture.profile(), &completion).unwrap();
+        assert!(committed.record.consent.is_some());
     }
 
     #[test]
@@ -3469,12 +3500,16 @@ pub(crate) mod tests {
             ApprovalRecorder::new(&fx.store, fx.fixture.profile(), &mut Rows, "revoke")
                 .revoke(completion.id)
                 .unwrap();
-            assert_eq!(
-                commit_consent(&fx.store, fx.fixture.profile(), &completion)
-                    .unwrap_err()
-                    .code(),
-                "approval.revoked"
-            );
+            // The revocation is named with the window lock free and held.
+            for held in [None, Some(fx.window_reader())] {
+                assert_eq!(
+                    commit_consent(&fx.store, fx.fixture.profile(), &completion)
+                        .unwrap_err()
+                        .code(),
+                    "approval.revoked",
+                    "{held:?}"
+                );
+            }
             crate::policy_state::approvals::release_ended_consent_evidence(
                 &fx.store,
                 fx.fixture.profile(),

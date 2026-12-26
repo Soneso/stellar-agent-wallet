@@ -99,7 +99,8 @@
   // non-2xx is a refusal (a stale CSRF value, an entry that resolved
   // elsewhere, a store that could not be written) and means nothing was
   // signed, so it renders in the refusal treatment rather than as a status
-  // line the operator could read as success.
+  // line the operator could read as success. A decision whose answer is lost
+  // may be recorded, and its text says so.
   //
   // A tab without the session proof cannot act: the decision would be refused,
   // so nothing is sent and the refusal names the way back.
@@ -132,16 +133,7 @@
       init.body = JSON.stringify(body);
     }
     fetch(url, init)
-      .then(function (r) {
-        return r
-          .json()
-          .catch(function () {
-            return {};
-          })
-          .then(function (data) {
-            return { ok: r.ok, status: r.status, data: data };
-          });
-      })
+      .then(shared.readReply)
       .then(function (res) {
         if (res.ok) {
           shared.renderResult(result, res.data);
@@ -154,8 +146,7 @@
       .catch(function (e) {
         console.error("stellar-agent approval: decision request failed", e);
         result.className = "result refused";
-        result.textContent =
-          "Not recorded: could not reach the wallet. Reload this page and try again.";
+        result.textContent = shared.NO_ANSWER;
         shared.setPageState("error");
       });
   }

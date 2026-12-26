@@ -2326,7 +2326,11 @@ pub(super) mod tests {
                 (Listener::Local(handle), browser)
             }
         }
-        fn request(&self, method: &str, path: &str) -> reqwest::RequestBuilder {
+        pub(in crate::commands::approve) fn request(
+            &self,
+            method: &str,
+            path: &str,
+        ) -> reqwest::RequestBuilder {
             self.client
                 .request(method.parse().unwrap(), format!("{}{path}", self.address))
                 .header("host", self.origin.split_once("://").unwrap().1)

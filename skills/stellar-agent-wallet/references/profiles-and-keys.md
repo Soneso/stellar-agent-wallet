@@ -852,7 +852,9 @@ that is not read-only. The CLI verbs that only record or reconcile local state
 `tx status`) stay usable for the operator. A file that exists but cannot be
 read, parsed, or validated refuses the same actions with
 `profile.halt_unreadable`, and so does `stellar-agent profile resume <name>`:
-repair the file or remove the marker path by hand.
+repair the file or remove a directory by hand. `stellar-agent profile halt <name>`
+replaces a link, a special file, or a damaged file, and `profile resume` then
+lifts the halt.
 
 Every CLI command that signs or submits, except the staged pay and claim modes, checks the loaded protections after disk halt.
 Removing or downgrading the profile file cannot weaken the loaded protections.

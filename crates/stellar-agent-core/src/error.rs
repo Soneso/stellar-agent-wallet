@@ -1739,7 +1739,7 @@ pub enum ValidationError {
     ///
     /// `"profile.halt_unreadable"`.
     #[error(
-        "the halt marker of profile \"{profile}\" cannot be read ({detail}); agent actions and \"stellar-agent profile resume --profile {word}\" stay refused until the marker file is repaired or the marker path is removed by hand",
+        "the halt marker of profile \"{profile}\" cannot be read ({detail}); agent actions and \"stellar-agent profile resume --profile {word}\" stay refused until the marker file is repaired or removed",
         word = shell_word(profile)
     )]
     ProfileHaltUnreadable {
@@ -6150,6 +6150,7 @@ mod tests {
             (Defect::Empty, "is empty"),
             (Defect::TooLong, "is longer than 1024 bytes"),
             (Defect::ControlCharacter, "holds a control character"),
+            (Defect::DotSegment, "is only dots, which a URL path drops"),
         ] {
             let error = NetworkError::RpcCredentialInvalid {
                 entry: "stellar-agent-rpc-p/oracle".to_owned(),
@@ -6169,6 +6170,7 @@ mod tests {
             (Defect::Empty, "is empty"),
             (Defect::TooLong, "is longer than 1024 bytes"),
             (Defect::ControlCharacter, "holds a control character"),
+            (Defect::DotSegment, "is only dots, which a URL path drops"),
             (Defect::Placement, "names an invalid placement"),
             (
                 Defect::Userinfo,
@@ -8190,6 +8192,19 @@ mod tests {
             assert_eq!(err.to_string(), *expected);
             assert_no_marker(err, &seed_marker());
         }
+    }
+
+    #[test]
+    fn an_unreadable_halt_marker_names_one_remedy() {
+        let err = ValidationError::ProfileHaltUnreadable {
+            profile: "alice".to_owned(),
+            detail: "denied".to_owned(),
+        };
+        assert!(
+            err.to_string()
+                .ends_with("stay refused until the marker file is repaired or removed"),
+            "{err}"
+        );
     }
 
     #[test]

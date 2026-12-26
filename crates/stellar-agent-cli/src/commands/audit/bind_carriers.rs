@@ -8,9 +8,10 @@
 //! verb takes all three lock files with one try-lock each and refuses with
 //! `audit.carriers_busy` while any wallet process holds one. The committed
 //! queued operator rows move to the new generation; the previous outbox file
-//! is kept under the retired name the result reports. An interrupted run
-//! leaves a staged generation that refuses every other open with
-//! `audit.carrier_binding_incomplete`, and a rerun finishes it.
+//! is kept under the retired name the result reports. An interrupted run can
+//! leave a staged generation. Every other open that passes the check of the
+//! lock files then refuses with `audit.carrier_binding_incomplete`. A rerun
+//! finishes the binding, or refuses a staged file beside an installed queue.
 use crate::commands::profile::audit_emit::absent_key_as_none;
 use crate::common::help;
 use crate::common::{profile_access::load_profile_reconciled, render};

@@ -406,7 +406,9 @@ impl<G: ConsentSessionGate> PresenceState<G> {
     /// whose challenge is already consumed, for an attested value entry,
     /// first completes that entry's durable consent from its verified stored
     /// proof. It issues no challenge and writes no row; a failed completion
-    /// answers with its own refusal.
+    /// answers with its own refusal. When a lock another request holds stops
+    /// the read of the entry, the answer is the busy refusal, so that a repeat
+    /// completes the consent. Any other failed read answers `error`.
     fn recover_consumed(
         &self,
         nonce: &str,
@@ -419,8 +421,10 @@ impl<G: ConsentSessionGate> PresenceState<G> {
         if error.code() != "approval.presence_consumed" {
             return error;
         }
-        let Ok((store, current, _)) = self.snapshot(nonce, Some(&admission)) else {
-            return error;
+        let (store, current, _) = match self.snapshot(nonce, Some(&admission)) {
+            Ok(snapshot) => snapshot,
+            Err(busy) if crate::decision::is_policy_busy(&busy) => return busy,
+            Err(_) => return error,
         };
         if !store.get(nonce).is_some_and(|entry| {
             entry.attestation_blob_b64.is_some()

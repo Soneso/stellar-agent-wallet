@@ -1,25 +1,37 @@
 // An eligible inbox page revokes only the nonce its data island names.
+// A revocation whose answer is lost may be recorded: the page says so and keeps
+// the button disabled until a reload. Every other failure enables it again.
 (function () {
   'use strict';
   var data = JSON.parse(document.getElementById('revoke-data').textContent);
   var button = document.getElementById('revoke-btn');
   var result = document.getElementById('revoke-result');
   var busy = false;
-  var decode = stellarAgentApproval.b64urlDecode;
-  var encode = stellarAgentApproval.b64urlEncode;
+  var lost = false;
+  var shared = stellarAgentApproval;
+  var decode = shared.b64urlDecode;
+  var encode = shared.b64urlEncode;
   async function post(action, body) {
     var headers = { 'Content-Type': 'application/json', 'X-Stellar-Approval-CSRF': data.csrf };
     if (!data.signed_origin) {
       headers['X-Session-Proof'] = window.sessionStorage.getItem(data.storageKey) || '';
     }
-    var response = await fetch('/approval/' + encodeURIComponent(data.nonce) + '/' + action, {
-      method: 'POST', credentials: 'same-origin', headers: headers, body: JSON.stringify(body)
-    });
-    var value = await response.json();
-    if (!response.ok || value.error) {
-      throw new Error(value.message || 'The revocation request is refused.');
+    var reply;
+    try {
+      reply = await shared.readReply(
+        await fetch('/approval/' + encodeURIComponent(data.nonce) + '/' + action, {
+          method: 'POST', credentials: 'same-origin', headers: headers, body: JSON.stringify(body)
+        }));
+    } catch (error) {
+      if (action !== 'revoke') { throw error; }
+      lost = true;
+      throw new Error(shared.NO_ANSWER, { cause: error });
     }
-    return value;
+    if (!reply.data) { throw new Error('The revocation request is refused: HTTP ' + reply.status); }
+    if (!reply.ok || reply.data.error) {
+      throw new Error(reply.data.message || 'The revocation request is refused.');
+    }
+    return reply.data;
   }
   button.addEventListener('click', async function (event) {
     if (!event.isTrusted || busy || button.disabled) { return; }
@@ -49,7 +61,7 @@
       }).join('\n');
     } catch (error) {
       result.textContent = error.message || 'The revocation request cannot complete. Reload the page.';
-      button.disabled = false;
+      button.disabled = lost;
     } finally {
       busy = false;
     }

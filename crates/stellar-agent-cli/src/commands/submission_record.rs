@@ -627,7 +627,9 @@ mod tests {
         // Identity and readiness, a second readiness check before the build
         // (pay, claim and create), the verb's reads, the rebuild's readiness check and
         // source read, the resolver's probe and reads (a claim rereads its
-        // balance), the submit probe, the send.
+        // balance), the submit probe, the send. A trustline change also reads
+        // the existing trustline for the comparison with the second endpoint:
+        // once last in the verb's reads, once after the rebuild's source read.
         let fresh = ["getHealth", "getLedgers"];
         let rebuild = ["getHealth", "getLedgers", "getLedgerEntries"];
         let send = [
@@ -637,12 +639,17 @@ mod tests {
             "getTransaction",
         ];
         let start = ["getNetwork", "getHealth", "getLedgers"];
-        let primary_of = |checks: &[&str], reads: &[&str], resolver: &[&str]| -> Vec<String> {
+        let primary_of = |checks: &[&str],
+                          reads: &[&str],
+                          rebuild_reads: &[&str],
+                          resolver: &[&str]|
+         -> Vec<String> {
             start
                 .iter()
                 .chain(checks)
                 .chain(reads)
                 .chain(&rebuild)
+                .chain(rebuild_reads)
                 .chain(&["getNetwork"])
                 .chain(resolver)
                 .chain(&send)
@@ -669,6 +676,7 @@ mod tests {
                 primary_of(
                     &fresh,
                     &["getLedgerEntries", "getLedgerEntries", "getLedgerEntries"],
+                    &[],
                     &account,
                 ),
                 oracle_of(&cross_check),
@@ -678,18 +686,24 @@ mod tests {
                 primary_of(
                     &fresh,
                     &["getLedgerEntries", "getLedgerEntries"],
+                    &[],
                     &["getLedgerEntries", "getLedgerEntries"],
                 ),
                 oracle_of(&cross_check),
             ),
             (
                 "trustline",
-                primary_of(&[], &["getLedgerEntries", "getLedgerEntries"], &account),
+                primary_of(
+                    &[],
+                    &["getLedgerEntries", "getLedgerEntries", "getLedgerEntries"],
+                    &["getLedgerEntries"],
+                    &account,
+                ),
                 oracle_of(&cross_check),
             ),
             (
                 "create",
-                primary_of(&fresh, &["getLedgerEntries"], &account),
+                primary_of(&fresh, &["getLedgerEntries"], &[], &account),
                 oracle_of(&[]),
             ),
         ];

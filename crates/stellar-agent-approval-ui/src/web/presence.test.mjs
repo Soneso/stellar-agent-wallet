@@ -7,7 +7,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { b64url, browser, jsonReply, until } from "./browser_harness.mjs";
+import { LOST_REPLIES, NO_ANSWER, b64url, bareReply, brokenReply, browser, jsonReply, lostAnswer, until } from "./browser_harness.mjs";
 
 const PRESENCE_ENROLL_PROOF_KEY = "stellar-agent-mainnet-approval-enroll-session-proof";
 const OPERATOR_PROOF_KEY = "stellar-agent-operator-enroll-session-proof";
@@ -229,10 +229,6 @@ const ASSERTION_REPLY = { status: "presence_verified" };
 const CHALLENGE_REPLY = {
   challenge: b64url(VECTOR_CHALLENGE), request_id: "request", rp_id: "localhost", allow_credentials: [b64url(VECTOR_ID)], timeout_ms: 120000
 };
-// A reply whose body is not JSON, as the bare 404 of an ended session is.
-function bareReply(status) {
-  return Promise.resolve({ ok: false, status, json: () => Promise.reject(new SyntaxError("Unexpected token N in JSON at position 0")) });
-}
 // The consent page of `mode`: the ceremony of one command ("one_shot", with
 // Cancel) or the inbox ("inbox", with Reject), served at a signed approval
 // origin when `signedOrigin` is set. `replies` maps the action a POST names to
@@ -352,6 +348,23 @@ for (const action of ["challenge", "assertion"]) {
     assert.doesNotMatch(page.byId["presence-result"].textContent, /JSON|Unexpected/);
     assert.equal(page.byId["presence-approve"].disabled, false);
     assert.notEqual(page.byId["presence-reject"].disabled, true);
+  });
+}
+for (const [name, mode, action, button, failure, reply, text] of [
+  ...LOST_REPLIES.flatMap(([failure, reply]) => [
+    ["an inbox approval", "inbox", "assertion", "approve", failure, reply, NO_ANSWER],
+    ["an inbox rejection", "inbox", "reject", "reject", failure, reply, NO_ANSWER],
+  ]),
+  ["an inbox challenge", "inbox", "challenge", "approve", "never comes", lostAnswer, "Failed to fetch"],
+  ["a command's assertion", "one_shot", "assertion", "approve", "never comes", lostAnswer, "Failed to fetch"],
+  ["a command's assertion", "one_shot", "assertion", "approve", "breaks off", () => brokenReply(200), "Failed to fetch"],
+]) {
+  test(`${name} whose answer ${failure} shows "${text}"`, async () => {
+    const page = consentPage({ mode, replies: { [action]: reply } });
+    page.run("./presence.js");
+    await page.byId[`presence-${button}`].listeners.click[0]({ isTrusted: true });
+    assert.equal(page.byId["presence-result"].className, "result refused");
+    assert.equal(page.byId["presence-result"].textContent, text);
   });
 }
 test("a busy wallet shows its message and leaves Approve enabled", async () => {
@@ -494,13 +507,13 @@ for (const action of ["challenge", "assertion"]) {
       assert.equal(page.fetches.length, requests);
     });
   }
-  for (const [name, code, value] of [
-    ["unknown status", 200, { status: "unknown" }],
-    ["empty body", 200, null],
-    ["HTTP error", 503, { status: "expired" }],
+  for (const [name, reply] of [
+    ["unknown status", () => jsonReply(200, { status: "unknown" })],
+    ["empty body", () => bareReply(200)],
+    ["HTTP error", () => jsonReply(503, { status: "expired" })],
   ]) {
     test(`an ${name} ${action} reply keeps both inbox decisions available`, async () => {
-      const page = consentPage({ mode: "inbox", replies: { [action]: () => jsonReply(code, value) } });
+      const page = consentPage({ mode: "inbox", replies: { [action]: reply } });
       page.run("./presence.js");
       await page.byId["presence-approve"].listeners.click[0]({ isTrusted: true });
       assert.equal(page.byId["presence-approve"].disabled, false);

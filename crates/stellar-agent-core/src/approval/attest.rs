@@ -2025,7 +2025,7 @@ fn emit_attested_audit<const STRICT: bool>(
         tracing::warn!(
             error = %e,
             approval_kind,
-            "approval attest: the consent row was not written; nothing is persisted"
+            "approval attest: the consent row was not confirmed; the consent is not stored"
         );
         audit_writer_refusal(profile, &e)
     })
@@ -2396,9 +2396,10 @@ mod tests {
         let error = record_error(&ApprovalError::UnconfirmedWrite { source: None });
         assert_eq!(error.code(), "approval.record_failed");
         assert!(
-            error
-                .to_string()
-                .contains("the store was written but not confirmed; run the command again"),
+            error.to_string().contains(
+                "the store was written but not confirmed; run the command again. A refusal \
+                 because the change is already there means that it took effect"
+            ),
             "{error}"
         );
     }

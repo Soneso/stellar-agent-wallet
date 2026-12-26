@@ -87,7 +87,8 @@ fn starts_with_audit_wire_code(text: &str) -> bool {
 ///   code, through [`tip_anchor_keyring_refusal`].
 ///
 /// - A failed removal of approvals or grants reports the `approval.*` code of
-///   [`approval_store_open_error`], as a failed open of their stores does.
+///   [`approval_store_open_error`]: `approval.record_failed` for an unconfirmed
+///   write, and otherwise the code of a failed open of their stores.
 ///
 /// Everything else carries `fallback_code`, unless its own text already starts
 /// with an `audit.*` code. `fallback_code` is the caller's own label for "this

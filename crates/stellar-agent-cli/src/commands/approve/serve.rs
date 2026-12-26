@@ -102,7 +102,8 @@ pub(super) struct ServeArgs {
     #[arg(long = "port", default_value_t = 0, value_name = "PORT")]
     port: u16,
 
-    /// Print the address instead of opening the browser; standard testnet only.
+    /// Print the address instead of opening the browser; standard testnet only. No effect with
+    /// `--remote`.
     #[arg(long = "no-open")]
     no_open: bool,
 

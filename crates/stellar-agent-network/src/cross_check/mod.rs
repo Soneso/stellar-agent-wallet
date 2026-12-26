@@ -128,7 +128,7 @@ pub struct CrossCheckWitness {
 /// reported it.
 ///
 /// A balance limit reads the account again on the primary after the
-/// comparison. [`Self::careful_account`] bounds that later read by this one.
+/// comparison. `careful_account` bounds that later read by this one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WitnessedSource {
     account: AccountObservation,

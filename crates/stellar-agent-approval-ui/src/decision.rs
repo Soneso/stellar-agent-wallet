@@ -2123,7 +2123,7 @@ fn apply_reject(
         tracing::warn!(
             error = %e,
             event_kind,
-            "reject: the rejection row was not written; the entry stays pending"
+            "reject: the rejection row was not confirmed; the entry stays pending"
         );
         return Outcome::Unavailable;
     }

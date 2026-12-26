@@ -27,8 +27,9 @@
 //! written or queued in the audit outbox. A row that cannot be appended
 //! keeps the halt:
 //!
-//! - a marker that cannot be read, such as a directory at its path, refuses
-//!   with `profile.halt_unreadable` and writes no row;
+//! - a marker that cannot be read, such as a directory, a link or a special
+//!   file at its path, refuses with `profile.halt_unreadable` and writes no
+//!   row; `profile halt` replaces a link or a special file;
 //! - a row that cannot be appended refuses with its audit code and leaves the
 //!   marker in place;
 //! - a marker that cannot be removed after the row refuses with

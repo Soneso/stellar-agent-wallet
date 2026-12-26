@@ -592,7 +592,7 @@ var stellarAgentApproval = (function () {
     result.textContent = "";
     result.className = "result";
     var line = document.createElement("p");
-    line.textContent = data.message || "Status: " + (data.status || "unknown");
+    line.textContent = data.message || "Status: " + data.status;
     result.appendChild(line);
 
     var blob = data.attestation;
@@ -631,12 +631,38 @@ var stellarAgentApproval = (function () {
     }
   }
 
+  // The text for a decision request whose answer is lost (see readReply). The
+  // wallet may have recorded the decision, so no page calls it refused.
+  var NO_ANSWER =
+    "No answer from the wallet, so the decision may be recorded. Reload this page to check.";
+
+  // Reads a fetched response as { ok, status, data }. `data` is null for a
+  // refusal whose complete body is not JSON. Rejects when the answer is lost:
+  // the connection breaks inside the body, with any status, or a success has a
+  // body that is not JSON. A request that never gets a response is lost too;
+  // its fetch rejects by itself.
+  function readReply(response) {
+    return response
+      .json()
+      .catch(function (error) {
+        // A SyntaxError is a complete body that is not JSON; any other error
+        // is a broken connection.
+        if (response.ok || error.name !== "SyntaxError") {
+          throw error;
+        }
+        return null;
+      })
+      .then(function (data) {
+        return { ok: response.ok, status: response.status, data: data };
+      });
+  }
+
   // Renders a decision the server REFUSED. A refusal is not a status to read
   // past: a rejected passkey assertion, a stale CSRF value, a page whose request
   // changed, or an entry that resolved elsewhere all mean nothing was signed,
-  // and the panel has to say so in its own treatment rather than as "Status:
-  // unknown". The server's fixed message, when it sends one, follows the code
-  // as its own paragraph.
+  // and the panel has to say so in its own treatment rather than as a status
+  // line. The server's fixed message, when it sends one, follows the code as
+  // its own paragraph. `fallback` stands in for a body without a code.
   function renderRefusal(result, data, fallback) {
     result.textContent = "";
     result.className = "result refused";
@@ -685,6 +711,8 @@ var stellarAgentApproval = (function () {
     TIMESTAMP_REFRESH_MS: TIMESTAMP_REFRESH_MS,
     renderResult: renderResult,
     renderRefusal: renderRefusal,
+    NO_ANSWER: NO_ANSWER,
+    readReply: readReply,
     setPageState: setPageState,
   };
 })();
