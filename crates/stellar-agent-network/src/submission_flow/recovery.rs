@@ -1679,6 +1679,7 @@ pub(crate) mod tests {
                             Some(&nonce),
                             Some(lineage),
                             &PaymentDestinations::None,
+                            false,
                         )
                     },
                 )
@@ -2021,6 +2022,7 @@ pub(crate) mod tests {
                         )
                     })
                     .unwrap_or_default(),
+                false,
             )
             .unwrap();
         rig.receipts.mark_submitted(&envelope_id(n)).unwrap();

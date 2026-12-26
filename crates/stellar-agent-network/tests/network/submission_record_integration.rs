@@ -2035,6 +2035,9 @@ async fn a_pending_row_append_failure_after_the_anchor_check_unwinds_the_receipt
 async fn shared_presend_persistence_failure_prevents_send() {
     use std::sync::atomic::Ordering;
     use stellar_agent_network::submission_record::FAIL_PENDING_ROW_APPEND;
+    const NOTHING_SENT: &str = "nothing was sent";
+    /// The start of the shared advice that follows a signed object.
+    const SIGNED_OBJECT_OUT: &str = "A signed object left the wallet";
     struct Restore;
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -2065,7 +2068,10 @@ async fn shared_presend_persistence_failure_prevents_send() {
             0,
             "persistence refusal forbids send"
         );
-        assert_eq!(result.unwrap_err().code(), "submission.record_unavailable");
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), "submission.record_unavailable");
+        assert!(error.message().contains(NOTHING_SENT), "{error}");
+        assert!(!error.message().contains(SIGNED_OBJECT_OUT), "{error}");
         assert_eq!(calls.lock().unwrap().as_slice(), &[Call::PreSend]);
         assert!(
             fx.receipts
@@ -2126,6 +2132,13 @@ async fn shared_presend_persistence_failure_prevents_send() {
                     panic!("append refusal")
                 };
                 assert_eq!(error.code(), "submission.record_unavailable");
+                let message = error.message();
+                assert!(!message.contains(NOTHING_SENT), "{message}");
+                assert_eq!(message.matches(SIGNED_OBJECT_OUT).count(), 1, "{message}");
+                assert_eq!(
+                    error.signed_request().unwrap().envelope_hash.as_ref(),
+                    Some(&case.envelope_hash)
+                );
             }
             let receipt = case.fx.receipts.get(&case.envelope_hash).unwrap().unwrap();
             assert!(receipt.submitted);

@@ -4959,9 +4959,16 @@ mod tests {
             .try_begin(&hold.id, &hold.tx_hash, &hold.source, 3, 0, 1_000)
             .expect("receipt");
         receipts.mark_submitted(&hold.id).expect("sent");
-        receipts
-            .finalize(&hold.id, status.clone(), Some(1_005))
-            .expect("terminal receipt");
+        if *status == ReceiptStatus::Reorged {
+            receipts
+                .finalize(&hold.id, ReceiptStatus::Success, Some(1_005))
+                .expect("confirmed receipt");
+            receipts.finalize_reorged(&hold.id).expect("re-org");
+        } else {
+            receipts
+                .finalize(&hold.id, status.clone(), Some(1_005))
+                .expect("terminal receipt");
+        }
         let record = receipts.get(&hold.id).expect("read").expect("present");
         assert_eq!(&record.status, status);
         let args = |acknowledge_unbounded| ClearArgs {

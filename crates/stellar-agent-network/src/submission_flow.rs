@@ -1712,7 +1712,8 @@ pub struct ReceiptStatusProjection {
     pub source_redacted: String,
     /// The sequence number the transaction consumes.
     pub sequence: i64,
-    /// Whether the transaction was sent.
+    /// Whether the transaction, or other signed material of its operation, may
+    /// have left the wallet.
     pub submitted: bool,
     /// Whether a spending-window reservation is still open for it.
     pub reservation_open: bool,
@@ -2816,7 +2817,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn testnet_transaction_status_repairs_unsubmitted_exposed_receipt() {
+    async fn testnet_transaction_status_repairs_approval_of_exposed_receipt() {
         use stellar_agent_core::approval::{ApprovalKind, ConsumedOutcome, PendingApprovalStore};
         use stellar_agent_core::policy::v1::{CheckedSizing, SizingBasis};
         use stellar_agent_core::profile::caip2::Caip2;
@@ -2897,7 +2898,7 @@ mod tests {
 
             let before = fx.receipts.get(&intent.envelope_hash).unwrap().unwrap();
             assert!(
-                !before.submitted,
+                before.submitted,
                 "already_consumed={approval_already_consumed}"
             );
             assert_eq!(

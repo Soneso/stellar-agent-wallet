@@ -7063,7 +7063,7 @@ fn persist_receipt(
                 reservation.submission_ledger,
                 &reservation.destinations,
             )?;
-            store.mark_submitted(&reservation.id)?;
+            store.mark_submitted_after_exposure(&reservation.id)?;
         }
         write(store)
     };

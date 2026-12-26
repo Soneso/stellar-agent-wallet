@@ -406,7 +406,9 @@ fn send_by_elapsed(url: &RpcEndpoint, timeout: Duration) -> WalletError {
 ///   unknown, the error names its transaction hash, and the record is
 ///   retained for reconciliation.
 /// - [`SentByError::Failed`] with every error of
-///   [`submit_transaction_and_wait`].
+///   [`submit_transaction_and_wait`]. With an exposure, a refused
+///   pre-send record arrives as [`WalletError::AfterSignedRequest`], so match
+///   it through [`WalletError::inner`].
 ///
 /// # Panics
 ///
@@ -1177,7 +1179,14 @@ where
             } else if let Some(rec) = recorder {
                 if let Some(exposure) = exposure {
                     rec.pre_send_bound(&intent, &crate::IntentBinding::new(exposure, envelope))
-                        .await?;
+                        .await
+                        .map_err(|error| match error {
+                            // Only this refusal says that nothing was sent.
+                            WalletError::Submission(SubmissionError::RecordUnavailable {
+                                ..
+                            }) => after_signed_material(error, &intent.envelope_hash),
+                            other => other,
+                        })?;
                 } else {
                     rec.pre_send(&intent).await?;
                 }
@@ -1626,7 +1635,7 @@ async fn send_and_confirm(
         // The ordinary sent-by API returns the earlier transaction hash
         // directly. Authorized resends report a wallet timeout instead.
         SentByError::Elapsed { .. } if matches!(witness, FailureWitness::Primary) => error,
-        error if sent => SentByError::Failed(after_envelope_send(
+        error if sent => SentByError::Failed(after_signed_material(
             error.into_wallet_error(client, timeout),
             &intent.envelope_hash,
         )),
@@ -1634,7 +1643,10 @@ async fn send_and_confirm(
     })
 }
 
-pub(crate) fn after_envelope_send(error: WalletError, envelope_hash: &str) -> WalletError {
+/// Wraps a failure that follows signed material of the operation, so that its
+/// message advises a status check before a retry and never says that nothing
+/// was sent. `envelope_hash` names the envelope of this attempt.
+pub(crate) fn after_signed_material(error: WalletError, envelope_hash: &str) -> WalletError {
     WalletError::AfterSignedRequest(
         Box::new(error),
         stellar_agent_core::error::SignedRequest {

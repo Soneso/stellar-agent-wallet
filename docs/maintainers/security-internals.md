@@ -741,9 +741,10 @@ After the row, the check under the writer guard can refuse with
 `submission.record_unavailable`, naming `audit.tip_anchor_unavailable`.
 Unexposed cleanup attempts reservation release, a `value_action_failed` row
 and receipt removal, each best-effort and logged.
-For an exposed intent, receipt claiming precedes the first anchor check.
-An anchor refusal retains existing records and attempts reservation recording,
-the submitted mark and approval consumption. No send starts.
+For an exposed intent, receipt claiming precedes the first anchor check and
+writes the receipt as submitted.
+An anchor refusal retains existing records and attempts reservation recording
+and approval consumption. No send starts.
 
 These checks apply at writer open and again on every keyed acquisition by the
 writer registry. The registry caches one writer per profile for the process

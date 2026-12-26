@@ -805,7 +805,8 @@ impl<'a> WalletSubmissionRecorder<'a> {
         }
         for envelope_hash in owed {
             if self.is_exposed(&envelope_hash) {
-                let _ = self.mark_submitted(&envelope_hash);
+                let _ = self
+                    .mark_submitted(&envelope_hash, ReceiptStore::mark_submitted_after_exposure);
             }
             self.repair_owed_approval(&envelope_hash);
         }
@@ -1182,7 +1183,7 @@ fn repair_approval_consumption_inner(
         return Ok(());
     }
     if !receipt.submitted && window_exposed {
-        let _ = receipts.mark_submitted(envelope_hash);
+        let _ = receipts.mark_submitted_after_exposure(envelope_hash);
     }
     let holders: Vec<_> = receipts
         .all()
@@ -1477,17 +1478,12 @@ impl WalletSubmissionRecorder<'_> {
         }
     }
 
-    /// Attempts the submitted mark, unknown operation outcome and approval consumption after exposure.
-    fn retain_exposed_refusal(&self, intent: &SubmissionIntent) {
-        if let Err(error) = self.mark_submitted(&intent.envelope_hash) {
-            tracing::warn!(
-                profile = %self.profile_name,
-                tool = %self.tool,
-                error = %error,
-                "submission record: exposed receipt could not be marked submitted"
-            );
-        }
-        self.end_sent_attempt(intent, None);
+    /// Attempts the unknown operation outcome and the approval consumption after exposure.
+    ///
+    /// The receipt needs no change: its claim already wrote it as submitted.
+    /// `code` is the wire code the operation attempt records for the refusal.
+    fn retain_exposed_refusal(&self, intent: &SubmissionIntent, code: Option<&str>) {
+        self.end_sent_attempt(intent, code);
         self.tombstone_approval(intent);
     }
 
@@ -1502,7 +1498,7 @@ impl WalletSubmissionRecorder<'_> {
     ) {
         if exposed {
             drop(unsent);
-            self.retain_exposed_refusal(intent);
+            self.retain_exposed_refusal(intent, None);
         } else {
             self.end_unsent_attempt(code);
             self.unwind_releasing(intent, reached, code, unsent);
@@ -1543,7 +1539,7 @@ impl WalletSubmissionRecorder<'_> {
             self.end_unsent_attempt(error.code());
             return Err(error.into());
         }
-        if let Err(error) = self.claim_receipt(intent) {
+        if let Err(error) = self.claim_receipt(intent, exposed) {
             if exposed {
                 self.record_exposed_reservation(intent, linked);
                 if !matches!(
@@ -1569,7 +1565,7 @@ impl WalletSubmissionRecorder<'_> {
         }
         if exposed && let Err(error) = self.require_anchor_before_row() {
             self.record_exposed_reservation(intent, linked);
-            self.retain_exposed_refusal(intent);
+            self.retain_exposed_refusal(intent, None);
             return Err(error.into());
         }
         let accounted = match action {
@@ -1620,11 +1616,11 @@ impl WalletSubmissionRecorder<'_> {
         };
         #[cfg(test)]
         destination_record_cut(if consuming { 3 } else { 2 })?;
-        if let Err(error) = self.mark_submitted(&intent.envelope_hash) {
+        if let Err(error) = self.mark_submitted(&intent.envelope_hash, ReceiptStore::mark_submitted)
+        {
             let refusal = receipt_store_refusal(&error);
             if exposed {
-                self.end_sent_attempt(intent, Some(refusal.code()));
-                self.tombstone_approval(intent);
+                self.retain_exposed_refusal(intent, Some(refusal.code()));
             } else if consuming && self.operation.is_some() {
                 self.end_sent_attempt(intent, Some(refusal.code()));
             } else {
@@ -2023,12 +2019,15 @@ impl WalletSubmissionRecorder<'_> {
     /// Claims the submission's receipt: the replay identity and the
     /// envelope-hash gate.
     ///
+    /// An `exposed` submission has signed material out already, so its receipt
+    /// is submitted from its first write.
+    ///
     /// # Errors
     ///
     /// `submission.tx_already_submitted` for a pair, an approval, or bytes
     /// another receipt holds, and `submission.record_unavailable` when the
     /// receipt store fails. Exposure and its admitted charge can already exist.
-    fn claim_receipt(&self, intent: &SubmissionIntent) -> Result<(), WalletError> {
+    fn claim_receipt(&self, intent: &SubmissionIntent, exposed: bool) -> Result<(), WalletError> {
         // The destination is decoded from the envelope about to be sent, so
         // the receipt carries it whatever value legs the policy produced.
         let destinations = &intent.destinations;
@@ -2050,6 +2049,7 @@ impl WalletSubmissionRecorder<'_> {
                     self.approval.as_ref().map(|a| a.approval_nonce.as_str()),
                     releases,
                     destinations,
+                    exposed,
                 )
             };
         let outcome = if protected {
@@ -2297,13 +2297,19 @@ impl WalletSubmissionRecorder<'_> {
         writer.write_entry(self.pending_entry(intent))
     }
 
-    /// Marks the receipt submitted.
+    /// Marks the receipt submitted through `mark`, which decides which receipt
+    /// states it accepts.
     ///
-    /// A failure here is an I/O or lock condition inside the receipt store,
-    /// which no test can provoke between two calls the recorder makes back to
-    /// back. Under `test-hooks` a toggle stands in for that condition; the
-    /// refusal it produces and the unwind above it are the production ones.
-    fn mark_submitted(&self, envelope_hash: &str) -> Result<(), ReceiptStoreError> {
+    /// A failure here is an I/O or lock condition inside the receipt store, or
+    /// a receipt that another process withdrew or settled. A test cannot
+    /// provoke an I/O or lock condition between two calls the recorder makes
+    /// back to back, so a toggle stands in for it. The refusal it produces and
+    /// the unwind above it are the production ones.
+    fn mark_submitted(
+        &self,
+        envelope_hash: &str,
+        mark: fn(&ReceiptStore, &str) -> Result<(), ReceiptStoreError>,
+    ) -> Result<(), ReceiptStoreError> {
         #[cfg(feature = "test-hooks")]
         if FAIL_MARK_SUBMITTED.load(std::sync::atomic::Ordering::Acquire) {
             return Err(ReceiptStoreError::WriterLocked);
@@ -2312,7 +2318,7 @@ impl WalletSubmissionRecorder<'_> {
         if TEST_FAIL_MARK_SUBMITTED.get() {
             return Err(ReceiptStoreError::WriterLocked);
         }
-        self.receipts.mark_submitted(envelope_hash)
+        mark(&self.receipts, envelope_hash)
     }
 
     /// Undoes what `pre_send` wrote for a submission that was never sent.
@@ -2613,6 +2619,54 @@ mod tests {
 
     include!("submission_destination_tests.rs");
 
+    /// An operator clears the receipt after the claim and before the mark.
+    /// Both paths refuse, so nothing is sent, and the receipt stays cleared.
+    /// Only the exposed receipt reads as submitted, because its claim wrote it so.
+    #[tokio::test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn a_receipt_cleared_before_the_mark_refuses_the_send() {
+        use stellar_agent_core::policy::state_lock::lock_requests;
+
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        for exposed in [false, true] {
+            let fixture = DestinationRecorderFixture::new();
+            let recorder = fixture.recorder();
+            let (intent, exposure, envelope) = DestinationRecorderFixture::exposed_intent();
+            // The window is locked between the claim and the mark. A request
+            // before the claim finds no receipt to clear.
+            let (receipts, envelope_hash) =
+                (fixture.receipts.clone(), intent.envelope_hash.clone());
+            let cleared = lock_requests::observe(move |_| {
+                let _ = receipts.clear_by_operator(&envelope_hash);
+            });
+            let refusal = if exposed {
+                recorder
+                    .pre_send_bound(&intent, &crate::IntentBinding::new(&exposure, &envelope))
+                    .await
+            } else {
+                recorder.pre_send(&intent).await
+            }
+            .unwrap_err();
+            drop(cleared);
+
+            assert_eq!(refusal.code(), "submission.record_unavailable");
+            let message = refusal.message();
+            assert!(
+                message.contains("from 'cleared_by_operator' to 'submitted'"),
+                "{message}"
+            );
+            let receipt = fixture
+                .receipts
+                .get(&intent.envelope_hash)
+                .unwrap()
+                .unwrap();
+            assert_eq!(receipt.status, ReceiptStatus::ClearedByOperator);
+            assert_eq!(receipt.submitted, exposed);
+        }
+    }
+
     #[test]
     fn receipt_store_refusal_keeps_code_without_paths() {
         use stellar_agent_test_support::rejected_value::assert_no_marker_in_text;
@@ -2665,18 +2719,16 @@ mod tests {
         let fixture = DestinationRecorderFixture::new();
         let recorder = fixture.recorder();
         let intent = DestinationRecorderFixture::intent(PaymentDestinations::None);
-        recorder.claim_receipt(&intent).unwrap();
+        recorder.claim_receipt(&intent, false).unwrap();
         let path = fixture.receipts.file_path().unwrap();
         std::fs::write(&path, b"{ invalid receipt contents").unwrap();
 
         let (capture, _guard) = WarningCapture::capture(None);
-        recorder.retain_exposed_refusal(&intent);
         recorder.remove_receipt(&intent, ReceiptStore::abandon_pre_submit);
         recorder.finalize_receipt(&intent, ReceiptStatus::Success, Some(1001));
 
         let warnings = capture.seen();
         for message in [
-            "submission record: exposed receipt could not be marked submitted",
             "submission record: the receipt for an unsent submission could not be removed; its sequence stays held until an operator clears it",
             "submission record: receipt finalize failed; the receipt still reports pending",
         ] {
@@ -3421,7 +3473,7 @@ mod tests {
             ..fx.intent.clone()
         };
         let claimant = fx.recorder(false).with_operation(None);
-        let refused = claimant.claim_receipt(&second).unwrap_err();
+        let refused = claimant.claim_receipt(&second, false).unwrap_err();
         assert!(
             matches!(
                 &refused,
@@ -3452,7 +3504,7 @@ mod tests {
             },
         )
         .unwrap();
-        claimant.claim_receipt(&second).unwrap();
+        claimant.claim_receipt(&second, false).unwrap();
         assert!(fx.receipts.get(&second.envelope_hash).unwrap().is_some());
     }
 
@@ -3479,13 +3531,16 @@ mod tests {
         let mut recorder = fx.recorder(false).with_observation(Some(observation));
         let writer = recorder.audit.take();
         assert_eq!(
-            recorder.claim_receipt(&fx.intent).unwrap_err().code(),
+            recorder
+                .claim_receipt(&fx.intent, false)
+                .unwrap_err()
+                .code(),
             "submission.record_unavailable"
         );
         assert!(fx.receipts.get(&fx.intent.envelope_hash).unwrap().is_none());
 
         recorder.audit = writer;
-        recorder.claim_receipt(&fx.intent).unwrap();
+        recorder.claim_receipt(&fx.intent, false).unwrap();
         assert!(fx.receipts.get(&fx.intent.envelope_hash).unwrap().is_some());
         let window: serde_json::Value =
             serde_json::from_slice(&std::fs::read(fx.ledger.store.path()).unwrap()[32..]).unwrap();
@@ -3837,7 +3892,7 @@ mod tests {
                         fx.anchors.fail_next_writes(3);
                         fx.writer.lock().unwrap().write_entry(pending).unwrap();
                     }
-                    "early-claim" => fx.recorder(true).claim_receipt(&fx.intent).unwrap(),
+                    "early-claim" => fx.recorder(true).claim_receipt(&fx.intent, false).unwrap(),
                     _ => unreachable!(),
                 }
                 let recorder = fx.recorder(true);
@@ -4513,7 +4568,7 @@ mod tests {
                 "receipt is not claimed before the window"
             );
         });
-        recorder.claim_receipt(&intent).unwrap();
+        recorder.claim_receipt(&intent, false).unwrap();
         drop(observer);
         assert!(
             observed.load(Ordering::SeqCst) > 0,
@@ -7571,7 +7626,8 @@ mod tests {
             }
         }
 
-        // 1. retain_exposed_refusal still consumes approval when mark_submitted fails.
+        // 1. A refused reservation after an exposure keeps the submitted receipt
+        // and consumes the approval.
         {
             stellar_agent_test_support::keyring_mock::install().unwrap();
             let dir = tempfile::tempdir().unwrap();
@@ -7653,8 +7709,6 @@ mod tests {
                 send_by_ms: None,
                 destinations: PaymentDestinations::None,
             };
-            let _reset = ResetMark;
-            TEST_FAIL_MARK_SUBMITTED.set(true);
             let err = recorder
                 .pre_send_bound(&intent, &crate::IntentBinding::new(&exposure, &envelope))
                 .await
@@ -7662,7 +7716,7 @@ mod tests {
             assert!(matches!(err, WalletError::PolicyDenied { .. }), "{err:?}");
             let receipt = receipts.get(&intent.envelope_hash).unwrap().unwrap();
             assert_eq!(receipt.status, ReceiptStatus::Pending);
-            assert!(!receipt.submitted);
+            assert!(receipt.submitted);
             assert!(receipt.approval_consumed);
             let inbox = PendingApprovalStore::open(approval_path).unwrap();
             assert!(matches!(
@@ -7780,9 +7834,11 @@ mod tests {
             if !still_failing {
                 drop(reset);
             }
+            receipts.clear_by_operator(&intent.envelope_hash).unwrap();
             recorder.complete_owed_approval();
             let receipt = receipts.get(&intent.envelope_hash).unwrap().unwrap();
-            assert_eq!(receipt.submitted, !still_failing);
+            assert_eq!(receipt.status, ReceiptStatus::ClearedByOperator);
+            assert!(receipt.submitted);
             assert!(receipt.approval_consumed);
             let inbox = PendingApprovalStore::open(approval_path).unwrap();
             assert!(matches!(
@@ -7927,7 +7983,7 @@ mod tests {
             drop(_reset);
             {
                 let receipt = receipts.get(&intent.envelope_hash).unwrap().unwrap();
-                assert!(!receipt.submitted, "{label}");
+                assert!(receipt.submitted, "{label}");
                 assert!(!receipt.approval_consumed, "{label}");
                 let inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
                 assert!(
@@ -8249,7 +8305,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn identityless_unmarked_receipt_guard_refuses_second_commit_after_repair() {
+    async fn identityless_exposed_receipt_guard_refuses_second_commit_after_repair() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -8363,14 +8419,14 @@ mod tests {
         .unwrap();
 
         let retained = receipts.get(&first_intent.envelope_hash).unwrap().unwrap();
-        assert!(!retained.submitted);
-        assert!(!retained.approval_consumed);
+        assert!(retained.submitted);
+        assert!(retained.approval_consumed);
         assert_eq!(retained.approval_nonce.as_deref(), Some(nonce.as_str()));
         {
             let inbox = PendingApprovalStore::open(approval_path).unwrap();
             assert!(matches!(
-                inbox.get(&nonce).unwrap().kind,
-                ApprovalKind::PaymentSimulated { .. }
+                &inbox.get(&nonce).unwrap().kind,
+                ApprovalKind::Consumed { tx_hash, .. } if tx_hash == &first_intent.tx_hash
             ));
         }
 
@@ -12003,7 +12059,7 @@ mod tests {
                 recorder
                     .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
                     .unwrap();
-                recorder.retain_exposed_refusal(&sub.intent);
+                recorder.retain_exposed_refusal(&sub.intent, None);
                 assert_eq!(
                     fx.operation_record(attempt)["state"],
                     "sent_outcome_unknown"
@@ -12096,32 +12152,51 @@ mod tests {
                     fx.operation_record(attempt)["state"],
                     "sent_outcome_unknown"
                 );
-                // Cross-process repair recognizes operation exposure when no
-                // reservation or signed intent holds the envelope.
+                // Cross-process repair of an unmarked receipt recognizes operation
+                // exposure when no reservation or signed intent holds the envelope.
                 assert!(
                     !fx.window
                         .holds_reservation(&fx.profile, &sub.intent.envelope_hash)
                         .unwrap()
                 );
                 assert!(
-                    !fresh_receipts
+                    fresh_receipts
                         .get(&sub.intent.envelope_hash)
                         .unwrap()
                         .unwrap()
                         .submitted
                 );
+                let unmarked_receipts =
+                    ReceiptStore::open_at(&fx.dir.path().join("r3"), &fx.name).unwrap();
+                unmarked_receipts
+                    .begin_submission_with_approval(
+                        stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
+                        &sub.intent.envelope_hash,
+                        &sub.intent.tx_hash,
+                        &sub.intent.source,
+                        sub.intent.sequence,
+                        sub.intent.max_time,
+                        sub.intent.submission_ledger,
+                        Some(&nonce),
+                    )
+                    .unwrap();
+                // An operator's clear leaves the exposure to be recorded.
+                unmarked_receipts
+                    .clear_by_operator(&sub.intent.envelope_hash)
+                    .unwrap();
                 repair_approval_consumption(
-                    &fresh_receipts,
+                    &unmarked_receipts,
                     &sub.intent.envelope_hash,
                     &approvals_dir,
                     &fx.name,
                     Some((&fx.window, &fx.profile)),
                 )
                 .unwrap();
-                let receipt = fresh_receipts
+                let receipt = unmarked_receipts
                     .get(&sub.intent.envelope_hash)
                     .unwrap()
                     .unwrap();
+                assert_eq!(receipt.status, ReceiptStatus::ClearedByOperator);
                 assert!(receipt.submitted);
                 assert!(receipt.approval_consumed);
                 let inbox = stellar_agent_core::approval::PendingApprovalStore::open(approval_path)

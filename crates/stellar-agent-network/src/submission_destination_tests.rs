@@ -52,6 +52,25 @@ impl DestinationRecorderFixture {
         )
     }
 
+    /// An intent for the envelope of a plan whose authorization is exposed.
+    fn exposed_intent() -> (
+        SubmissionIntent,
+        crate::ExposedIntent,
+        stellar_xdr::TransactionEnvelope,
+    ) {
+        let (plan, envelope) = crate::signed_intent::test_helpers::intent_fixture_plan(1, 60);
+        let facts = crate::BindFacts::from_envelope(
+            &envelope,
+            stellar_agent_core::profile::caip2::Caip2::Testnet.network_passphrase(),
+        )
+        .unwrap();
+        let mut intent = Self::intent(PaymentDestinations::None);
+        intent.envelope_hash = facts.envelope_hash;
+        intent.tx_hash = facts.tx_hash;
+        let exposure = crate::IntentProof::new(None, plan).expose();
+        (intent, exposure, envelope)
+    }
+
     fn intent(destinations: PaymentDestinations) -> SubmissionIntent {
         SubmissionIntent {
             chain_scope: crate::policy_state::ChainScope::for_chain(
@@ -92,7 +111,7 @@ fn the_claim_records_every_destination_shape() {
         let fixture = DestinationRecorderFixture::new();
         let intent =
             DestinationRecorderFixture::intent(crate::submit::payment_destinations(&envelope));
-        fixture.recorder().claim_receipt(&intent).unwrap();
+        fixture.recorder().claim_receipt(&intent, false).unwrap();
         assert_eq!(
             fixture
                 .receipts
@@ -206,6 +225,44 @@ async fn an_unusable_destination_is_recorded_as_absent() {
         .pending_reservations(&fixture.profile)
         .unwrap();
     assert_eq!(held.len(), 0);
+}
+
+/// A process that stops right after the claim leaves the receipt as its first
+/// write stored it. The receipt of an exposed submission reads as sent there,
+/// so the removal of unsent receipts keeps it.
+#[tokio::test]
+#[serial_test::serial(clock)]
+#[serial_test::serial]
+async fn a_stop_after_the_claim_leaves_an_exposed_receipt_that_reads_as_sent() {
+    let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+    for exposed in [false, true] {
+        let fixture = DestinationRecorderFixture::new();
+        let (intent, exposure, envelope) = DestinationRecorderFixture::exposed_intent();
+        let recorder = fixture.recorder();
+        DESTINATION_RECORD_CUT.set(1);
+        if exposed {
+            recorder
+                .pre_send_bound(&intent, &crate::IntentBinding::new(&exposure, &envelope))
+                .await
+        } else {
+            recorder.pre_send(&intent).await
+        }
+        .unwrap_err();
+        assert_eq!(DESTINATION_RECORD_CUT.get(), 0, "exposed={exposed}");
+
+        let reopened = ReceiptStore::open_at(fixture.dir.path(), "destinations").unwrap();
+        let receipt = reopened.get(&intent.envelope_hash).unwrap().unwrap();
+        assert_eq!(receipt.status, ReceiptStatus::Pending);
+        let reported =
+            crate::submission_flow::ReceiptStatusProjection::from_receipt(&receipt, false);
+        assert_eq!(reported.submitted, exposed);
+        reopened.abandon_pre_submit(&intent.envelope_hash).unwrap();
+        assert_eq!(
+            reopened.get(&intent.envelope_hash).unwrap().is_some(),
+            exposed
+        );
+    }
 }
 
 #[tokio::test]

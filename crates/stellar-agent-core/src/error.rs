@@ -161,7 +161,7 @@ impl IoSource {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum WalletError {
-    /// An endpoint received a signed object before this failure.
+    /// A signed object left the wallet before this failure.
     #[error("{}. {}", .0.signed_request_message(), signed_retry(.1.ledger))]
     AfterSignedRequest(Box<Self>, SignedRequest),
 

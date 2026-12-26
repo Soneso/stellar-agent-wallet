@@ -7510,6 +7510,7 @@ mod tests {
                         .clone()
                         .map(crate::profile::receipt::PaymentDestinations::Single)
                         .unwrap_or_default(),
+                    false,
                 )
                 .unwrap();
             assert!(matches!(outcome, BeginSubmissionOutcome::Recorded));

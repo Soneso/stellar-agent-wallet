@@ -1816,30 +1816,86 @@ fn receipt_wire_bounds_reject_before_construction() {
 }
 
 /// The store caps the receipt's serialized span before decoding its fields.
+/// Padding inside a field counts, and so does padding before each identity
+/// key of a signed-origin receipt when that key ends the receipt.
 #[test]
 #[serial]
 fn pending_store_caps_serialized_presence_receipt() {
-    let fixture = ProtectedConsentFixture::new(PROFILE);
+    let mut fixture = ProtectedConsentFixture::new(PROFILE);
+    fixture.sign_signed_origin_policy(&[&fixture_authenticator()], &SIGNED_CERT_SPKI_SHA256);
+    let policy = fixture.current_policy();
     let entry = fixture.payment(DEFAULT_TTL_MS);
-    let (store, _) = fixture.consent(&entry);
-    drop(store);
+    let presence = presence_for_site(&fixture, &entry, &policy);
+    attest_presence_with_writer(
+        &fixture,
+        &entry,
+        presence,
+        &policy,
+        &fixture.binding(),
+        Surface::Cli,
+        false,
+    )
+    .unwrap();
     let raw = std::fs::read_to_string(fixture.store_path()).unwrap();
+
+    // The assertion table moves ahead of the receipt's own keys, and `key`
+    // moves behind them, so no other field follows it.
+    let ending_with = |key: &str, padding: &str| {
+        let receipt = raw.find("[pending.mainnet_presence]").unwrap();
+        let assertion = raw.find("[pending.mainnet_presence.assertion]").unwrap();
+        let end = raw[assertion + 1..]
+            .find("\n[")
+            .map_or(raw.len(), |next| assertion + 1 + next + 1);
+        let (moved, kept): (Vec<&str>, Vec<&str>) = raw[receipt..assertion]
+            .lines()
+            .filter(|line| !line.is_empty())
+            .partition(|line| line.starts_with(key));
+        assert_eq!(moved.len(), 1, "{key}");
+        format!(
+            "{}{}\n{}\n{padding}{}\n{}",
+            &raw[..receipt],
+            &raw[assertion..end],
+            kept.join("\n"),
+            moved[0],
+            &raw[end..]
+        )
+    };
+    let in_field = |padding: &str| {
+        raw.replace(
+            "client_data_json = [",
+            &format!("client_data_json = [{padding}"),
+        )
+    };
     let padding = " ".repeat(PROTECTED_PRESENCE_RECEIPT_MAX_BYTES);
-    let oversized = raw.replace(
-        "client_data_json = [",
-        &format!("client_data_json = [{padding}"),
-    );
-    assert_ne!(raw, oversized);
-    std::fs::write(fixture.store_path(), oversized).unwrap();
-    let error = PendingApprovalStore::open(fixture.store_path()).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("mainnet_presence exceeds its serialized byte bound"),
-        "{error}"
-    );
-    std::fs::write(fixture.store_path(), raw).unwrap();
-    assert!(PendingApprovalStore::open(fixture.store_path()).is_ok());
+    for (label, fitting, oversized) in [
+        ("client_data_json", in_field(""), in_field(&padding)),
+        (
+            "cert_spki_sha256",
+            ending_with("cert_spki_sha256", ""),
+            ending_with("cert_spki_sha256", &padding),
+        ),
+        (
+            "listener_policy_digest",
+            ending_with("listener_policy_digest", ""),
+            ending_with("listener_policy_digest", &padding),
+        ),
+    ] {
+        assert_ne!(fitting, oversized, "{label}");
+        std::fs::write(fixture.store_path(), fitting).unwrap();
+        let fitting = PendingApprovalStore::open(fixture.store_path()).map(drop);
+        assert!(fitting.is_ok(), "{label}: {:?}", fitting.err());
+        std::fs::write(fixture.store_path(), oversized).unwrap();
+        let refusal = PendingApprovalStore::open(fixture.store_path());
+        assert!(
+            matches!(
+                &refusal,
+                Err(crate::approval::ApprovalError::InvalidEntry { detail })
+                    if detail.contains("mainnet_presence exceeds its serialized byte bound")
+            ),
+            "{label}: {:?}",
+            refusal.err()
+        );
+    }
 }
 
 #[test]

@@ -801,7 +801,8 @@ impl WalletServer {
     /// store, under one lock and one clock observation.
     /// A verified policy binds the entry for recovery; without one, only the
     /// standard toolset path queues, as an unbound entry. A new bound entry records
-    /// `subject_kind`, which is the intent digest for a canonical operation.
+    /// `subject_kind`, which is the intent digest for a canonical operation. A
+    /// retained entry of another kind refuses.
     ///
     /// # Errors
     ///

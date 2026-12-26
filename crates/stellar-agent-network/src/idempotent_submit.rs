@@ -919,10 +919,12 @@ where
     // sent and the receipt must be withdrawn: leaving it would make every
     // later attempt on the same envelope wait out the loser poll and then
     // fail, for a transaction that does not exist.
-    // `abandon_pre_submit` is a no-op when no receipt exists, which is how a
-    // direct caller with no store entry stays unaffected, and it refuses to
-    // withdraw a receipt already marked submitted, so it can never drop one
-    // for a transaction that may have reached the network.
+    // `abandon_pre_submit` is a no-op when no receipt exists, so a direct
+    // caller with no store entry gets the refusal of `pre_send` unchanged.
+    // Past `pre_send`, such a caller is refused at the mark below.
+    // `abandon_pre_submit` also refuses to withdraw a receipt already marked
+    // submitted, so it can never drop one for a transaction that may have
+    // reached the network.
     let prepared = match pre_send(crate::submit::UnboundedPreSendBudget::new()).await {
         Ok(prepared) => prepared,
         Err(refusal) => {
@@ -941,7 +943,8 @@ where
     // Mark the receipt as submitted before the send so `abandon_pre_submit`
     // refuses to withdraw it once `send_transaction` may reach the network.
     // Without the stored mark a restart would read the receipt as never sent,
-    // so a persist failure refuses the send.
+    // so a failed write refuses the send. So does a receipt that another
+    // process withdrew or settled, or an operator cleared, during `pre_send`.
     store.mark_submitted(envelope_hash).map_err(|e| {
         WalletError::Internal(stellar_agent_core::error::InternalError::UnexpectedState {
             detail: format!("receipt store mark_submitted failed; send refused: {e}"),
@@ -953,7 +956,7 @@ where
     let send_deadline = tokio::time::Instant::now() + timeout;
     send_phase(prepared, send_deadline)
         .await
-        .map_err(|error| crate::submit::after_envelope_send(error, envelope_hash))
+        .map_err(|error| crate::submit::after_signed_material(error, envelope_hash))
 }
 
 /// The bound on the one retention check that runs after the submission
@@ -2339,6 +2342,90 @@ mod tests {
             "receipt must finalise Failed with the generic code (not Ambiguous); got: {:?}",
             finalised.status
         );
+    }
+
+    /// A receipt that another process withdraws or an operator clears while
+    /// the pre-send reads run refuses the send: no `sendTransaction` reaches
+    /// the endpoint, and the receipt stays as the other party left it.
+    #[tokio::test]
+    async fn receipt_changed_during_the_pre_send_reads_prevents_send() {
+        use stellar_agent_test_support::EchoIdResponder;
+        use stellar_agent_test_support::signed_envelope::{SignedTestEnvelope, TESTNET_PASSPHRASE};
+        use wiremock::matchers::{body_partial_json, method};
+        use wiremock::{Mock, Request, Respond as _};
+
+        type Change = fn(&ReceiptStore, &str);
+        let changes: [(&str, Change, Option<ReceiptStatus>); 2] = [
+            (
+                "'absent'",
+                |store, hash| store.abandon_pre_submit(hash).unwrap(),
+                None,
+            ),
+            (
+                "'cleared_by_operator'",
+                |store, hash| {
+                    store.clear_by_operator(hash).unwrap();
+                },
+                Some(ReceiptStatus::ClearedByOperator),
+            ),
+        ];
+        let signed = SignedTestEnvelope::builder([0x46; 32]).build();
+        let xdr = signed.envelope_xdr();
+        let (_, envelope_hash) = decode_and_hash_envelope(xdr).unwrap();
+        for (refused_from, change, expected) in changes {
+            let (_dir, store) = open_temp_store();
+            store
+                .try_begin(&envelope_hash, signed.tx_hash_hex(), "", 0, 0, 100)
+                .unwrap();
+            let server = crate::signing::test_support::mock_testnet_server(&signed).await;
+            // The signer read is the last read before the mark, so its answer
+            // is where the other party changes the receipt.
+            let signer_read = EchoIdResponder::new(signed.ledger_entries_result());
+            let (changed_store, changed_hash) = (store.clone(), envelope_hash.clone());
+            Mock::given(method("POST"))
+                .and(body_partial_json(
+                    serde_json::json!({"method": "getLedgerEntries"}),
+                ))
+                .respond_with(move |request: &Request| {
+                    change(&changed_store, &changed_hash);
+                    signer_read.respond(request)
+                })
+                .with_priority(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let client = crate::StellarRpcClient::new(&server.uri()).unwrap();
+            let result = submit_with_retention_poll(
+                &client,
+                &store,
+                xdr,
+                Duration::from_secs(1),
+                TESTNET_PASSPHRASE,
+                &envelope_hash,
+                100,
+                0,
+                &PaymentDestinations::None,
+            )
+            .await;
+
+            assert!(
+                matches!(
+                    &result,
+                    Err(WalletError::Internal(InternalError::UnexpectedState { detail }))
+                        if detail.contains("send refused") && detail.contains(refused_from)
+                ),
+                "expected a refused send from {refused_from}, got {result:?}"
+            );
+            let requests = stellar_agent_test_support::rpc_requests(&server).await;
+            assert_eq!(
+                stellar_agent_test_support::sent_envelopes(&requests).count(),
+                0,
+                "{refused_from}"
+            );
+            let stored = store.get(&envelope_hash).unwrap();
+            assert_eq!(stored.map(|receipt| receipt.status), expected);
+        }
     }
 
     /// `handle_stale_pending` NOT_FOUND arm while `max_time` has not elapsed:
