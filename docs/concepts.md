@@ -180,7 +180,11 @@ destination's on-chain `home_domain`.
 The loader also accepts `quorum_satisfied`, `sep10_session_active`, and
 `sep45_session_active`, but shipped CLI and MCP dispatch paths supply none of
 their required views. A matched rule containing any of these criteria refuses
-every call.
+every call. The wallet keeps no login session, so no call can meet
+`sep10_session_active` or `sep45_session_active`. These commands refuse a body
+that holds one of the two: `profile sign-policy`, `profile enable-protections`,
+`profile policy-check` without `--origin`, `profile policy add-counterparty` on a
+signed policy, and `approve credential enroll --origin-from`.
 Reserve, identity, and counterparty-cache criteria receive external state
 through injected views; a missing required view refuses the call.
 

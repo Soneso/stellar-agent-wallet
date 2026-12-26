@@ -989,7 +989,7 @@ async fn cli_policy_refusals_render_once_at_the_boundary() {
     for (verb, names) in Verb::ALL.into_iter().zip(names) {
         for (case, name) in names.into_iter().enumerate() {
             let extra = if case == 1 {
-                "{ kind = \"sep10_session_active\" },".to_owned()
+                "{ kind = \"quorum_satisfied\" },".to_owned()
             } else {
                 String::new()
             };
@@ -1042,7 +1042,7 @@ async fn cli_policy_refusals_render_once_at_the_boundary() {
             }
             let (code, message) = match case {
                 0 => ("policy.deny.explicit_rule_deny", format!("{} operation denied by operator policy", verb.name())),
-                1 => ("policy.engine_required", format!("criterion evaluation failed: sep10_session_active criterion configured for tool '{}' but sep10_sessions view was not populated by the dispatch site; EvalContext::with_sep10_sessions() required", verb.tool())),
+                1 => ("policy.engine_required", format!("criterion evaluation failed: quorum_satisfied criterion configured for tool '{}' but quorum was not populated by the dispatch site; EvalContext::with_quorum() required for multi-signer tool calls", verb.tool())),
                 _ => ("wallet.clock_error", "system clock error: wallet clock error: policy clock unavailable (test injection)".to_owned()),
             };
             let mut envelope = render_authority_refusal(verb.name(), refusal);

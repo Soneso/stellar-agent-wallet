@@ -823,7 +823,9 @@ pub enum DenyReason {
     ///
     /// Produced by `sep10_session_active::Sep10SessionActiveCriterion`
     /// when `ctx.sep10_sessions.is_active(account_id, now_unix)` returns
-    /// `false`, or when `ctx.sep10_sessions` is `None` (fail-closed).
+    /// `false`. The shipped CLI and MCP server pass no session view, so there
+    /// the criterion returns [`PolicyError::CriterionEvaluationFailed`] instead
+    /// and the call is refused.
     ///
     /// The `account_id` field carries the G-strkey of the account whose
     /// session is missing.
@@ -844,7 +846,9 @@ pub enum DenyReason {
     ///
     /// Produced by `sep45_session_active::Sep45SessionActiveCriterion`
     /// when `ctx.sep45_sessions.is_active(contract_id, now_unix)` returns
-    /// `false`, or when `ctx.sep45_sessions` is `None` (fail-closed).
+    /// `false`. The shipped CLI and MCP server pass no session view, so there
+    /// the criterion returns [`PolicyError::CriterionEvaluationFailed`] instead
+    /// and the call is refused.
     ///
     /// The `contract_id` field carries the C-strkey of the contract account
     /// whose session is missing.
@@ -1720,11 +1724,13 @@ pub trait PolicyEngine: Send + Sync {
     ///   `None` when the criterion is not active or when no resolver handle is
     ///   available at the dispatch site.
     /// - `sep10_sessions`: optional SEP-10 session view for the
-    ///   `sep10_session_active` criterion.  Pass `None` when the criterion is
-    ///   not active or when no session store is available at the dispatch site.
+    ///   `sep10_session_active` criterion. The shipped CLI and MCP server pass
+    ///   `None`; a rule with the criterion then ends with an error and the call
+    ///   is refused. A library user can pass a view.
     /// - `sep45_sessions`: optional SEP-45 session view for the
-    ///   `sep45_session_active` criterion.  Pass `None` when the criterion is
-    ///   not active or when no session store is available at the dispatch site.
+    ///   `sep45_session_active` criterion. The shipped CLI and MCP server pass
+    ///   `None`; a rule with the criterion then ends with an error and the call
+    ///   is refused. A library user can pass a view.
     /// - `now_ms`: the evaluation instant in Unix milliseconds. Every
     ///   criterion reads this one sample and never the clock; a caller without
     ///   an instant of its own takes it from [`policy_now_ms`].

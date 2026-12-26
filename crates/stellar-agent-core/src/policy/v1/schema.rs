@@ -160,6 +160,12 @@ pub(crate) const CRITERION_KEY_SETS: &[(&str, &[&str])] = &[
     ("memo_binding", &["kind", "bindings"]),
 ];
 
+/// Criterion kinds that no call can meet: each asks for an active login
+/// session, and this wallet keeps none. The loader accepts them, so a policy
+/// that is already signed with one still loads and refuses the calls of its
+/// rule.
+const UNMEETABLE_CRITERIA: &[&str] = &["sep10_session_active", "sep45_session_active"];
+
 /// Keys of the `unlisted` table of a `counterparty_allowlist` criterion. Modes
 /// `deny` and `approval` admit `mode` alone; the loader refuses the other keys
 /// with them.
@@ -311,6 +317,37 @@ pub fn validate_policy_keys(doc: &DocumentMut) -> Result<(), PolicyError> {
         validate_rule_keys(rule, idx)?;
     }
 
+    Ok(())
+}
+
+/// Refuses a policy document with a criterion that no call can meet, whatever
+/// the decision of its rule.
+///
+/// The commands that sign a policy, prepare it for signing, or check a draft
+/// run this check, so the owner learns of such a rule before the policy takes
+/// effect. The loader does not: a signed policy with such a rule keeps its
+/// other rules in force.
+///
+/// # Errors
+///
+/// Returns [`PolicyError::PolicyFileParseFailed`] naming the first such
+/// criterion in document order, for example
+/// `rule[2].criteria[0]: sep10_session_active can never be met, because this
+/// wallet keeps no login session; remove the criterion`.
+pub fn refuse_unmeetable_criteria(doc: &DocumentMut) -> Result<(), PolicyError> {
+    for (rule_idx, rule) in indexed_tables(doc.get("rules")) {
+        for (criterion_idx, criterion) in indexed_tables(rule.get("criteria")) {
+            let kind = criterion.get("kind").and_then(Item::as_str);
+            if let Some(kind) = kind.filter(|kind| UNMEETABLE_CRITERIA.contains(kind)) {
+                return Err(PolicyError::PolicyFileParseFailed {
+                    detail: format!(
+                        "rule[{rule_idx}].criteria[{criterion_idx}]: {kind} can never be met, \
+                         because this wallet keeps no login session; remove the criterion"
+                    ),
+                });
+            }
+        }
+    }
     Ok(())
 }
 

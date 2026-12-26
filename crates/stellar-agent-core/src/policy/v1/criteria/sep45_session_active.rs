@@ -28,12 +28,11 @@
 //!
 //! # Fail-closed posture
 //!
-//! When the criterion is configured:
-//!
-//! - A missing `sep45_sessions` view is an evaluator error: the criterion
-//!   cannot determine session state without the view.  The operator configured
-//!   this criterion, so the view MUST be wired at the dispatch site.  Absent
-//!   view silently passing would bypass the session guard entirely.
+//! Without a `sep45_sessions` view the criterion cannot determine the session
+//! state, so it returns an error and the call is refused. The shipped CLI and
+//! MCP server pass no view; a library user can pass one. Signing refuses a
+//! policy with this criterion
+//! ([`crate::policy::v1::schema::refuse_unmeetable_criteria`]).
 //!
 //! # Account identity
 //!
@@ -66,8 +65,8 @@ use crate::policy::{DenyReason, PolicyError};
 /// # Missing view (fail-closed)
 ///
 /// When `ctx.sep45_sessions` is `None`, the criterion returns
-/// [`PolicyError::CriterionEvaluationFailed`]: the operator configured this
-/// criterion so the session view MUST be wired at the dispatch site.
+/// [`PolicyError::CriterionEvaluationFailed`] and the call is refused. This is
+/// the case in the shipped CLI and MCP server, which pass no view.
 ///
 /// # Examples
 ///
@@ -124,9 +123,8 @@ impl Criterion for Sep45SessionActiveCriterion {
     ///   is `None`: the criterion requires a session view.  **Fail-closed**:
     ///   absent view does not silently bypass the session guard.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
-        // Fail-closed: sep45_sessions = None means the dispatch site has not
-        // injected a session view.  Without it we cannot verify session state.
-        // Silently passing would allow bypassing the guard.
+        // Fail-closed: without a view the session state is unknown, and passing
+        // would bypass the guard.
         let sessions =
             ctx.sep45_sessions
                 .ok_or_else(|| PolicyError::CriterionEvaluationFailed {

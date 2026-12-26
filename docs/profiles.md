@@ -1224,7 +1224,9 @@ with the enrolled owner's seed in `WALLET_OWNER_SK`.
 clearing that variable. The command adds the signature table. It refuses a
 missing file with `sign_policy.policy_file_unreadable`, a key outside the policy
 schema with `sign_policy.canonicalization_failed`, and a body the engine would
-refuse with `sign_policy.policy_body_invalid`.
+refuse with `sign_policy.policy_body_invalid`. That code also refuses a policy
+with `sep10_session_active` or `sep45_session_active`; remove the criterion, then
+sign again. A policy that is already signed with one still loads.
 
 ### Mainnet policy body
 

@@ -211,7 +211,7 @@ Toolsets are manifests routed to trusted handlers, not executable sandboxes.
 
 V1 is the default policy engine for new persistent profiles.
 The zero-configuration testnet profile uses Noop. On standard testnet, Noop allows every call except `smart-account multicall`. It refuses that command, and every destructive action on a protected profile, with `policy.engine_required`.
-Quorum and session criteria, rule conditions for collective approval and authenticated sessions, deny because their live views, the required runtime evidence, are absent.
+Quorum and session criteria are rule conditions for collective approval and authenticated sessions. The wallet supplies no evidence for them, so the evaluation of a rule with one ends with an error and the call is refused. A policy with a session criterion cannot be signed.
 `smart-account execute` relies on the contract's context rule and evaluates no rule decision.
 Under V1, a matching value rule without `allow_opaque_signing = true` refuses it with `policy.deny.unsizable_value_effect`, and count limits charge it.
 

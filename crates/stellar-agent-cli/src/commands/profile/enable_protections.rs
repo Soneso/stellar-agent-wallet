@@ -14,7 +14,8 @@
 //! `profile.enable_protections_precondition`,
 //! `profile.enable_protections_nonce_exists`, `profile.spending_preview_unwritable`,
 //! `sign_policy.authoring_lock_busy`, `sign_policy.authoring_lock_io`,
-//! and `policy.pin_absent`. The pin
+//! `sign_policy.policy_body_invalid` for a policy with a criterion that no
+//! call can meet, and `policy.pin_absent`. The pin
 //! step returns its `policy.*` verification error, such as
 //! `policy.owner_signature_invalid` or `policy.state_lock_busy`.
 //! Strict audit errors retain their own codes.
@@ -55,7 +56,9 @@
 use super::policy_authoring::{
     acquire, missing_pin_lock_detail, pin_read_failure, read_pin_checked,
 };
-use super::sign_policy::{SequenceRefusal, assign_signing_sequence, atomic_write_string};
+use super::sign_policy::{
+    SequenceRefusal, assign_signing_sequence, atomic_write_string, refuse_unmeetable_policy,
+};
 use crate::common::{
     profile_access::load_profile_reconciled,
     render,
@@ -616,6 +619,22 @@ pub(super) fn execute(
                 .into(),
         ));
     }
+    // The owner signs the rewritten body next, so a body that signing refuses
+    // stops here, before anything is written. Without a nonce, the policy needs a
+    // valid signature before this command pins it. With one, the pin stays, and
+    // signing would refuse a table without its bindings until this command
+    // writes them.
+    let rerun = if args.rotate {
+        "run this command again with --rotate"
+    } else {
+        "run this command again"
+    };
+    let next_step = if exists {
+        format!("{rerun} and sign the policy")
+    } else {
+        format!("sign the policy, {rerun}, and sign the policy once more")
+    };
+    refuse_unmeetable_policy(&body, policy_path, &next_step)?;
     let host = normalize_endpoint_host(&profile.rpc_url).map_err(|e| (e.code(), e.to_string()))?;
     use rand_core::{OsRng, RngCore as _};
     let mut random = zeroize::Zeroizing::new([0_u8; INSTALLATION_NONCE_BYTES]);
@@ -2393,6 +2412,75 @@ mod tests {
             assert!(!fixture.dir.path().join("audit.jsonl").exists(), "{body}");
             assert_eq!(fixture.pin(), PinState::Absent, "{body}");
             assert_eq!(std::fs::read(fixture.path()).unwrap(), file, "{body}");
+        }
+    }
+    /// A policy with a criterion that no call can meet refuses the first
+    /// enablement, with and without `--rotate`, and the rotation of an enabled
+    /// installation. Nonce, pin, policy, and audit log stay as they are. The
+    /// steps the message names then work.
+    #[test]
+    #[serial]
+    fn a_session_criterion_refuses_both_forms_and_writes_nothing() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        for (enabled, rotate, next_step) in [
+            (
+                false,
+                false,
+                "sign the policy, run this command again, and sign the policy once more",
+            ),
+            (
+                false,
+                true,
+                "sign the policy, run this command again with --rotate, and sign the policy once \
+                 more",
+            ),
+            (
+                true,
+                true,
+                "run this command again with --rotate and sign the policy",
+            ),
+        ] {
+            let mut fixture = Fixture::new();
+            if enabled {
+                fixture.run().unwrap();
+            }
+            fixture.args.rotate = rotate;
+            let body = std::fs::read_to_string(fixture.path()).unwrap();
+            fixture.sign(&body.replacen(
+                "criteria = [",
+                "criteria = [{ kind = \"sep10_session_active\" },",
+                1,
+            ));
+            let (nonce, pin, files) = (
+                get(&fixture.nonce_ref()),
+                fixture.pin(),
+                persisted(&fixture),
+            );
+            assert_eq!(nonce.is_some(), enabled);
+            let (code, message) = fixture.run().unwrap_err();
+            assert_eq!(code, "sign_policy.policy_body_invalid", "{message}");
+            assert_eq!(
+                message,
+                format!(
+                    "policy file {} cannot be signed: rule[0].criteria[0]: sep10_session_active \
+                     can never be met, because this wallet keeps no login session; remove the \
+                     criterion, then {next_step}. No file was written.",
+                    fixture.path().display()
+                )
+            );
+            assert_eq!(get(&fixture.nonce_ref()), nonce, "{next_step}");
+            assert_eq!(fixture.pin(), pin, "{next_step}");
+            assert_eq!(persisted(&fixture), files, "{next_step}");
+
+            // `body` is the policy without the criterion.
+            std::fs::write(fixture.path(), &body).unwrap();
+            if !enabled {
+                fixture.sign(&body);
+            }
+            fixture.run().unwrap();
+            fixture.sign_rewritten_and_verify(2);
         }
     }
     #[test]

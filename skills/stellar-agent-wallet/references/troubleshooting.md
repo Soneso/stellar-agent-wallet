@@ -507,8 +507,8 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 | `policy.deny.bundle_denied` | Bundle restriction failed. |
 | `policy.deny.quorum_not_satisfied` | Required quorum absent. |
 | `policy.deny.home_domain_not_resolved` | Required home domain unresolved. |
-| `policy.deny.sep10.session_missing` | Required SEP-10 session absent. |
-| `policy.deny.sep45.session_missing` | Required SEP-45 session absent. |
+| `policy.deny.sep10.session_missing` | Required SEP-10 session absent. No command or tool of this wallet supplies a login session. |
+| `policy.deny.sep45.session_missing` | Required SEP-45 session absent. No command or tool of this wallet supplies a login session. |
 | `policy.deny.unlisted_budget_exceeded` | Unlisted-recipient budget exceeded. |
 | `policy.deny.total_budget_exhausted` | Total allocation exhausted. |
 | `policy.deny.memo_binding_mismatch` | Bound memo missing or different. |

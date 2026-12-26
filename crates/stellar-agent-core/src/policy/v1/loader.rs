@@ -2132,6 +2132,7 @@ mod tests {
     }
 
     use crate::policy::v1::criteria::PolicyStateStore;
+    use crate::policy::v1::schema::refuse_unmeetable_criteria;
     use crate::policy::v1::{AccountReserveLookupError, AccountReservesView, EvalContext};
     use crate::policy::{DenyReason, McpToolRegistration, ToolDescriptor};
     use crate::profile::caip2::{MAINNET_PASSPHRASE, TESTNET_PASSPHRASE};
@@ -3919,7 +3920,7 @@ decision = "deny"
     }
 
     /// Asserts that `result` is the parse failure with exactly `detail`.
-    fn assert_parse_failure(result: Result<PolicyDocument, PolicyError>, detail: &str) {
+    fn assert_parse_failure<T: std::fmt::Debug>(result: Result<T, PolicyError>, detail: &str) {
         let err = result.expect_err(detail);
         assert_eq!(
             err.wire_code(),
@@ -4130,6 +4131,74 @@ decision = "deny"
                 loaded.err()
             );
         }
+    }
+
+    /// A session criterion refuses before signing, whatever the decision of the
+    /// rule, the version, and the table syntax. A signed body with it loads; of
+    /// the three syntaxes, only inline criteria in `[[rules]]` can be signed and
+    /// loaded.
+    #[test]
+    fn a_session_criterion_is_refused_before_signing_and_loads_signed() {
+        for kind in ["sep10_session_active", "sep45_session_active"] {
+            let detail = format!(
+                "rule[0].criteria[0]: {kind} can never be met, because this wallet keeps no login \
+                 session; remove the criterion"
+            );
+            for decision in ["allow", "require_approval", "deny"] {
+                for version in ["version = 1", "version = 2\nsequence = 1"] {
+                    let head = format!("{version}\nscope = \"profile:alice\"\n");
+                    let rule_match = "match = { tool = \"*\", chain = \"*\" }";
+                    let inline_criteria = format!(
+                        "{head}[[rules]]\n{rule_match}\ncriteria = [{{ kind = \"{kind}\" }}]\n\
+                         decision = \"{decision}\"\n"
+                    );
+                    let criteria_tables = format!(
+                        "{head}[[rules]]\n{rule_match}\ndecision = \"{decision}\"\n\
+                         [[rules.criteria]]\nkind = \"{kind}\"\n"
+                    );
+                    let inline_rules = format!(
+                        "{head}rules = [{{ {rule_match}, criteria = [{{ kind = \"{kind}\" }}], \
+                         decision = \"{decision}\" }}]\n"
+                    );
+                    for body in [&inline_criteria, &criteria_tables, &inline_rules] {
+                        assert_parse_failure(
+                            refuse_unmeetable_criteria(&body.parse().unwrap()),
+                            &detail,
+                        );
+                    }
+                    load_signed_body_after(&inline_criteria, |signed| signed)
+                        .expect(&inline_criteria);
+                }
+            }
+        }
+    }
+
+    /// The first criterion that no call can meet is named by its place in the
+    /// document. `quorum_satisfied` is not one of them.
+    #[test]
+    fn the_first_session_criterion_in_document_order_is_named() {
+        let rule = |criteria: &str| {
+            format!(
+                "[[rules]]\nmatch = {{ tool = \"*\", chain = \"*\" }}\ncriteria = [{criteria}]\n\
+                 decision = \"allow\"\n"
+            )
+        };
+        let valid = format!(
+            "version = 1\nscope = \"profile:alice\"\n{}{}",
+            rule(""),
+            rule("{ kind = \"quorum_satisfied\" }")
+        );
+        refuse_unmeetable_criteria(&valid.parse().unwrap()).unwrap();
+        let body = format!(
+            "{valid}{}{}",
+            rule("{ kind = \"quorum_satisfied\" }, { kind = \"sep45_session_active\" }"),
+            rule("{ kind = \"sep10_session_active\" }")
+        );
+        assert_parse_failure(
+            refuse_unmeetable_criteria(&body.parse().unwrap()),
+            "rule[2].criteria[1]: sep45_session_active can never be met, because this wallet keeps \
+             no login session; remove the criterion",
+        );
     }
 
     #[test]

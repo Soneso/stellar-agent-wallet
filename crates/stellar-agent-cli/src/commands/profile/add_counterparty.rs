@@ -72,8 +72,8 @@ use stellar_agent_core::policy::v1::verified::{
 
 use super::policy_authoring::{acquire, pin_read_failure, read_pin_checked};
 use super::sign_policy::{
-    OwnerReadError, PreparedPolicy, PromptSignError, atomic_write_string, prepare_policy,
-    read_owner_pubkey, render_with_signature, sign_with_seed_text, write_failure,
+    OwnerReadError, POLICY_BODY_INVALID, PreparedPolicy, PromptSignError, atomic_write_string,
+    prepare_policy, read_owner_pubkey, render_with_signature, sign_with_seed_text, write_failure,
 };
 use crate::common::help;
 use crate::common::profile_access::{
@@ -743,7 +743,7 @@ where
             Ok(document) => document,
             Err(e) => {
                 return refuse(
-                    "sign_policy.policy_body_invalid",
+                    POLICY_BODY_INVALID,
                     format!(
                         "the V1 policy loader refuses the edited draft of policy file {} ({e}); \
                          correct the draft, then run the command again. The policy file is unchanged.",
@@ -1046,7 +1046,7 @@ fn verified_rendering(
 ) -> Result<String, Failure> {
     let invalid = |detail: &dyn std::fmt::Display| {
         (
-            "sign_policy.policy_body_invalid",
+            POLICY_BODY_INVALID,
             format!(
                 "the signed text of policy file {} does not match the previewed body ({detail}). \
                  The policy file is unchanged.",
@@ -2265,6 +2265,56 @@ mod tests {
         );
         assert_eq!(outcome.data()["signed"], false);
         assert_eq!(outcome.data()["changed"], true);
+    }
+
+    /// `body()` with a second rule that no call can meet.
+    fn body_with_session_rule() -> String {
+        format!(
+            "{}\n[[rules]]\nmatch = {{ tool = \"stellar_balances\", chain = \"*\" }}\n\
+             criteria = [{{ kind = \"sep10_session_active\" }}]\ndecision = \"allow\"\n",
+            body()
+        )
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_session_criterion_refuses_a_signed_edit_before_the_prompt() {
+        let fixture = Fixture::signed(&body_with_session_rule());
+        let before = fixture.contents();
+        let outcome = drive(
+            &args(&account(7)),
+            Seams::new(&fixture).seed_panics().write_panics(),
+        )
+        .await;
+        outcome.refused("sign_policy.policy_body_invalid");
+        assert_eq!(
+            outcome.message(),
+            format!(
+                "policy file {} cannot be signed: rule[1].criteria[0]: sep10_session_active can \
+                 never be met, because this wallet keeps no login session; remove the criterion, \
+                 then sign again. No file was written.",
+                fixture.path.display()
+            )
+        );
+        assert_eq!(fixture.contents(), before);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_draft_with_a_session_criterion_takes_a_recipient_and_stays_unsigned() {
+        let fixture = Fixture::draft(&body_with_session_rule());
+        drive(&args(&account(7)), Seams::new(&fixture))
+            .await
+            .succeeded();
+        let written = fixture.contents();
+        assert!(
+            !written
+                .parse::<DocumentMut>()
+                .unwrap()
+                .contains_key("signature")
+        );
+        assert!(written.contains(&account(7)));
+        assert!(written.contains("sep10_session_active"));
     }
 
     fn next_step_text() -> String {

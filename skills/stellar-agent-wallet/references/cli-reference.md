@@ -1051,6 +1051,8 @@ A present `[protections]` or `[mainnet]` table receives bootstrap validation: or
 Stdout carries one JSON envelope. Valid input exits 0 and returns `valid: true`, `signed_origin`, and `contract_transfer_fee_cap`.
 With `--origin`, valid input declaring an origin exits 3, signed or unsigned.
 Invalid input exits 65 with its policy code. Profile access and input errors exit 1.
+Without `--origin`, input with `sep10_session_active` or `sep45_session_active` exits 65: the wallet keeps no login session. Remove the criterion the message names.
+`--origin` only reports where approvals happen and accepts both criteria, because a policy that is already signed with one still loads.
 A version 2 body may omit `sequence`. The check then validates the body with `sequence = 1`.
 A `[protections]` or `[mainnet]` table on a standard testnet profile exits 65 with `policy.protections_table_on_standard`.
 
@@ -1349,6 +1351,7 @@ Exits `1` on refusal:
 - `network.protected_keyring_backend_unsupported`: `STELLAR_AGENT_KEYRING_BACKEND` is set to any value.
 - `profile.enable_protections_precondition`: a precondition or effect failed. The message names the failed check with its accepted form or cause, or carries the underlying error text.
 - `profile.enable_protections_nonce_exists`: rerun with `--rotate` to replace the nonce.
+- `sign_policy.policy_body_invalid`: the policy holds `sep10_session_active` or `sep45_session_active`, and nothing is written. Remove the criterion. Without a stored nonce, sign the policy, rerun, and sign the policy once more. With a stored nonce, rerun with `--rotate`, then sign the policy.
 - `policy.pin_absent`: the installation holds a nonce but no pin; see the recovery above.
 - `policy.pin_unusable`: the pin cannot be read or is malformed, and nothing is written.
 - Strict audit errors retain their own codes.
@@ -1377,6 +1380,9 @@ mainnet profile accepts an absent `chain` or `chain = "stellar:mainnet"`.
 Signing checks this rule before reading the owner seed and refuses a mismatch
 with `policy.protections_chain_mismatch`.
 Protected testnet refuses an absent protections table or an absent `chain` key. A supplied `chain` must match the actual profile chain. Mainnet permits an absent table chain.
+A policy with `sep10_session_active` or `sep45_session_active` refuses with
+`sign_policy.policy_body_invalid`: the wallet keeps no login session. Remove the
+criterion the message names, then sign again.
 A refusal names the policy file and
 leaves it unwritten. Pin and lock errors retain their `policy.*` codes. With a pin
 present, signing refuses `policy.owner_rotation_required` and

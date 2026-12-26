@@ -136,7 +136,7 @@ pub use loader::{
     PolicyDocument, PolicyRule, RuleMatch, ScopeId, validate_unsigned_policy,
     validate_unsigned_policy_document,
 };
-pub use schema::validate_policy_keys;
+pub use schema::{refuse_unmeetable_criteria, validate_policy_keys};
 mod sizing;
 pub use sizing::{CheckedSizing, SizingBasis, SizingOutcome};
 pub use value::{
@@ -287,14 +287,16 @@ pub trait CounterpartyCacheView: Send + Sync {
 // Sep10SessionView
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Read-only view of a SEP-10 session store, consumed by the
+/// Read-only view of SEP-10 sessions, consumed by the
 /// `sep10_session_active` policy criterion.
+///
+/// The shipped CLI and MCP server pass no view, so the criterion ends their
+/// evaluation with an error and the call is refused. A library user can pass
+/// one to [`crate::policy::PolicyEngine::evaluate`].
 ///
 /// This trait avoids a circular dependency between `stellar-agent-core`
 /// and `stellar-agent-sep10` (where `Sep10Session` lives, and which already
-/// depends on `stellar-agent-core`).  The concrete implementation wraps an in-process
-/// session store keyed by `account_id`; it is constructed at dispatch time
-/// and passed via `EvalContext::with_sep10_sessions`.
+/// depends on `stellar-agent-core`).
 ///
 /// # Design rationale
 ///
@@ -336,14 +338,16 @@ pub trait Sep10SessionView: Send + Sync {
 // Sep45SessionView
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Read-only view of a SEP-45 session store, consumed by the
+/// Read-only view of SEP-45 sessions, consumed by the
 /// `sep45_session_active` policy criterion.
+///
+/// The shipped CLI and MCP server pass no view, so the criterion ends their
+/// evaluation with an error and the call is refused. A library user can pass
+/// one to [`crate::policy::PolicyEngine::evaluate`].
 ///
 /// This trait avoids a circular dependency between `stellar-agent-core`
 /// and `stellar-agent-sep45` (where `Sep45Session` lives, and which already
-/// depends on `stellar-agent-core`).  The concrete implementation wraps an in-process
-/// session store keyed by `contract_id`; it is constructed at dispatch time
-/// and passed via `EvalContext::with_sep45_sessions`.
+/// depends on `stellar-agent-core`).
 ///
 /// # Design rationale
 ///
@@ -757,37 +761,17 @@ pub struct EvalContext<'a> {
     /// construct the concrete snapshot, where both crates are in scope.
     ///
     pub counterparty_cache: Option<&'a dyn CounterpartyCacheView>,
-    /// Active SEP-10 session store for the `sep10_session_active` criterion.
+    /// SEP-10 session view for the `sep10_session_active` criterion.
     ///
-    /// `None` when the criterion is not active or when the dispatch site does
-    /// not have a session store available.  Supply via
-    /// [`EvalContext::with_sep10_sessions`] when the `sep10_session_active`
-    /// criterion is configured.
-    ///
-    /// # Circular-dep note
-    ///
-    /// Typed as `Option<&dyn Sep10SessionView>` rather than a concrete session
-    /// store type to break the would-be circular dependency between
-    /// `stellar-agent-core` and `stellar-agent-sep10`.  The concrete adapter
-    /// lives in `stellar-agent-mcp`'s dispatch site where both crates are in
-    /// scope.
-    ///
+    /// `None` in the shipped CLI and MCP server; the criterion then ends the
+    /// evaluation with an error and the call is refused. A library user can
+    /// supply a view with [`EvalContext::with_sep10_sessions`].
     pub sep10_sessions: Option<&'a dyn Sep10SessionView>,
-    /// Active SEP-45 session store for the `sep45_session_active` criterion.
+    /// SEP-45 session view for the `sep45_session_active` criterion.
     ///
-    /// `None` when the criterion is not active or when the dispatch site does
-    /// not have a session store available.  Supply via
-    /// [`EvalContext::with_sep45_sessions`] when the `sep45_session_active`
-    /// criterion is configured.
-    ///
-    /// # Circular-dep note
-    ///
-    /// Typed as `Option<&dyn Sep45SessionView>` rather than a concrete session
-    /// store type to break the would-be circular dependency between
-    /// `stellar-agent-core` and `stellar-agent-sep45`.  The concrete adapter
-    /// lives in `stellar-agent-mcp`'s dispatch site where both crates are in
-    /// scope.
-    ///
+    /// `None` in the shipped CLI and MCP server; the criterion then ends the
+    /// evaluation with an error and the call is refused. A library user can
+    /// supply a view with [`EvalContext::with_sep45_sessions`].
     pub sep45_sessions: Option<&'a dyn Sep45SessionView>,
     /// Sliding-window state store for per-period cap and rate-limit criteria.
     ///
