@@ -424,18 +424,17 @@ A JSON-RPC response or error as the first message ends the session without a
 stdout answer. The server logs that the client must open the session with an
 initialize request and exits 1. Restart the server and start again.
 
-List the tools and the resources, and read one resource:
+List the tools and the resources, and read one resource by a URI from the list:
 
 ```json
 {"jsonrpc": "2.0", "id": 7, "method": "tools/list"}
 {"jsonrpc": "2.0", "id": 8, "method": "resources/list"}
-{"jsonrpc": "2.0", "id": 9, "method": "resources/read", "params": {"uri": "mcp-resource://usage.md"}}
+{"jsonrpc": "2.0", "id": 9, "method": "resources/read", "params": {"uri": "mcp-resource://profiles/<name>"}}
 ```
 
-`resources/list` returns `mcp-resource://usage.md`, one
-`mcp-resource://profiles/<name>` entry per profile file, and one
-`mcp-resource://accounts/<G-strkey>` entry for the enrolled signer account of the
-served profile, if it has one.
+`resources/list` returns one `mcp-resource://profiles/<name>` entry per profile file, and one
+`mcp-resource://accounts/<G-strkey>` entry for the enrolled signer account of the served profile,
+if it has one.
 
 Then send these five tool requests, one per line and one at a time:
 
@@ -558,9 +557,8 @@ no recovery binding.
 
 ## Resources
 
-The server exposes three MCP resources. None contains a secret.
+The server exposes two kinds of MCP resources. None contains a secret.
 
-- `mcp-resource://usage.md`: tool usage documentation.
 - `mcp-resource://profiles/<name>`: non-secret profile metadata (chain id, the RPC
   endpoint as scheme, host, and port, network passphrase, `mcp_disabled`,
   `halted` and `halted_at` from the [halt marker](#emergency-stop), and the
@@ -2314,8 +2312,9 @@ record; sequence conflicts omit it.
 DeFi submission errors carry both hashes, and `stellar_transaction_status`
 also reports `record.envelope_hash`. No other code carries
 `details`, and the field is absent from the serialized envelope when it is not
-set. The recovery protocol is in
-[the MCP usage reference](../crates/stellar-agent-mcp/docs/usage.md).
+set. The description of
+`stellar_transaction_status` in `tools/list` says when to wait, when to request
+new checks and when to tell the owner.
 
 ### Mainnet receipt finality and sequence ownership
 

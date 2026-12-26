@@ -40,6 +40,7 @@ use stellar_agent_anchor::{Sep24Operation, Sep24Params, start_sep24_interactive}
 use stellar_agent_core::amount::AnchorAmount;
 use stellar_agent_core::profile::caip2::Caip2;
 
+use super::help;
 use crate::server::WalletServer;
 use crate::tools::sep6_deposit_info::{anchor_error_to_wire, resolve_transfer_server};
 
@@ -56,75 +57,52 @@ use crate::tools::sep6_deposit_info::{anchor_error_to_wire, resolve_transfer_ser
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub(super) struct Sep24InteractiveUrlArgs {
-    /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
+    #[doc = help::chain_id!()]
     chain_id: String,
 
-    /// The anchor domain to resolve `TRANSFER_SERVER_SEP0024` from (e.g.
-    /// `"testanchor.stellar.org"`).
-    ///
-    /// Takes precedence if `transfer_server_sep0024` is also given.
+    #[doc = help::anchor_domain!()]
     #[serde(default)]
     anchor_domain: Option<String>,
 
-    /// A directly-supplied `TRANSFER_SERVER_SEP0024` URL (HTTPS required).
-    ///
-    /// Used when `anchor_domain` is omitted.
+    /// HTTPS address of the anchor's `TRANSFER_SERVER_SEP0024`, when you have no domain.
     #[serde(default)]
     transfer_server_sep0024: Option<String>,
 
-    /// The operation type: `"deposit"` or `"withdraw"`.
+    /// `deposit` to get the asset on Stellar, or `withdraw` to pay it out.
     operation: String,
 
-    /// The Stellar asset code (required).
+    /// Code of the asset on Stellar, for example `USDC`.
     asset_code: String,
 
-    /// The Stellar asset issuer G-strkey (optional).
+    /// G address of the issuer. May be missing when the anchor has one asset of this code.
     #[serde(default)]
     asset_issuer: Option<String>,
 
-    /// The classic, contract, or muxed account ID (optional).
-    ///
-    /// Per `sep-0024.md:527`.
+    #[doc = "G, M or C address on Stellar that receives the deposit or sends the withdrawal. May \
+        be missing: then the anchor asks."]
     #[serde(default)]
     account: Option<String>,
 
-    /// Optional pre-fill hint for the anchor's interactive UI.
-    ///
-    /// Maps to the SEP-24 wire parameter `amount` (`sep-0024.md:525`).
-    /// Supply a positive decimal string denominated in `asset_code` units
-    /// (e.g. `"100.50"` for 100.50 USDC, `"100"` for a round fiat amount).  If
-    /// omitted, the anchor collects the amount in its interactive flow.
-    ///
-    /// Typed as [`AnchorAmount`] which validates the decimal string without
-    /// imposing XLM-stroop semantics.  The type rejects negatives, scientific
-    /// notation, multiple dots, leading/trailing dots, zero, over-long strings,
-    /// and over-precision strings (cap: [`stellar_agent_core::amount::ANCHOR_AMOUNT_MAX_DECIMAL_PLACES`]
-    /// decimal places).
-    ///
-    /// The MCP schema field is `deposit_hint`; the form parameter sent to the
-    /// anchor is `amount`. See
-    /// [`AnchorAmount`] for the distinction from
-    /// [`stellar_agent_core::amount::McpAmountArgument`] (which forces 7-decimal
-    /// XLM semantics).
+    // The anchor receives it as the form field `amount`. `AnchorAmount` checks it, because the
+    // amounts of the anchor can have other decimals than Stellar.
+    #[doc = "Amount that the anchor's page shows at first, for a withdrawal too: a positive \
+        decimal number in whole units, `100.50`, without unit or sign. May be missing."]
     #[serde(default)]
     deposit_hint: Option<AnchorAmount>,
 
-    /// The language code (optional, RFC 4646).
+    #[doc = help::language!()]
     #[serde(default)]
     lang: Option<String>,
 
-    /// Whether the client supports receiving deposit transactions as a
-    /// claimable balance (optional).
-    ///
-    /// The form parameter sent to the anchor is `claimable_balance_supported`.
-    ///
-    /// Per `sep-0024.md:533`.
+    // The anchor receives it as the form field `claimable_balance_supported`.
+    #[doc = "`true` lets the anchor pay the deposit as a claimable balance, which stellar_claim \
+        collects. May be missing."]
     #[serde(default)]
     claimable_balances_ok: Option<bool>,
 
-    /// SEP-10 or SEP-45 Bearer JWT obtained from the anchor's web-auth flow.
-    ///
-    /// Required for authenticated anchor endpoints.  Never logged.
+    // The wallet never logs it.
+    #[doc = "Token of a sign-in at this anchor (SEP-10 or SEP-45), which comes with the owner's \
+        order: no tool of this wallet returns it. It is secret, so never repeat it."]
     jwt: String,
 }
 
@@ -147,20 +125,15 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_sep24_interactive_url",
-        description = "Initiate a SEP-24 interactive deposit or withdraw session with an anchor. \
-                       Inputs: chain_id, anchor_domain OR transfer_server_sep0024 (direct URL), \
-                       operation ('deposit' or 'withdraw'), asset_code, asset_issuer?, \
-                       account?, deposit_hint?, lang?, claimable_balances_ok?, jwt (Bearer token). \
-                       Returns: interactive_url, transaction_id, handoff_note. \
-                       interactive_url is HTTPS and carries no user name or password; any other address \
-                       refuses with anchor.sep24_invalid_interactive_url. \
-                       Its host can be outside the anchor's domain: handoff_note then names the host. \
-                       Show handoff_note to the person before they open the URL. \
-                       This wallet NEVER opens/scrapes/follows the interactive URL (browser hand-off only). \
-                       NEVER transmits SEP-9 KYC fields (privacy posture). \
-                       No approval route: a policy that requires approval refuses with \
-                       policy.approval_required_unsupported before any request. \
-                       read_only_hint=false (accesses JWT Bearer token); destructive_hint=false.",
+        description = concat!(
+            "Start a deposit or withdrawal at an anchor and get the web page where the owner \
+            finishes it (SEP-24). No money moves in this call. Give the owner handoff_note and \
+            then interactive_url; never open the page or fill in personal data yourself. Keep \
+            transaction_id: it is the anchor's own id, not a transaction hash. A withdrawal later \
+            needs a payment to the anchor: take its recipient and memo from the owner and use \
+            stellar_pay. ",
+            help::no_approval_route!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     pub(super) async fn stellar_sep24_interactive_url(

@@ -17,6 +17,7 @@ use rmcp::{
 };
 use stellar_agent_mcp_macros::mcp_tool_router;
 
+use super::help;
 use crate::server::WalletServer;
 use crate::tools::common::ToolError;
 use crate::tools::sep43_effects::{SuppliedCall, SuppliedMode};
@@ -37,24 +38,20 @@ use crate::tools::sep43_effects::{SuppliedCall, SuppliedMode};
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct Sep43SignAuthEntryArgs {
-    /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
+    #[doc = help::testnet_chain_id!()]
     pub chain_id: String,
 
-    /// The base64 `HashIdPreimage` of the authorization entry to sign:
-    /// envelope type 9 (`SorobanAuthorization`) or type 10
-    /// (`SorobanAuthorizationWithAddress`, bound to the signing key's
-    /// account).
+    // Envelope type 9 (`SorobanAuthorization`) or 10 (`SorobanAuthorizationWithAddress`). Type 10
+    // must name the account of the signing key.
+    #[doc = "The preimage of the authorization entry (`HashIdPreimage`), as base64 XDR; not the \
+        entry itself."]
     pub auth_entry_xdr: String,
 
-    /// Optional Stellar network passphrase override.
-    ///
-    /// If provided, must equal the profile's `network_passphrase` exactly.
+    #[doc = help::network_passphrase!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_passphrase: Option<String>,
 
-    /// Optional signer address (G-strkey).
-    ///
-    /// If provided, must match the active signer enrolled in the profile.
+    #[doc = help::signer_address!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
 }
@@ -123,17 +120,13 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_sep43_sign_auth_entry",
-        description = "Sign the authorization preimage of a Soroban auth entry \
-                       (SEP-43 signAuthEntry). auth_entry_xdr is the base64 \
-                       HashIdPreimage of the entry, envelope type 9 \
-                       (SorobanAuthorization) or 10 (SorobanAuthorizationWithAddress, \
-                       bound to the signing key's account). Returns { signedAuthEntry: \
-                       string, signerAddress: string }, where signedAuthEntry is the \
-                       base64 raw signature to assemble into the entry. Standard testnet \
-                       only. A mainnet profile refuses with network.mainnet_write_forbidden \
-                       and a protected testnet profile with \
-                       profile.protected_writes_unavailable, before signing. \
-                       read_only_hint=false; destructive_hint=false.",
+        description = concat!(
+            "Sign the permission for a contract call that an app will send. The signature can move \
+            tokens, so sign only what the owner ordered. signedAuthEntry is the bare signature in \
+            base64; the app puts it into its transaction. Works only on a testnet profile without \
+            protections. ",
+            help::no_approval_route!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn stellar_sep43_sign_auth_entry(

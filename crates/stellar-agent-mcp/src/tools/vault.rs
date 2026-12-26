@@ -73,6 +73,7 @@ use stellar_agent_defindex::{
     roles::VaultManagementMode,
 };
 
+use super::help;
 use crate::server::WalletServer;
 use crate::tools::common::{DispatchOutcome, ToolError, business_error_result};
 
@@ -86,37 +87,25 @@ use crate::tools::common::{DispatchOutcome, ToolError, business_error_result};
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct VaultDepositMcpArgs {
-    /// CAIP-2 chain identifier of the active profile: `stellar:testnet`.
+    #[doc = help::testnet_chain_id!()]
     pub chain_id: String,
-    /// The DeFindex vault contract address (C-strkey).
+    #[doc = help::vault_address!()]
     pub vault_address: String,
-    /// The wallet smart-account address submitting the deposit (C-strkey).
+    #[doc = help::smart_account!()]
     pub from_address: String,
-    /// Desired deposit amounts per asset (i128), in declaration order, each
-    /// as a decimal string (e.g. `"250000000"`). A raw JSON number is
-    /// rejected — `serde_json::from_value` backs numbers with `f64`, which
-    /// cannot represent an i128 exactly above `2^53`. None is negative, and one
-    /// is positive.
-    ///
-    /// Length must match the number of assets in the vault (`get_assets().len()`).
-    /// Absence is a structural pre-sign refuse.
+    // A JSON number is refused, because an `f64` cannot hold every `i128`.
+    #[doc = "Amount for each asset of the vault, in the order of the vault. Each is a whole number \
+        in a string in the smallest unit of the asset; at least one is positive."]
     pub amounts_desired: Vec<String>,
-    /// Minimum accepted deposit amounts per asset (i128), same length as
-    /// `amounts_desired`, each as a decimal string. Zero floor = no slippage
-    /// protection; the wallet does NOT default this to zero.
+    #[doc = help::least_amounts!()]
     pub amounts_min: Vec<String>,
-    /// Whether to auto-invest immediately after deposit (`invest` arg in ABI).
+    /// `true` invests the deposit at once; `false` leaves it idle in the vault. Default: false.
     #[serde(default)]
     pub invest: bool,
-    /// Override the upgradable-vault refusal.
-    ///
-    /// When `true`, the operation proceeds on an `upgradable:true` vault;
-    /// the submission logs one `vault.upgradable_override` warning.  The WASM-pin refusal is NON-overridable.
+    #[doc = help::override_upgradable!()]
     #[serde(default)]
     pub override_upgradable: bool,
-    /// This overrides the profile secondary endpoint.
-    /// If omitted, the tool uses the profile endpoint.
-    /// URL credentials are refused.
+    #[doc = help::secondary_rpc_url!()]
     #[serde(default)]
     pub secondary_rpc_url: Option<String>,
 }
@@ -131,30 +120,20 @@ pub struct VaultDepositMcpArgs {
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct VaultWithdrawMcpArgs {
-    /// CAIP-2 chain identifier of the active profile: `stellar:testnet`.
+    #[doc = help::testnet_chain_id!()]
     pub chain_id: String,
-    /// The DeFindex vault contract address (C-strkey).
+    #[doc = help::vault_address!()]
     pub vault_address: String,
-    /// The wallet smart-account address submitting the withdrawal (C-strkey).
+    #[doc = help::smart_account!()]
     pub from_address: String,
-    /// Number of vault shares to redeem (i128 raw on-chain value), as a
-    /// decimal string. A raw JSON number is rejected (see
-    /// `VaultDepositMcpArgs.amounts_desired`).
-    ///
-    /// This is the `df_amount` / `withdraw_shares` first arg of the vault
-    /// `withdraw` function.
+    /// Number of vault shares to give back, as a whole number in a string in their smallest unit.
     pub withdraw_shares: String,
-    /// Minimum amounts to receive per asset (i128), in `total_managed_funds`
-    /// order, each as a decimal string. Absence is a structural pre-sign
-    /// refuse. Zero floor = no slippage protection; the wallet does NOT
-    /// default to zero.
+    #[doc = help::least_amounts!()]
     pub min_amounts_out: Vec<String>,
-    /// Override the upgradable-vault refusal.
+    #[doc = help::override_upgradable!()]
     #[serde(default)]
     pub override_upgradable: bool,
-    /// This overrides the profile secondary endpoint.
-    /// If omitted, the tool uses the profile endpoint.
-    /// URL credentials are refused.
+    #[doc = help::secondary_rpc_url!()]
     #[serde(default)]
     pub secondary_rpc_url: Option<String>,
 }
@@ -194,14 +173,10 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_defindex_vault_deposit",
-        description = "Deposit assets into a DeFindex vault. Standard testnet only. At entry, mainnet \
-                       refuses with network.mainnet_write_forbidden and protected testnet with \
-                       profile.protected_writes_unavailable. Enforces ordered trust gate: vault \
-                       WASM-hash pin (two-RPC), upgradable-flag check (self-managed exempt), \
-                       role disclosure, asset-count validation, Blend-strategy detection. \
-                       Refuses upgradable=true non-self-managed vaults by default \
-                       (override_upgradable opt-in). amounts_min required (no default-zero). \
-                       destructive_hint=true, read_only_hint=false.",
+        description = concat!(
+            "Deposit assets from the owner's smart account into a DeFindex vault. ",
+            help::vault_call!(),
+        ),
         annotations(destructive_hint = true, read_only_hint = false)
     )]
     async fn stellar_defindex_vault_deposit(
@@ -247,15 +222,11 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_defindex_vault_withdraw",
-        description = "Withdraw assets from a DeFindex vault by redeeming shares. Standard \
-                       testnet only. At entry, mainnet refuses with \
-                       network.mainnet_write_forbidden and protected testnet with \
-                       profile.protected_writes_unavailable. Enforces \
-                       ordered trust gate: vault WASM-hash pin (two-RPC), upgradable-flag check \
-                       (self-managed exempt), role disclosure, asset-count validation, \
-                       Blend-strategy detection. Refuses upgradable=true non-self-managed \
-                       vaults by default (override_upgradable opt-in). min_amounts_out required \
-                       (no default-zero). destructive_hint=true, read_only_hint=false.",
+        description = concat!(
+            "Give back shares of a DeFindex vault and receive its assets on the owner's smart \
+            account. ",
+            help::vault_call!(),
+        ),
         annotations(destructive_hint = true, read_only_hint = false)
     )]
     async fn stellar_defindex_vault_withdraw(

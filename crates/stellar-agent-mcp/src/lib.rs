@@ -6,10 +6,9 @@
 //! # Module layout
 //!
 //! - [`server`]: `WalletServer` struct, `new()`, `ServerHandler` impl, and
-//!   re-exports of selected tool types and the usage resource generator.
+//!   re-exports of selected tool types.
 //! - [`transport`]: `BoundedStdioTransport`, the `build_server` / `serve`
 //!   startup seam, and the `run()` async entry point that composes them.
-//! - `resources`: MCP resource content generators (`usage_md_content`).
 //! - `tools`: per-family tool implementations (see `tools/mod.rs` for the
 //!   authoritative family list); e.g. `tools::balances`, `tools::pay`,
 //!   `tools::sep43_*`, `tools::x402_*`, `tools::toolsets`, and others.
@@ -27,8 +26,6 @@
 //! # Primary consumers
 //!
 //! - The CLI and compatibility executable — start the server through [`entry`].
-//! - `tests/mcp/resource_no_secrets.rs` — verifies resource generator output
-//!   contains no secret-shaped bytes (runtime gate).
 //! - `tests/mcp/integration.rs` — end-to-end MCP JSON-RPC protocol tests.
 //! - `tests/mcp/registry_walk.rs` — inventory registry ↔ rmcp ToolRouter parity
 //!   test.
@@ -47,12 +44,6 @@ pub use inventory;
 
 /// MCP server process startup, argument parsing, and shutdown.
 pub mod entry;
-
-/// MCP resource content generators (usage.md).
-///
-/// Crate-internal: external consumers reach `usage_md_content` via the
-/// `pub use` re-export in [`server`].
-pub(crate) mod resources;
 
 /// MCP server handler, tool registry, and `WalletServer` construction.
 pub mod server;
@@ -77,6 +68,6 @@ pub(crate) mod sequence_floor;
 /// MCP tool implementations organised by tool family.
 ///
 /// [`server`] re-exports selected tool argument and rule grammar types, the
-/// trustline cap, the duplicate-registration checker, and the usage resource
-/// generator for callers and integration tests using `stellar_agent_mcp::server`.
+/// trustline cap, and the duplicate-registration checker for callers and
+/// integration tests using `stellar_agent_mcp::server`.
 pub(crate) mod tools;

@@ -83,6 +83,7 @@ use stellar_agent_x402_identity::{
     IdentityError, resolve_and_verify_counterparty, resolve_and_verify_counterparty_authorized,
 };
 
+use super::help;
 use crate::server::WalletServer;
 use crate::tools::x402_create_payment::X402CreatePaymentArgs;
 
@@ -180,53 +181,27 @@ pub(super) fn compute_payto_anchored(pay_to: &str, accounts: &[String]) -> Payto
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct X402AuthenticatedPaymentArgs {
-    /// Base64-encoded `PAYMENT-REQUIRED` header value OR raw JSON
-    /// `PaymentRequirements` object.
-    ///
-    /// The tool tries base64-decode + JSON-parse first; falls back to direct
-    /// JSON-parse when base64 decoding fails or yields non-JSON bytes.
+    #[doc = help::payment_required!()]
     pub payment_required: String,
 
-    /// The wallet's CAIP-2 chain identifier: `"stellar:testnet"` or
-    /// `"stellar:mainnet"`. The x402 requirement `network` spells mainnet
-    /// `"stellar:pubnet"`; this argument does not.
-    ///
-    /// Validated against the active profile after the payment requirements:
-    /// invalid requirements answer their own `x402.*` code first. A mismatch
-    /// returns a JSON-RPC `ErrorData` before policy evaluation.
+    #[doc = help::x402_chain_id!()]
     pub chain_id: String,
 
-    /// Operator-supplied home domain for SEP-10 counterparty identity
-    /// verification (e.g. `"testanchor.stellar.org"`).
-    ///
-    /// The gate resolves `stellar.toml` for this domain, extracts
-    /// `WEB_AUTH_ENDPOINT` + `SIGNING_KEY`, verifies the SSRF bind,
-    /// and runs the SEP-10 ephemeral challenge/response.
-    ///
-    /// Any failure aborts BEFORE `create_payment` is called.
+    // A failure of the sign-in stops the call before a payment is built. The key of the sign-in is
+    // made for one call and is not the key that pays.
+    #[doc = "Domain of the server that is paid, in lowercase ASCII, from the owner: \
+        `testanchor.stellar.org`. The wallet signs in there first."]
     pub home_domain: String,
 
-    /// Optional signer address (G-strkey).
-    ///
-    /// When provided must match the active signer enrolled in the profile.
+    #[doc = help::signer_address!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
 
-    /// Wallet-issued approval nonce from the queueing call's `data.approval` block.
-    ///
-    /// Supply it when the policy requires approval, on either network. The
-    /// wallet reads the recorded approval and verifies it, the approved payment
-    /// intent and the home domain before the SEP-10 authentication.
-    /// An undecided, altered or expired approval returns
-    /// `policy.approval_required`, a rejected one `policy.approval_rejected`,
-    /// and a spent one `policy.approval_consumed`.
+    #[doc = help::repeat_approval_nonce!()]
     #[serde(default)]
     pub approval_nonce: Option<String>,
 
-    /// Business id naming this value operation: 1 to 64 printable ASCII
-    /// characters, no space. Required on protected profiles, where the same id
-    /// resumes or replays the operation. Standard testnet validates and
-    /// echoes a supplied id.
+    #[doc = help::business_id!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub business_id: Option<String>,
 }
@@ -388,29 +363,15 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_x402_authenticated_payment",
-        description = "Authenticate with a counterparty via SEP-10 and construct an x402 v2 \
-                       PAYMENT-SIGNATURE payload. Runs local checks and the primary endpoint \
-                       identity, payee protocol, and operational readiness checks under the \
-                       shared 30-second pre-send budget BEFORE running the \
-                       SEP-10 identity gate (home_domain → stellar.toml → WEB_AUTH_ENDPOINT + \
-                       SIGNING_KEY → SSRF bind → ephemeral challenge/response → JWT), then \
-                       admits the payment and constructs it with cross-check witness, bounded \
-                       signed re-simulation under the profile submit timeout and fixed send-by \
-                       bound, and wall-clock release checks. Any readiness or identity-gate \
-                       failure aborts BEFORE the payment is built or admitted. \
-                       When policy requires approval, the first call returns an approval block, \
-                       signs nothing, and runs no SEP-10. \
-                       Repeat the call with approval_nonce. \
-                       Protected payments require business_id. \
-                       Returns { paymentSignature, authorization (Bearer JWT for Authorization header), \
-                       payer, asset, amount, payTo, home_domain, network, payto_anchored, \
-                       cross_check }. \
-                       payto_anchored is \"anchored\" | \"not_anchored\" | \"unknown\": whether payTo \
-                       appears in the verified domain's stellar.toml ACCOUNTS list. \
-                       not_anchored is a display warning only — the tool does NOT deny on it. \
-                       RPC URL and passphrase come from the active profile (never from input). \
-                       The SEP-10 ephemeral key is NOT the payment signer. \
-                       read_only_hint=false; destructive_hint=false.",
+        description = concat!(
+            "Sign an x402 payment after a sign-in at home_domain (SEP-10) that proves whose server \
+            it is. Without that need use stellar_x402_create_payment. Repeat the HTTP request once \
+            with paymentSignature as the PAYMENT-SIGNATURE header and authorization as the \
+            Authorization header; keep both secret. payto_anchored not_anchored means that the \
+            domain does not list the recipient as its account: ask the owner before you send the \
+            request. Read the reply with stellar_x402_parse_receipt. ",
+            help::x402_payment!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn stellar_x402_authenticated_payment(

@@ -188,12 +188,12 @@ A request with a complete `_meta` and an offered version is served without
 A JSON-RPC response or error as the first message ends the session without a
 stdout answer, and the server exits 1. Restart the server and start again.
 
-List the tools and the resources, and read one resource:
+List the tools and the resources, and read one resource by a URI from the list:
 
 ```json
 {"jsonrpc": "2.0", "id": 7, "method": "tools/list"}
 {"jsonrpc": "2.0", "id": 8, "method": "resources/list"}
-{"jsonrpc": "2.0", "id": 9, "method": "resources/read", "params": {"uri": "mcp-resource://usage.md"}}
+{"jsonrpc": "2.0", "id": 9, "method": "resources/read", "params": {"uri": "mcp-resource://profiles/<name>"}}
 ```
 
 Then send these five tool requests, one per line and one at a time:
@@ -1764,9 +1764,8 @@ call under another `business_id`; present the approval under the
 
 ## Resources
 
-The server exposes three MCP resources; none contains a secret.
+The server exposes two kinds of MCP resources; none contains a secret.
 
-- `mcp-resource://usage.md`: tool usage documentation.
 - `mcp-resource://profiles/<name>`: non-secret profile metadata (chain id, the RPC
   endpoint as scheme, host, and port, network passphrase, `mcp_disabled`,
   `halted` and `halted_at` from the halt marker, and the cross-check threshold

@@ -45,6 +45,7 @@ use stellar_agent_stablecoin::{
     resolve::{ResolvedAsset, parse_denomination_input, resolve_denomination},
 };
 
+use super::help;
 use crate::server::WalletServer;
 use crate::tools::common::{
     APPROVAL_TTL_MS, DEFAULT_NONCE_TTL_MS, DispatchOutcome, commit_path_error_result,
@@ -97,44 +98,26 @@ use crate::tools::common::{
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarTrustlineArgs {
-    /// CAIP-2 chain identifier: `stellar:testnet` or `stellar:mainnet`.
-    ///
-    /// Must match the loaded profile's `chain_id`.
+    #[doc = help::chain_id!()]
     pub chain_id: String,
 
-    /// G-strkey of the account that will hold the trustline.
-    ///
-    /// Must exist on-chain and hold sufficient XLM for the transaction fee.
+    /// G address of the wallet's account that holds the trustline and pays the fee.
     pub from: String,
 
-    /// Asset descriptor (denomination input).
-    ///
-    /// Grammar:
-    /// - `"USDC"` — bare code, resolved via pin table.
-    /// - `"USDC:G…ISSUER"` — explicit code+issuer.
-    ///   The code is case-sensitive.
-    /// - `"C…"` (56-char) — SAC address (deferred; returns a typed error).
+    #[doc = "`CODE:G...` with the address of the issuer, or only the code for an issuer that the \
+        wallet knows, such as `USDC`. Upper and lower case differ. A C address is refused."]
     pub asset: String,
 
-    /// Optional explicit trustline limit in stroops, decimal-string encoded.
-    ///
-    /// `null` or absent → the Stellar protocol default (`i64::MAX`, unlimited).
-    /// `"0"` removes the trustline, also of an asset the tool refuses to open.
-    /// Accepted range is `0..=i64::MAX`
-    /// (a client-side tightening over the raw `ChangeTrustOp.limit` field,
-    /// which is a signed `i64`: a negative limit is always refused
-    /// server-side, so this rejects it earlier, at the wallet boundary,
-    /// with a clearer error). A raw JSON number is rejected by the schema.
+    // The range is 0 to `i64::MAX`; a negative limit refuses here instead of at the network.
+    #[doc = "Most that the account may hold, as a whole number in a string at 10000000 to one \
+        unit. Leave out for no limit. `\"0\"` removes the trustline and needs `CODE:G...`."]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_stroops: Option<String>,
 
-    /// Classic fee per operation: `<stroops>`, `auto`, or `auto:pNN`.
+    #[doc = help::fee!()]
     #[serde(default, rename = "fee", skip_serializing_if = "Option::is_none")]
     pub classic_base: Option<String>,
-    /// Business id naming this value operation: 1 to 64 printable ASCII
-    /// characters, no space. Required on a protected profile, where a retry
-    /// with the same id returns the stored operation. Standard testnet
-    /// validates and echoes a supplied id.
+    #[doc = help::business_id!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub business_id: Option<String>,
 }
@@ -160,44 +143,35 @@ pub struct StellarTrustlineArgs {
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarTrustlineCommitArgs {
-    /// CAIP-2 chain identifier (same as simulate step).
+    #[doc = help::as_in_preparation!()]
     pub chain_id: String,
 
-    /// G-strkey of the account that will hold the trustline (same as simulate).
+    #[doc = help::as_in_preparation!()]
     pub from: String,
 
-    /// Base64-url-no-pad nonce returned by the simulate step.
-    ///
-    /// HMAC-verified against `envelope_xdr`, `expires_at_unix_ms`, and the
-    /// registered commit tool name before signing. A protected commit of an
-    /// intent stored under `business_id` needs none of the three fields; every
-    /// other commit requires them.
+    #[doc = help::nonce!()]
     #[serde(default)]
     pub nonce: Option<String>,
 
-    /// Unix timestamp (milliseconds) at which the nonce expires.
+    #[doc = help::expires_at_unix_ms!()]
     #[serde(default)]
     pub expires_at_unix_ms: Option<u64>,
 
-    /// Base64 XDR envelope returned by the simulate step.
-    ///
-    /// On the nonce route this supplies the asset, issuer and limit. A decode
-    /// failure returns `simulation.divergence`. A stored commit uses its intent.
-    /// After compaction an absent or unmatched envelope returns
-    /// `operation.business_id_conflict`.
+    // A stored commit takes both from the stored operation. Once that record is reduced to its
+    // digest, only this envelope can prove the same terms; without it the commit refuses with
+    // `operation.business_id_conflict`.
+    #[doc = concat!(
+        help::envelope_xdr!(),
+        " The asset and the limit come from it.",
+    )]
     #[serde(default)]
     pub envelope_xdr: Option<String>,
 
-    /// Wallet-issued approval nonce from the simulate-step `approval` block.
-    ///
-    /// Required when the simulate step returned an `approval` block. On
-    /// protected profiles a supplied nonce is verified under `Allow` too.
+    #[doc = help::approval_nonce!()]
     #[serde(default)]
     pub approval_nonce: Option<String>,
 
-    /// The preparation's business id. Required on a protected profile.
-    /// A different id refuses with
-    /// `operation.business_id_mismatch`.
+    #[doc = help::as_in_preparation!()]
     #[serde(default)]
     pub business_id: Option<String>,
 }
@@ -451,19 +425,14 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_trustline",
-        description = "Build a ChangeTrust transaction envelope and mint a single-use nonce \
-                       (simulate step). Resolves the denomination, fetches live issuer flags, \
-                       checks clawback consent and available XLM for the fee, and returns \
-                       {envelope_xdr, nonce, expires_at_unix_ms, preview}. \
-                       The result carries operational {latest_ledger, close_time_unix, \
-                       close_lag_seconds}, the endpoint ledger the readiness check observed. \
-                       The approval response includes profile and chain_id. \
-                       A matching balance_floor rule adds an endpoint readiness \
-                       check and an operating account read. \
-                       For an envelope commit, pass the envelope, expiry and nonce to stellar_trustline_commit. \
-                       USDT is refused, except that limit_stroops \"0\" removes a held line \
-                       named as CODE:ISSUER, also of an asset the wallet refuses to open. \
-                       destructive_hint=false; read_only_hint=false.",
+        description = concat!(
+            "Prepare a trustline, which the wallet's account needs before it can hold an issued \
+            asset; or change its limit, or remove it. Nothing is signed or sent. Commit with \
+            stellar_trustline_commit. The wallet opens no trustline for USDT. \
+            trustline.clawback_opt_in_required means that the issuer can take the asset back: give \
+            the owner the message, and prepare again once they have agreed. ",
+            help::prepared!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn stellar_trustline(
@@ -476,8 +445,8 @@ impl WalletServer {
         if let Err(result) = self.payment_admission(CheckedConsumer::McpTrustline) {
             return Ok(result);
         }
-        // ── Parse limit_stroops (0..=i64::MAX; see the field rustdoc for the
-        // client-side lower-bound tightening) ─────────────────────────────
+        // ── Parse limit_stroops (0..=i64::MAX; see the comment on the field
+        // for the lower bound) ─────────────────────────────
         let limit_stroops = crate::tools::amount_wire::parse_stroops_i64_opt_field(
             "limit_stroops",
             args.limit_stroops.as_deref(),
@@ -724,27 +693,10 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_trustline_commit",
-        description = "Sign and submit a ChangeTrust transaction (commit step). \
-                       On a protected profile, ok:true and ledger describe the primary endpoint observation; \
-                       the receipt stays unresolved until checked stellar_transaction_status recovery. \
-                       An unresolved source and sequence refuses before signing with \
-                       submission.tx_already_submitted and the blocking transaction hash. \
-                       Takes the nonce, expires_at_unix_ms, and envelope_xdr returned \
-                       by stellar_trustline. A protected commit of an intent stored under \
-                       business_id needs none of the three and rebuilds the envelope from \
-                       that intent at the prepared fee. After compaction, supply the envelope \
-                       to compare terms or query stellar_transaction_status. Every \
-                       other commit requires them and verifies the nonce. Also pass \
-                       approval_nonce when the simulate step returned an approval block. Pass business_id on a protected profile. Checks \
-                       the envelope and issuer consent under current policy, \
-                       obtains the cross-check witness, signs via keyring, and submits. \
-                       A matching balance_floor rule adds an endpoint readiness \
-                       check and an operating account read. \
-                       Returns {tx_hash, ledger, cross_check}. \
-                       On submission.tx_timeout the outcome is unknown: pass \
-                       error.details.tx_hash to stellar_transaction_status, and never \
-                       resubmit. \
-                       destructive_hint=true; read_only_hint=false.",
+        description = concat!(
+            "Sign and send the trustline change that stellar_trustline prepared. ",
+            help::commit!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn stellar_trustline_commit(

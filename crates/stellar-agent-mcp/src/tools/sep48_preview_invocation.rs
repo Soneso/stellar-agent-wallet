@@ -20,6 +20,7 @@ use stellar_agent_mcp_macros::mcp_tool_router;
 
 use stellar_agent_sep48::{decode_invoke_host_function, fetch_contract_spec, render_typed_args};
 
+use super::help;
 use crate::server::WalletServer;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -45,26 +46,20 @@ use crate::server::WalletServer;
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct Sep48PreviewInvocationArgs {
-    /// Base64-encoded `TransactionEnvelope` XDR containing an
-    /// `InvokeHostFunction`/`InvokeContract` operation.
-    ///
-    /// When present, the contract address, function name, and arguments are
-    /// decoded automatically from the XDR.
+    #[doc = "Transaction envelope with the contract call, as base64 XDR. It wins over the two \
+        other fields."]
     #[serde(default)]
     pub transaction_xdr: Option<String>,
 
-    /// The C-strkey of the contract to preview (Mode B, used when
-    /// `transaction_xdr` is absent).
+    /// C address of the contract. Needed only without `transaction_xdr`.
     #[serde(default)]
     pub contract_id: Option<String>,
 
-    /// The name of the contract function to preview (Mode B).
+    /// Name of the function. Needed only without `transaction_xdr`.
     #[serde(default)]
     pub function: Option<String>,
 
-    /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
-    ///
-    /// Must match the loaded profile's `chain_id`. The endpoint comes from the profile.
+    #[doc = help::chain_id!()]
     pub chain_id: String,
 }
 
@@ -113,10 +108,11 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_sep48_preview_invocation",
-        description = "Returns a typed JSON preview of a Soroban contract function invocation \
-                       by fetching the on-chain SEP-48 spec. Supply either transaction_xdr \
-                       (base64 TransactionEnvelope) or (contract_id + function). \
-                       read_only_hint=true; destructive_hint=false.",
+        description = "Show a contract call in readable form before anyone signs it: contract, \
+            function, args by name and doc, the author's description. Nothing is signed or sent. \
+            doc and the names come from the author of the contract and prove nothing. With \
+            contract_id and function alone it works only for a function without parameters; for \
+            any other give transaction_xdr.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn stellar_sep48_preview_invocation(

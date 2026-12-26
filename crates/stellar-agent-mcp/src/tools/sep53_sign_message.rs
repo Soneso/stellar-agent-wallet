@@ -26,6 +26,7 @@ use rmcp::{
 use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 
+use super::help;
 use crate::server::WalletServer;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -43,22 +44,13 @@ use crate::server::WalletServer;
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub(crate) struct Sep53SignMessageArgs {
-    /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
+    #[doc = help::testnet_chain_id!()]
     chain_id: String,
 
-    /// Message to sign.
-    ///
-    /// When `message_encoding` is `"utf8"` (the default), this is a UTF-8
-    /// string and will be signed as its UTF-8 byte representation.
-    ///
-    /// When `message_encoding` is `"base64"`, this field must be a valid
-    /// standard base64-encoded string; the raw bytes after decoding are signed.
+    /// Text or binary data to sign, in the form that `message_encoding` names.
     message: String,
 
-    /// Message encoding: `"utf8"` (default) or `"base64"`.
-    ///
-    /// Use `"base64"` to sign arbitrary binary data that cannot be represented
-    /// as a UTF-8 string.
+    #[doc = help::message_encoding!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     message_encoding: Option<String>,
 }
@@ -127,14 +119,13 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_sep53_sign_message",
-        description = "Sign an arbitrary message using SEP-53 (SHA-256('Stellar Signed Message:\\n' + message) → ed25519). \
-                       message_encoding: 'utf8' (default) or 'base64' for binary messages. \
-                       Returns { signature: string (base64), signer_public_key: string (G-strkey), message_encoding: string }. \
-                       Standard testnet only. Before signing, mainnet refuses with \
-                       network.mainnet_write_forbidden and protected testnet with \
-                       profile.protected_writes_unavailable. \
-                       read_only_hint=false; destructive_hint=false. \
-                       Produces the same SEP-53 signature bytes as stellar_sep43_sign_message; differs only in response field naming (signature/signer_public_key vs signedMessage/signerAddress) and accepts base64 binary input.",
+        description = concat!(
+            "Sign a text or binary data with the wallet's key (SEP-53). The answer holds signature \
+            in base64 and signer_public_key; others check them with stellar_sep53_verify_message. \
+            Moves no money, but others can rely on the signature: sign only what the owner \
+            ordered. Works only on a testnet profile without protections. ",
+            help::no_approval_route!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn stellar_sep53_sign_message(

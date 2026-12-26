@@ -13,6 +13,7 @@ use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_mcp_macros::mcp_tool_router;
 use stellar_agent_sep43::Sep43Error;
 
+use super::help;
 use crate::server::WalletServer;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -35,12 +36,7 @@ use crate::server::WalletServer;
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 struct Sep43GetAddressArgs {
-    /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
-    ///
-    /// Optional per SEP-43 `getAddress` chain-agnostic semantics
-    /// (`sep-0043.md:57-61`).  When `None`, the active profile's chain is
-    /// used.  When `Some`, must match the chain configured in the active
-    /// profile.
+    #[doc = help::optional_chain_id!()]
     #[serde(default)]
     chain_id: Option<String>,
 }
@@ -87,9 +83,8 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_sep43_get_address",
-        description = "Returns the active wallet address (SEP-43 getAddress). \
-                       Returns { address: string }. \
-                       read_only_hint=true; destructive_hint=false.",
+        description = "Get the G address of the wallet's account. Use it wherever a tool asks for \
+            the wallet's account, and with stellar_balances to see what the wallet holds.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn stellar_sep43_get_address(

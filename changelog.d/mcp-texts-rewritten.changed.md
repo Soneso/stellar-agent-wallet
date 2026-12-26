@@ -1,0 +1,1 @@
+- The MCP tool descriptions, field descriptions and server instructions are shorter. They tell an agent which tool to pick, how to fill its fields, and what to do with each answer, an open outcome included. The resource `mcp-resource://usage.md` is removed; reading it returns `resource_not_found`.

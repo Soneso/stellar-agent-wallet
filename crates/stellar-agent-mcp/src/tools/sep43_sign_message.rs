@@ -13,6 +13,7 @@ use rmcp::{
 use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 
+use super::help;
 use crate::server::WalletServer;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -30,25 +31,19 @@ use crate::server::WalletServer;
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct Sep43SignMessageArgs {
-    /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
+    #[doc = help::testnet_chain_id!()]
     chain_id: String,
 
-    /// UTF-8 message string to sign.
-    ///
-    /// Must be non-empty. Signed with the SEP-53 prefixed digest
-    /// `SHA-256("Stellar Signed Message:\n" ‖ message)`.
+    /// Text to sign, not empty.
     message: String,
 
-    /// Optional network passphrase; if provided, must match the active profile.
-    ///
-    /// Acts as a caller-intent validation gate. The passphrase is not mixed into
-    /// the signed bytes; message signing is network-independent per SEP-43 v1.2.1.
+    // The passphrase is no part of what is signed: message signatures are the same on every
+    // network.
+    #[doc = help::network_passphrase!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     network_passphrase: Option<String>,
 
-    /// Optional signer address (G-strkey).
-    ///
-    /// If provided, must match the active signer enrolled in the profile.
+    #[doc = help::signer_address!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     address: Option<String>,
 }
@@ -101,13 +96,14 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_sep43_sign_message",
-        description = "Sign an arbitrary UTF-8 message (SEP-43 signMessage). \
-                       Signs the SEP-53 prefixed digest SHA-256('Stellar Signed Message:\\n' + message). \
-                       Returns { signedMessage: string (base64), signerAddress: string }. \
-                       Standard testnet only. Before signing, mainnet refuses with \
-                       network.mainnet_write_forbidden and protected testnet with \
-                       profile.protected_writes_unavailable. \
-                       read_only_hint=false; destructive_hint=false.",
+        description = concat!(
+            "Sign a text for an app that uses SEP-43, for example to prove who owns the wallet's \
+            account. signedMessage is the signature in base64. For binary data use \
+            stellar_sep53_sign_message; the signature of a text is the same there. Moves no money, \
+            but others can rely on the signature: sign only what the owner ordered. Works only on \
+            a testnet profile without protections. ",
+            help::no_approval_route!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn stellar_sep43_sign_message(

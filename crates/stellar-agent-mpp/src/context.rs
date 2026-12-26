@@ -22,14 +22,20 @@ const SHA256_DIGEST_BYTES: usize = SHA256_HEX_LEN / 2;
 /// group of three bytes as four characters.
 const SHA256_BASE64_LEN: usize = SHA256_DIGEST_BYTES.div_ceil(3) * 4;
 
-/// Normalized HTTP request context bound into an MPP authorization.
+/// The HTTP request that the payment is for.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, schemars::JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpRequestContext {
+    /// Scheme and host of the server, without a path or a final slash: `https://shop.example`.
     origin: String,
+    /// Method of the paid request in capitals, for example `GET`.
     http_method: String,
+    /// Full address of the paid request, on the same origin and without a fragment.
     canonical_resource: String,
+    #[doc = "`sha-256=` and the base64 SHA-256 of the request body. Leave out for a request \
+        without a body."]
     content_digest: Option<String>,
+    /// SHA-256 of the `Idempotency-Key` header, in lowercase hex. May be missing.
     idempotency_key_hash: Option<String>,
 }
 
@@ -136,7 +142,7 @@ impl HttpRequestContext {
     }
 }
 
-/// MCP operation family bound into an MPP authorization.
+/// Kind of an MCP request.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, schemars::JsonSchema, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum McpOperationKind {
@@ -148,13 +154,18 @@ pub enum McpOperationKind {
     Prompt,
 }
 
-/// Normalized MCP request context bound into an MPP authorization.
+/// The MCP request that the payment is for.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, schemars::JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpRequestContext {
+    /// Stable name of the MCP server that demands the payment.
     server_identity: String,
+    /// Kind of the paid request.
     operation: McpOperationKind,
+    /// Name of the tool or prompt, or address of the resource.
     target: String,
+    #[doc = "SHA-256 in lowercase hex of the canonical JSON `{\"present\":true,\"value\":PARAMS}`, \
+        or of `{\"present\":false}` for a request without parameters."]
     params_digest: String,
 }
 

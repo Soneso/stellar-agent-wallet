@@ -11,6 +11,7 @@ use rmcp::{
 use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 
+use super::help;
 use crate::server::WalletServer;
 use stellar_agent_network::friendbot::{default_friendbot_url, validate_friendbot_url};
 
@@ -32,27 +33,17 @@ use stellar_agent_network::friendbot::{default_friendbot_url, validate_friendbot
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarFriendbotArgs {
-    /// CAIP-2 chain identifier.
-    ///
-    /// Only `stellar:testnet` succeeds. A testnet profile with mainnet-equivalent
-    /// protections returns `profile.protected_writes_unavailable`. A mainnet profile on the Noop engine
-    /// returns `policy.engine_required`. On V1 without write evidence, it
-    /// returns `network.mainnet_write_forbidden`. Even if policy allows the
-    /// call, the URL check or `network.friendbot_mainnet_forbidden` stops it.
+    // A mainnet profile keeps its own refusals: the policy first, then the check of the URL and
+    // `network.friendbot_mainnet_forbidden`.
+    #[doc = help::testnet_chain_id!()]
     pub chain_id: String,
 
-    /// Stellar account G-strkey (ed25519 public key, 56 characters).
-    ///
-    /// Example: `GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN`
+    /// G address of the account to fund; an M address is refused.
     pub account_id: String,
 
-    /// Optional override for the Friendbot endpoint URL.
-    ///
-    /// When `None`, the default URL for the resolved chain is used
-    /// (`https://friendbot.stellar.org` for testnet).
-    /// When `Some`, the URL is validated against the production allow-list
-    /// (`ALLOWED_FRIENDBOT_HOSTS`).  Non-allowlisted URLs are rejected with
-    /// `invalid_params`.
+    // Every URL passes the allow-list `ALLOWED_FRIENDBOT_HOSTS`; the tool has no way around it.
+    #[doc = "Another Friendbot of the Stellar Development Foundation; other hosts are refused. \
+        Leave out for `https://friendbot.stellar.org`."]
     pub friendbot_url: Option<String>,
 }
 
@@ -116,16 +107,11 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_friendbot",
-        description = "Fund a testnet account via the Stellar Friendbot HTTP endpoint. \
-                       Only `stellar:testnet` succeeds. A testnet profile with mainnet-equivalent \
-                       protections returns `profile.protected_writes_unavailable`. \
-                       A mainnet profile on the Noop engine \
-                       returns `policy.engine_required`. On V1 without write evidence, it returns \
-                       `network.mainnet_write_forbidden`. Even if policy allows the call, the URL \
-                       check or `network.friendbot_mainnet_forbidden` stops it. \
-                       Returns the same JSON envelope as \
-                       `stellar-agent friendbot --account <G>`. \
-                       read_only_hint=false; destructive_hint=true.",
+        description = "Create a test account and give it test XLM, which has no value. Works \
+            only on a testnet profile without protections. It acts at once, also where a rule asks \
+            for an approval. To create an account with money of the wallet, use \
+            stellar_create_account. The answer holds tx_hash. After an error read stellar_balances \
+            before you try again: the account may already have its money.",
         annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn stellar_friendbot(

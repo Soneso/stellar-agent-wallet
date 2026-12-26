@@ -9,6 +9,7 @@
 //!
 //! - `common`: shared constants, `ToolCatalogueAdapter`, dispatch helpers, and
 //!   `build_tool_registry`.
+//! - `help`: texts that several tools and fields share.
 //! - `balances`: `stellar_balances` tool (read-only).
 //! - `friendbot`: `stellar_friendbot` tool (testnet-only, destructive).
 //! - `create_account`: `stellar_create_account` and
@@ -46,6 +47,7 @@ pub(crate) mod common;
 pub(crate) mod create_account;
 pub(crate) mod fee_stats;
 pub(crate) mod friendbot;
+mod help;
 mod message_signing;
 pub(crate) mod mpp;
 pub(crate) mod pay;

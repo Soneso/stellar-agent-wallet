@@ -74,6 +74,7 @@ use stellar_agent_mcp_macros::mcp_tool_router;
 use stellar_agent_network::policy_state::{OperationProjection, StatusSelectors};
 use stellar_agent_network::submission_flow::{self, StatusFailure, StatusRequest, is_tx_hash};
 
+use super::help;
 use crate::server::WalletServer;
 use crate::tools::common::business_error_result;
 
@@ -81,25 +82,21 @@ use crate::tools::common::business_error_result;
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarTransactionStatusArgs {
-    /// CAIP-2 chain identifier: `stellar:testnet` or `stellar:mainnet`.
+    #[doc = help::chain_id!()]
     pub chain_id: String,
 
-    /// The transaction hash to reconcile, 64 lowercase hex characters. This is
-    /// the `details.tx_hash` a `submission.tx_timeout` response carries.
-    /// Optional when `business_id` is given.
+    #[doc = "64 lowercase hex characters, such as `error.details.tx_hash` of a failed call. May be \
+        missing when `business_id` is given."]
     #[serde(default)]
     pub tx_hash: Option<String>,
 
-    /// The business id of a retained operation to report, on either network.
-    /// With `tx_hash`, both must name the same operation. An unknown id gives
-    /// `operation.unknown`.
+    #[doc = "Name of the operation to look up. May be missing when `tx_hash` is given; when both \
+        are given, they must name one operation."]
     #[serde(default)]
     pub business_id: Option<String>,
 
-    /// Starts one new bounded recovery run for a stopped protected attempt,
-    /// also before its retry time or after its runs are exhausted.
-    /// The run collects evidence only and never sends a transaction.
-    /// Defaults to false.
+    #[doc = "`true` starts one new round of checks for an operation of a protected profile whose \
+        checks have stopped. It never sends anything. Default: false."]
     #[serde(default)]
     pub retry_recovery: bool,
 }
@@ -117,47 +114,16 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_transaction_status",
-        description = "Reconcile one submitted transaction against the chain and update the \
-                       wallet's record of it. Pass the tx_hash from a submission.tx_timeout \
-                       response. Every wallet-owned mainnet or protected testnet transaction \
-                       stays UNKNOWN without a checked decision, including without \
-                       enablement or an operation record. \
-                       An ordinary testnet transaction, recorded or not, and an unrecorded hash \
-                       use the primary status answer. Claims \
-                       without a receipt and cleared exposures use the same checked recovery; \
-                       operator clear never proves sequence release or permits business-ID retry. \
-                       Endpoint success, failure, and absence are reports. Possible \
-                       spending remains charged through the later of the signed deadline and \
-                       the first success observation, plus every affected window; untimed \
-                       exposure requires explicit operator acknowledgement. \
-                       Accounting expiry leaves the outcome unknown, records \
-                       submission.accounting_expired in record.release_code of a pending or \
-                       ambiguous record, keeps any other status and code, and writes no failed \
-                       value-action row. record is display data: settlement_evidence is \
-                       unavailable, and settlement_decision_id only locates an accounting \
-                       decision. A hold that remains is returned as \
-                       reservation {envelope_hash, operator_required}; operator_required means no \
-                       endpoint answer resolves it. A time-bounded hold still ends at its \
-                       accounting horizon; otherwise only the operator's tx receipt clear \
-                       resolves it, with --acknowledge-unbounded as well for an untimed hold. \
-                       For managed mainnet and protected testnet attempts, recovery carries \
-                       each attempt's typed result (Included, NeverApplicable or NeedsEvidence), \
-                       retry class, earliest_retry_ms and next_action. retry_recovery (default \
-                       false) starts one new bounded evidence run for a stopped protected \
-                       attempt, also before its retry time or after RetriesExhausted; it \
-                       never resubmits and authorizes no successor. \
-                       Select by tx_hash, business_id, or both naming one operation; neither \
-                       gives validation.usage_error. On either network an unknown business_id \
-                       gives operation.unknown, operation carries the stored state, attempts, \
-                       last transition, hold and result (null for an unrecorded hash), and \
-                       recovery.subject identifies retained transactions without an operation. \
-                       A business_id without an exposed hash reads no network. Protected \
-                       settlement requires fresh enablement and policy evidence. \
-                       This is the only way to resolve a timed-out submission: never \
-                       re-simulate or resubmit, because \
-                       the transaction may still apply and its sequence may already be spent. \
-                       read_only_hint=false (the wallet's record changes); the call moves no \
-                       value. destructive_hint=false.",
+        description = "Find out what became of a transaction that the wallet sent. Call it when an \
+            outcome is open. chain_status SUCCESS or FAILED is the outcome; \
+            FAILED moved no money but the fee. NOT_FOUND is final only when recovery says \
+            NeverApplicable: the transaction can no longer go through. Any other NOT_FOUND and \
+            UNKNOWN are open: never send again. null: no hash is known; read operation.state. \
+            While it is open, next_action in recovery says what to do. Wait: ask again after \
+            earliest_retry_ms. RetryRecovery: ask with retry_recovery true. EvidenceRequired: tell \
+            the owner; the setup of the profile can be incomplete. TargetedStatus or none: ask \
+            again later. When reservation.operator_required is true, only the owner can resolve \
+            it: tell them.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn stellar_transaction_status(

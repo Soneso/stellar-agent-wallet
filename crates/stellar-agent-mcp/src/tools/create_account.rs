@@ -11,6 +11,7 @@ use rmcp::{
 use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 
+use super::help;
 use crate::server::WalletServer;
 use crate::tools::common::{
     APPROVAL_TTL_MS, ClassicCommit, DEFAULT_NONCE_TTL_MS, DispatchOutcome, ToolError,
@@ -68,36 +69,23 @@ const COMMIT_TOOL: &str = "stellar_create_account_commit";
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarCreateAccountArgs {
-    /// CAIP-2 chain identifier: `stellar:testnet` or `stellar:mainnet`.
-    ///
-    /// Must match the loaded profile's `chain_id`.
+    #[doc = help::chain_id!()]
     pub chain_id: String,
 
-    /// G-strkey of the source (funding) account.
-    ///
-    /// This account pays the starting balance and the transaction fee.
-    /// Must exist on the selected network.
+    #[doc = help::source!()]
     pub source: String,
 
-    /// G-strkey of the destination (new) account to create.
-    ///
-    /// Must not yet exist on the network.
+    /// G address of the new account, from the owner. It must not exist yet.
     pub destination: String,
 
-    /// Starting balance for the new account, with explicit unit suffix.
-    ///
-    /// Example: `"1 XLM"`, the least amount: two base reserves.  The
-    /// `McpAmountArgument` wrapper enforces the unit label at the
-    /// deserialization boundary.
+    // The least amount is two base reserves.
+    /// XLM that the new account receives, with its unit. At least `1 XLM`.
     pub starting_balance: McpAmountArgument,
 
-    /// Classic fee per operation: `<stroops>`, `auto`, or `auto:pNN`.
+    #[doc = help::fee!()]
     #[serde(default, rename = "fee", skip_serializing_if = "Option::is_none")]
     pub classic_base: Option<String>,
-    /// Business id naming this value operation: 1 to 64 printable ASCII
-    /// characters, no space. Required on a protected profile, where a retry
-    /// with the same id returns the stored operation. Standard testnet
-    /// validates and echoes a supplied id.
+    #[doc = help::business_id!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub business_id: Option<String>,
 }
@@ -139,60 +127,35 @@ pub struct StellarCreateAccountArgs {
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarCreateAccountCommitArgs {
-    /// CAIP-2 chain identifier: `stellar:testnet` or `stellar:mainnet`.
+    #[doc = help::as_in_preparation!()]
     pub chain_id: String,
 
-    /// G-strkey of the source (funding) account (same as simulate step).
-    ///
-    /// A source other than the one of `envelope_xdr` returns
-    /// `simulation.divergence` before any request.
+    #[doc = help::as_in_preparation!()]
     pub source: String,
 
-    /// G-strkey of the destination (new) account (same as simulate step).
+    #[doc = help::as_in_preparation!()]
     pub destination: String,
 
-    /// Starting balance for the new account (same as simulate step).
-    ///
-    /// Re-used to re-build the envelope for the divergence check.
+    #[doc = help::as_in_preparation!()]
     pub starting_balance: McpAmountArgument,
 
-    /// Base64-url-no-pad nonce returned by the simulate step.
-    ///
-    /// HMAC-verified against `envelope_xdr`, `expires_at_unix_ms`, and the
-    /// registered commit tool name before signing. A protected commit of an
-    /// intent stored under `business_id` needs none of the three fields; every
-    /// other commit requires them.
+    #[doc = help::nonce!()]
     #[serde(default)]
     pub nonce: Option<String>,
 
-    /// Unix timestamp (milliseconds) at which the nonce expires.
-    ///
-    /// Must match the value returned by the simulate step exactly.
+    #[doc = help::expires_at_unix_ms!()]
     #[serde(default)]
     pub expires_at_unix_ms: Option<u64>,
 
-    /// Base64 XDR envelope returned by the simulate step.
-    ///
-    /// Compared byte-for-byte to a freshly re-built envelope; mismatch returns
-    /// `simulation.divergence`.  Passed verbatim to HMAC verification.
+    #[doc = help::envelope_xdr!()]
     #[serde(default)]
     pub envelope_xdr: Option<String>,
 
-    /// Wallet-issued approval nonce from the simulate-step `approval` block.
-    ///
-    /// Required when the simulate step returned an `approval` block. On
-    /// protected profiles a supplied nonce is verified under `Allow` too.
-    /// The server reads the recorded approval, checks an ordinary one against
-    /// the envelope hash and verifies a protected one against its durable
-    /// record. An undecided, altered or expired approval returns
-    /// `policy.approval_required`. A rejected, consumed or inconsistent one
-    /// returns its own code.
+    #[doc = help::approval_nonce!()]
     #[serde(default)]
     pub approval_nonce: Option<String>,
 
-    /// The preparation's business id. Required on a protected profile.
-    /// A different id refuses with
-    /// `operation.business_id_mismatch`.
+    #[doc = help::as_in_preparation!()]
     #[serde(default)]
     pub business_id: Option<String>,
 }
@@ -400,17 +363,12 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_create_account",
-        description = "Build a CreateAccount transaction envelope and mint a single-use nonce \
-                       (simulate step). Returns {envelope_xdr, nonce, expires_at_unix_ms, \
-                       simulation}. \
-                       The result carries operational {latest_ledger, close_time_unix, \
-                       close_lag_seconds}, the endpoint ledger the readiness check observed. \
-                       The approval response includes profile and chain_id. \
-                       A matching balance_floor rule adds an endpoint readiness \
-                       check and an operating account read. \
-                       Pass all three to stellar_create_account_commit to sign \
-                       and submit; a commit of a stored protected operation leaves them out. \
-                       destructive_hint=false; read_only_hint=false.",
+        description = concat!(
+            "Prepare a new account that the wallet's account creates and gives its first XLM. \
+            Nothing is signed or sent. To pay an account that exists, use stellar_pay. Commit with \
+            stellar_create_account_commit and the same fields, but without fee. ",
+            help::prepared!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn stellar_create_account(
@@ -726,25 +684,10 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_create_account_commit",
-        description = "Sign and submit a CreateAccount transaction (commit step). \
-                       On a protected profile, ok:true and ledger describe the primary endpoint observation; \
-                       the receipt stays unresolved until checked stellar_transaction_status recovery. \
-                       An unresolved source and sequence refuses before signing with \
-                       submission.tx_already_submitted and the blocking transaction hash. \
-                       Takes the nonce, expires_at_unix_ms, and envelope_xdr returned \
-                       by stellar_create_account. A protected commit of an intent stored \
-                       under business_id needs none of the three and rebuilds the envelope \
-                       from that intent at the fee per operation of the prepared envelope; \
-                       every other commit requires them and verifies the nonce before signing. Also pass \
-                       approval_nonce when the simulate step returned an approval block. Pass business_id on a protected profile. Re-builds \
-                       the envelope, obtains the cross-check witness, signs via keyring, \
-                       and submits. A matching balance_floor rule adds an \
-                       endpoint readiness check and an operating account read. \
-                       Returns {tx_hash, ledger, cross_check}. \
-                       On submission.tx_timeout the outcome is unknown: pass \
-                       error.details.tx_hash to stellar_transaction_status, and never \
-                       resubmit. \
-                       destructive_hint=true; read_only_hint=false.",
+        description = concat!(
+            "Sign and send the account creation that stellar_create_account prepared. ",
+            help::commit!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn stellar_create_account_commit(

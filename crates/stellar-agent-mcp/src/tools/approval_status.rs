@@ -21,7 +21,7 @@ use crate::server::WalletServer;
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde", deny_unknown_fields)]
 struct ApprovalStatusArgs {
-    /// The approval nonce returned during preparation.
+    /// The `approval_nonce` of an `approval`, or the `approval_id` of an MPP preparation.
     approval_id: String,
 }
 
@@ -38,7 +38,13 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_approval_status",
-        description = "Inspect an approval by its public nonce in the active profile. Returns retained state and consent verification without consuming approval or granting signing or retry authority.",
+        description = "Ask whether the owner has decided on an approval. state pending: wait \
+            and ask again later. attested: an approval is stored; verification says whether it \
+            holds. valid true: make the call that needed it. valid false: stop and tell the owner \
+            the reason. supported false: this tool cannot check it; say so, and make the call, \
+            which checks it. rejected or revoked: stop. expired: start again with the preparation \
+            or the first call. consumed: already used; tx_hash and outcome say for what, when they \
+            are known. This tool changes nothing and cannot approve.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn stellar_approval_status(

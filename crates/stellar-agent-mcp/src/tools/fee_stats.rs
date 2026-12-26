@@ -8,6 +8,7 @@ use rmcp::{
 use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 
+use super::help;
 use crate::server::WalletServer;
 use stellar_agent_network::{
     FeeReadCompositionError, ReadClientError, ReadEndpoint, read_fee_statistics,
@@ -17,11 +18,10 @@ use stellar_agent_network::{
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarFeeStatsArgs {
-    /// CAIP-2 chain identifier: `stellar:testnet` or `stellar:mainnet`.
+    #[doc = help::chain_id!()]
     pub chain_id: String,
 
-    /// Optional Stellar RPC URL override matching an endpoint configured on the
-    /// active security profile.
+    /// One of the endpoints that the wallet's profile names. Default: its first one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rpc_url: Option<String>,
 }
@@ -38,9 +38,10 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_fee_stats",
-        description = "Fetch Stellar RPC getFeeStats. Returns classic inclusion_fee and \
-                       soroban_inclusion_fee percentile distributions. read_only_hint=true; \
-                       destructive_hint=false.",
+        description = "Read what recent transactions bid for inclusion, in stroops per operation: \
+            inclusion_fee for classic ones, such as payments, and soroban_inclusion_fee for \
+            contract calls, each with percentiles. Needed only to explain or choose a fee: the fee \
+            value `auto` reads the same numbers itself.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn stellar_fee_stats(
