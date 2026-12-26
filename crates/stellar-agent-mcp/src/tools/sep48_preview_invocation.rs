@@ -86,7 +86,7 @@ pub struct Sep48PreviewInvocationArgs {
 /// - Neither `transaction_xdr` nor (`contract_id` + `function`) are supplied.
 /// - XDR decoding fails.
 /// - The RPC credential of the profile is missing, unreadable or unusable.
-/// - The RPC is unreachable.
+/// - The RPC endpoint refuses the credential or is unreachable.
 /// - The contract has no SEP-48 spec section.
 /// - The requested function is absent from the spec.
 ///
@@ -166,7 +166,8 @@ impl WalletServer {
             Ok(e) => e,
             Err(e) => {
                 return Ok(crate::tools::common::business_error_result(
-                    "sep48.spec_fetch_failed",
+                    e.refused_credential_code()
+                        .unwrap_or("sep48.spec_fetch_failed"),
                     e.to_string(),
                 ));
             }

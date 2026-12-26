@@ -11,9 +11,11 @@
   refused as mainnet. The host decides.
 - An HTTP 401 or 403 answer to a transaction, health, ledger or simulation read
   reports `network.rpc_credential_refused`. This covers `tx status`,
-  `stellar_transaction_status`, `pool init`, and the oracle and reconciliation
-  reads of `tx receipt clear`. The first lookup of `tx receipt clear` keeps
-  `submission.not_clearable` and names the HTTP status.
+  `stellar_transaction_status`, `pool init`, `tx receipt clear`,
+  `mpp charge authorize`, `mpp settlement reconcile`,
+  `stellar_mpp_charge_prepare`, `stellar_mpp_charge_commit`,
+  `stellar_mpp_reconcile_transaction`, `stellar_sep47_discover`, and
+  `stellar_sep48_preview_invocation`.
 - A malformed transaction hash reports `validation.config_invalid`.
 - A confirmed transaction without a reported ledger stores no ledger in its
   receipt instead of ledger 0.

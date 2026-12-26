@@ -2162,7 +2162,7 @@ async fn prepare_and_commit_send_the_primary_credential() {
         .expect("set_password");
     crate::common::store_signer_identity("svc", "acct", seed);
     let mock_server = MockServer::start().await;
-    crate::common::require_rpc_credential(&mock_server).await;
+    stellar_agent_test_support::rpc_credential::require_rpc_credential(&mock_server).await;
     Mock::given(method("POST"))
         .respond_with(CreateAccountSubmitSuccessRpcResponder {
             account_key_xdr: account_ledger_key_xdr(&source_g),

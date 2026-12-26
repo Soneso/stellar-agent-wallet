@@ -76,7 +76,9 @@ through `ready` to `authorizing` in one update.
 
 Before the claim, commit checks the remaining lifetime and then reads the latest
 ledger. An expired challenge sends no request. A failed read returns
-`mpp.simulation_failed`, claims nothing and books nothing.
+`mpp.simulation_failed`, claims nothing and books nothing. In each MPP read and
+simulation an HTTP 401 or 403 answer keeps `network.rpc_credential_refused`
+(`MppError::from_read`).
 
 The approval store is closed during the ledger read, so the owner can still
 reject the charge. After the read, commit opens the store and verifies the

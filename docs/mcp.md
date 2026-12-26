@@ -1820,9 +1820,9 @@ the signature. A post-signature append failure warns and preserves the result.
 | `stellar_sep53_sign_message` | Sign a prefixed message: `SHA-256('Stellar Signed Message:\n' + message)` then ed25519; return the base64 signature and signer public key. Uses the same digest and signature bytes as SEP-43 `signMessage`. | Signs; does not submit. Refuses an overlaid or out-of-scope signer. Requires the audit chain key (refuses `audit.chain_key_unavailable` before signing) and records an `opaque_payload_signed` audit row. |
 | `stellar_sep53_verify_message` | Verify a SEP-53 base64 signature against a G-strkey public key and message. | Read-only; no keyring. |
 
-`stellar_sep47_discover` returns `sep47.discovery_failed` when it cannot read the contract Wasm. This covers an invalid address, a missing contract, a Stellar Asset Contract, an external reference without a live tag, a Wasm hash mismatch, or an RPC read error.
+`stellar_sep47_discover` returns `sep47.discovery_failed` when it cannot read the contract Wasm. This covers an invalid address, a missing contract, a Stellar Asset Contract, an external reference without a live tag, a Wasm hash mismatch, or an RPC read error. A failed read in `stellar_sep48_preview_invocation` returns `sep48.spec_fetch_failed`.
 
-`stellar_sep47_discover` and `stellar_sep48_preview_invocation` read with the RPC credential of the profile. A missing credential refuses with `auth.keyring_not_found`, and an unusable one with `network.rpc_credential_refused`. Both refuse before any request.
+`stellar_sep47_discover` and `stellar_sep48_preview_invocation` read with the RPC credential of the profile. A missing credential refuses with `auth.keyring_not_found`, and an unusable one with `network.rpc_credential_refused`. Both refuse before any request. An endpoint that answers HTTP 401 or 403 also refuses with `network.rpc_credential_refused`.
 
 An empty `supported_seps` list is a successful result. It means the tool found no usable `sep` entries, for example when metadata is absent or parsing stops before any usable entry.
 

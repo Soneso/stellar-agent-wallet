@@ -111,7 +111,7 @@ The scope table defines mainnet admission for each build configuration. Public S
 - Spec: SEP-47 (Contract Interface Discovery).
 - Capability: Discovers the SEPs a contract claims to implement by reading the `sep` entry of its `contractmetav0` metadata.
 - Side: Agent/wallet (read side). Surfaced as the `stellar_sep47_discover` MCP tool. Shipped together with SEP-48.
-- Refusals and constraints: Read-only discovery; submits nothing and modifies no chain state. A missing RPC credential of the profile refuses with `auth.keyring_not_found`, and an unusable one with `network.rpc_credential_refused`.
+- Refusals and constraints: Read-only discovery; submits nothing and modifies no chain state. A missing RPC credential of the profile refuses with `auth.keyring_not_found`, and an unusable one with `network.rpc_credential_refused`. An endpoint that answers HTTP 401 or 403 refuses with the same code.
 
 ### SEP-48: Contract Interface Specification
 
@@ -120,7 +120,7 @@ The scope table defines mainnet admission for each build configuration. Public S
 - Side: Agent/wallet (read/preview side). Surfaced as the `stellar_sep48_preview_invocation` MCP tool.
 - Refusals and constraints:
   - Does not submit transactions or modify chain state.
-  - A missing RPC credential of the profile refuses with `auth.keyring_not_found`, and an unusable one with `network.rpc_credential_refused`.
+  - A missing RPC credential of the profile refuses with `auth.keyring_not_found`, and an unusable one with `network.rpc_credential_refused`. An endpoint that answers HTTP 401 or 403 refuses with the same code.
   - Does not validate spec semantics beyond a bounded XDR parse; upstream contract specs are treated as trusted.
   - Refuses a function that declares two parameters of one name with `sep48.render_failed`.
   - The typed preview is non-authoritative display only and does not gate signing.

@@ -1209,7 +1209,8 @@ to the endpoint check. Then the verb asks the endpoint what became of the transa
 A `FAILED` answer without a held reservation is an unauthenticated report, so
 the clear proceeds on the acknowledgement. An endpoint that cannot answer is
 refused under the same code: a transaction still in flight is exactly the case
-in which an operator's decision can be wrong. For a protected exposure, every
+in which an operator's decision can be wrong. An endpoint that answers HTTP 401
+or 403 refuses with `network.rpc_credential_refused` instead. For a protected exposure, every
 mainnet one and a protected testnet one, the verb first requires the
 profile's enablement to verify once the target is selected. Without it, for
 example when the signed policy has no `[protections]` or `[mainnet]` table or the stored `rpc_url` or

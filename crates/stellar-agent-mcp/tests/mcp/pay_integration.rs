@@ -5622,7 +5622,7 @@ async fn the_gate_reconcile_client_reads_the_primary_credential() {
     install_test_nonce_key(236);
     let seed = [0x5b_u8; 32];
     let endpoint = round_trip_endpoint(seed, crate::common::EndpointNetwork::testnet()).await;
-    crate::common::require_rpc_credential(&endpoint).await;
+    stellar_agent_test_support::rpc_credential::require_rpc_credential(&endpoint).await;
     let mut profile = testnet_profile_with_rpc(&endpoint.uri());
     crate::common::bind_rpc_credential(&mut profile, ProviderRole::Primary, true);
     let mut server = WalletServer::new(profile.clone()).expect("WalletServer::new");
@@ -5654,7 +5654,7 @@ async fn the_gate_reconcile_client_reads_the_primary_credential() {
     let stored_secondary = MockServer::start().await;
     let caller_secondary = MockServer::start().await;
     for witness in [&stored_primary, &stored_secondary] {
-        crate::common::require_rpc_credential(witness).await;
+        stellar_agent_test_support::rpc_credential::require_rpc_credential(witness).await;
         Mock::given(method("POST")).respond_with(|request: &Request| {
             let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
             let result = match body["method"].as_str().unwrap() {
@@ -5803,7 +5803,7 @@ async fn prepare_and_commit_send_the_primary_credential() {
         .expect("set_password");
     crate::common::store_signer_identity("svc", "acct", seed);
     let mock_server = MockServer::start().await;
-    crate::common::require_rpc_credential(&mock_server).await;
+    stellar_agent_test_support::rpc_credential::require_rpc_credential(&mock_server).await;
     Mock::given(method("POST"))
         .respond_with(PaySubmitSuccessRpcResponder {
             account_key_xdr: account_ledger_key_xdr(&source_g),

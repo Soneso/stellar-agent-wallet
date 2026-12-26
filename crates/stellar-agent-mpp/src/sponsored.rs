@@ -54,7 +54,8 @@ pub trait SponsoredRpc: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns a bounded, redacted simulation error.
+    /// Returns `network.rpc_credential_refused` when the endpoint refuses the
+    /// credential, and a bounded, redacted simulation error otherwise.
     async fn simulate(
         &self,
         envelope: &TransactionEnvelope,
@@ -92,14 +93,14 @@ impl SponsoredRpc for StellarSponsoredRpc {
         self.client
             .simulate_transaction_envelope(envelope)
             .await
-            .map_err(|_error| simulation_error())
+            .map_err(|error| MppError::from_read(&error, simulation_error))
     }
 
     async fn latest_ledger(&self) -> Result<u32, MppError> {
         self.client
-            .latest_ledger_within(operational::readiness_deadline())
+            .read_latest_ledger(operational::readiness_deadline())
             .await
-            .map_err(|_error| simulation_error())
+            .map_err(|error| MppError::from_read(&error, simulation_error))
     }
 }
 

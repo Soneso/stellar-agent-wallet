@@ -761,7 +761,8 @@ the oracle's `SUCCESS`, and its `FAILED` for a held reservation, with
 refuses sent, timed
 submissions with `network.rpc_unreachable`; other failed reconciliation reads
 also refuse. An HTTP 401 or 403 answer to such a read refuses with
-`network.rpc_credential_refused`. All are operator conditions: wait, or ask the operator. An
+`network.rpc_credential_refused`, and so does one to the first transaction
+lookup or to the retention check. All are operator conditions: wait, or ask the operator. An
 authenticated hold without a time bound needs `--acknowledge-unbounded` as well
 on every network, whatever its record says and whatever the endpoint or the
 oracle reports; without it the clear refuses with
@@ -1250,12 +1251,14 @@ target or simulated fee. Check the approval and prepared charge before proceedin
 The MPP calls that read the ledger, `stellar_sep47_discover` and
 `stellar_sep48_preview_invocation` send the RPC credential of the profile.
 `auth.keyring_not_found` means that its keyring entry is missing, and
-`network.rpc_credential_refused` that its value cannot be used. No request left.
+`network.rpc_credential_refused` that its value cannot be used or that the
+endpoint answered HTTP 401 or 403.
 Ask the operator to store it with `stellar-agent profile enroll-rpc-credential`.
 
-A commit that cannot read the latest ledger returns `mpp.simulation_failed`
+A commit that cannot read the latest ledger returns `mpp.simulation_failed`, or
+`network.rpc_credential_refused` for HTTP 401 or 403,
 before it claims the authorization, so the authorization stays usable. A failed
-simulation after the claim returns the same code and leaves the charge
+simulation after the claim returns the same codes and leaves the charge
 `indeterminate`. Check the authorization status before you retry.
 
 `mpp.authorization_not_found` means no authorization matches the identifier

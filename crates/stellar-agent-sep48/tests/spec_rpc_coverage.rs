@@ -25,8 +25,13 @@
 )]
 
 use serde_json::Value;
+use stellar_agent_core::profile::schema::RpcCredentialPlacement;
 use stellar_agent_network::StellarRpcClient;
 use stellar_agent_sep48::{Sep48Error, discover_claimed_seps, fetch_contract_spec};
+use stellar_agent_test_support::rpc_credential::{
+    RPC_CREDENTIAL, RPC_CREDENTIAL_HEADER, answer_with_status,
+    assert_hides_endpoint_and_credential, carries_rpc_credential,
+};
 use stellar_agent_test_support::{KeyedLedgerEntriesResponder, xdr_fixtures};
 use stellar_xdr::{Hash, LedgerKey, LedgerKeyContractCode, Limits, WriteXdr};
 use wiremock::MockServer;
@@ -695,6 +700,51 @@ async fn code_entry_with_mismatched_hash_is_refused_and_not_cached() {
         "a refused fetch must not populate the cache, got: {reason}"
     );
     assert_eq!(code_fetch_count(&instance_only, hash).await, 1);
+}
+
+/// A refused credential at the instance, the tag or the code read keeps its
+/// code, and its text names no endpoint. HTTP 500 at the same read stays an RPC
+/// failure. Every request carries the key.
+#[tokio::test]
+async fn a_refused_credential_keeps_its_code_at_every_read() {
+    let contract = contract(31);
+    let tag = b"stable";
+    let wasm = seeded(BASE_WASM, "refused_credential");
+    let hash = sha256(&wasm);
+    let reads = [
+        ("instance", external_ref_instance(&contract, tag)),
+        ("tag", tag_entry(tag, hash)),
+        ("code", code_entry(&wasm)),
+    ];
+    let server = serve(reads.iter().map(|(_, entry)| entry.clone())).await;
+    let placement = RpcCredentialPlacement::Header {
+        name: RPC_CREDENTIAL_HEADER.to_owned(),
+    };
+    let client = StellarRpcClient::with_credential(
+        &server.uri(),
+        &placement,
+        RPC_CREDENTIAL.to_owned().into(),
+    )
+    .expect("keyed client");
+    for (read, entry) in &reads {
+        let request = serde_json::json!({"params": {"keys": [entry["key"]]}});
+        for status in [401, 403] {
+            let _refusal = answer_with_status(&server, request.clone(), status).await;
+            let error = fetch_contract_spec(&client, &contract)
+                .await
+                .expect_err("the endpoint refuses the credential");
+            assert_eq!(
+                error.refused_credential_code(),
+                Some("network.rpc_credential_refused"),
+                "{read} {status}: {error:?}"
+            );
+            assert_hides_endpoint_and_credential(&error.to_string(), &server);
+        }
+        let _failure = answer_with_status(&server, request, 500).await;
+        expect_rpc_failure(fetch_contract_spec(&client, &contract).await);
+    }
+    let requests = server.received_requests().await.expect("requests");
+    assert!(requests.iter().all(carries_rpc_credential));
 }
 
 /// First-5-last-5 redaction as `spec.rs` renders contract strkeys.

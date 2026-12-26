@@ -1312,7 +1312,8 @@ that `stellar_sep24_interactive_url` consumes; it has no standalone tool.
 `stellar_sep47_discover` and `stellar_sep48_preview_invocation` read with the RPC
 credential of the profile. A missing credential refuses with
 `auth.keyring_not_found`, and an unusable one with
-`network.rpc_credential_refused`, before any request.
+`network.rpc_credential_refused`, before any request. An endpoint that answers
+HTTP 401 or 403 also refuses with `network.rpc_credential_refused`.
 
 ## SEP-6, SEP-7, SEP-24
 

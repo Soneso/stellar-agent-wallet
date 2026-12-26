@@ -86,7 +86,8 @@
 //! and a `failed` one goes on to the endpoint. Then the chain: an endpoint
 //! that reports `SUCCESS`, or `FAILED` for a held reservation, is refused the
 //! same way and left for `tx status`, and so is an endpoint that cannot
-//! answer. A protected exposure, every mainnet one and a protected testnet
+//! answer, except that an HTTP 401 or 403 answer keeps
+//! `network.rpc_credential_refused`. A protected exposure, every mainnet one and a protected testnet
 //! one, first requires a verified enablement once its target is selected:
 //! without one it refuses with `profile.protections_enablement_invalid` before
 //! any client is built, and nothing is reconciled, released or written. A
@@ -814,12 +815,10 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         Ok(s) => s,
         Err(e) => {
             print_error(
-                &Envelope::err_raw(
-                    "submission.not_clearable",
-                    format!(
-                        "the endpoint could not say what became of this transaction, so the \
-                     submission cannot be cleared: {e}"
-                    ),
+                &primary_read_refusal(
+                    "the endpoint could not say what became of this transaction, so the \
+                     submission cannot be cleared",
+                    &e,
                 ),
                 args.output,
             );
@@ -876,10 +875,7 @@ async fn run_clear(args: &ClearArgs) -> i32 {
             Ok(health) => health.oldest_ledger,
             Err(e) => {
                 print_error(
-                    &Envelope::err_raw(
-                        "submission.not_clearable",
-                        format!("the retention floor could not be checked: {e}"),
-                    ),
+                    &primary_read_refusal("the retention floor could not be checked", &e.into()),
                     args.output,
                 );
                 return 1;
@@ -2393,6 +2389,22 @@ async fn oracle_precheck(
         ));
     }
     Ok(())
+}
+
+/// The refusal of a clear whose read of the primary endpoint failed.
+///
+/// A refused credential keeps `network.rpc_credential_refused`, as
+/// [`oracle_precheck`] reports it. Every other failure is
+/// `submission.not_clearable`, with `failure` before the cause.
+fn primary_read_refusal(
+    failure: &str,
+    error: &stellar_agent_core::error::WalletError,
+) -> Envelope<()> {
+    use stellar_agent_core::error::{NetworkError, WalletError};
+    match error {
+        WalletError::Network(NetworkError::RpcCredentialRejected { .. }) => Envelope::err(error),
+        _ => Envelope::err_raw("submission.not_clearable", format!("{failure}: {error}")),
+    }
 }
 
 /// The refusal for a submission the chain answered for, as `source` (the

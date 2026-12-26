@@ -3045,6 +3045,11 @@ pub fn signed_retry(ledger: Option<u32>) -> String {
     )
 }
 
+/// The text of a refused RPC credential where an error names no endpoint. The
+/// `Display` of [`NetworkError::RpcCredentialRejected`] names the endpoint.
+pub const RPC_CREDENTIAL_REFUSED: &str = "the RPC endpoint refused the credential; check the \
+     credential the profile configures for this endpoint";
+
 /// Errors arising from network connectivity failures or protocol-level
 /// rejection from Stellar RPC or Horizon endpoints.
 ///
@@ -5882,8 +5887,9 @@ mod tests {
                 error.to_string(),
                 format!(
                     "the RPC credential in keyring entry 'stellar-agent-rpc-p/oracle' {text}; \
-                     store the provider's key, at most 1024 bytes and without control \
-                     characters, with `stellar-agent profile enroll-rpc-credential`"
+                     store the provider's key, at most 1024 bytes, without control characters \
+                     and not `.` or `..` in a path, with `stellar-agent profile \
+                     enroll-rpc-credential`"
                 )
             );
         }

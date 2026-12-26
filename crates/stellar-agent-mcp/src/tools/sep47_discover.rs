@@ -65,7 +65,7 @@ pub struct Sep47DiscoverArgs {
 /// Returns a tool-level error when:
 /// - `contract_id` is not a valid C-strkey.
 /// - The RPC credential of the profile is missing, unreadable or unusable.
-/// - The RPC endpoint is unreachable.
+/// - The RPC endpoint refuses the credential or is unreachable.
 /// - The WASM cannot be fetched.
 ///
 /// Returns `{ "supported_seps": [] }` (not an error) when the contract has no
@@ -125,7 +125,8 @@ impl WalletServer {
                 Ok(CallToolResult::success(vec![ContentBlock::text(json_str)]))
             }
             Err(e) => Ok(crate::tools::common::business_error_result(
-                "sep47.discovery_failed",
+                e.refused_credential_code()
+                    .unwrap_or("sep47.discovery_failed"),
                 e.to_string(),
             )),
         }

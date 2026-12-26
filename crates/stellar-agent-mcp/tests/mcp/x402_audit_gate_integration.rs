@@ -4297,7 +4297,7 @@ async fn x402_tools_send_the_primary_credential() {
             },
         )
         .await;
-        crate::common::require_rpc_credential(&keyed.mock).await;
+        stellar_agent_test_support::rpc_credential::require_rpc_credential(&keyed.mock).await;
         let result = call(&keyed, tool).await;
         let envelope = result_json(&result);
         assert_ne!(result.is_error, Some(true), "{tool:?}: {envelope}");
@@ -4310,7 +4310,7 @@ async fn x402_tools_send_the_primary_credential() {
         assert!(trace.iter().all(|(_, keyed)| *keyed), "{tool:?}: {trace:?}");
 
         let bare = fixture(bare_name, [bare_seed; 32], |_| {}).await;
-        crate::common::require_rpc_credential(&bare.mock).await;
+        stellar_agent_test_support::rpc_credential::require_rpc_credential(&bare.mock).await;
         let result = call(&bare, tool).await;
         let (code, _message, text) = crate::common::assert_business_envelope(&result);
         assert_eq!(code, "network.rpc_credential_refused", "{tool:?}: {text}");

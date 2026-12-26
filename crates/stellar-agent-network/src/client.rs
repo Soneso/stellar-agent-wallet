@@ -549,24 +549,38 @@ impl StellarRpcClient {
     ///
     /// # Errors
     ///
-    /// Returns [`NetworkError::EndpointNotReady`] when `deadline` has ended
-    /// before or upon completion, or when `getLatestLedger` fails. Any echoed
-    /// endpoint credentials are scrubbed from the error reason.
+    /// - [`NetworkError::RpcCredentialRejected`] when the endpoint answers
+    ///   HTTP 401 or 403.
+    /// - [`NetworkError::RpcUnreachable`] when `deadline` has ended before or
+    ///   upon completion, or the request fails otherwise. The reason is scrubbed
+    ///   of credential-bearing URLs.
+    ///
+    /// The `url` field of both is authority-only.
+    pub async fn read_latest_ledger(&self, deadline: Instant) -> Result<u32, NetworkError> {
+        crate::operational::await_before_deadline(deadline, self.witness_latest_ledger())
+            .await
+            .ok_or_else(|| NetworkError::RpcUnreachable {
+                url: self.redacted_url(),
+                reason: LATEST_LEDGER_DEADLINE_ELAPSED.to_owned(),
+            })?
+            .map(|response| response.sequence)
+            .map_err(|e| rpc_call_error(&self.url, GET_LATEST_LEDGER_FAILED, &e))
+    }
+
+    /// Reads the latest ledger as [`Self::read_latest_ledger`] does, for a
+    /// caller that treats the read as part of the endpoint's readiness.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetworkError::EndpointNotReady`] for every failure of the read,
+    /// an HTTP 401 or 403 answer included, as the readiness check does.
     pub async fn latest_ledger_within(&self, deadline: Instant) -> Result<u32, WalletError> {
-        let response =
-            crate::operational::await_before_deadline(deadline, self.inner.get_latest_ledger())
-                .await
-                .ok_or_else(|| {
-                    WalletError::Network(NetworkError::EndpointNotReady {
-                        reason: "getLatestLedger exceeded the deadline".to_owned(),
-                    })
-                })?
-                .map_err(|e| {
-                    WalletError::Network(NetworkError::EndpointNotReady {
-                        reason: format!("getLatestLedger failed: {}", self.url.scrub_display(&e)),
-                    })
-                })?;
-        Ok(response.sequence)
+        self.read_latest_ledger(deadline).await.map_err(|error| {
+            crate::operational::not_ready(crate::operational::network_failure_reason(
+                error,
+                GET_LATEST_LEDGER_FAILED,
+            ))
+        })
     }
 
     /// Simulates `envelope` through Stellar RPC `simulateTransaction`.
@@ -1417,23 +1431,10 @@ impl PreparedSigningLedgerRead<'_> {
                 reason: PREPARED_READ_CLIENT_MISMATCH.to_owned(),
             }));
         }
-        let latest = crate::operational::await_before_deadline(
-            self.deadline,
-            client.witness_latest_ledger(),
-        )
-        .await
-        .ok_or_else(|| {
-            WalletError::Network(NetworkError::RpcUnreachable {
-                url: client.redacted_url(),
-                reason: LATEST_LEDGER_DEADLINE_ELAPSED.to_owned(),
-            })
-        })?
-        .map_err(|e| {
-            WalletError::Network(rpc_call_error(&client.url, GET_LATEST_LEDGER_FAILED, &e))
-        })?;
+        let latest_ledger = client.read_latest_ledger(self.deadline).await?;
         Ok(SigningLedgerObservation::checked(
             self.identity.clone(),
-            latest.sequence,
+            latest_ledger,
             Instant::now(),
             crate::clock::now_ms()?,
         ))
@@ -3303,6 +3304,11 @@ mod tests {
                     .map(network),
                 client.get_fee_stats().await.err().map(network),
                 client
+                    .read_latest_ledger(Instant::now() + std::time::Duration::from_secs(30))
+                    .await
+                    .err()
+                    .map(network),
+                client
                     .simulate_transaction_envelope(&envelope)
                     .await
                     .err()
@@ -3332,6 +3338,20 @@ mod tests {
                 assert_eq!(error.code(), "network.rpc_credential_refused");
             }
             assert_eq!(server.received_requests().await.unwrap().len(), count);
+
+            // The same ledger read as a readiness read is an endpoint that is
+            // not ready.
+            let error = client
+                .latest_ledger_within(Instant::now() + std::time::Duration::from_secs(30))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), "network.endpoint_not_ready");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("getLatestLedger failed: HTTP {status}")),
+                "{error}"
+            );
         }
     }
 

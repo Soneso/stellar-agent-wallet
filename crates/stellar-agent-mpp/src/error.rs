@@ -1,5 +1,6 @@
 //! Stable, redacted MPP errors.
 
+use stellar_agent_core::error::{NetworkError, RPC_CREDENTIAL_REFUSED};
 use thiserror::Error;
 
 /// Stable MPP error code used by CLI and MCP adapters.
@@ -104,6 +105,21 @@ impl MppError {
             code: code.as_str(),
             message,
             request: None,
+        }
+    }
+
+    /// The error of a failed RPC read. A credential that the endpoint refused
+    /// keeps the code of `error`, and every other failure gives `otherwise`.
+    ///
+    /// The message leaves out the endpoint, because MPP errors name no URL.
+    pub(crate) fn from_read(error: &NetworkError, otherwise: fn() -> Self) -> Self {
+        match error {
+            NetworkError::RpcCredentialRejected { .. } => Self {
+                code: error.code(),
+                message: RPC_CREDENTIAL_REFUSED,
+                request: None,
+            },
+            _ => otherwise(),
         }
     }
 

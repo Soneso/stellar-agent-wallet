@@ -1728,31 +1728,66 @@ async fn a_reconciliation_endpoint_failure_refuses_the_clear() {
     assert_eq!(rpc.log.sends(), 0, "the verb never sends");
 }
 
-/// An endpoint that refuses the credential refuses the clear. The first lookup
-/// keeps `submission.not_clearable` and names the status; a reconciliation read
-/// reports the credential code.
+/// An endpoint that refuses the configured credential refuses the clear with the
+/// credential code at the transaction lookup, at the retention floor of an
+/// orphan and at a reconciliation read. HTTP 500 at the first two keeps
+/// `submission.not_clearable`. Nothing is cleared.
 #[tokio::test]
+#[serial_test::serial]
 async fn a_refused_credential_refuses_the_clear() {
+    use super::rpc_credential_cli::{VALUE, carries_credential, enroll};
+    const REFUSED: &str = "network.rpc_credential_refused";
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     for (refused, status, expected) in [
-        ("getTransaction", 401, "submission.not_clearable"),
-        ("getTransaction", 403, "submission.not_clearable"),
-        ("getLedgers", 401, "network.rpc_credential_refused"),
-        ("getLedgers", 403, "network.rpc_credential_refused"),
+        ("getTransaction", 401, REFUSED),
+        ("getTransaction", 403, REFUSED),
+        ("getTransaction", 500, "submission.not_clearable"),
+        ("getHealth", 401, REFUSED),
+        ("getHealth", 403, REFUSED),
+        ("getHealth", 500, "submission.not_clearable"),
+        ("getLedgers", 401, REFUSED),
+        ("getLedgers", 403, REFUSED),
     ] {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let mut rpc = FixedStatusRpc::new("NOT_FOUND");
         rpc.failing_method = Some(refused);
         rpc.failing_status = status;
         let server = endpoint(&rpc).await;
-        fixture_with(home.path(), &server.uri(), 7, now_secs() + 86_400);
+        // Only an orphan's clear reads the retention floor.
+        let orphan =
+            (refused == "getHealth").then(|| bounded_orphan_fixture(home.path(), &server.uri()));
+        if orphan.is_none() {
+            fixture_with(home.path(), &server.uri(), 7, now_secs() + 86_400);
+        }
+        let profile_file = home.path().join(format!("profiles/{PROFILE}.toml"));
+        let mut profile = std::fs::read_to_string(&profile_file).unwrap();
+        profile
+            .push_str("\n[providers.primary]\noperator = \"Primary RPC\"\nhost = \"127.0.0.1\"\n");
+        std::fs::write(&profile_file, profile).unwrap();
+        enroll(home.path(), PROFILE);
 
         let (code, envelope) = clear(home.path(), true);
 
         assert_eq!(code, 1, "{envelope}");
-        assert_eq!(envelope["error"]["code"], expected, "{envelope}");
-        let message = envelope["error"]["message"].as_str().unwrap();
-        assert!(message.contains(&format!("HTTP {status}")), "{envelope}");
-        assert_eq!(receipt(home.path()).status, ReceiptStatus::Pending);
+        assert_eq!(
+            envelope["error"]["code"], expected,
+            "{refused} {status}: {envelope}"
+        );
+        if expected == REFUSED {
+            let message = envelope["error"]["message"].as_str().unwrap();
+            assert!(message.contains(&format!("HTTP {status}")), "{envelope}");
+        }
+        assert!(!envelope.to_string().contains(VALUE), "{envelope}");
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(carries_credential));
+        assert!(rpc.log.count(refused) > 0);
+        if let Some((window, profile)) = orphan {
+            assert_eq!(window.pending_reservations(&profile).unwrap().len(), 1);
+        } else {
+            assert_eq!(receipt(home.path()).status, ReceiptStatus::Pending);
+        }
         assert_eq!(cleared_rows(home.path()), 0);
     }
 }

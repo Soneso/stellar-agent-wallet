@@ -37,7 +37,7 @@ const HEADLESS_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 const PROFILE: &str = "rpc-credential";
 
 /// The stored credential, sent as the value of [`HEADER`].
-const VALUE: &str = "Bearer K3Y-SENTINEL-0123456789";
+pub(super) const VALUE: &str = "Bearer K3Y-SENTINEL-0123456789";
 
 const HEADER: &str = "X-API-Key";
 
@@ -59,7 +59,7 @@ struct Rpc {
     accounts: Vec<String>,
 }
 
-fn carries_credential(request: &Request) -> bool {
+pub(super) fn carries_credential(request: &Request) -> bool {
     request
         .headers
         .get(HEADER)
@@ -149,7 +149,7 @@ fn methods(trace: &[(String, bool)]) -> Vec<&str> {
 
 // CLI driver and fixtures
 
-struct Run {
+pub(super) struct Run {
     code: i32,
     json: Value,
     stdout: String,
@@ -261,16 +261,16 @@ fn write_profile(home: &Path, rpc_url: &str, credential: bool) {
     receipts.mark_submitted(ENVELOPE_HASH).unwrap();
 }
 
-/// Stores [`VALUE`] through the binary, adding the header placement when the
+/// Stores [`VALUE`] for `profile` through the binary, adding the header placement when the
 /// record has none.
-fn enroll(home: &Path) -> Run {
+pub(super) fn enroll(home: &Path, profile: &str) -> Run {
     let run = run_cli(
         home,
         &[
             "profile",
             "enroll-rpc-credential",
             "--profile",
-            PROFILE,
+            profile,
             "--role",
             "primary",
             "--header",
@@ -320,7 +320,7 @@ async fn enroll_rpc_credential_stores_value_and_patches_record() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     write_profile(home.path(), &server.uri(), false);
 
-    let run = enroll(home.path());
+    let run = enroll(home.path(), PROFILE);
     assert_eq!(
         run.json["data"],
         json!({
@@ -486,7 +486,7 @@ async fn classic_verbs_send_the_primary_credential() {
         let server = start(true).await;
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         write_profile(home.path(), &server.uri(), false);
-        enroll(home.path());
+        enroll(home.path(), PROFILE);
         let run = run_cli(home.path(), &as_strs(&argv), None, &[]);
         let seen = trace(&server).await;
         assert_eq!(
@@ -563,7 +563,7 @@ async fn classic_reads_send_the_primary_credential() {
         let server = start(true).await;
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         write_profile(home.path(), &server.uri(), false);
-        enroll(home.path());
+        enroll(home.path(), PROFILE);
         let run = run_cli(home.path(), &argv, None, &[]);
         let seen = trace(&server).await;
         assert_eq!(
@@ -640,7 +640,7 @@ async fn a_testnet_overlay_on_the_same_host_keeps_the_credential() {
     let overlay_server = start(true).await;
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     write_profile(home.path(), &file_server.uri(), false);
-    enroll(home.path());
+    enroll(home.path(), PROFILE);
 
     let overlay = format!("{}/overlay", overlay_server.uri());
     let run = run_cli(

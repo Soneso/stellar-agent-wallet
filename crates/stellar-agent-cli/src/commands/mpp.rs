@@ -1069,9 +1069,13 @@ pub(in crate::commands) mod tests {
     use clap::Parser;
     use stellar_agent_core::approval::PendingApprovalStore;
     use stellar_agent_mpp::service::accounting_error;
+    use stellar_agent_test_support::rpc_credential::{
+        RPC_CREDENTIAL, RPC_CREDENTIAL_HEADER, answer_with_status,
+        assert_hides_endpoint_and_credential, carries_rpc_credential, require_rpc_credential,
+    };
     use stellar_agent_test_support::signed_envelope::{
-        MPP_RECEIPT, MPP_SERVER_SEED, MPP_TX_HASH_REDACTED, mpp_server_envelope, sha256_hex,
-        transaction_hash_hex,
+        MPP_CHALLENGE_LIFETIME_SECS, MPP_RECEIPT, MPP_SERVER_SEED, MPP_TX_HASH_REDACTED,
+        mpp_server_envelope, serve_mpp_settlement, sha256_hex,
     };
     use tempfile::TempDir;
 
@@ -1768,10 +1772,6 @@ pub(in crate::commands) mod tests {
         ))))
     }
 
-    /// The lifetime of [`sponsored_challenge`]: long enough that no test run
-    /// expires it, and below the six minutes that the wallet accepts.
-    const CHALLENGE_LIFETIME_SECS: u64 = 300;
-
     fn sponsored_challenge(round: u8) -> ChallengeInput {
         let request = json!({
             "amount": "10000000",
@@ -1782,7 +1782,7 @@ pub(in crate::commands) mod tests {
         let encoded = URL_SAFE_NO_PAD
             .encode(stellar_agent_mpp::json::canonical_json(&request).expect("canonical request"));
         let expires_unix = stellar_agent_network::clock::now_ms().expect("clock") / 1_000
-            + CHALLENGE_LIFETIME_SECS;
+            + MPP_CHALLENGE_LIFETIME_SECS;
         let expires = stellar_agent_core::timefmt::format_rfc3339_utc(
             std::time::UNIX_EPOCH + std::time::Duration::from_secs(expires_unix),
         );
@@ -1825,8 +1825,9 @@ pub(in crate::commands) mod tests {
         profile
     }
 
-    /// Prepares one sponsored charge for `profile` and returns its stored
-    /// record, with an approval pending when `approvals` is supplied.
+    /// Prepares one sponsored charge for `profile`, with the RPC client the
+    /// commands build from it, and returns its stored record. An approval is
+    /// pending when `approvals` is supplied.
     async fn prepare_charge(
         profile: &Profile,
         name: &str,
@@ -1838,9 +1839,8 @@ pub(in crate::commands) mod tests {
     ) {
         let now = (stellar_agent_network::clock::now_ms().expect("clock") / 1_000).cast_signed();
         let selected = select_and_validate(challenge, now).expect("challenge");
-        let rpc = StellarSponsoredRpc::new(
-            stellar_agent_network::StellarRpcClient::new(&profile.rpc_url).expect("RPC"),
-        );
+        let context = testnet_context(profile).ok().expect("context");
+        let rpc = StellarSponsoredRpc::new(context.primary_client().expect("RPC"));
         let prepared = prepare_sponsored(
             selected,
             &profile.mcp_signer_default.account,
@@ -2207,7 +2207,8 @@ pub(in crate::commands) mod tests {
         };
         let signed_ledgers = u64::from(credentials.signature_expiration_ledger - LATEST_LEDGER);
         assert!(
-            signed_ledgers * u64::from(ESTIMATED_LEDGER_CLOSE_SECONDS) <= CHALLENGE_LIFETIME_SECS,
+            signed_ledgers * u64::from(ESTIMATED_LEDGER_CLOSE_SECONDS)
+                <= MPP_CHALLENGE_LIFETIME_SECS,
             "the entry lives {signed_ledgers} ledgers"
         );
     }
@@ -2506,7 +2507,7 @@ pub(in crate::commands) mod tests {
         let expires = std::time::UNIX_EPOCH
             + std::time::Duration::from_secs(
                 stellar_agent_network::clock::now_ms().expect("clock") / 1_000
-                    + CHALLENGE_LIFETIME_SECS,
+                    + MPP_CHALLENGE_LIFETIME_SECS,
             );
         let challenge = ChallengeInput::Mcp {
             challenges: vec![json!({
@@ -2644,24 +2645,7 @@ pub(in crate::commands) mod tests {
         )
         .await
         .expect("server signature");
-        let hash = transaction_hash_hex(
-            &signed,
-            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
-        );
-        wiremock::Mock::given(wiremock::matchers::method("POST"))
-            .and(wiremock::matchers::body_partial_json(
-                json!({"method": "getTransaction"}),
-            ))
-            .respond_with(stellar_agent_test_support::EchoIdResponder::new(json!({
-                "status": "SUCCESS",
-                "txHash": hash,
-                "ledger": 1_234,
-                "envelopeXdr": signed,
-            })))
-            .with_priority(1)
-            .mount(&case._mock)
-            .await;
-        hash
+        serve_mpp_settlement(&case._mock, &signed).await
     }
 
     /// Runs `mpp settlement reconcile` for `record` with `hash` in a file.
@@ -2749,10 +2733,6 @@ pub(in crate::commands) mod tests {
         assert_eq!(row["verified_outcome"], "settled");
     }
 
-    /// The value and the header of the RPC credential of the tests below.
-    const RPC_CREDENTIAL: &str = "mpp-rpc-credential";
-    const RPC_CREDENTIAL_HEADER: &str = "X-API-Key";
-
     /// Names an RPC credential in `profile` and stores `value` for it, or
     /// leaves the entry absent, then saves the profile as `name`.
     fn save_with_rpc_credential(profile: &mut Profile, name: &str, value: Option<&str>) {
@@ -2799,17 +2779,7 @@ pub(in crate::commands) mod tests {
     async fn cli_mpp_commands_send_the_primary_credential() {
         const NAME: &str = "cli-credential";
         let mut case = stage_case(NAME, [0x6e; 32], true, |_, _| {}).await;
-        let keyed = |request: &wiremock::Request| {
-            request
-                .headers
-                .get(RPC_CREDENTIAL_HEADER)
-                .is_some_and(|value| value.as_bytes() == RPC_CREDENTIAL.as_bytes())
-        };
-        wiremock::Mock::given(move |request: &wiremock::Request| !keyed(request))
-            .respond_with(wiremock::ResponseTemplate::new(401))
-            .with_priority(1)
-            .mount(&case._mock)
-            .await;
+        require_rpc_credential(&case._mock).await;
         wiremock::Mock::given(wiremock::matchers::body_partial_json(
             json!({"method": "getTransaction"}),
         ))
@@ -2837,7 +2807,88 @@ pub(in crate::commands) mod tests {
             "mpp.reconciliation_unavailable"
         );
         let requests = case._mock.received_requests().await.expect("requests");
-        assert!(requests.iter().all(keyed));
+        assert!(requests.iter().all(carries_rpc_credential));
+    }
+
+    /// An endpoint that refuses the configured credential gives its own code from
+    /// the charge, its commit and the reconciliation, and the text names no
+    /// endpoint and no key. HTTP 500 at the same request keeps the code of the
+    /// command. Every request carries the key.
+    ///
+    /// A refused charge stores and signs nothing, and a refused ledger read
+    /// leaves the charge ready. Only the re-simulation follows a signature: its
+    /// answer names the signed request, and the charge stays indeterminate.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cli_mpp_commands_report_a_refused_credential() {
+        use stellar_agent_core::profile::ownership::mpp_state_absent;
+        use stellar_agent_mpp::AuthorizationStatus;
+        use stellar_agent_test_support::rpc_requests;
+
+        const REFUSED: &str = "network.rpc_credential_refused";
+        for (status, name, failed, unavailable) in [
+            (401, "cli-refused-401", REFUSED, REFUSED),
+            (403, "cli-refused-403", REFUSED, REFUSED),
+            (
+                500,
+                "cli-refused-500",
+                "mpp.simulation_failed",
+                "mpp.reconciliation_unavailable",
+            ),
+        ] {
+            let mut case = stage_case(name, [0x70; 32], true, |_, _| {}).await;
+            save_with_rpc_credential(&mut case.profile, name, Some(RPC_CREDENTIAL));
+            let answer = async |method: &str| {
+                answer_with_status(&case._mock, json!({"method": method}), status).await
+            };
+            let refusal = |expected: &str| {
+                let rendered = last_rendered();
+                assert_eq!(rendered["error"]["code"], expected, "{status}: {rendered}");
+                assert_hides_endpoint_and_credential(&rendered.to_string(), &case._mock);
+                rendered
+            };
+
+            let answered = answer("simulateTransaction").await;
+            let args = MppAuthorizeArgs {
+                profile: Some(name.to_owned()),
+                ..challenge_args(case._home.path(), &sponsored_challenge(16))
+            };
+            assert_eq!(authorize(args).await, 1);
+            assert!(refusal(failed)["error"]["details"].is_null());
+            assert!(mpp_state_absent(case._home.path(), name));
+            // The unsigned simulation is the first request, and a signature
+            // needs a ledger read after it.
+            assert_eq!(rpc_requests(&case._mock).await.len(), 1);
+            drop(answered);
+
+            let (state, record) =
+                prepare_charge(&case.profile, name, &sponsored_challenge(17), None).await;
+            let id = record.authorization_id();
+            let stored = || state.load(id).expect("record").status();
+            let answered = answer("getLatestLedger").await;
+            assert_eq!(commit(&case.profile, name, &state, &record).await, 1);
+            assert!(refusal(failed)["error"]["details"].is_null());
+            assert_eq!(stored(), AuthorizationStatus::Ready);
+            drop(answered);
+
+            let answered = answer("simulateTransaction").await;
+            assert_eq!(commit(&case.profile, name, &state, &record).await, 1);
+            let signed = refusal(failed);
+            assert!(
+                signed["error"]["details"]["signature_expiration_ledger"].is_u64(),
+                "{signed}"
+            );
+            drop(answered);
+
+            assert_eq!(stored(), AuthorizationStatus::Indeterminate);
+            let _answered = answer("getTransaction").await;
+            assert_eq!(reconcile_hash(case._home.path(), name, id).await, 1);
+            refusal(unavailable);
+            assert_eq!(stored(), AuthorizationStatus::Indeterminate);
+
+            let requests = case._mock.received_requests().await.expect("requests");
+            assert!(requests.iter().all(carries_rpc_credential));
+        }
     }
 
     /// Without a usable client the charge, its commit and the reconciliation

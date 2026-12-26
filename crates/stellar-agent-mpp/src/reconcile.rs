@@ -80,7 +80,7 @@ impl ReconciliationRpc for StellarReconciliationRpc {
             .client
             .get_transaction_raw(&stellar_xdr::Hash(*transaction_hash))
             .await
-            .map_err(|_error| unavailable())?;
+            .map_err(|error| MppError::from_read(&error, unavailable))?;
         let status = match record.status() {
             "SUCCESS" => TransactionStatus::Success,
             "FAILED" => TransactionStatus::Failed,
@@ -126,7 +126,8 @@ pub struct ReconciliationResult {
 ///
 /// Returns `mpp.reconciliation_unavailable` for malformed hashes, not-found or
 /// incomplete RPC observations, ledger 0, an envelope with another hash,
-/// receipt-reference mismatch, or transaction semantic mismatch. Returns the
+/// receipt-reference mismatch, or transaction semantic mismatch. Returns
+/// `network.rpc_credential_refused` when the endpoint refuses the credential, the
 /// errors of [`MppAuthorizationStore::load`] for the authorization, and
 /// `mpp.authorization_replayed` or `mpp.receipt_conflict` as
 /// [`MppAuthorizationStore::record_ledger_outcome`] does.

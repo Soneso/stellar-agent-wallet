@@ -9,6 +9,9 @@ pub mod v1_engine_mock;
 use std::sync::{Arc, Mutex};
 
 use rmcp::model::CallToolResult;
+use stellar_agent_test_support::rpc_credential::{
+    RPC_CREDENTIAL, RPC_CREDENTIAL_HEADER, carries_rpc_credential,
+};
 use stellar_agent_test_support::signed_envelope::{TESTNET_PASSPHRASE, get_network_result};
 
 /// The code of a write entry that a mainnet profile without complete setup
@@ -1244,62 +1247,6 @@ pub fn rows_of_kind<'a>(rows: &'a [serde_json::Value], kind: &str) -> Vec<&'a se
     rows.iter()
         .filter(|row| row.get("kind").and_then(serde_json::Value::as_str) == Some(kind))
         .collect()
-}
-
-/// The provider credential the credential tests store and require, sent as
-/// the value of [`RPC_CREDENTIAL_HEADER`].
-#[allow(
-    dead_code,
-    reason = "shared across integration-test binaries; unused in some"
-)]
-pub const RPC_CREDENTIAL: &str = "Bearer mcp-rpc-credential-0123456789";
-
-/// The header that carries [`RPC_CREDENTIAL`].
-#[allow(
-    dead_code,
-    reason = "shared across integration-test binaries; unused in some"
-)]
-pub const RPC_CREDENTIAL_HEADER: &str = "X-API-Key";
-
-/// Whether `request` carries [`RPC_CREDENTIAL`] in [`RPC_CREDENTIAL_HEADER`].
-#[allow(
-    dead_code,
-    reason = "shared across integration-test binaries; unused in some"
-)]
-#[must_use]
-pub fn carries_rpc_credential(request: &wiremock::Request) -> bool {
-    request
-        .headers
-        .get(RPC_CREDENTIAL_HEADER)
-        .is_some_and(|value| value.as_bytes() == RPC_CREDENTIAL.as_bytes())
-}
-
-/// Matches a request without [`RPC_CREDENTIAL`].
-#[allow(
-    dead_code,
-    reason = "shared across integration-test binaries; unused in some"
-)]
-struct LacksRpcCredential;
-
-impl wiremock::Match for LacksRpcCredential {
-    fn matches(&self, request: &wiremock::Request) -> bool {
-        !carries_rpc_credential(request)
-    }
-}
-
-/// Answers every request on `server` that lacks [`RPC_CREDENTIAL`] with HTTP
-/// 401, ahead of the server's other mocks.
-#[allow(
-    dead_code,
-    reason = "shared across integration-test binaries; unused in some"
-)]
-pub async fn require_rpc_credential(server: &wiremock::MockServer) {
-    wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .and(LacksRpcCredential)
-        .respond_with(wiremock::ResponseTemplate::new(401))
-        .with_priority(1)
-        .mount(server)
-        .await;
 }
 
 /// The keyring entry [`bind_rpc_credential`] stores the credential at.

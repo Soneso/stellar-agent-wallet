@@ -259,7 +259,10 @@ Profile refusals include `network.mainnet_write_forbidden` and
 
 The commands and tools that read the ledger send the RPC credential of the
 profile. A missing credential refuses with `auth.keyring_not_found`, and an
-unusable one with `network.rpc_credential_refused`, before any request.
+unusable one with `network.rpc_credential_refused`, before any request. An
+endpoint that answers HTTP 401 or 403 refuses with
+`network.rpc_credential_refused` too. This can happen after the signature, so
+check the authorization status before you retry.
 
 Approval surfaces report `approval.entry_inconsistent` when the displayed
 terms fail the fingerprint check. A charge with an approval nonce requires a
@@ -273,9 +276,10 @@ as `spent`, and `approve status` reports the state `consumed`. A rejection that 
 commit reads the ledger still stops the charge with `mpp.approval_invalid`.
 
 A commit reads the latest ledger before it claims the authorization. If that
-read fails, the commit returns `mpp.simulation_failed`, books no budget and
+read fails, the commit returns `mpp.simulation_failed`, or
+`network.rpc_credential_refused` for HTTP 401 or 403. It books no budget and
 leaves the authorization usable. Check the authorization status before you
-retry, because a failed simulation after the claim returns the same code and
+retry, because a failed simulation after the claim returns the same codes and
 leaves the charge `indeterminate`. Over MCP the nonce of that commit is spent,
 so prepare the same challenge again.
 

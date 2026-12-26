@@ -74,6 +74,8 @@ use crate::error::Sep48Error;
 /// # Errors
 ///
 /// - [`Sep48Error::InvalidContractAddress`]: invalid C-strkey.
+/// - [`Sep48Error::RpcCredentialRefused`]: the endpoint answered a read with
+///   HTTP 401 or 403.
 /// - [`Sep48Error::RpcFetchFailure`]: the Wasm hash could not be resolved
 ///   (absent contract, Stellar Asset Contract, external reference with no
 ///   live tag entry, or a failed fetch) or the code fetch failed.

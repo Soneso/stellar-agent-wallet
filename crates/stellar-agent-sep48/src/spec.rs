@@ -53,6 +53,7 @@
 use std::{collections::HashMap, sync::Mutex};
 
 use sha2::{Digest, Sha256};
+use stellar_agent_core::error::NetworkError;
 use stellar_agent_core::hex::wasm_hash_first8_hex;
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 use stellar_agent_network::{
@@ -131,7 +132,9 @@ fn contract_code_ledger_key(wasm_hash: &[u8; 32]) -> LedgerKey {
 /// # Errors
 ///
 /// - [`Sep48Error::InvalidContractAddress`]: invalid C-strkey.
-/// - [`Sep48Error::RpcFetchFailure`]: a `getLedgerEntries` call failed, the
+/// - [`Sep48Error::RpcCredentialRefused`]: the endpoint answered a
+///   `getLedgerEntries` call with HTTP 401 or 403.
+/// - [`Sep48Error::RpcFetchFailure`]: a `getLedgerEntries` call failed otherwise, the
 ///   contract has no Wasm to read (absent, a Stellar Asset Contract, or an
 ///   external reference with no live tag entry), or the code entry is missing
 ///   or does not match its hash.
@@ -192,9 +195,11 @@ pub async fn fetch_contract_spec(
 /// # Errors
 ///
 /// - [`Sep48Error::InvalidContractAddress`]: invalid C-strkey.
+/// - [`Sep48Error::RpcCredentialRefused`]: the endpoint answered the instance
+///   or the tag read with HTTP 401 or 403.
 /// - [`Sep48Error::RpcFetchFailure`]: the contract is absent, is a Stellar
 ///   Asset Contract, or is an external reference with no live tag entry; or
-///   the fetch failed, in which case the reason is the fetch error passed
+///   the fetch failed otherwise, in which case the reason is the fetch error passed
 ///   through [`redact_rpc_error`].
 pub(crate) async fn resolve_wasm_hash(
     client: &StellarRpcClient,
@@ -243,6 +248,10 @@ pub(crate) async fn resolve_wasm_hash(
         Err(FetchContractWasmHashError::InvalidAddress { .. }) => {
             Err(Sep48Error::InvalidContractAddress)
         }
+        Err(FetchContractWasmHashError::Unavailable {
+            source: source @ NetworkError::RpcCredentialRejected { .. },
+            ..
+        }) => Err(Sep48Error::RpcCredentialRefused { source }),
         Err(e) => Err(Sep48Error::RpcFetchFailure {
             reason: redact_rpc_error(&e.to_string()),
         }),
@@ -256,8 +265,9 @@ pub(crate) async fn resolve_wasm_hash(
 ///
 /// # Errors
 ///
-/// Returns [`Sep48Error::RpcFetchFailure`] when the `getLedgerEntries` call
-/// fails (reason through [`redact_rpc_error`]) or the response fails
+/// Returns [`Sep48Error::RpcCredentialRefused`] when the endpoint answers HTTP
+/// 401 or 403, and [`Sep48Error::RpcFetchFailure`] when the `getLedgerEntries`
+/// call fails otherwise (reason through [`redact_rpc_error`]) or the response fails
 /// [`extract_wasm_bytes_from_code_response`].
 pub(crate) async fn fetch_wasm_bytes_by_hash(
     client: &StellarRpcClient,
@@ -267,8 +277,13 @@ pub(crate) async fn fetch_wasm_bytes_by_hash(
     let code_resp = client
         .get_ledger_entries(std::slice::from_ref(&code_key))
         .await
-        .map_err(|e| Sep48Error::RpcFetchFailure {
-            reason: redact_rpc_error(&format!("getLedgerEntries(code) failed: {e}")),
+        .map_err(|e| match e {
+            NetworkError::RpcCredentialRejected { .. } => {
+                Sep48Error::RpcCredentialRefused { source: e }
+            }
+            _ => Sep48Error::RpcFetchFailure {
+                reason: redact_rpc_error(&format!("getLedgerEntries(code) failed: {e}")),
+            },
         })?;
 
     extract_wasm_bytes_from_code_response(&code_resp, &code_key, wasm_hash)

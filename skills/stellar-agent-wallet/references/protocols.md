@@ -175,7 +175,7 @@ Steps 1 through 12 of the 13-point validation are enforced; step 13 (footprint `
 
 Discovers the SEPs a contract claims to implement by reading the `sep` entry of its `contractmetav0` metadata (comma-separated, leading zeros stripped, e.g. `"41,40"`).
 
-Tool `stellar_sep47_discover` (read-only): args `contract_id` (C-strkey, required), `chain_id` (required, resolves the RPC endpoint). Returns `{ supported_seps: ["40", "41"] }`, without duplicates, numbers first in numeric order and then other identifiers as text; returns `{ supported_seps: [] }` (not an error) when the contract has no `contractmetav0` section or no `sep` entry. Errors on invalid C-strkey, unreachable RPC, or unfetchable WASM. A missing RPC credential of the profile refuses with `auth.keyring_not_found`, and an unusable one with `network.rpc_credential_refused`. Submits nothing; modifies no chain state.
+Tool `stellar_sep47_discover` (read-only): args `contract_id` (C-strkey, required), `chain_id` (required, resolves the RPC endpoint). Returns `{ supported_seps: ["40", "41"] }`, without duplicates, numbers first in numeric order and then other identifiers as text; returns `{ supported_seps: [] }` (not an error) when the contract has no `contractmetav0` section or no `sep` entry. Errors on invalid C-strkey, unreachable RPC, or unfetchable WASM. A missing RPC credential of the profile refuses with `auth.keyring_not_found`, and an unusable one with `network.rpc_credential_refused`. An endpoint that answers HTTP 401 or 403 refuses with the same code. Submits nothing; modifies no chain state.
 
 ## SEP-48: Contract Interface Specification
 
@@ -190,7 +190,7 @@ Tool `stellar_sep48_preview_invocation` (read-only):
 | `function` | string, optional | Mode B: function name |
 | `chain_id` | string, required | resolves the RPC endpoint |
 
-At least one of `transaction_xdr` or (`contract_id` + `function`) must be supplied; if both, `transaction_xdr` wins. Does NOT submit or modify chain state. A missing RPC credential of the profile refuses with `auth.keyring_not_found`, and an unusable one with `network.rpc_credential_refused`. Does not validate spec semantics beyond a bounded XDR parse; upstream specs are treated as trusted. A function that declares two parameters of one name refuses with `sep48.render_failed`. The typed preview is non-authoritative display only and does not gate signing.
+At least one of `transaction_xdr` or (`contract_id` + `function`) must be supplied; if both, `transaction_xdr` wins. Does NOT submit or modify chain state. A missing RPC credential of the profile refuses with `auth.keyring_not_found`, and an unusable one with `network.rpc_credential_refused`. An endpoint that answers HTTP 401 or 403 refuses with the same code. Does not validate spec semantics beyond a bounded XDR parse; upstream specs are treated as trusted. A function that declares two parameters of one name refuses with `sep48.render_failed`. The typed preview is non-authoritative display only and does not gate signing.
 
 ## SEP-53: signed messages
 

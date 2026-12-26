@@ -25,9 +25,12 @@ use stellar_agent_core::profile::ownership::{mpp_state_absent, mpp_state_path};
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_mcp::server::WalletServer;
 use stellar_agent_mpp::{ChallengeInput, HttpRequestContext};
+use stellar_agent_test_support::rpc_credential::{
+    answer_with_status, assert_hides_endpoint_and_credential,
+};
 use stellar_agent_test_support::signed_envelope::{
-    MPP_RECEIPT, MPP_SERVER_SEED, MPP_TX_HASH_REDACTED, mpp_server_envelope, sha256_hex,
-    transaction_hash_hex,
+    MPP_CHALLENGE_LIFETIME_SECS, MPP_RECEIPT, MPP_SERVER_SEED, MPP_TX_HASH_REDACTED,
+    mpp_server_envelope, serve_mpp_settlement, sha256_hex,
 };
 use stellar_agent_test_support::{StellarAgentHomeGuard, keyring_mock};
 use stellar_xdr::{
@@ -286,7 +289,8 @@ fn install_test_nonce_key(byte: u8) {
 fn challenge(round: u8) -> ChallengeInput {
     challenge_expiring(
         round,
-        stellar_agent_core::timefmt::now_unix_ms().expect("clock") / 1_000 + 300,
+        stellar_agent_core::timefmt::now_unix_ms().expect("clock") / 1_000
+            + MPP_CHALLENGE_LIFETIME_SECS,
     )
 }
 
@@ -1909,26 +1913,7 @@ async fn serve_settlement(fixture: &MppFixture, charge: &serde_json::Value) -> S
     )
     .await
     .expect("server signature");
-    let hash = transaction_hash_hex(
-        &signed,
-        stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
-    );
-    Mock::given(method("POST"))
-        .and(wiremock::matchers::body_partial_json(
-            serde_json::json!({"method": "getTransaction"}),
-        ))
-        .respond_with(stellar_agent_test_support::EchoIdResponder::new(
-            serde_json::json!({
-                "status": "SUCCESS",
-                "txHash": hash,
-                "ledger": 1_234,
-                "envelopeXdr": signed,
-            }),
-        ))
-        .with_priority(1)
-        .mount(&fixture._mock)
-        .await;
-    hash
+    serve_mpp_settlement(&fixture._mock, &signed).await
 }
 
 /// The tool stores the settlement of a withheld charge. The endpoint gives each
@@ -2388,7 +2373,7 @@ async fn reconcile(
 async fn the_mpp_tools_send_the_primary_credential() {
     const NAME: &str = "mpp-credential";
     let mut fixture = mpp_fixture(NAME, [0xab; 32], true, |r, _| r).await;
-    crate::common::require_rpc_credential(&fixture._mock).await;
+    stellar_agent_test_support::rpc_credential::require_rpc_credential(&fixture._mock).await;
     Mock::given(method("POST"))
         .and(wiremock::matchers::body_partial_json(
             serde_json::json!({"method": "getTransaction"}),
@@ -2463,5 +2448,109 @@ async fn the_mpp_tools_report_a_primary_client_fault() {
             crate::common::received_methods(&fixture._mock).await.len(),
             before
         );
+    }
+}
+
+/// An endpoint that refuses the configured credential gives its own code from
+/// each MPP tool, and the text names no endpoint and no key. HTTP 500 at the
+/// same request keeps the code of the tool.
+///
+/// A refused prepare stores nothing. A refused ledger read signs nothing and
+/// leaves the charge ready. A refused re-simulation follows the signature, so
+/// its answer names the signed request and no credential. A refused
+/// reconciliation leaves the stored outcome.
+#[tokio::test]
+#[serial]
+async fn the_mpp_tools_report_a_refused_credential() {
+    use stellar_agent_mpp::AuthorizationStatus;
+
+    const REFUSED: &str = "network.rpc_credential_refused";
+    const SIMULATION: &str = "simulateTransaction";
+    for (status, name, seed, failed, unavailable) in [
+        (401, "mpp-refused-401", 0xb1, REFUSED, REFUSED),
+        (403, "mpp-refused-403", 0xb2, REFUSED, REFUSED),
+        (
+            500,
+            "mpp-refused-500",
+            0xb3,
+            "mpp.simulation_failed",
+            "mpp.reconciliation_unavailable",
+        ),
+    ] {
+        let mut fixture = mpp_fixture(name, [seed; 32], true, |r, _| r).await;
+        crate::common::bind_rpc_credential(
+            &mut fixture.profile,
+            stellar_agent_core::profile::schema::ProviderRole::Primary,
+            true,
+        );
+        fixture.server = WalletServer::new(fixture.profile.clone()).expect("WalletServer::new");
+        let answer = async |method: &str| {
+            answer_with_status(
+                &fixture._mock,
+                serde_json::json!({"method": method}),
+                status,
+            )
+            .await
+        };
+        let refusal = |result: &rmcp::model::CallToolResult, expected: &str| {
+            let (code, _, text) = crate::common::assert_business_envelope(result);
+            assert_eq!(code, expected, "{status}: {text}");
+            assert_hides_endpoint_and_credential(&text, &fixture._mock);
+            result_json(result)
+        };
+
+        let answered = answer(SIMULATION).await;
+        let prepared = fixture
+            .server
+            .call_stellar_mpp_charge_prepare(name.to_owned(), challenge(40))
+            .await
+            .expect("no protocol error");
+        refusal(&prepared, failed);
+        assert!(mpp_state_absent(fixture._home.path(), name));
+        drop(answered);
+
+        let data = prepare(&fixture.server, name, challenge(41)).await;
+        let id = data["authorization"]["authorization_id"]
+            .as_str()
+            .expect("authorization_id");
+        let stored = || {
+            open_state(&fixture, name)
+                .load(id)
+                .expect("record")
+                .status()
+        };
+        let answered = answer("getLatestLedger").await;
+        let unsigned = refusal(&commit(&fixture.server, &data).await, failed);
+        assert!(unsigned["error"]["details"].is_null(), "{unsigned}");
+        assert_eq!(stored(), AuthorizationStatus::Ready);
+        drop(answered);
+
+        // The nonce of the refused commit is spent.
+        let data = prepare(&fixture.server, name, challenge(41)).await;
+        let answered = answer(SIMULATION).await;
+        let signed = refusal(&commit(&fixture.server, &data).await, failed);
+        assert!(
+            signed["error"]["details"]["signature_expiration_ledger"].is_u64(),
+            "{signed}"
+        );
+        assert!(signed.get("data").is_none(), "{signed}");
+        assert_withheld_after_booking(
+            &fixture.profile,
+            &data["authorization"],
+            "resimulation",
+            true,
+        );
+        drop(answered);
+
+        let before = stored();
+        let _answered = answer("getTransaction").await;
+        let reconciled = reconcile(&fixture.server, id)
+            .await
+            .expect("no protocol error");
+        refusal(&reconciled, unavailable);
+        assert_eq!(stored(), before);
+
+        let trace = crate::common::credential_trace(&fixture._mock).await;
+        assert!(trace.iter().all(|(_, keyed)| *keyed), "{trace:?}");
     }
 }
